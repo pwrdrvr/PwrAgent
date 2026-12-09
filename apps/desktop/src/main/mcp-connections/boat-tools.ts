@@ -782,12 +782,12 @@ export class BoatTools {
     const answer = await confirm(
       `The agent asks Boat to ${purpose} above your limit: ${asked.over.map((entry) => entry.asks).join("; ")}. `
       + "Boat bills per second while a sandbox runs, and a larger size costs more. "
-      + "Approving covers this one request; your limits in Settings → Plugins → Boat stay as they are.",
+      + "Approving covers this one request; your limits in Settings → Plugins & MCPs → Boat stay as they are.",
     );
     if (answer === "approved") return;
     throw new Refusal(answer === "declined"
       ? `The operator declined a request above their limit (${asked.over.map((entry) => entry.limit).join("; ")}). Stay within it.`
-      : `${asked.over.map((entry) => entry.refusal).join(" ")} Nobody can be asked to approve more from here; the operator can raise the limit in Settings → Plugins → Boat.`);
+      : `${asked.over.map((entry) => entry.refusal).join(" ")} Nobody can be asked to approve more from here; the operator can raise the limit in Settings → Plugins & MCPs → Boat.`);
   }
 
   private sandboxType(value: unknown, fallback: BoatSandboxType | undefined, asked: Asked): BoatSandboxType | undefined {

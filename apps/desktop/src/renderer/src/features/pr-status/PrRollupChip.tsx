@@ -14,8 +14,14 @@ import { createPortal } from "react-dom";
 import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { CloseIcon, EyeIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
-import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
-import { TOOLTIP_HOVER_DELAY_MS } from "../../lib/useViewportTooltip";
+import { TOOLTIP_GAP, tooltipBridgeRect } from "../../lib/tooltip-placement";
+import {
+  portalViewportTop,
+  readHeldTriggerRect,
+  TOOLTIP_HOVER_DELAY_MS,
+  trackPointerForEnterableSurfaces,
+} from "../../lib/useViewportTooltip";
+import { HOVER_TRANSITION_GRACE_MS } from "../../lib/useHoverTransitionGrace";
 import { statusPulseRef } from "../../lib/status-pulse";
 import { useThreadPullRequestAttachments, type PullRequestAttachmentThread } from "../../lib/useThreadPullRequestAttachments";
 import {
@@ -23,7 +29,12 @@ import {
   type ThreadPrWatches,
 } from "../pr-watches/useThreadPrWatchIndicators";
 import { MAX_COMPACT_STACK_MEMBERSHIPS, type CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
-import { sidebarPrCardBridge } from "../../lib/hover-card-bridge";
+import {
+  type BridgedHoverCard,
+  elementRect,
+  hoverCardRegion,
+  sidebarPrCardBridge,
+} from "../../lib/hover-card-bridge";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { readCachedStack, stackOwnerInstanceId } from "../stacks/stack-detail-cache";
 import { useSelectedStackDetails } from "../stacks/useSelectedStackDetails";
@@ -33,7 +44,7 @@ import { PrChip } from "./PrChip";
 import { PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrCardActions } from "./PrCardActions";
 import { PrStatusCard } from "./PrStatusCard";
-import { placeRollupPopover } from "./pr-rollup-popover-placement";
+import { placeRollupPopover, placeRollupPopoverBeside } from "./pr-rollup-popover-placement";
 import { usePopoverRowCard, type PopoverRowCardControls } from "./usePopoverRowCard";
 import {
   prChipModifierClasses,
@@ -115,6 +126,11 @@ type OpenMode = "hover" | "pinned";
  * and counts the rest (`#12 +3`); otherwise it shows the count. The popover opens on hover and stays open while the pointer
  * moves into it; a click or Enter keeps it open until Escape, an outside
  * click, or a choice.
+ *
+ * In the sidebar the list is one of its enterable cards: it opens beside the
+ * sidebar, as the thread and PR cards do, and shares their bridge
+ * (`sidebarPrCardBridge`), so it replaces the thread's card rather than
+ * showing over it, and the pointer keeps it while heading for it.
  */
 export const PrRollupChip = memo(function PrRollupChip(props: PrRollupChipProps) {
   if (props.variant === "overflow") {
@@ -206,9 +222,58 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     maxHeight: number;
     /** The side the chip that opened the list is on: each row's PR chip sits there. */
     chipSide: "left" | "right";
+    /**
+     * Beside the sidebar, the strip that fills the gap to its edge
+     * (`tooltipBridgeRect`), as the sidebar's other cards draw, so the
+     * pointer crosses into the list over nothing else.
+     */
+    bridge?: { left: number; top: number; width: number; height: number };
   }>();
-  const { cancelHoverDismiss, dismissAfterGrace, dismissImmediately } =
-    useHoverTransitionGrace(() => close());
+  // The list is one of the sidebar's enterable cards: showing it closes the
+  // thread's card, and the bridge's grace keeps it while the pointer heads
+  // for it across the row. A pinned list holds its place.
+  const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
+  const openModeRef = useRef(openMode);
+  openModeRef.current = openMode;
+  bridgeCardRef.current.isPinned = () => openModeRef.current === "pinned";
+  bridgeCardRef.current.getRect = () => elementRect(popoverRef.current);
+  const cancelHoverDismiss = useCallback(
+    (): void => sidebarPrCardBridge.keep(bridgeCardRef.current),
+    [],
+  );
+  const dismissAfterGrace = useCallback(
+    (): void => sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current),
+    [],
+  );
+  // Join the bridge in the update that opens the list, not in an effect after
+  // it: the visible card closes before the list paints, and a pointer leaving
+  // in the frame before effects run still starts the list's grace.
+  const showOnBridge = (mode: OpenMode): void => {
+    openModeRef.current = mode;
+    sidebarPrCardBridge.shown(bridgeCardRef.current);
+  };
+  // `hide` is `close`, set once it exists below.
+  const dismissImmediately = useCallback((): void => {
+    const card = bridgeCardRef.current;
+    sidebarPrCardBridge.hidden(card);
+    card.hide();
+  }, []);
+  // The list holds the operator while the pointer is in it or its row card,
+  // for the hover grace after the pointer leaves, or while focus is inside.
+  // A held list ignores the layout under it: a scroll of the sidebar (a row
+  // above gaining a chip, scroll anchoring) leaves it in place, and it closes
+  // only once the operator lets go of it, pinned or not.
+  const pointerInListRef = useRef(false);
+  const listLeaveGraceRef = useRef<number | null>(null);
+  const anchorLostWhileHeldRef = useRef(false);
+  // Bumped when the chip moves under a pointer still resting on it: the list
+  // follows the chip.
+  const [anchorMoves, setAnchorMoves] = useState(0);
+  const clearListLeaveGrace = (): void => {
+    if (listLeaveGraceRef.current === null) return;
+    window.clearTimeout(listLeaveGraceRef.current);
+    listLeaveGraceRef.current = null;
+  };
   // The row a PR menu opened from, outlined until focus comes back.
   const [menuTargetUrl, setMenuTargetUrl] = useState<string>();
   const openingMenuRef = useRef(false);
@@ -245,38 +310,118 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     popoverRef,
     livePrs: ordered,
     renderCard,
-    onCardEnter: cancelHoverDismiss,
-    onCardLeave: () => {
-      if (openMode === "hover") dismissAfterGrace();
-    },
+    onCardEnter: () => enterList(),
+    onCardLeave: () => leaveList(),
   });
   const { reset: resetRowCard, forgetCrossedRow, hide: hideRowCard, getElement: getCardElement } = rowCard;
 
+  // While the hover delay runs, what ends a tooltip's delay ends it too:
+  // Escape, a scroll that moves the chip out from under the pointer, or the
+  // window losing focus or size.
+  const hoverDelayListenersRef = useRef<(() => void) | undefined>(undefined);
   const clearHoverTimer = (): void => {
     if (hoverTimerRef.current !== null) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
     }
+    hoverDelayListenersRef.current?.();
+  };
+  const listenDuringHoverDelay = (): void => {
+    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key === "Escape") clearHoverTimer();
+    };
+    const onScroll = (event: Event): void => {
+      const scrolled = event.target;
+      const trigger = triggerRef.current;
+      if (
+        (scrolled === window || scrolled === document || (scrolled instanceof Node && scrolled.contains(trigger)))
+        && !(trigger && readHeldTriggerRect(trigger))
+      ) {
+        clearHoverTimer();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("blur", clearHoverTimer);
+    window.addEventListener("resize", clearHoverTimer);
+    hoverDelayListenersRef.current = () => {
+      hoverDelayListenersRef.current = undefined;
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("blur", clearHoverTimer);
+      window.removeEventListener("resize", clearHoverTimer);
+    };
   };
   const close = useCallback((): void => {
     resetRowCard();
+    pointerInListRef.current = false;
+    if (listLeaveGraceRef.current !== null) {
+      window.clearTimeout(listLeaveGraceRef.current);
+      listLeaveGraceRef.current = null;
+    }
+    anchorLostWhileHeldRef.current = false;
     focusedRow.current = undefined;
     setOpenMode(null);
     setPosition(undefined);
     setMenuTargetUrl(undefined);
   }, [resetRowCard]);
+  bridgeCardRef.current.hide = close;
 
   useEffect(() => () => clearHoverTimer(), []);
+  useEffect(() => trackPointerForEnterableSurfaces(), []);
+  useEffect(() => () => {
+    if (listLeaveGraceRef.current !== null) window.clearTimeout(listLeaveGraceRef.current);
+  }, []);
+
+  const listHoldsOperator = useCallback((): boolean => {
+    const active = document.activeElement;
+    return pointerInListRef.current
+      || listLeaveGraceRef.current !== null
+      || Boolean(active && (popoverRef.current?.contains(active) || getCardElement()?.contains(active)));
+  }, [getCardElement]);
+  const enterList = (): void => {
+    pointerInListRef.current = true;
+    clearListLeaveGrace();
+    cancelHoverDismiss();
+  };
+  // Leaving is never instant: the hover grace after it still holds the list.
+  // Then a list whose chip moved meanwhile closes, pinned or not: it points
+  // at nothing now. A hovered list's own grace closes it either way.
+  const leaveList = (): void => {
+    pointerInListRef.current = false;
+    clearListLeaveGrace();
+    listLeaveGraceRef.current = window.setTimeout(() => {
+      listLeaveGraceRef.current = null;
+      if (anchorLostWhileHeldRef.current && !listHoldsOperator()) dismissImmediately();
+    }, HOVER_TRANSITION_GRACE_MS);
+    if (openMode === "hover") dismissAfterGrace();
+  };
+
+  useEffect(() => {
+    const card = bridgeCardRef.current;
+    if (open) sidebarPrCardBridge.shown(card);
+    else sidebarPrCardBridge.hidden(card);
+  }, [open]);
+  useEffect(() => {
+    const card = bridgeCardRef.current;
+    return () => sidebarPrCardBridge.hidden(card);
+  }, []);
 
   useDismissableLayer({
     open,
-    onDismiss: close,
+    // The list claims Escape, so a sidebar card still waiting out its hover
+    // delay never hears it: dismissing the list drops that card too.
+    onDismiss: () => {
+      sidebarPrCardBridge.dismissPending();
+      close();
+    },
     surfaceRef: popoverRef,
     triggerRef,
     getPortaledSurface: getCardElement,
   });
 
-  // Below the chip, else above; a list too tall for either side scrolls.
+  // Beside the sidebar, as its other cards open; outside it, or with no room
+  // beside it, below the chip, else above. A list too tall scrolls.
   useLayoutEffect(() => {
     if (!open) return;
     const trigger = triggerRef.current;
@@ -289,7 +434,26 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       ? popover.offsetHeight - list.clientHeight + list.scrollHeight
       : popover.offsetHeight;
     const chip = trigger.getBoundingClientRect();
-    const placed = placeRollupPopover({
+    const region = hoverCardRegion(trigger)?.getBoundingClientRect();
+    const beside = region && placeRollupPopoverBeside({
+      region,
+      chip,
+      width: popover.offsetWidth,
+      contentHeight,
+      gap: TOOLTIP_GAP,
+      viewport: { top: portalViewportTop(), width: window.innerWidth, height: window.innerHeight },
+    });
+    // Measured from the popover's border box; the strip is placed from its padding box.
+    const gap = beside && tooltipBridgeRect(region, {
+      left: beside.left,
+      right: beside.left + popover.offsetWidth,
+      top: beside.top,
+      bottom: beside.top + Math.min(contentHeight, beside.maxHeight),
+    });
+    const bridge = gap
+      ? { ...gap, left: gap.left - popover.clientLeft, top: gap.top - popover.clientTop }
+      : undefined;
+    const placed = beside ?? placeRollupPopover({
       chip,
       width: popover.offsetWidth,
       contentHeight,
@@ -298,6 +462,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     // The rows' chips, and their ✕, sit on the side nearest the pointer.
     const next = {
       ...placed,
+      bridge,
       chipSide: (chip.left + chip.right) / 2 < placed.left + popover.offsetWidth / 2
         ? "left" as const
         : "right" as const,
@@ -308,13 +473,19 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       && current.left === next.left
       && current.maxHeight === next.maxHeight
       && current.chipSide === next.chipSide
+      && current.bridge?.left === next.bridge?.left
+      && current.bridge?.top === next.bridge?.top
+      && current.bridge?.width === next.bridge?.width
+      && current.bridge?.height === next.bridge?.height
         ? current
         : next);
-  }, [open, groupCount, ordered.length, incomplete]);
+  }, [open, groupCount, ordered.length, incomplete, anchorMoves]);
 
-  // An outside press or a scroll of the chip's ancestors closes it: the
-  // popover is fixed to where the chip was. Sibling panes (including the
-  // auto-scrolling transcript) cannot move that anchor.
+  // An outside press closes it. A scroll of the chip's ancestors moves the
+  // chip the popover is fixed beside: a held list stays put, a list whose
+  // chip the pointer still rests on (or focus is on) follows it, and any
+  // other closes. Sibling panes (including the auto-scrolling transcript)
+  // cannot move that anchor.
   useEffect(() => {
     if (!open) return;
     // A PR menu opened from a row sits outside the list: choosing from it
@@ -332,11 +503,20 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     };
     const onScroll = (event: Event): void => {
       const target = event.target;
+      const trigger = triggerRef.current;
       if (
-        target === window
+        !(target === window
         || target === document
-        || (target instanceof Node && target.contains(triggerRef.current))
+        || (target instanceof Node && target.contains(trigger)))
+        || anchorLostWhileHeldRef.current
       ) {
+        return;
+      }
+      if (listHoldsOperator()) {
+        anchorLostWhileHeldRef.current = true;
+      } else if (trigger && readHeldTriggerRect(trigger)) {
+        setAnchorMoves((moves) => moves + 1);
+      } else {
         close();
       }
     };
@@ -348,7 +528,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", close);
     };
-  }, [open, close, getCardElement]);
+  }, [open, close, getCardElement, listHoldsOperator]);
 
   // Loading the stack can reparent the focused row into its group.
   useLayoutEffect(() => {
@@ -374,6 +554,8 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   const openPinned = (focusFirst: boolean): void => {
     clearHoverTimer();
     cancelHoverDismiss();
+    // The thread's card closes in the same update, so the two never paint together.
+    showOnBridge("pinned");
     setOpenMode("pinned");
     if (focusFirst) {
       // The rows exist after this commit.
@@ -649,14 +831,39 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             handleTriggerActivate(event);
           }
         }}
-        onMouseEnter={() => {
+        onMouseEnter={(event) => {
           cancelHoverDismiss();
-          if (open) return;
+          if (open) {
+            // On its chip the list follows the chip: the grace for a pointer
+            // that slipped out of the list is over.
+            clearListLeaveGrace();
+            // Back on the chip of a list a scroll moved it away from while
+            // held: the list is about this chip again, so it rejoins it.
+            if (anchorLostWhileHeldRef.current) {
+              anchorLostWhileHeldRef.current = false;
+              setAnchorMoves((moves) => moves + 1);
+            }
+            return;
+          }
           clearHoverTimer();
+          // The bridge decides how long the list waits while another sidebar
+          // card is up: the row's own card holds its chips, so the list takes
+          // over after the usual delay, and a chip crossed on the way to
+          // another card never does.
+          const wait = sidebarPrCardBridge.enterTrigger(
+            bridgeCardRef.current,
+            event.currentTarget,
+            TOOLTIP_HOVER_DELAY_MS,
+          );
+          listenDuringHoverDelay();
           hoverTimerRef.current = window.setTimeout(() => {
             hoverTimerRef.current = null;
-            if (!sidebarPrCardBridge.hasPinnedCard()) setOpenMode((current) => current ?? "hover");
-          }, TOOLTIP_HOVER_DELAY_MS);
+            hoverDelayListenersRef.current?.();
+            if (sidebarPrCardBridge.hasPinnedCard()) return;
+            // Close the thread's card in this update, not after the list's first paint.
+            showOnBridge("hover");
+            setOpenMode((current) => current ?? "hover");
+          }, wait);
         }}
         onMouseLeave={() => {
           clearHoverTimer();
@@ -711,11 +918,11 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             style={position
               ? { top: position.top, left: position.left, maxHeight: position.maxHeight }
               : { top: 0, left: 0, visibility: "hidden" }}
-            onMouseEnter={cancelHoverDismiss}
+            onMouseEnter={enterList}
             onMouseMove={(event) => rowCard.trackPointer({ x: event.clientX, y: event.clientY })}
             onMouseLeave={() => {
               rowCard.leaveList();
-              if (openMode === "hover") dismissAfterGrace();
+              leaveList();
             }}
             // The heading and footer have no menu, and the thread row's
             // must not open from inside the list.
@@ -726,10 +933,27 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             onFocus={() => {
               if (!openingMenuRef.current) setMenuTargetUrl(undefined);
             }}
+            // Focus leaving a list whose chip moved lets go of it. A running
+            // leave grace decides when the pointer lets go.
+            onBlur={(event) => {
+              const next = event.relatedTarget as Node | null;
+              if (
+                anchorLostWhileHeldRef.current
+                && !pointerInListRef.current
+                && listLeaveGraceRef.current === null
+                && !event.currentTarget.contains(next)
+                && !getCardElement()?.contains(next)
+              ) {
+                dismissImmediately();
+              }
+            }}
             onPointerDown={(event) => {
               if (event.button === 0) setMenuTargetUrl(undefined);
             }}
           >
+            {position?.bridge ? (
+              <div aria-hidden="true" className="tooltip-hover-bridge" style={position.bridge} />
+            ) : null}
             <div className="pr-rollup-popover__head">
               <span className="pr-rollup-popover__eyebrow">
                 {countLabel} pull requests

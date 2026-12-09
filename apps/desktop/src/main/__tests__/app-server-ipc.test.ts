@@ -117,6 +117,7 @@ const federationMock = vi.hoisted(() => {
         _options?: { signal?: AbortSignal },
       ): Promise<{ data: Uint8Array }> => ({ data: new Uint8Array([37, 80, 68, 70, 45]) }),
     ),
+    readThread: vi.fn(),
     readThreadFamilyPricing: vi.fn(),
     archiveThread: vi.fn(async (request: ArchiveThreadRequest) => ({
       backend: request.backend,
@@ -231,6 +232,7 @@ const federationMock = vi.hoisted(() => {
       remoteNavigationQueueProjection: vi.fn(),
       onRemoteBackendEvent: vi.fn(() => () => {}),
       onPeerStatusChanged: vi.fn(() => () => {}),
+      setFactoryPeerHandler: vi.fn(),
       remoteThreadSummaries: vi.fn(() => remoteThreadSummaries),
       ungroupRemoteChildrenOfArchivedThread: vi.fn(async () => undefined),
     },
@@ -1945,8 +1947,49 @@ describe("app server ipc", () => {
       vi.mocked(subscribersForChannel).mockReturnValueOnce([sender]);
       await handler?.({ sender: {} });
       expect(acknowledge).toHaveBeenCalledTimes(1);
+      // A remote federation viewer (id === 999 in the shell/window mock) cannot
+      // acknowledge this machine's GitHub CLI auth notice even if subscribed.
+      const remoteSender = { id: 999 };
+      vi.mocked(subscribersForChannel).mockReturnValueOnce([remoteSender as never]);
+      await handler?.({ sender: remoteSender });
+      expect(acknowledge).toHaveBeenCalledTimes(1);
     } finally {
       acknowledge.mockRestore();
+    }
+  });
+
+  it("isolates local PR auto-dispatch budget and bundled Git LFS ack IPC from remote federation viewers", async () => {
+    const {
+      APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL,
+      APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL,
+      BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { subscribersForChannel } = await import("../shell/window-channels");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const getBudget = vi.spyOn(appServerService, "getPrAutoDispatchBudgetStatus");
+    const resumeBudget = vi.spyOn(appServerService, "resumePrAutoDispatchBudget");
+    const ackLfs = vi.spyOn(appServerService, "acknowledgeBundledGitLfsAdvisory")
+      .mockImplementation(() => {});
+    registerAppServerIpcHandlers();
+    const remoteSender = { id: 999 };
+    try {
+      await expect(
+        handlers.get(APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL)?.({ sender: remoteSender }),
+      ).resolves.toEqual({ availableTokens: 0, capacity: 0, refillPerMinute: 0, paused: false });
+      expect(getBudget).not.toHaveBeenCalled();
+
+      await expect(
+        handlers.get(APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL)?.({ sender: remoteSender }),
+      ).rejects.toThrow("A remote window cannot resume this machine's PR auto-dispatch budget.");
+      expect(resumeBudget).not.toHaveBeenCalled();
+
+      vi.mocked(subscribersForChannel).mockReturnValueOnce([remoteSender as never]);
+      await handlers.get(BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL)?.({ sender: remoteSender });
+      expect(ackLfs).not.toHaveBeenCalled();
+    } finally {
+      getBudget.mockRestore();
+      resumeBudget.mockRestore();
+      ackLfs.mockRestore();
     }
   });
 
@@ -3612,9 +3655,17 @@ describe("app server ipc", () => {
         lifecycleState: terminal ? "merged" : "open", explicitlyAttached: true,
         url: `https://github.com/fixture/project/pull/${index + 1}` })],
     }));
-    resolveGitHubRepoForDirectory.mockImplementation((cwd, options) => readOrigin(cwd!, {
-      ...options, resolveSshHostname: async () => "github.com",
-    }));
+    // Make the missing checkout finish before the two valid checkouts. PR
+    // ownership must follow each thread's checkout regardless of completion order.
+    const missingCheckoutRead = Promise.withResolvers<void>();
+    resolveGitHubRepoForDirectory.mockImplementation(async (cwd, options) => {
+      if (cwd !== restoredPath) await missingCheckoutRead.promise;
+      try {
+        return await readOrigin(cwd!, { ...options, resolveSshHostname: async () => "github.com" });
+      } finally {
+        if (cwd === restoredPath) missingCheckoutRead.resolve();
+      }
+    });
     overlayStoreFixture.stable = getDesktopOverlayStore();
     getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
     listThreads.mockResolvedValue(rows as never);
@@ -8821,6 +8872,90 @@ describe("app server ipc", () => {
       viewOnly: true,
     });
     expect(getThreadTranscriptImageRoots).not.toHaveBeenCalled();
+  });
+
+  it("forwards includeAccounting, readReason, and countsAsActivity through both local and remote readThread paths", async () => {
+    const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
+    const emptyReplay = {
+      entries: [],
+      messages: [],
+      pagination: {
+        supportsPagination: false,
+        hasPreviousPage: false,
+      },
+    };
+    readThread.mockResolvedValueOnce({
+      backend: "codex",
+      fetchedAt: 1234,
+      threadId: "thread-local-policy",
+      replay: emptyReplay,
+      threadStatus: "idle",
+    } as never);
+    federationMock.remoteBackend.readThread.mockReset().mockResolvedValueOnce({
+      backend: "codex",
+      fetchedAt: 1235,
+      threadId: "thread-remote-policy",
+      replay: emptyReplay,
+      threadStatus: "idle",
+    });
+
+    registerAppServerIpcHandlers();
+
+    await handlers.get(APP_SERVER_READ_THREAD_CHANNEL)?.(
+      {},
+      {
+        backend: "codex",
+        threadId: "thread-local-policy",
+        countsAsActivity: false,
+        readReason: "star-map-card",
+        includeAccounting: false,
+        viewOnly: true,
+        knownRevision: "rev-local",
+        federationTarget: { scope: "local" },
+      },
+    );
+
+    expect(readThread).toHaveBeenCalledWith({
+      backend: "codex",
+      threadId: "thread-local-policy",
+      countsAsActivity: false,
+      readReason: "star-map-card",
+      includeAccounting: false,
+      viewOnly: true,
+    });
+    const localCall = readThread.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(localCall.federationTarget).toBeUndefined();
+    expect(localCall.knownRevision).toBeUndefined();
+
+    const remoteTarget = { scope: "remote" as const, instanceId: "peer-1" };
+    await handlers.get(APP_SERVER_READ_THREAD_CHANNEL)?.(
+      {},
+      {
+        backend: "codex",
+        threadId: "thread-remote-policy",
+        countsAsActivity: false,
+        readReason: "star-map-card",
+        includeAccounting: false,
+        viewOnly: true,
+        knownRevision: "rev-remote",
+        knownPrefixes: [{ count: 1, lastEntryId: "entry-1", hash: "abc" }],
+        federationTarget: remoteTarget,
+      },
+    );
+
+    expect(federationMock.runtime.remoteBackend).toHaveBeenCalledWith(remoteTarget);
+    expect(federationMock.remoteBackend.readThread).toHaveBeenCalledExactlyOnceWith({
+      backend: "codex",
+      threadId: "thread-remote-policy",
+      countsAsActivity: false,
+      readReason: "star-map-card",
+      includeAccounting: false,
+      viewOnly: true,
+      knownRevision: "rev-remote",
+      knownPrefixes: [{ count: 1, lastEntryId: "entry-1", hash: "abc" }],
+    });
+    const remoteCall = federationMock.remoteBackend.readThread.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(remoteCall.federationTarget).toBeUndefined();
   });
 
   it("revalidates a local display page against the viewer's known revision", async () => {
@@ -16816,7 +16951,10 @@ describe("app server ipc", () => {
     expect(federationMock.remoteBackend.ensureDirectoryLaunchpad).toHaveBeenCalledTimes(1);
     expect(federationMock.remoteBackend.listBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
-      { directoryKey: request.directoryKey, patch: { backend: "codex" } },
+      {
+        directoryKey: request.directoryKey,
+        patch: expect.objectContaining({ backend: "codex" }),
+      },
       expect.objectContaining({ skipFilesystemInspection: true }),
     );
 
@@ -16861,9 +16999,15 @@ describe("app server ipc", () => {
       expect(await ensure({}, request)).toMatchObject({ launchpad: {
         model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, prompt: "Investigate", providerSettings,
       } });
-      expect(updateDirectoryLaunchpad).toHaveBeenCalledWith({ directoryKey, patch: {
-        model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, acpRuntime: undefined,
-      } }, expect.objectContaining({ owner: federationTarget, ownerProviderSettings: providerSettings, onlyIf: expect.any(Function) }));
+      expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
+        {
+          directoryKey,
+          patch: expect.objectContaining({
+            model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, acpRuntime: undefined,
+          }),
+        },
+        expect.objectContaining({ owner: federationTarget, ownerProviderSettings: providerSettings, onlyIf: expect.any(Function) }),
+      );
       const onlyIf = (updateDirectoryLaunchpad.mock.calls[0] as unknown as [unknown,
         { onlyIf: (current: object) => boolean }])[1].onlyIf;
       expect(onlyIf({ ...local.launchpad, settingsTouchedAt: 200 })).toBe(false);
@@ -16938,13 +17082,13 @@ describe("app server ipc", () => {
     }
   });
 
-  it("resolves a remote draft's provider against the owner's providers", async () => {
+  it("adopts the owner's sticky provider and settings for untouched remote drafts", async () => {
     const { NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL } = await import("../../shared/ipc");
     const federationTarget = { scope: "remote" as const, instanceId: "owner_one" };
     const directoryKey = "workspace:/Users/fixture/.pwragent/projects";
     const draft = (
       backend: "claude" | "codex",
-      extra: { settingsTouchedAt?: number } = {},
+      extra: { settingsTouchedAt?: number; prompt?: string } = {},
     ) => ({
       launchpad: {
         directoryKey,
@@ -16961,15 +17105,8 @@ describe("app server ipc", () => {
       },
       defaults: { backend, executionMode: "auto" },
     });
-    const backend = (kind: "claude" | "codex", available = true) => ({
-      kind,
-      label: kind,
-      available,
-      capabilities: { createThread: true },
-      executionModes: [{ mode: "default", label: "Default", available: true }],
-    });
-    // A new top-level draft names no provider: each side takes its own
-    // sticky default, Claude on this viewer and Codex on the owner.
+    // A new top-level draft names no provider: the owner's sticky launchpad
+    // state (Codex) is authoritative over this viewer's local default (Claude).
     const request = {
       federationTarget,
       directoryKey,
@@ -16982,19 +17119,18 @@ describe("app server ipc", () => {
     registerAppServerIpcHandlers();
     const ensure = handlers.get(NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL)!;
 
-    // The owner's default says nothing about Claude, so its provider list
-    // is read, not a second ensure. Without a Claude sign-in it has Codex.
+    // Untouched viewer draft holding viewer-local Claude adopts the owner's
+    // sticky Codex without an extra listBackends round-trip.
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex"), backend("claude", false)],
-    });
     ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
     const switched = await ensure({}, request);
     expect(ownerEnsure).toHaveBeenCalledTimes(1);
-    expect(ownerBackends).toHaveBeenCalledWith({ includeUnavailable: true });
+    expect(ownerBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
-      { directoryKey, patch: { backend: "codex" } },
+      {
+        directoryKey,
+        patch: expect.objectContaining({ backend: "codex" }),
+      },
       expect.objectContaining({ skipFilesystemInspection: true }),
     );
     expect(switched).toMatchObject({
@@ -17008,69 +17144,28 @@ describe("app server ipc", () => {
       { onlyIf: (current: object) => boolean },
     ])[1].onlyIf;
     expect(onlyIf(draft("claude").launchpad)).toBe(true);
-    expect(onlyIf(draft("codex").launchpad)).toBe(false);
     expect(onlyIf(draft("claude", { settingsTouchedAt: 60 }).launchpad)).toBe(false);
 
-    // An owner that can start Claude keeps it, whatever its own default.
+    // When the viewer already matches the owner's sticky settings, no write runs.
     ownerEnsure.mockReset();
     ownerBackends.mockReset();
     updateDirectoryLaunchpad.mockClear();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex"), backend("claude")],
-    });
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // An owner that can start nothing yet (discovery still running) is
-    // no reason to replace the draft's provider.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex", false), backend("claude", false)],
-    });
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // A provider the owner already resolved to needs no second question.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
     ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("codex"));
     await ensure({}, request);
     expect(ownerBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
 
-    // Settings the operator picked in this draft are theirs to change.
+    // Settings the operator picked in an active viewer draft are theirs to keep.
     ownerEnsure.mockReset();
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
     ensureDirectoryLaunchpad.mockResolvedValueOnce(
-      draft("claude", { settingsTouchedAt: 50 }),
+      draft("claude", { settingsTouchedAt: 50, prompt: "viewer wip" }),
     );
     await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
+      launchpad: { backend: "claude", prompt: "viewer wip" },
     });
     expect(ownerBackends).not.toHaveBeenCalled();
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // If the owner cannot be asked, the stored draft still opens.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockRejectedValueOnce(new Error("peer went away"));
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
     expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
   });
 

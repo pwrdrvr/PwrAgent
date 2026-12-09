@@ -39,6 +39,12 @@ const VIEWPORT_PADDING = TOOLTIP_VIEWPORT_PADDING;
  * app.css). A class that sets its own `max-width` must read it too.
  */
 export const TOOLTIP_BOUNDS_WIDTH_PROPERTY = "--viewport-tooltip-bounds-width";
+/**
+ * The vertical room between `portalViewportTop()` and the viewport's bottom
+ * padding, as a custom property a tall hover card's inner scroll container can
+ * cap its `max-height` to without clipping an outer `.tooltip-hover-bridge`.
+ */
+export const TOOLTIP_BOUNDS_HEIGHT_PROPERTY = "--viewport-tooltip-bounds-height";
 /** Where a pointer-anchored tooltip sits relative to the cursor's hotspot:
  *  right of the arrow and below its tail, as a native cursor tooltip does. */
 const POINTER_OFFSET_X = 12;
@@ -215,12 +221,31 @@ function anchorOnScreen(target: HTMLElement, rect: DOMRect): boolean {
   return true;
 }
 
+/**
+ * For an enterable surface that places itself (the sidebar's `+N PRs` list):
+ * where its trigger sits now, when the operator is still reading from it
+ * (focus on it, or the pointer resting on it, as `loseAnchor` decides for
+ * the cards this hook draws) and it is still on screen. Undefined when the
+ * surface has nothing to follow. Call `trackPointerForEnterableSurfaces`
+ * once it mounts, so the pointer is known before it is needed.
+ */
+export function readHeldTriggerRect(target: HTMLElement): DOMRect | undefined {
+  const rect = target.contains(document.activeElement)
+    ? target.getBoundingClientRect()
+    : readPointerRestingRect(target);
+  return rect && anchorOnScreen(target, rect) ? rect : undefined;
+}
+
+/** Starts the document-level pointer record `readHeldTriggerRect` reads. */
+export const trackPointerForEnterableSurfaces = installPointerTracking;
+
 type TooltipState = {
   content: ReactNode;
   horizontalBounds?: {
     left: number;
     right: number;
   };
+  boundsHeight?: number;
   targetTop: number;
   targetBottom: number;
   targetLeft: number;
@@ -518,6 +543,8 @@ export function useViewportTooltip(options: {
      * portal, outside this card's element. A press in it is a press in this card.
      */
     getNestedSurface?: () => HTMLElement | null;
+    /** Claim Escape from the visible card or its anchor. */
+    claimEscape?: boolean;
   };
 }): {
   /**
@@ -561,10 +588,11 @@ export function useViewportTooltip(options: {
    * while hidden). Keeps the current position until the re-measure pass
    * settles, so live data updates don't blink the tooltip.
    *
-   * With `keep`, a beside card is placed so that element stays where it
-   * was on screen: a button the pointer is on stays under the pointer as
-   * the card grows or shrinks around it. The card keeps that hold until it
-   * hides or its anchor moves.
+   * With `keep`, the card is placed so that element stays where it was on
+   * screen: a button the pointer is on stays under the pointer as the card
+   * grows or shrinks around it. A card above or below its target keeps its
+   * left edge and may cover the target rather than jump away. The card
+   * keeps that hold until it hides or its anchor moves.
    */
   update: (content: ReactNode, options?: { keep?: TooltipKeep }) => void;
   hide: () => void;
@@ -856,20 +884,34 @@ export function useViewportTooltip(options: {
         top: portalViewportTop(),
         bottom: window.innerHeight - VIEWPORT_PADDING,
       };
+      const boundsHeight = Math.max(0, bounds.bottom - bounds.top);
+      if (state.boundsHeight !== boundsHeight) {
+        setState({ ...state, boundsHeight });
+        return;
+      }
+      const keep = state.keep;
+      // The card's top that puts the kept element back where it was; the
+      // viewport clamp still wins.
+      const keptTop = keep && keep.targetTop === state.targetTop && tooltipElement.contains(keep.element)
+        ? keep.top - (keep.element.getBoundingClientRect().top - rect.top)
+        : undefined;
       if (besideTarget) {
-        const keep = state.keep;
-        // The card's top that puts the kept element back where it was; the
-        // viewport clamp below still wins.
-        const targetTop = keep && keep.targetTop === state.targetTop && tooltipElement.contains(keep.element)
-          ? keep.top - (keep.element.getBoundingClientRect().top - rect.top)
-          : state.targetTop;
         position = besideTooltipPosition({
           anchor: separateAnchor ?? besideTarget.getBoundingClientRect(),
-          targetTop,
+          targetTop: keptTop ?? state.targetTop,
           width: rect.width,
           height: rect.height,
           bounds,
         });
+      } else if (keptTop !== undefined && state.left !== undefined) {
+        // A card above or below its target stays in its column and slides
+        // around the kept element. Placing it afresh could flip it to the
+        // other side or beside the target, out from under the pointer, and
+        // the pointer leaving the card closes it.
+        position = {
+          left: Math.max(bounds.left, Math.min(state.left, bounds.right - rect.width)),
+          top: Math.max(bounds.top, Math.min(keptTop, bounds.bottom - rect.height)),
+        };
       } else if (placement === "below") {
         position = belowTooltipPosition({ target, width: rect.width, height: rect.height, bounds });
       } else {
@@ -933,11 +975,13 @@ export function useViewportTooltip(options: {
       cardLeaveGraceRef.current = null;
     }
     const horizontalBounds = getHorizontalBounds?.(target);
+    const boundsHeight = Math.max(0, window.innerHeight - VIEWPORT_PADDING - portalViewportTop());
     pointerRef.current = null;
     pointerBoundsRef.current = horizontalBounds;
     setState({
       content,
       horizontalBounds,
+      boundsHeight,
       targetTop: rect.top,
       targetBottom: rect.bottom,
       targetLeft: rect.left,
@@ -1118,9 +1162,16 @@ export function useViewportTooltip(options: {
       },
     );
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") {
-        hide();
+      if (event.key !== "Escape") return;
+      const surface = tooltipRef.current;
+      const target = event.target;
+      if (interactiveRef.current?.claimEscape && surface && target instanceof Node
+        && (surface.contains(target) || targetRef.current?.contains(target))) {
+        if (event.defaultPrevented || event.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
       }
+      hide();
     };
     // A press inside an enterable card is on one of its controls.
     const onPointerOrContextMenu = (event: Event): void => {
@@ -1220,6 +1271,9 @@ export function useViewportTooltip(options: {
                       window.innerWidth,
                     )}px`,
                   }
+                : {}),
+              ...(state.boundsHeight !== undefined
+                ? { [TOOLTIP_BOUNDS_HEIGHT_PROPERTY]: `${state.boundsHeight}px` }
                 : {}),
               top: state.top,
               visibility: state.left === undefined ? "hidden" : undefined,

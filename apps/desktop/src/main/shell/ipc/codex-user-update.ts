@@ -13,18 +13,14 @@ import { getMainLogger } from "../../log.js";
 import { pathIsExecutable, resolveCommandOnPath } from "../../settings/command-discovery";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import { isFederationWindowWebContents } from "../window";
-import { subscribersForChannel } from "../window-channels";
+import { broadcastLocalMainWindowEvent } from "../window-channels";
 
 const log = getMainLogger("codex-user-update");
 
 let current: { service: CodexUserUpdateService; unsubscribe: () => void } | undefined;
 
 function broadcast(state: CodexUserUpdateState): void {
-  for (const webContents of subscribersForChannel(CODEX_USER_UPDATE_EVENT_CHANNEL)) {
-    if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
-      webContents.send(CODEX_USER_UPDATE_EVENT_CHANNEL, state);
-    }
-  }
+  broadcastLocalMainWindowEvent(CODEX_USER_UPDATE_EVENT_CHANNEL, state);
 }
 
 /**

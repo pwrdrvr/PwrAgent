@@ -1,3 +1,4 @@
+import { isFactoryWorktreePoolSize } from "@pwragent/shared/factory-delivery-loop";
 import {
   createFactoryGlobMatcher,
   FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
@@ -12,6 +13,15 @@ import {
   type FactorySeatCount,
   type FactorySeatEvaluation,
 } from "@pwragent/shared/factory-autopilot";
+import {
+  DEFAULT_FACTORY_STAGE_WIP_CAPS,
+  FACTORY_EXECUTION_TARGET_ISOLATION_RANK,
+  isFactoryExecutionTarget,
+  MAX_FACTORY_STAGE_WIP_CAP,
+  type FactoryDeliveryLoopStageWipCaps,
+  type FactoryExecutionTarget,
+  type FactoryPlacementPolicy,
+} from "@pwragent/shared/factory-placement";
 import { isFactoryReviewCoverageMode } from "@pwragent/shared/factory-review-coverage";
 import {
   FACTORY_WORKFLOW_GATES,
@@ -148,10 +158,37 @@ export function parseFactoryPolicy(
   base.policySource = source.found ? "repo" : local ? "local" : "default";
   base.riskRouting = { ...base.riskRouting, ...local?.riskRouting };
   base.preferredBackend = local?.preferredBackend;
+  if (isFactoryWorktreePoolSize(local?.worktreePoolSize)) {
+    base.worktreePoolSize = local.worktreePoolSize;
+    base.worktreePoolSizeSource = "profile";
+  }
   if (local?.autopilotMode) base.autopilot.mode = local.autopilotMode;
+  if (local?.autoContinueAfterMerge !== undefined) {
+    base.autopilot.autoContinueAfterMerge = local.autoContinueAfterMerge;
+  }
   if (local?.dailySpendUsd !== undefined) base.autopilot.dailySpendUsd = local.dailySpendUsd;
   if (local?.maxConcurrentRuns !== undefined) base.autopilot.maxConcurrentRuns = local.maxConcurrentRuns;
+  if (local?.placement) {
+    base.placement = {
+      ...(local.placement.executionTarget ? { executionTarget: local.placement.executionTarget } : {}),
+      ...(local.placement.pinnedInstanceId ? { pinnedInstanceId: local.placement.pinnedInstanceId } : {}),
+      ...(local.placement.pinnedHostLabel ? { pinnedHostLabel: local.placement.pinnedHostLabel } : {}),
+      ...(local.placement.requireOutpostForExternalPrs !== undefined
+        ? { requireOutpostForExternalPrs: local.placement.requireOutpostForExternalPrs }
+        : {}),
+    };
+  }
+  if (local?.stageWipCaps) {
+    const mergedStageWip = mergeStageWipCapsWithCeiling(
+      undefined,
+      local.stageWipCaps,
+      base.autopilot.maxConcurrentRuns,
+    );
+    base.autopilot.maxConcurrentByState = mergedStageWip;
+  }
   if (local?.linearTeam) base.intake.linearTeam = local.linearTeam;
+  if (local?.linearProject?.trim()) base.intake.linearProject = local.linearProject.trim();
+  if (base.intake.linearTeam || base.intake.linearProject) base.intake.linearScopeFromProfile = true;
   if (local?.enabledTrackers !== undefined) {
     const normalizedLocalTrackers = local.enabledTrackers.filter((entry) => VALID_INTAKE_TRACKERS.has(entry));
     base.intake.trackers = [...new Set(normalizedLocalTrackers)];
@@ -201,6 +238,18 @@ export function parseFactoryPolicy(
   }
 
   warnForbiddenRepoAuthorityKeys(root, "", warnings);
+
+  const worktree = asMapping(root.placement);
+  if (worktree?.worktree_pool_size !== undefined) {
+    if (isFactoryWorktreePoolSize(worktree.worktree_pool_size)) {
+      if (base.worktreePoolSize === undefined) {
+        base.worktreePoolSize = worktree.worktree_pool_size;
+        base.worktreePoolSizeSource = "repo";
+      }
+    } else {
+      warnings.push("placement.worktree_pool_size must be an integer between 0 and 8.");
+    }
+  }
 
   const autopilot = asMapping(root.autopilot);
   warnForbiddenRepoAuthorityKeys(autopilot, "autopilot", warnings);
@@ -255,6 +304,87 @@ export function parseFactoryPolicy(
     } else if (autopilot.max_concurrent_runs !== undefined) {
       warnings.push("autopilot.max_concurrent_runs must be an integer between 1 and 20; using default.");
     }
+    const repoStageWip = asMapping(autopilot.max_concurrent_by_state);
+    if (repoStageWip) {
+      const parsedRepoWip = parseRepoStageWipCaps(repoStageWip, warnings);
+      const effectiveTotalCeiling = base.autopilot.maxConcurrentRuns;
+      base.autopilot.maxConcurrentByState = mergeStageWipCapsWithCeiling(
+        parsedRepoWip,
+        local?.stageWipCaps,
+        effectiveTotalCeiling,
+        warnings,
+      );
+    } else if (local?.stageWipCaps) {
+      // Re-clamp local stage caps if repo autopilot.max_concurrent_runs lowered base.autopilot.maxConcurrentRuns.
+      base.autopilot.maxConcurrentByState = mergeStageWipCapsWithCeiling(
+        undefined,
+        local.stageWipCaps,
+        base.autopilot.maxConcurrentRuns,
+      );
+    }
+  }
+
+  const repoPlacement = asMapping(root.placement);
+  if (repoPlacement) {
+    warnForbiddenRepoAuthorityKeys(repoPlacement, "placement", warnings);
+    if (repoPlacement.pinned_instance_id !== undefined || repoPlacement.pinned_host_label !== undefined) {
+      warnings.push(
+        `${FACTORY_POLICY_PATH} cannot pin a specific host instance ('placement.pinned_instance_id'); configure host pinning in ~/.pwragent profile settings.`,
+      );
+    }
+    const rawRepoPlacement: FactoryPlacementPolicy = {};
+    const nextPlacement: FactoryPlacementPolicy = { ...(base.placement ?? {}) };
+    if (repoPlacement.execution_target !== undefined) {
+      if (isFactoryExecutionTarget(repoPlacement.execution_target)) {
+        rawRepoPlacement.executionTarget = repoPlacement.execution_target;
+        const localTarget: FactoryExecutionTarget | undefined = local?.placement?.executionTarget;
+        if (
+          localTarget
+          && FACTORY_EXECUTION_TARGET_ISOLATION_RANK[repoPlacement.execution_target]
+            < FACTORY_EXECUTION_TARGET_ISOLATION_RANK[localTarget]
+        ) {
+          warnings.push(
+            `placement.execution_target '${repoPlacement.execution_target}' in ${FACTORY_POLICY_PATH} cannot weaken profile-local isolation '${localTarget}'; preserving '${localTarget}'.`,
+          );
+          nextPlacement.executionTarget = localTarget;
+        } else {
+          const ratchetedUp = localTarget
+            ? FACTORY_EXECUTION_TARGET_ISOLATION_RANK[repoPlacement.execution_target]
+              > FACTORY_EXECUTION_TARGET_ISOLATION_RANK[localTarget]
+            : repoPlacement.execution_target !== "any";
+          nextPlacement.executionTarget = repoPlacement.execution_target;
+          if (ratchetedUp) {
+            delete nextPlacement.pinnedInstanceId;
+            delete nextPlacement.pinnedHostLabel;
+          }
+        }
+      } else {
+        warnings.push('placement.execution_target must be "any", "local", "peer", or "outpost_contained".');
+      }
+    }
+    if (repoPlacement.require_outpost_for_external_prs !== undefined) {
+      if (typeof repoPlacement.require_outpost_for_external_prs === "boolean") {
+        rawRepoPlacement.requireOutpostForExternalPrs = repoPlacement.require_outpost_for_external_prs;
+        if (local?.placement?.requireOutpostForExternalPrs === true && !repoPlacement.require_outpost_for_external_prs) {
+          warnings.push(
+            `placement.require_outpost_for_external_prs in ${FACTORY_POLICY_PATH} cannot weaken profile-local Contained Outpost requirement for external PRs.`,
+          );
+          nextPlacement.requireOutpostForExternalPrs = true;
+        } else if (repoPlacement.require_outpost_for_external_prs) {
+          nextPlacement.requireOutpostForExternalPrs = true;
+        } else if (nextPlacement.requireOutpostForExternalPrs === undefined) {
+          nextPlacement.requireOutpostForExternalPrs = false;
+        }
+      } else {
+        warnings.push("placement.require_outpost_for_external_prs must be a boolean.");
+      }
+    }
+    if (Object.keys(rawRepoPlacement).length > 0) {
+      base.repoPlacement = rawRepoPlacement;
+    }
+    if (Object.keys(nextPlacement).length > 0) {
+      base.placement = nextPlacement;
+    }
   }
 
   warnForbiddenRepoAuthorityKeys(asMapping(root.landing), "landing", warnings);
@@ -264,6 +394,9 @@ export function parseFactoryPolicy(
   if (intake) {
     if (!local?.linearTeam && typeof intake.linear_team === "string" && intake.linear_team.trim()) {
       base.intake.linearTeam = intake.linear_team.trim();
+    }
+    if (!base.intake.linearProject && typeof intake.linear_project === "string" && intake.linear_project.trim()) {
+      base.intake.linearProject = intake.linear_project.trim();
     }
     if (typeof intake.label === "string" && intake.label.trim()) {
       base.intake.label = intake.label.trim();
@@ -525,7 +658,7 @@ function parseWorkflowSteps(rawValue: YamlValue | undefined): FactoryWorkflowSte
       kind,
       label,
       ...(badge ? { badge } : {}),
-      gate: kind === "open_pr" ? (rawGate === "auto" ? "auto" : "ask") : (rawGate === "pause" ? "pause" : "auto"),
+      gate: kind === "open_pr" ? (rawGate ?? "ask") : (kind === "land_local" ? "ask" : rawGate === "pause" ? "pause" : "auto"),
       enabled: typeof table.enabled === "boolean" ? table.enabled : true,
       ...(table.when === "logic" || table.when === "always" ? { when: table.when } : {}),
       ...(typeof table.text === "string" ? { text: table.text.slice(0, MAX_FACTORY_PROMPT_TEXT_LENGTH) } : {}),
@@ -648,6 +781,120 @@ function parseMode(value: YamlValue | undefined, warnings: string[]): FactoryAut
   if (value === "off" || value === "observe" || value === "semi_auto" || value === "enforce") return value;
   warnings.push('autopilot.mode must be "off", "observe", "semi_auto", or "enforce"; using default.');
   return undefined;
+}
+
+function parseRepoStageWipCaps(
+  raw: YamlMapping,
+  warnings: string[],
+): Partial<FactoryDeliveryLoopStageWipCaps> {
+  const result: Partial<FactoryDeliveryLoopStageWipCaps> = {};
+  const stageFields = [
+    ["implement", "implement"],
+    ["fix", "fix"],
+    ["review", "review"],
+    ["preflight", "preflight"],
+  ] as const;
+  for (const [yamlKey, field] of stageFields) {
+    const val = raw[yamlKey];
+    if (val === undefined) continue;
+    if (typeof val === "number" && Number.isInteger(val) && val >= 1 && val <= MAX_FACTORY_STAGE_WIP_CAP) {
+      result[field] = val;
+    } else {
+      warnings.push(`autopilot.max_concurrent_by_state.${yamlKey} must be an integer between 1 and ${MAX_FACTORY_STAGE_WIP_CAP}.`);
+    }
+  }
+  if (raw.reserved_review_slots !== undefined) {
+    const val = raw.reserved_review_slots;
+    if (typeof val === "number" && Number.isInteger(val) && val >= 0 && val <= MAX_FACTORY_STAGE_WIP_CAP) {
+      result.reservedReviewSlots = val;
+    } else {
+      warnings.push(`autopilot.max_concurrent_by_state.reserved_review_slots must be an integer between 0 and ${MAX_FACTORY_STAGE_WIP_CAP}.`);
+    }
+  }
+  if (raw.max_total_concurrent !== undefined) {
+    const val = raw.max_total_concurrent;
+    if (typeof val === "number" && Number.isInteger(val) && val >= 1 && val <= MAX_FACTORY_STAGE_WIP_CAP) {
+      result.maxTotalConcurrent = val;
+    } else {
+      warnings.push(`autopilot.max_concurrent_by_state.max_total_concurrent must be an integer between 1 and ${MAX_FACTORY_STAGE_WIP_CAP}.`);
+    }
+  }
+  return result;
+}
+
+function mergeStageWipCapsWithCeiling(
+  repo: Partial<FactoryDeliveryLoopStageWipCaps> | undefined,
+  local: Partial<FactoryDeliveryLoopStageWipCaps> | undefined,
+  totalRunsCeiling: number,
+  warnings?: string[],
+): FactoryDeliveryLoopStageWipCaps {
+  const clampStage = (
+    field: "implement" | "fix" | "review" | "preflight",
+    defaultValue: number,
+  ): number => {
+    const localCap = local?.[field];
+    const repoCap = repo?.[field];
+    const ceiling = Math.min(localCap ?? MAX_FACTORY_STAGE_WIP_CAP, totalRunsCeiling);
+    if (repoCap !== undefined) {
+      if (repoCap > ceiling) {
+        warnings?.push(
+          `autopilot.max_concurrent_by_state.${field} (${repoCap}) in ${FACTORY_POLICY_PATH} exceeds profile-local ceiling (${ceiling}); clamping.`,
+        );
+        return Math.max(1, ceiling);
+      }
+      return Math.max(1, repoCap);
+    }
+    if (localCap !== undefined) {
+      return Math.max(1, Math.min(localCap, totalRunsCeiling));
+    }
+    return Math.max(1, Math.min(defaultValue, totalRunsCeiling));
+  };
+
+  const implement = clampStage("implement", DEFAULT_FACTORY_STAGE_WIP_CAPS.implement);
+  const fix = clampStage("fix", DEFAULT_FACTORY_STAGE_WIP_CAPS.fix);
+  const review = clampStage("review", DEFAULT_FACTORY_STAGE_WIP_CAPS.review);
+  const preflight = clampStage("preflight", DEFAULT_FACTORY_STAGE_WIP_CAPS.preflight);
+
+  const localTotal = local?.maxTotalConcurrent;
+  const effectiveTotalCeiling = localTotal !== undefined
+    ? Math.min(localTotal, totalRunsCeiling)
+    : totalRunsCeiling;
+  let maxTotalConcurrent = effectiveTotalCeiling;
+  if (repo?.maxTotalConcurrent !== undefined) {
+    if (repo.maxTotalConcurrent > effectiveTotalCeiling) {
+      warnings?.push(
+        `autopilot.max_concurrent_by_state.max_total_concurrent (${repo.maxTotalConcurrent}) in ${FACTORY_POLICY_PATH} exceeds profile-local ceiling (${effectiveTotalCeiling}); clamping.`,
+      );
+      maxTotalConcurrent = effectiveTotalCeiling;
+    } else {
+      maxTotalConcurrent = Math.max(1, repo.maxTotalConcurrent);
+    }
+  }
+
+  const maxReservable = Math.min(review, maxTotalConcurrent);
+  let reservedReviewSlots: number;
+  if (local?.reservedReviewSlots !== undefined && repo?.reservedReviewSlots !== undefined) {
+    // Profile-local reserved review floor cannot be weakened by repo; also cannot exceed maxReservable.
+    reservedReviewSlots = Math.min(
+      maxReservable,
+      Math.max(local.reservedReviewSlots, repo.reservedReviewSlots),
+    );
+  } else if (local?.reservedReviewSlots !== undefined) {
+    reservedReviewSlots = Math.min(maxReservable, local.reservedReviewSlots);
+  } else if (repo?.reservedReviewSlots !== undefined) {
+    reservedReviewSlots = Math.min(maxReservable, repo.reservedReviewSlots);
+  } else {
+    reservedReviewSlots = Math.min(maxReservable, DEFAULT_FACTORY_STAGE_WIP_CAPS.reservedReviewSlots);
+  }
+
+  return {
+    implement,
+    fix,
+    review,
+    preflight,
+    reservedReviewSlots,
+    maxTotalConcurrent,
+  };
 }
 
 function asMapping(value: YamlValue | undefined): YamlMapping | undefined {

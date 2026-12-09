@@ -49,6 +49,7 @@ import { clickApplicationMenuItem } from "./fixtures/application-menu";
 import { launchElectronApp } from "./fixtures/electron-app";
 import {
   factoryBranch, factoryReviewId, factoryWorktreePath, fillFactoryBranch, openFactoryBoard, seedFactoryBoard,
+  describeFakeLinearMcp, seedFakeLinearMcp,
 } from "./fixtures/factory-board";
 import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
 import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
@@ -667,15 +668,43 @@ registerSharedAudit({
 
 registerSharedAudit({
   key: "factory",
-  title: "populated Factory board and evidence drawer have no violations",
+  title: "populated Factory board, Linear project search, and evidence drawer have no violations",
   launch: (appearance) => launchAuditApp({
     ...appearance,
     env: NO_FORGE_ACCESS,
-    preLaunchHook: async (homeRoot) => { await seedFactoryBoard(homeRoot); },
+    preLaunchHook: async (homeRoot) => {
+      await seedFactoryBoard(homeRoot);
+      await seedFakeLinearMcp(homeRoot);
+    },
   }),
   exercise: async (app, scan) => {
     const factory = await openFactoryBoard(app);
     await factory.emulateMedia({ reducedMotion: "reduce" });
+    const views = factory.getByTestId("factory-views");
+    await views.getByRole("tab", { name: /^Backlog/ }).click();
+    // The seeded loop watches the whole AST team. Its 32 active projects come
+    // from the fake Linear MCP server, past the threshold that swaps the
+    // project Select for the search popover.
+    const chooseProject = factory.locator(".factory-loop-card__scope-note")
+      .getByRole("button", { name: "Choose project", exact: true });
+    await expect(chooseProject).toBeVisible({ timeout: 20_000 }).catch(async (error: unknown) => {
+      throw new Error(`${String(error)}\n${await describeFakeLinearMcp(app.homeRoot, factory)}`);
+    });
+    await chooseProject.click();
+    const projectPicker = factory.getByRole("dialog", { name: "Linear project", exact: true });
+    const projectSearch = projectPicker.getByRole("combobox", { name: "Find a Linear project", exact: true });
+    await expect(projectSearch).toBeFocused();
+    await expect(projectPicker.getByRole("option", { name: /^Aster\b/ }))
+      .toHaveAccessibleDescription("Matches this repository");
+    await expect(projectPicker.getByRole("option", { name: /Retired Portal/ })).toHaveCount(0);
+    await scan(factory, "Factory Linear project search");
+    await projectSearch.fill("zzz");
+    await expect(projectPicker.getByRole("status")).toHaveText("No projects match “zzz”.");
+    await scan(factory, "Factory Linear project search with no match");
+    await factory.keyboard.press("Escape");
+    await expect(projectPicker).toBeHidden();
+    await expect(factory.getByRole("combobox", { name: "Linear project", exact: true })).toBeFocused();
+    await views.getByRole("tab", { name: /^Board/ }).click();
     await factory.getByText("Read a local branch", { exact: true }).click();
     await factory.getByRole("combobox", { name: "Tracking record", exact: true }).click();
     await factory.getByRole("option", { name: "GitHub pull request", exact: true }).click();
@@ -889,11 +918,13 @@ registerSharedAudit({
     }, HANDOFF_AUDIT_PEER));
     await app.window.reload();
     await app.window.emulateMedia({ reducedMotion: "reduce" });
-    const smokeThread = app.window.getByRole("button", { name: /Replay smoke thread/i }).first();
-    await expect(smokeThread).toBeVisible();
+    const threadId = "thread-smoke";
+    const smokeThread = app.window.locator(`.sidebar .thread-row-shell[data-thread-key="codex:${threadId}"]`);
+    const openSmokeThread = smokeThread.getByRole("button", { name: "Replay smoke thread", exact: true });
+    await expect(openSmokeThread).toBeVisible();
 
     await test.step("send dialog setup", async () => {
-      await smokeThread.click({ button: "right" });
+      await openSmokeThread.click({ button: "right" });
       await app.window.getByRole("menuitem", { name: "Send to Another Machine…", exact: true }).click();
       const dialog = app.window.getByRole("dialog", { name: "Send to Another Machine" });
       await expect(dialog).toBeVisible();
@@ -929,7 +960,7 @@ registerSharedAudit({
       try {
         await new SqliteOverlayStore(stateDb).setThreadLock({
           backend: "codex",
-          threadId: "thread-smoke",
+          threadId,
           lock: {
             note: "Moved to Studio Mac. Continue in “Replay smoke thread” there.",
             lockedAt: Date.now(),
@@ -946,9 +977,10 @@ registerSharedAudit({
       }
       // The renderer does not re-poll after a direct database write.
       await app.window.reload();
-      await app.window.getByRole("button", { name: /Replay smoke thread/i }).first().click();
-      await expect(app.window.getByRole("heading", { name: "Moved to Studio Mac" })).toBeVisible();
-      await expect(app.window.getByRole("img", { name: "Moved to Studio Mac" }).first()).toBeVisible();
+      // The moved glyph owns this hit and the row forwards it to thread selection.
+      await smokeThread.getByRole("img", { name: "Moved to Studio Mac", exact: true }).click();
+      const lockCard = app.window.getByRole("region", { name: "Moved to Studio Mac", exact: true });
+      await expect(lockCard.getByRole("heading", { name: "Moved to Studio Mac", exact: true })).toBeVisible();
       await settleSidebarPointer(app.window);
       await scan(app.window, "moved-thread lock card");
     });
@@ -1399,6 +1431,41 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await expect(settingsNav).toBeVisible();
           await runAxe(app.window, "settings overlay");
 
+          await settingsNav
+            .getByRole("button", { name: /Exit Settings/i })
+            .click();
+          await expect(settingsNav).toBeHidden();
+          await expect(smokeThread).toBeVisible();
+        });
+
+        // Settings search swaps the section list for a listbox of results
+        // and outlines the setting a result opens. Both are scanned: the
+        // results with the active option painted, then the pane with the
+        // revealed field's outline still on it.
+        await test.step("settings → search", async () => {
+          await app.window.getByRole("button", { name: "Open settings" }).click();
+          const settingsNav = app.window.getByRole("navigation", {
+            name: "Settings sections",
+          });
+          await expect(settingsNav).toBeVisible();
+          const search = settingsNav.getByRole("combobox", { name: "Search settings" });
+          await search.fill("confirm quit");
+          await search.press("ArrowDown");
+          await expect(
+            settingsNav.getByRole("listbox", { name: "Settings search results" }),
+          ).toBeVisible();
+          await runAxe(app.window, "settings → search results");
+
+          // Back to the best match, which the query names exactly.
+          await search.press("ArrowUp");
+          await search.press("Enter");
+          const control = app.window.getByRole("switch", {
+            name: "Confirm quit when threads or terminals are active",
+          });
+          await expect(control).toBeFocused();
+          await runAxe(app.window, "settings → search reveal");
+
+          await search.fill("");
           await settingsNav
             .getByRole("button", { name: /Exit Settings/i })
             .click();

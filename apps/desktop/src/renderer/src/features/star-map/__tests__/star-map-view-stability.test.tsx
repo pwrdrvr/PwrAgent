@@ -258,11 +258,11 @@ async function settleFlight() {
 async function flyToThread(query: string) {
   fireEvent.keyDown(window, { key: "k", metaKey: true });
   const palette = await screen.findByRole("dialog", { name: "Fly to thread" });
-  fireEvent.change(screen.getByRole("textbox", { name: "Fly to thread" }), {
+  fireEvent.change(screen.getByRole("combobox", { name: "Fly to thread" }), {
     target: { value: query },
   });
   fireEvent.click(
-    await within(palette).findByRole("button", {
+    await within(palette).findByRole("row", {
       name: new RegExp(`Thread ${query}`),
     }),
   );

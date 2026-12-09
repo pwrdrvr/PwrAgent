@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
+import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
+import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
   beginNativeDragInteraction,
   endNativeDragInteraction,
@@ -22,6 +24,9 @@ import { HOVER_TRANSITION_GRACE_MS } from "../../../lib/useHoverTransitionGrace"
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { OperatorWaitsContext } from "../../operator-requests/useOperatorRequests";
+import { ThreadTodoRevealContext } from "../../thread-todos/thread-todo-reveal";
+import { ThreadTodoCountsContext } from "../../thread-todos/useThreadTodos";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 
 /** Thread rows read by the archive-group count: the walk over the whole list. */
@@ -122,6 +127,7 @@ type SidebarParams = {
   onMarkThreadsSeen?: (threads: NavigationThreadSummary[]) => Promise<void>;
   onSetThreadPin?: (thread: NavigationThreadSummary, pinned: boolean) => Promise<void>;
   onRevealPath?: (path: string, label: string) => void;
+  onRequestComposerFocus?: (origin: HTMLElement) => void;
   onSelectThread?: (thread: NavigationThreadSummary) => void;
   onOpenThreadTerminal?: (threadKey: string, cwd?: string, remote?: unknown) => void;
   applications?: DesktopApplicationsSnapshot;
@@ -157,6 +163,7 @@ function sidebarElement(params: SidebarParams) {
       onMarkThreadsSeen={params.onMarkThreadsSeen}
       onOpenLaunchpad={async () => undefined}
       onRevealPath={params.onRevealPath}
+      onRequestComposerFocus={params.onRequestComposerFocus}
       onSelectThread={params.onSelectThread ?? (() => undefined)}
       onOpenThreadTerminal={params.onOpenThreadTerminal}
       onSetThreadPin={params.onSetThreadPin}
@@ -393,6 +400,25 @@ describe("sidebar thread card", () => {
     expect(card()).toHaveTextContent("Thread b");
     fireEvent.focusOut(next, { relatedTarget: document.body });
     expect(card()).toBeNull();
+  });
+
+  it("dismisses the keyboard-opened thread card before Escape hands off row focus", () => {
+    const onRequestComposerFocus = vi.fn();
+    renderSidebar({ threads: [thread("a")], selectedItemKey: "codex:a", onRequestComposerFocus });
+    const open = screen.getByRole("button", { name: "Thread a" });
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    act(() => open.focus());
+    expect(card()).toHaveTextContent("Thread a");
+
+    fireEvent.keyDown(open, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(card()).toBeNull();
+    expect(open).toHaveFocus();
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(open, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(open);
   });
 
   // Oracle: the card is enterable. From a row, the pointer may cross the
@@ -1013,7 +1039,7 @@ describe("sidebar thread card", () => {
     expect(shown).toHaveTextContent("peer");
     expect(within(shown).queryByRole("button", { name: /Open in|Show in Finder|Choose an app/, hidden: true })).toBeNull();
     expect(within(shown).queryByRole("button", { name: /Archive/, hidden: true })).toBeNull();
-    expect(within(shown).getByRole("button", { name: "Copy branch name docs/rewrite", hidden: true })).toBeInTheDocument();
+    expect(within(shown).getByRole("button", { name: /^docs\/rewrite, \w+\. Copy branch name$/, hidden: true })).toBeInTheDocument();
     fireEvent.click(within(shown).getByRole("button", { name: "Open terminal on lab-mini", hidden: true }));
     const federationTarget = { scope: "remote", instanceId: "lab" };
     expect(openApplication).toHaveBeenCalledWith({
@@ -1059,7 +1085,7 @@ describe("sidebar thread card", () => {
     // This machine's apps and file manager cannot open a peer's folder, and
     // this peer withholds its terminal and turn_control (Archive).
     expect(iconRow(shown).map((button) => button.getAttribute("aria-label"))).toEqual(["More thread actions"]);
-    expect(within(shown).getByRole("button", { name: "Copy branch name docs/rewrite", hidden: true })).toBeInTheDocument();
+    expect(within(shown).getByRole("button", { name: /^docs\/rewrite, \w+\. Copy branch name$/, hidden: true })).toBeInTheDocument();
     cleanup();
 
     renderSidebar({
@@ -1086,7 +1112,7 @@ describe("sidebar thread card", () => {
     (window as { pwragent?: unknown }).pwragent = { copyText: copy };
     renderSidebar({ threads: [thread("a", { gitBranch: "fix/table-header" })] });
     const shown = hoverOpen("a");
-    const branch = within(shown).getByRole("button", { name: "Copy branch name fix/table-header", hidden: true });
+    const branch = within(shown).getByRole("button", { name: /^fix\/table-header, \w+\. Copy branch name$/, hidden: true });
     // The glyph is in the row from the start; CSS shows it on hover or focus.
     expect(branch.querySelector(".thread-info-card__copy-hint")).not.toBeNull();
     fireEvent.click(branch);
@@ -1095,6 +1121,346 @@ describe("sidebar thread card", () => {
     expect(branch).toHaveTextContent("Copied");
     act(() => vi.advanceTimersByTime(1200));
     expect(branch).not.toHaveTextContent("Copied");
+  });
+
+  const branchAheadOfMain = {
+    dirtyFiles: 0,
+    dirtyAdditions: 0,
+    dirtyDeletions: 0,
+    untrackedFiles: 0,
+    unpushedCommits: 2,
+    baseBranch: "main",
+    baseCommit: "1".repeat(40),
+    baseTipCommit: "2".repeat(40),
+    baseAheadCommitCount: 2,
+    baseBehindCommitCount: 1,
+    isBehindBase: true,
+    baseDiffFiles: 8,
+    baseDiffAdditions: 1_204,
+    baseDiffDeletions: 37,
+  };
+
+  it("shows a committed branch's line counts before any PR exists", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const shown = hoverOpen("a");
+    const facts = [...shown.querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 1 behind · 2 not pushed+1,204 −37");
+    // Everything is committed: no uncommitted row.
+    expect(shown).not.toHaveTextContent("Uncommitted changes");
+  });
+
+  it("keeps uncommitted changes on their own row beside the branch's committed lines", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "feat/federated-factory",
+        gitWorkingState: { ...branchAheadOfMain, dirtyFiles: 1, dirtyAdditions: 5, dirtyDeletions: 1 },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 1 behind · 2 not pushed+1,204 −37");
+    expect(facts).toContain("Uncommitted: 1 file+5 −1");
+  });
+
+  it("names a fork parent the branch is behind, and a branch of only binary changes", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "feat/federated-factory",
+        gitWorkingState: {
+          ...branchAheadOfMain,
+          baseBehindCommitCount: 0,
+          isBehindBase: false,
+          upstreamBranch: "upstream/main",
+          upstreamBehindCommitCount: 4,
+          baseDiffFiles: 2,
+          baseDiffAdditions: 0,
+          baseDiffDeletions: 0,
+        },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 4 behind upstream/main · 2 not pushed+0 −0");
+  });
+
+  it.each([
+    [
+      "commits on no remote with no base drift",
+      { unpushedCommits: 1 },
+      "fix/factory-icons",
+      "1 not pushed",
+    ],
+    [
+      "unpublished work on a detached HEAD",
+      { unpushedCommits: 1, baseBranch: "main", baseAheadCommitCount: 11 },
+      "HEAD",
+      "11 ahead of main · 1 unpublished on a detached HEAD",
+    ],
+    [
+      "only new files, which change no line count",
+      { dirtyFiles: 2, untrackedFiles: 2 },
+      "fix/factory-icons",
+      "Uncommitted: 2 files (2 new)",
+    ],
+  ])("says what the row's Git chips say: %s", (_name, git, branch, fact) => {
+    renderSidebar({
+      threads: [thread("a", {
+        observedGitBranch: branch,
+        gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0, ...git },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((row) => row.textContent);
+    expect(facts).toContain(fact);
+  });
+
+  it("opens no tooltip beside the card from the unpushed and uncommitted chips", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "fix/factory-icons",
+        gitWorkingState: { dirtyFiles: 1, dirtyAdditions: 336, dirtyDeletions: 8, untrackedFiles: 0, unpushedCommits: 1 },
+      })],
+    });
+    for (const name of ["1 commit not pushed to a remote", "Uncommitted changes: 1 file, +336, -8"]) {
+      const chip = within(row("a")).getByRole("img", { name });
+      move(document.querySelector(".sidebar")!, chip);
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+      expect(document.querySelector(".viewport-tooltip")).toBeNull();
+      fireEvent.mouseLeave(chip);
+    }
+    expect(card()).toHaveTextContent("1 not pushed");
+    expect(card()).toHaveTextContent("Uncommitted: 1 file");
+  });
+
+  it("shows the branch tooltip for keyboard focus, which closes the row's card", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    const matches = HTMLElement.prototype.matches;
+    vi.spyOn(HTMLElement.prototype, "matches").mockImplementation(function (this: HTMLElement, selector: string) {
+      return selector === ":focus-visible" ? this === chip : matches.call(this, selector);
+    });
+    fireEvent.focus(chip);
+    const tooltip = document.querySelector(".viewport-tooltip");
+    expect(tooltip).toHaveTextContent("Behind base: 1 commit");
+    expect(tooltip).toHaveTextContent("Changes: +1,204 -37 in 8 files");
+  });
+
+  it("closes the Copied confirmation with its timer while the pointer rests on the chip", async () => {
+    (window as { pwragent?: unknown }).pwragent = { copyText: vi.fn(async () => undefined) };
+    renderSidebar({ threads: [thread("a", { gitBranch: "feat/federated-factory" })] });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    fireEvent.mouseEnter(chip);
+    fireEvent.click(chip);
+    await act(async () => undefined);
+    expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("Copied");
+    act(() => vi.advanceTimersByTime(1200));
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
+  it("opens the row's card, and no branch tooltip beside it, from the branch chip", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    move(document.querySelector(".sidebar")!, chip);
+    act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+    expect(card()).toHaveTextContent("2 ahead of main · 1 behind");
+    fireEvent.mouseEnter(chip);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+    fireEvent.focus(chip);
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
+  it("draws a worktree folder with the row chip's glyph and copies its path", async () => {
+    const copy = vi.fn(async () => undefined);
+    (window as { pwragent?: unknown }).pwragent = { copyText: copy };
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "fix/table-header",
+        linkedDirectories: [{
+          id: "d",
+          label: "PwrAgnt",
+          path: "/src/PwrAgnt",
+          worktreePath: "/wt/mxesqele/PwrAgnt",
+          kind: "worktree",
+        }],
+      })],
+    });
+    const shown = hoverOpen("a");
+    const chipGlyph = within(row("a")).getByRole("button", { name: "Copy path for worktree PwrAgnt" })
+      .querySelector("svg")!.innerHTML;
+    const folder = within(shown).getByRole("button", { name: "PwrAgnt, 1 folder. Copy worktree path /wt/mxesqele/PwrAgnt", hidden: true });
+    expect(folder.querySelector("svg")!.innerHTML).toBe(chipGlyph);
+    // The branch row keeps the branch glyph, as the row's branch chip does.
+    const branch = within(shown).getByRole("button", { name: /^fix\/table-header, \w+\. Copy branch name$/, hidden: true });
+    expect(branch.querySelector("svg")!.innerHTML).not.toBe(chipGlyph);
+    expect(folder.querySelector(".thread-info-card__copy-hint")).not.toBeNull();
+    fireEvent.click(folder);
+    await act(async () => undefined);
+    expect(copy).toHaveBeenCalledWith("/wt/mxesqele/PwrAgnt");
+    expect(folder).toHaveTextContent("Copied");
+    expect(branch).not.toHaveTextContent("Copied");
+    act(() => vi.advanceTimersByTime(1200));
+    expect(folder).toHaveTextContent("1 folder");
+  });
+
+  it("opens the row's card, and no path tooltip beside it, from a folder chip", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        linkedDirectories: [{ id: "d", label: "PwrAgnt", path: "/src/PwrAgnt", worktreePath: "/wt/PwrAgnt", kind: "worktree" }],
+      })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy path for worktree PwrAgnt" });
+    move(document.querySelector(".sidebar")!, chip);
+    fireEvent.mouseEnter(chip);
+    act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+    expect(card()).toHaveTextContent("PwrAgnt");
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
+  describe("marking the card row a pointed-at chip answers for", () => {
+    const git = {
+      dirtyFiles: 1, dirtyAdditions: 3, dirtyDeletions: 1, untrackedFiles: 0, unpushedCommits: 1,
+      baseBranch: "main", baseAheadCommitCount: 1, baseBehindCommitCount: 0,
+    };
+    const marked = (): string[] => [...card()!.querySelectorAll<HTMLElement>(".thread-info-card__fact--pointed")]
+      .map((row) => row.dataset.fact ?? "");
+    const pulse = (): string | undefined => [...card()!.querySelectorAll(".thread-info-card__fact--pointed")]
+      .flatMap((row) => [...row.classList])
+      .find((name) => /--pointed-(odd|even)$/.test(name));
+
+    it("marks the row each chip is about as the pointer moves across them, and none on the row itself", () => {
+      renderSidebar({
+        threads: [thread("a", {
+          gitBranch: "fix/factory-icons",
+          gitWorkingState: git,
+          linkedDirectories: [{ id: "d", label: "PwrAgnt", path: "/src/PwrAgnt", worktreePath: "/wt/PwrAgnt", kind: "worktree" }],
+        })],
+      });
+      const chips = within(row("a"));
+      const branch = chips.getByRole("button", { name: "Copy branch fix/factory-icons" });
+      move(document.querySelector(".sidebar")!, branch);
+      act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+      expect(marked()).toEqual(["branch"]);
+      const firstPulse = pulse();
+
+      const unpushed = chips.getByRole("img", { name: "1 commit not pushed to a remote" });
+      move(branch, unpushed);
+      expect(marked()).toEqual(["base"]);
+      expect(pulse()).not.toBe(firstPulse);
+
+      move(unpushed, chips.getByRole("img", { name: /^Uncommitted changes/ }));
+      expect(marked()).toEqual(["dirty"]);
+      move(chips.getByRole("img", { name: /^Uncommitted changes/ }), chips.getByRole("button", { name: "Copy path for worktree PwrAgnt" }));
+      expect(marked()).toEqual(["folder"]);
+
+      move(chips.getByRole("button", { name: "Copy path for worktree PwrAgnt" }), rowTitle("a"));
+      expect(marked()).toEqual([]);
+    });
+
+    it("marks nothing in one row's card for another row's chip", () => {
+      renderSidebar({
+        threads: [
+          thread("a", { gitBranch: "fix/a" }),
+          thread("b", { gitBranch: "fix/b" }),
+        ],
+      });
+      hoverOpen("a");
+      move(rowTitle("a"), within(row("b")).getByRole("button", { name: "Copy branch fix/b" }));
+      expect(card()).toHaveTextContent("fix/a");
+      expect(marked()).toEqual([]);
+    });
+
+    it("forgets the mark once the card closes", () => {
+      renderSidebar({ threads: [thread("a", { gitBranch: "fix/a" })] });
+      const branch = within(row("a")).getByRole("button", { name: "Copy branch fix/a" });
+      move(document.querySelector(".sidebar")!, branch);
+      act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+      expect(marked()).toEqual(["branch"]);
+      move(branch, document.body);
+      act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS));
+      expect(card()).toBeNull();
+      // Keyboard focus opens it again, with no pointer on any chip.
+      const open = row("a").querySelector<HTMLElement>(".thread-row__open")!;
+      fireEvent.keyDown(open, { key: "ArrowDown" });
+      fireEvent.focusIn(open);
+      expect(card()).toHaveTextContent("Thread a");
+      act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+      expect(marked()).toEqual([]);
+    });
+  });
+
+  describe("the to-dos fact row", () => {
+    const todoKey = threadTodoThreadKey({ backend: "codex", threadId: "a" });
+    const todoCard = (title: string, createdAt: number): ThreadTodo => ({
+      id: title,
+      backend: "codex",
+      threadId: "a",
+      kind: "reminder",
+      status: "open",
+      title,
+      createdAt,
+      updatedAt: createdAt,
+    }) as ThreadTodo;
+    const todos = [
+      todoCard("Build PWR-286: Bubble child & subagent approvals into parent transcript", 1),
+      todoCard("Second", 2),
+    ];
+
+    function renderWithTodos(reveal = vi.fn()) {
+      render(
+        <ThreadTodoCountsContext.Provider value={new Map([[todoKey, todos]])}>
+          <OperatorWaitsContext.Provider
+            value={{ waitsByThreadKey: new Map(), seenKeys: new Set([operatorTodoItemKey("Second")]) }}
+          >
+            <ThreadTodoRevealContext.Provider value={reveal}>
+              {sidebarElement({ threads: [thread("a")] })}
+            </ThreadTodoRevealContext.Provider>
+          </OperatorWaitsContext.Provider>
+        </ThreadTodoCountsContext.Provider>,
+      );
+      return reveal;
+    }
+
+    it("leads with the first card and counts what the row's chip counts", () => {
+      renderWithTodos();
+      const shown = hoverOpen("a");
+      const row = within(shown).getByRole("button", {
+        name: "Build PWR-286: Bubble child & subagent approvals into parent transcript, 2 to-dos. Show to-dos, 1 unread",
+        hidden: true,
+      });
+      expect(row).toHaveTextContent("Build PWR-286: Bubble child & subagent approvals into parent transcript");
+      expect(row).toHaveTextContent("2 to-dos");
+      expect(row.querySelector(".thread-info-card__fact-meta--unread")).not.toBeNull();
+    });
+
+    it("opens the thread's cards and closes, as the chip does", () => {
+      const reveal = renderWithTodos();
+      const shown = hoverOpen("a");
+      fireEvent.click(within(shown).getByRole("button", { name: /\. Show to-dos/, hidden: true }));
+      expect(reveal).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }));
+      expect(card()).toBeNull();
+    });
+
+    it("opens no tooltip beside the card from the to-dos chip, but keeps it for keyboard focus", () => {
+      renderWithTodos();
+      const chip = within(row("a")).getByRole("button", { name: "2 open to-dos, 1 unread" });
+      move(document.querySelector(".sidebar")!, chip);
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+      expect(card()).toHaveTextContent("2 to-dos");
+      expect(document.querySelector(".viewport-tooltip")).toBeNull();
+
+      const matches = HTMLElement.prototype.matches;
+      vi.spyOn(HTMLElement.prototype, "matches").mockImplementation(function (this: HTMLElement, selector: string) {
+        return selector === ":focus-visible" ? this === chip : matches.call(this, selector);
+      });
+      fireEvent.focus(chip);
+      expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("2 open to-dos, 1 unread");
+    });
   });
 
   describe("the PR fact row", () => {
@@ -1108,7 +1474,7 @@ describe("sidebar thread card", () => {
       showRects();
       renderSidebar({ threads: [thread("a", { prs: [pr(7)] })] });
       const shown = hoverOpen("a");
-      const fact = within(shown).getByRole("button", { name: "Open pull request #7", hidden: true });
+      const fact = within(shown).getByRole("button", { name: /\. Open pull request #7$/, hidden: true });
       expect(fact).toHaveTextContent("#7 · ");
       fireEvent.click(fact);
       expect(document.activeElement).toBe(row("a").querySelector("[data-pr-chip]"));
@@ -1119,7 +1485,7 @@ describe("sidebar thread card", () => {
       const open = vi.spyOn(window, "open").mockImplementation(() => null);
       renderSidebar({ threads: [thread("a", { prs: [pr(7), pr(8), pr(9)] })] });
       const shown = hoverOpen("a");
-      const fact = within(shown).getByRole("button", { name: /^Show 3 pull requests, #\d+ leading$/, hidden: true });
+      const fact = within(shown).getByRole("button", { name: /\. Show 3 pull requests, #\d+ leading$/, hidden: true });
       expect(fact.textContent).toMatch(/#\d+ \+2/);
       expect(fact).not.toHaveTextContent("more");
       fireEvent.click(fact);
@@ -1132,7 +1498,7 @@ describe("sidebar thread card", () => {
     it("opens the lead PR where the row's density hides its rollup", () => {
       const open = vi.spyOn(window, "open").mockImplementation(() => null);
       renderSidebar({ threads: [thread("a", { prs: [pr(7), pr(8)] })] });
-      fireEvent.click(within(hoverOpen("a")).getByRole("button", { name: /^Show 2 pull requests/, hidden: true }));
+      fireEvent.click(within(hoverOpen("a")).getByRole("button", { name: /\. Show 2 pull requests/, hidden: true }));
       expect(open).toHaveBeenCalledWith(expect.stringMatching(/\/pull\/[78]$/), "_blank", "noopener,noreferrer");
     });
   });
@@ -1448,6 +1814,440 @@ describe("sidebar hover cards, modeled", () => {
       // docs/property-model-oracle-testing.md). Raise this locally to
       // search wider; 2000 runs passed when the cases above were pinned.
       numRuns: 5,
+    });
+  });
+});
+
+/*
+ * The `+N PRs` list is one of the sidebar's cards. Oracle: wherever the
+ * pointer rests, exactly the card that place asks for is up, and at no
+ * step do two of the sidebar's cards show together. The list's own row card
+ * (a PR chip in the list) is the list's, beside it, and counts with it.
+ *
+ * Found on the pre-fix code: from a thread's row onto its `+N PRs` chip, the
+ * list opened over the row while the thread's card stayed beside the sidebar.
+ */
+describe("sidebar hover cards with a PR list, modeled", () => {
+  type Spot =
+    | { kind: "outside" }
+    | { kind: "row"; id: "a" | "b" }
+    | { kind: "chip" }
+    | { kind: "more" }
+    | { kind: "list" }
+    | { kind: "listRow" };
+  type Step =
+    | { kind: "go"; to: Spot }
+    | { kind: "click" }
+    | { kind: "wait"; ms: number }
+    | { kind: "settle" }
+    // Dismissals and layout under the pointer: Escape, a press outside the
+    // sidebar, and a scroll of the sidebar.
+    | { kind: "escape" }
+    | { kind: "press" }
+    | { kind: "scroll" };
+
+  const LIST_PRS = [100, 101, 102];
+  const CHIP_PR = 200;
+  const SETTLE_MS = 2_000;
+
+  const spot: fc.Arbitrary<Spot> = fc.oneof(
+    { weight: 1, arbitrary: fc.constant({ kind: "outside" as const }) },
+    { weight: 3, arbitrary: fc.constantFrom("a" as const, "b" as const).map((id) => ({ kind: "row" as const, id })) },
+    { weight: 2, arbitrary: fc.constant({ kind: "chip" as const }) },
+    { weight: 3, arbitrary: fc.constant({ kind: "more" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "list" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "listRow" as const }) },
+  );
+  const step: fc.Arbitrary<Step> = fc.oneof(
+    { weight: 4, arbitrary: spot.map((to) => ({ kind: "go" as const, to })) },
+    {
+      weight: 3,
+      arbitrary: fc.constantFrom(40, 100, 160, 260, 400, 700).map((ms) => ({ kind: "wait" as const, ms })),
+    },
+    { weight: 1, arbitrary: fc.constant({ kind: "click" as const }) },
+    { weight: 1, arbitrary: fc.constant({ kind: "settle" as const }) },
+    { weight: 1, arbitrary: fc.constantFrom("escape" as const, "press" as const, "scroll" as const).map((kind) => ({ kind })) },
+  );
+  const steps = fc.array(step, { minLength: 1, maxLength: 16, size: "max" });
+
+  /** Every sidebar spot the model rests on lies under this point; outside is clear of them all. */
+  const OVER = { clientX: 100, clientY: 140 };
+  const CLEAR = { clientX: 900, clientY: 800 };
+
+  /** A frame at a time, each in its own `act`, as a browser runs timers. */
+  function advance(ms: number): void {
+    for (let left = ms; left > 0; left -= 16) {
+      act(() => vi.advanceTimersByTime(Math.min(16, left)));
+    }
+  }
+
+  function list(): HTMLElement | null {
+    return document.querySelector<HTMLElement>(".pr-rollup-popover");
+  }
+
+  function moreChip(): HTMLElement {
+    return row("a").querySelector<HTMLElement>(".thread-row__pr-overflow [data-pr-rollup]")!;
+  }
+
+  /**
+   * Every sidebar layer up now, by what it is about. The list's own row card
+   * (`row N`) is the one a list row names in `aria-describedby`; any other PR
+   * card (`pr N`), the lead chip's for a listed PR included, is a sidebar card.
+   */
+  function layers(): string[] {
+    const shown = [...document.querySelectorAll<HTMLElement>(".pr-status-card")].map((layer) => {
+      if (layer.classList.contains("sidebar-thread-card")) {
+        return `thread ${["a", "b"].find((id) => layer.textContent?.includes(`Thread ${id}`)) ?? "?"}`;
+      }
+      const number = [...LIST_PRS, CHIP_PR].find((value) => layer.textContent?.includes(`#${value}`));
+      const rowCard = layer.id !== "" && Boolean(list()?.querySelector(
+        `.pr-rollup-popover__row[aria-describedby~="${layer.id}"]`,
+      ));
+      return `${rowCard ? "row" : "pr"} ${number ?? "?"}`;
+    });
+    if (list()) shown.push("list");
+    return shown.sort();
+  }
+
+  function replay(plan: Step[]): void {
+    const view = renderSidebar({
+      threads: [
+        thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) }),
+        thread("b", { updatedAt: 9, prs: [pr(CHIP_PR)] }),
+      ],
+    });
+    // Staleness of a pointer's path is read from `performance.now()`; jsdom
+    // stamps events with the fake clock.
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    try {
+      expect(moreChip()).not.toBeNull();
+      let at: Element = document.body;
+      let spotNow: Spot = { kind: "outside" };
+      // The model's clock, for the hover grace a held list gets on leaving.
+      let clock = 0;
+      const tick = (ms: number): void => {
+        advance(ms);
+        clock += ms;
+      };
+      // After Escape or a press, nothing shows until the pointer moves on.
+      let quiet = false;
+      // A scroll moved the chip while the pointer held the list: leaving the
+      // list (and its grace) closes it, pinned or not; back on the chip, it
+      // rejoins the chip.
+      let anchorLost = false;
+      let leftListAt: number | undefined;
+      // Where a pinned list closed under the pointer, the card a refused hover
+      // asked for may or may not show: no hover retries a refused card.
+      let relaxed = false;
+      const inListSpot = (where: Spot): boolean => where.kind === "list" || where.kind === "listRow";
+      // A held list whose chip moved closes once its leave grace ends.
+      const resolveLostAnchor = (): void => {
+        if (!anchorLost || inListSpot(spotNow) || spotNow.kind === "more") return;
+        if (leftListAt === undefined || clock - leftListAt < HOVER_TRANSITION_GRACE_MS) return;
+        anchorLost = false;
+        pinned = false;
+        rowPr = undefined;
+        relaxed = true;
+      };
+      // A click pins the list, a second closes it: closed there, it stays
+      // closed until the pointer comes back to the chip.
+      let pinned = false;
+      let dismissed = false;
+      // The PR whose row card is up: the list orders its rows. A row's card
+      // stays while the pointer is anywhere in the list, so it can cross the
+      // list to reach the card; leaving the list closes it.
+      let rowPr: string | undefined;
+      const elementFor = (to: Spot): Element | null => {
+        if (to.kind === "outside") return document.body;
+        if (to.kind === "row") return rowTitle(to.id);
+        if (to.kind === "chip") return row("b").querySelector("[data-pr-chip]");
+        if (to.kind === "more") return moreChip();
+        if (to.kind === "list") return list();
+        return list()?.querySelector(".pr-rollup-popover__chip .pr-chip__label") ?? null;
+      };
+      const expected = (): string[] => {
+        if (quiet) return [];
+        const inList = spotNow.kind === "listRow" || spotNow.kind === "list";
+        const rowCard = inList && rowPr ? [`row ${rowPr}`] : [];
+        if (pinned) {
+          // A clicked list holds its place wherever the pointer rests.
+          return ["list", ...rowCard];
+        }
+        switch (spotNow.kind) {
+          case "outside": return [];
+          case "row": return [`thread ${spotNow.id}`];
+          case "chip": return [`pr ${CHIP_PR}`];
+          case "more": return dismissed ? [] : ["list"];
+          case "list": case "listRow": return ["list", ...rowCard];
+        }
+      };
+      const check = (label: string): void => {
+        tick(SETTLE_MS);
+        resolveLostAnchor();
+        const want = expected().sort();
+        const now = layers();
+        if (relaxed && now.length === 0) return;
+        expect({ label, layers: now }).toEqual({ label, layers: want });
+      };
+      plan.forEach((next, index) => {
+        resolveLostAnchor();
+        if (next.kind === "wait") {
+          tick(next.ms);
+        } else if (next.kind === "settle") {
+          check(`settle at step ${index}`);
+        } else if (next.kind === "click") {
+          // Only the `+N PRs` chip is clicked: a click elsewhere opens a thread or a PR.
+          if (spotNow.kind !== "more" || quiet) return;
+          fireEvent.click(moreChip());
+          pinned = !pinned;
+          dismissed = !pinned;
+        } else if (next.kind === "escape" || next.kind === "press") {
+          // A press lands only outside: anywhere else it opens a thread or a PR.
+          if (next.kind === "press" && spotNow.kind !== "outside") return;
+          if (next.kind === "escape") fireEvent.keyDown(document, { key: "Escape" });
+          else fireEvent.pointerDown(document.body, CLEAR);
+          quiet = true;
+          pinned = false;
+          anchorLost = false;
+          rowPr = undefined;
+          relaxed = false;
+        } else if (next.kind === "scroll") {
+          const listUp = list() !== null;
+          fireEvent.scroll(document.querySelector(".sidebar")!);
+          if (listUp && (inListSpot(spotNow)
+            || (leftListAt !== undefined && clock - leftListAt < HOVER_TRANSITION_GRACE_MS && spotNow.kind !== "more"))) {
+            // Held (the pointer is in it, or left it within the grace): it stays.
+            anchorLost = true;
+          } else if (listUp && pinned && spotNow.kind !== "more") {
+            // Nothing holds it and the pointer is not on its chip: it closes.
+            pinned = false;
+            rowPr = undefined;
+            relaxed = true;
+          }
+          // Otherwise the cards follow the triggers the pointer rests on.
+        } else {
+          const to = elementFor(next.to);
+          // Replay guard: the list and its rows exist only while it is up.
+          if (!to || to === at) return;
+          if (inListSpot(spotNow) && !inListSpot(next.to)) leftListAt = clock;
+          move(at, to);
+          fireEvent.mouseMove(to, next.to.kind === "outside" ? CLEAR : OVER);
+          at = to;
+          spotNow = next.to;
+          dismissed = false;
+          quiet = false;
+          relaxed = false;
+          if (next.to.kind === "more") anchorLost = false;
+          if (next.to.kind === "listRow") rowPr = /#(\d+)/.exec(to.textContent ?? "")?.[1];
+          else if (next.to.kind !== "list") rowPr = undefined;
+        }
+        const now = layers();
+        const sidebarCards = now.filter((layer) => layer !== "list" && !layer.startsWith("row "));
+        expect({ step: index, layers: now }, "the list never shows with another sidebar card")
+          .toSatisfy(() => !(list() && sidebarCards.length > 0) && sidebarCards.length <= 1);
+      });
+      check("final");
+    } finally {
+      view.unmount();
+    }
+  }
+
+  // The operator's report: the thread's card stayed up beside the list.
+  it("replaces the thread's card with the list from the row's `+N PRs` chip", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "listRow" } },
+    ]);
+  });
+
+  it("replaces the thread's card with the list at once on a click", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+    ]);
+  });
+
+  // Found by the model: the list's hover delay ignored Escape (and a
+  // scroll, blur or resize), which end a PR chip's delay, so Escape on the
+  // chip still opened the list a moment later.
+  it("opens no list after Escape during the chip's hover delay", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "escape" },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model on the first fix for the case above: a scroll during
+  // the delay ended it even with the pointer still on the chip, where a
+  // tooltip's delay follows its trigger.
+  it("opens the list after a scroll that leaves the chip under the pointer", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "scroll" },
+    ]);
+  });
+
+  // Found by the model: from the list back onto its chip, a scroll within
+  // the list's leave grace counted the list as held, so it closed when the
+  // grace ended, under a pointer resting on its chip.
+  it("keeps a pinned list whose chip the pointer came back to through a scroll", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "scroll" },
+      { kind: "wait", ms: 300 },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model: with the list pinned, a PR chip's card waited out
+  // its delay; Escape closed the list, which claims the key, so the waiting
+  // card never heard it and opened under a pointer just dismissed.
+  it("opens no PR card waiting under a pinned list after Escape closes the list", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+      { kind: "go", to: { kind: "chip" } },
+      { kind: "escape" },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model: with row b's card up and the pointer resting on row
+  // a (its swap waiting out the rest), a scroll closed the card for row b,
+  // which no longer held the pointer, and cancelled the swap with it: no
+  // card at all for the row under the pointer.
+  it("swaps to the row under the pointer when a scroll ends the other row's card", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "row", id: "b" } },
+      { kind: "wait", ms: 160 },
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "scroll" },
+    ]);
+  });
+
+  it("gives the sidebar back to a PR chip's card from the list", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "chip" } },
+    ]);
+  });
+
+  /*
+   * A pointer still heading for the list keeps it, however slowly it crosses
+   * the rest of its own row: the row's card takes over only once the pointer
+   * stops or turns away. Found on the pre-fix code: the row's card waited
+   * its 600ms delay, then took over while the pointer was still on its way.
+   * Property: for any glide speed toward the list, nothing replaces it while
+   * the pointer moves; once it rests on the row, the row's card does.
+   */
+  it("keeps the list for a pointer crossing its row toward it, at any speed", () => {
+    // jsdom stamps events with the fake clock; the bridge reads staleness
+    // from `performance.now()`, which fake timers leave alone.
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const layout = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      // The list where it opens: past the sidebar's edge, level with the chip.
+      if (this.classList.contains("pr-rollup-popover")) return new DOMRect(450, 120, 340, 200);
+      return layout.call(this);
+    });
+    const cross = (from: Element, to: Element, x: number, y: number): void => {
+      fireEvent.mouseOut(from, { relatedTarget: to, clientX: x, clientY: y });
+      fireEvent.mouseOver(to, { relatedTarget: from, clientX: x, clientY: y });
+      fireEvent.mouseMove(to, { clientX: x, clientY: y });
+    };
+    fc.assert(fc.property(
+      // Pixels per 16ms frame: 1px crosses the row in about two seconds.
+      fc.integer({ min: 1, max: 6 }),
+      (pxPerFrame) => {
+        const view = renderSidebar({ threads: [thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) })] });
+        try {
+          cross(document.querySelector(".sidebar")!, moreChip(), 280, 140);
+          act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+          expect(list()).not.toBeNull();
+          for (const x of [282, 284]) fireEvent.mouseMove(moreChip(), { clientX: x, clientY: 140 });
+          cross(moreChip(), rowTitle("a"), 286, 140);
+          for (let x = 286 + pxPerFrame; x < 440; x += pxPerFrame) {
+            fireEvent.mouseMove(rowTitle("a"), { clientX: x, clientY: 140 });
+            act(() => vi.advanceTimersByTime(16));
+            expect({ x, list: Boolean(list()), threadCard: Boolean(card()) })
+              .toEqual({ x, list: true, threadCard: false });
+          }
+          // At rest on the row, it asks about the row.
+          advance(SETTLE_MS);
+          expect({ list: Boolean(list()), threadCard: card()?.textContent?.includes("Thread a") })
+            .toEqual({ list: false, threadCard: true });
+        } finally {
+          view.unmount();
+        }
+      },
+    ), {
+      numRuns: 5,
+      // The slowest hand, which took longest to fail on the pre-fix code.
+      examples: [[1]],
+    });
+  });
+
+  // Found in review: the wait for a pointer still heading for the list ran
+  // on the host's own timer, so Escape or a scroll that ended the list did
+  // not end it, and the row's card opened under a pointer just dismissed.
+  it.each(["Escape", "scroll"] as const)("ends the wait for a crossing pointer on %s", (how) => {
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const layout = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("pr-rollup-popover")) return new DOMRect(450, 120, 340, 200);
+      return layout.call(this);
+    });
+    const cross = (from: Element, to: Element, x: number, y: number): void => {
+      fireEvent.mouseOut(from, { relatedTarget: to, clientX: x, clientY: y });
+      fireEvent.mouseOver(to, { relatedTarget: from, clientX: x, clientY: y });
+      fireEvent.mouseMove(to, { clientX: x, clientY: y });
+    };
+    renderSidebar({ threads: [thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) })] });
+    cross(document.querySelector(".sidebar")!, moreChip(), 280, 140);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    for (const x of [282, 284]) fireEvent.mouseMove(moreChip(), { clientX: x, clientY: 140 });
+    cross(moreChip(), rowTitle("a"), 286, 140);
+    // Past the row card's own delay, still heading for the list.
+    for (let x = 288; x < 380; x += 2) {
+      fireEvent.mouseMove(rowTitle("a"), { clientX: x, clientY: 140 });
+      act(() => vi.advanceTimersByTime(16));
+    }
+    expect(list()).not.toBeNull();
+    if (how === "Escape") fireEvent.keyDown(document, { key: "Escape" });
+    else fireEvent.scroll(document.querySelector(".sidebar")!);
+    advance(SETTLE_MS);
+    expect({ list: Boolean(list()), threadCard: Boolean(card()) }).toEqual({ list: false, threadCard: false });
+  });
+
+  it("shows the card for wherever the pointer rests", () => {
+    fc.assert(fc.property(steps, (plan) => replay(plan)), {
+      // A mounted sidebar keeps five generated runs (see
+      // docs/property-model-oracle-testing.md). Raise this locally to
+      // search wider; 300 runs passed when the case below was pinned.
+      numRuns: 5,
+      examples: [
+        // Found on the pre-fix code: a clicked list left the row's card
+        // free to open beside it.
+        [[
+          { kind: "go", to: { kind: "more" } },
+          { kind: "click" },
+          { kind: "go", to: { kind: "row", id: "a" } },
+        ]],
+      ],
     });
   });
 });

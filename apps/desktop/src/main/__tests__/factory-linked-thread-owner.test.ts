@@ -197,7 +197,8 @@ it("snoozes only the runs linked to the selected thread before the snooze clears
     overlay.setThreadsSnoozed({ threads: [alternate], snoozedUntil: Date.now() + 7_200_000, at: Date.now() });
     const before = await runtime.command({
       action: "sync_inventory", projectKey, repository, repositoryId: repository,
-      pullRequests: prs.map(({ url, number }) => ({ prNumber: number, title: `PR ${number}`, url })),
+      // The projection marks thread-attached PRs; only those import under the default policy.
+      pullRequests: prs.map(({ url, number }) => ({ prNumber: number, title: `PR ${number}`, url, hasLinkedThread: true })),
     }) as FactoryAutopilotProjectSnapshot;
     expect(urls.map((url) => before.linkedThreadsByPrUrl?.[url]?.threadId))
       .toEqual([selected.threadId, alternate.threadId, selected.threadId]);

@@ -3,19 +3,26 @@ import {
   compareFactoryProjectPriority,
   type FactoryProjectOption,
 } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryFleetHealth,
+  FactoryReadHealth,
+  FactoryReadSourceId,
+} from "@pwragent/shared/factory-guided-setup";
 import {
   CheckIcon,
+  CloseIcon,
   ChevronDownIcon,
   HelpCircleIcon,
   PackageIcon,
   PlusIcon,
-  RefreshIcon,
   SearchIcon,
 } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
-import { formatRelativeTime } from "../navigation/thread-time";
 import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
+import { FactoryFleetHealthStrip } from "./FactoryFleetHealthStrip";
+import type { FactoryDeliveryLoopExternalThread } from "@pwragent/shared/factory-delivery-loop";
+import { FactoryReadHealthStatus } from "./FactoryStallRecovery";
 import { factoryCheckoutPathHints, partitionFactoryScopeProjects } from "./factory-scope-projects";
 import {
   factoryScopeFilterState,
@@ -106,6 +113,7 @@ export interface FactoryViewBarProps {
   /** One click on a tracked project: neutral → only these → hidden → neutral. */
   onCycleScopeProject?: (projectKey: string) => void;
   onTrackProject?: (project: FactoryProjectOption) => void;
+  onUntrackProject?: (project: FactoryProjectOption) => void;
   trackingProjectKey?: string;
   onAddProject?: () => void;
   addingProject?: boolean;
@@ -117,6 +125,14 @@ export interface FactoryViewBarProps {
   onSelectBoardViewMode: (next: FactoryViewMode) => void;
   onOpenBrief?: () => void;
   observedAt?: number;
+  readHealth?: FactoryReadHealth;
+  onRetryReadSource?: (sourceId: FactoryReadSourceId) => void;
+  fleetHealth?: FactoryFleetHealth;
+  outsideThreads?: readonly FactoryDeliveryLoopExternalThread[];
+  onOpenOutsideThread?: (threadRef: string) => void;
+  onShowInStuck?: () => void;
+  hasRefreshFailure?: boolean;
+  refreshFailureText?: string;
   busy: boolean;
   online: boolean;
   onRefresh: () => void;
@@ -140,6 +156,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectScope,
     onCycleScopeProject,
     onTrackProject,
+    onUntrackProject,
     trackingProjectKey,
     onAddProject,
     addingProject,
@@ -151,6 +168,14 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectBoardViewMode,
     onOpenBrief,
     observedAt,
+    readHealth,
+    onRetryReadSource,
+    fleetHealth,
+    outsideThreads,
+    onOpenOutsideThread,
+    onShowInStuck,
+    hasRefreshFailure = false,
+    refreshFailureText,
     busy,
     online,
     onRefresh,
@@ -215,6 +240,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
   const trackedPathHints = useMemo(() => {
     const byLabel = new Map<string, FactoryProjectOption[]>();
     for (const project of trackedProjects) {
+      if (project.remoteOnly || !project.path) continue;
       const group = byLabel.get(project.label);
       if (group) group.push(project);
       else byLabel.set(project.label, [project]);
@@ -335,11 +361,23 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     }
   };
 
-  const freshnessText = busy
-    ? "Refreshing…"
-    : observedAt !== undefined
-      ? `Updated ${formatRelativeTime(observedAt)}`
-      : "";
+  const effectiveReadHealth = useMemo<FactoryReadHealth>(() => {
+    if (readHealth) return readHealth;
+    if (hasRefreshFailure) {
+      return {
+        sources: [{
+          id: "local-items",
+          label: "Pre-PR work",
+          scopeLabel: "This machine",
+          ok: false,
+          error: refreshFailureText ?? "Partial refresh",
+          lastSuccessAt: observedAt,
+          lastAttemptAt: observedAt ?? Date.now(),
+        }],
+      };
+    }
+    return { sources: [] };
+  }, [hasRefreshFailure, observedAt, readHealth, refreshFailureText]);
 
   return (
     <nav className="factory-viewbar" aria-label="Factory">
@@ -426,7 +464,19 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                   const readError = projectReadErrors?.get(project.key);
                   const visible = isProjectSelected(project.key);
                   const state = projectFilterState(project.key);
-                  const pathHint = trackedPathHints.get(project.key) ?? "";
+                  const peerHostHint = project.remoteOnly
+                    ? (project.peers && project.peers.length === 1
+                      ? `Remote · ${project.peers[0]!.instanceLabel}`
+                      : project.peers && project.peers.length > 1
+                        ? `Remote · ${project.peers.length} peers`
+                        : "Remote · offline")
+                    : "";
+                  const pathHint = peerHostHint || trackedPathHints.get(project.key) || "";
+                  const tooltipText = project.remoteOnly
+                    ? (project.origin
+                      ? `${project.origin.owner}/${project.origin.repository} (${peerHostHint})`
+                      : peerHostHint)
+                    : project.path;
                   const metaText = count !== undefined
                     ? `${count} ${count === 1 ? "PR" : "PRs"}`
                     : readError !== undefined
@@ -438,7 +488,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                   // carries the state and what the next click does. It opens
                   // with the row's visible text, word for word, so speech
                   // input can name it (WCAG 2.5.3, axe label-content-name-mismatch).
-                  const visibleText = [project.label, pathHint, metaText].filter(Boolean).join(" ");
+                  const localOnlyLabel = project.isGitRepository && !project.origin ? "Local only" : undefined;
+                  const visibleText = [project.label, pathHint, localOnlyLabel, metaText].filter(Boolean).join(" ");
                   const stateText = state === "include"
                     ? "selected"
                     : state === "exclude"
@@ -449,12 +500,13 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     : state === "exclude"
                       ? "stop filtering on it"
                       : anyIncluded ? "add it to the selection" : "show only this project";
-                  return (
+                  const isUntracking = trackingProjectKey === project.key;
+                  const rowButton = (
                     <button
                       key={project.key}
                       type="button"
                       className="factory-scope-row factory-scope-row--filter tooltip-target"
-                      data-tooltip={project.path}
+                      data-tooltip={tooltipText}
                       data-scope-filter-state={state}
                       data-visible={visible ? "true" : "false"}
                       aria-label={`${visibleText}, ${stateText}. Click to ${nextText}.`}
@@ -465,6 +517,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       </span>
                       <span className="factory-scope-row__name">{project.label}</span>{" "}
                       {pathHint ? <><span className="factory-scope-row__slug factory-mono">{pathHint}</span>{" "}</> : null}
+                      {localOnlyLabel ? <><span className="factory-scope-row__slug factory-mono">{localOnlyLabel}</span>{" "}</> : null}
                       <span
                         className={count === undefined && readError !== undefined
                           ? "factory-scope-row__meta factory-num tooltip-target"
@@ -475,6 +528,26 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         {metaText}
                       </span>
                     </button>
+                  );
+                  if (!onUntrackProject) return rowButton;
+                  return (
+                    <div key={project.key} className="factory-scope-row-wrap">
+                      {rowButton}
+                      <button
+                        type="button"
+                        className="factory-scope-row__untrack tooltip-target"
+                        data-testid="factory-scope-untrack"
+                        data-tooltip={`Stop tracking ${project.label} in Factory`}
+                        aria-label={`Stop tracking ${project.label}`}
+                        aria-disabled={trackingProjectKey !== undefined ? "true" : undefined}
+                        data-busy={isUntracking ? "true" : undefined}
+                        onClick={() => {
+                          if (trackingProjectKey === undefined) onUntrackProject(project);
+                        }}
+                      >
+                        <CloseIcon size={12} />
+                      </button>
+                    </div>
                   );
                 })
               ) : trimmedQuery ? (
@@ -490,9 +563,21 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     <span>click to track</span>
                   </div>
                   {sortedFilteredUntracked.map(({ project, checkoutCount }) => {
-                    const slug = project.origin ? `${project.origin.owner}/${project.origin.repository}` : "";
+                    const slug = project.origin ? `${project.origin.owner}/${project.origin.repository}` : "Local only";
                     const isTracking = trackingProjectKey === project.key;
-                    const metaText = isTracking ? "Tracking…" : checkoutCount > 1 ? `${checkoutCount} checkouts` : "";
+                    const peerHint = project.remoteOnly
+                      ? (project.peers && project.peers.length === 1
+                        ? `On ${project.peers[0]!.instanceLabel}`
+                        : project.peers && project.peers.length > 1
+                          ? `On ${project.peers.length} peers`
+                          : "Remote")
+                      : "";
+                    const metaText = isTracking
+                      ? "Tracking…"
+                      : peerHint || (checkoutCount > 1 ? `${checkoutCount} checkouts` : "");
+                    const tooltipText = project.remoteOnly
+                      ? (slug ? `${slug} · ${peerHint}` : peerHint)
+                      : project.path;
                     // The name opens with the row's visible text, word for word
                     // (WCAG 2.5.3), then says what a click does.
                     const visibleText = [project.label, slug, metaText].filter(Boolean).join(" ");
@@ -503,7 +588,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         key={project.key}
                         type="button"
                         className="factory-scope-row factory-scope-row--filter factory-scope-row--track tooltip-target"
-                        data-tooltip={project.path}
+                        data-tooltip={tooltipText}
                         data-busy={isTracking ? "true" : undefined}
                         aria-disabled={isTracking ? "true" : undefined}
                         aria-label={isTracking
@@ -540,7 +625,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     <div key={project.key} className="factory-scope-row" data-disabled="true">
                       <span className="factory-scope-row__box factory-scope-row__box--unavailable" aria-hidden="true" />
                       <span className="factory-scope-row__name">{project.label}</span>
-                      <span className="factory-scope-row__meta">No GitHub remote</span>
+                      <span className="factory-scope-row__meta">Not a Git repository</span>
                     </div>
                   ))}
                 </>
@@ -635,6 +720,16 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           </div>
         ) : null}
 
+        {fleetHealth ? (
+          <FactoryFleetHealthStrip
+            fleet={fleetHealth}
+            outsideThreads={outsideThreads}
+            onOpenThread={onOpenOutsideThread}
+            onReviewOutside={() => onSelectHomeView("backlog")}
+            onShowInStuck={onShowInStuck}
+          />
+        ) : null}
+
         {onOpenBrief ? (
           <button
             type="button"
@@ -647,25 +742,14 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           </button>
         ) : null}
 
-        <span className="factory-freshness" data-testid="factory-refresh-status">
-          <span aria-hidden="true">{freshnessText}</span>
-          <span className="factory-sr" aria-live="polite" aria-atomic="true">
-            {busy ? "Refreshing…" : ""}
-          </span>
-        </span>
-
-        <button
-          type="button"
-          className="button button--ghost factory-icon-btn factory-refresh-btn tooltip-target"
-          data-busy={busy ? "true" : "false"}
-          data-tooltip="Refresh pull requests"
-          aria-label="Refresh pull requests"
-          aria-busy={busy || undefined}
-          disabled={busy || !online}
-          onClick={onRefresh}
-        >
-          <RefreshIcon size={15} />
-        </button>
+        <FactoryReadHealthStatus
+          health={effectiveReadHealth}
+          observedAt={observedAt}
+          busy={busy}
+          online={online}
+          onRefreshAll={onRefresh}
+          onRetrySource={onRetryReadSource}
+        />
 
         <button
           type="button"

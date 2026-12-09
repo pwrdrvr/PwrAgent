@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { FactoryDeliveryLoopStore } from "@pwragent/owner-core/factory-delivery-loop";
 import {
@@ -6,6 +7,7 @@ import {
   type FactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 
 function createMemoryStore(): FactoryDeliveryLoopStore {
@@ -37,6 +39,170 @@ function createMemoryStore(): FactoryDeliveryLoopStore {
 }
 
 describe("factory-delivery-loop-runtime", () => {
+  it("does not dispatch tracker work already owned outside Factory", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("title", "branch", "attached", "pull_request", "tracker"),
+      fc.constantFrom("todo", "in_progress"),
+      async (match, state) => {
+        const projectKey = "directory:/example/aster";
+        const issue: FactoryDeliveryLoopIssueInput = {
+          id: "tracker-issue",
+          key: "AST-237",
+          title: "Deliver the change",
+          source: "linear",
+          state: match === "tracker" ? "in_progress" : state,
+          labels: [],
+          updatedAt: 1,
+          blockedBy: [],
+          preflightStatus: "posted",
+          attempts: createEmptyDeliveryLoopAttempts(),
+        };
+        const readRepoThreads = async () => match === "tracker" ? [] : [{
+          threadRef: "pwragent://thread/coordinator?backend=codex",
+          title: match === "title" ? "Coordinate AST-237" : "Coordinate work",
+          hostLabel: "Local",
+          status: "active" as const,
+          branches: match === "branch" ? ["feature/ast-237-webhook"] : [],
+          issueReferences: match === "attached" ? ["https://linear.app/aster/issue/AST-237"] : [],
+          pullRequests: match === "pull_request" ? [{ number: 8, title: "Finish AST-237", headBranch: "feature/webhook" }] : [],
+        }];
+        const dispatchTask = vi.fn(async () => undefined);
+        const runtime = createFactoryDeliveryLoopRuntime({
+          store: createMemoryStore(),
+          leaseHeld: () => true,
+          ports: { dispatchTask },
+          ...{ readRepoThreads },
+        });
+        await runtime.command({ action: "enroll", projectKey });
+        await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+        const dry = await runtime.evaluateTick({ projectKey, issues: [issue], dryRunOverride: true });
+        const live = await runtime.evaluateTick({ projectKey, issues: [issue] });
+        expect([dry.tick.actions[0]?.action, live.tick.actions[0]?.action]).toEqual(["hold", "hold"]);
+        expect(dispatchTask).not.toHaveBeenCalled();
+      },
+    ), { numRuns: 10, examples: [["title", "todo"], ["branch", "todo"], ["attached", "todo"], ["pull_request", "todo"], ["tracker", "in_progress"]] });
+  });
+
+  it("refreshes the tracker and open PRs before acting on a stale manual dispatch", async () => {
+    const projectKey = "directory:/example/aster";
+    const makeIssue = (id: number, state: FactoryDeliveryLoopIssueInput["state"]): FactoryDeliveryLoopIssueInput => ({
+      id: String(id), key: `AST-${id}`, title: "Pending delivery", source: "linear", state,
+      labels: [], updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+    });
+    const dispatchTask = vi.fn(async () => undefined);
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: createMemoryStore(), leaseHeld: () => true, readRepoThreads: async () => [],
+      ports: { dispatchTask },
+      syncProjectIssues: async () => ({
+        issues: [makeIssue(1, "in_progress"), makeIssue(2, "todo"), makeIssue(3, "todo")],
+        openPullRequests: [{ number: 42, title: "AST-2 delivery" }, { number: 43, headBranch: "feature/ast-2" }],
+      }),
+    });
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    const snapshot = await runtime.command({
+      action: "evaluate_tick", projectKey, issues: [makeIssue(1, "todo"), makeIssue(2, "todo")],
+    });
+    expect(snapshot.lastTick?.actions.map(({ issueKey, dispatchHold }) => [issueKey, dispatchHold?.kind]))
+      .toEqual([["AST-1", "tracker_in_progress"], ["AST-2", "open_pr"]]);
+    expect(dispatchTask).not.toHaveBeenCalled();
+  });
+
+  it("serializes adoption with a scheduled or manual tick while reading the tracker", async () => {
+    await fc.assert(fc.asyncProperty(fc.scheduler(), async (scheduler) => {
+      const projectKey = "directory:/example/aster";
+      const threadRef = "pwragent://thread/coordinator?backend=codex";
+      const store = createMemoryStore();
+      const issue: FactoryDeliveryLoopIssueInput = {
+        id: "1", key: "AST-1", title: "Work", state: "in_progress", labels: [], updatedAt: 1,
+        blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+      };
+      store.saveIssuesBatch(projectKey, [issue]);
+      const dispatchTask = vi.fn(async () => undefined);
+      const runtime = createFactoryDeliveryLoopRuntime({
+        store, leaseHeld: () => true, ports: { dispatchTask },
+        syncProjectIssues: () => scheduler.schedule(Promise.resolve({ issues: store.listIssues(projectKey) })),
+        readRepoThreads: () => scheduler.schedule(Promise.resolve([{
+          threadRef, title: "AST-1 coordinator", hostLabel: "Local", status: "active" as const,
+          branches: [], issueReferences: [], pullRequests: [],
+        }])),
+      });
+      const adopting = runtime.command({ action: "adopt_thread", projectKey, threadRef, issueKeys: ["AST-1"] });
+      let settled = false;
+      const completing = Promise.all([adopting, expect(runtime.evaluateTick({ projectKey })).rejects.toThrow("already running")])
+        .finally(() => { settled = true; });
+      void completing.catch(() => undefined);
+      await drainSchedulerUntil(scheduler, () => settled);
+      await completing;
+      expect(store.listIssues(projectKey)[0]).toMatchObject({ adoptedThread: true, owningThreadId: threadRef });
+      expect(dispatchTask).not.toHaveBeenCalled();
+    }), { numRuns: 5 });
+  });
+
+  it("adopts the coordinator without touching its active turn or creating a new workspace", async () => {
+    const projectKey = "directory:/example/aster";
+    const threadRef = "pwragent://thread/coordinator?backend=codex";
+    const issue: FactoryDeliveryLoopIssueInput = {
+      id: "tracker-issue", key: "AST-237", title: "Deliver the change",
+      source: "linear", state: "in_progress", labels: [], updatedAt: 1,
+      blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    const store = createMemoryStore();
+    store.saveIssuesBatch(projectKey, [issue]);
+    const dispatchTask = vi.fn(async () => undefined);
+    const cancelTask = vi.fn(async () => undefined);
+    const readRepoThreads = async () => [{
+      threadRef, title: "Coordinate AST-237", hostLabel: "Local",
+      status: "active" as const, worktreePath: "/example/worktree",
+      branches: [], issueReferences: [], pullRequests: [],
+    }];
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store, leaseHeld: () => true,
+      ports: { dispatchTask, cancelTask },
+      ...{ readRepoThreads },
+    });
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    await runtime.command({ action: "adopt_thread", projectKey, threadRef, issueKeys: ["AST-237"] });
+    expect(store.listIssues(projectKey)[0]).toMatchObject({
+      owningThreadId: threadRef, owningWorktreePath: "/example/worktree",
+    });
+    const tick = await runtime.evaluateTick({ projectKey });
+    expect(tick.snapshot.config.mode).toBe("live");
+    expect(tick.tick.actions[0]?.action).toBe("hold");
+    expect(dispatchTask).not.toHaveBeenCalled();
+    expect(cancelTask).not.toHaveBeenCalled();
+  });
+
+  it("returns the saved pool size with a separate warning when the checkout could not be drained", async () => {
+    const projectKey = "directory:/example/aster";
+    const store = createMemoryStore();
+    const pool = { slots: [{ path: "/repo/slot", state: "dirty_quarantined" as const }] };
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      worktreePool: { summary: () => pool, inspect: async () => pool, trim: async () => { throw new Error("Checkout is locked."); } },
+    });
+    await expect(runtime.command({ action: "set_worktree_pool_size", projectKey, worktreePoolSize: 0 })).resolves.toMatchObject({
+      config: { worktreePoolSize: 0 },
+      worktreePool: { ...pool, cleanupWarning: "Checkout is locked." },
+    });
+    expect(store.readConfig(projectKey)?.worktreePoolSize).toBe(0);
+  });
+
+  it("includes current worktree pool state in preview and reclaim responses", async () => {
+    const projectKey = "directory:/example/aster";
+    const pool = { slots: [{ path: "/repo/slot", state: "idle" as const }] };
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: createMemoryStore(),
+      leaseHeld: () => true,
+      worktreePool: { summary: () => pool, inspect: async () => pool, trim: async () => {} },
+    });
+    for (const action of ["snapshot", "evaluate_tick", "reclaim_leases"]) {
+      await expect(runtime.command({ action, projectKey, dryRun: true })).resolves.toMatchObject({ worktreePool: pool });
+    }
+  });
+
   it("gates live mode until live ports are wired, enrolls strictly in dry_run first, and resets re-enroll to dry_run", async () => {
     const store = createMemoryStore();
     let clock = 1_790_000_000_000;
@@ -1281,4 +1447,147 @@ describe("factory-delivery-loop-runtime", () => {
     // Previously called JSON.stringify 12x per idle issue (2,400 calls for 200 issues); now 0!
     expect(stringifyCalls).toBe(0);
   });
+});
+
+it("uses fresh PR evidence when a coordinator registers an unlinked tracker issue", async () => {
+  const projectKey = "directory:/example/aster";
+  const threadRef = "pwragent://thread/coordinator?backend=codex";
+  let prOpen = true;
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", state: "in_progress", labels: [],
+    updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store: createMemoryStore(), leaseHeld: () => true,
+    syncProjectIssues: async () => ({
+      issues: [issue],
+      openPullRequests: prOpen ? [{ number: 9, title: "Closes AST-25" }] : [],
+    }),
+    readRepoThreads: async () => [{
+      title: "Coordinator", threadRef, hostLabel: "Local", status: "active",
+      branches: [], issueReferences: [], pullRequests: [],
+    }],
+  });
+  const first = await runtime.command({ action: "snapshot", projectKey, refresh: true });
+  expect(first.dispatchHoldsByIssueId?.[issue.id]?.kind).toBe("open_pr");
+  prOpen = false;
+  const adopted = await runtime.adoptCoordinatorThread({ projectKey, threadRef, issueKeys: [issue.key] });
+  expect(adopted.issues[0]).toMatchObject({ adoptedThread: true, owningThreadId: threadRef });
+});
+
+async function replayAdoptionScopeChange(
+  scheduler: fc.Scheduler,
+  pendingRead: "tracker" | "threads",
+  operation: "stay" | "change" | "round_trip",
+) {
+  const projectKey = "directory:/example/aster";
+  const threadRef = "pwragent://thread/coordinator?backend=codex";
+  const clock = createSimulatedClock();
+  const store = createMemoryStore();
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", source: "linear", state: "in_progress", labels: [],
+    updatedAt: clock.now(), blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  let readStarted = false;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store, now: clock.now, leaseHeld: () => true,
+    syncProjectIssues: ({ config }) => {
+      if (pendingRead === "tracker") readStarted = true;
+      const issues = config.linearProjectId === "archive" ? [issue] : [];
+      return scheduler.schedule(Promise.resolve({ issues, fetchedLinearIssueIds: new Set(issues.map(({ id }) => id)) }), "tracker");
+    },
+    readRepoThreads: () => {
+      if (pendingRead === "threads") readStarted = true;
+      return scheduler.schedule(Promise.resolve([{
+        title: "Archive coordinator", threadRef, hostLabel: "Local", status: "active" as const,
+        branches: [], issueReferences: [], pullRequests: [],
+      }]), "threads");
+    },
+  });
+  try {
+    await runtime.enrollDryRun({ projectKey, linearTeamKey: "AST", linearProjectId: "archive" });
+    let settled = false;
+    const adoption = runtime.adoptCoordinatorThread({ projectKey, threadRef, issueKeys: [issue.key] })
+      .then(() => "accepted" as const, () => "rejected" as const).finally(() => { settled = true; });
+    await drainSchedulerUntil(scheduler, () => readStarted);
+    if (operation !== "stay") {
+      clock.advance(1);
+      await runtime.command({ action: "set_linear_scope", projectKey, linearProjectId: "other" });
+      if (operation === "round_trip") {
+        clock.jump(-1);
+        await runtime.command({ action: "set_linear_scope", projectKey, linearProjectId: "archive" });
+      }
+    }
+    await drainSchedulerUntil(scheduler, () => settled);
+    const canCommit = operation === "stay";
+    expect(await adoption).toBe(canCommit ? "accepted" : "rejected");
+    expect(store.listIssues(projectKey).some((row) => row.adoptedThread)).toBe(canCommit);
+  } finally {
+    runtime.stop();
+    clock.restore();
+  }
+}
+
+it("rejects coordinator adoption when a new Linear scope lands during the tracker read", () =>
+  replayAdoptionScopeChange(fc.schedulerFor([1, 2]), "tracker", "change"));
+
+it("rejects an old adoption even when Linear scope changes back during the thread read", () =>
+  replayAdoptionScopeChange(fc.schedulerFor([1, 2]), "threads", "round_trip"));
+
+it("commits adoption only against the scope revision used for its observations", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.scheduler(), fc.constantFrom("tracker", "threads"), fc.constantFrom("stay", "change", "round_trip"),
+    replayAdoptionScopeChange,
+  ), { numRuns: dstRunCount(5) });
+});
+
+it("keeps external ownership visible across settings changes, including switching to Live", async () => {
+  const projectKey = "directory:/example/aster";
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", state: "todo", labels: [],
+    updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store: createMemoryStore(), leaseHeld: () => true, ports: { dispatchTask: async () => undefined },
+    syncProjectIssues: async () => ({ issues: [issue] }),
+    readRepoThreads: async () => [{
+      title: "Coordinator AST-25", threadRef: "pwragent://thread/coordinator?backend=codex",
+      hostLabel: "Local", status: "active", branches: [], issueReferences: [], pullRequests: [],
+    }],
+  });
+  await runtime.command({ action: "enroll", projectKey });
+  const read = await runtime.command({ action: "snapshot", projectKey, refresh: true });
+  const live = await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  expect(live.externalThreads).toEqual(read.externalThreads);
+  expect(live.dispatchHoldsByIssueId?.[issue.id]).toMatchObject({ kind: "external_thread" });
+  expect(live.lastTick?.actions[0]).toMatchObject({ action: "hold" });
+});
+
+it("requires complete inventory and reports only accepted turns in manual dispatch receipts", async () => {
+  const projectKey = "directory:/example/aster";
+  let incomplete = true;
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", state: "todo", labels: [],
+    updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const dispatchTask = vi.fn(async () => ({ taskId: "accepted-archive-turn" }));
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store: createMemoryStore(), leaseHeld: () => true, ports: { dispatchTask },
+    syncProjectIssues: async () => ({ issues: [issue] }),
+    readRepoThreads: async () => {
+      if (incomplete) throw new Error("Provider listing incomplete");
+      return [];
+    },
+  });
+  await runtime.command({ action: "enroll", projectKey });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  const run = () => runtime.command({ action: "evaluate_tick", projectKey, issueIds: [issue.id] });
+  const blocked = await run();
+  expect(blocked.lastTick?.controls).toMatchObject({ ok: false });
+  expect(blocked.lastTick?.dispatchedIssueIds ?? []).toEqual([]);
+  expect(dispatchTask).not.toHaveBeenCalled();
+  incomplete = false;
+  const accepted = await run();
+  expect(accepted.lastTick?.dispatchedIssueIds).toEqual([issue.id]);
+  expect(dispatchTask).toHaveBeenCalledOnce();
 });

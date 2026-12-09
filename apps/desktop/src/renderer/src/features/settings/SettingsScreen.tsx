@@ -40,25 +40,43 @@ import { GeneralSettings } from "./GeneralSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
 import { FactorySettings } from "./FactorySettings";
 import { GitSettings } from "./GitSettings";
-import {
-  MESSAGING_SETTINGS_PLATFORMS,
-  MessagingSettings,
-  type MessagingSettingsFocus,
-} from "./MessagingSettings";
-import { formatMessagingPlatformName } from "../../lib/messaging-platform-branding";
+import { MessagingSettings } from "./MessagingSettings";
 import { ModelsSettings } from "./ModelsSettings";
-import { API_KEYS_FOCUS, apiKeysNavSummary } from "./ApiKeysSettings";
+import { apiKeysNavSummary } from "./ApiKeysSettings";
 import { useLocalDecisionServerListing } from "./DecisionModelSettings";
-import { modelServiceEntries, providerKindLabel } from "./provider-kinds";
+import { modelServiceEntries } from "./provider-kinds";
 import { ProfilesSettings } from "./ProfilesSettings";
 import { PricingSettings } from "./PricingSettings";
 import { ApplicationsSettings } from "./ApplicationsSettings";
+import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { pluginsRouteConnectionId } from "./plugins-route";
+import { isEditableTarget } from "../../lib/keyboard-accel";
 import {
-  PLUGINS_CODEX_MCP_SECTION_ID,
+  SettingsSearchField,
+  SettingsSearchResults,
+  useSettingsSearchListState,
+} from "./SettingsSearch";
+import {
+  searchSettings,
+  type SettingsOpenRequest,
+  type SettingsSearchItem,
+} from "./settings-search";
+import { buildSettingsSearchCorpus } from "./settings-search-corpus";
+import {
+  API_KEYS_FOCUS,
+  GIT_NAV_CHILDREN,
+  MESSAGING_SETTINGS_PLATFORMS,
   PLUGINS_MCP_GATEWAY_SECTION_ID,
-  PluginsSettings,
-} from "./PluginsSettings";
+  SETTINGS_NAV_CATEGORIES,
+  SETTINGS_NAV_GROUPS,
+  SETTINGS_SECTION_LABELS,
+  settingsNavPages,
+  type MessagingSettingsFocus,
+  type SettingsNavPage,
+  type SettingsSection,
+} from "./settings-nav";
+import { SettingsRevealProvider, useSettingsRevealRequests } from "./settings-reveal";
+import { PluginsSettings } from "./PluginsSettings";
 import { ArchivedThreadsSettings } from "./ArchivedThreadsSettings";
 import { ThreadManagementSettings } from "./ThreadManagementSettings";
 import { TroubleshootingSettings } from "./TroubleshootingSettings";
@@ -81,7 +99,6 @@ import {
 } from "./settings-patch-delta";
 import {
   acpAgentEnabledInSnapshot,
-  displayOrderedAcpEntries,
   useAcpAgentCatalog,
 } from "./useAcpAgentCatalog";
 import {
@@ -89,150 +106,16 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { BrandLockup } from "../chrome/BrandLockup";
 
 import { AgentPresetsSettings } from "./AgentPresetsSettings";
 
-export type SettingsSection =
-  | "general"
-  | "keyboard"
-  | "saved-prompts"
-  | "updates"
-  | "git"
-  | "experimental"
-  | "messaging"
-  | "federation"
-  | "access-control"
-  | "models"
-  | "profiles"
-  | "pricing"
-  | "applications"
-  | "plugins"
-  | "agent-presets"
-  | "worktrees"
-  | "environments"
-  | "factory"
-  | "thread-management"
-  | "archived"
-  | "troubleshooting"
-  | "about";
-
-const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
-  { id: "general", label: "General" },
-  { id: "keyboard", label: "Keyboard" },
-  { id: "saved-prompts", label: "Saved Prompts" },
-  { id: "updates", label: "Updates" },
-  { id: "applications", label: "Applications" },
-  { id: "plugins", label: "Plugins" },
-  { id: "agent-presets", label: "Agent Presets" },
-  { id: "profiles", label: "Profiles" },
-  { id: "models", label: "AI Providers" },
-  { id: "pricing", label: "Usage & Pricing" },
-  { id: "messaging", label: "Messaging" },
-  { id: "access-control", label: "Access Control" },
-  { id: "git", label: "Git" },
-  { id: "federation", label: "Federation" },
-  { id: "worktrees", label: "Worktrees" },
-  { id: "environments", label: "Environments" },
-  { id: "factory", label: "Factory" },
-  { id: "thread-management", label: "Thread Management" },
-  { id: "archived", label: "Archived Threads" },
-  { id: "experimental", label: "Experimental" },
-  { id: "troubleshooting", label: "Troubleshooting" },
-  { id: "about", label: "About" },
-];
-
-/**
- * The nav's labeled categories, in nav order. Each section appears in
- * exactly one. A heading is plain text, not a route: it is never a Tab stop
- * and names its rows for a screen reader through `role="group"`. Chosen by
- * what each page holds, so the reasoning is here for the next section:
- * - App: how PwrAgent itself looks and behaves. Profiles isolate the whole
- *   app's config and state, so they sit here rather than under Agents.
- * - Agents: which coding agents run, with which tools, at what cost.
- * - Projects: where agents work on code.
- * - Threads: the thread lifecycle. Threads can exist without a directory,
- *   so this is not a Projects setting.
- * - Remote Access: who reaches this instance from elsewhere. Access Control
- *   binds messaging actors only, so it follows Messaging.
- * - Support: previews, diagnostics, and the build.
- */
-const SETTINGS_NAV_CATEGORIES = [
-  {
-    id: "app",
-    label: "App",
-    sections: ["general", "keyboard", "saved-prompts", "updates", "applications", "profiles"],
-  },
-  { id: "agents", label: "Agents", sections: ["models", "plugins", "agent-presets", "pricing"] },
-  {
-    id: "projects",
-    label: "Projects",
-    sections: ["git", "worktrees", "environments", "factory"],
-  },
-  {
-    id: "threads",
-    label: "Threads",
-    sections: ["thread-management", "archived"],
-  },
-  {
-    id: "remote-access",
-    label: "Remote Access",
-    sections: ["messaging", "access-control", "federation"],
-  },
-  {
-    id: "support",
-    label: "Support",
-    sections: ["experimental", "troubleshooting", "about"],
-  },
-] as const satisfies ReadonlyArray<{
-  id: string;
-  label: string;
-  sections: readonly SettingsSection[];
-}>;
-
-/** Fails typecheck when a section is in no category, so a new section
- *  cannot ship without a nav row. */
-type UncategorizedSettingsSection = Exclude<
-  SettingsSection,
-  (typeof SETTINGS_NAV_CATEGORIES)[number]["sections"][number]
->;
-const _everySectionCategorized: [UncategorizedSettingsSection] extends [never]
-  ? true
-  : UncategorizedSettingsSection = true;
-
-/** Sections whose nav row expands into a sub-list (thread-list caret). */
-const SETTINGS_NAV_GROUPS = new Set<SettingsSection>([
-  "plugins",
-  "models",
-  "messaging",
-  "federation",
-  "git",
-]);
-
-/**
- * Federation pane sections, in the order the pane renders them. Each `sub` is
- * the `SettingsSection` `sectionId` it scrolls to. Gateway Enrollment is left
- * out: it renders only while this instance dials a gateway, and a nav row
- * that sometimes goes nowhere reads as broken.
- */
-const FEDERATION_NAV_SECTIONS: ReadonlyArray<{ sub: string; label: string }> = [
-  { sub: "configuration", label: "Configuration" },
-  { sub: "capabilities", label: "Capabilities" },
-  { sub: "encryption", label: "Encryption" },
-  { sub: "invites", label: "Invites" },
-  { sub: "connection", label: "Connection" },
-  { sub: "instances", label: "Instances" },
-  { sub: "activity", label: "Activity" },
-  { sub: "tailscale", label: "Tailscale" },
-  { sub: "cloudflare", label: "Cloudflare Access" },
-];
-
-/** Git pane sub-routes. These are `SettingsSection` `sectionId` slugs, so
- *  the nav child and the card it scrolls to share one identifier. */
-const GIT_NAV_CHILDREN = ["git", ...FORGE_KINDS] as const;
+export type { SettingsSection };
 
 function messagingPlatformFromSub(
   sub: string | undefined,
@@ -261,22 +144,11 @@ function settingsPageKey(route: {
   return route.section;
 }
 
-type SettingsNavChild = {
-  key: string;
-  label: string;
-  /** Sub-route id; undefined = the child re-targets the parent section. */
-  sub?: string;
-  /** Also the child for the group's bare route, because its section is the
-   *  top of the pane (Plugins → MCP Gateway). */
-  bareRoute?: boolean;
+type SettingsNavChild = SettingsNavPage & {
   /** Status dot tone; omitted when the snapshot can't say. */
   dot?: "ok" | "off" | "warn" | "bad";
   /** Tiny trailing chip, e.g. "off" on a disabled provider. */
   chip?: string;
-  /** Heading of the run of children this one belongs to (AI Providers →
-   *  Harnesses / On this computer / Direct API). Consecutive children with
-   *  the same heading render as one labelled group. */
-  group?: string;
 };
 
 type SettingsNavChildGroup = {
@@ -303,55 +175,43 @@ function groupSettingsNavChildren(
 type ForgeNavStatuses = Partial<Record<ForgeKind, GhStatus>>;
 
 /**
- * One Git nav child: label, the section slug it scrolls to, and the state
- * an operator wants to read without opening the pane.
+ * One Git nav child's status: the state an operator wants to read without
+ * opening the pane.
  *
  * The dot is `aria-hidden`, so every state that is not "fine" also carries
  * a word in `chip` — colour alone would leave the nav mute to a screen
  * reader, and "off" versus "not signed in" is exactly the distinction this
  * row exists to make.
  */
-function describeGitNavChild(
+function gitNavChildStatus(
   child: (typeof GIT_NAV_CHILDREN)[number],
   snapshot: DesktopSettingsSnapshot | undefined,
   statuses: ForgeNavStatuses,
-): SettingsNavChild {
+): Pick<SettingsNavChild, "dot" | "chip"> {
   if (child === "git") {
     const discovery = snapshot?.applications.git.discovery;
-    const base = { key: "git", label: "Git", sub: "git" };
-    if (!discovery) return base;
+    if (!discovery) return {};
     // Same state the Git card's own pill reports; see describeGitCommandState.
     const state = describeGitCommandState(discovery);
-    if (state === "available") return { ...base, dot: "ok" };
+    if (state === "available") return { dot: "ok" };
     return state === "xcode-license"
-      ? { ...base, dot: "bad", chip: "license" }
-      : { ...base, dot: "bad", chip: "unavailable" };
+      ? { dot: "bad", chip: "license" }
+      : { dot: "bad", chip: "unavailable" };
   }
 
-  const product = FORGE_PRODUCTS[child];
-  const base = {
-    key: child,
-    label: product.label,
-    sub: child,
-  };
-  const application = snapshot?.applications[product.cli];
-  if (!snapshot || !application) return base;
-  if (!application.enabled.value) return { ...base, dot: "off", chip: "off" };
+  const application = snapshot?.applications[FORGE_PRODUCTS[child].cli];
+  if (!snapshot || !application) return {};
+  if (!application.enabled.value) return { dot: "off", chip: "off" };
 
   const status = statuses[child];
   // No probe has landed yet. An absent dot reads as "we do not know",
   // which is honest; a green one would be a guess.
-  if (!status) return base;
-  if (!status.installed) return { ...base, dot: "bad", chip: "missing" };
-  if (!status.loggedIn) return { ...base, dot: "bad", chip: "sign in" };
-  if (!status.hasRepoScope) return { ...base, dot: "warn", chip: "limited" };
-  return { ...base, dot: "ok" };
+  if (!status) return {};
+  if (!status.installed) return { dot: "bad", chip: "missing" };
+  if (!status.loggedIn) return { dot: "bad", chip: "sign in" };
+  if (!status.hasRepoScope) return { dot: "warn", chip: "limited" };
+  return { dot: "ok" };
 }
-
-const SECTION_LABELS = new Map(
-  SECTIONS.map((section) => [section.id, section.label] as const),
-);
-
 
 export function SettingsScreen(props: {
   skillProfileDirectories?: readonly SkillProfileDirectory[];
@@ -373,9 +233,17 @@ export function SettingsScreen(props: {
    *  registry id under "models", a platform kind under "messaging").
    *  Ignored without `initialSection`. */
   initialSubsection?: string;
+  /** From the jump palette: reveal a setting on the initial route, or
+   *  search. A new `id` acts again, even for the same target. */
+  openRequest?: SettingsOpenRequest;
   /** Profiles → New Profile…: open the Profiles pane's create form. */
   profileCreateRequested?: boolean;
+  /** Bumped by the Find chord while Settings is open: focus the search. */
+  searchFocusRequest?: number;
   onProfileCreateRequestHandled?: () => void;
+  /** Optional one-shot guided setup launch request (e.g. from a `pwragent://pair` deep link). */
+  pendingGuidedSetup?: { id: number; request: GuidedSetupRequest };
+  onPendingGuidedSetupConsumed?: () => void;
   onClose?: () => void;
   onOpenThread?: (target: {
     backend: AppServerBackendKind;
@@ -442,22 +310,31 @@ export function SettingsScreen(props: {
   // of the same page keeps the pane and goes straight through.
   const unsaved = useUnsavedSettingsGuard();
   const confirmLeave = unsaved.confirmLeave;
+  const cancelLeave = unsaved.cancelLeave;
   const routeRef = useRef(route);
   useLayoutEffect(() => {
     routeRef.current = route;
   }, [route]);
   const openRoute = useCallback(
-    (target: SettingsSection, sub?: string) => {
+    (target: SettingsSection, sub?: string, onOpened?: () => void) => {
       if (
         settingsPageKey({ section: target, sub })
         === settingsPageKey(routeRef.current)
       ) {
+        // The newest route wins. A prompt still open for an earlier route
+        // that would have left this page must not carry the operator there
+        // once they answer it (the ⌘K palette opens over the prompt).
+        cancelLeave();
         showRoute(target, sub);
+        onOpened?.();
         return;
       }
-      confirmLeave(() => showRoute(target, sub));
+      confirmLeave(() => {
+        showRoute(target, sub);
+        onOpened?.();
+      });
     },
-    [confirmLeave, showRoute],
+    [cancelLeave, confirmLeave, showRoute],
   );
   const registerLeaveGuard = props.registerLeaveGuard;
   useEffect(() => {
@@ -465,13 +342,30 @@ export function SettingsScreen(props: {
     registerLeaveGuard(confirmLeave);
     return () => registerLeaveGuard(undefined);
   }, [confirmLeave, registerLeaveGuard]);
+  // A result reveals its field once the page holding it renders; see
+  // `SettingsRevealController` for the card fallback and expiry.
+  const reveals = useSettingsRevealRequests();
+  const issueReveal = reveals.issue;
   // When the parent re-mounts with a different initialSection (e.g.
-  // a future deep-link), follow it.
+  // a future deep-link), follow it. A request carrying a reveal follows it
+  // even to the route already showing, and reveals once the route opens:
+  // after the unsaved-changes prompt, if the pane showing has edits.
+  const openRequest = props.openRequest;
+  const handledOpenRequestRef = useRef<number | undefined>(undefined);
   useEffect(() => {
+    const fresh = openRequest && openRequest.id !== handledOpenRequestRef.current
+      ? openRequest
+      : undefined;
+    if (fresh) handledOpenRequestRef.current = fresh.id;
     if (props.initialSection) {
-      openRoute(props.initialSection, props.initialSubsection);
+      const reveal = fresh?.reveal;
+      openRoute(
+        props.initialSection,
+        props.initialSubsection,
+        reveal ? () => issueReveal(reveal) : undefined,
+      );
     }
-  }, [openRoute, props.initialSection, props.initialSubsection]);
+  }, [issueReveal, openRequest, openRoute, props.initialSection, props.initialSubsection]);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const scrolledRouteRef = useRef(route);
   // Reset the pane scroll when the route opens a different page. Runs in a
@@ -533,13 +427,23 @@ export function SettingsScreen(props: {
   }, [props.desktopApi, section]);
   const snapshot = props.settings.snapshot;
   const activeSectionLabel =
-    SECTIONS.find((entry) => entry.id === section)?.label ?? "Settings";
+    SETTINGS_SECTION_LABELS.get(section) ?? "Settings";
   // Cached catalog read only — the nav never triggers agent probes.
   // The AI Providers screens own refreshing; this re-reads on their
   // BACKEND_SUMMARIES_REFRESH_EVENT announcements.
   const acpCatalog = useAcpAgentCatalog(props.desktopApi);
   // One guided flow at a time, opened from a pane's entry point.
   const [guidedSetup, setGuidedSetup] = useState<GuidedSetupRequest>();
+  const lastConsumedGuidedIdRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const pending = props.pendingGuidedSetup;
+    if (!pending || lastConsumedGuidedIdRef.current === pending.id) {
+      return;
+    }
+    lastConsumedGuidedIdRef.current = pending.id;
+    setGuidedSetup(pending.request);
+    props.onPendingGuidedSetupConsumed?.();
+  }, [props.pendingGuidedSetup, props.onPendingGuidedSetupConsumed]);
   // Forge connection state for the nav dots. Seeded from main's cached
   // probe so the dots are right before the Git pane is ever opened, then
   // kept fresh by the sections themselves (`onStatusChange`), which is
@@ -590,34 +494,10 @@ export function SettingsScreen(props: {
       cancelled = true;
     };
   }, [desktopApi, enabledForges, reportForgeStatus]);
+  // The pages come from `settingsNavPages`, which search lists too; the nav
+  // adds what it knows about each one's state.
   const navChildren = (target: SettingsSection): SettingsNavChild[] => {
-    if (target === "plugins") {
-      // One child per section of the pane, because the two hold very
-      // different things: connections PwrAgent manages and every thread can
-      // be offered, and servers Codex manages for Codex threads alone. Each
-      // names its section so a click scrolls there, and the gateway child also
-      // answers for a bare Plugins route, which opens at the top of the pane.
-      // The Codex child appears only when there is a Codex to report servers
-      // from; without one the section can say nothing but that it is empty.
-      const codexConfigured = Boolean(
-        snapshot?.models.codex.discovery.selectedCommand,
-      );
-      return [
-        {
-          key: "mcp-gateway",
-          label: "MCP Gateway",
-          sub: PLUGINS_MCP_GATEWAY_SECTION_ID,
-          bareRoute: true,
-        },
-        ...(codexConfigured
-          ? [{
-              key: "codex-mcps",
-              label: "Codex MCPs",
-              sub: PLUGINS_CODEX_MCP_SECTION_ID,
-            }]
-          : []),
-      ];
-    }
+    const pages = settingsNavPages(target, { snapshot, acpEntries: acpCatalog.entries });
     if (target === "models") {
       const codex = snapshot
         ? codexSetupStatus({
@@ -629,92 +509,55 @@ export function SettingsScreen(props: {
       const claude = claudeProviderStatus(
         props.cachedBackends?.find((backend) => backend.kind === "claude")?.claude,
       );
-      const harnesses = providerKindLabel("harness");
-      // The providers that run no threads get rows too, under their own
-      // kind headings, so the nav says they exist. Before, they were
-      // reachable only from the end of the AI Providers page.
-      const services = snapshot
-        ? modelServiceEntries(snapshot, localDecisionListing).map((entry): SettingsNavChild => ({
-            key: entry.focus,
-            label: entry.name,
-            sub: entry.focus,
-            group: providerKindLabel(entry.kind),
-            ...(entry.nav.dot ? { dot: entry.nav.dot } : {}),
-            ...(entry.nav.chip ? { chip: entry.nav.chip } : {}),
-          }))
-        : [];
+      const services = new Map(
+        snapshot
+          ? modelServiceEntries(snapshot, localDecisionListing).map((entry) => [entry.focus, entry.nav])
+          : [],
+      );
+      const agents = new Map(acpCatalog.entries.map((entry) => [entry.registryId, entry]));
       const apiKeysNav = snapshot ? apiKeysNavSummary(snapshot) : undefined;
-      return [
-        {
-          key: "codex",
-          label: "Codex",
-          sub: "codex",
-          group: harnesses,
-          dot: codex?.dot,
-          ...(codex?.navChip ? { chip: codex.navChip } : {}),
-        },
-        {
-          key: "claude",
-          label: "Claude",
-          sub: "claude",
-          group: harnesses,
-          dot: claude.dot,
-          ...(claude.navChip ? { chip: claude.navChip } : {}),
-        },
-        ...displayOrderedAcpEntries(acpCatalog.entries).map((entry) => {
-          const enabled = acpAgentEnabledInSnapshot(snapshot, entry.registryId);
-          const status = acpSetupStatus(entry, { enabled });
-          return {
-            key: entry.registryId,
-            label: entry.name,
-            sub: entry.registryId,
-            group: harnesses,
-            dot: status.dot,
-            ...(status.navChip ? { chip: status.navChip } : {}),
-          };
-        }),
-        ...services,
-        {
-          key: API_KEYS_FOCUS,
-          label: "API Keys",
-          sub: API_KEYS_FOCUS,
-          group: providerKindLabel("credentials"),
-          ...(apiKeysNav ? { dot: apiKeysNav.dot, ...(apiKeysNav.chip ? { chip: apiKeysNav.chip } : {}) } : {}),
-        },
-      ];
+      return pages.map((page): SettingsNavChild => {
+        if (page.key === "codex") {
+          return { ...page, dot: codex?.dot, ...(codex?.navChip ? { chip: codex.navChip } : {}) };
+        }
+        if (page.key === "claude") {
+          return { ...page, dot: claude.dot, ...(claude.navChip ? { chip: claude.navChip } : {}) };
+        }
+        if (page.key === API_KEYS_FOCUS) {
+          return apiKeysNav
+            ? { ...page, dot: apiKeysNav.dot, ...(apiKeysNav.chip ? { chip: apiKeysNav.chip } : {}) }
+            : page;
+        }
+        const agent = agents.get(page.key);
+        if (agent) {
+          const status = acpSetupStatus(agent, {
+            enabled: acpAgentEnabledInSnapshot(snapshot, agent.registryId),
+          });
+          return { ...page, dot: status.dot, ...(status.navChip ? { chip: status.navChip } : {}) };
+        }
+        const nav = services.get(page.key);
+        return {
+          ...page,
+          ...(nav?.dot ? { dot: nav.dot } : {}),
+          ...(nav?.chip ? { chip: nav.chip } : {}),
+        };
+      });
     }
     if (target === "git") {
-      return GIT_NAV_CHILDREN.map((child) =>
-        describeGitNavChild(child, snapshot, forgeStatuses),
-      );
-    }
-    if (target === "federation") {
-      return FEDERATION_NAV_SECTIONS.map((child) => ({
-        key: child.sub,
-        label: child.label,
-        sub: child.sub,
+      return pages.map((page) => ({
+        ...page,
+        ...gitNavChildStatus(page.key as (typeof GIT_NAV_CHILDREN)[number], snapshot, forgeStatuses),
       }));
     }
     if (target === "messaging") {
-      return [
-        // Routes is cross-platform and sits above the platform index on the
-        // hub, so it leads the list in the same order the pane reads. Its
-        // `sub` names no platform, which is what keeps the hub rendered
-        // while `focusSectionId` scrolls to the section.
-        { key: "routes", label: "Routes", sub: "routes" },
-        ...MESSAGING_SETTINGS_PLATFORMS.map((platform): SettingsNavChild => ({
-          key: platform,
-          label: formatMessagingPlatformName(platform),
-          sub: platform,
-          dot: snapshot
-            ? snapshot.messaging[platform].enabled.value
-              ? "ok"
-              : "off"
-            : undefined,
-        })),
-      ];
+      return pages.map((page) => {
+        const platform = messagingPlatformFromSub(page.sub);
+        return platform && snapshot
+          ? { ...page, dot: snapshot.messaging[platform].enabled.value ? "ok" : "off" }
+          : page;
+      });
     }
-    return [];
+    return pages;
   };
   // Crumb label from the same catalog the nav renders. An unknown sub
   // gets no crumb rather than leaking the raw route id into the
@@ -740,6 +583,125 @@ export function SettingsScreen(props: {
     [onOpenMessagingActivity],
   );
 
+  // ── Search ──────────────────────────────────────────────────────────
+  const [searchQuery, setSearchQuery] = useState("");
+  const searching = searchQuery.trim() !== "";
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  // Connections decide which per-connection switches exist. Read once each
+  // time a search starts; the Plugins pane owns keeping them fresh.
+  const [searchConnections, setSearchConnections] = useState<McpConnectionStatus[]>();
+  useEffect(() => {
+    const list = desktopApi?.listMcpConnections;
+    if (!searching || !list) return;
+    let cancelled = false;
+    list().then(
+      (response) => {
+        if (!cancelled) setSearchConnections(response.connections);
+      },
+      // Unknown connections leave those results without a reason, not hidden.
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopApi, searching]);
+  // Built once per change to what it reads, not on every render a typed
+  // query brings (a keystroke, a probe landing).
+  const acpEntries = acpCatalog.entries;
+  const searchItems = useMemo(
+    () => searching
+      ? buildSettingsSearchCorpus({ snapshot, acpEntries, connections: searchConnections })
+      : [],
+    [acpEntries, searchConnections, searching, snapshot],
+  );
+  const { results: searchResults, total: searchTotal } = searchSettings(searchItems, searchQuery);
+  const searchList = useSettingsSearchListState(searchResults);
+  const [openedSearchId, setOpenedSearchId] = useState<string>();
+  const changeSearchQuery = (query: string) => {
+    setSearchQuery(query);
+    setOpenedSearchId(undefined);
+    searchList.reset();
+  };
+
+  const openSearchResult = useCallback((item: SettingsSearchItem) => {
+    setOpenedSearchId(item.id);
+    const { section: target, sub, reveal } = item.target;
+    openRoute(target, sub, reveal ? () => issueReveal(reveal) : undefined);
+  }, [issueReveal, openRoute]);
+
+  const onSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    // Keys that compose text in an input method are the IME's: Enter there
+    // commits a character, not a result.
+    if (event.nativeEvent.isComposing || event.key === "Process") return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (!searching) return;
+      event.preventDefault();
+      searchList.move(event.key === "ArrowDown" ? 1 : -1);
+    } else if (event.key === "Enter") {
+      const item = searchResults[searchList.activeIndex];
+      if (!item) return;
+      event.preventDefault();
+      openSearchResult(item);
+    } else if (event.key === "Escape" && searchQuery !== "") {
+      // Claimed, so nothing behind Settings also acts on this Escape.
+      event.preventDefault();
+      event.stopPropagation();
+      changeSearchQuery("");
+    }
+  };
+
+  // ⌘F (the app's Find chord, routed here by App) and `/` focus the search.
+  const focusSearch = useCallback(() => {
+    const input = searchInputRef.current;
+    // A dialog over Settings owns the keyboard, whichever key asked.
+    if (!input || document.querySelector("[aria-modal='true']")) return;
+    input.focus();
+    input.select();
+  }, []);
+  // The palette's "all settings matches" row opens Settings searching for
+  // its query, with the field focused so the arrows go on from there.
+  const setSearchActiveIndex = searchList.setActiveIndex;
+  const handledSearchRequestRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (
+      openRequest?.query === undefined
+      || openRequest.id === handledSearchRequestRef.current
+    ) {
+      return;
+    }
+    handledSearchRequestRef.current = openRequest.id;
+    setSearchQuery(openRequest.query);
+    setOpenedSearchId(undefined);
+    setSearchActiveIndex(0);
+    focusSearch();
+  }, [focusSearch, openRequest, setSearchActiveIndex]);
+  const searchFocusRequest = props.searchFocusRequest;
+  const lastSearchFocusRequestRef = useRef(searchFocusRequest);
+  useEffect(() => {
+    if (searchFocusRequest === lastSearchFocusRequestRef.current) return;
+    lastSearchFocusRequestRef.current = searchFocusRequest;
+    focusSearch();
+  }, [focusSearch, searchFocusRequest]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "/"
+        || event.defaultPrevented
+        || event.metaKey
+        || event.ctrlKey
+        || event.altKey
+        || isEditableTarget(event)
+        || document.querySelector("[aria-modal='true']")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      focusSearch();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [focusSearch]);
+
   return (
     <section className="settings-screen" aria-label="Settings">
       {/* Left nav — extends full overlay height, mirrors the main
@@ -764,12 +726,37 @@ export function SettingsScreen(props: {
           </button>
         ) : null}
 
+        <SettingsSearchField
+          ref={searchInputRef}
+          activeOptionId={searching ? searchList.activeOptionId : undefined}
+          // Expanded only while there is a list to point at: with no match
+          // the lane shows a sentence, not an empty listbox.
+          expanded={searching && searchResults.length > 0}
+          listboxId={searchList.listboxId}
+          query={searchQuery}
+          onKeyDown={onSearchKeyDown}
+          onQueryChange={changeSearchQuery}
+        />
+
+        {searching ? (
+          <SettingsSearchResults
+            activeIndex={searchList.activeIndex}
+            listboxId={searchList.listboxId}
+            openedId={openedSearchId}
+            query={searchQuery}
+            results={searchResults}
+            total={searchTotal}
+            onActiveIndexChange={searchList.setActiveIndex}
+            onOpen={openSearchResult}
+          />
+        ) : null}
+
         {/* Section list is its own scroll container so the masthead and
             Exit stay pinned. The nav itself is `overflow: hidden`; with
             the rows as direct children the list clipped instead of
             scrolling, and at the 640px minimum window height its tail
             was unreachable by pointer. See `.settings-nav__sections`. */}
-        <div className="settings-nav__sections">
+        <div className="settings-nav__sections" hidden={searching}>
           {SETTINGS_NAV_CATEGORIES.map((category) => (
             <div
               key={category.id}
@@ -784,7 +771,7 @@ export function SettingsScreen(props: {
                 {category.label}
               </p>
               {category.sections.map((id) => {
-                const item = { id, label: SECTION_LABELS.get(id) ?? id };
+                const item = { id, label: SETTINGS_SECTION_LABELS.get(id) ?? id };
                 const isGroup = SETTINGS_NAV_GROUPS.has(item.id);
                 const open = openGroups[item.id] === true;
                 const sublistId = `settings-nav-sublist-${item.id}`;
@@ -811,8 +798,11 @@ export function SettingsScreen(props: {
                 // is (this also covers collapsed Plugins).
                 const parentMarksRoute =
                   parentActive || (isGroup && !open && groupHoldsRoute);
+                // One lane item per section: the row and its sublist share a
+                // wrapper, so a collapsed (zero-height) sublist is not a lane
+                // item of its own and adds no row gap under its parent.
                 return (
-                  <Fragment key={item.id}>
+                  <div key={item.id} className="settings-nav__item">
                     <div
                       className={`settings-nav__row${parentMarksRoute ? " is-active" : ""}`}
                     >
@@ -909,7 +899,7 @@ export function SettingsScreen(props: {
                         </div>
                       </div>
                     ) : null}
-                  </Fragment>
+                  </div>
                 );
               })}
             </div>
@@ -1009,27 +999,29 @@ export function SettingsScreen(props: {
           ) : snapshot ? (
             unsaved.provide(
               <GuidedSetupLaunchProvider launch={setGuidedSetup}>
-                <SettingsSectionBody
-                  acpAgents={acpCatalog.entries}
-                  skillProfileDirectories={props.skillProfileDirectories}
-                  skillProfileThreads={props.skillProfileThreads}
-                  appearanceController={props.appearanceController}
-                  cachedBackends={props.cachedBackends}
-                  claudeSignIn={props.claudeSignIn}
-                  desktopApi={props.desktopApi}
-                  onForgeStatusChange={reportForgeStatus}
-                  onOpenRoute={openRoute}
-                  onOpenThread={props.onOpenThread}
-                  onShowNotice={props.onShowNotice}
-                  onThreadArchived={props.onThreadArchived}
-                  onProfileCreateRequestHandled={props.onProfileCreateRequestHandled}
-                  profileCreateRequested={props.profileCreateRequested}
-                  profiles={props.profiles}
-                  section={section}
-                  settings={props.settings}
-                  snapshot={snapshot}
-                  sub={route.sub}
-                />
+                <SettingsRevealProvider claim={reveals.claim} request={reveals.request}>
+                  <SettingsSectionBody
+                    acpAgents={acpCatalog.entries}
+                    skillProfileDirectories={props.skillProfileDirectories}
+                    skillProfileThreads={props.skillProfileThreads}
+                    appearanceController={props.appearanceController}
+                    cachedBackends={props.cachedBackends}
+                    claudeSignIn={props.claudeSignIn}
+                    desktopApi={props.desktopApi}
+                    onForgeStatusChange={reportForgeStatus}
+                    onOpenRoute={openRoute}
+                    onOpenThread={props.onOpenThread}
+                    onShowNotice={props.onShowNotice}
+                    onThreadArchived={props.onThreadArchived}
+                    onProfileCreateRequestHandled={props.onProfileCreateRequestHandled}
+                    profileCreateRequested={props.profileCreateRequested}
+                    profiles={props.profiles}
+                    section={section}
+                    settings={props.settings}
+                    snapshot={snapshot}
+                    sub={route.sub}
+                  />
+                </SettingsRevealProvider>
               </GuidedSetupLaunchProvider>,
             )
           ) : (
@@ -1051,6 +1043,7 @@ export function SettingsScreen(props: {
           acpAgents={acpCatalog.entries}
           cachedBackends={props.cachedBackends}
           onClose={() => setGuidedSetup(undefined)}
+          onFocusFederationSection={(sub) => openRoute("federation", sub)}
         />
       ) : null}
     </section>
@@ -1550,6 +1543,7 @@ function SettingsSectionBody(props: {
       <FederationSettings
         desktopApi={props.desktopApi}
         focusSectionId={props.sub}
+        onOpenInvites={() => props.onOpenRoute("federation", "pairing")}
         saving={props.settings.saving}
         snapshot={props.snapshot}
         onClearSecret={props.settings.clearSecret}

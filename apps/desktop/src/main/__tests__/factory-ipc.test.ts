@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   FACTORY_MERGE_PR_CHANNEL, FACTORY_READY_PR_CHANNEL, FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
+  FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
 import { resetFactoryCommandBus, sendFactoryUiCommand } from "../shell/factory-command-bus";
@@ -259,5 +260,35 @@ it("requires a local operator top frame for each fleet and PR action", () => {
     invoke(channel, local, { from: "local" });
     invoke(channel, factory, { from: "factory" });
     expect(action.mock.calls).toEqual([[{ from: "local" }], [{ from: "factory" }]]);
+  }
+});
+
+it("limits Factory Federation v2 policy and Refinery controls to local operator top frames", () => {
+  const readPolicies = vi.fn();
+  const setPeerMode = vi.fn();
+  const setRefinery = vi.fn();
+  registerFactoryIpcHandlers({
+    readFactoryProject: read,
+    listFactoryProjects: list,
+    readFactoryFederationPolicies: readPolicies,
+    setFactoryPeerAutopilotMode: setPeerMode,
+    setFactoryRefineryHost: setRefinery,
+  });
+  const local = windowFrame(WINDOW_KIND_MAIN);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const remote = windowFrame(WINDOW_KIND_MAIN, true);
+  const subframe = { ...factory, senderFrame: {} };
+
+  for (const [channel, handler] of [
+    [FACTORY_READ_FEDERATION_POLICIES_CHANNEL, readPolicies],
+    [FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, setPeerMode],
+    [FACTORY_SET_REFINERY_HOST_CHANNEL, setRefinery],
+  ] as const) {
+    for (const denied of [remote, subframe, { ...local, senderFrame: {} }]) {
+      expect(() => invoke(channel, denied, {})).toThrow("local operator");
+    }
+    invoke(channel, factory, { repositoryKey: "github.com/pwrdrvr/pwragent" });
+    invoke(channel, local, { repositoryKey: "github.com/pwrdrvr/pwragent" });
+    expect(handler).toHaveBeenCalledTimes(2);
   }
 });

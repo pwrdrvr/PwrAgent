@@ -1,0 +1,277 @@
+import { mkdir } from "node:fs/promises";
+import { resolve } from "node:path";
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test } from "@playwright/test";
+
+const VIEWPORTS = [
+  { label: "wide-1440", width: 1440, height: 900 },
+  { label: "medium-900", width: 900, height: 760 },
+  { label: "narrow-440", width: 440, height: 860 },
+] as const;
+
+const SCENES = [
+  "setup-track",
+  "setup-remote",
+  "fleet-stuck",
+  "backlog-plan",
+  "policy-remote",
+  "policy-warm-worktrees",
+  "read-failure",
+  "receipt-failed",
+  "receipt-retried",
+] as const;
+
+const A11Y_EXTRA_RULES = [
+  "label-content-name-mismatch",
+  "landmark-main-is-top-level",
+  "landmark-no-duplicate-main",
+  "landmark-unique",
+];
+
+const PR_SHOT_DIR = resolve(import.meta.dirname, "../../../.local/pr-screenshots");
+const CAPTURE_SHOTS = process.env.CAPTURE_GUIDED_SETUP_SHOTS === "1";
+const CAPTURE_PW377 = process.env.CAPTURE_PW377;
+
+test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layout", () => {
+  test("PWR-377 authority and local delivery fit and remain keyboard accessible", async ({ page }) => {
+    for (const theme of ["light", "dark"]) {
+      for (const scene of ["setup-open-pr", "setup-local-delivery"]) {
+        await page.setViewportSize({ width: 1200, height: 1000 });
+        await page.goto(`/factory-guided-setup.html?scene=${scene}&theme=${theme}`);
+        const panel = page.getByTestId(scene === "setup-open-pr" ? "factory-setup-step-authority" : "factory-setup-step-workflow");
+        await expect(panel).toBeVisible();
+        if (CAPTURE_PW377) {
+          await mkdir(PR_SHOT_DIR, { recursive: true });
+          await panel.screenshot({ path: resolve(PR_SHOT_DIR, `pwr377-${CAPTURE_PW377}-${scene}-${theme}.png`) });
+        }
+        if (CAPTURE_PW377 === "before") continue;
+        await page.setViewportSize({ width: 650, height: 1080 });
+        if (scene === "setup-open-pr") {
+          const group = panel.getByRole("radiogroup", { name: "Open PR authority" });
+          const ask = group.getByRole("radio", { name: "Asks you first" });
+          await expect(ask).toBeVisible();
+          await ask.press("ArrowRight");
+          await expect(group.getByRole("radio", { name: "Auto (Draft PR)" })).toBeFocused();
+          await expect(group.getByRole("radio", { name: "Auto (Draft PR)" })).toHaveAttribute("aria-checked", "true");
+        } else {
+          await expect(panel.getByText("Independent local review")).toBeVisible();
+          await expect(panel.getByText("pnpm test")).toBeVisible();
+        }
+        expect(await page.evaluate(() => window.guidedSetupInvariants!.checkGeometry("pwr377"))).toEqual([]);
+      }
+    }
+  });
+
+  test("PWR-377 local landing shows four proof tiles and both landing methods", async ({ page }) => {
+    for (const theme of ["light", "dark"]) {
+      for (const width of [1200, 650]) {
+        await page.setViewportSize({ width, height: 950 });
+        await page.goto(`/factory-guided-setup.html?scene=local-landing&theme=${theme}`);
+        const drawer = page.getByTestId("factory-local-drawer");
+        await expect(drawer.getByTestId("factory-local-proof").locator(".factory-proof-tile")).toHaveCount(4);
+        await expect(drawer.getByRole("button", { name: "Squash merge into main" })).toBeEnabled();
+        if (CAPTURE_PW377 === "after" && width === 1200) {
+          await mkdir(PR_SHOT_DIR, { recursive: true });
+          await drawer.screenshot({ path: resolve(PR_SHOT_DIR, `pwr377-after-local-landing-${theme}.png`) });
+        }
+        const method = drawer.getByRole("radiogroup", { name: "Local landing method" });
+        await method.getByRole("radio", { name: "Squash merge" }).press("ArrowRight");
+        await expect(method.getByRole("radio", { name: "Fast-forward" })).toBeFocused();
+        await expect(drawer.getByRole("button", { name: "Fast-forward main" })).toBeEnabled();
+      }
+    }
+  });
+
+  test("geometric, hit-test, and zero-overflow invariants hold across 1440/900/440px for every scene", async ({ page }) => {
+    for (const vp of VIEWPORTS) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      for (const scene of SCENES) {
+        await test.step(`${scene} @ ${vp.label}`, async () => {
+          await page.goto(`/factory-guided-setup.html?scene=${scene}&theme=dark`);
+          await expect(page.getByTestId("factory-window")).toBeVisible();
+          const violations = await page.evaluate(
+            (s) => window.guidedSetupInvariants!.checkGeometry(s),
+            `${scene}:${vp.label}`,
+          );
+          expect(violations, `Geometry violations on ${scene} @ ${vp.label}`).toEqual([]);
+        });
+      }
+    }
+  });
+
+  test("fleet health and read health popovers stay within viewport bounds and toolbar has 0px CLS on read-state toggles", async ({ page }) => {
+    for (const vp of VIEWPORTS) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.goto("/factory-guided-setup.html?scene=read-failure&theme=dark");
+      await expect(page.getByTestId("factory-viewbar")).toBeVisible();
+
+      // Measure toolbar vertical & horizontal stability while toggling read-health partial <-> ok <-> partial.
+      const measureToolbar = () => page.evaluate(() => {
+        const bar = document.querySelector<HTMLElement>('[data-testid="factory-viewbar"]')!;
+        const left = bar.querySelector<HTMLElement>(".factory-viewbar__left")!;
+        const right = bar.querySelector<HTMLElement>(".factory-viewbar__right")!;
+        const fleet = document.querySelector<HTMLElement>('[data-testid="factory-fleet-health"]')!;
+        const tabs = document.querySelector<HTMLElement>(".factory-segmented")!;
+        const refresh = document.querySelector<HTMLElement>(".factory-refresh-btn")!;
+        const barRect = bar.getBoundingClientRect();
+        const rightRect = right.getBoundingClientRect();
+        const fleetRect = fleet.getBoundingClientRect();
+        const tabsRect = tabs.getBoundingClientRect();
+        const refreshRect = refresh.getBoundingClientRect();
+        const leftOverlapsRight = [...left.querySelectorAll<HTMLElement>("button")].some((btn) => {
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          const horizOverlap = r.right > rightRect.left + 0.5 && r.left < rightRect.right - 0.5;
+          const vertOverlap = r.bottom > rightRect.top + 0.5 && r.top < rightRect.bottom - 0.5;
+          return horizOverlap && vertOverlap;
+        });
+        return {
+          barHeight: barRect.height,
+          tabsLeft: tabsRect.left,
+          fleetLeft: fleetRect.left,
+          fleetRight: fleetRect.right,
+          fleetTop: fleetRect.top,
+          refreshLeft: refreshRect.left,
+          leftOverlapsRight,
+        };
+      });
+
+      const before = await measureToolbar();
+      expect(before.leftOverlapsRight, `left toolbar buttons overlap right health strip at ${vp.label}`).toBe(false);
+
+      await page.getByTestId("toggle-read-health").click();
+      const mid = await measureToolbar();
+
+      await page.getByTestId("toggle-read-health").click();
+      const after = await measureToolbar();
+
+      expect(Math.abs(mid.barHeight - before.barHeight), `viewbar height shift at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.barHeight - before.barHeight), `viewbar height return at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.tabsLeft - before.tabsLeft), `center tabs x shift at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.tabsLeft - before.tabsLeft), `center tabs x return at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.fleetLeft - before.fleetLeft), `fleet control x shift (partial->ok) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.fleetRight - before.fleetRight), `fleet control right shift (partial->ok) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.fleetTop - before.fleetTop), `fleet control y shift (partial->ok) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.fleetLeft - before.fleetLeft), `fleet control x shift (ok->partial) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.fleetTop - before.fleetTop), `fleet control y shift (ok->partial) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.refreshLeft - before.refreshLeft), `refresh button x shift at ${vp.label}`).toBeLessThanOrEqual(1);
+
+      // Open Fleet health popover and verify viewport bounds, Escape dismissal + focus restoration, and outside pointerdown dismissal.
+      const fleetTrigger = page.getByTestId("factory-fleet-health");
+      await fleetTrigger.click();
+      await expect(page.getByTestId("factory-fleet-popover")).toBeVisible();
+      const fleetPopoverViolations = await page.evaluate(
+        (label) => window.guidedSetupInvariants!.checkPopover('[data-testid="factory-fleet-popover"]', label),
+        `fleet-popover:${vp.label}`,
+      );
+      expect(fleetPopoverViolations, `fleet popover bounds at ${vp.label}`).toEqual([]);
+      // Focus inside popover, press Escape -> must close AND restore focus to trigger (UI Law 8).
+      await page.locator('[data-testid="factory-fleet-popover"] button').first().focus();
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("factory-fleet-popover")).toHaveCount(0);
+      await expect(fleetTrigger).toBeFocused();
+      // Re-open and dismiss via outside pointerdown.
+      await fleetTrigger.click();
+      await expect(page.getByTestId("factory-fleet-popover")).toBeVisible();
+      await page.locator('[data-testid="factory-window"]').click({ position: { x: 8, y: 8 } });
+      await expect(page.getByTestId("factory-fleet-popover")).toHaveCount(0);
+
+      // Open Read health popover and verify viewport bounds, Escape dismissal + focus restoration, and outside pointerdown dismissal.
+      const readTrigger = page.getByTestId("factory-read-health-trigger");
+      await readTrigger.click();
+      await expect(page.getByTestId("factory-read-health-popover")).toBeVisible();
+      const readPopoverViolations = await page.evaluate(
+        (label) => window.guidedSetupInvariants!.checkPopover('[data-testid="factory-read-health-popover"]', label),
+        `read-popover:${vp.label}`,
+      );
+      expect(readPopoverViolations, `read popover bounds at ${vp.label}`).toEqual([]);
+      await page.locator('[data-testid="factory-read-health-popover"] button').first().focus();
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("factory-read-health-popover")).toHaveCount(0);
+      await expect(readTrigger).toBeFocused();
+      await readTrigger.click();
+      await expect(page.getByTestId("factory-read-health-popover")).toBeVisible();
+      await page.locator('[data-testid="factory-window"]').click({ position: { x: 8, y: 8 } });
+      await expect(page.getByTestId("factory-read-health-popover")).toHaveCount(0);
+    }
+  });
+
+  test("WCAG 2.2 AA + label-content-name-mismatch + landmark audit passes in Light and Dark themes", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (CAPTURE_SHOTS) {
+      await mkdir(PR_SHOT_DIR, { recursive: true });
+    }
+    for (const theme of ["light", "dark"] as const) {
+      for (const scene of SCENES) {
+        await test.step(`axe ${scene} (${theme})`, async () => {
+          await page.goto(`/factory-guided-setup.html?scene=${scene}&theme=${theme}`);
+          await expect(page.getByTestId("factory-window")).toBeVisible();
+          const audit = await new AxeBuilder({ page })
+            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+            .withRules(A11Y_EXTRA_RULES)
+            .analyze();
+          expect(
+            audit.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
+            `axe violations on ${scene} (${theme})`,
+          ).toEqual([]);
+
+          if (CAPTURE_SHOTS && ["setup-track", "fleet-stuck", "backlog-plan", "receipt-failed", "policy-remote"].includes(scene)) {
+            await page.screenshot({
+              path: resolve(PR_SHOT_DIR, `after-${scene}-${theme}.png`),
+            });
+          }
+        });
+      }
+    }
+  });
+});
+
+test("warm worktree purge is keyboard reachable and restores focus on cancel", async ({ page }) => {
+  await page.setViewportSize({ width: 520, height: 810 });
+  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&theme=dark&poolDialog=1");
+  const slideover = page.getByRole("dialog", { name: "Factory" });
+  const pool = page.getByTestId("factory-worktree-pool-section");
+  const purge = pool.getByRole("button", { name: "Purge…", exact: true });
+  await purge.click();
+  await expect(pool.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(slideover).toBeVisible();
+  await expect(purge).toBeFocused();
+  await expect(pool.getByRole("list", { name: "Warm worktree slots" }).getByRole("listitem")).toHaveCount(4);
+  await page.keyboard.press("Escape");
+  await expect(slideover).toHaveCount(0);
+});
+
+test("Autopilot can override a repository-sourced worktree pool size", async ({ page }) => {
+  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&repoPool=1");
+  const pool = page.getByTestId("factory-worktree-pool-section");
+  await expect(pool.getByText("Repo .pwragent/FACTORY.md", { exact: true })).toBeVisible();
+  await pool.getByRole("button", { name: "Fewer warm worktrees" }).click();
+  await expect(pool.getByRole("group", { name: "Warm worktree pool size" })).toContainText("3");
+  await expect(pool.getByText("Profile", { exact: true })).toBeVisible();
+});
+
+test("a rejected pool purge keeps confirmation visible and reports the owner error", async ({ page }) => {
+  await page.setViewportSize({ width: 520, height: 810 });
+  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&failPool=1");
+  const pool = page.getByTestId("factory-worktree-pool-section");
+  await pool.getByRole("button", { name: "Purge…", exact: true }).click();
+  await pool.getByRole("button", { name: "Purge worktrees", exact: true }).click();
+  await expect(pool.getByRole("alert")).toHaveText("Factory owner is unavailable.");
+  await expect(pool.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+});
+
+test("capture Factory worktree pool before and after", async ({ page }) => {
+  test.skip(!CAPTURE_SHOTS, "Screenshots are requested explicitly.");
+  await mkdir(PR_SHOT_DIR, { recursive: true });
+  await page.setViewportSize({ width: 568, height: 1740 });
+  for (const theme of ["light", "dark"]) {
+    for (const [scene, label] of [["policy-before-worktrees", "before"], ["policy-warm-worktrees", "after"]]) {
+      await page.goto(`/factory-guided-setup.html?scene=${scene}&theme=${theme}`);
+      const section = page.getByTestId("factory-placement-isolation-section");
+      await expect(section).toBeVisible();
+      await expect(page.getByTestId("factory-worktree-pool-section")).toHaveCount(label === "after" ? 1 : 0);
+      await section.screenshot({ path: resolve(PR_SHOT_DIR, `pwr-379-${label}-${theme}.png`) });
+    }
+  }
+});

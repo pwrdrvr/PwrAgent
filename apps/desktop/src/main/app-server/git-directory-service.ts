@@ -1467,6 +1467,14 @@ export class GitDirectoryService {
     });
   }
 
+  async allocateFactoryPoolPath(repoRoot: string, backend: AppServerBackendKind): Promise<string> {
+    const checkout = await computeWorktreePath({
+      backend, repoRoot, codexHome: this.codexHome, homeDir: this.homeDir,
+      storage: await this.resolveStorage(), worktreeFolder: await this.resolveWorktreeFolder(),
+    });
+    return path.join(await realpath(path.dirname(checkout)), path.basename(checkout));
+  }
+
   // Stack callers hold the clone's worktree mutation lock and the operation
   // journal lock across reservation, checkout creation and provider admission.
   async reserveStackWorktree(params: {

@@ -292,7 +292,7 @@ describe("collectFactoryProject cached mergeability and local state enrichment",
             managedReview: "settled",
           }],
         ]),
-        readReview: () => undefined,
+        readReview: () => undefined, prImportPolicy: () => "all" as const,
         now: () => 2000,
       },
     );

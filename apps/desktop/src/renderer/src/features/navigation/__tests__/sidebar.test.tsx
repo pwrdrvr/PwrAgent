@@ -53,6 +53,7 @@ import { LENS_CARD_HOVER_DELAY_MS } from "../LensCard";
 import { RendererUpdateEvent, snapshotRendererUpdates } from "../../../lib/renderer-update-diagnostics";
 import { DRAFT_REACTIONS_RESOURCE_PREFIX, PINNED_GROUP_RESOURCE_ID } from "../../../lib/navigation-window-demand";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
+import { ThreadMetaChips } from "../ThreadMetaChips";
 import { TOP_DOCK_CLASS, DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { ThreadDependencyIndicatorsContext } from "../../thread-dependencies/useThreadDependencyIndicators";
@@ -69,6 +70,7 @@ import {
 } from "../../forge-automation/thread-hands-off";
 import type { Editor } from "@tiptap/react";
 import { ComposerTiptapInput } from "../../composer/ComposerTiptapInput";
+import { ThreadFindBar } from "../../thread-detail/ThreadFindBar";
 import {
   documentTabStops,
   pressEscape,
@@ -6456,7 +6458,84 @@ describe("Sidebar", () => {
     expect(onArchiveThread).toHaveBeenCalledWith(sharedThread);
   });
 
-  it("asks for composer focus only after a real mouse press on the row", () => {
+  it("requests composer focus on Escape from the open thread row", async () => {
+    const onRequestComposerFocus = vi.fn();
+    const onSelectThread = vi.fn();
+    const otherThread = { ...sharedThread, id: "thread-2", title: "Other thread" };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={[sharedThread, otherThread]}
+        loading={false}
+        selectedItemKey="codex:thread-1"
+        threads={[sharedThread, otherThread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onRequestComposerFocus={onRequestComposerFocus}
+        onSelectThread={onSelectThread}
+      />,
+    );
+    const otherRow = screen.getByRole("button", { name: otherThread.title });
+    otherRow.focus();
+    fireEvent.keyDown(otherRow, { key: "Escape" });
+
+    const openRow = screen.getByRole("button", { name: sharedThread.title });
+    openRow.focus();
+    fireEvent.keyDown(openRow, { key: "Escape", shiftKey: true });
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    await waitFor(() => expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(openRow));
+    expect(onSelectThread).not.toHaveBeenCalled();
+  });
+
+  it("dismisses Find before Escape can hand off the open row's focus", () => {
+    const onRequestComposerFocus = vi.fn();
+    function SidebarWithFind() {
+      const transcriptRef = useRef<HTMLDivElement>(null);
+      const [findOpen, setFindOpen] = useState(true);
+      return (
+        <>
+          <Sidebar
+            backends={backends}
+            browseMode="recents"
+            directories={directories}
+            inboxThreads={[sharedThread]}
+            loading={false}
+            selectedItemKey="codex:thread-1"
+            threads={[sharedThread]}
+            onBrowseModeChange={() => undefined}
+            onCreateThread={async () => undefined}
+            onOpenLaunchpad={async () => undefined}
+            onRequestComposerFocus={onRequestComposerFocus}
+            onSelectThread={() => undefined}
+          />
+          <div ref={transcriptRef} />
+          {findOpen && <ThreadFindBar containerRef={transcriptRef} onClose={() => setFindOpen(false)} />}
+        </>
+      );
+    }
+    render(<SidebarWithFind />);
+    const find = screen.getByRole("search", { name: "Find in thread" });
+    const openRow = screen.getByRole("button", { name: sharedThread.title });
+    act(() => openRow.focus());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(find).not.toBeInTheDocument();
+    expect(openRow).toHaveFocus();
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(openRow);
+  });
+
+  it("asks for composer focus on selection only after a real mouse press on the row", () => {
     const onSelectThread = vi.fn();
     render(
       <Sidebar
@@ -9213,6 +9292,7 @@ describe("Sidebar", () => {
 
   it("keeps an escaped directory pin drag canceled through release", async () => {
     const onReorderThreadPins = vi.fn(async () => undefined);
+    const onRequestComposerFocus = vi.fn();
 
     render(
       <Sidebar
@@ -9228,13 +9308,13 @@ describe("Sidebar", () => {
         onCreateThread={async () => undefined}
         onOpenLaunchpad={async () => undefined}
         onReorderThreadPins={onReorderThreadPins}
+        onRequestComposerFocus={onRequestComposerFocus}
         onSelectThread={() => undefined}
       />,
     );
 
-    const row = screen
-      .getByRole("button", { name: /Cross-project cleanup/i })
-      .closest(".thread-row-shell");
+    const openRow = screen.getByRole("button", { name: /Cross-project cleanup/i });
+    const row = openRow.closest(".thread-row-shell");
     vi.spyOn(row!, "getBoundingClientRect").mockReturnValue({
       bottom: 200,
       height: 100,
@@ -9255,12 +9335,17 @@ describe("Sidebar", () => {
       expect(appendTarget).toHaveClass("is-drop-target-before");
     });
 
-    fireEvent.keyDown(window, { key: "Escape" });
+    act(() => openRow.focus());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
     expect(
       screen.queryByRole("separator", {
         name: "Pin thread after pinned threads for PwrAgent",
       }),
     ).not.toBeInTheDocument();
+    expect(openRow).toHaveFocus();
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
     releaseThreadPinPointer({ x: 50, y: 90 });
     expect(onReorderThreadPins).not.toHaveBeenCalled();
   });
@@ -10682,28 +10767,22 @@ describe("Sidebar", () => {
     const directoryChip = screen.getByRole("button", {
       name: "Copy path for worktree PwrAgent",
     });
+    // The row's card shows the folder and copies its path; the chip only copies.
     fireEvent.mouseEnter(directoryChip);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "/Users/fixture-user/.codex/worktrees/0f38/PwrAgent\nClick to copy to clipboard"
-    );
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     fireEvent.mouseLeave(directoryChip);
 
     await clickElement(directoryChip);
     const branchChip = screen.getByRole("button", {
       name: "Copy branch codex/thread-centric-ui",
     });
+    // The branch shows its name; the row's card carries its Git state.
     fireEvent.focus(branchChip);
-    await waitFor(() => {
-      expect(
-        screen
-          .getAllByRole("tooltip")
-          .some(
-            (tooltip) =>
-              tooltip.textContent ===
-              "codex/thread-centric-ui\nClick to copy to clipboard"
-          )
-      ).toBe(true);
-    });
+    expect(
+      screen
+        .queryAllByRole("tooltip")
+        .some((tooltip) => tooltip.textContent?.includes("codex/thread-centric-ui"))
+    ).toBe(false);
     fireEvent.blur(branchChip);
     await clickElement(branchChip);
 
@@ -10717,7 +10796,7 @@ describe("Sidebar", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows base branch and behind-base metadata in the branch tooltip", async () => {
+  it("shows base branch, behind-base and branch diff metadata in the Star Map branch tooltip", async () => {
     const threadWithBase = {
       ...sharedThread,
       gitWorkingState: {
@@ -10732,25 +10811,14 @@ describe("Sidebar", () => {
         baseBehindCommitCount: 2,
         baseAheadCommitCount: 5,
         isBehindBase: true,
+        baseDiffFiles: 8,
+        baseDiffAdditions: 1204,
+        baseDiffDeletions: 37,
       },
     };
 
-    render(
-      <Sidebar
-        backends={backends}
-        browseMode="recents"
-        directories={directories}
-        inboxThreads={[threadWithBase]}
-        loading={false}
-        creatingThread={undefined}
-        selectedItemKey="codex:thread-1"
-        threads={[threadWithBase]}
-        onBrowseModeChange={() => undefined}
-        onCreateThread={async () => undefined}
-        onOpenLaunchpad={async () => undefined}
-        onSelectThread={() => undefined}
-      />
-    );
+    // No row card on the Star Map, so its branch chip keeps the tooltip.
+    render(<ThreadMetaChips thread={threadWithBase} />);
 
     const branchChip = screen.getByRole("button", {
       name: "Copy branch codex/thread-centric-ui",
@@ -10766,6 +10834,7 @@ describe("Sidebar", () => {
           "Base tip: 222222222222",
           "Behind base: 2 commits",
           "Ahead of base: 5 commits",
+          `Changes: +${(1204).toLocaleString()} -37 in 8 files`,
           "Click to copy to clipboard",
         ].join("\n"),
       );
@@ -13886,7 +13955,7 @@ it("opens a project launchpad from the palette and reveals its folder without ta
   try {
     const { rerender } = render(view({ browseMode: "inbox", threadJumpOpen: true }));
     const composer = screen.getByRole("textbox", { name: "New thread message" });
-    const input = screen.getByRole("textbox", { name: "Jump to thread or project" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread or project" });
     fireEvent.change(input, { target: { value: "PwrAgent" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onOpenLaunchpad).toHaveBeenCalledWith(expect.objectContaining({ key: directories[0]!.key }));
@@ -13907,7 +13976,7 @@ it("opens a project launchpad from the palette and reveals its folder without ta
     // the normal-flow section must remain the scroll target on repeated jumps.
     for (const project of [props.directories[1]!, props.directories[0]!]) {
       rerender(view({ threadJumpOpen: true }));
-      const search = screen.getByRole("textbox", { name: "Jump to thread or project" });
+      const search = screen.getByRole("combobox", { name: "Jump to thread or project" });
       fireEvent.change(search, { target: { value: project.label } });
       fireEvent.keyDown(search, { key: "Enter" });
       scrollIntoView.mockClear();
@@ -14389,7 +14458,7 @@ describe("⌘K jump keeps the lens", () => {
 
   const jumpTo = (query: string): void => {
     fireEvent.click(screen.getByRole("button", { name: "Open jump" }));
-    const input = screen.getByRole("textbox", { name: "Jump to thread or project" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread or project" });
     fireEvent.change(input, { target: { value: query } });
     fireEvent.keyDown(input, { key: "Enter" });
   };

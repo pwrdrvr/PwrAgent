@@ -96,7 +96,7 @@ describe("manage_mcp_connections", () => {
         displayName: "Datadog",
         serverUrl: "https://mcp.example.com/mcp",
         setupState: "not_authorized" as const,
-        nextStep: "A person has to authorize Datadog in Settings → Plugins.",
+        nextStep: "A person has to authorize Datadog in Settings → Plugins & MCPs.",
       },
     }));
     const router = buildPwrAgentMcpConnectionToolRouter(handler);

@@ -15,7 +15,7 @@ import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { ThreadEvacuationService } from "../../federation/thread-evacuation-service";
 import { isFederationWindowWebContents } from "../federation-window-registry";
-import { subscribersForChannel } from "../window-channels";
+import { broadcastLocalMainWindowEvent } from "../window-channels";
 
 /** Byte updates arrive once per chunk; a few frames a second is plenty. */
 const UPDATE_INTERVAL_MS = 250;
@@ -26,11 +26,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 let lastSentAt = 0;
 
 function broadcast(snapshot: ThreadEvacuationSnapshot): void {
-  for (const webContents of subscribersForChannel(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL)) {
-    if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
-      webContents.send(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, snapshot);
-    }
-  }
+  broadcastLocalMainWindowEvent(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, snapshot);
 }
 
 /** Throttled, except that a run's end is always sent at once. */
@@ -62,15 +58,28 @@ export function registerThreadEvacuationIpc(): void {
     progressThrottleMs: UPDATE_INTERVAL_MS,
   });
   service = active;
-  ipcMain.handle(FEDERATION_EVACUATION_START_CHANNEL, (_event, request: StartThreadEvacuationRequest) =>
-    active.start(request));
-  ipcMain.handle(FEDERATION_EVACUATION_CANCEL_CHANNEL, (_event, request: ThreadEvacuationIdRequest): void => {
+  ipcMain.handle(FEDERATION_EVACUATION_START_CHANNEL, (event, request: StartThreadEvacuationRequest) => {
+    if (isFederationWindowWebContents(event?.sender)) {
+      throw new Error("A remote window cannot evacuate this machine's threads.");
+    }
+    return active.start(request);
+  });
+  ipcMain.handle(FEDERATION_EVACUATION_CANCEL_CHANNEL, (event, request: ThreadEvacuationIdRequest): void => {
+    if (isFederationWindowWebContents(event?.sender)) {
+      throw new Error("A remote window cannot cancel this machine's thread evacuation.");
+    }
     active.cancel(request?.evacuationId);
   });
-  ipcMain.handle(FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL, (_event, request: ThreadEvacuationIdRequest) =>
-    active.retryFailed(request?.evacuationId));
-  ipcMain.handle(FEDERATION_EVACUATION_SNAPSHOT_CHANNEL, (): ThreadEvacuationSnapshot | null =>
-    active.snapshot() ?? null);
+  ipcMain.handle(FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL, (event, request: ThreadEvacuationIdRequest) => {
+    if (isFederationWindowWebContents(event?.sender)) {
+      throw new Error("A remote window cannot retry this machine's thread evacuation.");
+    }
+    return active.retryFailed(request?.evacuationId);
+  });
+  ipcMain.handle(FEDERATION_EVACUATION_SNAPSHOT_CHANNEL, (event): ThreadEvacuationSnapshot | null =>
+    isFederationWindowWebContents(event?.sender)
+      ? null
+      : active.snapshot() ?? null);
 }
 
 export function disposeThreadEvacuationIpc(): void {

@@ -464,6 +464,15 @@ jobs:
           if-no-files-found: ${{ steps.lint-parallel.outputs.model_request_outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 30
 
+      - name: Upload federation transcript hydration measurements
+        if: ${{ !cancelled() && (steps.lint-parallel.outputs.federation_hydration_outcome == 'success' || steps.lint-parallel.outputs.federation_hydration_outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: federation-hydration-results-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/federation-hydration-result.json
+          if-no-files-found: ${{ steps.lint-parallel.outputs.federation_hydration_outcome == 'success' && 'error' || 'ignore' }}
+          retention-days: 30
+
   build:
     name: Build
     runs-on: ubuntu-latest
@@ -506,8 +515,33 @@ jobs:
           node-version: "^24.22.1"
           cache-electron: "true"
 
+      # The hosted Ubuntu image already has Chromium's shared libraries.
+      # `--with-deps` runs apt-get, which has cancelled this 10-minute job
+      # while downloading fonts and Mesa, before the layout tests start.
       - name: Install Chromium headless shell
-        run: pnpm --filter @pwragent/desktop exec playwright install --with-deps --only-shell chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/playwright-install.log"
+          pnpm --filter @pwragent/desktop exec playwright install --only-shell chromium 2>&1 | tee "$log"
+          if grep -E -q 'azure\.archive\.ubuntu\.com|apt-get|Installing dependencies' "$log"; then
+            echo "::error::Chromium install contacted apt or the Ubuntu archive."
+            exit 1
+          fi
+          shell_bin="$(find "${HOME}/.cache/ms-playwright" -type f -name chrome-headless-shell -print -quit)"
+          if [[ -z "${shell_bin}" ]]; then
+            echo "::error::Chromium headless shell was not installed."
+            exit 1
+          fi
+          version="$("${shell_bin}" --version)"
+          echo "${version}"
+          {
+            echo "Installed the pinned Chromium headless shell without apt."
+            echo "Chromium headless shell: ${version}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check renderer layout startup with port 5591 occupied
+        run: node --test apps/desktop/renderer-layout/web-server-collision.test.mjs
 
       - name: Check renderer layout
         run: pnpm --filter @pwragent/desktop test:renderer-layout
@@ -802,6 +836,7 @@ jobs:
         env:
           PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
+          PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/first
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         timeout-minutes: 20
@@ -828,6 +863,7 @@ jobs:
         shell: bash
         env:
           PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/retry
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
@@ -851,6 +887,16 @@ jobs:
         with:
           name: windows-main-unit-retry-lane-${{ matrix.lane }}
           path: .local/ci/retry/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Git bundle handoff timings and Trace2
+        if: ${{ !cancelled() && always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-main-git-bundle-handoff-lane-${{ matrix.lane }}-attempt-${{ github.run_attempt }}
+          path: .local/ci/git-bundle-handoff/
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
@@ -1559,6 +1605,7 @@ jobs:
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
           # Test-only phase evidence for the v1.4.12 native relay timeout.
           PWRAGENT_NATIVE_ORACLE_PROFILE: ${{ github.workspace }}/.local/ci/native-relay-profile.jsonl
+          PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/first
         run: |
           if [[ "$UNIT_MODE" == "selected" ]]; then
             pnpm exec node scripts/ci/run-pr-test-impact.mjs unit macos ${{ matrix.lane }}
@@ -1578,6 +1625,7 @@ jobs:
           PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
+          PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/retry
         run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
 
       - name: Record retry slice
@@ -1601,6 +1649,7 @@ jobs:
           path: |
             .local/ci/macos-unit-results.json
             .local/ci/native-relay-profile.jsonl
+            .local/ci/git-bundle-handoff/
             .local/ci/retry/
           include-hidden-files: true
           if-no-files-found: ignore

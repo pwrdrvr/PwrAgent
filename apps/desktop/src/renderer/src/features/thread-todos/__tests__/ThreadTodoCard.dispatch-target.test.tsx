@@ -182,7 +182,7 @@ async function openPicker() {
   await settle();
 }
 
-const optionNames = () => screen.queryAllByRole("option").map((option) => option.querySelector(".jump-palette__row-title")?.textContent);
+const optionNames = () => screen.queryAllByRole("row").map((row) => row.querySelector(".jump-palette__row-title")?.textContent);
 
 describe("to-do dispatch target", () => {
   it("previews an existing thread request without sending until the operator clicks Send", async () => {
@@ -193,7 +193,7 @@ describe("to-do dispatch target", () => {
     expect(screen.queryByRole("button", { name: /^Machine:/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Search" })).toBeNull();
     await search("42");
-    await act(async () => { fireEvent.click(within(screen.getByRole("option")).getByRole("button", { name: /Refresh PR #42/ })); });
+    await act(async () => { fireEvent.click(screen.getByRole("row", { name: /Refresh PR #42/ })); });
     expect(onRun).not.toHaveBeenCalled();
     expect(api.getNavigationQueryPage).toHaveBeenCalledWith(
       expect.objectContaining({ inventory: "owner", query: { kind: "search", text: "42" } }), expect.any(String));
@@ -268,14 +268,14 @@ describe("to-do dispatch target", () => {
     });
     await openPicker();
     expect(optionNames()).toEqual(["Rebalance desktop E2E shard durations"]);
-    expect(within(screen.getByRole("option")).getByText("ci/refit-desktop-e2e-shards")).toBeTruthy();
-    expect(within(screen.getByRole("option")).getByText("PwrAgnt")).toBeTruthy();
+    expect(within(screen.getByRole("row")).getByText("ci/refit-desktop-e2e-shards")).toBeTruthy();
+    expect(within(screen.getByRole("row")).getByText("PwrAgnt")).toBeTruthy();
     await search("bench");
     expect(optionNames()).toEqual(["Benchmark the limiter under load"]);
     await search("refresh");
     expect(optionNames()).toEqual(["Refresh PR #42"]);
     await search("quarterly forecast");
-    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    expect(screen.queryAllByRole("row")).toHaveLength(0);
     expect(screen.getByText("No threads match")).toBeTruthy();
   });
 
@@ -323,9 +323,9 @@ describe("to-do dispatch target", () => {
     await search("refresh pr");
     expect(optionNames()).toEqual(["Refresh PR #42", "Refresh PR #42 on the lab"]);
     expect(screen.getByText("Other instances")).toBeTruthy();
-    const peer = screen.getAllByRole("option")[1]!;
+    const peer = screen.getAllByRole("row")[1]!;
     expect(peer.textContent).toContain("lab-mini / default");
-    fireEvent.click(within(peer).getByRole("button", { name: /Refresh PR #42 on the lab/ }));
+    fireEvent.click(peer);
     fireEvent.click(screen.getByRole("button", { name: "Send request" }));
     expect(onRun).toHaveBeenCalledWith(card, { messageTarget: {
       backend: "codex", threadId: "lab-thread", title: "Refresh PR #42 on the lab",
@@ -343,7 +343,7 @@ describe("to-do dispatch target", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Handoff options" })); });
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Send to thread…" }));
     await search("42");
-    fireEvent.click(within(screen.getByRole("option")).getByRole("button", { name: /Refresh PR #42/ }));
+    fireEvent.click(screen.getByRole("row", { name: /Refresh PR #42/ }));
     expect(onRun).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Send request" }));
     const selected = onRun.mock.calls[0]?.[1]?.messageTarget;
@@ -843,4 +843,26 @@ describe("to-do card access", () => {
     expect(accessChip().getAttribute("aria-label")).toBe("Access for the new thread: Full Access");
     expect(openAccess().textContent).toContain("Starting the thread asks you to confirm it.");
   });
+});
+
+it("shows the saved Director destination and starts on that machine without a picker change", async () => {
+  const todo: ThreadTodo = {
+    ...card, backend: "codex", ownerKind: "project", threadId: "director-todo:fixture",
+    sourceProject: undefined, targetProject: ATLAS,
+    action: {
+      type: "start_thread", prompt: "Preserved spoken request", executionMode: "full-access", placement: "top_level",
+      directorDestination: { instanceId: WIN.instanceId, instanceLabel: WIN.label, isLocal: false },
+    },
+    dispatchDefaults: { thread: { backend: "codex" }, threadExecutionMode: "default" },
+  };
+  const { onRun, api } = setup({ todo });
+  await settle();
+  const machine = chip("Machine for the new thread") as HTMLButtonElement;
+  expect(machine.textContent).toContain(WIN.label);
+  expect(machine.disabled).toBe(true);
+  expect(api.listThreadTodoDispatchEnvironments.mock.calls).toEqual([[{
+    projectKey: ATLAS.key, federationTarget: { scope: "remote", instanceId: WIN.instanceId },
+  }]]);
+  fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+  expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: WIN.instanceId });
 });

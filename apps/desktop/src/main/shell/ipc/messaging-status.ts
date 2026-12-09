@@ -71,6 +71,8 @@ import { getDesktopSettingsService } from "../../settings/desktop-settings-singl
 import type { DesktopSettingsService } from "../../settings/desktop-settings-service";
 import { resolveRuntimeMessagingOverride } from "../../runtime-flags";
 import { getRuntimeMessagingLeaseCoordinator } from "../../runtime-messaging-lease";
+import { isFederationWindowWebContents } from "../federation-window-registry";
+import { isLocalOnlyMainWindowEventChannel } from "../main-window-channels";
 import { subscribersForChannel } from "../window-channels";
 import {
   MESSAGING_BINDINGS_CHANGED_EVENT_CHANNEL,
@@ -130,8 +132,15 @@ let unsubscribePairingChanged: (() => void) | undefined;
  * secondary windows pay zero IPC cost for events they don't consume.
  */
 function fanOut(channel: string, payload: unknown): void {
+  const localOnly = isLocalOnlyMainWindowEventChannel(channel);
   for (const webContents of subscribersForChannel(channel)) {
-    if (typeof webContents.send !== "function") continue;
+    if (
+      webContents.isDestroyed()
+      || typeof webContents.send !== "function"
+      || (localOnly && isFederationWindowWebContents(webContents))
+    ) {
+      continue;
+    }
     webContents.send(channel, payload);
   }
 }

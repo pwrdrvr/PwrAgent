@@ -790,6 +790,16 @@ export type ThreadGitWorkingState = {
   baseBehindCommitCount?: number;
   /** Commits on HEAD after `baseCommit`. */
   baseAheadCommitCount?: number;
+  /**
+   * Files HEAD's commits change since `baseCommit` (`git diff baseCommit HEAD`):
+   * what a pull request from this branch would show. Uncommitted work is not
+   * included. Absent when HEAD is not ahead of its base or the diff failed.
+   */
+  baseDiffFiles?: number;
+  /** Added lines in the same committed diff as `baseDiffFiles`. */
+  baseDiffAdditions?: number;
+  /** Removed lines in the same committed diff as `baseDiffFiles`. */
+  baseDiffDeletions?: number;
   /** True when `baseBranch` has commits after `baseCommit`. */
   isBehindBase?: boolean;
   /** The matching branch on the fork parent's remote, when it differs from the selected base ref. */
@@ -890,7 +900,7 @@ export type AppServerThreadMessageOrigin = {
   kind: AppServerThreadMessageOriginKind;
   /** Host-owned causal source. A continuation keeps its own kind; this is not a new human message. */
   causalMessagingSource?: MessagingCausalSourceRef;
-  /** Grouped inputs with different sources must never acquire last-writer attachment authority. */
+  /** Messaging caused the turn, but no single transferable source is established. */
   causalMessagingAmbiguous?: boolean;
   /** Durable cross-thread prerequisite admission. */
   dependencyId?: string;
@@ -2018,6 +2028,13 @@ export type ThreadDisplayData = {
   revision: string;
 };
 
+/** Opaque hash of a transcript page prefix (`entries[0..count-1]`) for delta revalidation. */
+export type ThreadReplayPrefixCheckpoint = {
+  count: number;
+  lastEntryId: string;
+  hash: string;
+};
+
 export type AppServerReadThreadRequest = {
   display?: ThreadDisplayRead;
   /** Timer-driven reads opt out of the Codex idle-recycle activity clock. */
@@ -2026,6 +2043,8 @@ export type AppServerReadThreadRequest = {
   readReason?: "thread-view" | "star-map-card";
   /** Opt into conditional page revalidation. Empty string requests a first revision. */
   knownRevision?: string;
+  /** Prefix checkpoints from a cached `replayRevision` page for delta revalidation. */
+  knownPrefixes?: ThreadReplayPrefixCheckpoint[];
   backend?: AppServerBackendKind;
   federationTarget?: FederationTarget;
   threadId: ThreadIdentifier;
@@ -2078,6 +2097,13 @@ export type AppServerReadThreadResponse = {
   turnRecovery?: AppServerThreadTurnRecoveryStatus | null;
   /** Opaque hash of the complete owner response, excluding observation timings. */
   replayRevision?: string;
+  /** Opaque prefix checkpoints of `replay.entries` for stateless delta revalidation. */
+  replayPrefixCheckpoints?: ThreadReplayPrefixCheckpoint[];
+  /** Only in response to `knownPrefixes`. Prepend the cached prefix (`0..preservedPrefixCount-1`) before `replay.entries`. */
+  replayDelta?: {
+    preservedPrefixCount: number;
+    prefixHash: string;
+  };
   /** Only in response to knownRevision. Reuse that exact cached response, not this empty replay. */
   unchanged?: boolean;
   backend: AppServerBackendKind;

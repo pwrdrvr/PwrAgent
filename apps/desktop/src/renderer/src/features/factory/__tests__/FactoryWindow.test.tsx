@@ -2868,7 +2868,7 @@ it("mounts DirectorVoiceButton, publishes view='factory' focus on selection/mode
   });
 
   let commandHandler: ((command: unknown) => void) | undefined;
-  const openVoiceManager = vi.fn(async () => ({ status: "ready", threadId: "voice-manager-1", created: false }));
+  const respondToNativeVoice = vi.fn(async () => {});
 
   const inventory = list(2);
   vi.stubGlobal("pwragent", {
@@ -2882,7 +2882,7 @@ it("mounts DirectorVoiceButton, publishes view='factory' focus on selection/mode
     },
     reportFactoryUiCommandResult,
     nativeVoiceCapability: vi.fn(async () => ({ supported: true, platform: "darwin" })),
-    openVoiceManager,
+    respondToNativeVoice,
     startNativeVoice: vi.fn(async () => ({ sessionId: "s-1" })),
     stopNativeVoice: vi.fn(async () => ({})),
     sendNativeVoiceText: vi.fn(async () => ({})),

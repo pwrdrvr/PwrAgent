@@ -1,6 +1,6 @@
 import type { AppServerThreadMessageOrigin, MessagingCausalSourceRef } from "./contracts/normalized-app-server";
 
-/** The messaging contact behind a turn, or the mark that it had more than one. */
+/** The messaging contact behind a turn, or the mark that none can be verified downstream. */
 export type CausalMessagingContext = Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">;
 
 export function sameCausalMessagingSource(

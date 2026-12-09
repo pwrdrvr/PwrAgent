@@ -443,3 +443,20 @@ describe("provider-specific Codex runtimes", () => {
     expect(create).not.toHaveBeenCalled();
   });
 });
+
+it("routes a private Director worker by model and recognizes its ID across the pool", async () => {
+  const primary = fixture();
+  const custom = fixture();
+  const handle = { threadId: "private-director", stop: vi.fn(async () => {}) };
+  const customStart = vi.fn(async () => handle);
+  const primaryStart = vi.fn(async () => ({ threadId: "wrong-runtime" }));
+  Object.assign(primary.raw, { startDirectorWorker: primaryStart, isDirectorWorker: () => false });
+  Object.assign(custom.raw, { startDirectorWorker: customStart, isDirectorWorker: (id: string) => id === handle.threadId });
+  const client = createProviderRuntimeClient(primary.client, { resolveProviders: () => [bonsai], create: () => custom.client });
+  const worker = await client.startDirectorWorker({ model: "@bonsai/Bonsai.gguf" }, {
+    notify: () => {}, request: async () => undefined, idle: () => {},
+  });
+  expect(worker).toBe(handle);
+  expect(primaryStart).not.toHaveBeenCalled();
+  expect(client.isDirectorWorker(handle.threadId)).toBe(true);
+});

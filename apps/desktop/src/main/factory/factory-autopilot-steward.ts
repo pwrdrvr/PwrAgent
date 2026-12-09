@@ -60,6 +60,15 @@ export interface FactoryAutopilotStewardPorts {
     undoNote: string;
   }): Promise<void>;
 
+  /**
+   * Optional singleton per-repo Refinery authority check for unowned PRs.
+   * Locally owned threads run Semi-auto/Steward on their owning host; unowned
+   * PR triage/review requires Refinery authority so peers never double-review.
+   */
+  isRefineryAuthorized?: (
+    run: FactoryRun,
+  ) => Promise<{ authorized: boolean; detail?: string }> | { authorized: boolean; detail?: string };
+
   /** Called when an ingested review produces a state transition (e.g. advancing to Land). */
   onTransition?: (result: FactoryAutopilotTransitionResult) => void | Promise<void>;
 
@@ -131,6 +140,19 @@ export function createFactoryAutopilotSteward(
   async function executeEffect(run: FactoryRun, effect: FactoryAutopilotSideEffect): Promise<void> {
     // Hard safety guard: observe and off modes NEVER execute side effects.
     if (run.policy.autopilot.mode !== "enforce") return;
+
+    // Unowned PR triage/review requires singleton per-repo Refinery authority.
+    const hasLocalOwnerThread = Boolean(
+      run.linkedThread?.threadRef
+      || run.threads.builder
+      || run.threads.steward,
+    );
+    if (!hasLocalOwnerThread && ports.isRefineryAuthorized) {
+      const refinery = await ports.isRefineryAuthorized(run);
+      if (!refinery.authorized) {
+        return;
+      }
+    }
 
     if (effect.kind === "start_review") {
       if (effect.round > run.review.maxRounds) return;

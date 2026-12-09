@@ -58,7 +58,7 @@ import { GitWorkingStateService } from "../app-server/git-working-state-service"
 import { type MockOverlayState } from "./helpers/mock-sub-agent-store";
 import { TestTokenMiserStore as TokenMiserStore } from "./token-miser-test-store";
 import { PwrAgentFederatedThreadMessageError, type PwrAgentFederatedThreadMessageRequest } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
-import { MESSAGING_EAGER_TOOLS, VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
+import { MESSAGING_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
 import { THREAD_MAINTENANCE_TOOL_WAIT_MS } from "../agent-tools/thread-maintenance-tool-scans";
 
 describe("DesktopBackendRegistry", () => {
@@ -393,7 +393,7 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
-  it("loads a known working set eagerly for the Voice manager and messaging-bound threads", async () => {
+  it("uses the ordinary catalog for the saved Voice manager and preloads messaging tools for bound threads", async () => {
     const overlayStore = Object.assign(createOverlayStoreMock(), {
       getVoiceManagerThread: () => ({ backend: "codex", threadId: "voice-manager" }),
     });
@@ -416,18 +416,69 @@ describe("DesktopBackendRegistry", () => {
         .sort();
     };
     try {
-      // The 2026-10-01 Voice manager turn had only tool_search eager and
-      // searched seven times before its first useful call.
       const baseline = ["get_current_turn_input_source", "tool_search"];
-      expect(await eagerNames("voice-manager")).toEqual([...baseline, ...VOICE_MANAGER_EAGER_TOOLS].sort());
+      expect(await eagerNames("voice-manager")).toEqual(baseline);
       const messagingTools = await eagerNames("bound-thread");
       expect(messagingTools).toEqual([...baseline, ...MESSAGING_EAGER_TOOLS].sort());
       expect(messagingTools).toContain("handoff_task");
+      expect(messagingTools).toEqual(expect.arrayContaining([
+        "list_federation_instances", "list_instance_projects", "create_instance_thread",
+      ]));
       expect(messagingTools).not.toContain("create_monitor_delegation");
       expect(await eagerNames("thread-1")).toEqual(baseline);
     } finally {
       await registry.close();
     }
+  });
+
+  it("uses the messaging actor's current authority for Federation placement on every call", async () => {
+    const codexClient = new MockBackendClient({ threads: [] });
+    const overlayStore = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "manager", turnId: "manager-turn" };
+    const source = { ownerId: "origin-owner", requestId: "origin-request" };
+    const dispatch = vi.fn(async () => ({ ok: true as const, data: {
+      instanceId: "pwr_peer", instanceLabel: "Peer", isLocal: false, backend: "codex" as const,
+      threadId: "child", threadLink: "[Child](pwragent://thread/child?backend=codex&instanceId=pwr_peer)",
+      workMode: "worktree" as const, executionMode: "full-access" as const, groupingMode: "none" as const, message: "Started",
+    } }));
+    const authorizeRetainedTool = vi.fn().mockResolvedValue({ allowed: true });
+    registry.setPwrAgentFederationHandler(dispatch);
+    registry.setMessagingAgentToolService({ handlePwrAgentMessagingRequest: vi.fn(),
+      checkDynamicToolPermission: () => ({ allowed: true }), authorizeRetainedTool });
+    await overlayStore.upsertThreadMessageOrigin!({ ...identity, messageId: `user:${identity.turnId}`,
+      origin: { kind: "agent", causalMessagingSource: source } });
+    await registry.publishLocalEvent({ backend: "codex", notification: {
+      method: "turn/started", params: { ...identity, turn: { id: identity.turnId } },
+    } });
+    const args = { instanceId: "pwr_peer", projectKey: "dir:/repo", backend: "codex", model: "gpt-6.2-sol",
+      reasoningEffort: "high", executionMode: "full-access" };
+    const call = (callId: string) => codexClient.emitRequest({ method: "item/tool/call", params: {
+      ...identity, callId, requestId: callId, namespace: "pwragent", tool: "create_instance_thread", arguments: args,
+    } } as AppServerPendingRequestNotification);
+    try {
+      expect(await call("authorized")).toMatchObject({ success: true });
+      expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ args }));
+      expect(authorizeRetainedTool).toHaveBeenLastCalledWith(expect.objectContaining({ causalMessagingSource: source }),
+        expect.objectContaining({ tool: "create_instance_thread" }));
+      authorizeRetainedTool.mockResolvedValue({ allowed: false, permission: "federation.remote_control" });
+      expect(await call("revoked")).toMatchObject({ success: false });
+      await overlayStore.upsertThreadMessageOrigin!({ ...identity, messageId: `user:${identity.turnId}`, origin: { kind: "messaging" } });
+      authorizeRetainedTool.mockResolvedValue({ allowed: true });
+      expect(await call("lost-actor")).toMatchObject({ success: false });
+      authorizeRetainedTool.mockResolvedValue({ allowed: true, federationPlacementAuthorized: true });
+      expect(await call("verified-live-actor")).toMatchObject({ success: true });
+      const delegatedOrigin = await registry.buildAgentFederationMessageOrigin(identity);
+      expect(delegatedOrigin).toMatchObject({ kind: "agent", causalMessagingAmbiguous: true, sourceThread: identity });
+      expect(delegatedOrigin.causalMessagingSource).toBeUndefined();
+      expect(delegatedOrigin.messaging).toBeUndefined();
+      await expect(registry.agentFederationPlacementDenial(identity, { ...args, backend: "codex", executionMode: "full-access" }, delegatedOrigin))
+        .resolves.toBeNull();
+      await overlayStore.upsertThreadMessageOrigin!({ ...identity, messageId: `user:${identity.turnId}`,
+        origin: { kind: "agent", causalMessagingAmbiguous: true } });
+      expect(await call("ambiguous-actor")).toMatchObject({ success: false });
+      expect(dispatch).toHaveBeenCalledTimes(2);
+    } finally { await registry.close(); }
   });
 
   // A desktop and an Outpost are the same kind of federation member. The
@@ -2905,8 +2956,14 @@ describe("DesktopBackendRegistry", () => {
           ? { parentThreadId: request.parentThreadId, parentThreadBackend: request.parentThreadBackend ?? "codex" }
           : {}),
       }));
-      const archiver = vi.fn(async (request: ArchiveThreadRequest) => ({
-        backend: request.backend,
+      const archiver = vi.fn(async (request: ArchiveThreadRequest): Promise<{
+        backend: ArchiveThreadRequest["backend"];
+        threadId: string;
+        archivedAt: number;
+        cleanup: ArchiveThreadCleanupResult[];
+        cleanupPending?: boolean;
+      }> => ({
+        backend: request.backend ?? "codex",
         threadId: request.threadId,
         archivedAt: 1,
         cleanup: [] as ArchiveThreadCleanupResult[],
@@ -3209,8 +3266,15 @@ describe("DesktopBackendRegistry", () => {
       await registry.close();
     });
 
-    it("archives a local thread through the app's own archive path", async () => {
+    it("archives a local thread through the app's own archive path with async background cleanup by default", async () => {
       const { archiver, call, registry } = await setup();
+      archiver.mockResolvedValueOnce({
+        backend: "codex",
+        threadId: "target-thread",
+        archivedAt: 1,
+        cleanup: [],
+        cleanupPending: true,
+      });
 
       const result = await call({ archive: true });
 
@@ -3218,12 +3282,27 @@ describe("DesktopBackendRegistry", () => {
       expect(result.payload.mutation.changes).toEqual([
         { field: "archive", status: "applied", to: true },
       ]);
+      expect(result.payload.mutation.cleanupPending).toBe(true);
       // The installed path, not the registry's own: only the app's archive
       // also ungroups the thread's children on other instances.
       expect(archiver).toHaveBeenCalledWith({
         backend: "codex",
         threadId: "target-thread",
+        backgroundCleanup: true,
       });
+
+      // waitForCleanup: true waits synchronously for worktree removal.
+      const syncResult = await call({ archive: true, waitForCleanup: true });
+      expect(syncResult.success).toBe(true);
+      expect(syncResult.payload.mutation.cleanupPending).toBeUndefined();
+      expect(archiver).toHaveBeenNthCalledWith(2, {
+        backend: "codex",
+        threadId: "target-thread",
+      });
+
+      const badWait = await call({ settled: true, waitForCleanup: true });
+      expect(badWait.success).toBe(false);
+      expect(badWait.payload.code).toBe("invalid_arguments");
       await registry.close();
     });
 
@@ -3235,7 +3314,7 @@ describe("DesktopBackendRegistry", () => {
         cleanup: [{ worktreePath: kept.worktreePath, removedWorktree: false, deletedBranch: false, skippedReason: "Locked worktree", kept }],
       });
 
-      const result = await call({ archive: true });
+      const result = await call({ archive: true, waitForCleanup: true });
 
       expect(result.success).toBe(true);
       expect(result.payload.mutation.keptWorktrees).toEqual([kept]);
@@ -3584,6 +3663,7 @@ describe("DesktopBackendRegistry", () => {
         backend: "codex",
         threadId: "remote-thread",
         archive: true,
+        backgroundCleanup: true,
         dryRun: false,
       });
       expect(mutationHandler).toHaveBeenNthCalledWith(2, {

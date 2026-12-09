@@ -20,9 +20,8 @@ import { desktopFederationState } from "./storage/desktop-federation-storage";
  * limit. Receivers enforce the role the inviter assigned either way
  * (federation-policy.ts); this is the member's own half.
  *
- * The host only supplies the setting: an Outpost from
- * PWRAGENT_OUTPOST_FEDERATION_ROLE, which the operator sets when the
- * container starts, and a desktop from `[federation] member_role` in the
+ * The host only supplies the setting: an Outpost from its startup policy,
+ * and a desktop from `[federation] member_role` in the
  * profile's config.toml. Whether the host is headless decides nothing.
  */
 export function resolveMemberRole(setting: {

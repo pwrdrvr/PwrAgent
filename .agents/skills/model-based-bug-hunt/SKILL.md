@@ -5,7 +5,7 @@ description: Hunt PwrAgent bugs with model-based testing (MBT). Use when fixing 
 
 # Model-based bug hunting
 
-Read the [property, model and oracle testing policy](../../../docs/property-model-oracle-testing.md) for what to check in and the CI budget. Follow [repository verification](../../../docs/development-checks.md#verification) and [local CPU checkout](../../../docs/local-cpu-checkout.md).
+Read the [property, model and oracle testing policy](../../../docs/property-model-oracle-testing.md) for what to check in and the CI budget. Follow [repository verification](../../../docs/development-checks.md#verification) and [local CPU checkout](../../../docs/local-cpu-checkout.md). For proactive subsystem audits (wrapping all async seams in `fc.scheduler`, virtual clocks, and fault-injecting transports before bugs hit), see [dst-state-machine-audit](../dst-state-machine-audit/SKILL.md).
 
 ## From a report to a wider search
 

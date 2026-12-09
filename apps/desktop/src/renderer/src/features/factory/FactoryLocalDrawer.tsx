@@ -1,8 +1,11 @@
 import { useMemo, useState, type RefObject } from "react";
+import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
   inspectOpenPrNowOverride,
   resolveStepPromptText,
   type FactoryAdvanceLocalStepOverrideKind,
+  type FactoryAdvanceLocalStepRequestPayload,
+  type FactoryLocalLandingMethod,
   type FactoryLocalItem,
   type FactoryProjectSkill,
   type FactoryPromptSnippet,
@@ -11,6 +14,10 @@ import { BranchIcon, CloseIcon, ThreadIcon } from "../../icons";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
 import { FactoryRepoPill } from "./FactoryQueueView";
+import {
+  resolveFactoryLocalDrawerOwnerCopy,
+  resolveFactoryPrePrItemHostLabel,
+} from "./factory-prepr-state";
 
 export function FactoryLocalDrawer(props: {
   item: FactoryLocalItem;
@@ -33,6 +40,14 @@ export function FactoryLocalDrawer(props: {
     commitMessage?: string;
     branchName?: string;
     draft?: boolean;
+    landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
+  }) => Promise<void> | void;
+  onControlContinuation?: (params: {
+    action: FactoryContinuationControlAction;
+    prKey?: string;
+    prNumber?: number;
+    prUrl?: string;
+    loopEnabled?: boolean;
   }) => Promise<void> | void;
 }) {
   const {
@@ -51,27 +66,38 @@ export function FactoryLocalDrawer(props: {
     onEditWorkflow,
     onSetupSemiAuto,
     onAdvanceStep,
+    onControlContinuation,
   } = props;
 
   const [activeTab, setActiveTab] = useState<"overview" | "log">("overview");
   const [commitDialogOpen, setCommitDialogOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState("");
   const [confirmOpenPrNow, setConfirmOpenPrNow] = useState(false);
+  const [landingMethod, setLandingMethod] = useState<FactoryLocalLandingMethod>("squash");
 
   const nextStep = item.disposition.nextStep;
   const pausedAfter = item.disposition.pausedAfter;
+  const localOnly = item.prMode === "local";
+  const verify = item.plan.find((entry) => entry.step.kind === "verify");
+  const isLanding = nextStep?.step.kind === "land_local" && !pausedAfter && !item.agentRunning;
+  const landingHead = item.headOid;
+  const landingBase = item.git.baseTipCommit;
   const activeStepIndex = nextStep ? item.plan.findIndex((entry) => entry.step.id === nextStep.step.id) : -1;
   const totalDirty = item.git.dirtyFiles + item.git.untrackedFiles;
   const ahead = item.git.baseAheadCommitCount ?? item.git.unpushedCommits;
   const behind = item.git.baseBehindCommitCount ?? (item.git.isBehindBase ? 1 : 0);
   const overrideInfo = useMemo(() => inspectOpenPrNowOverride(item.plan), [item.plan]);
   const isHeld = Boolean(item.run?.heldUntil && item.run.heldUntil > Date.now());
+  const continuation = item.continuation;
+  const continuationLoopEnabled = continuation?.loopEnabled ?? item.continuationLoopEnabled ?? false;
+  const continuationPaused = Boolean(continuation?.pausedUntil && continuation.pausedUntil > Date.now());
 
   const resolvedNextPrompt = nextStep?.step.kind === "prompt"
     ? resolveStepPromptText(nextStep.step, item.projectKey, snippets)
     : undefined;
 
   const branchLabel = item.detached ? "HEAD (detached)" : (item.branch ?? "HEAD");
+  const ownerCopy = resolveFactoryLocalDrawerOwnerCopy(item);
 
   const workingTreeTile = totalDirty === 0
     ? { tone: "ok" as const, value: "Clean", sub: "Everything is committed" }
@@ -99,7 +125,11 @@ export function FactoryLocalDrawer(props: {
         sub: "Not pushed",
       };
 
-  const reviewTile = item.review.status === "clean"
+  const reviewStale = localOnly && item.review.status === "clean"
+    && (item.review.reviewedHeadOid !== item.headOid || item.review.baseOid !== item.git.baseTipCommit || totalDirty > 0);
+  const reviewTile = reviewStale
+    ? { tone: "warn" as const, value: "Review is stale", sub: "Run /review at current head and base" }
+    : item.review.status === "clean"
     ? {
       tone: "ok" as const,
       value: "Reviewed · 0 open",
@@ -113,7 +143,7 @@ export function FactoryLocalDrawer(props: {
           value: `${item.review.open} open ${item.review.open === 1 ? "finding" : "findings"}`,
           sub: `Round ${Math.max(1, item.review.rounds)}`,
         }
-        : { tone: "info" as const, value: "Not run", sub: `Local diff vs ${item.baseBranch}` };
+        : { tone: "info" as const, value: "Not run", sub: ownerCopy.reviewNotRunSub };
 
   const primaryAction = (() => {
     if (pausedAfter && nextStep) {
@@ -136,6 +166,9 @@ export function FactoryLocalDrawer(props: {
     }
     switch (nextStep.step.kind) {
       case "commit":
+        if (localOnly && item.git.localDeliveryBranchReady === false) {
+          return { label: "Open thread", onClick: () => onOpenThread(item.threadRef) };
+        }
         return {
           label: "Ask thread to commit",
           onClick: () => onAdvanceStep({ stepId: nextStep.step.id }),
@@ -154,7 +187,7 @@ export function FactoryLocalDrawer(props: {
         };
       case "rebase":
         return {
-          label: item.git.conflictedFiles && item.git.conflictedFiles.length > 0
+          label: localOnly && item.git.rebaseInProgress ? "Ask thread to finish rebase" : item.git.conflictedFiles && item.git.conflictedFiles.length > 0
             ? "Send conflicts to thread"
             : `Rebase onto ${item.baseBranch}`,
           onClick: () => onAdvanceStep({ stepId: nextStep.step.id }),
@@ -163,6 +196,15 @@ export function FactoryLocalDrawer(props: {
         return {
           label: nextStep.step.draft ? "Open draft PR" : "Open PR",
           onClick: () => onAdvanceStep({ stepId: nextStep.step.id, draft: nextStep.step.draft }),
+        };
+      case "verify":
+        return { label: verify?.status === "blocked" ? "Retry Verify" : "Run Verify", onClick: () => onAdvanceStep({ stepId: nextStep.step.id }) };
+      case "land_local":
+        return {
+          label: landingMethod === "squash" ? `Squash merge into ${item.baseBranch}` : `Fast-forward ${item.baseBranch}`,
+          onClick: () => landingHead && landingBase ? onAdvanceStep({
+            stepId: nextStep.step.id, landing: { method: landingMethod, headOid: landingHead, baseOid: landingBase },
+          }) : undefined,
         };
     }
   })();
@@ -187,10 +229,12 @@ export function FactoryLocalDrawer(props: {
     <aside
       ref={drawerRef}
       className="factory-drawer factory-local-drawer"
-      aria-label={`Local thread ${item.title}`}
+      aria-label={resolveFactoryPrePrItemHostLabel(item)
+        ? `Pre-PR thread ${item.title} on ${resolveFactoryPrePrItemHostLabel(item)}`
+        : `Local thread ${item.title}`}
       data-testid="factory-local-drawer"
     >
-      <header className="factory-drawer__header factory-local-drawer__header">
+      <header className="factory-drawer-v3__head factory-local-drawer__header">
         <div className="factory-local-drawer__title-row">
           <span className="factory-branch-chip factory-mono" title={branchLabel}>
             <BranchIcon size={12} />
@@ -207,11 +251,13 @@ export function FactoryLocalDrawer(props: {
             </button>
           ) : null}
         </div>
-        <h2 ref={titleRef} className="factory-drawer__title" tabIndex={-1}>
+        <h2 ref={titleRef} className="factory-drawer-v3__title" tabIndex={-1}>
           {item.title}
         </h2>
         <div className="factory-local-drawer__meta">
-          <span className="factory-local-tag">LOCAL · NO PR</span>
+          <span className="factory-local-tag">
+            {localOnly ? "LOCAL ONLY" : item.peer ? `${item.peer.instanceLabel.toUpperCase()} · NO PR` : "LOCAL · NO PR"}
+          </span>
           {showRepo ? <FactoryRepoPill label={item.projectLabel} /> : null}
           <span>base {item.baseBranch}</span>
           {item.harnessLabel ? <span>{item.harnessLabel}</span> : null}
@@ -237,8 +283,115 @@ export function FactoryLocalDrawer(props: {
         ) : null}
       </header>
 
-      <div className="factory-drawer__body">
+      <div className="factory-drawer-v3__scroll">
         {error ? <p className="factory-banner" role="alert">{error}</p> : null}
+
+        {continuation && onControlContinuation ? (
+          <section className="factory-decision-card factory-continuation-card" data-testid="factory-continuation-card">
+            <div className="factory-decision-card__eyebrow">
+              PR #{continuation.mergedPr.prNumber} merged
+              {continuation.waveCount > 0 ? ` · Wave ${continuation.waveCount + 1}` : ""}
+              {continuation.stranded ? " · caught up" : ""}
+              {item.peer ? ` · ${item.peer.instanceLabel}` : ""}
+            </div>
+            {continuation.plan ? (
+              <div className="factory-continuation-plan">
+                <div className="factory-continuation-plan__head">
+                  <strong>{continuation.plan.cardTitle}</strong>
+                  <span>
+                    {continuation.plan.completedSteps} of {continuation.plan.totalSteps} done · {continuation.plan.remainingSteps} remaining
+                  </span>
+                </div>
+                {continuation.plan.nextSteps.length > 0 ? (
+                  <ul className="factory-continuation-steps">
+                    {continuation.plan.nextSteps.map((stepText, idx) => (
+                      <li key={`${idx}-${stepText}`}>{stepText}</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : (
+              <p className="factory-ap-help">
+                Multi-PR continuation loop is enabled for this thread. Start the next chunk on a fresh branch from <code>{item.baseBranch}</code>.
+              </p>
+            )}
+            {continuation.status === "failed" && continuation.lastError ? (
+              <p className="factory-banner" role="alert">{continuation.lastError}</p>
+            ) : null}
+            <div className="factory-decision-card__actions">
+              <button
+                type="button"
+                className="button button--primary"
+                data-testid="factory-continuation-start"
+                disabled={busy}
+                onClick={() => onControlContinuation({
+                  action: "dispatch",
+                  prKey: continuation.mergedPr.prKey,
+                  prNumber: continuation.mergedPr.prNumber,
+                  prUrl: continuation.mergedPr.prUrl,
+                })}
+              >
+                {continuation.status === "failed" ? "Retry next chunk" : "Start next chunk"}
+              </button>
+              <button
+                type="button"
+                className="button button--secondary"
+                data-testid="factory-continuation-dismiss"
+                disabled={busy}
+                onClick={() => onControlContinuation({
+                  action: "dismiss",
+                  prKey: continuation.mergedPr.prKey,
+                  prNumber: continuation.mergedPr.prNumber,
+                  prUrl: continuation.mergedPr.prUrl,
+                })}
+              >
+                Dismiss
+              </button>
+              <button
+                type="button"
+                className="button button--ghost"
+                onClick={() => onOpenThread(item.threadRef)}
+              >
+                <ThreadIcon size={13} /> Open thread
+              </button>
+            </div>
+            <div className="factory-decision-card__autopilot">
+              <span>
+                {continuationPaused
+                  ? "Auto-continuation is paused for this thread."
+                  : continuation.autoEligible
+                    ? "Semi-auto continuation is active for this project."
+                    : continuationLoopEnabled
+                      ? "Continuation loop is on for this thread."
+                      : "Next waves surface here when each PR merges."}
+              </span>
+              <div className="factory-continuation-card__toggles">
+                <button
+                  type="button"
+                  className="button button--ghost factory-btn--sm"
+                  disabled={busy}
+                  onClick={() => onControlContinuation({
+                    action: continuationPaused ? "resume" : "pause",
+                  })}
+                >
+                  {continuationPaused ? "Resume continuation" : "Pause continuation"}
+                </button>
+                <button
+                  type="button"
+                  className="button button--ghost factory-btn--sm"
+                  data-testid="factory-continuation-loop-toggle"
+                  disabled={busy}
+                  onClick={() => onControlContinuation({
+                    action: "set_loop",
+                    loopEnabled: !continuationLoopEnabled,
+                  })}
+                >
+                  {continuationLoopEnabled ? "Loop: On" : "Loop: Off"}
+                </button>
+              </div>
+            </div>
+          </section>
+        ) : null}
 
         <section className="factory-prepr-stepper" data-testid="factory-prepr-stepper">
           <div className="factory-prepr-stepper__head">
@@ -277,26 +430,26 @@ export function FactoryLocalDrawer(props: {
             ))}
           </ol>
           <div className="factory-prepr-stepper__foot">
-            {item.prMode === "late"
+            {localOnly ? `Local delivery · ${item.baseBranch}` : item.prMode === "late"
               ? "Nothing is pushed until Open PR. CI, GitHub review and merging then follow the normal PR flow."
               : "CI and review run on GitHub after the PR opens."}
           </div>
         </section>
 
-        <section className="factory-local-proof" data-testid="factory-local-proof" aria-label="Local branch evidence">
-          <div className="factory-proof-tile" data-tone={workingTreeTile.tone}>
-            <div className="factory-proof-tile__k">Working tree</div>
-            <div className="factory-proof-tile__v">{workingTreeTile.value}</div>
-            <div className="factory-proof-tile__s">{workingTreeTile.sub}</div>
+        <section className="factory-local-proof" data-testid="factory-local-proof" aria-label={ownerCopy.proofAriaLabel}>
+          <div className="factory-proof-tile" data-tone={localOnly ? verify?.status === "done" ? "ok" : "warn" : workingTreeTile.tone}>
+            <div className="factory-proof-tile__k">{localOnly ? "Verify" : "Working tree"}</div>
+            <div className="factory-proof-tile__v">{localOnly ? verify?.status === "done" ? "Passed" : verify?.subLabel ?? "Pending" : workingTreeTile.value}</div>
+            <div className="factory-proof-tile__s">{localOnly ? "Repository commands" : workingTreeTile.sub}</div>
           </div>
           <div className="factory-proof-tile" data-tone={branchTile.tone}>
             <div className="factory-proof-tile__k">Branch vs {item.baseBranch}</div>
             <div className="factory-proof-tile__v">{branchTile.value}</div>
-            <div className="factory-proof-tile__s">{branchTile.sub}</div>
+            <div className="factory-proof-tile__s">{localOnly ? workingTreeTile.sub : branchTile.sub}</div>
           </div>
-          {item.prMode === "late" ? (
+          {item.prMode !== "early" ? (
             <div className="factory-proof-tile" data-tone={reviewTile.tone}>
-              <div className="factory-proof-tile__k">Local review</div>
+              <div className="factory-proof-tile__k">{localOnly ? "Local review" : ownerCopy.reviewTileTitle}</div>
               <div className="factory-proof-tile__v">{reviewTile.value}</div>
               <div className="factory-proof-tile__s">{reviewTile.sub}</div>
             </div>
@@ -304,13 +457,13 @@ export function FactoryLocalDrawer(props: {
           <div className="factory-proof-tile" data-tone="ok">
             <div className="factory-proof-tile__k">Blast radius</div>
             <div className="factory-proof-tile__v">
-              +{item.git.dirtyAdditions} −{item.git.dirtyDeletions} · ↑{ahead}
+              +{item.git.branchAdditions ?? item.git.dirtyAdditions} −{item.git.branchDeletions ?? item.git.dirtyDeletions} · ↑{ahead}
             </div>
-            <div className="factory-proof-tile__s">Local branch · not pushed</div>
+            <div className="factory-proof-tile__s">{ownerCopy.blastRadiusSub}</div>
           </div>
         </section>
         <p className="factory-local-proof__note">
-          {item.prMode === "late"
+          {localOnly ? "Landing updates the local branch on this machine." : item.prMode === "late"
             ? "No CI yet. CI starts when the PR opens; PR late keeps pushes off GitHub until then."
             : "No PR yet. CI starts when you open the PR."}
         </p>
@@ -322,17 +475,40 @@ export function FactoryLocalDrawer(props: {
               <FactoryPromptInlinePreview text={resolvedNextPrompt.text} skills={skills} />
             </div>
           ) : null}
+          {isLanding && <div className="factory-field">
+            <span className="factory-field__label">Land by</span>
+            <div className="factory-segmented factory-landing-method" role="radiogroup" aria-label="Local landing method"
+              onKeyDown={(event) => {
+                if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+                event.preventDefault();
+                const next = landingMethod === "squash" ? "fast_forward" : "squash";
+                setLandingMethod(next);
+                event.currentTarget.querySelectorAll("button")[next === "squash" ? 0 : 1]?.focus();
+              }}>
+              {(["squash", "fast_forward"] as const).map((method) => (
+                <button key={method} type="button" role="radio" aria-checked={landingMethod === method}
+                  tabIndex={landingMethod === method ? 0 : -1} onClick={() => setLandingMethod(method)}>
+                  {method === "squash" ? "Squash merge" : "Fast-forward"}
+                </button>
+              ))}
+            </div>
+            <p className="factory-field__help factory-mono">
+              {landingMethod === "squash" ? item.title : `Land ${ahead} ${ahead === 1 ? "commit" : "commits"} as written`}
+              {landingHead && landingBase ? ` · ${landingHead.slice(0, 7)} onto ${landingBase.slice(0, 7)}` : ""}
+            </p>
+            {item.localLandingWarning && <p className="factory-field__help" role="status">{item.localLandingWarning}</p>}
+          </div>}
           <div className="factory-decision-card__actions">
             <button
               type="button"
               className="button button--primary"
-              disabled={busy}
+              disabled={busy || (isLanding && (!landingHead || !landingBase || totalDirty > 0 || nextStep.status !== "current"))}
               onClick={primaryAction.onClick}
             >
               {primaryAction.label}
             </button>
 
-            {nextStep?.step.kind === "commit" && totalDirty > 0 && !item.agentRunning ? (
+            {nextStep?.step.kind === "commit" && (!localOnly || item.git.localDeliveryBranchReady !== false) && totalDirty > 0 && !item.agentRunning ? (
               <button
                 type="button"
                 className="button button--secondary"
@@ -343,7 +519,7 @@ export function FactoryLocalDrawer(props: {
               </button>
             ) : null}
 
-            {nextStep?.step.kind === "prompt" && !item.agentRunning ? (
+            {!localOnly && nextStep?.step.kind === "prompt" && !item.agentRunning ? (
               <button
                 type="button"
                 className="button button--secondary"
@@ -354,7 +530,7 @@ export function FactoryLocalDrawer(props: {
               </button>
             ) : null}
 
-            {nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
+            {!localOnly && nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
               <button
                 type="button"
                 className="button button--secondary"
@@ -365,7 +541,7 @@ export function FactoryLocalDrawer(props: {
               </button>
             ) : null}
 
-            {nextStep?.step.kind === "rebase" && item.git.conflictedFiles && item.git.conflictedFiles.length > 0 ? (
+            {nextStep?.step.kind === "rebase" && (item.git.rebaseInProgress || item.git.conflictedFiles && item.git.conflictedFiles.length > 0) ? (
               <button
                 type="button"
                 className="button button--secondary"
@@ -387,14 +563,14 @@ export function FactoryLocalDrawer(props: {
             ) : null}
           </div>
 
-          {commitDialogOpen ? (
+          {commitDialogOpen && (!localOnly || item.git.localDeliveryBranchReady !== false) ? (
             <div className="factory-local-commit-box">
               <label className="factory-ap-field">
-                <span>Local commit message (never pushes)</span>
+                <span>{ownerCopy.commitLabel}</span>
                 <input
                   type="text"
                   className="factory-input"
-                  placeholder="fix(desktop): describe local changes"
+                  placeholder="fix(desktop): describe changes"
                   value={commitMessage}
                   onChange={(event) => setCommitMessage(event.target.value)}
                 />
@@ -415,7 +591,7 @@ export function FactoryLocalDrawer(props: {
                     });
                   }}
                 >
-                  Commit locally
+                  {ownerCopy.commitButton}
                 </button>
                 <button
                   type="button"
@@ -486,7 +662,7 @@ export function FactoryLocalDrawer(props: {
                     ? "Autopilot is paused for this thread."
                     : item.disposition.auto
                       ? `Semi-auto is ready to advance ${nextStep?.step.label ?? "this workflow"}.`
-                      : "Merging always stays with you."}
+                      : localOnly ? "Landing stays with you." : "Merging always stays with you."}
                 </span>
                 <button
                   type="button"
@@ -500,10 +676,24 @@ export function FactoryLocalDrawer(props: {
                 </button>
               </>
             )}
+            {!continuation && onControlContinuation ? (
+              <button
+                type="button"
+                className="button button--ghost factory-btn--sm"
+                data-testid="factory-continuation-loop-toggle"
+                disabled={busy}
+                onClick={() => onControlContinuation({
+                  action: "set_loop",
+                  loopEnabled: !continuationLoopEnabled,
+                })}
+              >
+                {continuationLoopEnabled ? "Continue after merge: On" : "Continue after merge"}
+              </button>
+            ) : null}
           </div>
         </section>
 
-        <div className="factory-drawer-tabs" role="tablist" aria-label="Local thread details">
+        <div className="factory-drawer-tabs" role="tablist" aria-label={ownerCopy.tabsAriaLabel}>
           <button
             type="button"
             role="tab"
@@ -524,12 +714,12 @@ export function FactoryLocalDrawer(props: {
 
         {activeTab === "overview" ? (
           <div className="factory-local-overview">
-            <div className="factory-ap-field__label">Local branch status</div>
+            <div className="factory-ap-field__label">{ownerCopy.overviewHeading}</div>
             <ul className="factory-local-overview__list">
               <li>Branch: <code>{branchLabel}</code> targeting <code>{item.baseBranch}</code></li>
               <li>Working tree: {workingTreeTile.value}</li>
               <li>Commits: ↑{ahead} ahead · ↓{behind} behind {item.baseBranch}</li>
-              <li>Workflow: {item.workflowName} ({item.prMode === "late" ? "PR late" : "PR early"})</li>
+              <li>Workflow: {item.workflowName} ({localOnly ? "Local delivery" : item.prMode === "late" ? "PR late" : "PR early"})</li>
             </ul>
           </div>
         ) : (

@@ -41,6 +41,7 @@ import { createFederationAgentToolsHandler } from "../federation/federation-agen
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
+import { LaunchpadCreationOperations } from "../app-server/launchpad-creation-operations";
 
 const localHostInfo: FederationHostInfo = {
   platform: "darwin",
@@ -102,6 +103,74 @@ function buildSnapshot(
     ...overrides,
   } as NavigationSnapshot;
 }
+
+it("admission checks the actual project mode and deduplicates accepted creation on the owner", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const operations = new LaunchpadCreationOperations();
+  const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "child",
+    workMode: "worktree" as const, executionMode: "full-access" as const }));
+  const materializeDirectoryLaunchpad = vi.fn((request: MaterializeDirectoryLaunchpadRequest) => request.operationId
+    ? operations.run(request, undefined, launch) : launch());
+  const checkPlacement = vi.fn(async () => null);
+  let mode: "auto" | "full-access" = "auto";
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => mode,
+    placementDenial: checkPlacement,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
+        backend: "codex", executionMode: "full-access", workMode: "worktree",
+      } }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const request = { operation: "create_instance_thread" as const, context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, backend: "codex" as const, model: "gpt-6.2-sol",
+      reasoningEffort: "high", input: "Set up the lab" } };
+  const refused = await handler(request);
+  expect(refused).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+  mode = "full-access";
+  const results = await Promise.all([handler(request), handler(request)]);
+  expect(results).toEqual([expect.objectContaining({ ok: true }), expect.objectContaining({ ok: true })]);
+  expect(checkPlacement).toHaveBeenCalledWith(context, expect.objectContaining({
+    instanceId: "pwr_local", executionMode: "full-access", model: "gpt-6.2-sol", reasoningEffort: "high",
+  }), { kind: "agent", sourceThread: { backend: "codex", threadId: context.threadId } });
+  expect(launch).toHaveBeenCalledOnce();
+});
+
+it.each(["native mode", "steer", "lowered ceiling"] as const)("refuses placement after checking %s at admission", async (scenario) => {
+  const projectKey = "dir:/repo";
+  const backend = scenario === "native mode" ? "acp:qwen" : "codex";
+  const executionMode = scenario === "native mode" ? "default" : "full-access";
+  let requestId = "initial";
+  let callerMode: "default" | "full-access" = scenario === "native mode" ? "default" : "full-access";
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({ backend, executionMode, threadId: "child", workMode: "local" as const }));
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => callerMode,
+    resolveMessageOrigin: () => ({ kind: "agent", causalMessagingSource: { ownerId: "profile", requestId } }),
+    placementDenial: async (_caller, _args, origin) => {
+      if (scenario === "lowered ceiling") callerMode = "default";
+      return origin.causalMessagingSource?.requestId !== requestId ? "The requester changed" : null;
+    },
+    runtime: buildRuntime({ health: async () => {
+      if (scenario === "steer") requestId = "steer";
+      return buildHealth();
+    }, localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [{ key: projectKey, kind: "directory", label: "Repo", path: "/repo",
+        threadKeys: [], needsAttentionCount: 0, launchpad: { backend, executionMode, workMode: "local", directoryKey: projectKey,
+          directoryKind: "directory", directoryLabel: "Repo", prompt: "", createdAt: 1, updatedAt: 1,
+          ...(scenario === "native mode" ? { acpRuntime: { currentModeId: "yolo", updatedAt: 1 } } : {}),
+        } }], launchpadDefaults: { backend, executionMode, workMode: "local" } }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  await expect(handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey, executionMode } })).resolves.toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+});
 
 function buildRuntime(overrides: Partial<DesktopFederationRuntime>): () =>
   DesktopFederationRuntime {
@@ -984,6 +1053,7 @@ describe("federation agent tools service", () => {
 
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(
       {
+        operationId: expect.stringMatching(/^create-instance-thread:/),
         directoryKey: "dir:/Users/op/pwragent",
         launchpad: expect.objectContaining({
           backend: "codex",
@@ -1403,6 +1473,7 @@ describe("federation agent tools service", () => {
         projectKey: "dir:/repo",
         backend: "codex",
         model: "gpt-6-astra",
+        executionMode: "default",
         tokenMiserEnabled: false,
       },
     });
@@ -2058,6 +2129,38 @@ it("returns one bounded project page and requires an explicit continuation", asy
   expect(readPopulation).toHaveBeenCalledTimes(2);
 });
 
+it("uses a keyed owner navigation query without mistaking a checkout alias for the exact Director destination", async () => {
+  const projectKey = "directory:/repo/last";
+  const readPopulation = vi.fn(async () => buildSnapshot({
+    directories: [
+      { key: "directory:/repo/parent", kind: "directory", label: "Repo", path: "/repo/parent",
+        checkoutPaths: ["/repo/last"], threadKeys: [], needsAttentionCount: 0 },
+      ...Array.from({ length: 200 }, (_, index) => ({
+        key: `directory:/repo/${index}`, kind: "directory" as const, label: "Repo", threadKeys: [], needsAttentionCount: 0,
+      })),
+      { key: projectKey, kind: "directory", label: "Repo", path: "/repo/last", threadKeys: [], needsAttentionCount: 0 },
+    ],
+  }));
+  const listBackends = vi.fn(async () => ({ fetchedAt: 1, backends: [] }));
+  const runtime = buildRuntime({
+    health: async () => buildHealth(),
+    localBackend: (() => ({ readPopulation, listBackends })) as never,
+  })();
+  const backend = runtime.localBackend();
+  vi.spyOn(runtime, "localBackend").mockReturnValue(backend);
+  const query = vi.spyOn(backend, "getNavigationQueryPage");
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: () => runtime,
+  });
+  await expect(handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local", projectKey } }))
+    .resolves.toMatchObject({ ok: true, data: { projects: [{ key: projectKey, path: "/repo/last" }], complete: true } });
+  expect(query).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    query: { kind: "directory-index", keys: [projectKey] }, pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS,
+  }));
+  expect(listBackends).toHaveBeenCalledOnce();
+});
+
 it.each([1, NAVIGATION_QUERY_MAX_PAGE_ROWS])("honors a valid project page limit of %s without hiding continuation", async (limit) => {
   const readPopulation = vi.fn(async () => buildSnapshot({ directories: Array.from({ length: 101 }, (_, index) => ({
     key: `directory:${index}`, kind: "directory", label: `Project ${index}`, threadKeys: [], needsAttentionCount: 0,
@@ -2596,16 +2699,14 @@ describe("create_instance_thread access ceiling", () => {
     },
   );
 
-  it("keeps the project's own mode when the request names none", async () => {
-    const { create, materializeDirectoryLaunchpad, resolver } = buildCase(() => "default");
-
-    const response = await create();
-
-    expect(response).toMatchObject({ ok: true });
-    expect(resolver).not.toHaveBeenCalled();
-    expect(materializeDirectoryLaunchpad.mock.calls[0][0].launchpad).toMatchObject({
-      executionMode: "full-access",
-    });
+  it("inherits the project's mode only when the caller has that access", async () => {
+    for (const caller of THREAD_EXECUTION_MODES_BY_ACCESS) {
+      const { create, materializeDirectoryLaunchpad } = buildCase(() => caller);
+      const canInherit = caller === "full-access";
+      expect(await create()).toMatchObject(canInherit ? { ok: true, data: { executionMode: "full-access" } }
+        : { ok: false, error: { code: "forbidden" } });
+      expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(canInherit ? 1 : 0);
+    }
   });
 
   // Model: an agent's request is refused exactly when it ranks above the

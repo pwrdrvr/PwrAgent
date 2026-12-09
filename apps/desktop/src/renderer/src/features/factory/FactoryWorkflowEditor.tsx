@@ -4,6 +4,8 @@ import {
   allFactoryWorkflows,
   cloneFactoryWorkflowStep,
   factoryPrModeOf,
+  factoryOpenPrAuthority,
+  withProjectOpenPrAuthority,
   isStepEnabled,
   MAX_FACTORY_WORKFLOW_BADGE_LENGTH,
   MAX_FACTORY_WORKFLOW_NAME_LENGTH,
@@ -18,6 +20,7 @@ import {
   type FactoryWorkflowStep,
 } from "@pwragent/shared/factory-workflow";
 import { Select, type SelectOption } from "../../components/Select";
+import { FactoryOpenPrAuthorityField } from "./FactoryOpenPrAuthorityField";
 import {
   FactoryPromptInlinePreview,
   FactorySkillPromptComposer,
@@ -86,9 +89,10 @@ export function FactoryWorkflowSection(props: {
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const workflows = useMemo(() => allFactoryWorkflows(library.workflows), [library.workflows]);
+  const localOnly = Boolean(project.isGitRepository && !project.origin);
   const resolved = useMemo(
-    () => resolveEffectiveProjectWorkflow(project.key, library, repoWorkflow),
-    [project.key, library, repoWorkflow],
+    () => resolveEffectiveProjectWorkflow(project.key, library, repoWorkflow, localOnly),
+    [project.key, library, repoWorkflow, localOnly],
   );
   const displayedSteps = draftSteps ?? resolved.steps;
   const isRepoLocked = resolved.source === "repo";
@@ -158,6 +162,7 @@ export function FactoryWorkflowSection(props: {
       assignments: {
         ...library.assignments,
         [project.key]: {
+          ...library.assignments[project.key],
           workflowId: base.id,
           override: {
             basedOnRevision: base.revision,
@@ -212,7 +217,7 @@ export function FactoryWorkflowSection(props: {
       ...library,
       assignments: {
         ...library.assignments,
-        [project.key]: { workflowId },
+        [project.key]: { workflowId, openPrAuthority: library.assignments[project.key]?.openPrAuthority },
       },
     });
   };
@@ -244,7 +249,7 @@ export function FactoryWorkflowSection(props: {
       ...library,
       assignments: {
         ...library.assignments,
-        [project.key]: { workflowId: baseId },
+        [project.key]: { workflowId: baseId, openPrAuthority: library.assignments[project.key]?.openPrAuthority },
       },
     });
   };
@@ -269,7 +274,7 @@ export function FactoryWorkflowSection(props: {
       workflows: [...library.workflows, created],
       assignments: {
         ...library.assignments,
-        [project.key]: { workflowId: id },
+        [project.key]: { workflowId: id, openPrAuthority: library.assignments[project.key]?.openPrAuthority },
       },
     });
   };
@@ -364,7 +369,7 @@ export function FactoryWorkflowSection(props: {
           <label htmlFor={workflowSelectId}>PR workflow</label>
           <div className="factory-workflow-section__head-right">
             <span className="factory-workflow-mode-tag factory-mono" data-mode={resolved.prMode}>
-              {resolved.prMode === "late" ? "PR late" : "PR early"}
+              {resolved.prMode === "local" ? "Local delivery" : resolved.prMode === "late" ? "PR late" : "PR early"}
             </span>
             <span className="factory-ap-source-pill" data-source={resolved.source}>
               {sourceTag}
@@ -545,7 +550,7 @@ export function FactoryWorkflowSection(props: {
                       <>
                         <button
                           type="button"
-                          className="factory-icon-btn"
+                          className="factory-icon-btn factory-icon-btn--compact"
                           aria-label={`Move ${step.label} up`}
                           disabled={index <= 1}
                           onClick={() => moveStep(index, -1)}
@@ -554,7 +559,7 @@ export function FactoryWorkflowSection(props: {
                         </button>
                         <button
                           type="button"
-                          className="factory-icon-btn"
+                          className="factory-icon-btn factory-icon-btn--compact"
                           aria-label={`Move ${step.label} down`}
                           disabled={index >= resolved.steps.length - 1}
                           onClick={() => moveStep(index, 1)}
@@ -573,7 +578,7 @@ export function FactoryWorkflowSection(props: {
                     {step.kind === "prompt" ? (
                       <button
                         type="button"
-                        className="factory-icon-btn"
+                        className="factory-icon-btn factory-icon-btn--compact"
                         aria-label={`Remove ${step.label}`}
                         onClick={() => removePromptStep(index)}
                       >
@@ -636,31 +641,9 @@ export function FactoryWorkflowSection(props: {
                   {step.kind === "open_pr" ? (
                     <>
                       <div className="factory-scard__row">
-                        <span>Before opening</span>
-                        <div className="factory-segmented" role="radiogroup" aria-label="Open PR gate">
-                          {(["ask", "auto"] as const).map((gateValue) => (
-                            <button
-                              key={gateValue}
-                              type="button"
-                              role="radio"
-                              aria-checked={step.gate === gateValue}
-                              onClick={() => updateStep(step.id, (current) => ({ ...current, gate: gateValue }))}
-                            >
-                              {gateValue === "ask" ? "Ask me first" : "Open automatically"}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="factory-scard__row">
-                        <span>Draft PR</span>
-                        <button
-                          type="button"
-                          className="factory-switch"
-                          role="switch"
-                          aria-checked={Boolean(step.draft)}
-                          aria-label="Open as draft PR"
-                          onClick={() => updateStep(step.id, (current) => ({ ...current, draft: !current.draft }))}
-                        />
+                        <span>Open PR</span>
+                        <FactoryOpenPrAuthorityField value={factoryOpenPrAuthority(step)} disabled={disabled}
+                          onChange={(authority) => { void onSaveLibrary(withProjectOpenPrAuthority(library, project.key, authority)); }} />
                       </div>
                     </>
                   ) : (
@@ -975,7 +958,7 @@ export function FactoryWorkflowLibraryView(props: {
       ...library,
       assignments: {
         ...library.assignments,
-        [project.key]: { workflowId },
+        [project.key]: { workflowId, openPrAuthority: library.assignments[project.key]?.openPrAuthority },
       },
     });
     onBack();
@@ -1063,7 +1046,7 @@ export function FactoryWorkflowLibraryView(props: {
               <strong>{workflow.name}</strong>
               {workflow.builtin ? <span className="factory-ap-source-pill">Built-in</span> : null}
               <span className="factory-workflow-mode-tag factory-mono" data-mode={factoryPrModeOf(workflow.steps)}>
-                {factoryPrModeOf(workflow.steps) === "late" ? "PR late" : "PR early"}
+                {factoryPrModeOf(workflow.steps) === "local" ? "Local delivery" : factoryPrModeOf(workflow.steps) === "late" ? "PR late" : "PR early"}
               </span>
             </div>
             <div className="factory-lib-card__chain">{stepChainLabel(workflow.steps)}</div>

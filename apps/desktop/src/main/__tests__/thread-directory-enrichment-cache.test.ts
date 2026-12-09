@@ -4,7 +4,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createThreadDirectoryEnricher } from "../app-server/thread-directory-enricher";
 import { directoryEnrichmentDiagnostics } from "../diagnostics/directory-enrichment-diagnostics";
-import budgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
+
+const directoryEnrichmentBudget = readProcessFanoutBudget("directory-enrichment-100x");
 
 const git = vi.hoisted(() => vi.fn());
 const readPointer = vi.hoisted(() => vi.fn());
@@ -123,7 +125,7 @@ describe("directory enrichment invalidation", () => {
       observeAccess.mockClear();
       readPointer.mockClear();
       git.mockClear();
-      for (let index = 0; index < budgets.directoryEnrichment.burstReads; index += 1) {
+      for (let index = 0; index < 120; index += 1) {
         if (generation !== fixtureGeneration) return;
         expect(await enrich(cwd, "thread-list")).toEqual(first);
       }
@@ -134,9 +136,9 @@ describe("directory enrichment invalidation", () => {
         readFile: readPointer.mock.calls.length,
         git: git.mock.calls.length,
       }).toEqual({
-        stat: budgets.directoryEnrichment.warmFilesystemProbes,
+        stat: directoryEnrichmentBudget.warmBurstFilesystemProbes,
         realpath: 0, access: 0, readFile: 0,
-        git: budgets.directoryEnrichment.warmGitCommands,
+        git: directoryEnrichmentBudget.warmBurstGitSpawns,
       });
     },
   );
@@ -221,12 +223,12 @@ describe("directory enrichment invalidation", () => {
     const enrich = createThreadDirectoryEnricher({ now: Date.now });
     const first = await enrich(fixtureRepo);
     git.mockClear();
-    for (let round = 1; round <= budgets.directoryEnrichment.repeatedListings; round += 1) {
+    for (let round = 1; round <= 20; round += 1) {
       if (generation !== fixtureGeneration) return;
       now.mockReturnValue(1_000 + round * 86_400_000);
       expect(await enrich(fixtureRepo)).toEqual(first);
     }
-    expect(git).toHaveBeenCalledTimes(budgets.directoryEnrichment.warmGitCommands);
+    expect(git).toHaveBeenCalledTimes(directoryEnrichmentBudget.warmRepeatedListingsGitSpawns);
   });
 
   it("refreshes only branch data after the admission window after an external checkout", async () => {
@@ -238,7 +240,7 @@ describe("directory enrichment invalidation", () => {
     expect(await enrich(repo)).toEqual({ ...first, observedGitBranch: branch });
     expect(git.mock.calls.map((call) => call[1].slice(2)))
       .toEqual([["rev-parse", "--abbrev-ref", "HEAD"]]);
-    expect(git).toHaveBeenCalledTimes(budgets.directoryEnrichment.branchChangeGitCommands);
+    expect(git).toHaveBeenCalledTimes(directoryEnrichmentBudget.branchChangeGitSpawns);
   });
 
   it("forgets a removed directory after the admission window and resolves its replacement", async () => {

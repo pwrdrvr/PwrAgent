@@ -8,7 +8,7 @@ import { SystemOneRejected } from "../decision/system-one";
 import {
   type NativeVoiceStart,
   NATIVE_VOICE_CAPABILITY_CHANNEL,
-  NATIVE_VOICE_OPEN_MANAGER_CHANNEL,
+  NATIVE_VOICE_RESPOND_CHANNEL,
   NATIVE_VOICE_START_CHANNEL,
   NATIVE_VOICE_STOP_CHANNEL,
   OPERATOR_FOCUS_PUBLISH_CHANNEL,
@@ -24,7 +24,7 @@ const mocks = vi.hoisted(() => ({
   decisionApiKey: vi.fn(async (): Promise<string | undefined> => undefined),
   disconnects: new Set<() => void>(),
   mainWindowIds: new Set<number>(), factoryWindowIds: new Set<number>(), text: vi.fn(async () => {}),
-  openManager: vi.fn(async () => ({ status: "ready", threadId: "sample-voice-manager", created: false })),
+  respond: vi.fn(),
 }));
 vi.mock("../log", () => ({ getMainLogger: () => ({ info: mocks.info, warn: mocks.warn }) }));
 vi.mock("../native-voice/clef-camera", () => ({ classifyVoiceCamera: mocks.classify, clefRequestsInFlight: mocks.inFlight, judgeVoiceCameraRepeat: mocks.judge }));
@@ -37,20 +37,23 @@ vi.mock("../settings/desktop-settings-singleton", () => ({
 vi.mock("electron", () => ({
   ipcMain: { handle: (name: string, handler: (...args: unknown[]) => Promise<void>) => { mocks.handlers.set(name, handler); } },
 }));
-vi.mock("../app-server/backend-registry", () => ({
-  getDesktopBackendRegistry: () => ({
-    nativeVoiceCapability: async () => ({ available: true }),
-    acquireNativeVoiceBackend: async () => ({
-      start: mocks.start, stop: mocks.stop, release: mocks.release,
-      text: mocks.text, onEvent: () => () => {},
-      onDisconnect: (listener: () => void) => { mocks.disconnects.add(listener); return () => { mocks.disconnects.delete(listener); }; },
+vi.mock("../app-server/backend-registry", () => {
+  const backend = {
+    start: mocks.start, stop: mocks.stop, release: mocks.release,
+    text: mocks.text, onEvent: () => () => {},
+    onDisconnect: (listener: () => void) => { mocks.disconnects.add(listener); return () => { mocks.disconnects.delete(listener); }; },
+  };
+  return {
+    getDesktopBackendRegistry: () => ({
+      nativeVoiceCapability: async () => ({ available: true }),
+      acquireNativeVoiceBackend: async () => backend,
+      acquireDirectorVoiceBackend: async () => ({
+        ...backend, threadId: "sample-private-worker", retire: async () => {},
+        abandonRequests: () => {}, respond: mocks.respond,
+      }),
     }),
-  }),
-}));
-vi.mock("../native-voice/voice-manager-thread", () => ({
-  isVoiceManagerThread: (threadId: string) => threadId === "sample-voice-manager",
-  openVoiceManagerThread: mocks.openManager,
-}));
+  };
+});
 vi.mock("../shell/window-channels", () => ({
   isLocalMainWindowWebContents: (contents?: { id: number }) => Boolean(contents && mocks.mainWindowIds.has(contents.id)),
   isFactoryWindowWebContents: (contents?: { id: number }) => Boolean(contents && mocks.factoryWindowIds.has(contents.id)),
@@ -403,13 +406,23 @@ describe("native voice IPC permission boundary", () => {
     await expect(mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!({ sender: { id: 78 } }, { threadId: "fixture", sessionId: "valid-session", sdp: "bad" })).rejects.toThrow("Invalid WebRTC");
   });
 
-  it("gives the director prompt only to the Voice manager thread", async () => {
-    const offer = { sessionId: "director-session", sdp: "v=0\r\nfixture", mode: "director" };
-    await expect(mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!({ sender: { id: 79 } }, { ...offer, threadId: "sample-coding-thread" }))
-      .rejects.toThrow("Voice manager thread");
-    await expect(mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!({ sender: { id: 79 } }, { ...offer, threadId: "sample-voice-manager", mode: "conductor" }))
-      .rejects.toThrow("Invalid voice mode");
-    expect(mocks.start).not.toHaveBeenCalledWith(expect.objectContaining({ threadId: "sample-coding-thread" }));
+  it("admits Director only in local windows and refuses a caller-supplied thread", async () => {
+    const local = { id: 79, on: vi.fn(), once: vi.fn(), isDestroyed: () => false, send: vi.fn() };
+    mocks.mainWindowIds.add(local.id);
+    const offer = { sessionId: "director-session", sdp: "v=0\r\nfixture", mode: "director" as const };
+    const start = mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!;
+    const respond = mocks.handlers.get(NATIVE_VOICE_RESPOND_CHANNEL)!;
+    const response = { sessionId: offer.sessionId, requestId: "approval", response: { decision: "accept" } };
+    const viewer = { id: 80 };
+    await expect(start({ sender: viewer }, offer)).rejects.toThrow("local main or Factory window");
+    await expect(start({ sender: local }, { ...offer, threadId: "sample-voice-manager" }))
+      .rejects.toThrow("creates its own worker");
+    await startVoiceSession(local, offer);
+    expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ threadId: "sample-private-worker" }));
+    expect(() => respond({ sender: viewer }, response)).toThrow("belongs to this window");
+    expect(() => respond({ sender: local }, { ...response, sessionId: "old-session" })).toThrow("belongs to this window");
+    await respond({ sender: local }, response);
+    expect(mocks.respond).toHaveBeenCalledExactlyOnceWith(response);
   });
 
   it("reports idle Factory focus as current until the selection changes or the window closes", async () => {
@@ -462,20 +475,15 @@ describe("native voice IPC permission boundary", () => {
     await expect(read()).resolves.toMatchObject(unavailable);
   });
 
-  it("opens the manager and accepts focus only from a local main window", async () => {
+  it("accepts operator focus only from the corresponding local window", async () => {
     const window = { id: 90, isDestroyed: () => false, once: vi.fn() };
     const viewer = { id: 91, isDestroyed: () => false, once: vi.fn() };
-    const factoryWindow = { id: 92, isDestroyed: () => false, once: vi.fn() };
+    const factoryWindow = { id: 92, isDestroyed: () => false, once: vi.fn(), on: vi.fn(), send: vi.fn() };
     mocks.mainWindowIds.clear();
     mocks.mainWindowIds.add(window.id);
     mocks.factoryWindowIds.clear();
     mocks.factoryWindowIds.add(factoryWindow.id);
     resetOperatorFocusRegistry();
-    expect(await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: viewer })).toMatchObject({ status: "failed" });
-    expect(mocks.openManager).not.toHaveBeenCalled();
-    expect(await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: window })).toMatchObject({ status: "ready" });
-    expect(await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: factoryWindow })).toMatchObject({ status: "ready" });
-
     const focus = { view: "thread", thread: { backend: "codex", threadId: "sample-thread", title: "Sample thread" } };
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: viewer }, focus);
     expect(readOperatorFocus()).toBeUndefined();
@@ -512,7 +520,7 @@ describe("native voice IPC permission boundary", () => {
     // Invoking Director Voice from Factory promotes Factory focus over a previously focused main window.
     recordOperatorWindowFocus(window as unknown as WebContents, "main");
     expect(readOperatorFocus()?.focus).toEqual(focus);
-    await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: factoryWindow });
+    await startVoiceSession(factoryWindow, { mode: "director", sessionId: "factory-focus", sdp: "v=0" });
     expect(readOperatorFocus()?.focus).toEqual(factoryFocus);
   });
 });

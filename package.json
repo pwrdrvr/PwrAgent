@@ -10,6 +10,7 @@
   "scripts": {
     "fix:linux-sandbox": "node ./scripts/linux-sandbox.mjs --fix",
     "check:linux-sandbox": "node ./scripts/linux-sandbox.mjs --warn",
+    "audit:mutation": "node ./scripts/run-stryker-scoped.mjs",
     "build": "pnpm --filter @pwragent/desktop build",
     "build:headless": "pnpm --filter @pwragent/desktop build:headless",
     "start:headless": "pnpm --filter @pwragent/desktop start:headless",
@@ -53,7 +54,9 @@
     "eval:review:score": "pnpm --filter @pwragent/evals review:score",
     "eval:review:compare": "pnpm --filter @pwragent/evals review:compare",
     "eval:review:verify-isolation": "pnpm --filter @pwragent/evals review:verify-isolation",
+    "eval:start-review": "pnpm --filter @pwragent/evals start-review",
     "test": "node ./scripts/run-vitest.mjs",
+    "test:process-budgets": "node ./scripts/run-process-fanout-budgets.mjs",
     "test:sqlite-writes": "node ./scripts/run-sqlite-write-report.mjs",
     "test:nice": "node ./scripts/nice-run.mjs pnpm test",
     "test:watch": "node ./scripts/run-vitest.mjs --watch-mode",

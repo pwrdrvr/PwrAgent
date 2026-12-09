@@ -79,6 +79,11 @@ export function claudeEnvironment(
   // this, Claude Code skips the gateway's `GET /v1/models` and offers its
   // short built-in list. The operator's own value, including `0`, wins.
   result.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY ??= "1";
+  // Every Bash call starts in the thread's directory. Without this, a `cd`
+  // persists into later calls, the model cannot see where the shell is, and
+  // it starts prefixing each command with an absolute `cd`. The operator's
+  // own value, including `0`, wins.
+  result.CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR ??= "1";
   if (options.contextWindow === "standard") result.CLAUDE_CODE_DISABLE_1M_CONTEXT ??= "1";
   return result;
 }

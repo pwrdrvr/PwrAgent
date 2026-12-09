@@ -73,7 +73,7 @@ export interface RuntimeLeaseStorage {
   markInstanceExited(params: { instanceId: string; now: number }): void;
   acquireMessagingLease(params: RuntimeLeaseAcquisition): MessagingLeaseAcquireResult;
   acquireFederationLease(params: RuntimeLeaseAcquisition): FederationLeaseAcquireResult;
-  acquireMcpConnectionsLease(params: Omit<RuntimeLeaseAcquisition, "canReclaimOwnerImmediately">): McpConnectionsLeaseAcquireResult;
+  acquireMcpConnectionsLease(params: RuntimeLeaseAcquisition): McpConnectionsLeaseAcquireResult;
   acquireBackgroundLease(params: RuntimeLeaseAcquisition): BackgroundLeaseAcquireResult;
   releaseMessagingLease(params: { instanceId: string; now: number }): boolean;
   releaseFederationLease(params: { instanceId: string; now: number }): boolean;

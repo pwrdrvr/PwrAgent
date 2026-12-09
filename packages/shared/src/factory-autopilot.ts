@@ -1,3 +1,7 @@
+import type {
+  FactoryDeliveryLoopStageWipCaps,
+  FactoryPlacementPolicy,
+} from "./factory-placement";
 import type { FactoryReviewCoverageMode } from "./factory-review-coverage";
 import type {
   FactoryReviewTier1ProviderPreference,
@@ -98,8 +102,19 @@ export interface FactoryRepoWorkflowDocument {
   instructionsMarkdown?: string;
 }
 
+/**
+ * Which open pull requests become Factory items without an explicit import.
+ * - `linked` (default): only PRs attached to a local or federated PwrAgent thread.
+ * - `mine`: also the authenticated GitHub viewer's own PRs.
+ * - `all`: every open PR, bots included (solo or operator-owned repositories).
+ */
+export type FactoryPrImportPolicy = "linked" | "mine" | "all";
+
 export interface FactoryLocalProjectPolicy {
+  worktreePoolSize?: number;
   autopilotMode?: "off" | "observe" | "semi_auto";
+  /** Profile-local PR import scope; repo .pwragent/FACTORY.md never sets it. */
+  prImport?: FactoryPrImportPolicy;
   /** Profile-local daily spend ceiling in USD; repo .pwragent/FACTORY.md can never raise this. */
   dailySpendUsd?: number;
   /** Profile-local max concurrent runs ceiling; repo .pwragent/FACTORY.md can never raise this. */
@@ -108,12 +123,19 @@ export interface FactoryLocalProjectPolicy {
   enabledTrackers?: Array<"local" | "github" | "linear">;
   /** Profile-local standing merge authority toggle; repo .pwragent/FACTORY.md can never grant this. */
   standingMergeAuthority?: boolean;
+  /** Profile-local Semi-auto post-merge continuation toggle for multi-PR threads. */
+  autoContinueAfterMerge?: boolean;
+  /** Profile-local Federation placement & Contained Outpost isolation policy. Repo .pwragent/FACTORY.md can never weaken containment. */
+  placement?: FactoryPlacementPolicy;
+  /** Profile-local per-stage WIP concurrency ceilings & reserved review slots. Repo .pwragent/FACTORY.md can never raise these. */
+  stageWipCaps?: Partial<FactoryDeliveryLoopStageWipCaps>;
   reviewPolicy?: Partial<FactoryPolicy["review"]> & {
     /** Human approval seats by assessed risk band. A scalar applies to all bands. */
     requiredReviewers?: FactorySeatCount | Partial<Record<FactoryRiskBand, FactorySeatCount>>;
   };
   riskRouting?: FactoryRiskRouting;
   linearTeam?: string;
+  linearProject?: string;
   preferredBackend?: string;
 }
 
@@ -125,6 +147,8 @@ export interface FactoryRiskRouting {
 }
 
 export interface FactoryPolicy {
+  worktreePoolSize?: number;
+  worktreePoolSizeSource?: "repo" | "profile";
   riskRouting?: FactoryRiskRouting;
   preferredBackend?: string;
   policySource?: "local" | "repo" | "default";
@@ -133,9 +157,18 @@ export interface FactoryPolicy {
     mode: FactoryAutopilotMode;
     dailySpendUsd: number;
     maxConcurrentRuns: number;
+    autoContinueAfterMerge?: boolean;
+    /** Effective per-stage WIP caps & reserved review slots (repo defaults clamped by profile ceilings). */
+    maxConcurrentByState?: FactoryDeliveryLoopStageWipCaps;
   };
+  /** Effective Federation placement & Contained Outpost isolation policy (one-way isolation ratchet). */
+  placement?: FactoryPlacementPolicy;
+  /** Raw repository `.pwragent/FACTORY.md` placement policy before merging profile-local `config.toml` values. */
+  repoPlacement?: FactoryPlacementPolicy;
   intake: {
     linearTeam?: string;
+    linearProject?: string;
+    linearScopeFromProfile?: boolean;
     label: string;
     redMain: boolean;
     /** Optional repo-declared tracker sources (e.g. ["github", "local"]). */
@@ -215,6 +248,8 @@ export type FactoryRunSource =
     repositoryId: string;
     prNumber: number;
     url: string;
+    /** Epoch ms the operator imported this PR explicitly. Imported runs are never pruned by scope. */
+    importedAt?: number;
   }
   | {
     kind: "issue";
@@ -562,6 +597,8 @@ export interface FactoryAutopilotProjectSnapshot {
   activeRunCount: number;
   maxConcurrentRuns: number;
   runs: FactoryRun[];
+  /** The project's profile-local PR import policy. Absent from older owners (treat as `linked`). */
+  prImport?: FactoryPrImportPolicy;
   /** Live linked threads for the project repository and its runs, keyed by normalized PR URL. */
   linkedThreadsByPrUrl?: Record<string, FactoryLinkedThreadInfo>;
   observeSummary: FactoryObserveSummary;
@@ -584,6 +621,9 @@ export interface FactoryAutopilotSyncPrInput {
   changedFiles?: string[];
   checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
   reviewDecision?: "approved" | "changes_requested" | "review_required";
+  author?: string;
+  isBot?: boolean;
+  hasLinkedThread?: boolean;
 }
 
 export type FactoryAutopilotCommandResult<C extends FactoryAutopilotCommand> =
@@ -601,6 +641,9 @@ export type FactoryAutopilotCommand =
     repository: string;
     repositoryId: string;
     pullRequests: FactoryAutopilotSyncPrInput[];
+    viewerLogin?: string;
+    /** Open remote PR numbers (not Factory items) so stale unowned manual runs can be pruned. */
+    outOfScopePrNumbers?: number[];
   }
   | {
     action: "attach_pr";
@@ -619,6 +662,8 @@ export type FactoryAutopilotCommand =
     changedFiles?: string[];
     checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
     reviewDecision?: "approved" | "changes_requested" | "review_required";
+    /** True when the operator explicitly imports a remote PR as a Factory item. */
+    imported?: boolean;
   }
   | { action: "pause"; projectKey: string; runId: string; reason?: string }
   | { action: "resume"; projectKey: string; runId: string }

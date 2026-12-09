@@ -1,4 +1,5 @@
-import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
+import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
+import { buildPullRequestStatusKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
 import type {
   AssessFactoryPrToolArgs,
@@ -18,7 +19,7 @@ import type {
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-risk";
 import {
@@ -53,10 +54,12 @@ import {
 } from "@pwragent/owner-core/factory-review-coverage";
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
-  allFactoryWorkflows, normalizeWorkflowSteps, resolveEffectiveProjectWorkflow, resolvePromptSnippet,
+  allFactoryWorkflows, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
+  resolveEffectiveProjectWorkflow, resolvePromptSnippet,
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import { resolveEnabledTrackers } from "@pwragent/owner-core/factory-tracker";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import {
@@ -97,14 +100,32 @@ export interface FactoryDispatchThreadResult {
   queueEntryId?: string;
 }
 
+export interface FactoryGithubTrackerStatus {
+  enabled: boolean;
+  hasGithubOrigin: boolean;
+  repository?: string;
+  ready: boolean;
+}
+
 export interface FactoryProjectSetupPorts {
   readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
   readLibrary(): FactoryWorkflowLibrarySnapshot;
   saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment): Promise<FactoryWorkflowLibrarySnapshot>;
   listSkills(projectKey: string): Promise<FactoryProjectSkill[]>;
+  worktreePool?(command: Extract<FactoryDeliveryLoopCommand, {
+    action: "snapshot" | "set_worktree_pool_size" | "purge_worktree_pool";
+  }>): Promise<FactoryDeliveryLoopSnapshot>;
   readLoopConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
   enroll(args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "enroll_dry_run" }>): Promise<FactoryDeliveryLoopConfig>;
+  setLinearScope?(
+    args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_linear_scope" }>,
+  ): Promise<FactoryDeliveryLoopConfig>;
+  adoptCurrentThread?(args: { projectKey: string; threadRef: string; issueKeys: string[] }): Promise<FactoryDeliveryLoopConfig>;
+  setItemPlacement?(
+    args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_item_placement" }>,
+  ): Promise<unknown>;
   linearDiscovery(): "missing" | "untested" | "unsupported" | "ready" | "failed";
+  githubStatus?(projectKey: string): Promise<FactoryGithubTrackerStatus> | FactoryGithubTrackerStatus;
 }
 
 export async function handleFactoryProjectSetup(
@@ -120,7 +141,45 @@ export async function handleFactoryProjectSetup(
     const projectSkills = await ports.listSkills(projectKey);
     const discovery = ports.linearDiscovery();
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
-    const linearTeamKey = config.linearTeamKey ?? policy.intake.linearTeam;
+    const worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
+    const linearTeamKey = config.linearTeamKey === undefined ? policy.intake.linearTeam : config.linearTeamKey;
+    const linearProjectId = config.linearProjectId === undefined ? policy.intake.linearProject : config.linearProjectId;
+    const enabledTrackers = resolveEnabledTrackers({ config, policy });
+    const redMainEnabled = config.redMainEnabled ?? policy.intake.redMain ?? false;
+    const githubLabels = policy.intake.githubLabels;
+    const githubStatus = ports.githubStatus
+      ? await ports.githubStatus(projectKey)
+      : undefined;
+
+    const localEnabled = enabledTrackers.includes("local");
+    const githubEnabled = enabledTrackers.includes("github");
+    const linearEnabled = enabledTrackers.includes("linear");
+
+    const localReady = localEnabled;
+    const githubReady = githubEnabled && Boolean(githubStatus?.ready);
+    const redMainReady = redMainEnabled && githubEnabled && Boolean(githubStatus?.ready);
+    const linearReady = linearEnabled && discovery === "ready" && Boolean(linearTeamKey);
+
+    const readySources: Array<"local" | "github" | "red_main" | "linear"> = [];
+    if (localReady) readySources.push("local");
+    if (githubReady) readySources.push("github");
+    if (redMainReady) readySources.push("red_main");
+    if (linearReady) readySources.push("linear");
+
+    const anyTrackerReady = readySources.length > 0;
+    const readyProviders = new Set<"local" | "github" | "linear">(
+      readySources.map((source) => (source === "red_main" ? "github" : source)),
+    );
+    const primaryProvider = readyProviders.size > 1
+      ? (linearReady ? "linear" : "multi")
+      : readyProviders.size === 1
+        ? [...readyProviders][0]!
+        : enabledTrackers.length === 1
+          ? enabledTrackers[0]!
+          : enabledTrackers.includes("linear")
+            ? "linear"
+            : (enabledTrackers[0] ?? "none");
+
     const { ref, commitOid, path, found } = policy.source;
     return { ok: true, data: {
       projectKey,
@@ -135,21 +194,61 @@ export async function handleFactoryProjectSetup(
         review: policy.review,
         seats: policy.seats,
         riskRouting: policy.riskRouting,
+        ...(policy.placement ? { placement: policy.placement } : {}),
         instructions: policy.instructionsMarkdown?.slice(0, 1024),
         repoWorkflows: policy.repoWorkflows?.map((document) => ({ name: document.name, path: document.path })),
       },
-      workflow: resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow),
-      profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, library),
+      workflow: resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow, githubStatus?.hasGithubOrigin === false),
+      profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, library, undefined, githubStatus?.hasGithubOrigin === false),
       presets: allFactoryWorkflows(library.workflows),
       snippets: library.snippets.filter((snippet) => snippet.scope === "profile" || snippet.scope === projectKey),
       projectSkills,
-      deliveryLoop: { ...config, linearTeamKey },
+      deliveryLoop: {
+        ...config,
+        worktreePoolSize: config.worktreePoolSize ?? policy.worktreePoolSize ?? 0,
+        ...(worktreePool?.worktreePool ? { worktreePool: worktreePool.worktreePool } : {}),
+        linearTeamKey,
+        linearProjectId,
+        enabledTrackers,
+        redMainEnabled,
+        ...(githubLabels ? { githubLabels } : {}),
+      },
       tracker: {
-        provider: "linear",
+        provider: primaryProvider,
+        providers: enabledTrackers,
+        readySources,
         discovery,
         linearTeamKey,
-        linearProjectId: config.linearProjectId,
-        ready: discovery === "ready" && Boolean(linearTeamKey),
+        linearProjectId,
+        ready: anyTrackerReady,
+      },
+      trackers: {
+        enabled: enabledTrackers,
+        ready: anyTrackerReady,
+        readySources,
+        local: {
+          enabled: localEnabled,
+          ready: localReady,
+        },
+        github: {
+          enabled: githubEnabled,
+          forgeEnabled: Boolean(githubStatus?.enabled),
+          hasGithubOrigin: Boolean(githubStatus?.hasGithubOrigin),
+          ...(githubStatus?.repository ? { repository: githubStatus.repository } : {}),
+          ...(githubLabels ? { labels: githubLabels } : {}),
+          ready: githubReady,
+        },
+        redMain: {
+          enabled: redMainEnabled,
+          ready: redMainReady,
+        },
+        linear: {
+          enabled: linearEnabled,
+          discovery,
+          linearTeamKey,
+          linearProjectId,
+          ready: linearReady,
+        },
       },
     } };
   }
@@ -160,10 +259,40 @@ export async function handleFactoryProjectSetup(
   const args = parsed.data;
   if (args.action === "enroll_dry_run") {
     const deliveryLoop = await ports.enroll(args);
-    if (deliveryLoop.mode === "live") {
+    if (deliveryLoop.mode === "live" && (
+      (args.linearTeamKey && args.linearTeamKey !== deliveryLoop.linearTeamKey)
+      || (args.linearProjectId && args.linearProjectId !== deliveryLoop.linearProjectId)
+    )) {
       return { ok: false, error: { code: "policy_blocked", message: "Change live enrollment from the Factory operator controls." } };
     }
     return { ok: true, data: { projectKey, deliveryLoop } };
+  }
+  if (args.action === "set_linear_scope") {
+    if (!ports.setLinearScope) {
+      return { ok: false, error: { code: "provider_unavailable", message: "Linear scope configuration is unavailable." } };
+    }
+    return { ok: true, data: { projectKey, deliveryLoop: await ports.setLinearScope(args) } };
+  }
+  if (args.action === "adopt_current_thread") {
+    const caller = request.context?.caller;
+    if (!caller || !isAppServerBackendKind(caller.backend) || !ports.adoptCurrentThread) {
+      return { ok: false, error: { code: "policy_blocked", message: "Adoption requires an existing thread on the Factory owner." } };
+    }
+    const threadRef = buildThreadUrl({ backend: caller.backend, threadId: caller.threadId });
+    const deliveryLoop = await ports.adoptCurrentThread({ projectKey, threadRef, issueKeys: args.issueKeys });
+    return { ok: true, data: { projectKey, threadRef, issueKeys: args.issueKeys, deliveryLoop } };
+  }
+  if (args.action === "set_worktree_pool_size" || args.action === "purge_worktree_pool") {
+    if (!ports.worktreePool) return { ok: false, error: { code: "provider_unavailable", message: "Factory worktree pool is unavailable." } };
+    const result = await ports.worktreePool(args);
+    return { ok: true, data: { projectKey, worktreePoolSize: result.config.worktreePoolSize ?? 0, worktreePool: result.worktreePool } };
+  }
+  if (args.action === "set_item_placement") {
+    if (!ports.setItemPlacement) {
+      return { ok: false, error: { code: "provider_unavailable", message: "Delivery loop item placement is unavailable." } };
+    }
+    const result = await ports.setItemPlacement(args);
+    return { ok: true, data: { projectKey, issueId: args.issueId, placement: result } };
   }
 
   const library = ports.readLibrary();
@@ -173,12 +302,17 @@ export async function handleFactoryProjectSetup(
   if (missing) return { ok: false, error: { code: "not_found", message: `Unknown prompt snippet for step ${missing.id}.` } };
   const assignment = {
     workflowId: preset.id,
+    openPrAuthority: args.openPrAuthority ?? library.assignments[projectKey]?.openPrAuthority,
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
+  if (raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
+    return { ok: false, error: { code: "policy_blocked", message: FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE } };
+  }
   const saved = await ports.saveAssignment(projectKey, assignment);
+  const localOnly = (await ports.githubStatus?.(projectKey))?.hasGithubOrigin === false;
   return { ok: true, data: {
-    projectKey, profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, saved),
-    workflow: resolveEffectiveProjectWorkflow(projectKey, saved, policy.workflow),
+    projectKey, profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, saved, undefined, localOnly),
+    workflow: resolveEffectiveProjectWorkflow(projectKey, saved, policy.workflow, localOnly),
   } };
 }
 

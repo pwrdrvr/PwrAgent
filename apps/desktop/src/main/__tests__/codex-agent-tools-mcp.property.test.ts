@@ -6,7 +6,7 @@ import {
   PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME,
 } from "../app-server/codex-thread-config";
 import { MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS } from "../mcp-connections/mcp-connection-timeouts";
-import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createAgentOverlay, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 
 const thread = { backend: "codex", threadId: "thread-1" } as const;
 const input = [{ type: "text" as const, text: "Hello" }];
@@ -157,4 +157,42 @@ it("fails before submitting a native start or resumed turn when its relay is una
   } finally {
     await fixture.registry.close();
   }
+});
+
+it.each([
+  { runtime: "stock", legacy: true, messaging: true, bridge: true },
+  { runtime: "managed", legacy: true, messaging: true, bridge: false },
+  { runtime: "stock", legacy: false, messaging: true, bridge: false },
+  { runtime: "stock", legacy: true, messaging: false, bridge: false },
+])("bridges only an older messaging Agent catalog on $runtime (legacy=$legacy, messaging=$messaging)", async (row) => {
+  const identity = { backend: "codex" as const, threadId: "manager" };
+  const codexClient = new MockBackendClient({ serverCapabilities: row.runtime === "managed"
+    ? { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } } : {} });
+  const overlayStore = createOverlayStoreMock({ overlays: { "codex:manager": {
+    ...createAgentOverlay(identity.threadId),
+    codexCapabilityToolNames: row.legacy ? ["handoff_task"] : ["tool_search", "handoff_task"],
+  } } });
+  const registerClient = vi.fn(async () => ({
+    server: { name: "pwragent", type: "http" as const, url: "http://127.0.0.1:9002/mcp", headers: [] },
+    bindThread: vi.fn(),
+  }));
+  const registerCodexClient = vi.fn(async () => { throw new Error("Native IPC is unavailable"); });
+  const registry = createDesktopBackendRegistry({ codexClient, overlayStore, codexAgentToolsNativeIpc: true,
+    agentToolMcpServer: { registerClient, registerCodexClient, close: vi.fn(async () => {}) } });
+  registry.setPwrAgentFederationHandler(async () => ({ ok: true, data: { federationEnabled: true, instances: [], totalCount: 0 } }));
+  try {
+    await registry.startTurn({ ...identity, input: [{ type: "text", text: "Delegate to another machine." }],
+      ...(row.messaging ? { messageOrigin: { kind: "messaging" as const,
+        causalMessagingSource: { ownerId: "profile", requestId: "request" } } } : {}),
+    });
+    expect(registerCodexClient).not.toHaveBeenCalled();
+    if (row.bridge) {
+      expect(registerClient).toHaveBeenCalledWith(expect.objectContaining({ ...identity, federationPlacementOnly: true }));
+      expect(codexClient.lastStartTurnParams).toMatchObject({ reloadThreadForMcpConfig: true,
+        additionalContext: { pwragent_capabilities: { value: expect.stringContaining("create_instance_thread") } } });
+      expect(codexClient.lastStartTurnParams?.dynamicTools).toBeUndefined();
+    } else {
+      expect(registerClient).not.toHaveBeenCalled();
+    }
+  } finally { await registry.close(); }
 });

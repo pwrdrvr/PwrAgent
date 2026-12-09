@@ -91,6 +91,14 @@ type ThreadMetaChipsProps = {
    */
   hideInstanceChip?: boolean;
   /**
+   * The row's own hover card shows the folders, branch, Git state (drift,
+   * uncommitted and unpushed work), to-dos and waits (sidebar rows), so a
+   * tooltip beside that card repeats it:
+   * those chips show theirs only for keyboard focus. Surfaces without that
+   * card keep the tooltips.
+   */
+  detailsInThreadCard?: boolean;
+  /**
    * PR chips, slotted into the flow right after the linked-directory
    * chips and BEFORE the branch chip. The owner (ThreadRow) still
    * renders them — this slot only fixes their position: provider +
@@ -200,6 +208,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   includeLinkedDirectories = false,
   linkedDirectoryMode = "label",
   hideInstanceChip = false,
+  detailsInThreadCard = false,
   prChips,
   chipVisibility,
   snoozeClockNow,
@@ -228,6 +237,12 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   const leaveTooltip = (event: SyntheticEvent<HTMLElement>): void => {
     dismissTooltip(event.currentTarget);
   };
+  // Where the row's card shows a chip's facts, the pointer gets the card and
+  // keyboard focus, which closes that card, still gets the tooltip.
+  const showCardFactTooltip = (event: SyntheticEvent<HTMLElement>, content: () => string): void => {
+    if (detailsInThreadCard && (event.type !== "focus" || !event.currentTarget.matches(":focus-visible"))) return;
+    showTooltip(event.currentTarget, content());
+  };
   const revealTodos = useThreadTodoReveal();
   // Queue entries carry the same owner identity as navigation. The session's
   // own approval and input flags still show when the queue has no matching wait.
@@ -253,6 +268,11 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
     ? openContinueAfter ? `${dependency.tooltip}\nClick to manage` : dependency.tooltip
     : "";
   const openItemCount = openTodos.length + waits.length;
+  // With one wait and no cards, the wait chip already names the only open
+  // item. The count chip would repeat it, so the wait chip carries the item's
+  // unread state instead.
+  const leadWaitIsOnlyItem = openTodos.length === 0 && waits.length === 1;
+  const leadWaitUnread = leadWaitIsOnlyItem && unreadItemCount > 0;
   // "to-do" while only cards are open, so the chip names what it counts.
   const openItemNoun = waits.length === 0 ? "to-do" : "item";
   // The row would open the thread as it was left; the chip also brings its
@@ -344,6 +364,8 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
                     }
                     key={`${thread.id}:${directory.kind}:location-kind`}
                     className="thread-row__chip thread-row__chip--location path-copy-target tooltip-target"
+                    cardFact="folder"
+                    hoverTooltip={!detailsInThreadCard}
                     value={
                       directory.kind === "worktree"
                         ? directory.worktreePath ?? directory.path
@@ -376,6 +398,8 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
                 }
                 key={`${thread.id}:${directory.id}:root`}
                 className="thread-row__chip path-copy-target tooltip-target"
+                cardFact="folder"
+                hoverTooltip={!detailsInThreadCard}
                 value={copyPath}
               >
                 <span aria-hidden="true" className="thread-row__chip-icon">
@@ -489,35 +513,38 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
 
       {leadWait ? (
         <span
-          aria-label={`${operatorWaitLabel(leadWait)}: ${leadWait.title}`}
+          aria-label={`${operatorWaitLabel(leadWait)}: ${leadWait.title}${leadWaitUnread ? ", unread" : ""}`}
           role={openQuestion ? "button" : "img"}
           tabIndex={openQuestion ? 0 : undefined}
+          data-card-fact="todos"
           className={`thread-row__chip thread-row__chip--essential ${
             isBlockingWait(leadWait) ? "thread-row__chip--approval" : "thread-row__chip--question"
-          }`}
+          }${leadWaitUnread ? " is-unread" : ""}`}
           data-thread-wait={leadWait.kind}
+          data-unread={leadWaitUnread ? unreadItemCount : undefined}
           onBlur={openQuestion ? leaveTooltip : undefined}
           onClick={openQuestion ? openLeadQuestion : undefined}
           onFocus={openQuestion
-            ? (event) => showTooltip(event.currentTarget, waitTooltipText())
+            ? (event) => showCardFactTooltip(event, waitTooltipText)
             : undefined}
           onKeyDown={openQuestion ? (event) => {
             if (event.key === "Enter" || event.key === " ") openLeadQuestion(event);
           } : undefined}
-          onMouseEnter={(event) => showTooltip(event.currentTarget, waitTooltipText())}
+          onMouseEnter={(event) => showCardFactTooltip(event, waitTooltipText)}
           onMouseLeave={leaveTooltip}
         >
           {operatorWaitLabel(leadWait)}
         </span>
       ) : null}
 
-      {openItemCount > 0 ? (
+      {openItemCount > 0 && !leadWaitIsOnlyItem ? (
         <span
           aria-label={`${openItemCount} open ${openItemNoun}${openItemCount === 1 ? "" : "s"}${
             unreadItemCount > 0 ? `, ${unreadItemCount} unread` : ""
           }`}
           role={openTodoCards ? "button" : "img"}
           tabIndex={openTodoCards ? 0 : undefined}
+          data-card-fact="todos"
           className={`thread-row__chip thread-row__chip--todos thread-row__chip--persistent${
             unreadItemCount > 0 ? " is-unread" : ""
           }`}
@@ -525,12 +552,12 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           data-unread={unreadItemCount > 0 ? unreadItemCount : undefined}
           onBlur={leaveTooltip}
           onClick={openTodoCards}
-          onFocus={openTodoCards ? (event) => showTooltip(event.currentTarget, todoTooltipText()) : undefined}
+          onFocus={openTodoCards ? (event) => showCardFactTooltip(event, todoTooltipText) : undefined}
           onKeyDown={openTodoCards ? (event) => {
             if (event.key !== "Enter" && event.key !== " ") return;
             openTodoCards(event);
           } : undefined}
-          onMouseEnter={(event) => showTooltip(event.currentTarget, todoTooltipText())}
+          onMouseEnter={(event) => showCardFactTooltip(event, todoTooltipText)}
           onMouseLeave={leaveTooltip}
         >
           <span aria-hidden="true" className="thread-row__chip-icon">
@@ -660,6 +687,8 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           })}
           className="thread-row__chip path-copy-target tooltip-target thread-row__chip--mono"
           delayedTooltip
+          cardFact="branch"
+          hoverTooltip={!detailsInThreadCard}
           tooltipText={branchTooltip}
           value={branchChip}
         >
@@ -678,10 +707,9 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label={dirtyTooltip.replace(/\n/g, "; ")}
           role="img"
+          data-card-fact="dirty"
           className="thread-row__chip thread-row__chip--dirty thread-row__chip--mono"
-          onMouseEnter={(event) =>
-            showTooltip(event.currentTarget, dirtyTooltip)
-          }
+          onMouseEnter={(event) => showCardFactTooltip(event, () => dirtyTooltip)}
           onMouseLeave={leaveTooltip}
         >
           {hasDirtyLineStats ? (
@@ -705,10 +733,9 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label={detachedUnpublishedTooltip}
           role="img"
+          data-card-fact="base"
           className="thread-row__chip thread-row__chip--unpublished thread-row__chip--persistent"
-          onMouseEnter={(event) =>
-            showTooltip(event.currentTarget, detachedUnpublishedTooltip)
-          }
+          onMouseEnter={(event) => showCardFactTooltip(event, () => detachedUnpublishedTooltip)}
           onMouseLeave={leaveTooltip}
         >
           {unpushedCount.toLocaleString()} unpublished ·{" "}
@@ -718,10 +745,9 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label={unpushedTooltip}
           role="img"
+          data-card-fact="base"
           className="thread-row__chip thread-row__chip--unpushed thread-row__chip--mono"
-          onMouseEnter={(event) =>
-            showTooltip(event.currentTarget, unpushedTooltip)
-          }
+          onMouseEnter={(event) => showCardFactTooltip(event, () => unpushedTooltip)}
           onMouseLeave={leaveTooltip}
         >
           ↑{unpushedCount.toLocaleString()}
@@ -790,6 +816,22 @@ function formatCommitCount(value: number | undefined, label: string): string | u
   return `${label}: ${value.toLocaleString()} commit${value === 1 ? "" : "s"}`;
 }
 
+/** The committed diff a PR from this branch would show: "Changes: +120 -30 in 8 files". */
+function formatBaseDiff(
+  gitWorking: NonNullable<NavigationThreadSummary["gitWorkingState"]>,
+): string | undefined {
+  if (
+    gitWorking.baseDiffFiles === undefined
+    || gitWorking.baseDiffFiles <= 0
+  ) {
+    return undefined;
+  }
+  const files = gitWorking.baseDiffFiles;
+  return `Changes: +${(gitWorking.baseDiffAdditions ?? 0).toLocaleString()} -${
+    (gitWorking.baseDiffDeletions ?? 0).toLocaleString()
+  } in ${files.toLocaleString()} file${files === 1 ? "" : "s"}`;
+}
+
 function formatBranchTooltip(
   branch: string,
   gitWorking: NavigationThreadSummary["gitWorkingState"],
@@ -807,6 +849,7 @@ function formatBranchTooltip(
     baseTipCommit ? `Base tip: ${baseTipCommit}` : undefined,
     formatCommitCount(gitWorking.baseBehindCommitCount, "Behind base"),
     formatCommitCount(gitWorking.baseAheadCommitCount, "Ahead of base"),
+    formatBaseDiff(gitWorking),
     gitWorking.upstreamBranch
       ? formatCommitCount(gitWorking.upstreamBehindCommitCount, `Behind ${gitWorking.upstreamBranch}`)
       : undefined,
@@ -824,16 +867,26 @@ export function CopyableThreadChip(props: {
   children: ReactNode;
   className: string;
   delayedTooltip?: boolean;
+  /**
+   * False: no tooltip on pointer hover, or on the focus a click gives, and
+   * the "Copied" confirmation closes with its timer. Keyboard focus still
+   * shows it: the row's card closes when focus leaves the row.
+   */
+  hoverTooltip?: boolean;
+  /** The thread card row this chip is about, which the card marks while the chip is pointed at. */
+  cardFact?: string;
   tooltipText?: string;
   value: string;
 }) {
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
+  const hoverTooltip = props.hoverTooltip ?? true;
   const [copied, setCopied] = useState(false);
   const tooltipBody = props.tooltipText ?? props.value;
   const tooltipText = copied ? "Copied" : `${tooltipBody}\nClick to copy to clipboard`;
   const latestTooltipTextRef = useRef(tooltipText);
   latestTooltipTextRef.current = tooltipText;
   const updateTooltip = tooltip.update;
+  const hideTooltip = tooltip.hide;
   const tooltipVisible = tooltip.visible;
 
   // Hovering the branch chip asks for a Git refresh, so its base drift can
@@ -855,9 +908,14 @@ export function CopyableThreadChip(props: {
       return;
     }
 
-    const timeoutId = window.setTimeout(() => setCopied(false), 1200);
+    const timeoutId = window.setTimeout(() => {
+      setCopied(false);
+      // Only the confirmation was asked for; it does not stay up beside the
+      // row's card while the pointer rests.
+      if (!hoverTooltip) hideTooltip();
+    }, 1200);
     return () => window.clearTimeout(timeoutId);
-  }, [copied]);
+  }, [copied, hideTooltip, hoverTooltip]);
 
   const copy = (target: HTMLElement): void => {
     void copyText(props.value).then(() => {
@@ -871,6 +929,7 @@ export function CopyableThreadChip(props: {
       <span
         aria-label={props["aria-label"]}
         className={props.className}
+        data-card-fact={props.cardFact}
         role="button"
         tabIndex={0}
         onBlur={tooltip.hide}
@@ -879,7 +938,11 @@ export function CopyableThreadChip(props: {
           event.stopPropagation();
           copy(event.currentTarget);
         }}
-        onFocus={(event) => tooltip.show(event.currentTarget, tooltipText)}
+        onFocus={(event) => {
+          if (hoverTooltip || event.currentTarget.matches(":focus-visible")) {
+            tooltip.show(event.currentTarget, tooltipText);
+          }
+        }}
         onKeyDown={(event) => {
           if (event.key !== "Enter" && event.key !== " ") {
             return;
@@ -890,14 +953,15 @@ export function CopyableThreadChip(props: {
           copy(event.currentTarget);
         }}
         // A delayed tooltip reads its text when the delay fires.
-        onMouseEnter={(event) =>
-          props.delayedTooltip
-            ? tooltip.showAfterDelay(
-              event.currentTarget,
-              () => latestTooltipTextRef.current,
-            )
-            : tooltip.show(event.currentTarget, tooltipText)
-        }
+        onMouseEnter={hoverTooltip
+          ? (event) =>
+            props.delayedTooltip
+              ? tooltip.showAfterDelay(
+                event.currentTarget,
+                () => latestTooltipTextRef.current,
+              )
+              : tooltip.show(event.currentTarget, tooltipText)
+          : undefined}
         onMouseLeave={tooltip.hide}
       >
         {props.children}

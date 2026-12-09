@@ -4,6 +4,7 @@ import type { FactoryProjectSkill } from "@pwragent/shared/factory-workflow";
 import { formatFactoryBackendName } from "@pwragent/shared/factory-projection";
 import { buildSkillMentionMarkdown, parseSkillMentionParts } from "../../lib/skill-mentions";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 
 const HARNESS_SHORT_LABELS: Record<string, string> = {
   codex: "Cx",
@@ -237,14 +238,17 @@ export function FactorySkillPromptComposer(props: {
     };
   }, [popoverOpen, updatePopoverPosition]);
 
+  const dismissPopover = useCallback(() => {
+    if (triggerKey) setDismissedKey(triggerKey);
+  }, [triggerKey]);
+
   useDismissableLayer({
     open: popoverOpen,
-    onDismiss: () => {
-      if (triggerKey) setDismissedKey(triggerKey);
-    },
+    onDismiss: dismissPopover,
     surfaceRef: popoverRef,
     triggerRef: textareaRef,
   });
+  useDismissOnOutsidePointer(popoverOpen, popoverRef, dismissPopover, textareaRef);
 
   const insertSkill = useCallback((skill: FactoryProjectSkill) => {
     if (!trigger) return;

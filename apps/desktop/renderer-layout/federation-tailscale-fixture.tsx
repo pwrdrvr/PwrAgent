@@ -1,0 +1,687 @@
+import { createRoot, type Root } from "react-dom/client";
+import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
+import {
+  FEDERATION_CAPABILITIES,
+  type FederationHealthStatus,
+  type FederationPairCandidate,
+  type FederationPairingSessionSnapshot,
+  type FederationRouteProbeResult,
+  type FederationTailscaleStatus,
+} from "@pwragent/shared/contracts/federation";
+import { FederationSettings } from "../src/renderer/src/features/settings/FederationSettings";
+import { GuidedSetupDialog } from "../src/renderer/src/features/settings/guided-setup/GuidedSetupDialog";
+import {
+  GuidedSetupLaunchProvider,
+  type GuidedSetupRequest,
+} from "../src/renderer/src/features/settings/guided-setup/GuidedSetupLauncher";
+import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
+import {
+  checkFocusRingContainment,
+  checkInteractiveHitTests,
+  checkNoHorizontalOverflow,
+  type InvariantViolation,
+} from "./ui-invariants";
+import "../src/renderer/src/styles/app.css";
+
+export type TailscaleFixtureScenario =
+  | "ready"
+  | "verified-and-connected"
+  | "stale-port"
+  | "funnel-active"
+  | "macos-tcc"
+  | "linux-operator"
+  | "client"
+  | "pairing-host-route"
+  | "pairing-host-code"
+  | "pairing-join"
+  | "pairing-join-prefill"
+  | "outpost-policy"
+  | "peer-capabilities"
+  | "sticky-jump";
+
+export type TailscaleFixtureConfig = {
+  theme: "dark" | "light";
+  scenario: TailscaleFixtureScenario;
+  failFirstPolicyRead?: boolean;
+  /** Peer access, icon and revoke requests fail, so their errors render. */
+  failPeerActions?: boolean;
+};
+
+declare global {
+  interface Window {
+    tailscaleAuditFixture?: {
+      mount: (config: TailscaleFixtureConfig) => Promise<void>;
+      checkInvariants: (selector?: string) => {
+        violations: InvariantViolation[];
+        checkedControls: number;
+        hitTestedControls: number;
+      };
+      checkFocusRing: (selector: string) => {
+        violations: InvariantViolation[];
+        clipRoot: string;
+      };
+    };
+  }
+}
+
+const LONG_DNS = "engineering-workstation-01.tail9c1f8a2b.ts.net";
+const LONG_SERVE_URL = `wss://${LONG_DNS}/pwragent-federation`;
+
+function buildScenarioData(scenario: TailscaleFixtureScenario): {
+  snapshot: DesktopSettingsSnapshot;
+  status: FederationTailscaleStatus;
+  advertisedEndpointsPreview?: string[];
+  routeResults?: FederationRouteProbeResult[];
+  guidedRequest?: GuidedSetupRequest;
+  initialPairingSession?: FederationPairingSessionSnapshot;
+  candidates?: FederationPairCandidate[];
+} {
+  const mode =
+    scenario === "client"
+    || scenario === "pairing-join"
+    || scenario === "pairing-join-prefill"
+      ? "client"
+      : scenario === "pairing-host-route"
+        ? "disabled"
+        : "gateway";
+  const listenHost =
+    scenario === "stale-port" || scenario === "pairing-host-route"
+      ? "127.0.0.1"
+      : "0.0.0.0";
+  const listenPort = 47_830;
+
+  const snapshot = {
+    federation: {
+      mode: { value: mode, source: "config" },
+      memberRole: { value: "full", source: "default" },
+      instanceLabel: { value: "Studio Mac", source: "config" },
+      instanceNotes: { value: "", source: "default" },
+      listenHost: { value: listenHost, source: "config" },
+      listenPort: { value: listenPort, source: "config" },
+      compressionEnabled: { value: true, source: "default" },
+      allowRemoteShells: { value: true, source: "default" },
+      allowPortForwarding: { value: false, source: "default" },
+      allowFilePush: { value: false, source: "default" },
+      allowFilePull: { value: false, source: "default" },
+      allowFilePullOutsideThreadDirectories: { value: false, source: "default" },
+      filePushDirectory: { value: "/Users/fixture/Downloads", source: "default" },
+      publicUrl: { value: "", source: "default" },
+      gatewayUrl: { value: "", source: "default" },
+      gatewayEndpoints: {
+        value:
+          scenario === "client"
+            ? [`ws://${LONG_DNS}:47830`, "ws://192.168.1.42:47830"]
+            : [],
+        source: scenario === "client" ? "config" : "default",
+      },
+      advertisedEndpoints: { value: [], source: "default" },
+      cloudflareEndpoint: { value: "", source: "default" },
+      cloudflareMtlsEnabled: { value: false, source: "default" },
+      cloudflareAccessServiceAuthEnabled: { value: false, source: "default" },
+      cloudflareAccessOAuthEnabled: { value: false, source: "default" },
+      instancePrivateKey: { configured: true, source: "keychain", writable: true },
+      noiseStaticPrivateKey: { configured: true, source: "keychain", writable: true },
+      cloudflareClientCertificate: { configured: false, source: "unset", writable: true },
+      cloudflareClientPrivateKey: { configured: false, source: "unset", writable: true },
+      cloudflareAccessClientId: { configured: false, source: "unset", writable: true },
+      cloudflareAccessClientSecret: { configured: false, source: "unset", writable: true },
+    },
+  } as unknown as DesktopSettingsSnapshot;
+
+  if (scenario === "macos-tcc") {
+    return {
+      snapshot,
+      status: {
+        installed: true,
+        connected: false,
+        serveConfigured: false,
+        funnelConfigured: false,
+        deviceState: "cli-blocked",
+        platform: "darwin",
+        appVariant: "app-store",
+        cliPath: "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        tailnetIPv4: "100.64.24.18",
+        addressSource: "interface",
+        serve: { state: "off", funnel: false },
+        diagnostic: {
+          code: "macos-app-data-blocked",
+          command: "status",
+          checkedAt: "2026-12-08T15:00:00.000Z",
+        },
+        unavailableReason: "macOS is blocking PwrAgent from reading Tailscale",
+      },
+      advertisedEndpointsPreview: ["ws://100.64.24.18:47830"],
+    };
+  }
+
+  if (scenario === "linux-operator") {
+    return {
+      snapshot,
+      status: {
+        installed: true,
+        connected: true,
+        version: "1.104.7",
+        backendState: "Running",
+        dnsName: LONG_DNS,
+        magicDnsSuffix: "tail9c1f8a2b.ts.net",
+        hostName: "engineering-workstation-01",
+        tailnetName: "alice@example.com",
+        tailnetIPv4: "100.64.24.18",
+        addressSource: "cli",
+        magicDnsEnabled: true,
+        httpsCertificatesEnabled: true,
+        funnelAllowed: true,
+        serveConfigured: false,
+        funnelConfigured: false,
+        gatewayUrl: LONG_SERVE_URL,
+        deviceState: "running",
+        platform: "linux",
+        cliPath: "/usr/bin/tailscale",
+        serve: { state: "off", funnel: false },
+        operatorRequired: true,
+        diagnostic: {
+          code: "linux-operator-required",
+          command: "funnel",
+          checkedAt: "2026-12-08T15:00:00.000Z",
+        },
+      },
+      advertisedEndpointsPreview: [`ws://${LONG_DNS}:47830`, "ws://100.64.24.18:47830"],
+    };
+  }
+
+  const serve =
+    scenario === "stale-port"
+      ? { state: "stale-port" as const, proxyPort: 47_831, funnel: false }
+      : scenario === "funnel-active"
+        ? { state: "on" as const, proxyPort: listenPort, funnel: true }
+        : scenario === "verified-and-connected"
+          ? { state: "on" as const, proxyPort: listenPort, funnel: false }
+          : { state: "off" as const, funnel: false };
+
+  const status: FederationTailscaleStatus = {
+    installed: true,
+    connected: true,
+    version: "1.104.7",
+    backendState: "Running",
+    dnsName: LONG_DNS,
+    magicDnsSuffix: "tail9c1f8a2b.ts.net",
+    hostName: "engineering-workstation-01",
+    tailnetName: "example-tailnet",
+    tailnetIPv4: "100.64.24.18",
+    addressSource: "cli",
+    magicDnsEnabled: true,
+    httpsCertificatesEnabled: true,
+    funnelAllowed: true,
+    serveConfigured: serve.state !== "off",
+    funnelConfigured: serve.funnel,
+    gatewayUrl: LONG_SERVE_URL,
+    deviceState: "running",
+    platform: "darwin",
+    appVariant: "standalone",
+    cliPath: "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    serve,
+  };
+
+  const basePreview =
+    mode === "gateway"
+      ? [
+          ...(serve.state === "on" ? [LONG_SERVE_URL] : []),
+          ...(listenHost === "0.0.0.0"
+            ? [`ws://${LONG_DNS}:47830`, "ws://100.64.24.18:47830", "ws://192.168.1.42:47830"]
+            : []),
+        ]
+      : undefined;
+
+  if (scenario === "verified-and-connected") {
+    const checkedAt = new Date(Date.now() - 4_000).toISOString();
+    return {
+      snapshot,
+      status,
+      advertisedEndpointsPreview: basePreview,
+      routeResults: [
+        {
+          kind: "direct-dns",
+          url: `http://${LONG_DNS}:47830/`,
+          status: "verified",
+          checkedAt,
+        },
+        {
+          kind: "direct-ipv4",
+          url: "http://100.64.24.18:47830/",
+          status: "verified",
+          checkedAt,
+        },
+        {
+          kind: "direct-lan",
+          url: "http://192.168.1.42:47830/",
+          status: "wrong-server",
+          checkedAt,
+        },
+        {
+          kind: "serve",
+          url: `https://${LONG_DNS}/pwragent-federation`,
+          status: "not-answering",
+          reason: "tls",
+          checkedAt,
+        },
+      ],
+    };
+  }
+
+  if (scenario === "pairing-host-route") {
+    return {
+      snapshot,
+      status,
+      guidedRequest: { flow: "federation-pair-host", startAt: "route" },
+    };
+  }
+
+  if (scenario === "pairing-host-code") {
+    const expiresAt = Date.now() + 272_000;
+    return {
+      snapshot,
+      status,
+      advertisedEndpointsPreview: basePreview,
+      guidedRequest: { flow: "federation-pair-host", startAt: "code" },
+      initialPairingSession: {
+        id: "pair-fixture-1",
+        state: "open",
+        code: "K7M4R9T2",
+        formattedCode: "K7M4-R9T2",
+        createdAt: Date.now() - 28_000,
+        expiresAt,
+        permissionRole: "contained",
+        attemptsLeft: 5,
+      },
+      routeResults: [
+        {
+          kind: "direct-dns",
+          url: `http://${LONG_DNS}:47830/`,
+          status: "verified",
+          checkedAt: new Date(Date.now() - 2_000).toISOString(),
+          remoteConfirmation: {
+            status: "verified",
+            peerId: "pwr_55555555-5555-4555-8555-555555555555",
+            peerLabel: "Travel MacBook",
+            checkedAt: new Date(Date.now() - 2_000).toISOString(),
+          },
+        },
+        {
+          kind: "direct-ipv4",
+          url: "http://100.64.24.18:47830/",
+          status: "verified",
+          checkedAt: new Date(Date.now() - 2_000).toISOString(),
+        },
+      ],
+    };
+  }
+
+  if (scenario === "pairing-join" || scenario === "pairing-join-prefill") {
+    return {
+      snapshot,
+      status,
+      guidedRequest:
+        scenario === "pairing-join-prefill"
+          ? {
+              flow: "federation-pair-join",
+              prefill: {
+                host: LONG_DNS,
+                code: "K7M4-R9T2",
+              },
+            }
+          : { flow: "federation-pair-join" },
+      candidates: [
+        {
+          id: "mac-studio",
+          hostName: "mac-studio",
+          dnsName: "mac-studio.tail9c1f8a2b.ts.net",
+          ipv4: "100.64.24.18",
+          os: "macOS",
+          showingCode: true,
+        },
+        {
+          id: "linux-builder",
+          hostName: "linux-builder",
+          dnsName: "linux-builder.tail9c1f8a2b.ts.net",
+          ipv4: "100.64.24.32",
+          os: "linux",
+          showingCode: false,
+        },
+      ],
+    };
+  }
+
+  return {
+    snapshot,
+    status,
+    advertisedEndpointsPreview: basePreview,
+    ...(scenario === "ready"
+      ? {
+          routeResults: [
+            {
+              kind: "direct-dns" as const,
+              url: `http://${LONG_DNS}:47830/`,
+              status: "verified" as const,
+              checkedAt: new Date(Date.now() - 3_000).toISOString(),
+            },
+          ],
+        }
+      : {}),
+  };
+}
+
+let root: Root | undefined;
+
+async function waitTwoFrames(): Promise<void> {
+  await document.fonts.ready;
+  await new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+  );
+}
+
+window.tailscaleAuditFixture = {
+  async mount(config: TailscaleFixtureConfig) {
+    if (config.theme === "light") {
+      document.documentElement.setAttribute("data-theme", "light");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+    document.documentElement.setAttribute("data-platform", "darwin");
+
+    const {
+      snapshot,
+      status,
+      advertisedEndpointsPreview,
+      routeResults,
+      guidedRequest,
+      initialPairingSession,
+      candidates,
+    } = buildScenarioData(config.scenario);
+
+    const peerId =
+      "pwr_22222222-2222-4222-8222-222222222222" as FederationHealthStatus["peers"][number]["id"];
+    const health: FederationHealthStatus = {
+      enabled: config.scenario !== "pairing-host-route",
+      role:
+        config.scenario === "client" || config.scenario === "pairing-join"
+          ? "client"
+          : "gateway",
+      status:
+        config.scenario === "client" || config.scenario === "pairing-join"
+          ? "connected"
+          : config.scenario === "pairing-host-route"
+            ? "disabled"
+            : "listening",
+      listenUrl:
+        config.scenario === "stale-port" || config.scenario === "pairing-host-route"
+          ? "ws://127.0.0.1:47830"
+          : "ws://0.0.0.0:47830",
+      peers:
+        config.scenario === "verified-and-connected"
+          ? [
+              {
+                id: peerId,
+                label: "Travel MacBook",
+                role: "client",
+                capabilities: ["thread_navigation"],
+                status: "connected",
+                permissionRole: "contained",
+              },
+            ]
+          : config.scenario === "outpost-policy" ? [
+            { id: "pwr_example_outpost", label: "Juniper build runner", role: "client", status: "connected",
+              capabilities: ["remote_window", "outpost_host_policy_v1"], permissionRole: "full", host: { outpost: {
+                kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+              } } },
+            { id: "pwr_example_legacy", label: "Cedar archive runner", role: "client", status: "connected",
+              capabilities: ["remote_window"], permissionRole: "full", host: { outpost: {
+                kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+              } } },
+          ] : config.scenario === "peer-capabilities" ? [
+            // A current Outpost advertises every capability this build knows.
+            { id: "pwr_example_outpost", label: "Juniper build runner", role: "client", status: "connected",
+              capabilities: [...FEDERATION_CAPABILITIES], canRevoke: true, permissionRole: "full", protocolVersion: 1,
+              lastConnectedAt: Date.now() - 90_000,
+              celestialIcon: "ringed-planet",
+              receiverPermissions: { remoteShells: true, portForwarding: false, filePush: true, filePull: true,
+                filePullOutsideThreadDirectories: false },
+              transfer: { bytesSent: 48_213, bytesReceived: 1_204_331, envelopesSent: 212, envelopesReceived: 640,
+                since: Date.now() - 90_000, lastActivityAt: Date.now() - 5_000 },
+              host: { outpost: {
+                kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+              } } },
+            // An older peer: a short list, no receiver permissions, no remote window.
+            { id: "pwr_example_legacy", label: "Cedar archive runner", role: "client", status: "connected",
+              capabilities: ["thread_navigation", "thread_detail"], canRevoke: true, permissionRole: "contained" },
+            // Older software reports receiver permissions without port forwarding or file pull.
+            { id: "pwr_example_older", label: "Alder field laptop", role: "client", status: "connected",
+              capabilities: ["thread_navigation", "thread_detail", "remote_window"], canRevoke: true, permissionRole: "full",
+              receiverPermissions: { remoteShells: false, filePush: true } },
+            // Negotiation-only capabilities grant no remote action.
+            { id: "pwr_example_bare", label: "Birch relay", role: "client", status: "disconnected",
+              capabilities: ["transport_brotli"], canRevoke: true },
+          ] : [],
+      activeConnections:
+        config.scenario === "verified-and-connected"
+          ? [
+              {
+                peerId,
+                direction: "incoming",
+                remoteAddress: "100.64.24.44:54321",
+                localAddress: "100.64.24.18:47830",
+              },
+            ]
+          : [],
+      gatewayEndpoints:
+        config.scenario === "client"
+          ? [
+              { url: `ws://${LONG_DNS}:47830`, state: "active" },
+              { url: "ws://192.168.1.42:47830", state: "idle" },
+            ]
+          : [],
+    };
+
+    let failPolicyRead = config.failFirstPolicyRead;
+    const desktopApi = {
+      readFederationHealth: async () => ({ health }),
+      setFederationPeerRole: async () => {
+        if (config.failPeerActions) throw new Error("The peer did not accept the access change. Try again once it reconnects.");
+        return {};
+      },
+      setCelestialIcon: async () => {
+        if (config.failPeerActions) throw new Error("The icon change did not reach the federation. Try again.");
+        return { assignments: [] };
+      },
+      openFederationWindow: async () => ({}),
+      revokeFederationPeer: async () => {
+        if (config.failPeerActions) throw new Error("The revoke did not complete. The peer can still connect.");
+        return {};
+      },
+      readOutpostHostPolicy: async ({ instanceId }: { instanceId: string }) => {
+        if (failPolicyRead) {
+          failPolicyRead = false;
+          throw new Error("Fixture host policy read timed out");
+        }
+        return { policy: instanceId === "pwr_example_outpost" ? {
+          federationRole: "full", effectiveRole: "contained", executionModes: ["default", "auto"],
+          agentNetworkByMode: { default: false, auto: true }, approvals: "never", codexOpenAiProviderEnabled: false,
+        } : null };
+      },
+      readFederationDiagnostics: async () => ({ health, events: [] }),
+      readFederationTailscaleStatus: async () => ({
+        status,
+        ...(advertisedEndpointsPreview ? { advertisedEndpointsPreview } : {}),
+      }),
+      configureFederationTailscale: async () => ({ status }),
+      generateFederationInvite: async () => ({
+        invite: "pwragent-invite-v1.fixture-token",
+        expiresAt: Date.now() + 900_000,
+      }),
+      openFederationTailscaleLink: async () => ({ opened: true }),
+      readFederationReceivingFolder: async () => ({
+        directory: "/Users/fixture/Downloads",
+        privacySettingsSupported: true,
+        privacyPermission: "unknown",
+      }),
+      startFederationPairing: async () => ({
+        session:
+          initialPairingSession ?? {
+            id: "pair-fixture-1",
+            state: "open",
+            code: "K7M4R9T2",
+            formattedCode: "K7M4-R9T2",
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 295_000,
+            permissionRole: "contained",
+            attemptsRemaining: 5,
+            maxAttempts: 5,
+          },
+      }),
+      updateFederationPairing: async () => ({
+        session: initialPairingSession,
+      }),
+      cancelFederationPairing: async () => ({ canceled: true }),
+      readFederationPairing: async () => ({
+        session: initialPairingSession,
+      }),
+      listFederationPairCandidates: async () => ({
+        tailscaleReadable: true,
+        tailnetName: "example-tailnet",
+        magicDnsSuffix: "tail9c1f8a2b.ts.net",
+        offlineCount: 2,
+        candidates: candidates ?? [],
+      }),
+      claimFederationPairing: async () => ({
+        ok: true,
+        result: "connected",
+      }),
+      checkFederationRoutes: async () => ({
+        checkedAt: new Date().toISOString(),
+        results: routeResults ?? [],
+      }),
+      onFederationPairingEvent: () => () => undefined,
+      onFederationPairingClaimProgress: () => () => undefined,
+    } as unknown as DesktopApi;
+
+    const settingsState = {
+      snapshot,
+      loading: false,
+      saving: false,
+      refresh: async () => snapshot,
+      writeConfig: async () => true,
+      replaceSecret: async () => true,
+      clearSecret: async () => true,
+    } as unknown as DesktopSettingsState;
+
+    const container = document.getElementById("root")!;
+    if (root) {
+      root.unmount();
+    }
+    root = createRoot(container);
+    const isSticky = config.scenario === "sticky-jump";
+    root.render(
+      <GuidedSetupLaunchProvider launch={() => undefined}>
+        <div
+          className="settings-screen"
+          style={{
+            display: "flex",
+            height: isSticky ? "100vh" : undefined,
+            minHeight: "100vh",
+            overflow: isSticky ? "hidden" : undefined,
+            background: "var(--bg)",
+          }}
+        >
+          <main
+            className="settings-main"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: isSticky ? "100vh" : undefined,
+              overflowY: isSticky ? "auto" : undefined,
+            }}
+          >
+            <div
+              className="settings-content"
+              style={{
+                maxWidth: 880,
+                margin: "0 auto",
+                padding: "24px 20px",
+                ...(isSticky ? { height: "100vh", overflowY: "auto" } : {}),
+              }}
+            >
+              <FederationSettings
+                desktopApi={desktopApi}
+                focusSectionId={isSticky ? "tailscale" : undefined}
+                saving={false}
+                snapshot={snapshot}
+                onClearSecret={async () => true}
+                onReplaceSecret={async () => true}
+                onSettingsChanged={async () => undefined}
+                onWriteConfig={async () => true}
+              />
+            </div>
+          </main>
+          {guidedRequest ? (
+            <GuidedSetupDialog
+              desktopApi={desktopApi}
+              request={guidedRequest}
+              settings={settingsState}
+              onClose={() => undefined}
+            />
+          ) : null}
+        </div>
+      </GuidedSetupLaunchProvider>,
+    );
+    await waitTwoFrames();
+  },
+
+  checkInvariants(selector?: string) {
+    const target = selector
+      ? document.querySelector(selector)
+      : document.querySelector(".guided-setup") ??
+        document.querySelector(".settings-content");
+    if (!target) {
+      throw new Error(`Invariant target not found (${selector ?? "default"})`);
+    }
+    const overflow = checkNoHorizontalOverflow(target, {
+      surface: "federation-tailscale",
+    });
+    const hitTests = checkInteractiveHitTests(target, {
+      surface: "federation-tailscale",
+      clipElement:
+        target.classList.contains("guided-setup__dialog")
+          ? target
+          : document.querySelector(".settings-content"),
+      probeCorners: true,
+    });
+    return {
+      violations: [...overflow.violations, ...hitTests.violations],
+      checkedControls: overflow.checkedControls,
+      hitTestedControls: hitTests.checked,
+    };
+  },
+
+  /** Measures the focused element's ring against its nearest clipping ancestor. */
+  checkFocusRing(selector: string) {
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) throw new Error(`Focus target not found (${selector})`);
+    let clipRoot: Element = document.documentElement;
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+        clipRoot = node;
+        break;
+      }
+    }
+    return {
+      violations: checkFocusRingContainment(element, clipRoot, {
+        surface: "federation-peer-capabilities",
+        alreadyFocused: true,
+      }),
+      clipRoot: clipRoot.className || clipRoot.tagName,
+    };
+  },
+};
+
+document.body.dataset.fixtureReady = "true";

@@ -103,8 +103,8 @@ describe("PwrAgent tool discovery", () => {
     expect(used.filter((name) => !VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
     expect(forbidden.filter((name) => VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
     expect(onDemand.filter((name) => VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
-    // Project setup, thread settlement, and operator-started cards are loaded only for those requests.
-    expect(onDemand.sort()).toEqual(["add_todo", "configure_factory_project_workflow", "mutate_thread", "read_factory_project_setup"]);
+    // Load project setup and thread replacement tools only on demand.
+    expect(onDemand.sort()).toEqual(["add_todo", "attach_thread_pull_request", "configure_factory_project_workflow", "mutate_thread", "read_factory_project_setup"]);
     // Every eager tool earns its per-turn cost by being one the instructions use.
     expect([...VOICE_MANAGER_EAGER_TOOLS].filter((name) => !used.includes(name))).toEqual([]);
   });
@@ -189,6 +189,15 @@ describe("PwrAgent tool discovery", () => {
     ["telegram attach topic", "attach_thread_here"],
     ["feishu send file", "send_messaging_file"],
     ["read star map", "read_star_map_view"],
+    ["run a review", "start_review"],
+    ["start code review", "start_review"],
+    ["review with auto-fix high reasoning", "start_review"],
+    ["run review with PwrAgent Sub Agent Astra 6.2 high reasoning auto-fix", "start_review"],
+    ["review uncommitted changes", "start_review"],
+    ["review pull request with high reasoning", "start_review"],
+    ["submit pull request review", "submit_pull_request_review"],
+    ["approve pull request", "submit_pull_request_review"],
+    ["record code review", "record_review"],
     ["watch pull request", "watch_thread_pull_request"],
     ["cancel pr watch", "watch_thread_pull_request"],
     ["list my watches", "watch_thread_pull_request"],

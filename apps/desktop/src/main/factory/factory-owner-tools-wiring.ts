@@ -647,13 +647,59 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (!directory) throw new Error("Select a tracked local Factory project.");
         return dedupeProjectSkills(await readFactoryRepoSkills(directory), []);
       },
+      worktreePool: async (command) => {
+        const loop = getDeliveryLoop();
+        if (!loop) throw new Error("Factory delivery loop is unavailable.");
+        return await loop.command(command);
+      },
       readLoopConfig: (projectKey) => createFactoryDeliveryLoopStorage().readConfig(projectKey),
       enroll: async ({ projectKey, linearTeamKey, linearProjectId }) => {
         const deliveryLoop = getDeliveryLoop();
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
         return deliveryLoop.enrollDryRun({ projectKey, linearTeamKey, linearProjectId });
       },
+      setLinearScope: async (args) => {
+        const deliveryLoop = getDeliveryLoop();
+        if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
+        return (await deliveryLoop.command(args)).config;
+      },
+      adoptCurrentThread: async (input) => {
+        const deliveryLoop = getDeliveryLoop();
+        if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
+        return (await deliveryLoop.adoptCoordinatorThread(input)).config;
+      },
+      setItemPlacement: async ({ projectKey, issueId, executionTarget, pinnedInstanceId, pinnedHostLabel }) => {
+        const deliveryLoop = getDeliveryLoop();
+        if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
+        return await deliveryLoop.command({
+          action: "set_item_placement",
+          projectKey,
+          issueId,
+          override: executionTarget === null
+            ? null
+            : {
+              executionTarget,
+              ...(pinnedInstanceId ? { pinnedInstanceId } : {}),
+              ...(pinnedHostLabel ? { pinnedHostLabel } : {}),
+            },
+        });
+      },
       linearDiscovery: () => mcpGateway.peekConnectionDiscovery(isEnabledLinearConnection, (names) => Boolean(findLinearIssueListingTool(names))),
+      githubStatus: async (projectKey) => {
+        const enabled = settings.isForgeEnabled("github");
+        const projects = await service.listFactoryProjects().catch(() => []);
+        const project = projects.find((entry) => entry.key === projectKey);
+        const hasGithubOrigin = Boolean(project?.origin);
+        const repository = project?.origin
+          ? `${project.origin.owner}/${project.origin.repository}`
+          : undefined;
+        return {
+          enabled,
+          hasGithubOrigin,
+          ...(repository ? { repository } : {}),
+          ready: enabled && hasGithubOrigin,
+        };
+      },
     } : undefined,
     listProjects: async () => {
       const projects = await service.listFactoryProjects();

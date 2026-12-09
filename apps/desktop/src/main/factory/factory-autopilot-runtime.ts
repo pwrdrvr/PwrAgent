@@ -1,6 +1,7 @@
 import {
   evaluateClientAutoMergeReadiness,
   FactoryAutopilotEngine,
+  isPrunableOverbroadFactoryRun,
   type FactoryAutopilotGuardState,
   type FactoryAutopilotStore,
   type FactoryAutopilotTransitionResult,
@@ -13,6 +14,7 @@ import {
   parseFactoryWorkflowMarkdown,
   type ParsedFactoryPolicy,
 } from "@pwragent/owner-core/factory-policy";
+import { isFactoryProjectKey, isRemoteFactoryProjectKey, parseRemoteFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   FACTORY_POLICY_PATH,
@@ -32,6 +34,11 @@ import type {
   FactoryRun,
   FactoryWalkthroughReviewTiming,
 } from "@pwragent/shared/factory-autopilot";
+import {
+  classifyFactoryPrScope,
+  factoryPrImportDecision,
+  normalizeFactoryPrImportPolicy,
+} from "@pwragent/shared/factory-projection";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import {
   FACTORY_REVIEW_COMMIT_LEDGER_LIMIT,
@@ -46,6 +53,8 @@ import { runGitCommand } from "../app-server/git-executable";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
 import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
+import { readFactoryOrigin } from "./factory-branch-evidence";
+import { localDeliveryGit, readFactoryLocalBaseRef } from "./factory-local-delivery";
 import type { FactoryLinkedThreadRef } from "./factory-linked-threads";
 import { registeredFactoryProject } from "./factory-local-authority";
 import { parseFactoryProjectPolicy } from "../settings/factory-project-policy";
@@ -202,7 +211,13 @@ export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: Fact
 }
 
 export interface DefaultBranchPolicyReader {
-  readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy>;
+  readDefaultBranchPolicy(projectDir: string, selection?: string | { remote: string }): Promise<ParsedFactoryPolicy>;
+}
+
+async function resolveFactoryPolicyRef(projectDir: string, ref: string) {
+  if (!ref.startsWith("refs/heads/")) return undefined;
+  const oid = await git(projectDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
+  return oid && isGitObjectId(oid) ? { ref, oid: oid.toLowerCase() } : undefined;
 }
 
 /**
@@ -215,12 +230,13 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
   const cache = new Map<string, { oid: string; ref: string; result: ParsedFactoryPolicy }>();
   const inFlight = new Map<string, Promise<ParsedFactoryPolicy>>();
 
-  async function readUncoalesced(projectDir: string): Promise<ParsedFactoryPolicy> {
-    const resolved = await resolveDefaultBranchTip(projectDir);
+  async function readUncoalesced(projectDir: string, selection?: string | { remote: string }): Promise<ParsedFactoryPolicy> {
+    const resolved = typeof selection === "string" ? await resolveFactoryPolicyRef(projectDir, selection)
+      : await resolveDefaultBranchTip(projectDir, selection?.remote);
     if (!resolved) {
       return {
         policy: defaultFactoryPolicy({
-          ref: "refs/remotes/origin/main",
+          ref: selection && typeof selection !== "string" ? `refs/remotes/${selection.remote}/HEAD` : "refs/remotes/origin/main",
           commitOid: "0000000000000000000000000000000000000000",
           found: false,
         }),
@@ -331,25 +347,29 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
   }
 
   return {
-    readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy> {
-      const pending = inFlight.get(projectDir);
+    readDefaultBranchPolicy(projectDir: string, selection?: string | { remote: string }): Promise<ParsedFactoryPolicy> {
+      const key = selection ? `${projectDir}\0${typeof selection === "string" ? selection : `remote:${selection.remote}`}` : projectDir;
+      const pending = inFlight.get(key);
       if (pending) return pending;
-      const promise = readUncoalesced(projectDir).finally(() => {
-        if (inFlight.get(projectDir) === promise) inFlight.delete(projectDir);
+      const promise = readUncoalesced(projectDir, selection).finally(() => {
+        if (inFlight.get(key) === promise) inFlight.delete(key);
       });
-      inFlight.set(projectDir, promise);
+      inFlight.set(key, promise);
       return promise;
     },
   };
 }
 
-async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: string; oid: string } | undefined> {
+async function resolveDefaultBranchTip(projectDir: string, remote?: string): Promise<{ ref: string; oid: string } | undefined> {
+  const remotePrefix = `refs/remotes/${remote ?? "origin"}/`;
+  const remoteHead = `${remotePrefix}HEAD`;
+  const candidates = remote ? [remoteHead] : DEFAULT_BRANCH_CANDIDATES;
   // Resolve all candidate refs (including `refs/remotes/origin/HEAD` symref target & commit OID)
   // in a single Git subprocess instead of up to 6 sequential spawns.
   const output = await git(projectDir, [
     "for-each-ref",
     "--format=%(refname)\t%(symref)\t%(objecttype)\t%(objectname)\t%(*objecttype)\t%(*objectname)",
-    ...DEFAULT_BRANCH_CANDIDATES,
+    ...candidates,
   ]);
   if (!output) return undefined;
 
@@ -363,11 +383,11 @@ async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: strin
     byRef.set(refname, { symref, commitOid });
   }
 
-  for (const candidate of DEFAULT_BRANCH_CANDIDATES) {
+  for (const candidate of candidates) {
     const entry = byRef.get(candidate);
     if (!entry) continue;
-    if (candidate === "refs/remotes/origin/HEAD") {
-      if (!entry.symref) continue;
+    if (candidate === remoteHead) {
+      if (!entry.symref.startsWith(remotePrefix)) continue;
       if (entry.commitOid) return { ref: entry.symref, oid: entry.commitOid };
       const targetOid = await git(projectDir, ["rev-parse", "--verify", "--quiet", `${entry.symref}^{commit}`]);
       if (targetOid && isGitObjectId(targetOid)) {
@@ -379,6 +399,10 @@ async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: strin
       return { ref: candidate, oid: entry.commitOid };
     }
   }
+  if (remote) return undefined;
+  const localRef = await readFactoryLocalBaseRef(localDeliveryGit, projectDir).catch(() => undefined);
+  const oid = localRef && await git(projectDir, ["rev-parse", "--verify", `${localRef}^{commit}`]);
+  if (localRef && oid && isGitObjectId(oid)) return { ref: localRef, oid: oid.toLowerCase() };
   return undefined;
 }
 
@@ -393,6 +417,7 @@ export interface FactoryAutopilotRuntimeOptions {
   store?: FactoryAutopilotStore;
   leaseHeld(): boolean;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
+  resolveProjectRepository?: (projectKey: string) => Promise<string | undefined>;
   policyReader?: DefaultBranchPolicyReader;
   requireExactHeadReview?: () => boolean;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
@@ -452,6 +477,8 @@ export interface FactoryAutopilotRuntimeOptions {
     prUrl: string;
   }) => Promise<void>;
   onTransition?: (result: FactoryAutopilotTransitionResult) => void | Promise<void>;
+  onRunsPruned?: (projectKey: string, prunedRuns: readonly FactoryRun[]) => void | Promise<void>;
+  onProjectUntracked?: (projectKey: string, prunedRuns: readonly FactoryRun[]) => void | Promise<void>;
   onError?: (message: string, details?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -513,6 +540,7 @@ function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
   const changedFiles = Array.isArray(item.changedFiles)
     ? item.changedFiles.filter((file): file is string => typeof file === "string" && file.length <= 512).slice(0, 500)
     : undefined;
+  const author = optionalText(item.author, 100);
   return {
     prNumber,
     title,
@@ -528,6 +556,9 @@ function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
     changedFiles,
     checksState,
     reviewDecision,
+    ...(author ? { author } : {}),
+    ...(typeof item.isBot === "boolean" ? { isBot: item.isBot } : {}),
+    ...(typeof item.hasLinkedThread === "boolean" ? { hasLinkedThread: item.hasLinkedThread } : {}),
   };
 }
 
@@ -535,7 +566,7 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
   const input = asRecord(rawRequest);
   const action = requireText(input.action, "action", 64);
   const projectKey = requireText(input.projectKey, "projectKey", 4096);
-  if (!projectKey.startsWith("directory:")) {
+  if (!isFactoryProjectKey(projectKey)) {
     throw new Error("Select a registered Factory project.");
   }
   switch (action) {
@@ -552,19 +583,35 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
       if (!Array.isArray(input.pullRequests) || input.pullRequests.length > 200) {
         throw new Error("Invalid pull request inventory.");
       }
+      const viewerLogin = optionalText(input.viewerLogin, 100);
+      const outOfScopePrNumbers = Array.isArray(input.outOfScopePrNumbers)
+        ? [...new Set(input.outOfScopePrNumbers.filter((n): n is number =>
+          typeof n === "number" && Number.isSafeInteger(n) && n > 0))].slice(0, 200)
+        : undefined;
       return {
         action: "sync_inventory",
         projectKey,
         repository,
         repositoryId,
         pullRequests: input.pullRequests.map(parseSyncPrInput),
+        ...(viewerLogin ? { viewerLogin } : {}),
+        ...(outOfScopePrNumbers && outOfScopePrNumbers.length > 0 ? { outOfScopePrNumbers } : {}),
       };
     }
     case "attach_pr": {
       const repository = requireText(input.repository, "repository", 256);
       const repositoryId = requireText(input.repositoryId, "repositoryId", 256);
       const pr = parseSyncPrInput(input);
-      return { action: "attach_pr", projectKey, repository, repositoryId, ...pr };
+      if (input.imported !== undefined && typeof input.imported !== "boolean") throw new Error("Invalid import flag.");
+      // An explicit import names a PR in this repository; the URL is never trusted on its own.
+      if (input.imported === true
+        && pr.url.toLowerCase() !== `https://github.com/${repository}/pull/${pr.prNumber}`.toLowerCase()) {
+        throw new Error("That pull request is not in this project's repository.");
+      }
+      return {
+        action: "attach_pr", projectKey, repository, repositoryId, ...pr,
+        ...(input.imported === true ? { imported: true } : {}),
+      };
     }
     case "pause":
       return {
@@ -1187,6 +1234,16 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   const now = options.now ?? Date.now;
   const engine = new FactoryAutopilotEngine(store, { now });
   const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
+  const resolveProjectRepository = options.resolveProjectRepository ?? (async (projectKey: string) => {
+    const remoteRepo = parseRemoteFactoryProjectKey(projectKey);
+    if (remoteRepo) return `${remoteRepo.owner}/${remoteRepo.name}`;
+    const dir = await resolveProjectDir(projectKey);
+    if (!dir) return undefined;
+    const origin = await readFactoryOrigin(dir).catch(() => undefined);
+    return origin?.host === "github.com" && !origin.owner.includes("/")
+      ? `${origin.owner}/${origin.repo}`
+      : undefined;
+  });
   const policyReader = options.policyReader ?? createGitDefaultBranchPolicyReader();
   const knownProjects = new Map<string, { repository?: string; inventoryRepository?: string }>();
 
@@ -1201,6 +1258,19 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
+    if (isRemoteFactoryProjectKey(projectKey)) {
+      const result = parseFactoryPolicy(
+        undefined,
+        {
+          ref: "refs/remotes/origin/main",
+          commitOid: "0000000000000000000000000000000000000000",
+          found: false,
+        },
+        options.readLocalPolicy?.(projectKey),
+      );
+      if (!options.requireExactHeadReview?.()) return result;
+      return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
+    }
     const projectDir = await resolveProjectDir(projectKey);
     if (!projectDir) {
       throw new Error("Select a registered first-party Factory project.");
@@ -1288,6 +1358,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         }).todaySpendUsd;
       }
     }
+    snapshot.prImport = normalizeFactoryPrImportPolicy(options.readLocalPolicy?.(projectKey)?.prImport);
     return snapshot;
   }
 
@@ -1332,11 +1403,48 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   async function syncInventory(parsed: Extract<FactoryAutopilotCommand, { action: "sync_inventory" }>, active?: () => boolean) {
     requireLease();
     rememberProject(parsed.projectKey, parsed.repository, parsed.repository);
-    const eligiblePrs = parsed.pullRequests.filter((pr) => pr.firstParty !== false);
+    const prunePrNumbers = new Set<number>(parsed.outOfScopePrNumbers ?? []);
+    const prImport = normalizeFactoryPrImportPolicy(options.readLocalPolicy?.(parsed.projectKey)?.prImport);
+    const existingRuns = engine.listRuns(parsed.projectKey, 200);
+    const importedPrNumbers = new Set<number>();
+    for (const run of existingRuns) {
+      if (run.source.kind === "manual_pr" && run.source.importedAt !== undefined
+        && run.status !== "completed" && run.status !== "cancelled"
+        && factoryRunMatchesRepository(run, parsed.repository, parsed.repositoryId)) {
+        importedPrNumbers.add(run.source.prNumber);
+      }
+    }
+    const eligiblePrs: FactoryAutopilotSyncPrInput[] = [];
+    for (const pr of parsed.pullRequests) {
+      if (pr.firstParty === false) continue;
+      // Terminal updates (`merged` / `closed`) for already-tracked runs always pass through
+      // so headless outcome sync can close them cleanly.
+      const isTerminal = pr.lifecycle === "merged" || pr.lifecycle === "closed";
+      if (!isTerminal) {
+        // Defense in depth: the same import rule as the projection, so a stale
+        // or overbroad inventory never materializes runs for remote PRs.
+        const category = classifyFactoryPrScope({
+          author: pr.author,
+          isBot: pr.isBot,
+          viewerLogin: parsed.viewerLogin,
+          hasLinkedThread: pr.hasLinkedThread,
+        });
+        const decision = factoryPrImportDecision({
+          category,
+          policy: prImport,
+          explicitlyImported: importedPrNumbers.has(pr.prNumber),
+        });
+        if (!decision.imported) {
+          prunePrNumbers.add(pr.prNumber);
+          continue;
+        }
+      }
+      eligiblePrs.push(pr);
+    }
     const hasGuardReader = Boolean(options.readGuardsBatch || options.readGuards);
     const existingRunsByPr = new Map<number, FactoryRun>();
     if (hasGuardReader && eligiblePrs.length > 0) {
-      for (const run of engine.listRuns(parsed.projectKey, 200)) {
+      for (const run of existingRuns) {
         if (!factoryRunMatchesRepository(run, parsed.repository, parsed.repositoryId)) continue;
         if (run.prNumber !== undefined && !existingRunsByPr.has(run.prNumber)) {
           existingRunsByPr.set(run.prNumber, run);
@@ -1363,6 +1471,24 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const { policy } = await readPolicy(parsed.projectKey);
     if (active && (!active() || (policy.autopilot.mode !== "observe" && policy.autopilot.mode !== "semi_auto"))) return;
     requireLease();
+    const hasPrunableRuns = prunePrNumbers.size > 0
+      && existingRuns.some((run) =>
+        run.prNumber !== undefined
+        && prunePrNumbers.has(run.prNumber)
+        && factoryRunMatchesRepository(run, parsed.repository, parsed.repositoryId)
+        && isPrunableOverbroadFactoryRun(run),
+      );
+    if (hasPrunableRuns) {
+      const pruned = engine.pruneUnownedManualPrRuns({
+        projectKey: parsed.projectKey,
+        repository: parsed.repository,
+        repositoryId: parsed.repositoryId,
+        prNumbers: prunePrNumbers,
+      });
+      if (pruned.length > 0) {
+        await options.onRunsPruned?.(parsed.projectKey, pruned);
+      }
+    }
     const transitions = engine.syncManualPrBatch({
       projectKey: parsed.projectKey,
       repository: parsed.repository,
@@ -1395,14 +1521,24 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     });
 
     switch (parsed.action) {
-      case "set_project_tracking":
+      case "set_project_tracking": {
         requireLease();
         if (!options.setProjectTracking) throw new Error("Project tracking unavailable.");
         await options.setProjectTracking(parsed.projectKey, parsed.tracked);
+        if (!parsed.tracked) {
+          const pruned = engine.pruneUnownedManualPrRuns({ projectKey: parsed.projectKey });
+          await options.onProjectUntracked?.(parsed.projectKey, pruned);
+        }
         return { tracked: parsed.tracked };
+      }
       case "update_local_policy":
         requireLease();
-        if (!options.updateLocalPolicy || !await resolveProjectDir(parsed.projectKey)) throw new Error("Registered project required.");
+        if (
+          !options.updateLocalPolicy
+          || (!isRemoteFactoryProjectKey(parsed.projectKey) && !await resolveProjectDir(parsed.projectKey))
+        ) {
+          throw new Error("Registered project required.");
+        }
         await options.updateLocalPolicy(parsed.projectKey, parsed.patch);
         return await buildSnapshot(parsed.projectKey);
       case "snapshot":
@@ -1415,6 +1551,12 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
       case "attach_pr": {
         requireLease();
+        if (parsed.imported) {
+          const projectRepository = await resolveProjectRepository(parsed.projectKey);
+          if (!projectRepository || projectRepository.toLowerCase() !== parsed.repository.toLowerCase()) {
+            throw new Error("That pull request is not in this project's repository.");
+          }
+        }
         const { policy } = await readPolicy(parsed.projectKey);
         rememberProject(parsed.projectKey, parsed.repository);
         const transition = engine.attachOrUpdateManualPr({
@@ -1434,6 +1576,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           changedFiles: parsed.changedFiles,
           checksState: parsed.checksState,
           reviewDecision: parsed.reviewDecision,
+          ...(parsed.imported ? { imported: true } : {}),
           guards,
         });
         if (transition.changed) await options.onTransition?.(transition);

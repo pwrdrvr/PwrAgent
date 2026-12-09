@@ -96,7 +96,8 @@ import {
   RESEARCH_DECISION_OPEN_RESULTS_CHANNEL,
 } from "../shared/ipc";
 import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
-import { FEDERATION_SERVICES_CHANNEL } from "../shared/ipc";
+import { FEDERATION_REMOTE_PROJECT_CHANNEL, FEDERATION_SERVICES_CHANNEL } from "../shared/ipc";
+import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
 import {
   DICTATION_AUDIO_CHANNEL, DICTATION_CANCEL_CHANNEL, DICTATION_EVENT_CHANNEL,
   DICTATION_FINISH_CHANNEL, DICTATION_INSTALL_APPLE_ASSETS_CHANNEL, DICTATION_START_CHANNEL,
@@ -158,28 +159,36 @@ import type {
 import {
   NATIVE_VOICE_CAPABILITY_CHANNEL, NATIVE_VOICE_START_CHANNEL, NATIVE_VOICE_STOP_CHANNEL,
   NATIVE_VOICE_TEXT_CHANNEL, NATIVE_VOICE_EVENT_CHANNEL,
-  NATIVE_VOICE_OPEN_MANAGER_CHANNEL, OPERATOR_FOCUS_PUBLISH_CHANNEL,
+  NATIVE_VOICE_RESPOND_CHANNEL, OPERATOR_FOCUS_PUBLISH_CHANNEL,
   type NativeVoiceStart, type NativeVoiceStop, type NativeVoiceText, type NativeVoiceEvent,
-  type OpenVoiceManagerResponse,
+  type NativeVoiceResponse,
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
-  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL,
+  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_LIST_SNOOZES_CHANNEL,
   FACTORY_SNOOZE_PR_CHANNEL,
   FACTORY_UNSNOOZE_PR_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
-  FACTORY_PROJECTS_BATCH_CHANNEL,
+  FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
-import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
-import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
+import type {
+  FactoryProjectOption,
+  FactoryProjectProjection,
+  FactoryProjectReadRequest,
+  FactoryRemotePrSearchRequest,
+  FactoryRemotePrSearchResult,
+} from "@pwragent/shared/factory-projection";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
@@ -191,6 +200,10 @@ import type {
   FactoryReadLocalItemsRequest,
   FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
+import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../shared/ipc";
 import {
   USAGE_ACTIVITY_OPEN_THREAD_CHANNEL,
@@ -904,8 +917,27 @@ import type {
   SaveComposerDraftResponse,
 } from "@pwragent/shared/contracts/composer-drafts";
 import type {
+  CancelFederationPairingRequest,
+  CancelFederationPairingResponse,
+  CheckFederationRoutesRequest,
+  CheckFederationRoutesResponse,
+  ClaimFederationPairingRequest,
+  ClaimFederationPairingResponse,
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
+  FederationPairClaimProgressEvent,
+  FederationPairingDeepLinkPayload,
+  FederationPairingEvent,
+  ListFederationPairCandidatesRequest,
+  ListFederationPairCandidatesResponse,
+  OpenFederationTailscaleLinkRequest,
+  OpenFederationTailscaleLinkResponse,
+  ReadFederationPairingRequest,
+  ReadFederationPairingResponse,
+  StartFederationPairingRequest,
+  StartFederationPairingResponse,
+  UpdateFederationPairingRequest,
+  UpdateFederationPairingResponse,
   GenerateFederationInviteRequest,
   GenerateFederationInviteResponse,
   ImportFederationInviteRequest,
@@ -916,6 +948,8 @@ import type {
   ReadFederationActivityResponse,
   ReadFederationHealthRequest,
   ReadFederationHealthResponse,
+  ReadOutpostHostPolicyRequest,
+  ReadOutpostHostPolicyResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -1284,6 +1318,7 @@ import {
   FEDERATION_ACTIVITY_TOPMOST_CHANNEL,
   FEDERATION_GET_HEALTH_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
+  FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_GENERATE_INVITE_CHANNEL,
   FEDERATION_IMPORT_INVITE_CHANNEL,
@@ -1323,7 +1358,19 @@ import {
   STAR_MAP_SET_CARD_POSITION_CHANNEL,
   STAR_MAP_WRITE_WORKSPACE_CHANNEL,
   FEDERATION_TAILSCALE_CONFIGURE_CHANNEL,
+  FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL,
   FEDERATION_TAILSCALE_STATUS_CHANNEL,
+  FEDERATION_PAIRING_START_CHANNEL,
+  FEDERATION_PAIRING_UPDATE_CHANNEL,
+  FEDERATION_PAIRING_CANCEL_CHANNEL,
+  FEDERATION_PAIRING_READ_CHANNEL,
+  FEDERATION_PAIRING_EVENT_CHANNEL,
+  FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL,
+  FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL,
+  FEDERATION_PAIRING_DEEP_LINK_CHANNEL,
+  FEDERATION_CHECK_ROUTES_CHANNEL,
   FEDERATION_CLOUDFLARE_SETUP_CHANNEL,
   CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
   COMPOSER_DRAFT_CLEAR_CHANNEL,
@@ -1757,7 +1804,7 @@ const desktopApi = Object.freeze({
   analyzeNativeVoiceCamera: (request: VoiceCameraFrame) => ipcRenderer.invoke(NATIVE_VOICE_CAMERA_FRAME_CHANNEL, request),
   checkNativeVoiceCameraRepeat: (request: VoiceCameraRepeatCheck) => ipcRenderer.invoke(NATIVE_VOICE_CAMERA_REPEAT_CHANNEL, request),
   sendNativeVoiceText: (request: NativeVoiceText) => ipcRenderer.invoke(NATIVE_VOICE_TEXT_CHANNEL, request),
-  openVoiceManager: (): Promise<OpenVoiceManagerResponse> => ipcRenderer.invoke(NATIVE_VOICE_OPEN_MANAGER_CHANNEL),
+  respondToNativeVoice: (request: NativeVoiceResponse): Promise<void> => ipcRenderer.invoke(NATIVE_VOICE_RESPOND_CHANNEL, request),
   publishOperatorFocus: (focus: OperatorFocusSnapshot): Promise<void> => ipcRenderer.invoke(OPERATOR_FOCUS_PUBLISH_CHANNEL, focus),
   onNativeVoiceEvent: (callback: (event: NativeVoiceEvent) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, notification: NativeVoiceEvent) => callback(notification);
@@ -2239,6 +2286,10 @@ const desktopApi = Object.freeze({
     request?: ReadFederationHealthRequest,
   ): Promise<ReadFederationHealthResponse> =>
     await ipcRenderer.invoke(FEDERATION_GET_HEALTH_CHANNEL, request),
+  readOutpostHostPolicy: async (request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> =>
+    await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL, request),
+  remoteProject: ((instanceId, request) =>
+    ipcRenderer.invoke(FEDERATION_REMOTE_PROJECT_CHANNEL, instanceId, request)) satisfies InvokeRemoteProject,
   readFederationInstanceLoad: async (
     request?: ReadFederationInstanceLoadRequest,
   ): Promise<ReadFederationInstanceLoadResponse> =>
@@ -2359,6 +2410,77 @@ const desktopApi = Object.freeze({
     request: ConfigureFederationTailscaleRequest,
   ): Promise<ConfigureFederationTailscaleResponse> =>
     await ipcRenderer.invoke(FEDERATION_TAILSCALE_CONFIGURE_CHANNEL, request),
+  openFederationTailscaleLink: async (
+    request: OpenFederationTailscaleLinkRequest,
+  ): Promise<OpenFederationTailscaleLinkResponse> =>
+    await ipcRenderer.invoke(FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL, request),
+  startFederationPairing: async (
+    request?: StartFederationPairingRequest,
+  ): Promise<StartFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_START_CHANNEL, request),
+  updateFederationPairing: async (
+    request: UpdateFederationPairingRequest,
+  ): Promise<UpdateFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_UPDATE_CHANNEL, request),
+  cancelFederationPairing: async (
+    request?: CancelFederationPairingRequest,
+  ): Promise<CancelFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_CANCEL_CHANNEL, request),
+  readFederationPairing: async (
+    request?: ReadFederationPairingRequest,
+  ): Promise<ReadFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_READ_CHANNEL, request),
+  listFederationPairCandidates: async (
+    request?: ListFederationPairCandidatesRequest,
+  ): Promise<ListFederationPairCandidatesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL, request),
+  claimFederationPairing: async (
+    request: ClaimFederationPairingRequest,
+  ): Promise<ClaimFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_CLAIM_CHANNEL, request),
+  checkFederationRoutes: async (
+    request?: CheckFederationRoutesRequest,
+  ): Promise<CheckFederationRoutesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_CHECK_ROUTES_CHANNEL, request),
+  onFederationPairingEvent: (
+    callback: (event: FederationPairingEvent) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairingEvent,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_EVENT_CHANNEL, listener);
+    };
+  },
+  onFederationPairClaimProgress: (
+    callback: (event: FederationPairClaimProgressEvent) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairClaimProgressEvent,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL, listener);
+    };
+  },
+  consumeFederationPairingDeepLink: async (): Promise<{
+    payload: FederationPairingDeepLinkPayload | null;
+  }> => await ipcRenderer.invoke(FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL),
+  onFederationPairingDeepLink: (
+    callback: (payload: FederationPairingDeepLinkPayload) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairingDeepLinkPayload,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_DEEP_LINK_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_DEEP_LINK_CHANNEL, listener);
+    };
+  },
   setCelestialIcon: async (
     request: SetCelestialIconRequest,
   ): Promise<SetCelestialIconResponse> =>
@@ -3081,12 +3203,15 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
   factoryDeliveryLoop: async (request: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopSnapshot> =>
     await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
+  readFactoryLinearScopeOptions: async (teamKey?: string): Promise<FactoryLinearScopeOptions> =>
+    await ipcRenderer.invoke(FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, teamKey),
   mergeFactoryPullRequest: (request: FactoryMergeRequest): Promise<FactoryMergeResult> => ipcRenderer.invoke(FACTORY_MERGE_PR_CHANNEL, request),
   listFactoryQueueSnoozes: (): Promise<FactoryQueueSnoozeRecord[]> => ipcRenderer.invoke(FACTORY_LIST_SNOOZES_CHANNEL),
   snoozeFactoryPullRequest: (request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord> => ipcRenderer.invoke(FACTORY_SNOOZE_PR_CHANNEL, request),
   unsnoozeFactoryPullRequest: (request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }> => ipcRenderer.invoke(FACTORY_UNSNOOZE_PR_CHANNEL, request),
   markFactoryPullRequestReady: (request: FactoryPullRequestAction): Promise<FactoryReadyResult> => ipcRenderer.invoke(FACTORY_READY_PR_CHANNEL, request),
   readFactoryProjectsBatch: (request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult> => ipcRenderer.invoke(FACTORY_PROJECTS_BATCH_CHANNEL, request),
+  searchFactoryRemotePullRequests: (request: FactoryRemotePrSearchRequest): Promise<FactoryRemotePrSearchResult> => ipcRenderer.invoke(FACTORY_REMOTE_PR_SEARCH_CHANNEL, request),
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
     await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
   readFactoryLocalItems: (request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]> =>
@@ -3095,12 +3220,28 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke(FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, request),
   openFactoryLocalPullRequest: (request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload> =>
     ipcRenderer.invoke(FACTORY_OPEN_LOCAL_PR_CHANNEL, request),
+  controlFactoryThreadContinuation: (
+    request: FactoryControlThreadContinuationRequest,
+  ): Promise<FactoryControlThreadContinuationResult> =>
+    ipcRenderer.invoke(FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, request),
   listFactoryProjectSkills: (request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse> =>
     ipcRenderer.invoke(FACTORY_LIST_PROJECT_SKILLS_CHANNEL, request),
   readFactoryWorkflowLibrary: (): Promise<FactoryWorkflowLibrarySnapshot> =>
     ipcRenderer.invoke(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL),
   saveFactoryWorkflowLibrary: (library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot> =>
     ipcRenderer.invoke(FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, library),
+  readFactoryFederationPolicies: (
+    request: import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesRequest,
+  ): Promise<import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesResponse> =>
+    ipcRenderer.invoke(FACTORY_READ_FEDERATION_POLICIES_CHANNEL, request),
+  setFactoryPeerAutopilotMode: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetPeerAutopilotModeRequest,
+  ): Promise<import("@pwragent/shared/factory-refinery").FactorySetPeerAutopilotModeResponse> =>
+    ipcRenderer.invoke(FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, request),
+  setFactoryRefineryHost: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
+  ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
+    ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),

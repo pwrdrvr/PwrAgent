@@ -1,3 +1,4 @@
+import { SqliteFactoryWorktreePoolStore } from "@pwragent/sqlite-storage/factory-worktree-pool-store";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-work-item-dag-store";
@@ -9,6 +10,7 @@ import { SqliteFactoryPublicationStore } from "@pwragent/sqlite-storage/factory-
 import { SqliteFactoryReviewCoverageStore } from "@pwragent/sqlite-storage/factory-review-coverage-store";
 import { SqliteFactoryQueueSnoozeStore } from "@pwragent/sqlite-storage/factory-queue-snooze-store";
 import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
+import { SqliteFactoryThreadContinuationStore } from "@pwragent/sqlite-storage/factory-thread-continuation-store";
 import { getAppStateDb } from "../state/app-state";
 export type { FactoryPublicationRow } from "@pwragent/sqlite-storage/factory-publication-store";
 
@@ -56,4 +58,12 @@ export function createFactoryQueueSnoozeStorage(): SqliteFactoryQueueSnoozeStore
 
 export function createFactoryWorkflowRunStorage(): SqliteFactoryWorkflowRunStore {
   return new SqliteFactoryWorkflowRunStore(getAppStateDb());
+}
+
+export function createFactoryThreadContinuationStorage(): SqliteFactoryThreadContinuationStore {
+  return new SqliteFactoryThreadContinuationStore(getAppStateDb());
+}
+
+export function createFactoryWorktreePoolStorage(): SqliteFactoryWorktreePoolStore {
+  return new SqliteFactoryWorktreePoolStore(getAppStateDb());
 }

@@ -45,7 +45,7 @@ function fixture() {
     } } };
   });
   const ports = {
-    github, forgeCache: new FactoryForgeCache(), now: () => now, readReview: () => undefined,
+    github, forgeCache: new FactoryForgeCache(), now: () => now, readReview: () => undefined, prImportPolicy: () => "all" as const,
     cachedStatuses: (keys: readonly string[]) => new Map(keys.includes(prKey) ? [[prKey, canonical]] : []),
     resolveProject: async () => ({ path: "/example", origin: { host: "github.com", owner: "example", repo: "Aster" } }),
   };

@@ -54,6 +54,7 @@ export function ClaudeSettings(props: {
         ) : null}
         {props.onContextWindowChange ? (
           <SettingsField
+            layout="trailing"
             label="Default context window"
             sub="Used when a thread uses Claude’s default model. Supported models offer both 200k and 1M in the model picker."
             control={

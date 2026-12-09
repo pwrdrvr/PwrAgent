@@ -43,6 +43,12 @@ export const PWRAGENT_FEDERATION_OPERATION_NAMES = [
 export type PwrAgentFederationOperationName =
   (typeof PWRAGENT_FEDERATION_OPERATION_NAMES)[number];
 
+export const FEDERATION_THREAD_PLACEMENT_TOOLS: ReadonlySet<string> = new Set([
+  "list_federation_instances",
+  "list_instance_projects",
+  "create_instance_thread",
+] satisfies PwrAgentFederationOperationName[]);
+
 export const PWRAGENT_FEDERATION_ERROR_CODES = [
   "invalid_arguments",
   "not_found",
@@ -159,6 +165,8 @@ export type PushInstanceFileResult = {
 
 export type ListInstanceProjectsToolArgs = {
   instanceId: FederationInstanceId;
+  /** Read one exact owner directory key instead of paging the inventory. */
+  projectKey?: string;
   cursor?: string;
   limit?: number;
 };

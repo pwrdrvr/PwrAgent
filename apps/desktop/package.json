@@ -1,7 +1,7 @@
 {
   "name": "@pwragent/desktop",
   "productName": "PwrAgent",
-  "version": "1.6.10",
+  "version": "1.6.15",
   "private": true,
   "description": "Thread-centric coding agent desktop app",
   "homepage": "https://pwragent.ai",
@@ -31,6 +31,7 @@
     "generate:dmg-background": "swift ./scripts/generate-dmg-background.swift ./build/dmg-background.png",
     "generate:macos-app-icon": "swift ./scripts/generate-macos-app-icon.swift",
     "generate:themed-dock-icons": "swift ./scripts/generate-themed-dock-icons.swift",
+    "settings-search:index": "node ./scripts/settings-search-index.mjs",
     "sync:brand-icon": "node ./scripts/sync-pwrsuite-brand-icon.mjs",
     "verify:asar-contents": "node ./scripts/verify-asar-contents.mjs",
     "postinstall": "node scripts/ensure-electron-runtime.mjs && node ../../scripts/linux-sandbox.mjs --warn",

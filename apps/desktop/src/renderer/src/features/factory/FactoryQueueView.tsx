@@ -1,8 +1,23 @@
-import { useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useRef, useState, type MutableRefObject } from "react";
 import type { FactoryQueueDecision } from "@pwragent/shared/factory-proof";
-import { BranchIcon, CheckIcon, ClockIcon, MergeIcon } from "../../icons";
+import {
+  formatFactoryClockTime,
+  type FactoryActionReceipt,
+  type FactoryProblem,
+  type FactorySetupProgress,
+  type FactorySetupStepId,
+} from "@pwragent/shared/factory-guided-setup";
+import { BranchIcon, CheckIcon, ClockIcon, MergeIcon, PlusIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { formatRelativeTime } from "../navigation/thread-time";
+import { FactoryReceiptStack } from "./FactoryActionReceipt";
+import { FactorySetupChecklist, FactorySetupCollapsed } from "./FactorySetupGuide";
+import { FactoryProblemRow, FactoryStaleNotice } from "./FactoryStallRecovery";
+import {
+  resolveFactoryPrePrHostLabels,
+  resolveFactoryPrePrItemHostLabel,
+} from "./factory-prepr-state";
 import {
   effectiveQueueRuntimeEntry,
   type groupFactoryRailNeeds,
@@ -54,20 +69,22 @@ function QueueRailRow(props: {
   item: FactoryQueueItem;
   selected: boolean;
   showRepo: boolean;
+  staleAt?: number;
   runtime?: FactoryQueueRuntimeEntry;
   onSelect: (id: string, pointer: boolean) => void;
   rowRef: (el: HTMLButtonElement | null) => void;
 }) {
-  const { item, selected, showRepo, runtime, onSelect, rowRef } = props;
+  const { item, selected, showRepo, staleAt, runtime, onSelect, rowRef } = props;
   const tomb = isTombstonePhase(runtime?.phase);
   const pr = item.row.pr;
   const local = item.localItem;
   const updatedAt = local?.lastActivityAt ?? pr?.activity?.updatedAt ?? item.row.run?.updatedAt;
   const ageText = updatedAt ? formatRelativeTime(updatedAt) : "";
   const botAuthor = item.author ? item.author.replace(/\[bot\]$/i, "") : "bot";
+  const localHostLabel = resolveFactoryPrePrItemHostLabel(local);
   const selectLabel = [
     showRepo ? item.projectLabel : undefined,
-    pr ? `#${pr.number}` : local ? (local.branch || "local") : undefined,
+    pr ? `#${pr.number}` : local ? (local.branch || localHostLabel || "local") : undefined,
     item.row.title,
     tomb ? (runtime?.tombLabel ?? "Done") : item.reasonLine,
   ].filter(Boolean).join(" · ");
@@ -76,7 +93,7 @@ function QueueRailRow(props: {
   const visibleLocalBadges = localBadges.slice(0, 2);
   const hiddenLocalBadgeCount = Math.max(0, localBadges.length - visibleLocalBadges.length);
   const localStageLabel = local
-    ? (local.disposition.pill || local.disposition.nextStep?.step.label || "Local")
+    ? (local.disposition.pill || local.disposition.nextStep?.step.label || localHostLabel || "Local")
     : undefined;
   const localDiffLabel = local && (local.git.dirtyAdditions > 0 || local.git.dirtyDeletions > 0)
     ? `+${local.git.dirtyAdditions} −${local.git.dirtyDeletions}`
@@ -97,6 +114,7 @@ function QueueRailRow(props: {
       data-tombstone={tomb ? "true" : "false"}
       data-bot={item.isBot ? "true" : "false"}
       data-local={local ? "true" : undefined}
+      data-stale={staleAt !== undefined ? "true" : undefined}
       data-testid="factory-queue-row"
       data-item-id={item.id}
     >
@@ -142,7 +160,7 @@ function QueueRailRow(props: {
             >
               {localStageLabel}
             </span>
-            {visibleLocalBadges.length === 0 ? (
+            {visibleLocalBadges.length === 0 || local.continuation ? (
               <span className="factory-rail-row__reason">{item.reasonLine}</span>
             ) : null}
             {visibleLocalBadges.map((badge) => (
@@ -191,7 +209,18 @@ function QueueRailRow(props: {
             {item.hostLabel}
           </span>
         ) : null}
-        {ageText ? <span className="factory-rail-row__age">{ageText}</span> : null}
+        {staleAt !== undefined ? (
+          <span
+            className="factory-rail-row__age factory-rail-row__stale tooltip-target"
+            data-tooltip={`As of ${formatFactoryClockTime(staleAt)}`}
+            data-testid="factory-row-stale-time"
+          >
+            <ClockIcon size={11} />
+            {formatFactoryClockTime(staleAt)}
+          </span>
+        ) : ageText ? (
+          <span className="factory-rail-row__age">{ageText}</span>
+        ) : null}
       </div>
     </li>
   );
@@ -204,16 +233,54 @@ export interface FactoryQueueRailProps {
   runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>;
   hideBots?: boolean;
   onToggleHideBots?: (hide: boolean) => void;
+  /** Open PRs in scope that are not Factory items (browsed and imported explicitly). */
+  remotePrCount?: number;
+  onBrowseRemotePrs?: () => void;
+  /** Sidebar repositories offered when Factory tracks nothing yet. */
+  untrackedProjects?: readonly { key: string; label: string; slug?: string }[];
+  trackingProjectKey?: string;
+  onTrackUntrackedProject?: (projectKey: string) => void;
+  onAddProject?: () => void;
   needsGroups: ReturnType<typeof groupFactoryRailNeeds>;
   showQuiet: boolean;
   onToggleQuiet: () => void;
   failedProjects?: readonly { projectKey: string; label: string; error: string }[];
   onRetryProject?: (projectKey: string) => void;
+  prePrReadStatus?: {
+    error?: string;
+    lastSuccessAt?: number;
+    staleCount: number;
+    busy?: boolean;
+    onRetry?: () => void;
+  };
   onSelect: (id: string, pointer: boolean) => void;
   onMergeAll: () => void;
   onJumpBoard: (subView: "kanban" | "timeline") => void;
   onAdoptDraft?: (item: FactoryQueueItem) => void;
   rowRefs: MutableRefObject<Record<string, HTMLButtonElement | null>>;
+  /** Guided setup checklist / collapsed bar in the rail (§3). */
+  setupProgress?: FactorySetupProgress;
+  setupProjectName?: string;
+  setupSelectedStep?: FactorySetupStepId;
+  setupRemoteOwnerLabel?: string;
+  onSelectSetupStep?: (stepId: FactorySetupStepId) => void;
+  onDismissSetup?: () => void;
+  /** Pinned action receipts at the top of the rail (§6). */
+  receipts?: readonly FactoryActionReceipt[];
+  selectedReceiptId?: string;
+  onSelectReceipt?: (id: string) => void;
+  onDismissReceipt?: (id: string) => void;
+  onRetryReceipt?: (receipt: FactoryActionReceipt) => void;
+  onOpenReceiptThread?: (receipt: FactoryActionReceipt) => void;
+  onGoToReceiptResult?: (itemId: string, receipt: FactoryActionReceipt) => void;
+  onRefreshReads?: () => void;
+  /** Stuck problems feed, first section in the rail (§7). */
+  problems?: readonly FactoryProblem[];
+  selectedProblemKey?: string;
+  onSelectProblem?: (problemKey: string) => void;
+  /** Stale-row preservation state for pre-PR reads (§5.2). */
+  localItemsStale?: { lastSuccessAt?: number; error?: string; retrying?: boolean };
+  onRetryLocalItems?: () => void;
 }
 
 export function FactoryQueueRail(props: FactoryQueueRailProps) {
@@ -224,65 +291,235 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     runtime,
     hideBots = false,
     onToggleHideBots,
+    remotePrCount = 0,
+    onBrowseRemotePrs,
+    untrackedProjects,
+    trackingProjectKey,
+    onTrackUntrackedProject,
+    onAddProject,
     needsGroups: { visibleNeeds, quietNeeds, botNeedsCount },
     showQuiet,
     onToggleQuiet,
     failedProjects,
     onRetryProject,
+    prePrReadStatus,
     onSelect,
     onMergeAll,
     onJumpBoard,
     onAdoptDraft,
     rowRefs,
+    setupProgress,
+    setupProjectName,
+    setupSelectedStep,
+    setupRemoteOwnerLabel,
+    onSelectSetupStep,
+    onDismissSetup,
+    receipts,
+    selectedReceiptId,
+    onSelectReceipt,
+    onDismissReceipt,
+    onRetryReceipt,
+    onOpenReceiptThread,
+    onGoToReceiptResult,
+    onRefreshReads,
+    problems,
+    selectedProblemKey,
+    onSelectProblem,
+    localItemsStale,
+    onRetryLocalItems,
   } = props;
 
   const [draftsOpen, setDraftsOpen] = useState(false);
   const draftsTriggerRef = useRef<HTMLButtonElement>(null);
   const draftsPopoverRef = useRef<HTMLDivElement>(null);
+  const closeDrafts = useCallback(() => setDraftsOpen(false), []);
 
   useDismissableLayer({
     open: draftsOpen,
     surfaceRef: draftsPopoverRef,
     triggerRef: draftsTriggerRef,
-    onDismiss: () => setDraftsOpen(false),
+    onDismiss: closeDrafts,
   });
+  // `useDismissableLayer` owns Escape only. A press on the trigger is left
+  // to its toggle; one anywhere else closes the popover.
+  useDismissOnOutsidePointer(draftsOpen, draftsPopoverRef, closeDrafts, draftsTriggerRef);
 
   const { ready, needs, prePr, activeBackgroundCount, draftItems, draftCount } = partition;
   const snoozeNow = Date.now();
   const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const needsOpenCount = visibleNeeds.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
+  const prePrHostLabels = resolveFactoryPrePrHostLabels(
+    prePr
+      .map((item) => item.localItem)
+      .filter((item): item is NonNullable<typeof item> => Boolean(item)),
+  );
   const waitingCount = readyOpenCount + needsOpenCount;
+  const showTrackPrompt = Boolean(untrackedProjects && untrackedProjects.length > 0);
   const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0 && prePr.length === 0;
+  const setupIncomplete = Boolean(setupProgress && setupProgress.doneCount < setupProgress.steps.length);
+  const setupComplete = Boolean(setupProgress && setupProgress.doneCount >= setupProgress.steps.length);
 
   return (
     <section className="factory-rail" aria-label="Decision queue" data-testid="factory-queue-rail">
       <div className="factory-rail__scroll">
-        {isEmpty ? (
-          <div className="factory-rail-empty" data-testid="factory-queue-empty">
-            <h3>Inbox zero</h3>
-            <p>
-              {activeBackgroundCount > 0
-                ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
-                : "Nothing needs your decision right now."}
-            </p>
-            <div className="factory-rail-empty__actions">
+        {prePrReadStatus?.error ? (
+          <div
+            className="factory-prepr-error"
+            role="alert"
+            data-testid="factory-prepr-read-error"
+          >
+            <div className="factory-prepr-error__body">
+              <strong className="factory-prepr-error__title">
+                Couldn&apos;t refresh pre-PR work
+              </strong>
+              <p className="factory-prepr-error__detail">
+                {prePrReadStatus.staleCount > 0 && prePrReadStatus.lastSuccessAt !== undefined
+                  ? `Showing ${prePrReadStatus.staleCount} cached ${prePrReadStatus.staleCount === 1 ? "row" : "rows"} from ${formatRelativeTime(prePrReadStatus.lastSuccessAt)}. `
+                  : prePrReadStatus.lastSuccessAt !== undefined
+                    ? `Last read ${formatRelativeTime(prePrReadStatus.lastSuccessAt)}. `
+                    : "Pre-PR work may be missing until this read succeeds. "}
+                {prePrReadStatus.error}
+              </p>
+            </div>
+            {prePrReadStatus.onRetry ? (
               <button
                 type="button"
                 className="button button--secondary factory-btn--sm"
-                onClick={() => onJumpBoard("kanban")}
+                disabled={prePrReadStatus.busy}
+                onClick={prePrReadStatus.onRetry}
               >
-                View Board
+                {prePrReadStatus.busy ? "Retrying…" : "Retry"}
               </button>
-              <button
-                type="button"
-                className="button button--ghost factory-btn--sm"
-                onClick={() => onJumpBoard("timeline")}
-              >
-                Timeline
-              </button>
-            </div>
+            ) : null}
           </div>
+        ) : null}
+
+        {receipts && receipts.length > 0 && onSelectReceipt && onDismissReceipt ? (
+          <FactoryReceiptStack
+            receipts={receipts}
+            selectedReceiptId={selectedReceiptId}
+            onSelect={onSelectReceipt}
+            onDismiss={onDismissReceipt}
+            onRetry={onRetryReceipt}
+            onOpenThread={onOpenReceiptThread}
+            onGoToResult={onGoToReceiptResult}
+            onRefresh={onRefreshReads}
+          />
+        ) : null}
+
+        {setupIncomplete && !isEmpty && setupProgress && !setupProgress.dismissedAt && onSelectSetupStep && onDismissSetup ? (
+          <FactorySetupCollapsed
+            progress={setupProgress}
+            onReview={onSelectSetupStep}
+            onDismiss={onDismissSetup}
+          />
+        ) : null}
+
+        {problems && problems.length > 0 && onSelectProblem ? (
+          <section
+            className="factory-rail-section"
+            data-kind="stuck"
+            aria-label="Stuck"
+            data-testid="factory-stuck-section"
+          >
+            <div className="factory-rail-section__head">
+              <span>Stuck</span>
+              <span className="factory-rail-section__count">{problems.length}</span>
+            </div>
+            <div>
+              {problems.map((problem) => (
+                <FactoryProblemRow
+                  key={problem.key}
+                  problem={problem}
+                  selected={problem.key === selectedProblemKey}
+                  onSelect={onSelectProblem}
+                />
+              ))}
+            </div>
+          </section>
+        ) : null}
+
+        {isEmpty ? (
+          setupIncomplete && !showTrackPrompt && setupProgress && setupProjectName && onSelectSetupStep ? (
+            <FactorySetupChecklist
+              progress={setupProgress}
+              projectName={setupProjectName}
+              selectedStep={setupSelectedStep ?? (setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track")}
+              remoteOwnerLabel={setupRemoteOwnerLabel}
+              onSelectStep={onSelectSetupStep}
+            />
+          ) : setupComplete && !showTrackPrompt ? (
+            <div className="factory-rail-empty" data-testid="factory-queue-watching">
+              <h3>Nothing waiting on you</h3>
+              <p>
+                {activeBackgroundCount > 0
+                  ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background.`
+                  : "Pull requests that need your decision land here."}
+              </p>
+            </div>
+          ) : (
+            <div className="factory-rail-empty" data-testid="factory-queue-empty">
+              {showTrackPrompt ? (
+                <>
+                  <h3>Choose a project for Factory to track</h3>
+                  <p>Factory reads a repository&apos;s pull requests and sorts them by what each needs from you. Start with a folder your threads already use.</p>
+                  <ul className="factory-rail-track-list" data-testid="factory-track-list">
+                    {untrackedProjects!.slice(0, 6).map((repo) => {
+                      const busy = trackingProjectKey === repo.key;
+                      return (
+                        <li key={repo.key} className="factory-rail-track-row">
+                          <span className="factory-rail-track-row__name">{repo.label}</span>
+                          {repo.slug ? <span className="factory-rail-track-row__slug factory-mono">{repo.slug}</span> : null}
+                          <button
+                            type="button"
+                            className="button button--secondary factory-btn--sm"
+                            aria-label={`Track ${repo.label}`}
+                            aria-disabled={busy || trackingProjectKey !== undefined ? "true" : undefined}
+                            onClick={() => {
+                              if (trackingProjectKey === undefined) onTrackUntrackedProject?.(repo.key);
+                            }}
+                          >
+                            {busy ? "Tracking…" : "Track"}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {onAddProject ? (
+                    <button type="button" className="factory-rail-track-add" onClick={onAddProject}>
+                      <PlusIcon size={12} /> Add directory…
+                    </button>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <h3>Inbox zero</h3>
+                  <p>
+                    {activeBackgroundCount > 0
+                      ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
+                      : "Nothing needs your decision right now."}
+                  </p>
+                  <div className="factory-rail-empty__actions">
+                    <button
+                      type="button"
+                      className="button button--secondary factory-btn--sm"
+                      onClick={() => onJumpBoard("kanban")}
+                    >
+                      View Board
+                    </button>
+                    <button
+                      type="button"
+                      className="button button--ghost factory-btn--sm"
+                      onClick={() => onJumpBoard("timeline")}
+                    >
+                      Timeline
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )
         ) : null}
 
         {ready.length > 0 ? (
@@ -385,11 +622,20 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         ) : null}
 
         {prePr.length > 0 ? (
-          <section aria-label="Pre-PR · local" data-testid="factory-prepr-section">
+          <section aria-label={prePrHostLabels.queueSectionLabel} data-testid="factory-prepr-section">
             <div className="factory-rail-section__head">
-              <span>Pre-PR · local</span>
+              <span>{prePrHostLabels.queueSectionLabel}</span>
               <span className="factory-rail-section__count">{prePrOpenCount}</span>
             </div>
+            {localItemsStale && onRetryLocalItems ? (
+              <FactoryStaleNotice
+                sourceLabel="Pre-PR work"
+                lastSuccessAt={localItemsStale.lastSuccessAt}
+                error={localItemsStale.error}
+                retrying={localItemsStale.retrying}
+                onRetry={onRetryLocalItems}
+              />
+            ) : null}
             <ul className="factory-rail-list">
               {prePr.map((item) => (
                 <QueueRailRow
@@ -397,6 +643,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
                   item={item}
                   selected={item.id === selectedId}
                   showRepo={showRepo}
+                  staleAt={localItemsStale?.lastSuccessAt}
                   runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
                   onSelect={onSelect}
                   rowRef={(el) => { rowRefs.current[item.id] = el; }}
@@ -426,13 +673,36 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         ) : null}
       </div>
 
+      {remotePrCount > 0 && onBrowseRemotePrs ? (
+        <button
+          type="button"
+          className="factory-rail-remote"
+          data-testid="factory-remote-prs-open"
+          onClick={onBrowseRemotePrs}
+        >
+          <span className="factory-num">{remotePrCount}</span>
+          <span>{remotePrCount === 1 ? "open PR isn't in Factory" : "open PRs aren't in Factory"}</span>
+          <span className="factory-rail-remote__action">Browse…</span>
+        </button>
+      ) : onBrowseRemotePrs ? (
+        <button
+          type="button"
+          className="factory-rail-remote"
+          data-testid="factory-remote-prs-open"
+          onClick={onBrowseRemotePrs}
+        >
+          <span>Find a pull request to import</span>
+          <span className="factory-rail-remote__action">Browse…</span>
+        </button>
+      ) : null}
+
       <div className="factory-pacing" data-testid="factory-pacing">
         <strong className="factory-num">{waitingCount}</strong>
         <span>waiting on you ·</span>
         {prePrOpenCount > 0 ? (
           <>
             <button type="button" onClick={() => onJumpBoard("kanban")}>
-              {prePrOpenCount} local
+              {prePrOpenCount} {prePrHostLabels.pacingLabel}
             </button>
             <span>·</span>
           </>

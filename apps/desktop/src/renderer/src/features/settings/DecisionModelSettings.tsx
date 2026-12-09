@@ -20,7 +20,6 @@ import {
 } from "@pwragent/shared/decision-models";
 import {
   type DesktopSettingsSecretName,
-  type DesktopSettingsSecretState,
   type DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import { didEndpointOriginChange } from "@pwragent/shared/api-keys";
@@ -35,30 +34,17 @@ import {
   ToggleField,
 } from "./SettingsLayout";
 import { SettingsTestBlock } from "./SettingsTestBlock";
+import { DECISION_PROVIDER_FOCUS, DECISION_PROVIDER_NAMES, decisionSecrets } from "./provider-kinds";
 
 /** The closed pickers draw as the AI Providers page's chip pills. */
 const PICKER_CLASS = "settings-select settings-select--chip";
 
-export const DECISION_PROVIDER_FOCUS: Record<DecisionProviderId, string> = {
-  local: "decision-local",
-  jev: "decision-jev",
-};
-
-export const DECISION_PROVIDER_NAMES: Record<DecisionProviderId, string> = {
-  local: "Local decision model",
-  jev: "TypeSafe Jev",
-};
-
-const UNSET_SECRET: DesktopSettingsSecretState = { configured: false, source: "unset", writable: false };
+export { DECISION_PROVIDER_FOCUS, DECISION_PROVIDER_NAMES, decisionSecrets };
 
 type SaveDecisionModels = (settings: DesktopDecisionModelSettings) => Promise<unknown>;
 
 function decisionSettings(snapshot: DesktopSettingsSnapshot): DesktopDecisionModelSettings {
   return snapshot.models.decisionModels ?? {};
-}
-
-export function decisionSecrets(snapshot: DesktopSettingsSnapshot) {
-  return snapshot.models.decisionSecrets ?? { localApiKey: UNSET_SECRET, jevApiKey: UNSET_SECRET };
 }
 
 /** Opens in the browser; main's window guard allows only safe external URLs. */

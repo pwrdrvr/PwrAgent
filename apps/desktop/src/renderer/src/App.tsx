@@ -98,6 +98,7 @@ import {
 } from "./features/chrome/federation-thread-targets";
 import { FederationDisplayLabelsProvider, federationLocalDisplayLabel } from "./lib/federation-display-label";
 import { buildThreadHandoffTargets } from "./features/federation/thread-handoff-targets";
+import { useRemoteProjects } from "./features/federation/useRemoteProjects";
 import {
   SendThreadToMachineDialog,
   type FindThreadHandoffRepository,
@@ -155,6 +156,9 @@ import { useHistoryNavHotkeys } from "./features/chrome/useHistoryNavHotkeys";
 import { useLayoutChordHotkeys } from "./features/chrome/useLayoutChordHotkeys";
 import { pluginsConnectionRoute } from "./features/settings/plugins-route";
 import type { SettingsSection } from "./features/settings/SettingsScreen";
+import { useFederationPairingDeepLink } from "./features/settings/guided-setup/useFederationPairingDeepLink";
+import { useSettingsRouteRequests } from "./features/settings/useSettingsRouteRequests";
+import type { JumpPaletteSettingsSource } from "./features/navigation/useJumpPaletteSettings";
 import { encodeEnvironmentsRoute } from "./features/settings/environments-route";
 import { encodeForgeRulesRoute } from "./features/settings/forge-rules-route";
 import { checkForManagedCodexUpdates, refreshManagedCodexModelCatalog } from "./features/settings/managed-codex-actions";
@@ -204,6 +208,7 @@ import {
   readRendererFederationTarget,
 } from "./lib/federation-window";
 import { useFederationPeerConnectivity } from "./lib/useFederationPeerConnectivity";
+import { resolveRemotePeerOfflineState } from "./lib/federation-peer-offline";
 import { useFederationHealth } from "./lib/useFederationHealth";
 import { useFederationThreadEventSubscriptions } from "./lib/useFederationThreadEventSubscriptions";
 import { useRecentRemoteThreads } from "./lib/useRecentRemoteThreads";
@@ -358,7 +363,6 @@ import {
   type GithubPrSamlEnforcementEvent,
 } from "../../shared/github-pr-access";
 import { buildLocalThreadDiagnosticsInfo } from "../../shared/local-diagnostics-info";
-import { PROFILES_SETTINGS_CREATE_SUBSECTION } from "../../shared/settings-routes";
 import { AppUpdateBanner } from "./features/update/AppUpdateBanner";
 import { CodexUpdatePill } from "./features/update/CodexUpdatePill";
 import { isNativeVoiceApi, useNativeVoiceNotices } from "./features/native-voice/NativeVoice";
@@ -594,7 +598,14 @@ function DesktopAppShell(props: {
   const {
     mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
+    settingsOpenRequest, openSettingsTarget, openSettingsSearch,
   } = useMainView();
+  const settingsSnapshot = props.settings.snapshot;
+  const jumpPaletteSettings = useMemo((): JumpPaletteSettingsSource => ({
+    snapshot: settingsSnapshot,
+    onOpen: openSettingsTarget,
+    onSearch: openSettingsSearch,
+  }), [openSettingsSearch, openSettingsTarget, settingsSnapshot]);
   // In-thread find bar (⌘F). `manualFindOpen` is the ⌘F toggle; `findRequest`
   // is a deep-link from a search result (seeded query + its target thread).
   // The bar is open when either applies (see `threadFindOpen` below).
@@ -610,7 +621,8 @@ function DesktopAppShell(props: {
     threadKey: string;
   }>();
   const messageLinkNonceRef = useRef(0);
-  // Bumped on every ⌘F so an already-open find bar takes focus back.
+  // Bumped on every ⌘F: an already-open find bar takes focus back, and
+  // Settings, while open, focuses its search.
   const [findFocusNonce, setFindFocusNonce] = useState(0);
   const [threadViewReady, setThreadViewReady] = useState(false);
   // Onboarding wizard overlay state. Three paths into it:
@@ -721,64 +733,11 @@ function DesktopAppShell(props: {
     });
   }, [desktopApi]);
   const {
-    health: liveFederationHealth,
-    refresh: refreshFederationHealth,
-  } = useFederationHealth({
-    desktopApi,
-    enabled: true,
-  });
-  const newThreadFederationTargets = useMemo(
-    () =>
-      desktopApi?.getNavigationQueryPage && desktopApi?.ensureDirectoryLaunchpad
-        ? buildFederationThreadTargets(
-            liveFederationHealth,
-            readRendererFederationTarget()?.instanceId,
-          )
-        : [],
-    [
-      desktopApi?.ensureDirectoryLaunchpad,
-      desktopApi?.getNavigationQueryPage,
-      liveFederationHealth,
-    ],
-  );
-  // The machine pickers list connected peers only. Lookups that name a
-  // thread's or launchpad's machine keep the full list.
-  const listedNewThreadFederationTargets = useMemo(
-    () => listedFederationPeerTargets(newThreadFederationTargets),
-    [newThreadFederationTargets],
-  );
-  // A peer window offers its projects' Forge Automation only when the peer
-  // can store and enforce it, and lets this machine control its turns.
-  const federationOwnerForgeAutomation = useMemo(() => {
-    const ownerId = readRendererFederationTarget()?.instanceId;
-    const capabilities = ownerId === undefined
-      ? undefined
-      : liveFederationHealth?.peers.find((peer) => peer.id === ownerId)?.capabilities;
-    return capabilities?.includes("project_forge_automation") === true
-      && capabilities.includes("turn_control");
-  }, [liveFederationHealth]);
+    liveFederationHealth, refreshFederationHealth, federationMachines,
+    newThreadFederationTargets, listedNewThreadFederationTargets,
+    federationOwnerForgeAutomation, peerForgeAutomationInstanceIds,
+  } = useAppFederationProjects(desktopApi);
   const federationOwnerSettle = useFederationOwnerSettle(liveFederationHealth);
-  // This instance's windows offer the same items on a placeholder row
-  // standing for a connected peer's project, under the same rule.
-  const peerForgeAutomationInstanceIds = useMemo(() => new Set(
-    readRendererFederationTarget()
-      ? []
-      : (liveFederationHealth?.peers ?? [])
-        .filter((peer) => peer.status === "connected"
-          && peer.capabilities?.includes("project_forge_automation") === true
-          && peer.capabilities.includes("turn_control"))
-        .map((peer) => peer.id),
-  ), [liveFederationHealth]);
-  // Every known machine, the window's owner included, for naming one.
-  const federationMachines = useMemo(
-    () => buildFederationThreadTargets(liveFederationHealth),
-    [liveFederationHealth],
-  );
-  useEffect(() => {
-    return desktopApi?.onWindowFocus?.(() => {
-      refreshFederationHealth();
-    });
-  }, [desktopApi, refreshFederationHealth]);
   const claudeSignIn = useDesktopClaudeSignIn(
     desktopApi,
     openSettingsSection,
@@ -1092,6 +1051,7 @@ function DesktopAppShell(props: {
     }, [desktopApi, refreshSettings]);
 
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onGithubPrSamlEnforcement?.((event) => {
         setGithubPrSamlEvents((current) => {
           const eventKey = githubPrAccessTargetKey(event.target);
@@ -1105,6 +1065,7 @@ function DesktopAppShell(props: {
     }, [desktopApi]);
 
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onGithubPrAuthenticationFailure?.((event) => {
         setGithubPrAuthenticationFailure(event);
       });
@@ -1113,12 +1074,14 @@ function DesktopAppShell(props: {
     // Raised where it happens rather than in Settings: the operator's own shell
     // is where the push fails, and nothing takes them past Settings first.
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onBundledGitLfsAdvisory?.((event) => {
         setBundledGitLfsAdvisory(event);
       });
     }, [desktopApi]);
 
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       let cancelled = false;
       const unsubscribe = desktopApi?.onPrAutoDispatchBudgetChanged?.((status) => {
         if (!cancelled) showPrAutoDispatchBudgetNotice(status);
@@ -1141,6 +1104,7 @@ function DesktopAppShell(props: {
     // On-demand heap snapshots. The capture (and its countdown) run in main, so
     // the result can land here even if Settings was closed to stage the scenario.
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onHeapSnapshotCaptured?.((result) => {
         const failed = result.artifacts.length === 0;
         // A capture can half-succeed (main written, renderer window gone). Saying
@@ -1176,7 +1140,7 @@ function DesktopAppShell(props: {
     // couldn't load. Startup reconciliation runs before this window exists, so a
     // pushed event would be missed — we pull the result once the renderer is up.
     useEffect(() => {
-      if (!desktopApi?.listAutomationLoadIssues) {
+      if (readRendererFederationTarget() || !desktopApi?.listAutomationLoadIssues) {
         return;
       }
       let cancelled = false;
@@ -1915,7 +1879,7 @@ function DesktopAppShell(props: {
   // Director voice and the focus it resolves "this thread" against are local
   // surfaces: a federation window fronts a peer's threads, not this machine.
   const directorVoiceApi =
-    !readRendererFederationTarget() && isNativeVoiceApi(desktopApi) && desktopApi.openVoiceManager
+    !readRendererFederationTarget() && isNativeVoiceApi(desktopApi) && desktopApi.respondToNativeVoice
       ? desktopApi
       : undefined;
   useDirectorVoiceShortcut(directorVoiceApi);
@@ -1974,6 +1938,11 @@ function DesktopAppShell(props: {
   const remoteReadsSuspended = Boolean(
     activeFederationTarget
     && (!peerConnectivity.ready || !peerConnectivity.connected),
+  );
+  const remotePeerOffline = useRemotePeerOfflineState(
+    peerConnectivity,
+    liveFederationHealth?.enabled,
+    activeFederationOwnerLabel,
   );
   const applications = useDesktopApplications({
     desktopApi,
@@ -2354,18 +2323,18 @@ function DesktopAppShell(props: {
       // anywhere else ⌘F finds within the open thread. Focus decides — which is
       // precisely why ⌘K exists: reaching for the thread list from inside a
       // thread would otherwise open the in-thread find.
+      // Settings has its own search; ⌘F there always means that.
       const active = document.activeElement as HTMLElement | null;
-      if (active?.closest(".sidebar")) {
+      if (mainView !== "settings" && active?.closest(".sidebar")) {
         threadJump.openJump();
         return;
       }
-      if (mainView === "thread") {
-        setManualFindOpen(true);
-        // Re-arm focus: a second ⌘F with the bar already open (operator clicked
-        // into the transcript, then reached back for find) must put the caret
-        // back in the field, the way a browser's find does.
-        setFindFocusNonce((nonce) => nonce + 1);
-      }
+      if (mainView === "thread") setManualFindOpen(true);
+      // Re-arm focus: a second ⌘F with the bar already open (operator clicked
+      // into the transcript, then reached back for find) must put the caret
+      // back in the field, the way a browser's find does. Settings reads the
+      // same bump as "focus the search"; outside both, nothing listens.
+      setFindFocusNonce((nonce) => nonce + 1);
     },
     // ⌘K toggles, like ⌘⇧F toggles the search screen: pressing it again backs
     // out of a jump you didn't mean to start, without reaching for Escape.
@@ -2971,30 +2940,13 @@ function DesktopAppShell(props: {
       cancelled = true;
     };
   }, [ThreadViewComponent, desktopApi, threadViewReady]);
-  useEffect(() => {
-    // Subscribe to the PwrAgent → Settings… menu push. The Settings
-    // overlay is in-renderer (not a separate BrowserWindow), so the
-    // main process sends a fire-and-forget message instead of opening
-    // a window directly. Mirrors what the sidebar's gear-icon button
-    // does inline.
-    if (!desktopApi?.onOpenSettingsRequested) {
-      return;
-    }
-    return desktopApi.onOpenSettingsRequested((section, subsection) => {
-      if (
-        section === "profiles"
-        && subsection === PROFILES_SETTINGS_CREATE_SUBSECTION
-      ) {
-        openSettingsSection("profiles");
-        setProfileCreateRequested(true);
-        return;
-      }
-      openSettingsSection(
-        isSettingsSection(section) ? section : undefined,
-        subsection,
-      );
-    });
-  }, [desktopApi, openSettingsSection, setProfileCreateRequested]);
+  const settingsDeepLink = useFederationPairingDeepLink(
+    desktopApi,
+    closeThreadJump,
+    openSettingsSection,
+    setProfileCreateRequested,
+    isSettingsSection,
+  );
   useEffect(() => {
     // View → Search Threads / View → Automations. The menu opens rather than
     // toggles: the row names a screen, so choosing it again keeps it up.
@@ -3647,7 +3599,8 @@ function DesktopAppShell(props: {
     setTitleRenameKey(threadSummaryIdentityKey(thread));
   }, []);
   const restoreArchivedThreads = navigation.restoreArchivedThreads;
-  const pushThreadUndo = useThreadActionUndo(desktopApi, showAppNotice, dismissAppNotice);
+  const pushThreadUndo = useThreadActionUndo(desktopApi, showAppNotice, dismissAppNotice,
+    navigation.setArchiveUndoShownKeys);
   const threadPlacementActions = useThreadPlacementActions(desktopApi, navigation, pushThreadUndo, showThreadFromLink);
   const offerArchiveUndo = useCallback((
     archived: ArchivedThreadRef[],
@@ -3657,9 +3610,14 @@ function DesktopAppShell(props: {
     if (!desktopApi?.restoreThread || !remaining.length) return;
     const single = remaining.length === 1 ? remaining[0] : undefined;
     let reopenKey = details.reopenKey;
+    const archivedThreadKey = ({ backend, threadId, federationTarget }: ArchivedThreadRef) =>
+      federationTarget?.scope === "remote"
+        ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
+        : buildThreadIdentityKey(backend, threadId);
     pushThreadUndo({
       title: archived.length === 1 ? "Thread archived" : `${archived.length} threads archived`,
       message: details.title,
+      archivedThreadKeys: archived.map(archivedThreadKey),
       run: async () => {
         const failures: ArchivedThreadRef[] = [];
         let firstError: string | undefined;
@@ -3678,10 +3636,7 @@ function DesktopAppShell(props: {
         if (responses.length) details.onRestored?.();
         for (const notice of detachedRestoreNotices(responses, single ? details.title : undefined)) showAppNotice(notice);
         remaining = failures;
-        if (reopenKey && !failures.some(({ backend, threadId, federationTarget }) =>
-          (federationTarget?.scope === "remote"
-            ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
-            : buildThreadIdentityKey(backend, threadId)) === reopenKey)) reopenKey = undefined;
+        if (reopenKey && !failures.some((thread) => archivedThreadKey(thread) === reopenKey)) reopenKey = undefined;
         if (failures.length) return { retry: true, message: firstError };
         if (skipped) return { message: ARCHIVE_UNDO_SUPERSEDED_MESSAGE, undone: responses.length > 0 };
         if (single) return { threadLink: {
@@ -3808,6 +3763,10 @@ function DesktopAppShell(props: {
         : {}),
     };
   })();
+  const [remoteProjectActions, remoteProjectDialog] = useRemoteProjects(
+    liveFederationHealth, federationMachines, desktopApi?.remoteProject,
+    navigation.openRegisteredFederatedProject, () => setMainView("thread"),
+  );
   const mastheadActions = {
     voiceControl: directorVoiceControl,
     notificationsControl: agentNotices.control,
@@ -3819,6 +3778,7 @@ function DesktopAppShell(props: {
     creatingThread: Boolean(navigation.creatingThread),
     newThreadDirectoryLabel: navigation.newThreadDirectoryLabel,
     newThreadFederationTargets: listedNewThreadFederationTargets,
+    remoteProjectActions,
     onAddProjectDirectory: readRendererFederationTarget()
       ? undefined
       : addProjectDirectory,
@@ -3841,38 +3801,7 @@ function DesktopAppShell(props: {
     },
     onCreateThreadOnFederationTarget: createThreadOnFederationTarget,
   };
-  // The Star Map is a whole-federation surface owned by the primary window;
-  // federation remote-viewer windows never render its toggle. The map
-  // itself lives in a dedicated OS window — the control opens (or
-  // focuses) it via main-process IPC.
-  const starMapControls = readRendererFederationTarget()
-    ? undefined
-    : {
-        onOpen: () => {
-          // The control can mount before useDesktopApi resolves. Report
-          // the missing bridge and any rejection from the native handler.
-          if (!desktopApi?.openStarMapWindow) {
-            console.error(
-              "Open Star Map ignored: the desktop bridge is not ready.",
-              { bridgePresent: Boolean(desktopApi) },
-            );
-            return;
-          }
-          if (desktopApi.replayFixtureActive) {
-            console.debug("[star-map-open] invoking main");
-          }
-          void desktopApi.openStarMapWindow()
-            .then(() => {
-              if (desktopApi.replayFixtureActive) {
-                console.debug("[star-map-open] main acknowledged open");
-              }
-            })
-            .catch((error) => {
-              console.error("Opening the Star Map window failed.", error);
-            });
-        },
-        onOpenFederationSettings: () => openSettingsSection("federation"),
-      };
+  const starMapControls = appStarMapControls(desktopApi, () => openSettingsSection("federation"));
   useEffect(() => {
     const thread = navigation.selectedThread;
     const lines = session.response?.pricing?.lines;
@@ -3937,13 +3866,25 @@ function DesktopAppShell(props: {
   // draft's composer it runs the discard itself, exactly as Cancel does.
   const [launchpadCancelRequest, setLaunchpadCancelRequest] =
     useState<{ directoryKey: string; id: number }>();
-  // A mouse click on a sidebar row hands focus to that thread's composer.
-  // The shell owns its lifetime across composer unmounts and delayed loads.
+  // The shell keeps focus requests alive across composer unmounts and delayed loads.
   const [composerFocusRequest, setComposerFocusRequest] =
     useState<ThreadViewProps["composerFocusRequest"]>();
   const composerFocusRequestIdRef = useRef(0);
   const handleComposerFocusRequestHandled = useEventCallback((id: number) => {
     setComposerFocusRequest((current) => current?.id === id ? undefined : current);
+  });
+  const requestComposerFocus = (threadKey: string, origin: HTMLElement, trigger?: "sidebar-escape"): void => {
+    setComposerFocusRequest({
+      threadKey,
+      id: ++composerFocusRequestIdRef.current,
+      origin,
+      trigger,
+    });
+  };
+  const handleSidebarComposerFocus = useEventCallback((origin: HTMLElement) => {
+    if (mainView === "thread" && navigation.selectedItemKey) {
+      requestComposerFocus(navigation.selectedItemKey, origin, "sidebar-escape");
+    }
   });
   // A ⌘K jump picks a thread to work in, so the keyboard goes to its
   // composer. Focus waits on the main pane: left alone, the closing palette
@@ -3957,11 +3898,7 @@ function DesktopAppShell(props: {
   const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
     const origin = mainRef.current;
     if (!origin || document.activeElement !== origin) return;
-    setComposerFocusRequest({
-      threadKey: threadSummaryIdentityKey(thread),
-      id: ++composerFocusRequestIdRef.current,
-      origin,
-    });
+    requestComposerFocus(threadSummaryIdentityKey(thread), origin);
   };
   useEffect(() => {
     if (!composerFocusRequest) {
@@ -4190,6 +4127,8 @@ function DesktopAppShell(props: {
         })(),
         composerDraftStore,
         desktopApi: remoteReadsSuspended ? undefined : threadDesktopApi,
+        localDesktopApi: desktopApi,
+        remotePeerOffline,
         launchpadError: navigation.launchpadError,
         onClearLaunchpadError: navigation.clearLaunchpadError,
         onProviderSelected: refreshSelectedAcpProvider,
@@ -4554,6 +4493,7 @@ function DesktopAppShell(props: {
             )}
           </LiveThreadHandoff>
         ) : null}
+        {remoteProjectDialog}
         {continueAfter ? (
           <ContinueAfterDialog
             key={`${continueAfter.thread.federation?.ref.target.scope === "remote" ? continueAfter.thread.federation.ref.target.instanceId : "local"}:${continueAfter.thread.source}:${continueAfter.thread.id}`}
@@ -4728,6 +4668,7 @@ function DesktopAppShell(props: {
               });
             }}
             newThreadFederationTargets={newThreadFederationTargets}
+            remoteProjectActions={remoteProjectActions}
             localMachineLabel={federationLocalDisplayLabel(liveFederationHealth)}
             localApplications={settings.snapshot?.applications}
             contextWindows={navigation.contextWindows}
@@ -4765,6 +4706,7 @@ function DesktopAppShell(props: {
               threadSearchState.requestSearch(query);
               setMainView("search");
             }}
+            jumpPaletteSettings={jumpPaletteSettings}
             onOpenLaunchpad={async (directory, preferredBackend) => {
               setMainView("thread");
               await navigation.openDirectoryLaunchpad(directory, preferredBackend);
@@ -4773,15 +4715,14 @@ function DesktopAppShell(props: {
               openSettingsSection(undefined);
             }}
             onOpenProfile={profiles.openProfile}
+            onRequestComposerFocus={handleSidebarComposerFocus}
             onSelectThread={(thread, options) => {
               setMainView("thread");
-              setComposerFocusRequest(options?.focusComposer && options.focusOrigin
-                ? {
-                  threadKey: threadSummaryIdentityKey(thread),
-                  id: ++composerFocusRequestIdRef.current,
-                  origin: options.focusOrigin,
-                }
-                : undefined);
+              if (options?.focusComposer && options.focusOrigin) {
+                requestComposerFocus(threadSummaryIdentityKey(thread), options.focusOrigin);
+              } else {
+                setComposerFocusRequest(undefined);
+              }
               navigation.selectThread(thread);
             }}
             threadJumpOpen={threadJump.open}
@@ -4946,22 +4887,8 @@ function DesktopAppShell(props: {
             inert={layerView ? true : undefined}
             className={`app-main${
               threadDetailPending ? " app-main--thread-detail-pending" : ""
-            }${
-              !peerConnectivity.connected
-                ? " app-main--federation-disconnected"
-                : ""
             }`}
           >
-            {!peerConnectivity.connected ? (
-              // The runtime keeps reconnecting on its own; this banner
-              // explains why the window went read-only (composer disabled,
-              // remote polling suspended) instead of leaving a half-dead
-              // surface that fails silently.
-              <div className="federation-disconnected-banner" role="alert">
-                <span className="federation-disconnected-banner__dot" aria-hidden="true" />
-                {`${activeFederationOwnerLabel ?? "Remote instance"} is unreachable — reconnecting. Threads shown may be stale.`}
-              </div>
-            ) : null}
             {mainView === "search" ? (
               <ThreadSearchPanel
                 desktopApi={desktopApi}
@@ -4975,6 +4902,7 @@ function DesktopAppShell(props: {
                 }}
                 masthead={mastheadActions}
                 history={historyNav}
+                remotePeerOffline={remotePeerOffline}
                 state={threadSearchState}
                 threads={navigation.threads}
                 onClose={() => {
@@ -5115,12 +5043,16 @@ function DesktopAppShell(props: {
                   desktopApi={desktopApi}
                   initialSection={settingsInitialSection}
                   initialSubsection={settingsInitialSubsection}
+                  openRequest={settingsOpenRequest}
+                  pendingGuidedSetup={settingsDeepLink.pendingGuidedSetup}
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
                   registerLeaveGuard={registerSettingsLeaveGuard}
+                  searchFocusRequest={findFocusNonce}
                   settings={settings}
                   onClose={() => setMainView("thread")}
                   onOpenMessagingActivity={openMessagingActivityWindow}
+                  onPendingGuidedSetupConsumed={settingsDeepLink.clearPendingGuidedSetup}
                   onProfileCreateRequestHandled={clearProfileCreateRequest}
                   onOpenThread={(target) => {
                     setMainView("thread");
@@ -5215,12 +5147,12 @@ function DesktopAppShell(props: {
             onNoticeChanged={syncCloudflareSignInNotice}
             onRefreshHealth={refreshFederationHealth}
           />
-          <MessagingErrorNotices
-            desktopApi={desktopApi}
-            onNoticeChanged={syncMessagingErrorNotice}
-          />
           {!windowFederationTarget ? (
             <>
+              <MessagingErrorNotices
+                desktopApi={desktopApi}
+                onNoticeChanged={syncMessagingErrorNotice}
+              />
               <AgentUpdateNotices handlers={agentUpdateNotices} />
               <CodexVersionNotice
                 desktopApi={desktopApi}
@@ -5311,7 +5243,6 @@ function DesktopAppShell(props: {
               desktopApi={desktopApi}
               focus={navigation.selectedThread}
               launchpad={navigation.selectedLaunchpad}
-              onOpenThread={(threadId) => showThreadFromLink({ backend: "codex", threadId })}
             />
           ) : null}
         </div>
@@ -5395,6 +5326,110 @@ function isSettingsSection(
  * A peer window offers Settle only when the peer holds it and lets this
  * machine change its sidebar.
  */
+function appStarMapControls(
+  desktopApi: Parameters<typeof useFederationHealth>[0]["desktopApi"],
+  onOpenFederationSettings: () => void,
+) {
+  // The Star Map is a whole-federation surface owned by the primary window;
+  // federation remote-viewer windows never render its toggle. The map
+  // itself lives in a dedicated OS window — the control opens (or
+  // focuses) it via main-process IPC.
+  return readRendererFederationTarget()
+    ? undefined
+    : {
+        onOpen: () => {
+          // The control can mount before useDesktopApi resolves. Report
+          // the missing bridge and any rejection from the native handler.
+          if (!desktopApi?.openStarMapWindow) {
+            console.error(
+              "Open Star Map ignored: the desktop bridge is not ready.",
+              { bridgePresent: Boolean(desktopApi) },
+            );
+            return;
+          }
+          if (desktopApi.replayFixtureActive) {
+            console.debug("[star-map-open] invoking main");
+          }
+          void desktopApi.openStarMapWindow()
+            .then(() => {
+              if (desktopApi.replayFixtureActive) {
+                console.debug("[star-map-open] main acknowledged open");
+              }
+            })
+            .catch((error) => {
+              console.error("Opening the Star Map window failed.", error);
+            });
+        },
+        onOpenFederationSettings,
+      };
+}
+
+function useAppFederationProjects(desktopApi: Parameters<typeof useFederationHealth>[0]["desktopApi"]) {
+  const {
+    health: liveFederationHealth,
+    refresh: refreshFederationHealth,
+  } = useFederationHealth({
+    desktopApi,
+    enabled: true,
+  });
+  const newThreadFederationTargets = useMemo(
+    () =>
+      desktopApi?.getNavigationQueryPage && desktopApi?.ensureDirectoryLaunchpad
+        ? buildFederationThreadTargets(
+            liveFederationHealth,
+            readRendererFederationTarget()?.instanceId,
+          )
+        : [],
+    [
+      desktopApi?.ensureDirectoryLaunchpad,
+      desktopApi?.getNavigationQueryPage,
+      liveFederationHealth,
+    ],
+  );
+  // The machine pickers list connected peers only. Lookups that name a
+  // thread's or launchpad's machine keep the full list.
+  const listedNewThreadFederationTargets = useMemo(
+    () => listedFederationPeerTargets(newThreadFederationTargets),
+    [newThreadFederationTargets],
+  );
+  // A peer window offers its projects' Forge Automation only when the peer
+  // can store and enforce it, and lets this machine control its turns.
+  const federationOwnerForgeAutomation = useMemo(() => {
+    const ownerId = readRendererFederationTarget()?.instanceId;
+    const capabilities = ownerId === undefined
+      ? undefined
+      : liveFederationHealth?.peers.find((peer) => peer.id === ownerId)?.capabilities;
+    return capabilities?.includes("project_forge_automation") === true
+      && capabilities.includes("turn_control");
+  }, [liveFederationHealth]);
+  // This instance's windows offer the same items on a placeholder row
+  // standing for a connected peer's project, under the same rule.
+  const peerForgeAutomationInstanceIds = useMemo(() => new Set(
+    readRendererFederationTarget()
+      ? []
+      : (liveFederationHealth?.peers ?? [])
+        .filter((peer) => peer.status === "connected"
+          && peer.capabilities?.includes("project_forge_automation") === true
+          && peer.capabilities.includes("turn_control"))
+        .map((peer) => peer.id),
+  ), [liveFederationHealth]);
+  // Every known machine, the window's owner included, for naming one.
+  const federationMachines = useMemo(
+    () => buildFederationThreadTargets(liveFederationHealth),
+    [liveFederationHealth],
+  );
+  useEffect(() => {
+    return desktopApi?.onWindowFocus?.(() => {
+      refreshFederationHealth();
+    });
+  }, [desktopApi, refreshFederationHealth]);
+  return {
+    liveFederationHealth, refreshFederationHealth, federationMachines,
+    newThreadFederationTargets, listedNewThreadFederationTargets,
+    federationOwnerForgeAutomation, peerForgeAutomationInstanceIds,
+  };
+}
+
 function useFederationOwnerSettle(health: ReturnType<typeof useFederationHealth>["health"]) {
   return useMemo(() => {
     const ownerId = readRendererFederationTarget()?.instanceId;
@@ -5478,6 +5513,28 @@ function useShellHostMachines(
     desktopApi,
   );
   return { localMachine, threadMachine, providerHost };
+}
+
+function useRemotePeerOfflineState(
+  peerConnectivity: ReturnType<typeof useFederationPeerConnectivity>,
+  healthEnabled: boolean | undefined,
+  ownerLabel: string | undefined,
+) {
+  return useMemo(
+    () =>
+      resolveRemotePeerOfflineState({
+        connected: peerConnectivity.connected,
+        healthEnabled,
+        ownerLabel,
+        peerUnavailableReason: peerConnectivity.unavailableReason,
+      }),
+    [
+      healthEnabled,
+      ownerLabel,
+      peerConnectivity.connected,
+      peerConnectivity.unavailableReason,
+    ],
+  );
 }
 
 function resolveThreadMachine(
@@ -5953,21 +6010,15 @@ function useMainView() {
     }
     return () => restoreFocusIfDropped(layerOpenerRef.current, layer);
   }, [layerView]);
-  // Initial section for SettingsScreen — non-undefined when navigation
-  // came from a deep-link to a specific section. Resets when the user
-  // switches mainView. The Messaging Activity surface is its own
-  // dedicated BrowserWindow, NOT a settings section, so it never
-  // appears through this slot.
-  const [settingsInitialSection, setSettingsInitialSection] = useState<
-    SettingsSection | undefined
-  >(undefined);
-  // Sub-screen within `settingsInitialSection` (a provider registry id under
-  // "models", a platform kind under "messaging"). Always written together with
-  // the section through `openSettingsSection` so a deep link can never carry a
-  // previous link's sub-screen into a different section.
-  const [settingsInitialSubsection, setSettingsInitialSubsection] = useState<
-    string | undefined
-  >(undefined);
+  const showSettings = useCallback(() => setMainView("settings"), [setMainView]);
+  const {
+    initialSection: settingsInitialSection,
+    initialSubsection: settingsInitialSubsection,
+    openRequest: settingsOpenRequest,
+    openSettingsSection,
+    openSettingsTarget,
+    openSettingsSearch,
+  } = useSettingsRouteRequests(showSettings);
   // Profiles → New Profile… asks Settings → Profiles to open its create form.
   // A one-shot flag rather than a route: ProfilesSettings clears it once the
   // form is open, so a second click opens it again and a later visit to the
@@ -5984,16 +6035,9 @@ function useMainView() {
       setProfileCreateRequested(false);
     }
   }, [mainView]);
-  const openSettingsSection = useCallback(
-    (section: SettingsSection | undefined, subsection?: string) => {
-      setSettingsInitialSection(section);
-      setSettingsInitialSubsection(section ? subsection : undefined);
-      setMainView("settings");
-    },
-    [setMainView],
-  );
   return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
+    settingsOpenRequest, openSettingsTarget, openSettingsSearch,
   };
 }
 

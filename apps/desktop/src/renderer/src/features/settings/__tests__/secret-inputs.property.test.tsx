@@ -160,6 +160,8 @@ describe("every secret input states its stored value the same way", () => {
           );
         });
         const article = (await screen.findByText("Native app", { exact: true })).closest("article")!;
+        // A working row keeps Edit in its drawer.
+        fireEvent.click(article.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
         await act(async () => {
           fireEvent.click(within(article).getByRole("button", { name: "Edit" }));
         });
@@ -315,6 +317,8 @@ describe("a local IPC connection's session bearer token", () => {
       );
     });
     const article = (await screen.findByText("Native app", { exact: true })).closest("article")!;
+    // A working row keeps Edit in its drawer.
+    fireEvent.click(article.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
     await act(async () => {
       fireEvent.click(within(article).getByRole("button", { name: "Edit" }));
     });
@@ -384,7 +388,7 @@ describe("a removal question", () => {
   });
 });
 
-/** Settings → Plugins with one local IPC connection, owned by this window. */
+/** Settings → Plugins & MCPs with one local IPC connection, owned by this window. */
 function ipcConnectionApi(stored: boolean): DesktopApi {
   const connection: McpConnectionStatus = {
     id: "native-app",
@@ -409,7 +413,7 @@ function ipcConnectionApi(stored: boolean): DesktopApi {
   } as unknown as DesktopApi;
 }
 
-/** The parts of the snapshot Settings → Plugins reads, gateway on. */
+/** The parts of the snapshot Settings → Plugins & MCPs reads, gateway on. */
 function pluginsSnapshot(): DesktopSettingsSnapshot {
   return {
     general: { mcpGatewayEnabled: { value: true, source: "default" } },

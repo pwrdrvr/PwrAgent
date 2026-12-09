@@ -70,6 +70,7 @@ import type {
 import type { PendingSidebarRow } from "./StartingThreadRow";
 import { resolveContextMenuWorktreeState } from "./context-menu-worktree";
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
 import type {
   ComponentType,
@@ -167,7 +168,7 @@ import {
   type FederationProjectDirectory,
 } from "../chrome/useFederationProjectStates";
 import { AutomationsButton } from "../chrome/AutomationsButton";
-import { NewThreadButton } from "../chrome/NewThreadButton";
+import { NewThreadButton, type RemoteProjectMenuActions } from "../chrome/NewThreadButton";
 import { SidebarShowMore } from "./SidebarShowMore";
 import {
   runSequentialArchiveBatch,
@@ -201,6 +202,7 @@ import { MergePullRequestDialog } from "../pr-status/MergePullRequestDialog";
 import { type PullRequestMergeSubject, usePullRequestMergeService, useThreadPullRequestMerge } from "../pr-status/pull-request-merge-context";
 import { PullRequestWatchMenuItems } from "../pr-watches/PullRequestWatchMenuItems";
 import { SidebarSearchPopup } from "./SidebarSearchPopup";
+import type { JumpPaletteSettingsSource } from "./useJumpPaletteSettings";
 import {
   formatRateLimitLine,
   selectVisibleRateLimits,
@@ -626,6 +628,7 @@ type SidebarProps = {
   /** Whether a peer has a directory row's project, for its machine menu. */
   checkFederationTargetProject?: CheckFederationTargetProject;
   newThreadFederationTargets?: readonly FederationThreadTarget[];
+  remoteProjectActions?: RemoteProjectMenuActions;
   /** This machine's federation label, for the sub-thread machine list. */
   localMachineLabel?: string;
   /** This machine's editors and terminals, for a local thread's card. */
@@ -668,6 +671,8 @@ type SidebarProps = {
   onOpenThreadSearch?: () => void;
   /** ⌘K's "search all": run this query in the search screen. */
   onSearchAllThreads?: (query: string) => void;
+  /** ⌘K's Settings results: what they search and what choosing one opens. */
+  jumpPaletteSettings?: JumpPaletteSettingsSource;
   /** Quick-jump popup (⌘F while the sidebar is focused), owned by App. */
   threadJumpOpen?: boolean;
   onThreadJumpOpenChange?: (open: boolean) => void;
@@ -697,6 +702,7 @@ type SidebarProps = {
     thread: NavigationThreadSummary,
     options?: { focusComposer?: boolean; focusOrigin?: HTMLElement },
   ) => void;
+  onRequestComposerFocus?: (origin: HTMLElement) => void;
   onMarkThreadsSeen?: (threads: NavigationThreadSummary[]) => Promise<void>;
   onMarkDirectoriesSeen?: (directoryKeys: string[]) => Promise<void>;
   onArchiveDirectories?: (directoryKeys: string[]) => Promise<void>;
@@ -1320,8 +1326,6 @@ function SidebarContent(props: SidebarProps) {
   const directoryTargetMenuOpenerRef = useRef<HTMLElement | null>(null);
   const subthreadDraftMenuRef = useRef<HTMLDivElement>(null);
   const subthreadDraftMenuOpenerRef = useRef<HTMLElement | null>(null);
-  const profileMenuRef = useRef<HTMLDivElement>(null);
-  const profileMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const federationThreadTargets = props.newThreadFederationTargets ?? [];
   // The machines the "New chat on" menu and sub-thread flyout list:
   // connected ones only. `federationThreadTargets` still names a parent's
@@ -1493,8 +1497,8 @@ function SidebarContent(props: SidebarProps) {
   const onRenameThread = props.onRenameThread ?? (async () => undefined);
   const [copiedRuntimeValue, setCopiedRuntimeValue] = useState<"branch" | "cwd">();
   const {
-    profileMenuOpen,
     setProfileMenuOpen,
+    closeProfileMenu,
     profileMenuVisible,
     runtimeGitRefLabel,
     runtimeGitRefValue,
@@ -2537,21 +2541,6 @@ function SidebarContent(props: SidebarProps) {
     };
   }, [directoryTargetMenu]);
 
-  useEffect(() => {
-    if (!profileMenuOpen) {
-      return;
-    }
-
-    const closeMenu = (): void => setProfileMenuOpen(false);
-
-    window.addEventListener("click", closeMenu);
-    window.addEventListener("contextmenu", closeMenu, true);
-    return () => {
-      window.removeEventListener("click", closeMenu);
-      window.removeEventListener("contextmenu", closeMenu, true);
-    };
-  }, [profileMenuOpen]);
-
   // The three floating menus measure themselves at `visibility: hidden` and
   // then place themselves, so each opens for the keyboard only once it has a
   // position. Chromium will not focus an element that is still hidden.
@@ -2580,12 +2569,6 @@ function SidebarContent(props: SidebarProps) {
     menuRef: directoryTargetMenuRef,
     triggerRef: directoryTargetMenuOpenerRef,
     onClose: () => setDirectoryTargetMenu(undefined),
-  });
-  useMenuNavigation({
-    open: profileMenuVisible,
-    menuRef: profileMenuRef,
-    triggerRef: profileMenuTriggerRef,
-    onClose: () => setProfileMenuOpen(false),
   });
 
   useLayoutEffect(() => {
@@ -4542,6 +4525,7 @@ function SidebarContent(props: SidebarProps) {
       } : {}),
       ...(open?.row.length ? { open: { targets: open.row, run: open.run } } : {}),
       ...(branch ? { copyBranch: () => copyFromContextMenu(branch) } : {}),
+      ...(folder ? { copyFolder: () => copyFromContextMenu(folder.path) } : {}),
       ...(prUrl
         ? {
             showPullRequest: () => {
@@ -4590,6 +4574,25 @@ function SidebarContent(props: SidebarProps) {
         className="sidebar"
         aria-label="Threads"
         inert={props.inert ? true : undefined}
+        onKeyDown={(event) => {
+          const origin = event.target;
+          if (event.key !== "Escape" || event.repeat || event.defaultPrevented || event.nativeEvent.isComposing
+            || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+            || props.inert || !props.onRequestComposerFocus
+            || !(origin instanceof HTMLButtonElement) || origin !== document.activeElement
+            || !origin.matches(".thread-row__open[aria-current='true']")
+            || !event.currentTarget.contains(origin)) return;
+          // Dismissal handlers on document and window run after React's
+          // handler. Check the native event after it finishes bubbling.
+          const keyboardEvent = event.nativeEvent;
+          window.setTimeout(() => {
+            if (!keyboardEvent.defaultPrevented && sidebarRef.current?.contains(origin)
+              && document.activeElement === origin && origin.getAttribute("aria-current") === "true"
+              && !origin.closest("[inert]")) {
+              props.onRequestComposerFocus?.(origin);
+            }
+          }, 0);
+        }}
       >
         {/* Mounted here because this is where the thread set and the jump
             handlers already live, but it PORTALS onto document.body — the
@@ -4617,6 +4620,7 @@ function SidebarContent(props: SidebarProps) {
               props.onJumpToRemoteThread?.(thread);
             } : undefined}
             onSearchAllThreads={props.onSearchAllThreads}
+            settings={props.jumpPaletteSettings}
             onClose={() => props.onThreadJumpOpenChange?.(false)}
           />
         ) : null}
@@ -4681,6 +4685,7 @@ function SidebarContent(props: SidebarProps) {
               onCreateThreadWithoutDirectory={props.onCreateThreadWithoutDirectory}
               onCreateThreadOnTarget={props.onCreateThreadOnFederationTarget}
               remoteTargets={props.newThreadFederationTargets}
+              remoteProjectActions={props.remoteProjectActions}
             />
           </div>
         </header>
@@ -4729,8 +4734,6 @@ function SidebarContent(props: SidebarProps) {
             profileLabel={profileLabel}
             profileTooltip={profileTooltip}
             profileMenuVisible={profileMenuVisible}
-            profileMenuRef={profileMenuRef}
-            profileMenuTriggerRef={profileMenuTriggerRef}
             onOpenFactory={props.onOpenFactory}
             onRefreshRateLimits={props.onRefreshRateLimits}
             onRequestAntigravityQuota={props.onRequestAntigravityQuota}
@@ -4742,7 +4745,7 @@ function SidebarContent(props: SidebarProps) {
               setDirectoryTargetMenu(undefined);
               setProfileMenuOpen((open) => !open);
             }}
-            onCloseMenu={() => setProfileMenuOpen(false)}
+            onCloseMenu={closeProfileMenu}
           />
         ) : null}
 
@@ -7046,6 +7049,7 @@ function projectRemoteRepositories(
 
 function useSidebarProfileIdentity(props: SidebarProps, federationLabel?: string) {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const closeProfileMenu = useCallback(() => setProfileMenuOpen(false), []);
   const profileMenuVisible =
     profileMenuOpen
     && !federationLabel
@@ -7081,8 +7085,8 @@ function useSidebarProfileIdentity(props: SidebarProps, federationLabel?: string
     })
     : undefined;
   return {
-    profileMenuOpen,
     setProfileMenuOpen,
+    closeProfileMenu,
     profileMenuVisible,
     runtimeGitRefLabel,
     runtimeGitRefValue,
@@ -7097,8 +7101,6 @@ function SidebarProfileIdentityStrip(props: {
   profileLabel?: string;
   profileTooltip?: string;
   profileMenuVisible: boolean;
-  profileMenuRef: RefObject<HTMLDivElement | null>;
-  profileMenuTriggerRef: RefObject<HTMLButtonElement | null>;
   onOpenFactory?: () => Promise<void>;
   onRefreshRateLimits?: SidebarProps["onRefreshRateLimits"];
   onRequestAntigravityQuota?: SidebarProps["onRequestAntigravityQuota"];
@@ -7106,14 +7108,82 @@ function SidebarProfileIdentityStrip(props: {
   onToggleMenu: (event: ReactMouseEvent<HTMLButtonElement>) => void;
   onCloseMenu: () => void;
 }) {
+  const { profileMenuVisible, profiles, onCloseMenu } = props;
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const [menuPosition, setMenuPosition] = useState<{ x: number; y: number }>();
+
+  useEffect(() => {
+    if (!profileMenuVisible) {
+      return;
+    }
+    const closeOnOutsidePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) {
+        return;
+      }
+      onCloseMenu();
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointerDown, true);
+    window.addEventListener("click", onCloseMenu);
+    window.addEventListener("contextmenu", onCloseMenu, true);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointerDown, true);
+      window.removeEventListener("click", onCloseMenu);
+      window.removeEventListener("contextmenu", onCloseMenu, true);
+    };
+  }, [profileMenuVisible, onCloseMenu]);
+
+  useMenuNavigation({
+    open: profileMenuVisible && menuPosition !== undefined,
+    menuRef,
+    triggerRef,
+    onClose: onCloseMenu,
+  });
+
+  useLayoutEffect(() => {
+    if (!profileMenuVisible) {
+      setMenuPosition((current) => (current === undefined ? current : undefined));
+      return;
+    }
+    const place = (): void => {
+      const trigger = triggerRef.current;
+      const menu = menuRef.current;
+      if (!trigger || !menu) return;
+      const triggerRect = trigger.getBoundingClientRect();
+      const placed = placeAnchoredMenu(
+        {
+          x: triggerRect.left,
+          y: triggerRect.bottom + 8,
+          anchorTop: triggerRect.top,
+          anchorLeft: triggerRect.left,
+          anchorRight: triggerRect.right,
+        },
+        { width: menu.offsetWidth, height: menu.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight },
+        208,
+      );
+      setMenuPosition((current) =>
+        current && current.x === placed.x && current.y === placed.y ? current : placed,
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [profileMenuVisible, profiles]);
+
   return (
     <div className="runtime-identity" aria-label="PwrAgent profile">
       {props.activeProfile ? (
         <ProfileIdentityButton
-          buttonRef={props.profileMenuTriggerRef}
-          hasMenu={Boolean(props.profiles?.length)}
+          buttonRef={triggerRef}
+          hasMenu={Boolean(profiles?.length)}
           label={props.profileLabel ?? `profile:${props.activeProfile}`}
-          menuOpen={props.profileMenuVisible}
+          menuOpen={profileMenuVisible}
           tooltipText={props.profileTooltip}
           onRefresh={props.onRefreshRateLimits}
           onRequestAntigravityQuota={props.onRequestAntigravityQuota}
@@ -7121,15 +7191,18 @@ function SidebarProfileIdentityStrip(props: {
         />
       ) : null}
       {props.onOpenFactory ? <FactorySidebarButton open={props.onOpenFactory} /> : null}
-      {props.profileMenuVisible && props.profiles ? (
+      {profileMenuVisible && profiles ? createPortal(
         <div
-          ref={props.profileMenuRef}
+          ref={menuRef}
           className="sidebar__menu sidebar__menu--profile"
           role="menu"
           // Every profile can be disabled at once: the only one is the
           // current one, or this window cannot open another. Focus then
           // lands on the menu, where Escape and Tab still work.
           tabIndex={-1}
+          style={menuPosition
+            ? { left: menuPosition.x, top: menuPosition.y }
+            : { left: 0, top: 0, visibility: "hidden" }}
           onClick={(event) => event.stopPropagation()}
         >
           {/*
@@ -7137,7 +7210,7 @@ function SidebarProfileIdentityStrip(props: {
             switched out of the Profiles menu. The current profile stays,
             because this row is also where it says it is current.
           */}
-          {props.profiles
+          {profiles
             .filter((profile) => profile.showInMenu || profile.active)
             .map((profile) => (
               <button
@@ -7165,7 +7238,8 @@ function SidebarProfileIdentityStrip(props: {
                 </span>
               </button>
             ))}
-        </div>
+        </div>,
+        document.body,
       ) : null}
     </div>
   );

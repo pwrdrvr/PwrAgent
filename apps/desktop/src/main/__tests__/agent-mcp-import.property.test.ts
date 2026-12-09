@@ -211,7 +211,7 @@ describe("agent-mcp-import properties", () => {
                     serverUrl: `https://manual-${step.urlIndex}.example.com/mcp`,
                   });
                 } catch {
-                  // Duplicate URL is an expected registry rejection.
+                  // Duplicate (address, name) is an expected registry rejection.
                 }
               } else if (step.kind === "remove_first") {
                 const removable = registry.list().find((c) => c.kind === "remote" || c.kind === "stdio");
@@ -231,7 +231,11 @@ describe("agent-mcp-import properties", () => {
                 const preExistingNames = new Set(
                   registry.list().map((c) => c.displayName.trim().toLowerCase()),
                 );
+                const preExistingRemoteUrls = new Set(
+                  registry.list().filter((c) => c.kind === "remote").map((c) => c.serverUrl),
+                );
                 const batchAddedNames = new Set<string>();
+                const batchAddedRemoteUrls = new Set<string>();
                 for (const item of resolved) {
                   if (!item.ok) continue;
                   const lowerName = item.request.displayName.trim().toLowerCase();
@@ -256,10 +260,13 @@ describe("agent-mcp-import properties", () => {
                       },
                     });
                   } else {
-                    registry.create({
+                    const created = registry.create({
                       displayName: item.request.displayName,
                       serverUrl: item.request.serverUrl!,
                     });
+                    expect(preExistingRemoteUrls.has(created.serverUrl)).toBe(false);
+                    expect(batchAddedRemoteUrls.has(created.serverUrl)).toBe(false);
+                    batchAddedRemoteUrls.add(created.serverUrl);
                   }
                 }
 
@@ -287,10 +294,12 @@ describe("agent-mcp-import properties", () => {
                 });
               }
 
-              // Registry invariant: unique remote URLs at all times.
+              // Registry invariant: unique (serverUrl, normalized displayName) pairs at all times.
               const userConnections = registry.list().filter((c) => c.kind === "remote" || c.kind === "stdio");
-              const urls = userConnections.filter((c) => c.kind === "remote").map((c) => c.serverUrl);
-              expect(new Set(urls).size).toBe(urls.length);
+              const remoteKeys = userConnections
+                .filter((c) => c.kind === "remote")
+                .map((c) => `${c.serverUrl}\u0000${c.displayName.trim().replace(/\s+/g, " ").toLowerCase()}`);
+              expect(new Set(remoteKeys).size).toBe(remoteKeys.length);
             }
 
             // External CLI config files must remain byte-for-byte untouched.

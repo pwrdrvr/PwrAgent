@@ -1,0 +1,1115 @@
+/**
+ * Reusable browser-side geometric and interaction invariant checks for
+ * PwrAgent renderer surfaces.
+ *
+ * Each check returns structured `InvariantViolation` records naming the
+ * violated law, surface, element selector, measured geometry, and expected
+ * constraint so failures diagnose the root cause directly without needing
+ * pixel-diff archaeology.
+ */
+
+export type RectSnapshot = {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+  width: number;
+  height: number;
+};
+
+export type InvariantViolation = {
+  invariant:
+    | "no-horizontal-overflow"
+    | "control-clipped"
+    | "interactive-hit-test"
+    | "hidden-control-pointer"
+    | "sticky-non-occlusion"
+    | "scroll-anchor-stability"
+    | "layout-box-preserved"
+    | "focus-ring-containment"
+    | "popover-viewport-bounds"
+    | "pane-content-inset"
+    | "stacked-section-gap"
+    | "inline-icon-gap";
+  surface: string;
+  target: string;
+  detail: string;
+  measured?: Record<string, number | string | boolean | null>;
+};
+
+export type ScrollAnchorSnapshot = {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  distanceFromBottom: number;
+  anchorKey: string | null;
+  anchorViewportTop: number | null;
+  preferredAnchorKey: string | null;
+  preferredAnchorViewportTop: number | null;
+};
+
+const INTERACTIVE_SELECTOR = [
+  "button",
+  "a[href]",
+  "input:not([type=\"hidden\"])",
+  "select",
+  "textarea",
+  "summary",
+  "[role=\"button\"]",
+  "[role=\"link\"]",
+  "[role=\"checkbox\"]",
+  "[role=\"radio\"]",
+  "[role=\"combobox\"]",
+  "[role=\"switch\"]",
+  "[role=\"slider\"]",
+  "[role=\"tab\"]",
+  "[role=\"menuitem\"]",
+  "[role=\"menuitemcheckbox\"]",
+  "[role=\"menuitemradio\"]",
+  "[role=\"option\"]",
+].join(", ");
+
+export function describeElement(node: Element | null): string {
+  if (!node) return "<null>";
+  const tag = node.tagName.toLowerCase();
+  const testId = node.getAttribute("data-testid");
+  const ariaLabel = node.getAttribute("aria-label");
+  const classes = [...node.classList].slice(0, 3).map((name) => `.${name}`).join("");
+  const label = testId
+    ? `[data-testid="${testId}"]`
+    : ariaLabel
+      ? `[aria-label="${ariaLabel.slice(0, 40)}"]`
+      : "";
+  return `${tag}${classes}${label}`;
+}
+
+export function rectSnapshot(rect: DOMRect): RectSnapshot {
+  return {
+    top: Number(rect.top.toFixed(2)),
+    right: Number(rect.right.toFixed(2)),
+    bottom: Number(rect.bottom.toFixed(2)),
+    left: Number(rect.left.toFixed(2)),
+    width: Number(rect.width.toFixed(2)),
+    height: Number(rect.height.toFixed(2)),
+  };
+}
+
+function isElementVisible(element: Element): boolean {
+  if (typeof element.checkVisibility === "function") {
+    return element.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  }
+  const style = getComputedStyle(element);
+  return style.display !== "none"
+    && style.visibility !== "hidden"
+    && Number.parseFloat(style.opacity) > 0;
+}
+
+function clipsHorizontally(element: Element): boolean {
+  return getComputedStyle(element).overflowX !== "visible";
+}
+
+function clippingHorizontalEdges(element: Element): { left: number; right: number } {
+  const rect = element.getBoundingClientRect();
+  const left = rect.left + element.clientLeft;
+  return { left, right: left + element.clientWidth };
+}
+
+function horizontalOverflowPx(
+  box: { left: number; right: number },
+  bounds: { left: number; right: number },
+): number {
+  return Math.max(bounds.left - box.left, box.right - bounds.right);
+}
+
+/**
+ * Law 1 — Zero unintended horizontal overflow & zero clipped controls.
+ *
+ * Checks that vertical scroll lanes inside `root` do not develop unintended
+ * horizontal overflow (`scrollWidth > clientWidth + tolerance`) and that every
+ * visible interactive control fits inside its surface and horizontally-clipping
+ * ancestors (catches #5139 narrow-column blowouts and clipped rail controls).
+ */
+export function checkNoHorizontalOverflow(
+  root: Element,
+  options: {
+    surface: string;
+    tolerancePx?: number;
+    allowHorizontalScrollSelector?: string;
+    ignoreControlSelector?: string;
+  },
+): { violations: InvariantViolation[]; checkedLanes: number; checkedControls: number } {
+  const tolerance = options.tolerancePx ?? 1.5;
+  const violations: InvariantViolation[] = [];
+  let checkedLanes = 0;
+  let checkedControls = 0;
+
+  for (const element of [root, ...root.querySelectorAll("*")]) {
+    if (options.allowHorizontalScrollSelector && element.matches(options.allowHorizontalScrollSelector)) {
+      continue;
+    }
+    const { overflowX, overflowY } = getComputedStyle(element);
+    const isVerticalLane = overflowX !== "visible" && (overflowY === "auto" || overflowY === "scroll");
+    const isAutoHorizontal = overflowX === "auto" || overflowX === "scroll";
+    if (!isVerticalLane && !isAutoHorizontal) continue;
+    // Skip elements whose own text is intentionally ellipsized in a single line.
+    if (getComputedStyle(element).textOverflow === "ellipsis" && overflowX === "hidden") continue;
+    checkedLanes += 1;
+    const overflow = element.scrollWidth - element.clientWidth;
+    if (overflow > tolerance) {
+      violations.push({
+        invariant: "no-horizontal-overflow",
+        surface: options.surface,
+        target: describeElement(element),
+        detail: `Horizontal overflow of ${overflow.toFixed(1)}px (scrollWidth=${element.scrollWidth}, clientWidth=${element.clientWidth})`,
+        measured: {
+          scrollWidth: element.scrollWidth,
+          clientWidth: element.clientWidth,
+          overflowPx: Number(overflow.toFixed(1)),
+        },
+      });
+    }
+  }
+
+  const surfaceBounds = clippingHorizontalEdges(root);
+  for (const control of root.querySelectorAll(INTERACTIVE_SELECTOR)) {
+    if (options.ignoreControlSelector && control.matches(options.ignoreControlSelector)) continue;
+    if (!isElementVisible(control)) continue;
+    const box = control.getBoundingClientRect();
+    if (box.width < 1 || box.height < 1) continue;
+    checkedControls += 1;
+
+    // Walk ancestors first so controls inside an intentionally horizontally-scrollable
+    // container (e.g., `.thread-markdown__table-wrap`, `pre`) are exempt from outer
+    // `surfaceBounds` clipping while still checking inner clipping ancestors.
+    let exemptScrollAncestor: Element | null = null;
+    if (options.allowHorizontalScrollSelector) {
+      for (let parent = control.parentElement; parent && parent !== root.parentElement; parent = parent.parentElement) {
+        if (parent.matches(options.allowHorizontalScrollSelector)) {
+          exemptScrollAncestor = parent;
+          break;
+        }
+      }
+    }
+
+    if (!exemptScrollAncestor) {
+      const surfaceEscape = horizontalOverflowPx(box, surfaceBounds);
+      if (surfaceEscape > tolerance) {
+        violations.push({
+          invariant: "control-clipped",
+          surface: options.surface,
+          target: describeElement(control),
+          detail: `Control escapes ${options.surface} horizontal bounds by ${surfaceEscape.toFixed(1)}px`,
+          measured: {
+            controlLeft: Number(box.left.toFixed(1)),
+            controlRight: Number(box.right.toFixed(1)),
+            surfaceLeft: Number(surfaceBounds.left.toFixed(1)),
+            surfaceRight: Number(surfaceBounds.right.toFixed(1)),
+            escapePx: Number(surfaceEscape.toFixed(1)),
+          },
+        });
+        continue;
+      }
+    }
+
+    const stopAt = exemptScrollAncestor ?? root.parentElement;
+    for (let parent = control.parentElement; parent && parent !== stopAt; parent = parent.parentElement) {
+      if (!clipsHorizontally(parent)) continue;
+      const clipEscape = horizontalOverflowPx(box, clippingHorizontalEdges(parent));
+      if (clipEscape > tolerance) {
+        violations.push({
+          invariant: "control-clipped",
+          surface: options.surface,
+          target: describeElement(control),
+          detail: `Control clipped by ancestor ${describeElement(parent)} by ${clipEscape.toFixed(1)}px`,
+          measured: {
+            ancestor: describeElement(parent),
+            clipEscapePx: Number(clipEscape.toFixed(1)),
+          },
+        });
+        break;
+      }
+    }
+  }
+
+  return { violations, checkedLanes, checkedControls };
+}
+
+/**
+ * Law 2 — Unobscured interactive controls (`elementFromPoint` hit-testing).
+ *
+ * Every visible, enabled control matching `selector` inside the visible
+ * viewport/clip rect must actually receive pointer hits at its center (and
+ * optional inset corner probes). Catches sticky `::before` overlaps (#5166),
+ * z-index inversions (#5117), and popover collisions.
+ */
+export function checkInteractiveHitTests(
+  root: Element,
+  options: {
+    surface: string;
+    selector?: string;
+    clipElement?: Element | null;
+    probeCorners?: boolean;
+    ignoreSelector?: string;
+    /**
+     * Optional selector for full-row background overlay buttons (such as
+     * `.thread-row__open`, `position: absolute; z-index: 0`) that deliberately
+     * share their bounding box with sibling interactive controls (`z-index: 1`)
+     * inside the same card container. When the center probe lands on a sibling
+     * interactive control inside the same parent card, fallback probes verify
+     * the overlay still has an unobscured hit region and no foreign occlusion.
+     */
+    overlayControlSelector?: string;
+    /**
+     * Optional selector for `position: sticky` chrome bands inside a vertical
+     * scroll container (e.g. `.directory-row__header, .directory-row__thread-divider`).
+     * Non-sticky controls scrolled under a sticky band in the same scrollport
+     * are legitimately covered by that band; the sticky bands themselves are
+     * still hit-tested so any occlusion of sticky chrome is caught.
+     */
+    stickyBandSelector?: string;
+  },
+): { violations: InvariantViolation[]; checked: number } {
+  const violations: InvariantViolation[] = [];
+  const controls = [...root.querySelectorAll<HTMLElement>(options.selector ?? INTERACTIVE_SELECTOR)];
+  const clipRect = options.clipElement?.getBoundingClientRect();
+  let checked = 0;
+
+  for (const control of controls) {
+    if (options.ignoreSelector && control.matches(options.ignoreSelector)) continue;
+    if (!isElementVisible(control)) continue;
+    if (control.matches(":disabled") || control.getAttribute("aria-disabled") === "true") continue;
+    if (getComputedStyle(control).pointerEvents === "none") continue;
+
+    const rect = control.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+
+    let minX = Math.max(0, clipRect ? clipRect.left : 0);
+    let maxX = Math.min(window.innerWidth, clipRect ? clipRect.right : window.innerWidth);
+    let minY = Math.max(0, clipRect ? clipRect.top : 0);
+    let maxY = Math.min(window.innerHeight, clipRect ? clipRect.bottom : window.innerHeight);
+
+    // Intersect with any scrollable ancestor's visible scrollport so items
+    // scrolled off-screen inside a nested pane (e.g. a stacked queue rail
+    // above a detail drawer) are not mistakenly probed over the sibling pane.
+    // Stop at any `position: fixed` ancestor because fixed layers escape outer
+    // scrolling ancestors.
+    const computedStyle = getComputedStyle(control);
+    let scrollAncestor: Element | null = null;
+    if (computedStyle.position !== "fixed") {
+      for (let anc = control.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+        const ancStyle = getComputedStyle(anc);
+        const clipsScrollX = ancStyle.overflowX === "auto" || ancStyle.overflowX === "scroll";
+        const clipsScrollY = ancStyle.overflowY === "auto" || ancStyle.overflowY === "scroll";
+        if (clipsScrollX || clipsScrollY) {
+          if (!scrollAncestor && clipsScrollY) scrollAncestor = anc;
+          const ancRect = anc.getBoundingClientRect();
+          if (clipsScrollX) {
+            const innerLeft = ancRect.left + anc.clientLeft;
+            minX = Math.max(minX, innerLeft);
+            maxX = Math.min(maxX, innerLeft + anc.clientWidth);
+          }
+          if (clipsScrollY) {
+            const innerTop = ancRect.top + anc.clientTop;
+            minY = Math.max(minY, innerTop);
+            maxY = Math.min(maxY, innerTop + anc.clientHeight);
+          }
+        }
+        if (ancStyle.position === "fixed") {
+          break;
+        }
+      }
+    }
+
+    // Only hit-test controls that are scrolled into the visible clip region.
+    if (rect.right <= minX + 1 || rect.left >= maxX - 1 || rect.bottom <= minY + 1 || rect.top >= maxY - 1) {
+      continue;
+    }
+
+    const cx = Math.min(Math.max(rect.left + rect.width / 2, minX + 1), maxX - 1);
+    const cy = Math.min(Math.max(rect.top + rect.height / 2, minY + 1), maxY - 1);
+    const parentStyle = control.parentElement ? getComputedStyle(control.parentElement) : null;
+    const parentClips = parentStyle !== null
+      && (parentStyle.overflowX === "hidden" || parentStyle.overflowX === "clip"
+        || parentStyle.overflowY === "hidden" || parentStyle.overflowY === "clip");
+    const cornerRadius = Math.min(
+      Math.max(
+        Number.parseFloat(computedStyle.borderTopLeftRadius) || 0,
+        Number.parseFloat(computedStyle.borderBottomRightRadius) || 0,
+        parentClips ? (Number.parseFloat(parentStyle.borderTopLeftRadius) || 0) : 0,
+        parentClips ? (Number.parseFloat(parentStyle.borderBottomRightRadius) || 0) : 0,
+      ),
+      rect.width / 2,
+      rect.height / 2,
+    );
+    // Enter the painted interior past a rounded corner's 45° arc (r * (1 - 1/sqrt(2)) ≈ 0.293r).
+    const radiusInset = Math.ceil(cornerRadius * 0.35) + 1;
+    const insetX = Math.min(Math.max(3, radiusInset), rect.width / 3);
+    const insetY = Math.min(Math.max(3, radiusInset), rect.height / 3);
+    const probes: Array<{ label: string; x: number; y: number }> = [{ label: "center", x: cx, y: cy }];
+    if (options.probeCorners && rect.width >= 10 && rect.height >= 10) {
+      probes.push(
+        { label: "top-left", x: rect.left + insetX, y: rect.top + insetY },
+        { label: "bottom-right", x: rect.right - insetX, y: rect.bottom - insetY },
+      );
+    }
+
+    const isOwnControlHit = (hit: Element | null): boolean =>
+      hit !== null && (
+        control.contains(hit)
+        || (hit instanceof HTMLLabelElement && hit.control === control)
+      );
+
+    const isOverlayControl = Boolean(options.overlayControlSelector && control.matches(options.overlayControlSelector));
+    const cardContainer = isOverlayControl ? control.parentElement : null;
+    const isSiblingInteractiveHit = (hit: Element | null): boolean => {
+      if (!hit || !cardContainer) return false;
+      const interactive = hit.closest(INTERACTIVE_SELECTOR);
+      return interactive !== null
+        && interactive !== control
+        && cardContainer.contains(interactive)
+        && !interactive.contains(control);
+    };
+
+    const isStickyBandControl = Boolean(
+      options.stickyBandSelector && control.closest(options.stickyBandSelector),
+    );
+    const isScrolledBehindStickyBand = (hit: Element | null): boolean => {
+      if (!hit || !options.stickyBandSelector || isStickyBandControl || !scrollAncestor) return false;
+      const band = hit.closest(options.stickyBandSelector);
+      if (!band || !scrollAncestor.contains(band)) return false;
+      return getComputedStyle(band).position === "sticky";
+    };
+
+    checked += 1;
+    for (const probe of probes) {
+      if (probe.x < minX + 0.5 || probe.x >= maxX - 0.5 || probe.y < minY + 0.5 || probe.y >= maxY - 0.5) continue;
+      const hit = document.elementFromPoint(probe.x, probe.y);
+      // `control.contains(hit)` is reflexive (`hit === control` is true) and
+      // accepts child icons/labels inside `control`, while rejecting ancestor
+      // wrappers or overlays that occlude `control`.
+      if (isOwnControlHit(hit) || isScrolledBehindStickyBand(hit)) continue;
+
+      if (isOverlayControl && probe.label === "center" && isSiblingInteractiveHit(hit)) {
+        const visLeft = Math.max(rect.left + 2, minX + 1);
+        const visRight = Math.min(rect.right - 2, maxX - 1);
+        const visWidth = visRight - visLeft;
+        let foundOwnHit = false;
+        let foreignHit: { x: number; y: number; hit: Element | null } | null = null;
+        if (visWidth > 4) {
+          for (const frac of [0.3, 0.22, 0.4, 0.65]) {
+            const fx = visLeft + visWidth * frac;
+            const fallbackHit = document.elementFromPoint(fx, cy);
+            if (isOwnControlHit(fallbackHit)) {
+              foundOwnHit = true;
+              break;
+            }
+            if (!fallbackHit || !cardContainer?.contains(fallbackHit)) {
+              foreignHit = { x: fx, y: cy, hit: fallbackHit };
+              break;
+            }
+          }
+        }
+        if (foundOwnHit) continue;
+        if (foreignHit) {
+          violations.push({
+            invariant: "interactive-hit-test",
+            surface: options.surface,
+            target: describeElement(control),
+            detail: `Overlay fallback probe at (${Math.round(foreignHit.x)},${Math.round(foreignHit.y)}) hit foreign element ${describeElement(foreignHit.hit)} instead of ${describeElement(control)}`,
+            measured: {
+              probe: "overlay-fallback",
+              x: Math.round(foreignHit.x),
+              y: Math.round(foreignHit.y),
+              hitElement: describeElement(foreignHit.hit),
+            },
+          });
+          break;
+        }
+      }
+
+      violations.push({
+        invariant: "interactive-hit-test",
+        surface: options.surface,
+        target: describeElement(control),
+        detail: `Probe (${probe.label} at ${Math.round(probe.x)},${Math.round(probe.y)}) hit ${describeElement(hit)} instead of ${describeElement(control)}`,
+        measured: {
+          probe: probe.label,
+          x: Math.round(probe.x),
+          y: Math.round(probe.y),
+          hitElement: describeElement(hit),
+        },
+      });
+      break;
+    }
+  }
+
+  return { violations, checked };
+}
+
+/**
+ * Law 3 — Hidden hover-reveal controls never pin/float over content to steal pointer hits.
+ *
+ * Opacity-0 action rows (e.g., `.transcript-message__answer-actions` when not
+ * hovered) must either disable pointer-events or stay static in normal flow
+ * rather than pinning (`sticky`/`fixed`/`absolute`) over prose (#5140).
+ */
+export function checkHiddenControlsTakeNoPointer(
+  root: Element,
+  options: {
+    surface: string;
+    selector: string;
+  },
+): { violations: InvariantViolation[]; checked: number } {
+  const violations: InvariantViolation[] = [];
+  let checked = 0;
+
+  for (const el of root.querySelectorAll<HTMLElement>(options.selector)) {
+    const style = getComputedStyle(el);
+    if (Number.parseFloat(style.opacity) > 0.01) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    if (rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth) {
+      continue;
+    }
+    checked += 1;
+    const isOverlayPosition = style.position === "sticky"
+      || style.position === "fixed"
+      || style.position === "absolute";
+    if (!isOverlayPosition) continue;
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (hit && el.contains(hit)) {
+      violations.push({
+        invariant: "hidden-control-pointer",
+        surface: options.surface,
+        target: describeElement(el),
+        detail: `Opacity-0 ${style.position} control intercepted pointer hit at (${Math.round(rect.left + rect.width / 2)},${Math.round(rect.top + rect.height / 2)}) with pointer-events=${style.pointerEvents}`,
+        measured: {
+          opacity: style.opacity,
+          position: style.position,
+          pointerEvents: style.pointerEvents,
+          hitElement: describeElement(hit),
+        },
+      });
+    }
+  }
+
+  return { violations, checked };
+}
+
+/**
+ * Law 4 — Sticky header/divider non-occlusion and stacking hierarchy.
+ *
+ * Verifies that:
+ * 1. Every stuck header inside `scroller` wins `elementFromPoint` over rows
+ *    scrolling underneath it (no z-index bleed-through).
+ * 2. Designated floating chrome controls (e.g. jump-to-latest button, #5117)
+ *    win `elementFromPoint` even when overlapping a sticky header.
+ */
+export function checkStickyNonOcclusion(
+  scroller: Element,
+  options: {
+    surface: string;
+    stickySelector: string;
+    floatingChromeSelector?: string;
+  },
+): { violations: InvariantViolation[]; checkedSticky: number; checkedChrome: number } {
+  const violations: InvariantViolation[] = [];
+  const clip = scroller.getBoundingClientRect();
+  let checkedSticky = 0;
+  let checkedChrome = 0;
+
+  const floatingChrome = options.floatingChromeSelector
+    ? [...document.querySelectorAll<HTMLElement>(options.floatingChromeSelector)]
+      .filter((node) => isElementVisible(node))
+    : [];
+
+  for (const chrome of floatingChrome) {
+    const rect = chrome.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    checkedChrome += 1;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const hit = document.elementFromPoint(cx, cy);
+    if (!hit || !chrome.contains(hit)) {
+      violations.push({
+        invariant: "sticky-non-occlusion",
+        surface: options.surface,
+        target: describeElement(chrome),
+        detail: `Floating chrome occluded by ${describeElement(hit)} at (${Math.round(cx)},${Math.round(cy)})`,
+        measured: {
+          hitElement: describeElement(hit),
+          chromeZIndex: getComputedStyle(chrome).zIndex,
+        },
+      });
+    }
+  }
+
+  for (const sticky of scroller.querySelectorAll<HTMLElement>(options.stickySelector)) {
+    if (!isElementVisible(sticky)) continue;
+    const band = sticky.getBoundingClientRect();
+    if (band.height < 2 || band.bottom <= clip.top + 1 || band.top >= clip.bottom - 1) continue;
+    checkedSticky += 1;
+    const y = Math.min(Math.max(band.top + band.height / 2, clip.top + 2), clip.bottom - 2);
+    const x = band.left + Math.min(24, band.width / 2);
+    // Ignore probe points intentionally covered by higher-priority floating chrome.
+    const coveredByChrome = floatingChrome.some((chrome) => {
+      const r = chrome.getBoundingClientRect();
+      return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    });
+    if (coveredByChrome) continue;
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !sticky.contains(hit)) {
+      violations.push({
+        invariant: "sticky-non-occlusion",
+        surface: options.surface,
+        target: describeElement(sticky),
+        detail: `Sticky band hit ${describeElement(hit)} instead of itself at (${Math.round(x)},${Math.round(y)})`,
+        measured: {
+          hitElement: describeElement(hit),
+          bandTop: Number(band.top.toFixed(1)),
+          clipTop: Number(clip.top.toFixed(1)),
+        },
+      });
+    }
+  }
+
+  return { violations, checkedSticky, checkedChrome };
+}
+
+/**
+ * Law 5 — Scroll-anchor stability when scrolled up during live appends (#5115).
+ */
+export function captureScrollAnchor(
+  scroller: HTMLElement,
+  itemSelector: string,
+  keyAttribute: string,
+  preferredKey?: string | null,
+): ScrollAnchorSnapshot {
+  const scrollerRect = scroller.getBoundingClientRect();
+  let anchorKey: string | null = null;
+  let anchorViewportTop: number | null = null;
+  let preferredAnchorViewportTop: number | null = null;
+
+  for (const item of scroller.querySelectorAll<HTMLElement>(itemSelector)) {
+    const rect = item.getBoundingClientRect();
+    const key = item.getAttribute(keyAttribute);
+    if (preferredKey && key === preferredKey) {
+      preferredAnchorViewportTop = Number((rect.top - scrollerRect.top).toFixed(2));
+    }
+    if (anchorKey === null && rect.bottom > scrollerRect.top + 4 && rect.top < scrollerRect.bottom - 4) {
+      anchorKey = key;
+      anchorViewportTop = Number((rect.top - scrollerRect.top).toFixed(2));
+    }
+  }
+
+  return {
+    scrollTop: scroller.scrollTop,
+    scrollHeight: scroller.scrollHeight,
+    clientHeight: scroller.clientHeight,
+    distanceFromBottom: Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop),
+    anchorKey,
+    anchorViewportTop,
+    preferredAnchorKey: preferredKey ?? null,
+    preferredAnchorViewportTop,
+  };
+}
+
+export function checkScrollAnchorStability(
+  before: ScrollAnchorSnapshot,
+  after: ScrollAnchorSnapshot,
+  options: {
+    surface: string;
+    tolerancePx?: number;
+  },
+): InvariantViolation[] {
+  const tolerance = options.tolerancePx ?? 1.5;
+  const violations: InvariantViolation[] = [];
+  const scrollDelta = Math.abs(after.scrollTop - before.scrollTop);
+  if (scrollDelta > tolerance) {
+    violations.push({
+      invariant: "scroll-anchor-stability",
+      surface: options.surface,
+      target: "scroller.scrollTop",
+      detail: `Scrolled-up viewport jumped by ${scrollDelta.toFixed(1)}px (before=${before.scrollTop}, after=${after.scrollTop})`,
+      measured: {
+        beforeScrollTop: before.scrollTop,
+        afterScrollTop: after.scrollTop,
+        deltaPx: Number(scrollDelta.toFixed(1)),
+      },
+    });
+  }
+  if (before.anchorKey !== null) {
+    if (after.anchorKey !== before.anchorKey) {
+      const shiftedPx = before.anchorViewportTop !== null && after.preferredAnchorViewportTop !== null
+        ? Number(Math.abs(after.preferredAnchorViewportTop - before.anchorViewportTop).toFixed(1))
+        : null;
+      violations.push({
+        invariant: "scroll-anchor-stability",
+        surface: options.surface,
+        target: before.anchorKey,
+        detail: shiftedPx !== null
+          ? `Anchored row "${before.anchorKey}" shifted by ${shiftedPx}px and was replaced at the top of the viewport by "${after.anchorKey ?? "<none>"}"`
+          : `Anchored row "${before.anchorKey}" disappeared from the viewport and was replaced by "${after.anchorKey ?? "<none>"}"`,
+        measured: {
+          beforeAnchorKey: before.anchorKey,
+          afterAnchorKey: after.anchorKey,
+          beforeTop: before.anchorViewportTop,
+          afterPreferredTop: after.preferredAnchorViewportTop,
+          deltaPx: shiftedPx,
+        },
+      });
+    } else if (before.anchorViewportTop !== null && after.anchorViewportTop !== null) {
+      const anchorDelta = Math.abs(after.anchorViewportTop - before.anchorViewportTop);
+      if (anchorDelta > tolerance) {
+        violations.push({
+          invariant: "scroll-anchor-stability",
+          surface: options.surface,
+          target: before.anchorKey,
+          detail: `Anchored row "${before.anchorKey}" shifted by ${anchorDelta.toFixed(1)}px during live append`,
+          measured: {
+            beforeTop: before.anchorViewportTop,
+            afterTop: after.anchorViewportTop,
+            deltaPx: Number(anchorDelta.toFixed(1)),
+          },
+        });
+      }
+    }
+  }
+  return violations;
+}
+
+/**
+ * Law 6 — Critical layout boxes remain non-collapsed through state transitions (#5182).
+ */
+export function checkLayoutBoxPreserved(
+  checks: Array<{
+    surface: string;
+    selector: string;
+    minWidth: number;
+    minHeight: number;
+  }>,
+): InvariantViolation[] {
+  const violations: InvariantViolation[] = [];
+  for (const spec of checks) {
+    const el = document.querySelector<HTMLElement>(spec.selector);
+    if (!el) {
+      violations.push({
+        invariant: "layout-box-preserved",
+        surface: spec.surface,
+        target: spec.selector,
+        detail: `Required layout region "${spec.selector}" is missing from the DOM`,
+      });
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    const visible = isElementVisible(el);
+    if (!visible || rect.width < spec.minWidth || rect.height < spec.minHeight) {
+      violations.push({
+        invariant: "layout-box-preserved",
+        surface: spec.surface,
+        target: spec.selector,
+        detail: `Box collapsed or hidden (visible=${visible}, ${rect.width.toFixed(1)}x${rect.height.toFixed(1)}px, min=${spec.minWidth}x${spec.minHeight}px)`,
+        measured: {
+          visible,
+          width: Number(rect.width.toFixed(1)),
+          height: Number(rect.height.toFixed(1)),
+          minWidth: spec.minWidth,
+          minHeight: spec.minHeight,
+        },
+      });
+    }
+  }
+  return violations;
+}
+
+/**
+ * Law 7 — Focus-ring containment & non-clipping (#5166).
+ *
+ * Requires genuine keyboard `:focus-visible` modality (caller should trigger
+ * keyboard focus via Playwright `page.keyboard` before calling) so CSS
+ * `:focus-visible` outlines actually paint and cannot silently collapse to 0.
+ */
+export function checkFocusRingContainment(
+  element: HTMLElement,
+  clipRoot: Element,
+  options: {
+    surface: string;
+    nextSiblingBarrier?: Element | null;
+    tolerancePx?: number;
+    alreadyFocused?: boolean;
+    requireFocusVisible?: boolean;
+    requireOutline?: boolean;
+  },
+): InvariantViolation[] {
+  const tolerance = options.tolerancePx ?? 1;
+  const requireFocusVisible = options.requireFocusVisible ?? true;
+  const requireOutline = options.requireOutline ?? true;
+  const violations: InvariantViolation[] = [];
+
+  if (!options.alreadyFocused) {
+    element.focus({ preventScroll: true });
+  }
+  try {
+    if (requireFocusVisible && !element.matches(":focus-visible")) {
+      violations.push({
+        invariant: "focus-ring-containment",
+        surface: options.surface,
+        target: describeElement(element),
+        detail: "Element did not match :focus-visible; enter keyboard focus modality before measuring focus-ring containment",
+        measured: {
+          isActiveElement: document.activeElement === element,
+          matchesFocusVisible: false,
+        },
+      });
+      return violations;
+    }
+
+    const style = getComputedStyle(element);
+    if (requireOutline && style.outlineStyle === "none") {
+      violations.push({
+        invariant: "focus-ring-containment",
+        surface: options.surface,
+        target: describeElement(element),
+        detail: "Element has outline-style: none while :focus-visible; no focus ring is painted",
+        measured: {
+          outlineStyle: style.outlineStyle,
+          outlineWidth: style.outlineWidth,
+          outlineOffset: style.outlineOffset,
+        },
+      });
+      return violations;
+    }
+
+    const outlineWidth = style.outlineStyle === "none" ? 0 : Number.parseFloat(style.outlineWidth) || 0;
+    const outlineOffset = style.outlineStyle === "none" ? 0 : Number.parseFloat(style.outlineOffset) || 0;
+    const ringOutset = Math.max(0, outlineWidth + outlineOffset);
+
+    const rect = element.getBoundingClientRect();
+    const clip = clipRoot.getBoundingClientRect();
+    const ringTop = rect.top - ringOutset;
+    const ringBottom = rect.bottom + ringOutset;
+    const ringLeft = rect.left - ringOutset;
+    const ringRight = rect.right + ringOutset;
+
+    if (
+      ringTop < clip.top - tolerance
+      || ringBottom > clip.bottom + tolerance
+      || ringLeft < clip.left - tolerance
+      || ringRight > clip.right + tolerance
+    ) {
+      violations.push({
+        invariant: "focus-ring-containment",
+        surface: options.surface,
+        target: describeElement(element),
+        detail: `Focus ring [${ringLeft.toFixed(1)}, ${ringTop.toFixed(1)}, ${ringRight.toFixed(1)}, ${ringBottom.toFixed(1)}] escapes clip [${clip.left.toFixed(1)}, ${clip.top.toFixed(1)}, ${clip.right.toFixed(1)}, ${clip.bottom.toFixed(1)}]`,
+        measured: { ringOutset, outlineWidth, outlineOffset },
+      });
+    }
+
+    if (options.nextSiblingBarrier) {
+      const barrierRect = options.nextSiblingBarrier.getBoundingClientRect();
+      if (ringBottom > barrierRect.top + tolerance) {
+        violations.push({
+          invariant: "focus-ring-containment",
+          surface: options.surface,
+          target: describeElement(element),
+          detail: `Focus ring bottom (${ringBottom.toFixed(1)}px) extends into adjacent barrier ${describeElement(options.nextSiblingBarrier)} (top=${barrierRect.top.toFixed(1)}px)`,
+          measured: {
+            ringBottom: Number(ringBottom.toFixed(1)),
+            barrierTop: Number(barrierRect.top.toFixed(1)),
+            ringOutset,
+            outlineWidth,
+            outlineOffset,
+          },
+        });
+      }
+    }
+  } finally {
+    if (!options.alreadyFocused) {
+      element.blur();
+    }
+  }
+  return violations;
+}
+
+/**
+ * Law 8 — Popover stays within viewport bounds (and optionally keeps stable box).
+ */
+export function checkPopoverViewportBounds(
+  popover: HTMLElement,
+  options: {
+    surface: string;
+    expectedBox?: RectSnapshot;
+    tolerancePx?: number;
+  },
+): InvariantViolation[] {
+  const tolerance = options.tolerancePx ?? 1.5;
+  const violations: InvariantViolation[] = [];
+  const rect = popover.getBoundingClientRect();
+
+  if (
+    rect.left < -tolerance
+    || rect.top < -tolerance
+    || rect.right > window.innerWidth + tolerance
+    || rect.bottom > window.innerHeight + tolerance
+  ) {
+    violations.push({
+      invariant: "popover-viewport-bounds",
+      surface: options.surface,
+      target: describeElement(popover),
+      detail: `Popover [${rect.left.toFixed(1)}, ${rect.top.toFixed(1)}, ${rect.right.toFixed(1)}, ${rect.bottom.toFixed(1)}] escapes viewport ${window.innerWidth}x${window.innerHeight}`,
+      measured: {
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        left: Number(rect.left.toFixed(1)),
+        top: Number(rect.top.toFixed(1)),
+        right: Number(rect.right.toFixed(1)),
+        bottom: Number(rect.bottom.toFixed(1)),
+      },
+    });
+  }
+
+  if (options.expectedBox) {
+    const dx = Math.abs(rect.left - options.expectedBox.left);
+    const dy = Math.abs(rect.top - options.expectedBox.top);
+    const dw = Math.abs(rect.width - options.expectedBox.width);
+    const dh = Math.abs(rect.height - options.expectedBox.height);
+    if (Math.max(dx, dy, dw, dh) > tolerance) {
+      violations.push({
+        invariant: "popover-viewport-bounds",
+        surface: options.surface,
+        target: describeElement(popover),
+        detail: `Popover box shifted/resized while filtering (dx=${dx.toFixed(1)}, dy=${dy.toFixed(1)}, dw=${dw.toFixed(1)}, dh=${dh.toFixed(1)})`,
+        measured: { dx, dy, dw, dh },
+      });
+    }
+  }
+
+  return violations;
+}
+
+function clipToHorizontalAncestors(
+  element: Element,
+  stopAt: Element,
+  box: { left: number; right: number },
+): { left: number; right: number } {
+  let left = box.left;
+  let right = box.right;
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    if (clipsHorizontally(node)) {
+      const edges = clippingHorizontalEdges(node);
+      left = Math.max(left, edges.left);
+      right = Math.min(right, edges.right);
+    }
+    if (node === stopAt) break;
+  }
+  return { left, right };
+}
+
+function hasVisibleBorder(style: CSSStyleDeclaration): boolean {
+  return (["Top", "Right", "Bottom", "Left"] as const).some((side) => {
+    const width = Number.parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`));
+    const lineStyle = style.getPropertyValue(`border-${side.toLowerCase()}-style`);
+    const color = style.getPropertyValue(`border-${side.toLowerCase()}-color`);
+    return width > 0
+      && lineStyle !== "none"
+      && lineStyle !== "hidden"
+      && color !== "transparent"
+      // Zero alpha in legacy (`, 0)`) or modern (`/ 0)`) color syntax.
+      && !/(?:,|\/)\s*0\)$/.test(color);
+  });
+}
+
+/**
+ * Law 9 — Detail panes keep their content off the pane edges.
+ *
+ * A detail pane (a Factory drawer, a split-view detail column) sits against a
+ * split divider on one side and the window edge on the other. Every visible
+ * glyph and every bordered box inside it must keep at least `minInset` from
+ * the pane's inner left and right edges; only the pane's own full-bleed bands
+ * (`fullBleedSelector`, such as a header strip or the scroller that owns the
+ * padding) may touch them. The closest content must also sit no farther than
+ * `maxInset` from the left edge, which catches a second wrapper padding the
+ * pane again. Measures text through `Range` rects, clipped by horizontally
+ * clipping ancestors, so ellipsized text is judged by what paints.
+ */
+export function checkPaneContentInsets(
+  pane: Element,
+  options: {
+    surface: string;
+    minInset: number;
+    maxInset?: number;
+    minTopInset?: number;
+    fullBleedSelector?: string;
+    tolerancePx?: number;
+  },
+): {
+  violations: InvariantViolation[];
+  checkedBoxes: number;
+  minLeftInset: number;
+  minRightInset: number;
+  minTopInset: number;
+} {
+  const tolerance = options.tolerancePx ?? 0.5;
+  const paneRect = pane.getBoundingClientRect();
+  const innerLeft = paneRect.left + pane.clientLeft;
+  const innerRight = paneRect.right - Number.parseFloat(getComputedStyle(pane).borderRightWidth || "0");
+  const innerTop = paneRect.top + pane.clientTop;
+  const violations: InvariantViolation[] = [];
+  const offenders = new Map<string, { left: number; right: number; top: number }>();
+  let checkedBoxes = 0;
+  let minLeftInset = Number.POSITIVE_INFINITY;
+  let minRightInset = Number.POSITIVE_INFINITY;
+  let minTopInset = Number.POSITIVE_INFINITY;
+
+  const measure = (owner: Element, rect: { left: number; right: number; top: number; bottom: number }) => {
+    const clipped = clipToHorizontalAncestors(owner, pane, rect);
+    if (clipped.right - clipped.left < 1 || rect.bottom - rect.top < 1) return;
+    checkedBoxes += 1;
+    const left = clipped.left - innerLeft;
+    const right = innerRight - clipped.right;
+    const top = rect.top - innerTop;
+    minLeftInset = Math.min(minLeftInset, left);
+    minRightInset = Math.min(minRightInset, right);
+    minTopInset = Math.min(minTopInset, top);
+    if (left < options.minInset - tolerance || right < options.minInset - tolerance) {
+      const key = describeElement(owner);
+      const prior = offenders.get(key);
+      offenders.set(key, {
+        left: Math.min(prior?.left ?? left, left),
+        right: Math.min(prior?.right ?? right, right),
+        top: Math.min(prior?.top ?? top, top),
+      });
+    }
+  };
+
+  const walker = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!node.textContent?.trim()) continue;
+    const owner = node.parentElement;
+    if (!owner || !isElementVisible(owner)) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    for (const rect of range.getClientRects()) measure(owner, rect);
+  }
+
+  for (const element of pane.querySelectorAll("*")) {
+    if (options.fullBleedSelector && element.matches(options.fullBleedSelector)) continue;
+    if (!isElementVisible(element)) continue;
+    if (!hasVisibleBorder(getComputedStyle(element))) continue;
+    measure(element, element.getBoundingClientRect());
+  }
+
+  for (const [target, inset] of offenders) {
+    violations.push({
+      invariant: "pane-content-inset",
+      surface: options.surface,
+      target,
+      detail: `Content sits ${inset.left.toFixed(1)}px from the pane's left edge and ${inset.right.toFixed(1)}px from its right edge; expected at least ${options.minInset}px`,
+      measured: {
+        leftInset: Number(inset.left.toFixed(1)),
+        rightInset: Number(inset.right.toFixed(1)),
+        topInset: Number(inset.top.toFixed(1)),
+        minInset: options.minInset,
+      },
+    });
+  }
+  if (checkedBoxes > 0 && options.maxInset !== undefined && minLeftInset > options.maxInset + tolerance) {
+    violations.push({
+      invariant: "pane-content-inset",
+      surface: options.surface,
+      target: describeElement(pane),
+      detail: `The closest content sits ${minLeftInset.toFixed(1)}px from the pane's left edge; more than ${options.maxInset}px means the pane is padded twice`,
+      measured: { minLeftInset: Number(minLeftInset.toFixed(1)), maxInset: options.maxInset },
+    });
+  }
+  if (checkedBoxes > 0 && options.minTopInset !== undefined && minTopInset < options.minTopInset - tolerance) {
+    violations.push({
+      invariant: "pane-content-inset",
+      surface: options.surface,
+      target: describeElement(pane),
+      detail: `The first content sits ${minTopInset.toFixed(1)}px below the pane's top edge; expected at least ${options.minTopInset}px`,
+      measured: { minTopInset: Number(minTopInset.toFixed(1)), expected: options.minTopInset },
+    });
+  }
+  return { violations, checkedBoxes, minLeftInset, minRightInset, minTopInset };
+}
+
+/**
+ * Law 10 — Stacked sections in a column keep a visible gap.
+ *
+ * Consecutive visible in-flow children of `container` that stack vertically
+ * (the next one starts at or below the previous one's top) must leave at
+ * least `minGap` between them, so bordered cards and hint lines never butt
+ * against one another.
+ */
+export function checkStackedSectionGaps(
+  container: Element,
+  options: { surface: string; minGap: number; tolerancePx?: number },
+): { violations: InvariantViolation[]; checkedPairs: number } {
+  const tolerance = options.tolerancePx ?? 0.5;
+  const children = [...container.children].filter((child) => {
+    if (!isElementVisible(child)) return false;
+    const position = getComputedStyle(child).position;
+    if (position === "absolute" || position === "fixed") return false;
+    const rect = child.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  });
+  const violations: InvariantViolation[] = [];
+  let checkedPairs = 0;
+  for (let index = 1; index < children.length; index += 1) {
+    const prev = children[index - 1]!.getBoundingClientRect();
+    const next = children[index]!.getBoundingClientRect();
+    if (next.top < prev.top + 1) continue;
+    checkedPairs += 1;
+    const gap = next.top - prev.bottom;
+    if (gap < options.minGap - tolerance) {
+      violations.push({
+        invariant: "stacked-section-gap",
+        surface: options.surface,
+        target: `${describeElement(children[index - 1]!)} → ${describeElement(children[index]!)}`,
+        detail: `Sections are ${gap.toFixed(1)}px apart; expected at least ${options.minGap}px`,
+        measured: { gap: Number(gap.toFixed(1)), minGap: options.minGap },
+      });
+    }
+  }
+  return { violations, checkedPairs };
+}
+
+/**
+ * Law 11 — A leading icon keeps a gap before the text it labels.
+ *
+ * Measures from the icon's right edge to the first painted glyph of `text`.
+ */
+export function checkInlineIconGap(
+  icon: Element,
+  text: Element,
+  options: { surface: string; minGap: number; tolerancePx?: number },
+): { violations: InvariantViolation[]; gap: number | null } {
+  const tolerance = options.tolerancePx ?? 0.5;
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const first = [...range.getClientRects()].find((rect) => rect.width > 0);
+  if (!first) {
+    return {
+      gap: null,
+      violations: [{
+        invariant: "inline-icon-gap",
+        surface: options.surface,
+        target: describeElement(text),
+        detail: "Text has no painted glyphs to measure",
+      }],
+    };
+  }
+  const gap = first.left - icon.getBoundingClientRect().right;
+  const violations: InvariantViolation[] = gap < options.minGap - tolerance
+    ? [{
+      invariant: "inline-icon-gap",
+      surface: options.surface,
+      target: `${describeElement(icon)} → ${describeElement(text)}`,
+      detail: `Icon sits ${gap.toFixed(1)}px from its text; expected at least ${options.minGap}px`,
+      measured: { gap: Number(gap.toFixed(1)), minGap: options.minGap },
+    }]
+    : [];
+  return { violations, gap };
+}

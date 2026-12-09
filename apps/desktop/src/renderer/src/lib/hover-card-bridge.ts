@@ -136,6 +136,17 @@ export class HoverCardBridge {
   }
 
   /**
+   * A layer over the sidebar was dismissed (Escape, which that layer claims,
+   * so a waiting card never hears it). The card waiting out its delay was
+   * asked for under that layer: it does not open now that the layer is gone.
+   */
+  dismissPending(): void {
+    const delayed = this.delayed;
+    this.delayed = undefined;
+    if (delayed && delayed !== this.visible) delayed.hide();
+  }
+
+  /**
    * Whether `card` is the visible card now. Unlike a component's own render
    * state, this changes at once when another card takes over.
    */
@@ -145,6 +156,17 @@ export class HoverCardBridge {
 
   hasPinnedCard(): boolean {
     return this.visible?.isPinned?.() === true;
+  }
+
+  /**
+   * Whether the pointer is heading for a visible card other than `card` (the
+   * safe triangle). A trigger it crosses on the way is not a destination: a
+   * card that waited out its delay asks again before it takes over, so a slow
+   * hand crossing the row to a card beside it does not lose that card.
+   */
+  headsForOther(card: BridgedHoverCard): boolean {
+    const current = this.visible;
+    return Boolean(current && current !== card && !current.isPinned?.() && this.aimsAt(current));
   }
 
   /**
@@ -240,7 +262,7 @@ export class HoverCardBridge {
  * it would land over the transcript, a list's width from the name. Anything
  * else in the sidebar opens past the sidebar, clear of its rows.
  */
-function hoverCardRegion(target: HTMLElement): Element | null {
+export function hoverCardRegion(target: HTMLElement): Element | null {
   return target.closest(".project-index-pane") ?? target.closest(".sidebar");
 }
 

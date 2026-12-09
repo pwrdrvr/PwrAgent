@@ -109,7 +109,7 @@ export function ArchivePolicySettings(props: {
           control={<button className="button button--ghost settings-section-controls__button" type="button"
             onClick={() => openThreadMaintenance()}>Thread Maintenance…</button>} />
       ) : null}
-      <SettingsField label="Permanently delete expired archives" sub="Delete expired conversations and their retained recovery snapshots. This cannot be undone."
+      <SettingsField layout="trailing" label="Permanently delete expired archives" sub="Delete expired conversations and their retained recovery snapshots. This cannot be undone."
         control={<SettingsSwitch label="Permanently delete expired archives" checked={policy.retentionDays > 0}
           disabled={disabled} onChange={(enabled) => { void save({ retentionDays: enabled ? 30 : 0 }); }} />} />
       {policy.retentionDays > 0

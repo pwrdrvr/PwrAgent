@@ -258,6 +258,14 @@ export function resolveThreadTodoModelSettings(params: {
   return { settings: params.thread, source: "thread" };
 }
 
+export type DirectorTodoDestination = {
+  instanceId: string;
+  instanceLabel: string;
+  isLocal: boolean;
+};
+
+export const DIRECTOR_TODO_OWNER_PREFIX = "director-todo:";
+
 export type ThreadTodoAction =
   | {
       type: "start_review";
@@ -305,6 +313,8 @@ export type ThreadTodoAction =
        * holds its level. An agent's change of `executionMode` clears it.
        */
       nativeAccessMode?: ThreadTodoNativeAccessMode;
+      /** Recorded by the owner for Director access proposals. */
+      directorDestination?: DirectorTodoDestination;
       workMode?: ThreadTodoWorkMode;
       /**
        * Sibling of the raising thread, sub-thread of it, or a new top-level
@@ -467,7 +477,7 @@ export function threadTodoCiDeploymentReviewRequest(
 
 export type ThreadTodo = {
   id: string;
-  /** Project-owned operator reminder. Use sourceProject for navigation. */
+  /** Project-owned card. Use its project for navigation. */
   ownerKind?: "project";
   /** A projected tracked review, whose status is owned by review tracking. */
   reviewId?: string;
@@ -983,6 +993,8 @@ export type ListThreadTodoDispatchEnvironmentsRequest = {
   /** Explicit `local` reads the gateway even in a remote viewer window. */
   federationTarget?: FederationTarget;
   id?: string;
+  /** Exact directory key on the named machine for a fixed Director destination. */
+  projectKey?: string;
   /**
    * The card's project, asked of another machine. Its repository identity,
    * from the card's owner, finds a copy filed under another name: PwrAgnt
@@ -1116,7 +1128,8 @@ export function threadTodoProjectIsChoosable(
     && todo.kind !== "merge"
     && todo.action?.type !== "merge_pull_request"
     // The rule belongs to the raising thread's project.
-    && todo.action?.type !== "add_forge_hands_off_rule";
+    && todo.action?.type !== "add_forge_hands_off_rule"
+    && !(todo.action?.type === "start_thread" && todo.action.directorDestination);
 }
 
 export function threadTodoKindForAction(

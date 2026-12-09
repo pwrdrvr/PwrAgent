@@ -87,6 +87,7 @@ type Subscription = Readonly<{
 
 export class DesktopConfigStore {
   private snapshot: ConfigStoreSnapshot;
+  private readonly hostOverrides: Partial<ConfigDomainMap>;
   private readonly durable?: DesktopConfigSnapshotStorage;
   private readonly now: () => number;
   private readonly subscriptions = new Set<Subscription>();
@@ -114,6 +115,8 @@ export class DesktopConfigStore {
     configPath: string;
     /** Retires legacy keys whose release series has passed; see `LEGACY_SETTINGS_RETIREMENTS`. */
     appVersion?: string;
+    /** The Outpost's explicit executable completes onboarding for this process. */
+    onboardingCompletedByHost?: boolean;
     createFileWatcher?: ConfigFileWatcherFactory;
     storage?: DesktopConfigSnapshotStorage;
     applyProviderModelDefaults?: (
@@ -129,6 +132,8 @@ export class DesktopConfigStore {
   }) {
     this.now = options.now ?? Date.now;
     this.durable = options.storage;
+    this.hostOverrides = options.onboardingCompletedByHost
+      ? { onboarding: Object.freeze({ completed: true, completedSource: "" }) } : {};
 
     const durableStartedAt = this.now();
     const durableConfig = this.durable?.readConfig();
@@ -206,7 +211,7 @@ export class DesktopConfigStore {
   }
 
   read<K extends keyof ConfigDomainMap>(domain: K): ConfigDomainMap[K] {
-    return this.snapshot.domains[domain];
+    return this.hostOverrides[domain] ?? this.snapshot.domains[domain];
   }
 
   /** Read the saved value before deciding whether a targeted write is a no-op. */

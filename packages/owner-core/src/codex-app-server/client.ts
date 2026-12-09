@@ -75,9 +75,14 @@ import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { formatCodexProviderModelId, parseCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
 import {
+  BASE64_IMAGE_BLOB_PATTERN,
+  extractDynamicToolCallImageParts as extractSharedDynamicToolCallImageParts,
+  extractMcpToolResultContentImageParts as extractSharedMcpToolResultContentImageParts,
   isLegacyPwrSnapMediaUrl,
+  MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS,
+  MCP_RESOURCE_IMAGE_MIME_TYPES,
+  normalizeRenderableDynamicToolImageUrl,
   pwrSnapResourceLinkImageParts,
-  pwrSnapToolImageParts,
 } from "@pwragent/shared/transcript-image-sources";
 import {
   estimateTokenUsageCost,
@@ -414,18 +419,7 @@ const PREFERRED_CODEX_MODEL_ORDER = [
   "gpt-5.2",
 ] as const;
 const MAX_INLINE_FILE_DIFF_CHARS = 512 * 1024;
-const MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS = Math.ceil((16 * 1024 * 1024) / 3) * 4;
 const THREAD_METADATA_READ_RETRY_DELAYS_MS = [50, 150, 300] as const;
-const MCP_RESOURCE_IMAGE_MIME_TYPES = new Set([
-  "image/avif",
-  "image/bmp",
-  "image/gif",
-  "image/jpeg",
-  "image/jpg",
-  "image/png",
-  "image/webp",
-]);
-const BASE64_IMAGE_BLOB_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 // A second profile runtime may browse through Codex's protocol. Every other
 // request, including future protocol additions, requires the retained owner claim.
@@ -3162,25 +3156,7 @@ function shouldSuppressConversationMessage(
 }
 
 function normalizeRenderableImageUrl(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  if (
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("file://") ||
-    trimmed.startsWith("data:image/")
-  ) {
-    return trimmed;
-  }
-
-  if (trimmed.startsWith("/")) {
-    return `file://${trimmed}`;
-  }
-
-  return undefined;
+  return normalizeRenderableDynamicToolImageUrl(value, process.platform === "win32");
 }
 
 function buildImagePartFromUrl(value: string | undefined): AppServerThreadImagePart | undefined {
@@ -3192,21 +3168,9 @@ function extractDynamicToolCallImageParts(
   item: Record<string, unknown>,
   toolName: string,
 ): AppServerThreadImagePart[] {
-  const contentItems = Array.isArray(item.contentItems)
-    ? item.contentItems
-    : Array.isArray(item.content_items)
-      ? item.content_items
-      : [];
-  return [...pwrSnapToolImageParts(item), ...contentItems.flatMap((value): AppServerThreadImagePart[] => {
-    const contentItem = asRecord(value);
-    if (normalizeItemType(pickString(contentItem ?? {}, ["type"])) !== "inputimage") {
-      return [];
-    }
-    const image = buildImagePartFromUrl(
-      pickString(contentItem ?? {}, ["imageUrl", "image_url"]),
-    );
-    return image ? [{ ...image, alt: `${toolName} result` }] : [];
-  })];
+  return extractSharedDynamicToolCallImageParts(item, toolName, {
+    normalizeImageUrl: normalizeRenderableImageUrl,
+  });
 }
 
 function extractImagePartsFromValue(value: unknown): AppServerThreadImagePart[] {
@@ -5128,64 +5092,7 @@ function extractMcpToolResultContentImageParts(
   item: Record<string, unknown>,
   toolName: string,
 ): AppServerThreadImagePart[] {
-  const result = asRecord(item.result);
-  const content = Array.isArray(result?.content) ? result.content : [];
-  const identifier = formatToolIdentifier(
-    pickString(item, ["server", "serverName", "server_name"]),
-    toolName,
-  );
-  return dedupeImageParts(content.flatMap((value): AppServerThreadImagePart[] => {
-    const directImagePart = buildMcpContentImagePart(asRecord(value) ?? undefined, identifier);
-    const contentRecord = asRecord(value);
-    // Some MCP adapters accidentally serialize a complete CallToolResult into
-    // one text block. Accept one wrapper layer while retaining the normal
-    // MIME, size, and base64 validation for the nested image content.
-    const parsedText = parseStructuredValue(
-      typeof value === "string"
-        ? value
-        : pickString(contentRecord ?? {}, ["text"]),
-    );
-    const nestedResult = asRecord(parsedText);
-    const nestedContent = Array.isArray(nestedResult?.content)
-      ? nestedResult.content
-      : [];
-    const nestedImageParts = nestedContent.flatMap((nestedValue) => {
-      const imagePart = buildMcpContentImagePart(asRecord(nestedValue) ?? undefined, identifier);
-      return imagePart ? [imagePart] : [];
-    });
-    return [
-      ...(directImagePart ? [directImagePart] : []),
-      ...nestedImageParts,
-    ];
-  }));
-}
-
-function buildMcpContentImagePart(
-  block: Record<string, unknown> | undefined,
-  identifier: string,
-): AppServerThreadImagePart | undefined {
-  const type = normalizeItemType(pickString(block ?? {}, ["type"]));
-  const mimeType = pickString(block ?? {}, ["mimeType", "mime_type"])
-    ?.trim()
-    .toLowerCase();
-  const data = pickString(block ?? {}, ["data"]);
-  if (
-    type !== "image"
-    || !mimeType
-    || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)
-    || !data
-    || data.length > MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS
-    || data.length % 4 === 1
-    || !BASE64_IMAGE_BLOB_PATTERN.test(data)
-  ) {
-    return undefined;
-  }
-
-  return {
-    type: "image",
-    url: `data:${mimeType};base64,${data}`,
-    alt: `${identifier} result`,
-  };
+  return extractSharedMcpToolResultContentImageParts(item, toolName);
 }
 
 /**
@@ -9017,6 +8924,12 @@ type NativeVoiceCatalogProof = {
   defaultModeRequestUserInput?: boolean;
 };
 
+type DirectorWorkerHandlers = {
+  notify: (notification: AppServerNotification) => void;
+  request: (request: AppServerPendingRequestNotification) => Promise<unknown>;
+  idle: () => void;
+};
+
 export class CodexAppServerClient {
   private readonly rawConnection: JsonRpcConnection;
   // All ordinary RPCs, including continuations of multi-request operations,
@@ -9181,6 +9094,14 @@ export class CodexAppServerClient {
   private readonly hookStateUnloadWaiters = new Map<string, () => void>();
   private readonly pendingFirstTurnThreadResults = new Map<string, unknown>();
   private readonly pendingFirstTurnShellEnvironments = new Map<string, string | undefined>();
+  private readonly directorWorkers = new Map<string, DirectorWorkerHandlers & { unloaded: boolean }>();
+  private readonly pendingDirectorWorkerStarts = new Set<Promise<string | undefined>>();
+  private readonly retiredDirectorWorkers = new Map<string, true>();
+
+  isDirectorWorker(threadId: string): boolean {
+    return this.directorWorkers.has(threadId) || this.retiredDirectorWorkers.has(threadId);
+  }
+
   private readonly helperThreadIds = new Set<string>();
   private readonly retiredHelperThreadIds = new Map<string, true>();
   private readonly pendingHelperThreadStarts = new Set<Promise<string | undefined>>();
@@ -9308,7 +9229,13 @@ export class CodexAppServerClient {
       }
     };
     this.connection = {
-      request: (...args) => this.requestWhenAvailable(...args),
+      request: (...args) => {
+        const threadId = extractRequestMetadata(args[1]).threadId;
+        if (threadId && this.isDirectorWorker(threadId)) {
+          return Promise.reject(new Error("Director voice workers cannot be accessed as threads."));
+        }
+        return this.requestWhenAvailable(...args);
+      },
     };
     const directoryResolver = options.directoryResolver;
     this.threadDirectoryEnricher =
@@ -9328,6 +9255,17 @@ export class CodexAppServerClient {
       const params = this.modelProviderTranslator
         ? this.modelProviderTranslator.translateNotification(method, rawParams)
         : rawParams;
+      const threadId = extractThreadIdFromValue(params);
+      if (threadId && this.pendingDirectorWorkerStarts.size > 0
+        && (method === "thread/started" || method === "thread/status/changed"
+          || method === "warning" || method === "mcpServer/startupStatus/updated")) {
+        // Startup notices can arrive before the thread/start response with
+        // the worker ID. Ordinary transcript chunks never wait on startup.
+        await Promise.all(this.pendingDirectorWorkerStarts);
+      }
+      if (threadId && !method.startsWith("thread/realtime/") && this.consumeDirectorWorkerNotice(threadId, method, params)) return;
+      if (method === "thread/started" && asRecord(asRecord(params)?.thread)?.ephemeral === true) return;
+
       // Some provider builds backport the item contract before their version reaches 0.174.
       if (!this.holdProvisionalAgentText && method === "item/started") {
         const item = asRecord(asRecord(params)?.item);
@@ -9606,6 +9544,12 @@ export class CodexAppServerClient {
         rpcId
       );
 
+      const directorWorker = this.directorWorkers.get(request.params.threadId);
+      if (directorWorker) return await directorWorker.request(request);
+      if (this.retiredDirectorWorkers.has(request.params.threadId)) {
+        throw new Error("The Director voice worker has closed.");
+      }
+
       if (method === "item/tool/call" && helperToolCallParams?.tool === "manage_pwragent" && rpcId != null) {
         const responseFlushed = this.transport.waitForResponseFlush?.(rpcId);
         if (responseFlushed) Object.defineProperty(request, "responseFlushed", { value: responseFlushed });
@@ -9676,6 +9620,20 @@ export class CodexAppServerClient {
         }
       }
     });
+  }
+
+  private consumeDirectorWorkerNotice(threadId: string, method: string, params: unknown): boolean {
+    const worker = this.directorWorkers.get(threadId);
+    if (!worker) return this.retiredDirectorWorkers.has(threadId);
+    if (method === "thread/closed" || (method === "thread/status/changed" && readThreadStatus(params) === "notLoaded")) {
+      worker.unloaded = true;
+    } else if (method === "turn/started" || method === "turn/completed" || method === "turn/failed"
+      || method === "turn/cancelled" || method === "serverRequest/resolved") {
+      // No worker transcript enters the ordinary live message caches. In
+      // particular its terminal normalization must not scan other turns.
+      worker.notify(normalizeServerNotification(method, params, new Map(), new Map(), false));
+    }
+    return true;
   }
 
   private now(): number {
@@ -9842,6 +9800,7 @@ export class CodexAppServerClient {
     return this.runningTurnIdsByThread.has(threadId)
       || this.pendingServerRequestsByThread.has(threadId)
       || this.helperThreadIds.has(threadId)
+      || this.directorWorkers.has(threadId)
       || this.ownedRealtimeThreads.has(threadId)
       // Its history exists only in this process until the first turn starts.
       || this.threadsAwaitingFirstTurn.has(threadId);
@@ -10301,7 +10260,7 @@ export class CodexAppServerClient {
       || this.helperTurnWaiters.size > 0) {
       return "helper-turn";
     }
-    if (this.ownedRealtimeThreads.size > 0) return "realtime-session";
+    if (this.ownedRealtimeThreads.size > 0 || this.directorWorkers.size > 0) return "realtime-session";
     // Its history exists only in this process until the first turn starts.
     if (this.threadsAwaitingFirstTurn.size > 0) return "thread-awaiting-first-turn";
     if (includeRequests && this.activeRequests.size > 0) return "in-flight-request";
@@ -10441,6 +10400,10 @@ export class CodexAppServerClient {
     this.subscribedThreads.clear();
     this.keptSubAgentThreads.clear();
     this.threadUnloadGenerations.clear();
+    for (const threadId of this.directorWorkers.keys()) {
+      rememberBoundedMap(this.retiredDirectorWorkers, threadId, true, 256);
+    }
+    this.directorWorkers.clear();
     this.helperThreadIds.clear();
     this.retiredHelperThreadIds.clear();
     this.helperThreadToolHandlers.clear();
@@ -10761,6 +10724,124 @@ export class CodexAppServerClient {
       });
       return { recovered: recoveryResult! };
     });
+  }
+
+  /**
+   * Private subscription on this App Server generation. Only the returned
+   * handle can issue realtime and retirement RPCs for this ephemeral thread.
+   */
+  async startDirectorWorker(
+    params: Pick<Parameters<CodexAppServerClient["startThread"]>[0],
+      "cwd" | "model" | "reasoningEffort" | "serviceTier"
+      | "approvalPolicy" | "approvalsReviewer" | "sandbox" | "dynamicTools"
+      | "defaultModeRequestUserInput" | "developerInstructions">,
+    handlers: DirectorWorkerHandlers,
+  ) {
+    await this.ensureInitialized();
+    const generation = this.serverGeneration;
+    const closeGeneration = this.closeGeneration;
+    const connected = () => this.initialized && generation === this.serverGeneration
+      && closeGeneration === this.closeGeneration && this.pendingCloses === 0;
+    const servers = await this.readConfiguredMcpServerNames({ cwd: params.cwd });
+    if (!connected()) throw new Error("Voice backend disconnected.");
+    const worker = { ...handlers, unloaded: false };
+    const result = await this.startHelperThread({
+      client: this.connection,
+      methods: ["thread/start"],
+      payloads: [buildThreadStartPayload({
+        ...params,
+        ephemeral: true,
+        config: buildCodexHelperConfig({
+          thread_unload_delay_secs: 0,
+          project_doc_max_bytes: 0,
+          ...(params.reasoningEffort ? { model_reasoning_effort: params.reasoningEffort } : {}),
+          features: {
+            multi_agent: false, multi_agent_v2: false, enable_fanout: false,
+            apps: false, plugins: false, memories: false,
+          },
+        }, servers),
+      }, this.getProtocolCompatibility())],
+      timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    }, (threadId) => {
+      if (connected()) {
+        this.subscribedThreads.delete(threadId);
+        this.directorWorkers.set(threadId, worker);
+      }
+    }, this.pendingDirectorWorkerStarts);
+    const threadId = extractThreadIdFromValue(result);
+    if (!threadId || !connected()) throw new Error("Could not load the Director voice worker.");
+    const owned = () => connected() && this.directorWorkers.get(threadId) === worker && !worker.unloaded;
+    const request = (method: string, payload: unknown, timeoutMs: number) => {
+      if (!owned()) throw new Error("Director voice worker disconnected.");
+      return this.requestWhenAvailable(method, payload, timeoutMs);
+    };
+    let unsubscribed = false;
+    const retire = async () => {
+      let unloadDeadline = this.now() + 10_000;
+      // Check provider state even when a terminal or thread/closed notice
+      // went missing. The stop receipt alone only closes realtime.
+      while (owned()) {
+        const result = await request("thread/read", { threadId, includeTurns: false }, 10_000)
+          .catch((error: unknown) => {
+            if (isThreadNotFoundError(error)) worker.unloaded = true;
+            if (owned()) throw error;
+          });
+        if (!owned()) break;
+        if (!unsubscribed) {
+          const status = readThreadStatus(result);
+          const rawStatus = asRecord(asRecord(asRecord(result)?.thread)?.status)?.type;
+          if (status === "idle" || status === "notLoaded" || rawStatus === "systemError") {
+            handlers.idle();
+            if (!this.pendingServerRequestsByThread.has(threadId)) {
+              await request("thread/unsubscribe", { threadId }, 10_000)
+                .catch((error: unknown) => { if (owned()) throw error; });
+              unsubscribed = true;
+              unloadDeadline = this.now() + 10_000;
+            }
+          } else if (status !== "active") {
+            throw new Error("Could not confirm the Director voice worker is idle.");
+          }
+        }
+        if (owned()) {
+          if (unsubscribed && this.now() >= unloadDeadline) throw new Error("Codex has not unloaded the Director voice worker yet.");
+          await new Promise<void>((resolve) => setTimeout(resolve, 500));
+        }
+      }
+      this.directorWorkers.delete(threadId);
+      this.subscribedThreads.delete(threadId);
+      this.keptSubAgentThreads.delete(threadId);
+      this.ownedRealtimeThreads.delete(threadId);
+      this.mcpStartupStatusByContext.delete(`thread:${threadId}`);
+      rememberBoundedMap(this.retiredDirectorWorkers, threadId, true, 256);
+    };
+    const thread = asRecord(asRecord(result)?.thread);
+    if (thread?.ephemeral !== true || thread.path) {
+      await retire();
+      throw new Error("Codex did not confirm an ephemeral Director voice worker.");
+    }
+    return {
+      threadId,
+      start: async (params: ThreadRealtimeStartParams) => {
+        this.ownedRealtimeThreads.add(threadId);
+        await request("thread/realtime/start", { ...params, threadId }, 20_000);
+      },
+      stop: async () => {
+        if (owned()) {
+          await request("thread/realtime/stop", { threadId }, 10_000)
+            .catch((error: unknown) => { if (owned()) throw error; });
+        }
+        this.ownedRealtimeThreads.delete(threadId);
+      },
+      text: async (_threadId: string, text: string, role: ThreadRealtimeAppendTextParams["role"] = "user") => {
+        await request("thread/realtime/appendText", { threadId, text, role } satisfies ThreadRealtimeAppendTextParams, 10_000);
+      },
+      onEvent: (listener: (event: NativeVoiceNotification) => void) => this.onRealtimeEvent(listener, threadId),
+      onDisconnect: (listener: () => void) => {
+        if (!owned()) queueMicrotask(listener);
+        return this.onRealtimeDisconnect(listener, threadId);
+      },
+      retire,
+    };
   }
 
   onRealtimeEvent(listener: (event: NativeVoiceNotification) => void, _threadId?: string): () => void {
@@ -13166,13 +13247,13 @@ export class CodexAppServerClient {
   }
 
   /** Drop this connection's subscription so the next resume loads the thread again. */
-  private async unsubscribeThreadForReload(threadId: string, changed = "Agent instructions"): Promise<boolean> {
-    let willUnload = false;
+  private async unsubscribeThreadForReload(threadId: string, changed = "Agent instructions"): Promise<CodexThreadUnsubscribeResponse["status"] | undefined> {
+    let releaseStatus: CodexThreadUnsubscribeResponse["status"] | undefined;
     if (!this.threadUnsubscribeUnsupported) {
       try {
         const reply = await this.connection.request("thread/unsubscribe", { threadId },
           this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
-        willUnload = asRecord(reply)?.status === "unsubscribed";
+        releaseStatus = asRecord(reply)?.status as typeof releaseStatus;
       } catch (error) {
         if (!isMethodUnavailableError(error, "thread/unsubscribe")) throw error;
         this.threadUnsubscribeUnsupported = true;
@@ -13184,11 +13265,11 @@ export class CodexAppServerClient {
       this.host.logger.warn(`thread/unsubscribe is unavailable; changes to ${changed} need a Codex session reload`, {
         threadId,
       });
-      return false;
+      return undefined;
     }
     this.subscribedThreads.delete(threadId);
     this.noteThreadUnloaded(threadId);
-    return willUnload;
+    return releaseStatus;
   }
 
   /** A subscribed stock Codex thread ignores config overrides on resume. */
@@ -13204,6 +13285,11 @@ export class CodexAppServerClient {
       return typeof enabled === "boolean" && enabled !== hook.enabled;
     }))) return false;
 
+    await this.waitForThreadReload(threadId, "hook state", false);
+    return true;
+  }
+
+  private async waitForThreadReload(threadId: string, changed: string, requireUnload: boolean): Promise<void> {
     // Unsubscribe acknowledges before the server drops the loaded session. A
     // resume in that gap is refused, so wait for the observed unload event.
     let timer: NodeJS.Timeout | undefined;
@@ -13212,14 +13298,17 @@ export class CodexAppServerClient {
       timer = setTimeout(() => resolve(false), 5000);
     });
     try {
-      if (await this.unsubscribeThreadForReload(threadId, "hook state") && !await unloaded) {
-        throw new Error("Codex is still reloading this thread's hook settings. Send again once the thread is idle.");
+      const status = await this.unsubscribeThreadForReload(threadId, changed);
+      if (status === "unsubscribed" && !await unloaded) {
+        throw new Error(`Codex is still reloading this thread's ${changed}. Send again once the thread is idle.`);
+      }
+      if (requireUnload && status !== "unsubscribed" && status !== "notLoaded") {
+        throw new Error(`Codex could not confirm a session reload for ${changed}.`);
       }
     } finally {
       clearTimeout(timer);
       this.hookStateUnloadWaiters.delete(threadId);
     }
-    return true;
   }
 
   async injectThreadItems(params: {
@@ -13549,6 +13638,8 @@ export class CodexAppServerClient {
     dynamicTools?: CodexDynamicToolSpec[];
     /** Await successful admission of the thread's required MCP configuration on resume. */
     requireThreadResume?: boolean;
+    /** Confirm unload before resuming an existing thread with a new MCP catalog. */
+    reloadThreadForMcpConfig?: true;
     pwrdrvrTokenMiser?: CodexPwrdrvrTokenMiserActivation | null;
   }): Promise<{
     threadId: string;
@@ -13577,6 +13668,10 @@ export class CodexAppServerClient {
       : undefined);
 
     const pendingFirstTurnResult = this.pendingFirstTurnThreadResults.get(params.threadId);
+    if (params.reloadThreadForMcpConfig) {
+      if (pendingFirstTurnResult || restoreFactoryConfig) throw new Error("Codex cannot reload MCP tools for this session yet.");
+      await this.waitForThreadReload(params.threadId, "MCP tools", true);
+    }
     // thread/resume primes the per-thread permission profile in codex
     // before later turn/start calls. A just-created thread has no rollout
     // yet, so stock Codex cannot resume it before the first turn. The
@@ -13621,7 +13716,7 @@ export class CodexAppServerClient {
       reloadDeveloperInstructions =
         (await this.threadDeveloperInstructionsResolver?.(params.threadId))?.trim() ?? "";
       try {
-        if (!restoreFactoryConfig) await this.unsubscribeThreadForReload(params.threadId);
+        if (!restoreFactoryConfig && !params.reloadThreadForMcpConfig) await this.unsubscribeThreadForReload(params.threadId);
       } catch (error) {
         this.staleDeveloperInstructionThreads.add(params.threadId);
         throw error;
@@ -13629,7 +13724,7 @@ export class CodexAppServerClient {
     }
     // A fork already has a rollout and can reload even before its first reply.
     const refreshHookState = !this.threadsAwaitingFirstTurn.has(params.threadId)
-      && !restoreFactoryConfig && reloadDeveloperInstructions === undefined
+      && !restoreFactoryConfig && !params.reloadThreadForMcpConfig && reloadDeveloperInstructions === undefined
       && await this.reloadThreadForHookStateChange(params.threadId, params.config);
     let resumeResult = pendingFirstTurnResult;
     if (!pendingFirstTurnResult || refreshPendingFirstTurn || refreshHookState) {
@@ -13675,7 +13770,7 @@ export class CodexAppServerClient {
       });
       // Environment overrides are applied by resume; continuing after a
       // failure would silently run the turn with the previous toolchain.
-      resumeResult = params.requireThreadResume
+      resumeResult = params.requireThreadResume || params.reloadThreadForMcpConfig
         || restoreFactoryConfig
         || params.dynamicTools !== undefined
         || params.codexEnvironmentRuntime?.shellEnvironment !== undefined
@@ -14231,24 +14326,26 @@ export class CodexAppServerClient {
 
   private async startHelperThread(
     params: Parameters<typeof requestWithFallbacks>[0],
+    register = (threadId: string) => {
+      this.retiredHelperThreadIds.delete(threadId);
+      this.helperThreadIds.add(threadId);
+    },
+    pendingStarts = this.pendingHelperThreadStarts,
   ): Promise<unknown> {
     let resolveStarted!: (threadId: string | undefined) => void;
     const started = new Promise<string | undefined>((resolve) => { resolveStarted = resolve; });
-    this.pendingHelperThreadStarts.add(started);
+    pendingStarts.add(started);
     let threadId: string | undefined;
     try {
       const result = await requestWithFallbacks(params);
       threadId = extractThreadIdFromValue(result);
       // Own notifications before instruction validation and MCP attestation
       // await further RPCs. Tool handlers still require successful attestation.
-      if (threadId) {
-        this.retiredHelperThreadIds.delete(threadId);
-        this.helperThreadIds.add(threadId);
-      }
+      if (threadId) register(threadId);
       return result;
     } finally {
       resolveStarted(threadId);
-      this.pendingHelperThreadStarts.delete(started);
+      pendingStarts.delete(started);
     }
   }
 

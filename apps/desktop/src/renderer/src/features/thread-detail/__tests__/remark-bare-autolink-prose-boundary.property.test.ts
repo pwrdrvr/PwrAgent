@@ -50,6 +50,13 @@ function links(node: MdastNode): MdastNode[] {
     : (node.children ?? []).flatMap(links);
 }
 
+function decodeCharacterReferences(source: string): string {
+  // Parse only the reference so Markdown syntax around the slice stays literal.
+  return source.replace(/&(?:[a-z][a-z0-9]*|#\d+|#x[\da-f]+);/gi, (reference) => (
+    gfm(reference).children?.[0]?.children?.[0]?.value ?? reference
+  ));
+}
+
 /** Every point names its own offset's line and column, and every text node its source. */
 function positionErrors(node: MdastNode, source: string): string[] {
   const errors: string[] = [];
@@ -64,7 +71,8 @@ function positionErrors(node: MdastNode, source: string): string[] {
   }
   if (node.type === "text" && node.position) {
     const slice = source.slice(node.position.start.offset, node.position.end.offset);
-    if (slice !== node.value) {
+    // Text may contain a decoded reference while its position spans the raw Markdown.
+    if (slice !== node.value && decodeCharacterReferences(slice) !== node.value) {
       errors.push(`text ${JSON.stringify(node.value)} spans ${JSON.stringify(slice)}`);
     }
   }
@@ -145,18 +153,24 @@ const document = fc.oneof(
   paragraph(fc.oneof(prose, url.map((href) => href.replace(/[*_~]/g, "")), www, terminator)),
 );
 
+// Oracle: GFM itself, given whitespace where each bare URL must end. GFM's
+// own trailing-punctuation, parenthesis and emphasis rules decide the rest.
+// Generated documents hold no spaces, so dropping the inserted ones
+// restores the text.
+function expectProseBoundaries(text: string): void {
+  const expected = serialize(gfm(spaceWhereUrlsEnd(text))).replaceAll(" ", "");
+  const tree = withBoundary(text);
+  expect(serialize(tree)).toBe(expected);
+  expect(positionErrors(tree, text)).toEqual([]);
+}
+
 describe("remarkBareAutolinkProseBoundary", () => {
-  // Oracle: GFM itself, given whitespace where each bare URL must end. GFM's
-  // own trailing-punctuation, parenthesis and emphasis rules decide the rest.
-  // Generated documents hold no spaces, so dropping the inserted ones
-  // restores the text.
+  it("maps decoded text after a bare URL to its character reference", () => {
+    expectProseBoundaries("https://example.com/&ne;**\n****续**");
+  });
+
   it("ends every bare URL at its first prose terminator, as whitespace there would", () => {
-    fc.assert(fc.property(document, (text) => {
-      const expected = serialize(gfm(spaceWhereUrlsEnd(text))).replaceAll(" ", "");
-      const tree = withBoundary(text);
-      expect(serialize(tree)).toBe(expected);
-      expect(positionErrors(tree, text)).toEqual([]);
-    }));
+    fc.assert(fc.property(document, expectProseBoundaries));
   });
 
   it("keeps explicit and angle-bracket links whole", () => {

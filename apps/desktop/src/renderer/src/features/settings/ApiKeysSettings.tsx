@@ -25,9 +25,10 @@ import {
   SettingsSection,
   SettingsSectionStack,
 } from "./SettingsLayout";
+import { API_KEYS_FOCUS } from "./settings-nav";
 import "./api-keys-settings.css";
 
-export const API_KEYS_FOCUS = "api-keys";
+export { API_KEYS_FOCUS };
 
 export type LegacySlotEntry = {
   feature: ApiKeyFeatureId;
@@ -228,7 +229,7 @@ export function ApiKeysScreen(props: {
       <SettingsPanelHead
         eyebrow="AI Providers"
         title="API Keys"
-        help="Store named API keys once in this profile’s encrypted secret store and choose which PwrAgent features can use each key. MCP connection credentials stay separate under Plugins."
+        help="Store named API keys once in this profile’s encrypted secret store and choose which PwrAgent features can use each key. MCP connection credentials stay separate under Plugins & MCPs."
         action={
           <div className="api-keys-head-actions">
             <button

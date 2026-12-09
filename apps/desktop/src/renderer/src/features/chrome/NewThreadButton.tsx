@@ -1,5 +1,4 @@
 import {
-  useEffect,
   useId,
   useRef,
   useState,
@@ -7,6 +6,7 @@ import {
 } from "react";
 import { NewThreadIcon } from "../../icons";
 import { NEW_SCRATCH_THREAD_LABEL } from "../../lib/scratch-workspace-labels";
+import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { FederationTargetMenuSection } from "./FederationTargetMenuSection";
@@ -46,12 +46,20 @@ export type NewThreadButtonProps = {
   onCreateThreadWithoutDirectory?: () => void | Promise<void>;
   onCreateThreadOnTarget?: (instanceId: string) => void | Promise<void>;
   remoteTargets?: readonly FederationThreadTarget[];
+  remoteProjectActions?: RemoteProjectMenuActions;
+};
+
+export type RemoteProjectMenuActions = {
+  targets: readonly Pick<FederationThreadTarget, "instanceId" | "label" | "shortLabel">[];
+  open: (target: RemoteProjectMenuActions["targets"][number], trigger: HTMLButtonElement | null) => void;
 };
 
 export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
   const [open, setOpen] = useState(false);
   const wrapperRef = useRef<HTMLSpanElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const restoreFromProjectDialog = useRef(false);
   const menuId = useId();
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const {
@@ -69,9 +77,18 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
   const hasRemoteTargets = Boolean(
     props.onCreateThreadOnTarget && props.remoteTargets?.length,
   );
+  const projectTargets = props.remoteProjectActions?.targets ?? [];
+  const standaloneProjectTargets = projectTargets.filter((project) => !hasRemoteTargets
+    || !props.remoteTargets?.some((target) => target.instanceId === project.instanceId && target.availability === "available"));
+  const openRemoteProject = (target: RemoteProjectMenuActions["targets"][number]) => {
+    dismissImmediately();
+    restoreFromProjectDialog.current = true;
+    props.remoteProjectActions?.open(target, buttonRef.current);
+  };
   const hasFlyout =
     hasDirectoryChoice
     || hasRemoteTargets
+    || Boolean(props.remoteProjectActions?.targets.length)
     || Boolean(props.onAddProjectDirectory);
   const menuOpen = open && hasFlyout && !props.creatingThread;
 
@@ -83,26 +100,10 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
     }
   };
 
-  useEffect(() => {
-    if (!menuOpen) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape") {
-        return;
-      }
-      dismissImmediately();
-      // Only pull focus back to the trigger when focus is actually inside the
-      // flyout (keyboard-driven). A hover-opened menu must close without
-      // stealing focus. The onFocus guard below then keeps this refocus from
-      // re-opening the just-dismissed menu.
-      if (wrapperRef.current?.contains(document.activeElement)) {
-        buttonRef.current?.focus();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [dismissImmediately, menuOpen]);
+  useMenuNavigation({
+    open: menuOpen, menuRef, triggerRef: buttonRef,
+    onClose: dismissImmediately, includeAriaDisabled: true, focusOnOpen: false,
+  });
 
   return (
     <span
@@ -120,6 +121,10 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
         // within the wrapper (e.g. Escape refocusing the trigger from a menu
         // item) must not re-open the menu or re-trigger the tooltip.
         if (wrapperRef.current?.contains(event.relatedTarget as Node)) {
+          return;
+        }
+        if (restoreFromProjectDialog.current) {
+          restoreFromProjectDialog.current = false;
           return;
         }
         cancelHoverDismiss();
@@ -141,6 +146,12 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
         aria-controls={menuOpen ? menuId : undefined}
         className="sidebar__icon-button"
         disabled={Boolean(props.creatingThread)}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown" && hasFlyout && !menuOpen) {
+            event.preventDefault();
+            setOpen(true);
+          }
+        }}
         onClick={() => {
           dismissImmediately();
           void props.onCreateThread();
@@ -155,6 +166,7 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
           onMouseEnter={cancelHoverDismiss}
         >
           <div
+            ref={menuRef}
             className="new-thread-menu__card"
             id={menuId}
             role="menu"
@@ -198,15 +210,7 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
                 {NEW_SCRATCH_THREAD_LABEL}
               </button>
             )}
-            {/* Order is load-bearing: every fixed action comes first, and
-                the federation group goes last because it is the only part of
-                this menu whose length is not known here — it grows one row
-                per enrolled machine. A fixed action placed after an
-                unbounded list sits at an offset nobody controls, and
-                `.new-thread-menu__card` scrolls once that offset exceeds its
-                height cap, so the action falls below the fold on exactly the
-                federations that make the card hardest to scroll. Keep any
-                new action above this group for the same reason. */}
+            {/* Fixed actions stay above the scrollable list of machines. */}
             {props.onAddProjectDirectory ? (
               <>
                 <div className="new-thread-menu__separator" role="separator" />
@@ -214,14 +218,7 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
                   type="button"
                   role="menuitem"
                   className="new-thread-menu__item"
-                  // `aria-disabled`, not `disabled`, for the reason
-                  // `FederationTargetMenuSection` gives: a disabled button
-                  // leaves the tab order, and this menu has no arrow-key
-                  // navigation. The registration keeps running after the
-                  // native picker closes, so the window is interactive while
-                  // this row reads "Adding Project Directory…" — dropping it
-                  // from the tab order there hides the in-progress state from
-                  // exactly the users who cannot see it.
+                  // Keep the in-progress state available to keyboard users.
                   aria-disabled={props.addingProjectDirectory || undefined}
                   onClick={() => {
                     if (props.addingProjectDirectory) {
@@ -237,6 +234,17 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
                 </button>
               </>
             ) : null}
+            {standaloneProjectTargets.length ? (
+              <>
+                <div className="new-thread-menu__separator" role="separator" />
+                {standaloneProjectTargets.map((target) => (
+                  <button className="new-thread-menu__item" key={target.instanceId} role="menuitem" type="button"
+                    title={target.label} onClick={() => openRemoteProject(target)}>
+                    Add project on {target.shortLabel ?? target.label}…
+                  </button>
+                ))}
+              </>
+            ) : null}
             {hasRemoteTargets && props.remoteTargets ? (
               <>
                 <div className="new-thread-menu__separator" role="separator" />
@@ -246,6 +254,8 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
                     dismissImmediately();
                     void props.onCreateThreadOnTarget?.(instanceId);
                   }}
+                  onAddProject={openRemoteProject}
+                  canAddProject={(instanceId) => projectTargets.some((target) => target.instanceId === instanceId)}
                 />
               </>
             ) : null}

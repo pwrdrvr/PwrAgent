@@ -115,9 +115,10 @@ docker logs --tail 40 <container>
 stops startup with its diagnostic and never retries with broader
 permissions. Read the log before you trust the container.
 
-The operator's policy is set here, with `-e`, and only here. With no
-variables the Outpost asks for approval in each mode, as a desktop does, and
-is a contained federation member. Pass the variables the operator chose, for
+Set the operator's policy in the profile's `config.toml` or override it here
+with `-e`. New profiles default to `never` approvals. Existing profiles with
+no operator setting retain `ask`. The default federation role is contained.
+Pass the variables the operator chose, for
 example `-e PWRAGENT_OUTPOST_APPROVALS=never` for an Outpost nobody watches or
 `-e PWRAGENT_OUTPOST_FEDERATION_ROLE=full` for one whose models the operator
 trusts with the federation. The package README lists every variable.
@@ -235,12 +236,10 @@ before you start a thread. The workspace root is always listed, as
 
 ## Current Limits
 
-- Viewers cannot see or change the Outpost policy. The operator picks it at
-  `docker run`: the execution modes viewers may use, whether agent commands
-  get network, whether modes ask for approval, and whether the Outpost is a
-  contained or full federation member (`PWRAGENT_OUTPOST_EXECUTION_MODES`,
-  `PWRAGENT_OUTPOST_AGENT_NETWORK`, `PWRAGENT_OUTPOST_APPROVALS`,
-  `PWRAGENT_OUTPOST_FEDERATION_ROLE`); see the package README.
+- Paired viewers need Full Federation access and the host-policy capability
+  to read Outpost host policy.
+  The operator controls it through the profile's `config.toml` and container
+  environment. See the package README for the per-mode network settings.
 - A viewer answers an Outpost's approval requests only with the
   `pending_request_control` grant.
 - In Default and Auto, the Outpost's Codex permission profiles deny agent

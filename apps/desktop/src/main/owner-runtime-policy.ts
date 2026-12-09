@@ -14,6 +14,8 @@ import { resolvePwragentRoot } from "./profile";
 export type OwnerSandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 /** `ask`: each execution mode asks as it does on a desktop. `never`: nothing asks. */
 export type OwnerApprovals = "ask" | "never";
+export type OutpostLockedDownMode = "default" | "auto";
+export type OutpostAgentNetworkByMode = Readonly<Record<OutpostLockedDownMode, boolean>>;
 
 /** Host configuration; desktop leaves this unset. */
 export interface OwnerRuntimePolicy {
@@ -28,10 +30,12 @@ export interface OwnerRuntimePolicy {
   approvals: OwnerApprovals;
   executionModes: readonly ThreadExecutionMode[];
   sandboxByMode: Readonly<Partial<Record<ThreadExecutionMode, OwnerSandboxMode>>>;
-  /** Network for agent commands inside the sandbox. Absent means off. */
-  agentNetwork?: boolean;
+  /** Network for agent commands inside each sandbox. Absent means off. */
+  agentNetworkByMode?: OutpostAgentNetworkByMode;
   /** Set by the daemon after sandbox preflight on an operator-prepared host. */
   factoryBuilderWorkspaceRoot?: string;
+  /** Canonical --workspace directory verified by the Outpost daemon. */
+  remoteProjectWorkspaceRoot?: string;
   /** This member's containment; see member-containment.ts. */
   memberRole: FederationPeerRole;
   /** Paths every Codex permission profile denies, including Codex credentials; see outpost-codex-sandbox.ts. */
@@ -117,27 +121,27 @@ const OUTPOST_SANDBOX_BY_MODE: Readonly<Record<ThreadExecutionMode, OwnerSandbox
  * PWRAGENT_OUTPOST_EXECUTION_MODES: comma-separated modes the operator allows. Default `default,auto`.
  * The operator sets it when the container starts; agents cannot change the running owner's environment.
  */
-export function parseOutpostExecutionModes(value: string | undefined): ThreadExecutionMode[] {
+export function parseOutpostExecutionModes(value: string | undefined, setting = "PWRAGENT_OUTPOST_EXECUTION_MODES"): ThreadExecutionMode[] {
   if (value === undefined || value.trim() === "") return ["default", "auto"];
   const modes: ThreadExecutionMode[] = [];
   for (const part of value.split(",")) {
     const mode = part.trim();
     if (!mode) continue;
     if (!OUTPOST_EXECUTION_MODES.includes(mode as ThreadExecutionMode)) {
-      throw new Error(`PWRAGENT_OUTPOST_EXECUTION_MODES has unknown mode "${mode}". Use default, auto or full-access.`);
+      throw new Error(`${setting} has unknown mode "${mode}". Use default, auto or full-access.`);
     }
     if (!modes.includes(mode as ThreadExecutionMode)) modes.push(mode as ThreadExecutionMode);
   }
-  if (modes.length === 0) throw new Error("PWRAGENT_OUTPOST_EXECUTION_MODES allows no execution mode.");
+  if (modes.length === 0) throw new Error(`${setting} allows no execution mode.`);
   return OUTPOST_EXECUTION_MODES.filter(mode => modes.includes(mode));
 }
 
 /** PWRAGENT_OUTPOST_AGENT_NETWORK: `on` gives agent commands network access. Default off. */
-export function parseOutpostAgentNetwork(value: string | undefined): boolean {
+export function parseOutpostAgentNetwork(value: string | undefined, setting = "PWRAGENT_OUTPOST_AGENT_NETWORK"): boolean {
   const normalized = value?.trim().toLowerCase();
   if (normalized === undefined || normalized === "" || normalized === "off") return false;
   if (normalized === "on") return true;
-  throw new Error(`PWRAGENT_OUTPOST_AGENT_NETWORK must be on or off, not "${value}".`);
+  throw new Error(`${setting} must be on or off, not "${value}".`);
 }
 
 /**
@@ -146,11 +150,11 @@ export function parseOutpostAgentNetwork(value: string | undefined): boolean {
  * an Outpost nobody watches: nothing asks, and a command that needs approval
  * fails.
  */
-export function parseOutpostApprovals(value: string | undefined): OwnerApprovals {
+export function parseOutpostApprovals(value: string | undefined, setting = "PWRAGENT_OUTPOST_APPROVALS"): OwnerApprovals {
   const normalized = value?.trim().toLowerCase();
   if (normalized === undefined || normalized === "" || normalized === "ask") return "ask";
   if (normalized === "never") return "never";
-  throw new Error(`PWRAGENT_OUTPOST_APPROVALS must be ask or never, not "${value}".`);
+  throw new Error(`${setting} must be ask or never, not "${value}".`);
 }
 
 /**
@@ -160,26 +164,63 @@ export function parseOutpostApprovals(value: string | undefined): OwnerApprovals
  * Contained is the default so an upgrade never widens what an existing
  * Outpost may do.
  */
-export function parseOutpostFederationRole(value: string | undefined): FederationPeerRole {
+export function parseOutpostFederationRole(value: string | undefined, setting = "PWRAGENT_OUTPOST_FEDERATION_ROLE"): FederationPeerRole {
   const normalized = value?.trim().toLowerCase();
   if (normalized === undefined || normalized === "" || normalized === "contained") return "contained";
   if (normalized === "full") return "full";
-  throw new Error(`PWRAGENT_OUTPOST_FEDERATION_ROLE must be contained or full, not "${value}".`);
+  throw new Error(`${setting} must be contained or full, not "${value}".`);
 }
 
-export function createOutpostRuntimePolicy(env: NodeJS.ProcessEnv = process.env): OwnerRuntimePolicy {
-  const executionModes = parseOutpostExecutionModes(env.PWRAGENT_OUTPOST_EXECUTION_MODES);
+type OutpostConfig = Record<string, Record<string, unknown>>;
+
+function configuredString(value: unknown, setting: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !value.trim()) throw new Error(`${setting} must be a nonempty string.`);
+  return value;
+}
+
+function configuredExecutionModes(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.length || !value.every(mode => OUTPOST_EXECUTION_MODES.includes(mode))) {
+    throw new Error("outpost.execution_modes must be a nonempty array of default, auto or full-access.");
+  }
+  return value.join(",");
+}
+
+export function createOutpostRuntimePolicy(env: NodeJS.ProcessEnv = process.env, config?: OutpostConfig,
+  defaultApprovals: OwnerApprovals = "ask"): OwnerRuntimePolicy {
+  const outpost = config?.outpost;
+  const network = config?.["outpost.agent_network"];
+  const executionModes = env.PWRAGENT_OUTPOST_EXECUTION_MODES !== undefined
+    ? parseOutpostExecutionModes(env.PWRAGENT_OUTPOST_EXECUTION_MODES)
+    : parseOutpostExecutionModes(configuredExecutionModes(outpost?.execution_modes), "outpost.execution_modes");
   const sandboxByMode = Object.fromEntries(executionModes.map(mode => [mode, OUTPOST_SANDBOX_BY_MODE[mode]]));
-  const openAiProvider = env.PWRAGENT_OUTPOST_OPENAI_PROVIDER?.trim().toLowerCase() || "on";
-  if (openAiProvider !== "on" && openAiProvider !== "off") throw new Error("PWRAGENT_OUTPOST_OPENAI_PROVIDER must be on or off.");
+  const openAiProvider = env.PWRAGENT_OUTPOST_OPENAI_PROVIDER !== undefined
+    ? env.PWRAGENT_OUTPOST_OPENAI_PROVIDER
+    : configuredString(outpost?.codex_openai_provider, "outpost.codex_openai_provider");
+  const networkFor = (mode: OutpostLockedDownMode, key: "PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT" | "PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO") => {
+    if (env[key] !== undefined) return parseOutpostAgentNetwork(env[key], key);
+    if (env.PWRAGENT_OUTPOST_AGENT_NETWORK !== undefined) return parseOutpostAgentNetwork(env.PWRAGENT_OUTPOST_AGENT_NETWORK);
+    const setting = `outpost.agent_network.${mode}`;
+    return parseOutpostAgentNetwork(configuredString(network?.[mode], setting), setting);
+  };
   // The Codex home whose credentials agent commands must not read: the
   // daemon's `--codex-home`, else the one Codex itself would use.
   const codexHome = env.PWRAGENT_CODEX_HOME?.trim() || env.CODEX_HOME?.trim() || path.join(env.HOME?.trim() || os.homedir(), ".codex");
   return { exclusiveProfileOwner: true, codexCommand: env.PWRAGENT_CODEX_COMMAND, codexHome: env.PWRAGENT_CODEX_HOME, enabledBackends: ["codex"],
-    codexOpenAiProviderEnabled: openAiProvider === "on",
-    approvals: parseOutpostApprovals(env.PWRAGENT_OUTPOST_APPROVALS),
-    executionModes, sandboxByMode, agentNetwork: parseOutpostAgentNetwork(env.PWRAGENT_OUTPOST_AGENT_NETWORK),
-    memberRole: parseOutpostFederationRole(env.PWRAGENT_OUTPOST_FEDERATION_ROLE),
+    codexOpenAiProviderEnabled: parseOutpostAgentNetwork(openAiProvider?.trim() || "on",
+      env.PWRAGENT_OUTPOST_OPENAI_PROVIDER !== undefined ? "PWRAGENT_OUTPOST_OPENAI_PROVIDER" : "outpost.codex_openai_provider"),
+    approvals: env.PWRAGENT_OUTPOST_APPROVALS !== undefined
+      ? parseOutpostApprovals(env.PWRAGENT_OUTPOST_APPROVALS)
+      : parseOutpostApprovals(configuredString(outpost?.approvals, "outpost.approvals") ?? defaultApprovals, "outpost.approvals"),
+    executionModes, sandboxByMode,
+    agentNetworkByMode: {
+      default: networkFor("default", "PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT"),
+      auto: networkFor("auto", "PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO"),
+    },
+    memberRole: env.PWRAGENT_OUTPOST_FEDERATION_ROLE !== undefined
+      ? parseOutpostFederationRole(env.PWRAGENT_OUTPOST_FEDERATION_ROLE)
+      : parseOutpostFederationRole(configuredString(outpost?.federation_role, "outpost.federation_role"), "outpost.federation_role"),
     codexProtectedRoots: resolveOutpostProtectedRoots(env.PWRAGENT_HOME?.trim() || resolvePwragentRoot({ env }), codexHome),
     codexReadOnlyRoots: [resolveOutpostCodexHome(codexHome)] };
 }

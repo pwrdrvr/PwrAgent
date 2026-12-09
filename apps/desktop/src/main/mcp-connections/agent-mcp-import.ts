@@ -14,7 +14,11 @@ import type {
   McpConnectionRecord,
   ScanAgentMcpConfigsResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
-import { isGithubMcpServerUrl } from "@pwragent/shared/github-mcp";
+import {
+  GITHUB_MCP_PUBLIC_HOST,
+  extractGithubMcpStdioHost,
+  githubMcpServerUrlHost,
+} from "@pwragent/shared/github-mcp";
 import { isMcpIpcUrl, parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import {
   extractMcpServersFromToml,
@@ -662,7 +666,8 @@ function toRedactedCandidate(
         + (draft.oauthClient?.clientSecret ? 1 : 0);
     const hasPlaceholders = headers.some((h) => h.placeholder);
     const missingSecretValue = !isIpc && draft.headers.some((h) => h.secret && h.value.trim() === "");
-    const isGithub = isGithubMcpServerUrl(draft.serverUrl);
+    const githubHost = githubMcpServerUrlHost(draft.serverUrl);
+    const isGithub = githubHost !== undefined;
     const supportedUrl = isSupportedPwrAgentRemoteUrl(draft.serverUrl, platform);
     const importHint: AgentMcpImportHint | undefined = isGithub
       ? "github_builtin"
@@ -690,6 +695,7 @@ function toRedactedCandidate(
       hasPlaceholders,
       canDirectImport,
       ...(importHint ? { importHint } : {}),
+      ...(githubHost ? { githubHint: { host: githubHost, server: "hosted" as const } } : {}),
       conflict: conflictInfo.conflict,
       ...(conflictInfo.existingConnectionId ? { existingConnectionId: conflictInfo.existingConnectionId } : {}),
       ...(conflictInfo.existingConnectionName ? { existingConnectionName: conflictInfo.existingConnectionName } : {}),
@@ -701,10 +707,17 @@ function toRedactedCandidate(
   const secretCount = env.filter((item) => item.secret).length;
   const hasPlaceholders = env.some((item) => item.placeholder);
   const missingSecretValue = draft.env.some((item) => item.secret && item.value.trim() === "");
-  const importHint: AgentMcpImportHint | undefined = missingSecretValue
-    ? "missing_secret_value"
-    : undefined;
-  const canDirectImport = !missingSecretValue && conflictInfo.conflict !== "duplicate";
+  const githubStdio = extractGithubMcpStdioHost({
+    command: draft.command,
+    args: draft.args,
+    env: draft.env,
+  });
+  const importHint: AgentMcpImportHint | undefined = githubStdio
+    ? "github_builtin"
+    : missingSecretValue
+      ? "missing_secret_value"
+      : undefined;
+  const canDirectImport = !githubStdio && !missingSecretValue && conflictInfo.conflict !== "duplicate";
 
   return {
     importId: entry.importId,
@@ -724,6 +737,16 @@ function toRedactedCandidate(
     hasPlaceholders,
     canDirectImport,
     ...(importHint ? { importHint } : {}),
+    ...(githubStdio
+      ? {
+          githubHint: {
+            ...(githubStdio.host ? { host: githubStdio.host } : {}),
+            enterprise: githubStdio.enterprise,
+            server: "local" as const,
+            ...(githubStdio.command ? { command: githubStdio.command } : {}),
+          },
+        }
+      : {}),
     conflict: conflictInfo.conflict,
     ...(conflictInfo.existingConnectionId ? { existingConnectionId: conflictInfo.existingConnectionId } : {}),
     ...(conflictInfo.existingConnectionName ? { existingConnectionName: conflictInfo.existingConnectionName } : {}),
@@ -844,9 +867,12 @@ function buildCopyCreateRequestForEntry(
   const displayName = clampDisplayName(requestedDisplayName?.trim() || conflictInfo.suggestedName);
 
   if (match.draft.kind === "remote") {
-    if (isGithubMcpServerUrl(match.draft.serverUrl)) {
+    const githubHost = githubMcpServerUrlHost(match.draft.serverUrl);
+    if (githubHost) {
       throw new Error(
-        "GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins instead.",
+        githubHost === GITHUB_MCP_PUBLIC_HOST
+          ? "GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins & MCPs instead."
+          : `GitHub's hosted MCP server for ${githubHost} is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins & MCPs instead.`,
       );
     }
     if (!isSupportedPwrAgentRemoteUrl(match.draft.serverUrl, platform)) {
@@ -887,6 +913,21 @@ function buildCopyCreateRequestForEntry(
       ...(match.draft.oauthClient ? { oauthClient: match.draft.oauthClient } : {}),
       ...(match.draft.ipcBearerToken ? { ipcBearerToken: match.draft.ipcBearerToken } : {}),
     };
+  }
+
+  const githubStdio = extractGithubMcpStdioHost({
+    command: match.draft.command,
+    args: match.draft.args,
+    env: match.draft.env,
+  });
+  if (githubStdio) {
+    throw new Error(
+      !githubStdio.enterprise
+        ? "GitHub's MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins & MCPs instead."
+        : githubStdio.host
+          ? `GitHub's MCP server for ${githubStdio.host} is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins & MCPs instead.`
+          : "GitHub's Enterprise MCP server is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins & MCPs instead.",
+    );
   }
 
   const missingSecret = match.draft.env.find((entry) => entry.secret && entry.value.trim() === "");

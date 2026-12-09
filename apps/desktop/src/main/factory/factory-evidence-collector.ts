@@ -2,13 +2,25 @@ import path from "node:path";
 import { deriveFactoryEvidence } from "@pwragent/owner-core/factory-evidence";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import { isFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import {
+  classifyFactoryPrScope,
   FACTORY_PROJECT_PAGE_LIMIT,
+  FACTORY_REMOTE_PR_SEARCH_LIMIT,
+  factoryPrImportDecision,
+  factoryPullRequestHasLinkedThread,
+  factoryRemotePrSearchString,
+  isFactoryBotAuthor,
+  normalizeFactoryPrImportPolicy,
   normalizeGithubMergeableState,
+  parseFactoryRemotePrQuery,
+  type FactoryRemotePrAuthorFilter, type FactoryRemotePrSearchResult, type FactoryRemotePrSearchRow,
+  type FactoryRemotePullRequest,
   type FactoryBranchSelection, type FactoryChangeSummary, type FactoryEvidenceSnapshot, type FactoryLocalPullRequestState,
   type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
   type FactoryReceiptProjection, type FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
+import type { FactoryPrImportPolicy } from "@pwragent/shared/factory-autopilot";
 import { classifyFactoryRollback } from "@pwragent/shared/factory-proof";
 import { parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
@@ -31,20 +43,12 @@ const ROW = "number createdAt title state isDraft headRefName baseRefName headRe
 const ACTIVITY = `author { __typename login } mergeable mergeStateStatus updatedAt additions deletions changedFiles reviewDecision body
         files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
         commits(last: 1) { totalCount nodes { commit { oid statusCheckRollup { state } } } }`;
-const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
-  repository(owner: $owner, name: $name) {
-    id nameWithOwner createdAt
-    pullRequests(first: $limit, states: [OPEN], orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes { ${ROW} ${ACTIVITY} }
-      pageInfo { hasNextPage }
-    }
-  }
-}`;
+/** Linked-thread and explicitly imported PRs read by number when they fall off the newest-open page. */
+export const FACTORY_PINNED_PR_LIMIT = 10;
+/** Open remote PRs a projection lists for the browse sheet. */
+const REMOTE_PR_LIST_LIMIT = 50;
 
-const SELECTION_QUERY = PROJECT_QUERY.replace(
-  "$limit: Int!", "$limit: Int!, $number: Int!",
-).replace("id nameWithOwner createdAt", `id nameWithOwner createdAt
-    selected: pullRequest(number: $number) {
+const SELECTED = `selected: pullRequest(number: $number) {
       ${ROW}
       mergeable mergeStateStatus mergeCommit { oid }
       additions deletions changedFiles body reviewDecision
@@ -65,10 +69,46 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
         pageInfo { hasPreviousPage }
         nodes { id state url author { login } commit { oid } }
       }
-    }`);
+    }`;
+
+function pinnedAlias(number: number) {
+  return `pinned${number}`;
+}
+
+/**
+ * One request reads the newest open page, the viewer's own open PRs (so a busy
+ * repository cannot push them off page one), and up to
+ * FACTORY_PINNED_PR_LIMIT linked or imported PRs by number. Pinned numbers are
+ * validated integers, never operator text.
+ */
+function projectQuery(selection: boolean, pinned: readonly number[]) {
+  const variables = `$owner: String!, $name: String!, $limit: Int!, $viewerQuery: String!${selection ? ", $number: Int!" : ""}`;
+  const pinnedFields = pinned.map((number) => `${pinnedAlias(number)}: pullRequest(number: ${number}) { ${ROW} ${ACTIVITY} }`).join("\n    ");
+  return `query FactoryProject(${variables}) {
+  viewer { login }
+  viewerPullRequests: search(query: $viewerQuery, type: ISSUE, first: $limit) {
+    nodes { ... on PullRequest { ${ROW} ${ACTIVITY} } }
+  }
+  repository(owner: $owner, name: $name) {
+    id nameWithOwner createdAt
+    ${selection ? SELECTED : ""}
+    ${pinnedFields}
+    pullRequests(first: $limit, states: [OPEN], orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes { ${ROW} ${ACTIVITY} }
+      pageInfo { hasNextPage }
+    }
+  }
+}`;
+}
+
+export function factoryViewerPullRequestsQuery(remote: { owner: string; repo: string }) {
+  return `repo:${remote.owner}/${remote.repo} is:pr is:open author:@me sort:created-desc`;
+}
+
+const REMOTE_ROW = "number createdAt updatedAt title state isDraft headRefName baseRefName headRepository { id } headRefOid baseRefOid author { __typename login }";
 
 type RecordValue = Record<string, unknown>;
-type ProjectResolver = (key: string) => Promise<{ path: string; origin?: GitHubRepoRef } | undefined>;
+type ProjectResolver = (key: string) => Promise<{ path: string; origin?: GitHubRepoRef; remoteOnly?: boolean } | undefined>;
 type CachedStatus = {
   pr: Pick<
     PrSummary,
@@ -92,6 +132,14 @@ interface FactoryEvidencePorts {
     project: { projectKey: string; path: string; waitForReviewCoverage: boolean },
   ) => ReadonlyMap<number, FactoryLocalPullRequestState> | Promise<ReadonlyMap<number, FactoryLocalPullRequestState>>;
   readReview: (id: string) => ThreadReview | undefined;
+  /** The project's profile-local PR import policy. Absent means `linked`. */
+  prImportPolicy?: (projectKey: string) => FactoryPrImportPolicy | undefined;
+  /** PR numbers the operator explicitly imported for this project and `owner/name` repository. */
+  importedPullRequestNumbers?: (projectKey: string, repository: string) => Iterable<number>;
+  /** Additional pinned PR numbers (for example sibling checkouts sharing this repository in a batch read). */
+  extraPinnedNumbers?: (repository: string) => Iterable<number>;
+  /** PR numbers attached to PwrAgent threads for this repository, read by number when off page one. */
+  linkedPullRequestNumbers?: (repositoryKey: string) => Iterable<number> | Promise<Iterable<number>>;
   now?: () => number;
 }
 
@@ -147,14 +195,16 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const projectKey = text(input.projectKey, 4096);
   const repository = text(input.repository, 100);
   const limit = input.limit ?? FACTORY_PROJECT_PAGE_LIMIT;
-  if (!projectKey?.startsWith("directory:") || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
+  if (!isFactoryProjectKey(projectKey) || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
     || !positiveInt(limit, FACTORY_PROJECT_PAGE_LIMIT)
     || (input.refresh !== undefined && typeof input.refresh !== "boolean")
     || (input.waitForReviewCoverage !== undefined && typeof input.waitForReviewCoverage !== "boolean")) requestError();
   const refresh = input.refresh === true;
   const waitForReviewCoverage = input.waitForReviewCoverage !== false;
   const candidate = readFactoryBranchSelection(input.candidate);
-  if (input.selection === undefined) return { projectKey, repository, limit, refresh, waitForReviewCoverage, candidate };
+  if (input.selection === undefined) {
+    return { projectKey, repository, limit, refresh, waitForReviewCoverage, candidate };
+  }
   const selection = record(input.selection);
   const repositoryId = text(selection.repositoryId, 256);
   const number = selection.number;
@@ -247,7 +297,7 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
     ? classifyFactoryRollback({ changedFiles: changedFiles ?? [], body: rawBody }).kind
     : undefined;
   const activity: FactoryPullRequestActivity = {
-    isBot: record(node.author).__typename === "Bot" || /(?:\[bot\]$|^(?:dependabot|renovate)$)/i.test(author ?? ""),
+    isBot: isFactoryBotAuthor(author, record(node.author).__typename === "Bot"),
     ...(node.mergeable !== undefined || node.mergeStateStatus !== undefined
       ? { mergeable: normalizeGithubMergeableState(node.mergeable, node.mergeStateStatus) } : {}),
     ...(changedFiles ? { files: fileStats } : {}),
@@ -428,7 +478,12 @@ type Detail = {
 };
 type Inventory = {
   repository: Repository;
+  viewerLogin?: string;
   rows: InventoryRow[];
+  /** Viewer-authored and pinned PRs that were not on the newest-open page. */
+  extraRows?: InventoryRow[];
+  /** Pinned PR numbers already queried during this observation (including confirmed NOT_FOUND). */
+  queriedPinned?: ReadonlySet<number>;
   truncated: boolean;
   observedAt: number;
   sampledAt: number;
@@ -442,6 +497,41 @@ function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
   map.delete(key);
   map.set(key, value);
   if (map.size > capacity) map.delete(map.keys().next().value!);
+}
+
+function mergePinnedInventory(
+  newer: Inventory,
+  older: Inventory | undefined,
+  olderInvalidated?: boolean,
+): Inventory {
+  if (!older || olderInvalidated || !older.queriedPinned?.size) return newer;
+  const newerNumbers = new Set(inventoryRows(newer).map(({ pr }) => pr.number));
+  const mergedQueried = new Set<number>(newer.queriedPinned ?? []);
+  const carriedExtra: InventoryRow[] = [];
+  const olderExtraByNumber = new Map((older.extraRows ?? []).map((row) => [row.pr.number, row]));
+  for (const number of older.queriedPinned) {
+    if (mergedQueried.has(number) || newerNumbers.has(number)) continue;
+    mergedQueried.add(number);
+    const row = olderExtraByNumber.get(number);
+    if (row) carriedExtra.push(row);
+  }
+  if (carriedExtra.length === 0 && mergedQueried.size === (newer.queriedPinned?.size ?? 0)) {
+    return newer;
+  }
+  const extraRows = [...(newer.extraRows ?? []), ...carriedExtra].slice(0, FACTORY_PROJECT_PAGE_LIMIT);
+  const keptNumbers = new Set(extraRows.map(({ pr }) => pr.number));
+  const boundedQueried = new Set<number>();
+  for (const number of mergedQueried) {
+    if (boundedQueried.size >= FACTORY_PROJECT_PAGE_LIMIT) break;
+    if (keptNumbers.has(number) || !olderExtraByNumber.has(number) || newer.queriedPinned?.has(number)) {
+      boundedQueried.add(number);
+    }
+  }
+  return {
+    ...newer,
+    ...(extraRows.length > 0 ? { extraRows } : {}),
+    queriedPinned: boundedQueried,
+  };
 }
 
 /** Provider observations shared by Factory windows and operator reads for this owner. */
@@ -471,8 +561,16 @@ export class FactoryForgeCache {
     return entry;
   }
 
-  fetch(key: string, selection: Selection | undefined, guarded: boolean, load: () => Promise<Observation>): Promise<RepositoryCache> {
-    const requestKey = JSON.stringify([key, selection?.repositoryId, selection?.number, guarded]);
+  fetch(
+    key: string,
+    selection: Selection | undefined,
+    guarded: boolean,
+    load: () => Promise<Observation>,
+    pinned?: readonly number[],
+  ): Promise<RepositoryCache> {
+    const requestKey = pinned?.length
+      ? JSON.stringify([key, selection?.repositoryId, selection?.number, guarded, pinned])
+      : JSON.stringify([key, selection?.repositoryId, selection?.number, guarded]);
     let requests = this.pending.get(key);
     if (!requests) {
       requests = new Map();
@@ -488,15 +586,26 @@ export class FactoryForgeCache {
       if (current && !sameRepository && current.order > order) return current;
       const details = current && sameRepository ? current.details : new Map<number, CachedDetail>();
       const entry = current && sameRepository && current.order > order
-        ? { ...current, details } : { inventory, order, details };
+        ? {
+          ...current,
+          inventory: mergePinnedInventory(current.inventory, inventory, false),
+          details,
+        }
+        : {
+          inventory: sameRepository
+            ? mergePinnedInventory(inventory, current?.inventory, current?.invalidated)
+            : inventory,
+          order,
+          details,
+        };
       // Latch changes as pages arrive, even when nobody has the drawer open.
-      for (const row of entry.inventory.rows) {
+      for (const row of inventoryRows(entry.inventory)) {
         const cached = details.get(row.pr.number);
         if (cached && entry.order > cached.order) invalidateChecks(cached, row.head, row.pr.activity?.checks);
       }
       if (selection && detail && (entry.details.get(selection.number)?.order ?? 0) <= order) {
         const cached: CachedDetail = { ...detail, order };
-        const listed = entry.order > order && entry.inventory.rows.find(({ pr }) => pr.number === selection.number);
+        const listed = entry.order > order && inventoryRows(entry.inventory).find(({ pr }) => pr.number === selection.number);
         // A newer page can have observed a rerun while this detail was in flight.
         if (listed && listed.head && listed.head === cached.value?.row.head) cached.checksInvalidated = true;
         putBounded(entry.details, selection.number, cached, FACTORY_PROJECT_PAGE_LIMIT);
@@ -516,19 +625,67 @@ function repositoryError(): never {
   throw new Error("The selected project repository could not be confirmed by GitHub.");
 }
 
+function remotePullRequest(
+  pr: FactoryProjectPullRequest,
+  category: FactoryRemotePullRequest["category"],
+): FactoryRemotePullRequest {
+  return {
+    number: pr.number,
+    title: pr.title,
+    url: pr.url,
+    draft: pr.draft,
+    category,
+    ...(pr.activity?.author ? { author: pr.activity.author } : {}),
+    ...(category === "bot" ? { isBot: true } : {}),
+    ...(pr.headRefName ? { headRefName: pr.headRefName } : {}),
+    ...(pr.createdAt !== undefined ? { createdAt: pr.createdAt } : {}),
+    ...(pr.activity?.updatedAt !== undefined ? { updatedAt: pr.activity.updatedAt } : {}),
+  };
+}
+
+function inventoryRows(inventory: Inventory): InventoryRow[] {
+  return inventory.extraRows?.length ? [...inventory.rows, ...inventory.extraRows] : inventory.rows;
+}
+
+/** Linked and imported PR numbers to read by number, bounded and validated. */
+async function pinnedNumbers(ports: FactoryEvidencePorts, projectKey: string, repository: string): Promise<number[]> {
+  const pinned = new Set<number>();
+  const add = (numbers: Iterable<number> | undefined) => {
+    for (const number of numbers ?? []) {
+      if (pinned.size >= FACTORY_PINNED_PR_LIMIT) return;
+      if (positiveInt(number, 2_147_483_647)) pinned.add(number);
+    }
+  };
+  // Explicit imports come first: an operator chose them, and nothing else lists them.
+  add(ports.importedPullRequestNumbers?.(projectKey, repository));
+  add(ports.extraPinnedNumbers?.(repository));
+  add(await ports.linkedPullRequestNumbers?.(`${HOST}/${repository}`.toLowerCase()));
+  return [...pinned].sort((a, b) => b - a);
+}
+
 async function observeGithub(
   ports: FactoryEvidencePorts, remote: GitHubRepoRef, selection: Selection | undefined, now: () => number,
+  pinned: readonly number[] = [],
 ): Promise<Observation> {
   const sampledAt = now();
   const response = record(await ports.github({ ...remote, provider: "github" }, {
     path: "", graphql: true, accept: "application/vnd.github.merge-info-preview+json",
     allowMissingSelectedPullRequest: selection !== undefined,
+    ...(pinned.length > 0 ? { allowMissingPullRequestAliases: pinned.map(pinnedAlias) } : {}),
     body: {
-      query: selection ? SELECTION_QUERY : PROJECT_QUERY,
-      variables: { owner: remote.owner, name: remote.repo, limit: FACTORY_PROJECT_PAGE_LIMIT, ...(selection ? { number: selection.number } : {}) },
+      query: projectQuery(selection !== undefined, pinned),
+      variables: {
+        owner: remote.owner,
+        name: remote.repo,
+        limit: FACTORY_PROJECT_PAGE_LIMIT,
+        viewerQuery: factoryViewerPullRequestsQuery(remote),
+        ...(selection ? { number: selection.number } : {}),
+      },
     },
   }));
-  const data = record(record(response.data).repository);
+  const responseData = record(response.data);
+  const viewerLogin = text(record(responseData.viewer).login, 100);
+  const data = record(responseData.repository);
   const id = text(data.id, 256);
   const fullName = text(data.nameWithOwner, 101 + remote.owner.length);
   const name = fullName?.split("/")[1];
@@ -550,16 +707,40 @@ async function observeGithub(
     throw new Error("GitHub returned an invalid project PR list.");
   }
   const rows = page.nodes.slice(0, FACTORY_PROJECT_PAGE_LIMIT).map((node) => readInventoryRow(record(node), repository));
+  const seen = new Set(rows.map(({ pr }) => pr.number));
+  const extraRows: InventoryRow[] = [];
+  const addExtra = (node: unknown) => {
+    const value = record(node);
+    if (!positiveInt(value.number, 2_147_483_647) || seen.has(value.number)) return;
+    const row = readInventoryRow(value, repository);
+    seen.add(row.pr.number);
+    extraRows.push(row);
+  };
+  // The viewer's own open PRs, scoped to this repository by the search string.
+  const viewerNodes = record(responseData.viewerPullRequests).nodes;
+  if (Array.isArray(viewerNodes)) {
+    for (const node of viewerNodes.slice(0, FACTORY_PROJECT_PAGE_LIMIT)) addExtra(node);
+  }
+  for (const number of pinned) {
+    const node = data[pinnedAlias(number)];
+    if (node && typeof node === "object" && record(node).number === number) addExtra(node);
+  }
   return {
     inventory: {
-      repository, observedAt, sampledAt, createdAt: githubTimestamp(data.createdAt),
+      repository,
+      ...(viewerLogin ? { viewerLogin } : {}),
+      observedAt,
+      sampledAt,
+      createdAt: githubTimestamp(data.createdAt),
       rows,
+      ...(extraRows.length > 0 ? { extraRows } : {}),
+      ...(pinned.length > 0 ? { queriedPinned: new Set(pinned) } : {}),
       truncated: morePullRequests !== false || page.nodes.length > FACTORY_PROJECT_PAGE_LIMIT,
     },
     detail: selection ? {
       observedAt, sampledAt,
       value: data.selected === null ? null : readDetail(record(data.selected), repository, selection),
-      listed: rows.find(({ pr }) => pr.number === selection.number),
+      listed: [...rows, ...extraRows].find(({ pr }) => pr.number === selection.number),
     } : undefined,
   };
 }
@@ -752,6 +933,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const now = ports.now ?? Date.now;
   let branch: Awaited<ReturnType<typeof readFactoryBranch>> | undefined;
   if (requestedBranch) {
+    if (project.remoteOnly || !project.path) requestError();
     try {
       branch = await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now);
     } catch (error) {
@@ -774,6 +956,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const key = repositoryKey({ ...remote, provider: "github" });
   const readStatuses = ({ inventory, details }: RepositoryCache) => {
     const numbers = new Set(inventory.rows.slice(0, limit).map(({ pr }) => pr.number));
+    for (const { pr } of inventory.extraRows ?? []) numbers.add(pr.number);
     for (const number of details.keys()) numbers.add(number);
     if (selection) numbers.add(selection.number);
     return ports.cachedStatuses([...numbers].map((number) => statusKey(inventory.repository, number)));
@@ -786,7 +969,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   if (selection && detail && entry && !refresh) {
     const { inventory } = entry;
     statuses = await readStatuses(entry);
-    const listed = inventory.rows.find(({ pr }) => pr.number === selection.number);
+    const listed = inventoryRows(inventory).find(({ pr }) => pr.number === selection.number);
     const sampledAt = listed ? inventory.sampledAt : detail.sampledAt;
     const status = registryStatus(inventory, listed ?? detail.value?.row, sampledAt, statuses.get(statusKey(inventory.repository, selection.number)));
     if (!matchesRevision(listed, status, detail)
@@ -795,16 +978,33 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       detail = undefined;
     }
   }
-  if (refresh || !entry || entry.invalidated || (selection && !detail)) {
+  const pinned = await pinnedNumbers(ports, projectKey, `${owner}/${remote.repo}`);
+  const cachedInventory = entry?.inventory;
+  const hasMissingPinned = Boolean(
+    cachedInventory
+    && pinned.some((number) =>
+      !cachedInventory.queriedPinned?.has(number)
+      && !inventoryRows(cachedInventory).some(({ pr }) => pr.number === number),
+    ),
+  );
+  if (refresh || !entry || entry.invalidated || (selection && !detail) || hasMissingPinned) {
+    const fetchPinnedSet = new Set<number>(pinned);
+    if (entry?.inventory.queriedPinned) {
+      for (const number of entry.inventory.queriedPinned) {
+        if (fetchPinnedSet.size >= FACTORY_PINNED_PR_LIMIT) break;
+        fetchPinnedSet.add(number);
+      }
+    }
+    const fetchPinned = [...fetchPinnedSet].sort((a, b) => b - a);
     entry = await ports.forgeCache.fetch(key, selection, !!retry, async () => {
-      const next = await observeGithub(ports, remote, selection, now);
+      const next = await observeGithub(ports, remote, selection, now, fetchPinned);
       // A cache-miss read for an already known revision can lag behind that
       // observation. Keep the requested subject and cache the unsuccessful read.
       if (retry && next.detail && !matchesRevision(retry.listed, retry.status, next.detail)) {
         return { inventory: retry.inventory, detail: { ...next.detail, sampledAt: retry.sampledAt } };
       }
       return next;
-    });
+    }, fetchPinned);
     detail = selection && entry.details.get(selection.number);
     statuses = undefined;
   }
@@ -814,7 +1014,11 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const canonical = statuses ?? await readStatuses(entry);
   const statusFor = (number: number) => canonical.get(statusKey(repository, number));
   const terminalPullRequestNumbers: number[] = [];
-  const page = rows.slice(0, limit);
+  const pageNumbers = new Set(rows.slice(0, limit).map(({ pr }) => pr.number));
+  const page = [
+    ...rows.slice(0, limit),
+    ...(inventory.extraRows ?? []).filter(({ pr }) => !pageNumbers.has(pr.number)),
+  ];
   const openEntries = page.map((row) => {
     const number = row.pr.number;
     const scoped = scopedStatus(inventory, row, statusFor(number));
@@ -840,7 +1044,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       { projectKey, path: project.path, waitForReviewCoverage },
     )
     : undefined;
-  const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment, isNewerThanInventory }) => {
+  const allOpenPullRequests = openEntries.map(({ pr, effectiveHead, enrichment, isNewerThanInventory }) => {
     const threadState = localStates?.get(pr.number);
     const { prPatch, localPatch } = cachedEnrichmentForPr(pr, effectiveHead, enrichment, isNewerThanInventory);
     const enrichedPr = prPatch ? { ...pr, ...prPatch } : pr;
@@ -856,6 +1060,25 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       };
     return { ...enrichedPr, localState };
   });
+  const viewerLogin = inventory.viewerLogin;
+  const prImport = normalizeFactoryPrImportPolicy(ports.prImportPolicy?.(projectKey));
+  const imported = new Set(ports.importedPullRequestNumbers?.(projectKey, `${repository.owner}/${repository.name}`) ?? []);
+  const pullRequests: FactoryProjectPullRequest[] = [];
+  const remotePullRequests: FactoryRemotePullRequest[] = [];
+  for (const pr of allOpenPullRequests) {
+    const category = classifyFactoryPrScope({
+      author: pr.activity?.author,
+      isBot: pr.activity?.isBot,
+      viewerLogin,
+      hasLinkedThread: factoryPullRequestHasLinkedThread(pr),
+    });
+    const decision = factoryPrImportDecision({ category, policy: prImport, explicitlyImported: imported.has(pr.number) });
+    if (decision.imported) {
+      pullRequests.push(pr);
+    } else if (category !== "linked_thread" && remotePullRequests.length < REMOTE_PR_LIST_LIMIT) {
+      remotePullRequests.push(remotePullRequest(pr, category));
+    }
+  }
   const listedNumbers = new Set(page.map(({ pr }) => pr.number));
   for (const [number, cached] of entry.details) {
     const row = cached.value?.row;
@@ -867,12 +1090,20 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
     }
   }
   const result: FactoryProjectProjection = {
-    projectKey, repository, authority: { source: "local_owner_github", observedAt },
-    inventory: "observed", pullRequests, truncated: inventory.truncated || rows.length > limit, candidate,
+    projectKey,
+    repository,
+    authority: { source: "local_owner_github", observedAt },
+    ...(viewerLogin ? { viewerLogin } : {}),
+    inventory: "observed",
+    pullRequests,
+    prImport,
+    ...(remotePullRequests.length > 0 ? { remotePullRequests } : {}),
+    truncated: inventory.truncated || rows.length > limit,
+    candidate,
     ...(terminalPullRequestNumbers.length ? { terminalPullRequestNumbers } : {}),
   };
   if (!selection || !detail) return result;
-  const listed = rows.find(({ pr }) => pr.number === selection.number);
+  const listed = inventoryRows(inventory).find(({ pr }) => pr.number === selection.number);
   const status = scopedStatus(inventory, listed ?? detail.value?.row, statusFor(selection.number));
   const current = currentStatus(status, listed ? inventory.sampledAt : detail.sampledAt);
   if (!matchesRevision(listed, current, detail)) return { ...result, selected: { kind: "revision_changed" } };
@@ -906,5 +1137,156 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
     ...result, selected: observed,
     candidate: confirmed ? { ...candidate, stage: "published", publication: "confirmed" }
       : { ...candidate, publication: "revision_changed" },
+  };
+}
+
+type FactoryRemoteSearchPorts = Pick<
+  FactoryEvidencePorts,
+  "resolveProject" | "github" | "prImportPolicy" | "importedPullRequestNumbers" | "linkedPullRequestNumbers" | "readLocalPrStates" | "now"
+>;
+
+const REMOTE_AUTHOR_FILTERS: readonly FactoryRemotePrAuthorFilter[] = ["mine", "others", "bots", "any"];
+
+function remoteSearchRequest(value: unknown) {
+  const input = record(value);
+  const projectKey = text(input.projectKey, 4096);
+  const repository = text(input.repository, 100);
+  const query = input.query === undefined ? "" : typeof input.query === "string" && input.query.length <= 400 ? input.query : undefined;
+  const author = input.author === undefined ? "any" : REMOTE_AUTHOR_FILTERS.find((filter) => filter === input.author);
+  if (!isFactoryProjectKey(projectKey) || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
+    || query === undefined || !author) {
+    throw new Error("Search pull requests for a registered GitHub project.");
+  }
+  return { projectKey, repository, query, author };
+}
+
+/**
+ * The explicit "find remote PRs" read. It only reads GitHub and local thread
+ * and import state; it never persists anything. A number or URL reads that PR
+ * directly; anything else runs a GitHub search pinned to
+ * `repo:<owner>/<name> is:pr is:open`.
+ */
+export async function searchFactoryRemotePullRequests(
+  value: unknown,
+  ports: FactoryRemoteSearchPorts,
+): Promise<FactoryRemotePrSearchResult> {
+  const { projectKey, repository: name, query: rawQuery, author } = remoteSearchRequest(value);
+  let project: Awaited<ReturnType<ProjectResolver>>;
+  try {
+    project = await ports.resolveProject(projectKey);
+  } catch (error) {
+    rethrowFactoryGitThrottleError(error);
+  }
+  const remote = project?.origin;
+  if (!project || !remote || remote.host !== HOST || remote.owner.includes("/") || remote.repo.toLowerCase() !== name.toLowerCase()) {
+    throw new Error("Search pull requests for a registered GitHub project.");
+  }
+  const parsed = parseFactoryRemotePrQuery(rawQuery, { owner: remote.owner, name: remote.repo });
+  if (parsed.kind === "invalid") throw new Error(parsed.reason);
+  const byNumber = parsed.kind === "number";
+  const response = record(await ports.github({ ...remote, provider: "github" }, {
+    path: "", graphql: true,
+    allowMissingSelectedPullRequest: byNumber,
+    body: byNumber
+      ? {
+        query: `query FactoryRemotePr($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) { id nameWithOwner selected: pullRequest(number: $number) { ${REMOTE_ROW} } }
+}`,
+        variables: { owner: remote.owner, name: remote.repo, number: parsed.number },
+      }
+      : {
+        query: `query FactoryRemotePrs($owner: String!, $name: String!, $search: String!, $limit: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) { id nameWithOwner }
+  search(query: $search, type: ISSUE, first: $limit) { issueCount nodes { ... on PullRequest { ${REMOTE_ROW} } } }
+}`,
+        variables: {
+          owner: remote.owner,
+          name: remote.repo,
+          search: factoryRemotePrSearchString({ owner: remote.owner, name: remote.repo }, parsed, author),
+          limit: FACTORY_REMOTE_PR_SEARCH_LIMIT,
+        },
+      },
+  }));
+  const data = record(response.data);
+  const repo = record(data.repository);
+  const id = text(repo.id, 256);
+  const fullName = text(repo.nameWithOwner, 101 + remote.owner.length);
+  const repoName = fullName?.split("/")[1];
+  if (!id || !repoName || fullName?.toLowerCase() !== `${remote.owner}/${remote.repo}`.toLowerCase()) repositoryError();
+  const repository = {
+    host: HOST, id, owner: remote.owner, name: repoName,
+    repositoryKey: `${HOST}/${remote.owner}/${repoName}`.toLowerCase(),
+  } as const;
+  const viewerLogin = text(record(data.viewer).login, 100);
+  const policy = normalizeFactoryPrImportPolicy(ports.prImportPolicy?.(projectKey));
+  const imported = new Set(ports.importedPullRequestNumbers?.(projectKey, `${remote.owner}/${repoName}`) ?? []);
+  const linked = new Set(await ports.linkedPullRequestNumbers?.(repository.repositoryKey) ?? []);
+  const search = record(data.search);
+  const nodes = byNumber ? (repo.selected ? [repo.selected] : []) : Array.isArray(search.nodes) ? search.nodes : [];
+  const parsedOpen: Array<{ node: RecordValue; pr: FactoryProjectPullRequest }> = [];
+  let notice: string | undefined;
+  for (const raw of nodes.slice(0, FACTORY_REMOTE_PR_SEARCH_LIMIT)) {
+    const node = record(raw);
+    if (!positiveInt(node.number, 2_147_483_647)) continue;
+    const pr = prRow(node, repository);
+    if (pr.lifecycle !== "open") {
+      notice = `#${pr.number} is ${pr.lifecycle}. Factory imports open pull requests.`;
+      continue;
+    }
+    parsedOpen.push({ node, pr });
+  }
+  const now = ports.now ?? Date.now;
+  const localStates = ports.readLocalPrStates && parsedOpen.length > 0
+    ? await ports.readLocalPrStates(
+      repository,
+      parsedOpen.map(({ pr }) => ({
+        number: pr.number,
+        ...(pr.revision?.headOid ? { headOid: pr.revision.headOid } : {}),
+        ...(pr.revision?.baseOid ? { baseOid: pr.revision.baseOid } : {}),
+      })),
+      now(),
+      { projectKey, path: project.path, waitForReviewCoverage: false },
+    )
+    : undefined;
+  const viewerLower = viewerLogin?.trim().toLowerCase();
+  const rows: FactoryRemotePrSearchRow[] = [];
+  for (const { node, pr } of parsedOpen) {
+    const login = text(record(node.author).login, 100);
+    const isBot = isFactoryBotAuthor(login, record(node.author).__typename === "Bot");
+    const isViewerAuthor = Boolean(viewerLower && login && login.trim().toLowerCase() === viewerLower);
+    const localState = localStates?.get(pr.number);
+    const hasLinkedThread = linked.has(pr.number) || factoryPullRequestHasLinkedThread({ localState });
+    const category = classifyFactoryPrScope({ author: login, isBot, viewerLogin, hasLinkedThread });
+    if (!byNumber) {
+      if (author === "bots" && !isBot) continue;
+      if (author === "others" && (isBot || isViewerAuthor)) continue;
+    }
+    const decision = factoryPrImportDecision({ category, policy, explicitlyImported: imported.has(pr.number) });
+    const updatedAt = githubTimestamp(node.updatedAt);
+    rows.push({
+      number: pr.number,
+      title: pr.title,
+      url: pr.url,
+      draft: pr.draft,
+      category,
+      ...(login ? { author: login } : {}),
+      ...(isBot ? { isBot: true } : {}),
+      ...(pr.headRefName ? { headRefName: pr.headRefName } : {}),
+      ...(pr.createdAt !== undefined ? { createdAt: pr.createdAt } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+      ...(decision.imported ? { importReason: decision.reason } : {}),
+    });
+  }
+  if (byNumber && nodes.length === 0) notice = `No pull request #${parsed.number} in ${remote.owner}/${repoName}.`;
+  const issueCount = count(search.issueCount);
+  return {
+    projectKey,
+    repository: { id, owner: remote.owner, name: repoName, repositoryKey: repository.repositoryKey },
+    ...(viewerLogin ? { viewerLogin } : {}),
+    pullRequests: rows,
+    truncated: !byNumber && issueCount !== undefined && issueCount > nodes.length,
+    ...(notice ? { notice } : {}),
   };
 }

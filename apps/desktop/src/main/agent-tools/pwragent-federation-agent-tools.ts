@@ -233,6 +233,7 @@ function inputSchemaForOperation(
         additionalProperties: false,
         required: ["instanceId"],
         properties: {
+          projectKey: { type: "string", description: "Optional exact directory key. Omit to list projects." },
           cursor: { type: "string", description: "Continuation from the previous bounded project page." },
           limit: { type: "integer", minimum: 1, maximum: NAVIGATION_QUERY_MAX_PAGE_ROWS, description: "Maximum project descriptors, default 100." },
           instanceId: {
@@ -465,7 +466,7 @@ function invalidArgumentsMessageForOperation(
     case "list_federation_instances":
       return "list_federation_instances accepts an optional non-empty query, an integer limit between 1 and 100, an optional non-empty cursor, and an optional boolean includeLoad.";
     case "list_instance_projects":
-      return "list_instance_projects requires a non-empty instanceId string, an integer limit between 1 and 100, and an optional non-empty cursor.";
+      return "list_instance_projects requires a non-empty instanceId, and accepts either an exact projectKey or a paginated listing with limit between 1 and 100 and an optional cursor.";
     case "create_instance_thread":
       return "create_instance_thread requires non-empty instanceId and projectKey strings, and accepts only known backend, workMode, worktreeBase, requiredWorkMode, and groupingMode values, and a requiredWorkMode that matches workMode.";
     case "list_attention_threads":
@@ -541,9 +542,11 @@ function normalizeListInstanceProjectsArgs(
   }
   const cursor = readTrimmedString(args.cursor);
   if (args.cursor !== undefined && (!cursor || cursor.length > 4096)) return undefined;
+  const projectKey = readTrimmedString(args.projectKey);
+  if (args.projectKey !== undefined && (!projectKey || cursor)) return undefined;
   const limit = args.limit;
   if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > NAVIGATION_QUERY_MAX_PAGE_ROWS)) return undefined;
-  return { instanceId, ...(cursor ? { cursor } : {}), ...(typeof limit === "number" ? { limit } : {}) };
+  return { instanceId, ...(projectKey ? { projectKey } : {}), ...(cursor ? { cursor } : {}), ...(typeof limit === "number" ? { limit } : {}) };
 }
 
 function normalizeCreateInstanceThreadArgs(

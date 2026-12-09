@@ -23,6 +23,10 @@ import {
   formatWebSearchLabel,
 } from "@pwragent/shared/command-action-labels";
 import { stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
+import {
+  assertNever,
+  parseTranscriptImageUrl,
+} from "@pwragent/shared/transcript-image-sources";
 import { ACP_SYNTHETIC_ARCHIVE_POSITIONS, ACP_WORKSPACE_HISTORY_URI, mergeAcpSyntheticHistory } from "./acp-workspace-history.js";
 import {
   MANAGED_REVIEW_CONTEXT_CLOSE_MARKER,
@@ -3723,7 +3727,7 @@ function readAcpUserImagePart(
     };
   }
   const uri = readString(block, "uri");
-  if (uri && (/^(?:data:image\/|pwragent-image:\/\/|https?:\/\/)/iu.test(uri))) {
+  if (uri && isAcceptedAcpImageUri(uri)) {
     return {
       type: "image",
       ...(fallbackAlt ? { alt: fallbackAlt } : {}),
@@ -3731,6 +3735,26 @@ function readAcpUserImagePart(
     };
   }
   return undefined;
+}
+
+function isAcceptedAcpImageUri(uri: string): boolean {
+  const parsed = parseTranscriptImageUrl(uri);
+  switch (parsed.kind) {
+    case "inline-data":
+      return parsed.mimeType.startsWith("image/");
+    case "local-file":
+    case "remote-http":
+      return true;
+    case "federated":
+      return parsed.ownerImage !== undefined;
+    case "malformed-protocol":
+    case "file":
+    case "blob":
+    case "other":
+      return false;
+    default:
+      return assertNever(parsed, "isAcceptedAcpImageUri");
+  }
 }
 
 export function readAcpMessageParts(

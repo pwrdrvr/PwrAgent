@@ -383,8 +383,8 @@ not verified measurements.
 In-thread agents get a `federation` tool catalog (`list_federation_instances`,
 `list_instance_projects`, `create_instance_thread`,
 `search_federation_threads`, `list_attention_threads`, `push_instance_file`) that composes the same capability-gated RPCs the
-UI uses; agent-originated cross-instance control is authorized exactly like
-operator-originated control, with enrollment as the trust boundary. Instances
+UI uses. Thread placement also checks the calling agent's access ceiling and
+the original messaging actor's grants when applicable. Instances
 describe themselves to peers with the Settings → Federation "Instance name"
 and "Purpose notes" fields, so agents can route work by what each machine is
 for. Operators can steer routing and thread-startup defaults with
@@ -402,6 +402,22 @@ call the composer's model picker uses. An agent asked for "Grok 4.7" can then
 pass `backend` and `model` to `create_instance_thread` without guessing. If
 the instance cannot list its backends, the projects still return and
 `backendsError` says why.
+
+Use `create_instance_thread` from the requesting thread with the exact instance
+and project keys. A project default above the calling thread's access ceiling
+requires an operator launch, even when the agent omits `executionMode`. If
+placement is refused, report the requested destination and settings in the
+requesting conversation. Only Director can raise a machine-pinned approval
+card. Director cards recheck the chosen instance and project at dispatch.
+
+Messaging placement requires `federation.remote_control` with the applicable
+inspection or thread creation grant. Full Access creation also checks the
+original messaging actor's Full Access permission and warning policy. A peer
+must allow messaging routing to receive delegated input carrying that actor's
+provenance. Providers without retained-source support can authorize placement
+from a live local messaging turn. The child starts as an agent turn with no
+inbound messaging event or transferable actor. If the original messaging owner
+is unavailable or cannot confirm placement authorization, the launch is refused.
 
 `create_instance_thread` and `handoff_task` accept an `environment`: an id or
 name from the project's `.codex/environments/*.toml`, or `none`. The owning

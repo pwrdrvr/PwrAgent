@@ -1540,7 +1540,7 @@ describe("Composer", () => {
 
     await waitFor(() => expect(onShowNotice).toHaveBeenCalledWith(expect.objectContaining({
       title: "Linear images not attached",
-      message: expect.stringContaining("Connect Linear in Settings → Plugins"),
+      message: expect.stringContaining("Connect Linear in Settings → Plugins & MCPs"),
     })));
   });
 
@@ -3523,6 +3523,42 @@ describe("Composer", () => {
       await new Promise((resolve) => requestAnimationFrame(resolve));
     });
     expect(screen.getByLabelText("Reply")).not.toHaveFocus();
+  });
+
+  it("honors a sidebar Escape focus request while Reply is editable and Send is unavailable", () => {
+    const thread: NavigationThreadSummary = {
+      id: "thread-b", source: "codex", title: "B", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const onFocusRequestHandled = vi.fn();
+    const content = (available: boolean, focusRequest?: ComponentProps<typeof Composer>["focusRequest"]) => (
+      <>
+        <button type="button">Selected thread</button>
+        <Composer
+          backends={[{ ...backendSummary("codex"), available }]}
+          disabled={!available}
+          skills={[]}
+          thread={thread}
+          focusRequest={focusRequest}
+          onFocusRequestHandled={onFocusRequestHandled}
+        />
+      </>
+    );
+    const view = render(content(false));
+    const origin = screen.getByRole("button", { name: "Selected thread" });
+    act(() => origin.focus());
+    const request = { threadKey: "codex:thread-b", id: 1, origin, trigger: "sidebar-escape" as const };
+    view.rerender(content(false, request));
+    const reply = screen.getByLabelText("Reply");
+    expect(reply).toHaveAttribute("contenteditable", "true");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(reply).toHaveFocus();
+    expect(onFocusRequestHandled).toHaveBeenCalledExactlyOnceWith(request.id);
+
+    act(() => origin.focus());
+    view.rerender(content(true, request));
+    expect(origin).toHaveFocus();
+    expect(onFocusRequestHandled).toHaveBeenCalledTimes(1);
   });
 
   it("preserves a user focus change after acknowledging the handoff and before the next frame", () => {
@@ -6532,10 +6568,10 @@ describe("Composer", () => {
   });
 
   it("re-arms a cold `#` anchor once the query is short again", async () => {
-    // The escape hatch. A retired anchor is keyed by the query's leading
-    // run, so deleting back past that run yields a different (shorter)
-    // key that was never retired — the same reason parking the caret
-    // right of the `#` re-arms it.
+    // The escape hatch. A retired anchor stays cold only while the query
+    // extends the one that matched nothing, so deleting back past it
+    // re-arms the anchor — the same reason parking the caret right of the
+    // `#` re-arms it.
     const currentThread: NavigationThreadSummary = {
       id: "thread-current",
       title: "Current thread",
@@ -6565,7 +6601,7 @@ describe("Composer", () => {
 
     const textbox = screen.getByRole("textbox", { name: "Reply" });
     // Mistyped past the threshold — the apostrophe means this matches
-    // nothing, so the anchor goes cold on key "bobs bes".
+    // nothing, so the anchor goes cold.
     fireEvent.change(textbox, { target: { value: "Ask #Bobs Best Thrxxx" } });
     await waitFor(() => {
       expect(
@@ -6580,6 +6616,223 @@ describe("Composer", () => {
     });
     expect(
       within(listbox).getByRole("option", { name: /#Bob's Best Thread 3000/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("re-arms a `#` anchor after backspacing out of a typo", async () => {
+    // Operator repro: `#Factory p` listed the thread, `#Factory px` matched
+    // nothing, and backspacing to `#Factory p` must list it again. The
+    // typo shares its first eight characters with the live query.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    const findOption = async () => within(
+      await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+    ).getByRole("option", { name: /#Factory pilot live walkthrough/ });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    expect(await findOption()).toBeInTheDocument();
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory px" } });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("listbox", { name: "Threads and pull requests" }),
+      ).not.toBeInTheDocument();
+    });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    expect(await findOption()).toBeInTheDocument();
+  });
+
+  it("keeps an Escaped `#` popover closed while typing on, until the caret leaves", async () => {
+    // Escape names the `#`, not its query: typing ` p` after it must not
+    // bring the popover back, but leaving the reference and returning does.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" }) as HTMLTextAreaElement;
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory" } });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(listbox()).not.toBeInTheDocument();
+
+    act(() => textbox.setSelectionRange(2, 2));
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    act(() => textbox.setSelectionRange(14, 14));
+    const reopened = await screen.findByRole("listbox", {
+      name: "Threads and pull requests",
+    });
+    expect(
+      within(reopened).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not retire a `#` query as cold just because Escape hid its rows", async () => {
+    // Escape hides the popover, so the picker has no rows. That is not the
+    // query matching nothing: coming back to the reference must list the
+    // thread again rather than finding the `#` gone cold.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" }) as HTMLTextAreaElement;
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory pilot" } });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    act(() => textbox.setSelectionRange(2, 2));
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    act(() => textbox.setSelectionRange(18, 18));
+    expect(
+      within(
+        await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+      ).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("drops an Escaped `#` dismissal when the composer switches threads", async () => {
+    const threadOne: NavigationThreadSummary = {
+      id: "thread-one",
+      title: "First thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const threadTwo: NavigationThreadSummary = {
+      id: "thread-two",
+      title: "Second thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const composer = (thread: NavigationThreadSummary) => (
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={thread}
+        threads={[threadOne, threadTwo, targetThread]}
+      />
+    );
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+    const { rerender } = render(composer(threadOne));
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), {
+      target: { value: "Fix #Factory" },
+    });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Reply" }), { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+
+    rerender(composer(threadTwo));
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), {
+      target: { value: "Fix #Factory" },
+    });
+    expect(
+      within(
+        await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+      ).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
     ).toBeInTheDocument();
   });
 

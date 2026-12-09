@@ -15,12 +15,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
 import { ThreadChip } from "../ThreadChip";
+import { ThreadInfoCard } from "../ThreadInfoCard";
+import { checkLabelContentNameMatch } from "../../../test/ui-interaction-invariants";
 import {
   clearThreadInfoCostCache,
   readThreadInfoCost,
   threadInfoCost,
   threadInfoFacts,
   threadInfoOwner,
+  threadInfoRowFacts,
 } from "../thread-info";
 
 const THREAD_ID = "7f3c91d2-4b8e-7a10-9c5d-2e6f0a1b3c48";
@@ -357,5 +360,145 @@ describe("thread chip hover card", () => {
 
     expect(screen.queryByRole("tooltip")).toBeNull();
     expect(api.readThreadFamilyPricing).not.toHaveBeenCalled();
+  });
+});
+
+describe("ThreadInfoCard row accessibility invariants", () => {
+  it("preserves WCAG 2.5.3 Label in Name across default, folder-copied, branch-copied, and reset states", () => {
+    vi.useFakeTimers();
+    try {
+      const onCopyFolder = vi.fn();
+      const onCopyBranch = vi.fn();
+      const { container } = render(
+        <ThreadInfoCard
+          link={{ backend: "codex", threadId: THREAD_ID, title: "" }}
+          label="Thread title"
+          info={{
+            facts: threadInfoFacts(summary()),
+            factsState: "ready",
+            cost: { state: "idle" },
+          }}
+          row={{
+            backendLabel: "Codex",
+            folders: [
+              { label: "PwrAgnt", path: "/worktrees/a/PwrAgnt", kind: "worktree" },
+              { label: "docs", path: "/src/docs", kind: "local" },
+            ],
+            machine: { label: "This machine", local: true },
+            branch: { name: "feat/sidebar-card", kind: "worktree" },
+            todos: { count: 2, noun: "to-do", lead: "Verify copy state", unread: 1 },
+          }}
+          onCopyFolder={onCopyFolder}
+          onCopyBranch={onCopyBranch}
+          onShowTodos={vi.fn()}
+        />,
+      );
+
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      const folderButton = container.querySelector<HTMLButtonElement>("button[data-fact='folder']")!;
+      fireEvent.click(folderButton);
+      expect(onCopyFolder).toHaveBeenCalledTimes(1);
+      expect(folderButton).toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      const branchButton = container.querySelector<HTMLButtonElement>("button[data-fact='branch']")!;
+      fireEvent.click(branchButton);
+      expect(onCopyBranch).toHaveBeenCalledTimes(1);
+      expect(branchButton).toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      act(() => {
+        vi.advanceTimersByTime(1200);
+      });
+      expect(branchButton).not.toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("ThreadInfoCard messaging and hidden values", () => {
+  const topic = {
+    bindingId: "binding-tg-1",
+    platform: "telegram",
+    conversationKind: "topic",
+    conversationTitle: "Git worktree sharing — research",
+    parentTitle: "PwrAgent M5 Group",
+  } as const;
+  const channel = {
+    bindingId: "binding-sl-1",
+    platform: "slack",
+    conversationKind: "channel",
+    conversationTitle: "release-train",
+  } as const;
+
+  function renderRowCard(pointedFact?: Parameters<typeof ThreadInfoCard>[0]["pointedFact"]) {
+    const thread = summary({ messagingBindings: [topic, channel] });
+    const row = threadInfoRowFacts(thread, {
+      backendLabel: "Codex",
+      machine: { label: "M5 Max", local: true },
+    });
+    return render(
+      <ThreadInfoCard
+        link={{ backend: "codex", threadId: THREAD_ID, title: "" }}
+        label="Thread title"
+        info={{ facts: threadInfoFacts(thread), factsState: "ready", cost: { state: "idle" } }}
+        row={{
+          ...row,
+          folders: [
+            { label: "PwrAgnt", path: "/Users/me/.pwragent/worktrees/mxg8z412/PwrAgnt", kind: "worktree" },
+            { label: "docs", path: "/Users/me/src/docs", kind: "local" },
+          ],
+        }}
+        pointedFact={pointedFact}
+        onCopyFolder={vi.fn()}
+      />,
+    );
+  }
+
+  it("lists each binding in full, with its labelled details as the row's tooltip", () => {
+    const { container } = renderRowCard();
+    const rows = container.querySelectorAll<HTMLElement>("[data-fact^='messaging:']");
+    expect([...rows].map((row) => row.dataset.fact)).toEqual([
+      "messaging:binding-tg-1",
+      "messaging:binding-sl-1",
+    ]);
+    // Nothing elided: the chip's "Git worktree shari…" is the whole name here.
+    expect(rows[0]).toHaveTextContent("PwrAgent M5 Group / Git worktree sharing — research topic");
+    expect(rows[0]).toHaveAttribute(
+      "data-tooltip",
+      "Telegram\nType: SuperGroup topic\nSuperGroup: PwrAgent M5 Group\nTopic: Git worktree sharing — research",
+    );
+    expect(rows[0]).toHaveClass("tooltip-target");
+    expect(rows[0]).not.toHaveAttribute("data-tooltip-if-clipped");
+    expect(rows[1]).toHaveTextContent("#release-train channel");
+    expect(checkLabelContentNameMatch(container)).toEqual([]);
+  });
+
+  it("marks the binding row its pointed-at chip answers for, and only that one", () => {
+    const { container } = renderRowCard("messaging:binding-sl-1");
+    expect(container.querySelector("[data-fact='messaging:binding-sl-1']"))
+      .toHaveClass("thread-info-card__fact--pointed");
+    expect(container.querySelector("[data-fact='messaging:binding-tg-1']"))
+      .not.toHaveClass("thread-info-card__fact--pointed");
+  });
+
+  it("shows the folder paths the card never prints, and repeats clipped values only when clipped", () => {
+    const { container } = renderRowCard();
+    const folder = container.querySelector<HTMLElement>("[data-fact='folder']")!;
+    expect(folder).toHaveAttribute(
+      "data-tooltip",
+      "/Users/me/.pwragent/worktrees/mxg8z412/PwrAgnt\n/Users/me/src/docs",
+    );
+    expect(folder).not.toHaveAttribute("data-tooltip-if-clipped");
+    const branch = container.querySelector<HTMLElement>("[data-fact='branch']")!;
+    expect(branch).toHaveAttribute("data-tooltip", "fix/archived-worktree-reaudit");
+    expect(branch).toHaveAttribute("data-tooltip-if-clipped");
+    expect(branch.querySelector("[data-tooltip-clip]")).toHaveTextContent("fix/archived-worktree-reaudit");
+    const title = container.querySelector<HTMLElement>(".pr-status-card__title")!;
+    expect(title).toHaveAttribute("data-tooltip-if-clipped");
+    expect(title).toHaveAttribute("data-tooltip-clip");
   });
 });

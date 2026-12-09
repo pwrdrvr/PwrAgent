@@ -17,6 +17,7 @@ import type {
   ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import { PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES, PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/federation-tools";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { getMainLogger } from "../log.js";
 import { lazyModule } from "../lazy-module.js";
@@ -102,6 +103,7 @@ const MCP_SESSION_HEADER = "Mcp-Session-Id";
 const JOB_MONITOR_CATALOG_SCOPE = "jobMonitorCatalog";
 // These tools key mutation admission or receipts by the internal call ID.
 const MCP_TOOLS_REQUIRING_SESSION = new Set([
+  "create_instance_thread",
   "handoff_task",
   "move_thread_workspace",
   "research_assign",
@@ -131,6 +133,8 @@ const agentToolMcpLog = getMainLogger("pwragent:agent-tool-mcp");
 export type AgentToolMcpClientContext = {
   backend: AppServerBackendKind;
   threadId?: string;
+  /** A saved Codex messaging Agent whose native catalog cannot be refreshed. */
+  federationPlacementOnly?: true;
   /** Stdio has a restricted catalog. The managed gateway includes selected connections. */
   stdioFallback?: boolean | "managed-connections";
   managedReview?: boolean;
@@ -462,6 +466,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       ...(context.stdioFallback ? { stdioFallback: context.stdioFallback } : {}),
       ...(context.managedReview ? { managedReview: true } : {}),
       ...(context.taskMonitor ? { taskMonitor: true as const } : {}),
+      ...(context.federationPlacementOnly ? { federationPlacementOnly: true as const } : {}),
       ...(context.tokenMiserEnabled ? { tokenMiserEnabled: true } : {}),
       ...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
     };
@@ -921,8 +926,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         "PwrAgent MCP tools are callable only during an active turn on the registered thread.",
       );
     }
-    if (!allowsStdioFallbackTool(clientContext, request.params.name)) {
-      return forbiddenMcpResponse("This tool is unavailable to this ACP stdio client.");
+    if (!allowsClientTool(clientContext, request.params.name)) {
+      return forbiddenMcpResponse("This tool is unavailable to this PwrAgent MCP client.");
     }
     let { name, arguments: args } = request.params;
     if (usesAcpCatalogDiscovery(clientContext) && (name === PWRAGENT_TOOL_SEARCH || name === CALL_PWRAGENT_TOOL)) {
@@ -941,7 +946,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           return invalidMcpArguments("Provide a toolName and an arguments object.");
         }
         if (!await this.resolveMcpTool(clientContext, target.name)) {
-          return target.name === CREATE_JOB_MONITOR && allowsStdioFallbackTool(clientContext, target.name)
+          return target.name === CREATE_JOB_MONITOR && allowsClientTool(clientContext, target.name)
             ? forbiddenMcpResponse("Job Monitor creation is unavailable for this thread.")
             : unsupportedMcpTool();
         }
@@ -1069,7 +1074,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
 
   /** One tool in the full allowed catalog, without checking the others. */
   private async resolveMcpTool(context: AgentToolMcpClientContext, name: string): Promise<AgentMcpTool | undefined> {
-    if (!allowsStdioFallbackTool(context, name)) return undefined;
+    if (!allowsClientTool(context, name)) return undefined;
     const catalogs = await this.options.resolveCatalogs(context);
     const matches = catalogs
       .flatMap((catalog) => catalog.router.buildMcpTools())
@@ -1084,7 +1089,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     for (const catalog of await this.options.resolveCatalogs(context)) {
       for (const tool of catalog.router.buildMcpTools()) {
         if (only && !only.has(tool.name)) continue;
-        if (!allowsStdioFallbackTool(context, tool.name)) continue;
+        if (!allowsClientTool(context, tool.name)) continue;
         if (!await this.isToolAdvertised(tool.name, context)) continue;
         if (toolsByName.has(tool.name)) {
           throw new Error(`Duplicate PwrAgent MCP tool name: ${tool.name}`);
@@ -1275,7 +1280,8 @@ function unsupportedMcpTool(): AgentMcpToolCallResponse {
   }));
 }
 
-function allowsStdioFallbackTool(context: AgentToolMcpClientContext, name: string): boolean {
+function allowsClientTool(context: AgentToolMcpClientContext, name: string): boolean {
+  if (context.federationPlacementOnly) return FEDERATION_THREAD_PLACEMENT_TOOLS.has(name);
   return !context.stdioFallback || name === "agent_memory" || name === "list_reviews"
     || (context.taskMonitor && (name === "inject_progress" || name === "complete_monitoring"))
     || (usesAcpCatalogDiscovery(context) && (
@@ -1316,6 +1322,7 @@ function boundThreadKey(
     context.stdioFallback ?? false,
     context.managedReview === true,
     context.taskMonitor === true,
+    context.federationPlacementOnly === true,
   ]);
 }
 

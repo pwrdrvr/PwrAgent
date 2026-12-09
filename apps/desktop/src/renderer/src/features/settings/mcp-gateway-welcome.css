@@ -1,0 +1,122 @@
+/* Settings → Plugins & MCPs → MCP Gateway with nothing set up: a heading, one
+   sentence, and three ways to start. It sits in the section card's own band,
+   so only the tiles are framed. */
+.mcp-gateway-welcome {
+  padding: 4px 0 2px;
+}
+
+.mcp-gateway-welcome__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.mcp-gateway-welcome__lede {
+  margin: 6px 0 0;
+  max-width: 68ch;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Flex rather than grid: tiles share a row equally, and the ones that wrap
+   below an open composer still fill theirs. */
+.mcp-gateway-welcome__tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.mcp-gateway-welcome__tile {
+  flex: 1 1 200px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  padding: 14px 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.mcp-gateway-welcome__tile--primary {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-panel-elevated));
+}
+
+/* The composer opened into its full form: it takes the whole row, and the
+   other tiles move below it. */
+.mcp-gateway-welcome__tile--primary:has(> form.settings-mcp-add) {
+  flex-basis: 100%;
+}
+
+.mcp-gateway-welcome__icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-bottom: 2px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mcp-gateway-welcome__icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.mcp-gateway-welcome__tile-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.mcp-gateway-welcome__tile-text {
+  flex: 1 1 auto;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.mcp-gateway-welcome__action {
+  margin-top: 6px;
+}
+
+/* The collapsed composer is the tile's field, not a box of its own: the
+   paste field fills the row and Add server wraps under it when narrow. */
+.mcp-gateway-welcome__tile > .settings-mcp-add {
+  align-self: stretch;
+  margin: 6px 0 0;
+}
+
+.mcp-gateway-welcome__tile > .settings-mcp-add--collapsed {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.mcp-gateway-welcome__tile > .settings-mcp-add--collapsed > .settings-input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.mcp-gateway-welcome__tile > .settings-mcp-add--collapsed > .button {
+  flex: 0 0 auto;
+}
+
+/* With connections set up, the wrappers that hold the welcome layout's place
+   step aside, so the bar, composer and rows stack in the section as before. */
+.mcp-gateway-connections,
+.mcp-gateway-connections__slot {
+  display: contents;
+}

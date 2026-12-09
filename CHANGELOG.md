@@ -1,5 +1,42 @@
 # Changelog
 
+## v1.6.15 - 2026-12-08
+
+- Factory Setup - Follow guided setup, review dry-run results, check fleet health, and recover stalled work. Go-live confirmation targets the selected project, and receipts link to the corresponding work.
+- Factory Scheduling - Place work across eligible hosts within capacity limits. Use leases to coordinate ownership and cap work in progress by state.
+- Navigation - Find Settings entries in the jump palette. Open the extra pull request list beside the sidebar, and keep a dismissed reference picker closed while continuing to type.
+- Reliability - Improve review Auto-fix and thread dependency coordination, tighten transcript image handling, and keep overlays and notices usable in narrow windows.
+
+## v1.6.14 - 2026-12-08
+
+- Settings and MCP - Search for pages, cards, and individual settings. Add MCP servers from an inline card, connect multiple accounts to the same server URL, and use GitHub Enterprise hosts with GitHub MCP.
+- Federation - Pair with short codes, QR codes, or deep links. Short-code pairing uses CPace v2, and setup can verify that the peer is reachable through the selected route, including Cloudflare Access.
+- Factory - Work with remote-only projects, control Semi-auto on peers, and continue linked work after multiple PRs merge. Keep PR cards scoped to opted-in repositories and explicitly linked or imported work.
+- Managed Reviews - Discover available review options and configure whether to approve automatically.
+- Reliability - Preserve Windows tool images in live and reopened transcripts, keep Federation summaries consistent during refreshes, and require an existing Codex home when using saved sign-in.
+
+## v1.6.13 - 2026-12-08
+
+- Factory - Run pre-PR threads, managed reviews, and workflow steps across Federation peers. Improve the layout of Factory controls and keep project scope consistent when reading Factory data.
+- Federation - Repair Tailscale CLI setup and make pairing easier to find. Keep remote viewer updates scoped to the correct window and handle Claude and ACP tool images consistently in live and restored transcripts.
+- Turn Reliability - Make durable turn requests, runtime lease handoffs, and recovery more reliable when operations overlap.
+- Thread Cards - See committed line counts for the branch directly on its thread card.
+
+## v1.6.12 - 2026-12-08
+
+- Turn Queue and Research - Keep queued turns moving as capacity is freed, and make Research stop and resume more reliable when workers or owners disconnect.
+- Factory - Keep conditional merges responsive to changes in readiness and recheck current gates before merging.
+- Federation and Transcripts - Handle images consistently across live and restored threads, including images returned by Codex tools. Keep the Federation toggle responsive when offline and keep transcript PR cards in place during merge confirmation.
+- Accessibility - Align the accessible names of thread options and copy controls with their visible labels, and refine Settings navigation spacing.
+
+## v1.6.11 - 2026-12-07
+
+- Saved Prompts - Find recently used prompts, manage them in Settings, and use fields to customize a prompt before sending. Open the prompt picker with /p.
+- Factory and Director Voice - Handle voice requests in private, temporary workers while keeping approvals accessible. Restore PR readiness when a PR leaves the merge queue, and keep linked threads and tool state in sync.
+- Federation - Preserve live images and file previews across machines, keep launchpad preferences with the owning machine, and make Move Work easier to use with many machines or long names.
+- Transcripts and Workspaces - Load ACP activity details on demand and fetch incremental transcript updates. Reduce Git checks during directory status refreshes, preserve the worktree selected on a to-do, and keep drafts in view when changing projects.
+- File Access and Token Miser - Tighten transcript and preview file access, and scope Codex Token Miser hooks to the owning app.
+
 ## v1.6.10 - 2026-12-07
 
 - Factory - Set up project workflows from agent threads and intake work from multiple trackers or local sources. Reset delivery-loop sources to repository defaults or change the Linear team without re-enrolling.

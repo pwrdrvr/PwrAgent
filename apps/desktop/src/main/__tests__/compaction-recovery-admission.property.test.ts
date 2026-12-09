@@ -39,6 +39,7 @@ function runtime(change: string, boundary: string) {
   Object.assign(client, {
     options: {}, initialized: true, pendingCloses: 0, closeGeneration: 0, serverGeneration: 0,
     threadUnloadGenerations: new Map(), activeRequests: new Set(), now: () => 0,
+    directorWorkers: new Map(), retiredDirectorWorkers: new Map(),
     ensureInitialized: async () => { mutate("initialize"); },
     getProtocolCompatibility: () => ({}),
     rawConnection: { request: async (method: string, params: unknown) => {
@@ -51,6 +52,7 @@ function runtime(change: string, boundary: string) {
     } },
   });
   Object.assign(registry, {
+    codexClient: client,
     factoryBuilderStarts: new Map(),
     compactionRecoveryStops: new Map(), compactionRecoveryAdmissions: new Map(),
     threadInterruption: { interruptTurn: interrupted },

@@ -60,6 +60,20 @@ function activeOption(trigger: HTMLElement): HTMLElement | null {
   return id === null ? null : document.getElementById(id);
 }
 
+describe("Select value tooltip", () => {
+  // Review: a tooltip added for one narrow field appeared on every Select
+  // in the app, repeating labels that were never truncated.
+  it("shows the chosen label as a tooltip only when asked", () => {
+    const { rerender } = render(<Select value="hours" options={OPTIONS} onChange={() => {}} aria-label="Unit" />);
+    const value = () => screen.getByRole("combobox", { name: "Unit" }).querySelector(".select-trigger__value");
+    expect(value()).not.toHaveAttribute("data-tooltip");
+    expect(value()).not.toHaveAttribute("title");
+    rerender(<Select value="hours" options={OPTIONS} onChange={() => {}} aria-label="Unit" valueTooltip />);
+    expect(value()).toHaveAttribute("data-tooltip", "Hours");
+    expect(value()).toHaveClass("tooltip-target");
+  });
+});
+
 describe("Select", () => {
   it("is a collapsed combobox named by its label, showing the chosen label", () => {
     const { trigger } = setup();

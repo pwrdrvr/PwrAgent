@@ -75,6 +75,7 @@ export interface FactoryTrackerFetchResult {
   complete: boolean;
   warnings: string[];
   workflowStatuses?: FactoryTrackerWorkflowStatus[];
+  linearIssueCounts?: import("@pwragent/shared/factory-delivery-loop").FactoryLinearIssueCounts;
 }
 
 export interface FactoryTrackerTransitionStateInput {
@@ -208,6 +209,7 @@ export interface CompositeFactoryTrackerFetchResult {
   succeededByKind: Record<FactoryTrackerKind, boolean>;
   warnings: string[];
   linearWorkflowStatuses?: FactoryTrackerWorkflowStatus[];
+  linearIssueCounts?: FactoryTrackerFetchResult["linearIssueCounts"];
 }
 
 export interface CompositeFactoryTracker {
@@ -311,6 +313,7 @@ export function createCompositeFactoryTracker(
       };
       const warnings: string[] = [];
       let linearWorkflowStatuses: FactoryTrackerWorkflowStatus[] | undefined;
+      let linearIssueCounts: FactoryTrackerFetchResult["linearIssueCounts"];
 
       for (const kind of enabledKinds) {
         if (input.signal.aborted) {
@@ -332,6 +335,7 @@ export function createCompositeFactoryTracker(
           if (kind === "linear" && result.workflowStatuses) {
             linearWorkflowStatuses = result.workflowStatuses;
           }
+          if (kind === "linear") linearIssueCounts = result.linearIssueCounts;
         } catch (error) {
           if (input.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
             throw error;
@@ -363,6 +367,7 @@ export function createCompositeFactoryTracker(
         succeededByKind,
         warnings,
         ...(linearWorkflowStatuses ? { linearWorkflowStatuses } : {}),
+        ...(linearIssueCounts ? { linearIssueCounts } : {}),
       };
     },
 

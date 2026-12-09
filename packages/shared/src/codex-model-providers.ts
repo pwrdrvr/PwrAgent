@@ -642,12 +642,41 @@ function normalizeModelReference(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
+function modelReferenceTokens(value: string): string[] {
+  return value.toLowerCase().match(/[a-z]+|\d+(?:[.-]\d+)*/g) ?? [];
+}
+
+function optionMatchesReferenceTokens(
+  option: {
+    id: string;
+    label?: string;
+    providerId?: string;
+    providerLabel?: string;
+  },
+  queryTokens: readonly string[],
+): boolean {
+  const upstream = parseCodexProviderModelId(option.id).model;
+  const rawSources = [
+    option.id,
+    upstream,
+    option.label,
+    option.providerId,
+    option.providerLabel,
+  ].filter((name): name is string => Boolean(name));
+  const tokenSet = new Set(
+    rawSources.flatMap(modelReferenceTokens).map((token) => token.replace(/-/g, ".")),
+  );
+  return queryTokens.every((token) => tokenSet.has(token.replace(/-/g, ".")));
+}
+
 /**
  * Resolve a model an Agent or person named to one option id. The exact id
  * always wins, and a bare Claude id stays itself when it names a 200k / 1M
  * pair. Otherwise a name such as `Refuseless / GLM-5.3 abliterated`
  * matches when it equals one option's provider plus model, or its model
- * alone, compared without case, spaces or punctuation. A name that fits
+ * alone, compared without case, spaces or punctuation. If no exact normalized
+ * form matches, an unambiguous token-subset match (such as `Astra 6.2` ->
+ * `gpt-6.2-astra`) resolves when it fits exactly one option. A name that fits
  * several options matches none.
  */
 export function resolveModelOptionReference<T extends {
@@ -672,7 +701,13 @@ export function resolveModelOptionReference<T extends {
     const forms = [...names, ...providers.flatMap((provider) => names.map((name) => `${provider}${name}`))];
     return forms.some((form) => normalizeModelReference(form) === wanted);
   });
-  return matches.length === 1 ? { id: matches[0].id, candidates: matches } : { candidates: matches };
+  if (matches.length === 1) return { id: matches[0].id, candidates: matches };
+  if (matches.length > 1) return { candidates: matches };
+  const queryTokens = [...new Set(modelReferenceTokens(reference))];
+  const tokenMatches = options.filter((option) => optionMatchesReferenceTokens(option, queryTokens));
+  return tokenMatches.length === 1
+    ? { id: tokenMatches[0].id, candidates: tokenMatches }
+    : { candidates: tokenMatches };
 }
 
 /** A model's name with its provider when it is not Codex's default one. */

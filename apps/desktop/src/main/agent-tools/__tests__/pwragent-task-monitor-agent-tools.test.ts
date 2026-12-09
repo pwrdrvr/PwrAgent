@@ -55,10 +55,12 @@ describe("PwrAgent task monitor agent tools", () => {
     // 105 with schedule_follow_up, 106 with agent_memory, 107 with list_stacks, 110 with local stack operations.
     // 111 with publish_stack_layer, 112 with notify_operator, 113 with create_pull_request_stack,
     // 115 with list_thread_terminals and read_terminal_output,
-    // 124 with the nine Factory tools.
-    expect(dynamicTools).toHaveLength(124);
+    // 124 with the nine Factory tools,
+    // 125 with bulk mutate_threads.
+    expect(dynamicTools).toHaveLength(125);
     for (const name of [
       "agent_memory",
+      "mutate_threads",
       "list_thread_terminals",
       "read_terminal_output",
       "read_factory_project_setup",

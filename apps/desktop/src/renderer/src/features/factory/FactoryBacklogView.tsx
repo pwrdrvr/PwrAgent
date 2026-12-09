@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   threadTodoBlockingItems,
   type ThreadTodo,
@@ -10,14 +10,31 @@ import {
 import {
   FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   FACTORY_TRACKER_KINDS,
-  mapDeliveryStateToColumn,
   type FactoryDeliveryLoopCommand,
   type FactoryDeliveryLoopConfigSource,
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopSnapshot,
+  type FactoryDeliveryLoopWipStage,
+  type FactoryItemPlacementOverride,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
+import {
+  deriveFactoryAuthoritySummary,
+  deriveFactoryDryRunPlan,
+  deriveFactoryLandingGates,
+  resolveFactoryRefineryDescriptor,
+  type FactoryDryRunPlanRow,
+  type FactoryHostRef,
+  type FactoryItemAttempt,
+  type FactoryReadSourceStatus,
+} from "@pwragent/shared/factory-guided-setup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import { FactoryAuthoritySummary } from "./FactoryAuthoritySummary";
+import { FactoryLinearScopeFields, FactoryLinearScopeWarning, FactoryLinearStatusCounts, isWholeTeamScope, resolveLinearProjectOption, uniqueLinearProjectMatch, useLinearScopeDraft, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
+import { FactoryDryRunPlan, FactoryGoLiveConfirm, FactoryPlanChip } from "./FactoryDryRunPlan";
+import { FactoryAdoptThreadDialog, FactoryExternalThreads, type FactoryAdoptTarget } from "./FactoryExternalThreads";
 import {
   CheckIcon,
   GitHubIcon,
@@ -29,14 +46,36 @@ import {
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
 import { StaleTodosTray } from "../thread-todos/StaleTodosTray";
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 
-const EMPTY_BACKLOG_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
 import type { FactoryDeliveryLoopCommandOutcome } from "./FactoryDeliveryLoopPanel";
+import {
+  computeProjectDeliveryLoopMeta,
+  formatDeliveryLoopClockTime,
+  resolveFactoryProjectFederationPolicy,
+  resolveFactoryProjectOwnerHost,
+  selectScopedDeliveryLoopSnapshots,
+  type ProjectDeliveryLoopMeta,
+} from "./factory-backlog-aggregation";
+import {
+  BacklogBlockedReason,
+  BacklogPlacementSelect,
+  DeliveryLoopCapacityStrip,
+  HostPill,
+  LeaseIndicator,
+  PlacementBadge,
+  ReclaimDisclosure,
+  deriveIssueLeaseIndicator,
+  formatPlacementBlockDisplay,
+  issueRequiresLockedOutpost,
+  toPlacementHostUiOptions,
+  type PlacementHostUiOption,
+} from "./FactoryPlacementControls";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
   buildBacklogStartRequest,
@@ -45,6 +84,9 @@ import {
   type BacklogStartHostOption,
 } from "./factory-federation-todos";
 import { formatFactoryError, threadTodoUrl } from "./prepare-for-merge";
+
+const EMPTY_BACKLOG_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
+const EMPTY_PLACEMENT_HOSTS: readonly PlacementHostUiOption[] = [];
 
 type BacklogSourceFilter = "all" | "todo" | "linear" | "github";
 
@@ -64,6 +106,16 @@ export interface UnifiedBacklogRow {
   externalUrl?: string;
 }
 
+function findVerticalClipAncestor(element: HTMLElement): HTMLElement | null {
+  for (let anc = element.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+    const overflowY = getComputedStyle(anc).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll" || overflowY === "hidden" || overflowY === "clip") {
+      return anc;
+    }
+  }
+  return element.closest<HTMLElement>(".factory-backlog");
+}
+
 function BacklogRowMenu(props: {
   row: UnifiedBacklogRow;
   onPromote?: () => void;
@@ -73,15 +125,43 @@ function BacklogRowMenu(props: {
 }) {
   const { row, onPromote, onDismiss, onOpenThread, onOpenExternal } = props;
   const [open, setOpen] = useState(false);
+  const [openAbove, setOpenAbove] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback(() => setOpen(false), []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setOpenAbove(false);
+      return;
+    }
+    const triggerEl = triggerRef.current;
+    const menuEl = menuRef.current;
+    if (!triggerEl || !menuEl) return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const menuHeight = menuEl.getBoundingClientRect().height;
+    const clipHost = findVerticalClipAncestor(triggerEl);
+    const hostRect = clipHost?.getBoundingClientRect();
+    const hostInnerTop = hostRect && clipHost ? hostRect.top + clipHost.clientTop : 0;
+    const hostInnerBottom = hostRect && clipHost
+      ? (clipHost.clientHeight > 0 ? hostInnerTop + clipHost.clientHeight : hostRect.bottom)
+      : window.innerHeight;
+    const clipTop = Math.max(0, hostInnerTop);
+    const clipBottom = Math.min(window.innerHeight, hostInnerBottom);
+    const spaceBelow = clipBottom - triggerRect.bottom - 4;
+    const spaceAbove = triggerRect.top - clipTop - 4;
+    setOpenAbove(spaceBelow < menuHeight + 4 && spaceAbove > spaceBelow);
+  }, [open]);
 
   useMenuNavigation({
     open,
     menuRef,
     triggerRef,
-    onClose: () => setOpen(false),
+    onClose: closeMenu,
   });
+  // `useMenuNavigation` owns the keyboard only. A press on the trigger is
+  // left to its toggle; one anywhere else closes the menu.
+  useDismissOnOutsidePointer(open, menuRef, closeMenu, triggerRef);
 
   if (!onPromote && !onDismiss && !onOpenThread && !onOpenExternal) return null;
 
@@ -99,7 +179,13 @@ function BacklogRowMenu(props: {
         <MoreHorizontalIcon size={15} />
       </button>
       {open ? (
-        <div ref={menuRef} className="factory-brow-menu" role="menu" tabIndex={-1}>
+        <div
+          ref={menuRef}
+          className="factory-brow-menu"
+          data-placement={openAbove ? "above" : "below"}
+          role="menu"
+          tabIndex={-1}
+        >
           {onPromote ? (
             <button
               type="button"
@@ -167,12 +253,12 @@ export interface FactoryBacklogViewProps {
   localMachineLabel?: string;
   startHostOptions: readonly BacklogStartHostOption[];
   deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
+  deliveryLoopSnapshots?: readonly FactoryDeliveryLoopSnapshot[];
   deliveryLoopBusy?: boolean;
   deliveryLoopProject?: FactoryProjectOption;
   linearTeamKey?: string;
-  availableLinearTeams?: readonly { key: string; label: string }[];
-  onChangeLinearTeam?: (teamKey: string) => void;
-  onJumpToPr?: (prNumber: number) => void;
+  linearTeamByProject?: Readonly<Record<string, string | undefined>>;
+  onJumpToPr?: (prNumber: number, projectKey?: string, prUrl?: string) => void;
   onDeliveryLoopCommand?: (
     command: FactoryDeliveryLoopCommand,
   ) => Promise<FactoryDeliveryLoopCommandOutcome | boolean | void>;
@@ -182,6 +268,20 @@ export interface FactoryBacklogViewProps {
   onTodosRefresh?: () => void;
   /** Optional loaded thread staleness context map (zero I/O, zero SQLite writes). */
   threadStalenessByKey?: ReadonlyMap<string, ThreadTodoStalenessThreadContext>;
+  /** Optional policy, federation, attempt, and read-health context for Who acts + Dry-run plan. */
+  autopilotSnapshot?: FactoryAutopilotProjectSnapshot;
+  autopilotSnapshotsByProject?: Readonly<Record<string, FactoryAutopilotProjectSnapshot | undefined>>;
+  federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
+  federationPoliciesByRepo?: Readonly<Record<string, FactoryFederationRepositoryPolicySummary | undefined>>;
+  attemptsByItem?: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
+  readHealthBySource?: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
+  onGoLive?: (params: {
+    projectKey: string;
+    projectLabel?: string;
+    planProjectKey: string;
+    dispatchedRows: readonly FactoryDryRunPlanRow[];
+    linearTeamKey?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 function formatPipelineStage(issue: FactoryDeliveryLoopIssueInput): string {
@@ -224,13 +324,13 @@ function formatSourceProvenance(
 ): { label: string; title: string } | undefined {
   const sources = snapshot.configSources;
   if (!sources) return undefined;
-  if (sources.trackers === "default" && sources.redMain === "default") return undefined;
-  const label = sources.trackers === "profile" || sources.redMain === "profile"
+  if (sources.trackers === "default" && sources.redMain === "default" && !sources.linearScope) return undefined;
+  const label = sources.trackers === "profile" || sources.redMain === "profile" || sources.linearScope === "profile"
     ? "Saved to this profile"
     : "From .pwragent/FACTORY.md";
   return {
     label,
-    title: `Sources: ${describeConfigSource(sources.trackers)} · Red main: ${describeConfigSource(sources.redMain)}. Choices saved to this profile override the repository file.`,
+    title: `Sources: ${describeConfigSource(sources.trackers)} · Red main: ${describeConfigSource(sources.redMain)}${sources.linearScope ? ` · Linear scope: ${describeConfigSource(sources.linearScope)}` : ""}. Choices saved to this profile override the repository file.`,
   };
 }
 
@@ -291,13 +391,6 @@ function formatIssueBacklogDetails(
   return { ready, dependencyLabel, stopLine };
 }
 
-function isIssueInDeliveryPipeline(issue: FactoryDeliveryLoopIssueInput): boolean {
-  if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") return false;
-  if (issue.liveTask?.status === "running") return true;
-  const col = mapDeliveryStateToColumn(issue.state);
-  return col === "in_progress" || col === "in_review";
-}
-
 export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const {
     scope,
@@ -311,11 +404,11 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     localMachineLabel,
     startHostOptions,
     deliveryLoopSnapshot,
+    deliveryLoopSnapshots,
     deliveryLoopBusy,
     deliveryLoopProject,
     linearTeamKey,
-    availableLinearTeams,
-    onChangeLinearTeam,
+    linearTeamByProject,
     onJumpToPr,
     onDeliveryLoopCommand,
     desktopApi,
@@ -323,19 +416,36 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     onOpenThread,
     onTodosRefresh,
     threadStalenessByKey,
+    autopilotSnapshot,
+    autopilotSnapshotsByProject,
+    federationPolicySummary,
+    federationPoliciesByRepo,
+    attemptsByItem,
+    readHealthBySource,
+    onGoLive,
   } = props;
 
   const [filter, setFilter] = useState<BacklogSourceFilter>("all");
+  const [selectedLoopProjectKey, setSelectedLoopProjectKey] = useState<string | undefined>(undefined);
   const [dispatchedIds, setDispatchedIds] = useState<Record<string, boolean>>({});
   const [doneIds, setDoneIds] = useState<Record<string, boolean>>({});
   const [selectedHostByTodoId, setSelectedHostByTodoId] = useState<Record<string, string>>({});
+  const [reclaimExpanded, setReclaimExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
+  const [adoptTarget, setAdoptTarget] = useState<FactoryAdoptTarget>();
+  const [adoptReceipt, setAdoptReceipt] = useState("");
+  const intakeHeadingRef = useRef<HTMLHeadingElement>(null);
+  const [goLiveSubmitting, setGoLiveSubmitting] = useState(false);
   const [staleBusy, setStaleBusy] = useState(false);
   const [staleError, setStaleError] = useState<string>();
   const { keepActiveIds, markKeepActive } = useStaleTodoKeepActiveIds();
   const fullAccessGate = useThreadTodoFullAccessGate({ desktopApi });
 
+  const projectByKey = useMemo(
+    () => new Map(projects.map((p) => [p.key, p])),
+    [projects],
+  );
   const projectLabelByKey = useMemo(
     () => new Map(projects.map((p) => [p.key, p.label])),
     [projects],
@@ -386,58 +496,415 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     [backlogTodos, keepActiveIds, threadStalenessByKey],
   );
 
-  const loopEnrolled = Boolean(deliveryLoopSnapshot?.config.enrolled);
-  const wipCap = Math.max(1, Math.min(9, deliveryLoopSnapshot?.config.caps.perTick.implement ?? 2));
-  const activeTeamKey = (linearTeamKey ?? deliveryLoopSnapshot?.config.linearTeamKey ?? "").trim();
-  const [teamInput, setTeamInput] = useState(activeTeamKey);
-  useEffect(() => {
-    setTeamInput(activeTeamKey);
-  }, [activeTeamKey, deliveryLoopSnapshot?.projectKey]);
+  const scopedLoopSnapshots = useMemo(() => {
+    const source = deliveryLoopSnapshots && deliveryLoopSnapshots.length > 0
+      ? deliveryLoopSnapshots
+      : deliveryLoopSnapshot
+        ? [deliveryLoopSnapshot]
+        : [];
+    return selectScopedDeliveryLoopSnapshots({ snapshots: source, scope, selectedProjectKeys });
+  }, [deliveryLoopSnapshot, deliveryLoopSnapshots, scope, selectedProjectKeys]);
 
-  const linearTeamOptions = useMemo(() => {
-    if (!availableLinearTeams || availableLinearTeams.length === 0) return [];
-    const base = [...availableLinearTeams];
-    if (activeTeamKey && !base.some((team) => team.key === activeTeamKey)) {
-      base.unshift({ key: activeTeamKey, label: `Linear · ${activeTeamKey}` });
+  const snapshotByProject = useMemo(
+    () => new Map(scopedLoopSnapshots.map((snap) => [snap.projectKey, snap])),
+    [scopedLoopSnapshots],
+  );
+  const adoptionSnapshot = adoptTarget ? snapshotByProject.get(adoptTarget.projectKey) : undefined;
+  const adoptingThread = adoptionSnapshot?.externalThreads?.find((thread) => thread.threadRef === adoptTarget?.threadRef);
+
+  const loopMetaByProject = useMemo(() => {
+    const map = new Map<string, ProjectDeliveryLoopMeta>();
+    for (const snap of scopedLoopSnapshots) {
+      map.set(snap.projectKey, computeProjectDeliveryLoopMeta(snap));
     }
-    return base.map((team) => ({ value: team.key, label: team.label }));
-  }, [activeTeamKey, availableLinearTeams]);
+    return map;
+  }, [scopedLoopSnapshots]);
 
-  const pipelineIssues = useMemo(
-    () => (deliveryLoopSnapshot && loopEnrolled
-      ? deliveryLoopSnapshot.issues.filter(isIssueInDeliveryPipeline)
-      : []),
-    [deliveryLoopSnapshot, loopEnrolled],
+  const placementMetaByProject = useMemo(() => {
+    const map = new Map<string, {
+      hosts: readonly PlacementHostUiOption[];
+      onlineHostCount: number;
+      onlineContainedCount: number;
+      projectPlacementTarget: "any" | "local" | "peer" | "outpost_contained";
+    }>();
+    for (const snap of scopedLoopSnapshots) {
+      const hosts = toPlacementHostUiOptions(snap.placementHosts);
+      map.set(snap.projectKey, {
+        hosts,
+        onlineHostCount: hosts.filter((host) => host.state !== "offline").length,
+        onlineContainedCount: hosts.filter((host) => host.kind === "outpost" && host.state !== "offline").length,
+        projectPlacementTarget: snap.config.placement?.executionTarget ?? "any",
+      });
+    }
+    return map;
+  }, [scopedLoopSnapshots]);
+
+  const activeLoopSnapshot = useMemo(() => {
+    if (scopedLoopSnapshots.length === 0) return undefined;
+    if (selectedLoopProjectKey) {
+      const explicit = scopedLoopSnapshots.find((snap) => snap.projectKey === selectedLoopProjectKey);
+      if (explicit) return explicit;
+    }
+    if (deliveryLoopProject) {
+      const primary = scopedLoopSnapshots.find((snap) => snap.projectKey === deliveryLoopProject.key);
+      if (primary) return primary;
+    }
+    return scopedLoopSnapshots[0];
+  }, [deliveryLoopProject, scopedLoopSnapshots, selectedLoopProjectKey]);
+
+  const activeLoopProject = activeLoopSnapshot
+    ? (projectByKey.get(activeLoopSnapshot.projectKey) ?? deliveryLoopProject)
+    : deliveryLoopProject;
+  const adoptionTargetsByProject = useMemo(() => {
+    const byProject = new Map<string, Map<string, FactoryAdoptTarget>>();
+    for (const snapshot of scopedLoopSnapshots) {
+      const targets = new Map<string, FactoryAdoptTarget>();
+      const byKey = new Map(snapshot.issues.map((issue) => [issue.key.toUpperCase(), issue.id]));
+      for (const thread of snapshot.externalThreads ?? []) {
+        for (const issueKey of thread.adoptableIssueKeys) {
+          const issueId = byKey.get(issueKey);
+          if (issueId) targets.set(issueId, { projectKey: snapshot.projectKey, threadRef: thread.threadRef, issueKey });
+        }
+      }
+      byProject.set(snapshot.projectKey, targets);
+    }
+    return byProject;
+  }, [scopedLoopSnapshots]);
+  const activeAdoptionTargets = activeLoopSnapshot ? adoptionTargetsByProject.get(activeLoopSnapshot.projectKey) : undefined;
+  const activeLoopMeta = activeLoopSnapshot
+    ? loopMetaByProject.get(activeLoopSnapshot.projectKey)
+    : undefined;
+
+  const loopProjectOptions = useMemo(
+    () => scopedLoopSnapshots.map((snap) => ({
+      value: snap.projectKey,
+      label: projectLabelByKey.get(snap.projectKey) ?? snap.projectKey,
+    })),
+    [projectLabelByKey, scopedLoopSnapshots],
   );
-  const pipelineIssueIds = useMemo(
-    () => new Set(pipelineIssues.map((issue) => issue.id)),
-    [pipelineIssues],
-  );
-  const wipFull = loopEnrolled && pipelineIssues.length >= wipCap;
-  const loopLive = loopEnrolled && deliveryLoopSnapshot?.config.mode === "live";
-  const liveAvailable = Boolean(deliveryLoopSnapshot?.liveExecutionAvailable);
-  // Tracker rows dispatch through the loop, so they need it enrolled and Live.
-  const loopDispatchNote = !deliveryLoopSnapshot || loopLive
-    ? undefined
-    : !loopEnrolled
-      ? "Enroll the loop to dispatch"
-      : liveAvailable
-        ? "Dry run · switch the loop to Live to dispatch"
-        : "Dry run · Live dispatch isn't available on this host";
+
+  const loopEnrolled = Boolean(activeLoopMeta?.enrolled);
+  const wipCap = activeLoopMeta?.wipCap ?? 2;
+  const pipelineIssues = activeLoopMeta?.pipelineIssues ?? [];
+  const loopLive = Boolean(activeLoopMeta?.live);
+  const liveAvailable = Boolean(activeLoopMeta?.liveAvailable);
+  const [goLiveTargetProjectKey, setGoLiveTargetProjectKey] = useState<string | undefined>(undefined);
+  const [goLivePreviewSnapshot, setGoLivePreviewSnapshot] = useState<FactoryDeliveryLoopSnapshot | undefined>(undefined);
+  const [goLivePreparing, setGoLivePreparing] = useState(false);
+
+  const scopeFenceKey = useMemo(() => {
+    const selected = selectedProjectKeys ? [...selectedProjectKeys].sort().join(",") : "";
+    return `${scope}::${selected}`;
+  }, [scope, selectedProjectKeys]);
+  const goLiveRequestSeqRef = useRef(0);
+  const activeLoopContextRef = useRef<{
+    projectKey: string | undefined;
+    scopeKey: string;
+    snapshotByProject: ReadonlyMap<string, FactoryDeliveryLoopSnapshot>;
+  }>({
+    projectKey: activeLoopSnapshot?.projectKey,
+    scopeKey: scopeFenceKey,
+    snapshotByProject,
+  });
+  activeLoopContextRef.current = {
+    projectKey: activeLoopSnapshot?.projectKey,
+    scopeKey: scopeFenceKey,
+    snapshotByProject,
+  };
+
+  useEffect(() => {
+    goLiveRequestSeqRef.current += 1;
+    setGoLiveTargetProjectKey(undefined);
+    setGoLivePreviewSnapshot(undefined);
+    setGoLivePreparing(false);
+  }, [scopeFenceKey, activeLoopSnapshot?.projectKey]);
+
+  const localHostRef = useMemo<FactoryHostRef>(() => ({
+    hostId: localInstanceId || "local",
+    label: localMachineLabel || "This Mac",
+    local: true,
+    online: true,
+  }), [localInstanceId, localMachineLabel]);
+
+  const resolveProjectAutopilotSnapshot = useCallback((projectKey: string): FactoryAutopilotProjectSnapshot | undefined => {
+    if (autopilotSnapshotsByProject && projectKey in autopilotSnapshotsByProject) {
+      return autopilotSnapshotsByProject[projectKey];
+    }
+    return projectKey === deliveryLoopProject?.key ? autopilotSnapshot : undefined;
+  }, [autopilotSnapshot, autopilotSnapshotsByProject, deliveryLoopProject?.key]);
+
+  const resolveProjectFederationPolicy = useCallback((projectKey: string): FactoryFederationRepositoryPolicySummary | undefined => (
+    resolveFactoryProjectFederationPolicy({
+      project: projectByKey.get(projectKey),
+      federationPoliciesByRepo,
+      fallbackPolicy: projectKey === deliveryLoopProject?.key ? federationPolicySummary : undefined,
+    })
+  ), [deliveryLoopProject?.key, federationPoliciesByRepo, federationPolicySummary, projectByKey]);
+
+  const resolveProjectOwnerHost = useCallback((projectKey: string): FactoryHostRef => (
+    resolveFactoryProjectOwnerHost({
+      project: projectByKey.get(projectKey),
+      federationPoliciesByRepo,
+      fallbackPolicy: projectKey === deliveryLoopProject?.key ? federationPolicySummary : undefined,
+      localHost: localHostRef,
+    })
+  ), [deliveryLoopProject?.key, federationPoliciesByRepo, federationPolicySummary, localHostRef, projectByKey]);
+
+  const dryRunPlanByProject = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof deriveFactoryDryRunPlan>>();
+    for (const snap of scopedLoopSnapshots) {
+      const meta = loopMetaByProject.get(snap.projectKey);
+      const ownerHost = resolveProjectOwnerHost(snap.projectKey);
+      map.set(
+        snap.projectKey,
+        deriveFactoryDryRunPlan({
+          projectKey: snap.projectKey,
+          snapshot: snap,
+          ownerLabel: ownerHost.label,
+          wipCap: meta?.wipCap ?? 2,
+          attemptsByItemKey: attemptsByItem,
+          readHealthBySource,
+          now: snap.lastTick?.evaluatedAt ?? Date.now(),
+        }),
+      );
+    }
+    return map;
+  }, [attemptsByItem, loopMetaByProject, readHealthBySource, resolveProjectOwnerHost, scopedLoopSnapshots]);
+
+  const dryRunPlan = activeLoopSnapshot ? dryRunPlanByProject.get(activeLoopSnapshot.projectKey) : undefined;
+
+  const planRowByProjectAndKey = useMemo(() => {
+    const map = new Map<string, FactoryDryRunPlanRow>();
+    for (const [projectKey, plan] of dryRunPlanByProject.entries()) {
+      for (const r of plan.rows) map.set(`${projectKey}:${r.key}`, r);
+    }
+    return map;
+  }, [dryRunPlanByProject]);
+
+  const activeAutopilotSnapshot = activeLoopSnapshot
+    ? resolveProjectAutopilotSnapshot(activeLoopSnapshot.projectKey)
+    : autopilotSnapshot;
+  const activeFederationPolicy = activeLoopSnapshot
+    ? resolveProjectFederationPolicy(activeLoopSnapshot.projectKey)
+    : federationPolicySummary;
+  const activeOwnerHost = activeLoopSnapshot
+    ? resolveProjectOwnerHost(activeLoopSnapshot.projectKey)
+    : localHostRef;
+
+  const loopAuthoritySummary = useMemo(() => {
+    if (!activeLoopSnapshot) return undefined;
+    const summary = deriveFactoryAuthoritySummary({
+      projectKey: activeLoopSnapshot.projectKey,
+      localHost: localHostRef,
+      ...(activeOwnerHost.local ? {} : { remoteOwner: activeOwnerHost }),
+      autopilotMode: activeAutopilotSnapshot?.policy.autopilot.mode ?? "off",
+      deliveryLoop: {
+        enrolled: loopEnrolled,
+        live: loopLive,
+        wipCap,
+        lastEvaluatedAt: activeLoopSnapshot.lastTick?.evaluatedAt,
+      },
+      federationPolicy: activeFederationPolicy,
+      now: Date.now(),
+    });
+    // Compact Backlog view shows Autopilot, Delivery loop, and Landing ("Who acts").
+    return {
+      ...summary,
+      rows: summary.rows.filter((r) => r.id === "mode" || r.id === "loop" || r.id === "land" || r.id === "owner"),
+    };
+  }, [activeAutopilotSnapshot?.policy.autopilot.mode, activeFederationPolicy, activeLoopSnapshot, activeOwnerHost, localHostRef, loopEnrolled, loopLive, wipCap]);
+
+  const deriveLandingGatesForSnapshot = useCallback((snapshot: FactoryDeliveryLoopSnapshot) => {
+    const ap = resolveProjectAutopilotSnapshot(snapshot.projectKey);
+    const fed = resolveProjectFederationPolicy(snapshot.projectKey);
+    const ownerHost = resolveProjectOwnerHost(snapshot.projectKey);
+    const refineryDesc = resolveFactoryRefineryDescriptor(fed, ownerHost);
+    const isRepo = Boolean(ap?.repoPolicyFound || ap?.policy.source.found);
+    return deriveFactoryLandingGates({
+      requiredCheckCount: snapshot.config.requiredChecks.length || undefined,
+      managedReviewEnabled: (ap?.policy.review.maxRounds ?? 3) > 0,
+      requiredHumanApprovals: ap?.policy.riskRouting?.allowGithubApprovedReady !== false ? 1 : 0,
+      policySource: isRepo ? "factory-md" : "defaults",
+      refinery: {
+        enabled: refineryDesc.enabled,
+        hostLabel: refineryDesc.hostLabel,
+        online: refineryDesc.healthy,
+      },
+    });
+  }, [resolveProjectAutopilotSnapshot, resolveProjectFederationPolicy, resolveProjectOwnerHost]);
+
+  const loopLandingGates = useMemo(() => {
+    if (!activeLoopSnapshot) return undefined;
+    return deriveLandingGatesForSnapshot(activeLoopSnapshot);
+  }, [activeLoopSnapshot, deriveLandingGatesForSnapshot]);
+
+  const goLiveTargetSnapshot = useMemo(() => {
+    if (!goLiveTargetProjectKey) return undefined;
+    const current = snapshotByProject.get(goLiveTargetProjectKey);
+    if (!current) return undefined;
+    if (current.lastTick) return current;
+    if (goLivePreviewSnapshot?.projectKey === goLiveTargetProjectKey && goLivePreviewSnapshot.lastTick) {
+      return goLivePreviewSnapshot;
+    }
+    return undefined;
+  }, [goLivePreviewSnapshot, goLiveTargetProjectKey, snapshotByProject]);
+
+  const goLiveTargetProject = goLiveTargetProjectKey
+    ? (projectByKey.get(goLiveTargetProjectKey) ?? (goLiveTargetProjectKey === deliveryLoopProject?.key ? deliveryLoopProject : undefined))
+    : undefined;
+
+  const goLiveTargetPlan = useMemo(() => {
+    if (!goLiveTargetProjectKey || !goLiveTargetSnapshot) return undefined;
+    const existing = dryRunPlanByProject.get(goLiveTargetProjectKey);
+    if (existing && goLiveTargetSnapshot === snapshotByProject.get(goLiveTargetProjectKey)) {
+      return existing;
+    }
+    const meta = computeProjectDeliveryLoopMeta(goLiveTargetSnapshot);
+    const ownerHost = resolveProjectOwnerHost(goLiveTargetProjectKey);
+    return deriveFactoryDryRunPlan({
+      projectKey: goLiveTargetSnapshot.projectKey,
+      snapshot: goLiveTargetSnapshot,
+      ownerLabel: ownerHost.label,
+      wipCap: meta.wipCap,
+      attemptsByItemKey: attemptsByItem,
+      readHealthBySource,
+      now: goLiveTargetSnapshot.lastTick?.evaluatedAt ?? Date.now(),
+    });
+  }, [attemptsByItem, dryRunPlanByProject, goLiveTargetProjectKey, goLiveTargetSnapshot, readHealthBySource, resolveProjectOwnerHost, snapshotByProject]);
+
+  const goLiveTargetGates = useMemo(() => {
+    if (!goLiveTargetSnapshot) return undefined;
+    return deriveLandingGatesForSnapshot(goLiveTargetSnapshot);
+  }, [deriveLandingGatesForSnapshot, goLiveTargetSnapshot]);
+
+  const goLiveTargetTeamKey = useMemo(() => {
+    if (!goLiveTargetProjectKey || !goLiveTargetSnapshot) return "";
+    return (
+      goLiveTargetSnapshot.config.linearTeamKey === undefined
+        ? (linearTeamByProject?.[goLiveTargetProjectKey]
+          ?? (goLiveTargetProjectKey === deliveryLoopProject?.key ? linearTeamKey : undefined)
+          ?? "")
+        : (goLiveTargetSnapshot.config.linearTeamKey ?? "")
+    ).trim();
+  }, [deliveryLoopProject?.key, goLiveTargetProjectKey, goLiveTargetSnapshot, linearTeamByProject, linearTeamKey]);
   const trackerAvailability = useMemo(
-    () => (deliveryLoopSnapshot ? resolveTrackerAvailability(deliveryLoopSnapshot) : undefined),
-    [deliveryLoopSnapshot],
+    () => (activeLoopSnapshot ? resolveTrackerAvailability(activeLoopSnapshot) : undefined),
+    [activeLoopSnapshot],
   );
   const selectedTrackers = useMemo<readonly FactoryTrackerKind[]>(
-    () => deliveryLoopSnapshot?.config.enabledTrackers ?? FACTORY_TRACKER_KINDS,
-    [deliveryLoopSnapshot],
+    () => activeLoopSnapshot?.config.enabledTrackers ?? FACTORY_TRACKER_KINDS,
+    [activeLoopSnapshot],
   );
   const watchedTrackers = useMemo(
     () => FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind] && selectedTrackers.includes(kind)),
     [selectedTrackers, trackerAvailability],
   );
-  const redMainOn = Boolean(deliveryLoopSnapshot?.config.redMainEnabled);
-  const sourceProvenance = deliveryLoopSnapshot ? formatSourceProvenance(deliveryLoopSnapshot) : undefined;
+  const linearScope = {
+    linearTeamKey: activeLoopSnapshot?.config.linearTeamKey ?? null,
+    linearProjectId: activeLoopSnapshot?.config.linearProjectId ?? null,
+  };
+  const showLinearScope = selectedTrackers.includes("linear") && Boolean(
+    trackerAvailability?.linear || activeLoopSnapshot?.config.enabledTrackers || linearScope.linearTeamKey
+  );
+  const saveLinearScope = (next: LinearScopeSelection) => {
+    if (!activeLoopSnapshot || !onDeliveryLoopCommand) return;
+    const changedTeam = next.linearTeamKey !== linearScope.linearTeamKey;
+    void onDeliveryLoopCommand({
+      action: "set_linear_scope",
+      projectKey: activeLoopSnapshot.projectKey,
+      ...(changedTeam ? { linearTeamKey: next.linearTeamKey } : {}),
+      ...(changedTeam || next.linearProjectId !== linearScope.linearProjectId ? { linearProjectId: next.linearProjectId } : {}),
+    });
+  };
+  const scopeDraft = useLinearScopeDraft(activeLoopSnapshot?.projectKey, linearScope, saveLinearScope);
+  const linearOptions = useLinearScopeOptions(
+    showLinearScope,
+    scopeDraft.selection.linearTeamKey,
+    desktopApi?.readFactoryLinearScopeOptions,
+  );
+  const wholeTeamWarning = !scopeDraft.awaitingProject && isWholeTeamScope(linearScope, linearOptions);
+  const linearScopeWarningId = useId();
+  const linearScopeRepo = activeLoopProject?.path.split(/[/\\]/).filter(Boolean).pop() ?? activeLoopProject?.label;
+  const suggestedLinearProject = wholeTeamWarning ? uniqueLinearProjectMatch(linearScopeRepo, linearOptions) : undefined;
+  const linearTeamTriggerRef = useRef<HTMLButtonElement | HTMLInputElement>(null);
+  const chooseLinearTeam = () => {
+    const trigger = linearTeamTriggerRef.current;
+    trigger?.focus();
+    if (trigger instanceof HTMLButtonElement) trigger.click();
+  };
+  const linearProjectTriggerRef = useRef<HTMLButtonElement>(null);
+  const redMainOn = Boolean(activeLoopSnapshot?.config.redMainEnabled);
+  const sourceProvenance = activeLoopSnapshot ? formatSourceProvenance(activeLoopSnapshot) : undefined;
+  const showMultiRepoPills = scope === "all"
+    || (selectedProjectKeys !== undefined && selectedProjectKeys.size > 1)
+    || scopedLoopSnapshots.length > 1;
+  const activePlacementMeta = activeLoopSnapshot
+    ? placementMetaByProject.get(activeLoopSnapshot.projectKey)
+    : undefined;
+  const onlineHostCount = activePlacementMeta?.onlineHostCount ?? 0;
+  const onlineContainedCount = activePlacementMeta?.onlineContainedCount ?? 0;
+  const effectiveStageCaps = activeLoopSnapshot?.config.caps.stageWip
+    ?? activeLoopSnapshot?.lastTick?.wipOccupancy?.caps;
+  const stageOccupancy = useMemo<Record<FactoryDeliveryLoopWipStage, number>>(() => {
+    if (activeLoopSnapshot?.lastTick?.wipOccupancy?.active) {
+      const a = activeLoopSnapshot.lastTick.wipOccupancy.active;
+      return {
+        implement: a.implement,
+        fix: a.fix,
+        review: a.review,
+        preflight: a.preflight,
+      };
+    }
+    const counts: Record<FactoryDeliveryLoopWipStage, number> = {
+      implement: 0,
+      fix: 0,
+      review: 0,
+      preflight: 0,
+    };
+    for (const issue of pipelineIssues) {
+      const task = issue.liveTask;
+      if (!task || task.status !== "running") continue;
+      if (task.role === "reviewer") counts.review += 1;
+      else if (task.role === "researcher" || task.category === "preflight") counts.preflight += 1;
+      else if (task.role === "fixer") counts.fix += 1;
+      else counts.implement += 1;
+    }
+    return counts;
+  }, [activeLoopSnapshot?.lastTick?.wipOccupancy?.active, pipelineIssues]);
+  const totalStageSlotsUsed = stageOccupancy.implement + stageOccupancy.fix + stageOccupancy.review + stageOccupancy.preflight;
+  const totalStageSlotsCap = effectiveStageCaps
+    ? (effectiveStageCaps.maxTotalConcurrent
+      ?? (effectiveStageCaps.implement
+        + effectiveStageCaps.fix
+        + effectiveStageCaps.review
+        + effectiveStageCaps.preflight))
+    : undefined;
+  const reclaimEntries = useMemo(
+    () => activeLoopSnapshot?.lastReclaim?.entries ?? activeLoopSnapshot?.lastTick?.reclaimedLeases ?? [],
+    [activeLoopSnapshot?.lastReclaim?.entries, activeLoopSnapshot?.lastTick?.reclaimedLeases],
+  );
+  const wouldReclaimIssueIds = useMemo(
+    () => new Set(
+      reclaimEntries
+        .filter((entry) => entry.disposition === "would_reclaim")
+        .map((entry) => entry.issueId),
+    ),
+    [reclaimEntries],
+  );
+
+  const handleSetItemPlacement = (
+    projectKey: string,
+    issueId: string,
+    override: FactoryItemPlacementOverride | null,
+  ) => {
+    if (!onDeliveryLoopCommand || deliveryLoopBusy) return;
+    void onDeliveryLoopCommand({
+      action: "set_item_placement",
+      projectKey,
+      issueId,
+      override,
+    });
+  };
 
   const rows = useMemo<UnifiedBacklogRow[]>(() => {
     const list: UnifiedBacklogRow[] = [];
@@ -486,25 +953,26 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       });
     }
 
-    if (deliveryLoopSnapshot) {
-      const loopProjectLabel = projectLabelByKey.get(deliveryLoopSnapshot.projectKey);
-      const loopInScope = selectedProjectKeys
-        ? selectedProjectKeys.has(deliveryLoopSnapshot.projectKey)
-        : (scope === "all" || scope === deliveryLoopSnapshot.projectKey);
-      if (loopInScope) {
-        const renderedOrDoneTodoIds = new Set<string>([
-          ...backlogTodos.map((card) => card.id),
-          ...Object.keys(doneIds).filter((id) => doneIds[id]),
-        ]);
+    if (scopedLoopSnapshots.length > 0) {
+      const renderedOrDoneTodoIds = new Set<string>([
+        ...backlogTodos.map((card) => card.id),
+        ...Object.keys(doneIds).filter((id) => doneIds[id]),
+      ]);
+      for (const snapshot of scopedLoopSnapshots) {
+        const loopProjectLabel = projectLabelByKey.get(snapshot.projectKey);
+        const snapMeta = loopMetaByProject.get(snapshot.projectKey);
+        const snapPipelineIds = snapMeta?.pipelineIssueIds;
         const issueStateById = new Map<string, FactoryDeliveryLoopIssueInput["state"]>();
         const issueStateByKey = new Map<string, FactoryDeliveryLoopIssueInput["state"]>();
-        for (const candidate of deliveryLoopSnapshot.issues) {
+        for (const candidate of snapshot.issues) {
           issueStateById.set(candidate.id, candidate.state);
           issueStateByKey.set(candidate.key, candidate.state);
         }
-        for (const issue of deliveryLoopSnapshot.issues) {
+        for (const issue of snapshot.issues) {
           if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") continue;
-          if (pipelineIssueIds.has(issue.id)) continue;
+          if (snapPipelineIds?.has(issue.id)) continue;
+          const dispatchHold = snapshot.dispatchHoldsByIssueId?.[issue.id];
+          if (issue.state === "in_progress" && dispatchHold && dispatchHold.kind !== "adopted_thread") continue;
           if (issue.source === "local_todo" && issue.sourceTodoId && renderedOrDoneTodoIds.has(issue.sourceTodoId)) {
             continue;
           }
@@ -531,10 +999,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               : `Linear ${issue.key}`;
           const externalUrl = issue.externalUrl ?? issue.redMain?.url;
           list.push({
-            id: `loop:${issue.id}`,
+            id: `loop:${snapshot.projectKey}:${issue.id}`,
             origin,
             originLabel,
-            projectKey: deliveryLoopSnapshot.projectKey,
+            projectKey: snapshot.projectKey,
             projectLabel: loopProjectLabel,
             title: issue.title,
             ageMs: issue.updatedAt,
@@ -555,15 +1023,13 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     return list;
   }, [
     backlogTodos,
-    deliveryLoopSnapshot,
     disconnectedInstanceIds,
     doneIds,
     localMachineLabel,
+    loopMetaByProject,
     peerLabels,
-    pipelineIssueIds,
     projectLabelByKey,
-    scope,
-    selectedProjectKeys,
+    scopedLoopSnapshots,
     stalenessPartition.active,
   ]);
 
@@ -630,16 +1096,17 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   }
 
   async function dispatchLoopIssue(row: UnifiedBacklogRow) {
-    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || !row.issue) return;
+    const targetProjectKey = row.projectKey ?? activeLoopSnapshot?.projectKey;
+    if (!onDeliveryLoopCommand || !targetProjectKey || !row.issue) return;
     setBusyId(row.id);
     setActionError("");
     try {
       const outcome = await onDeliveryLoopCommand({
         action: "evaluate_tick",
-        projectKey: deliveryLoopSnapshot.projectKey,
-        issues: [row.issue],
+        projectKey: targetProjectKey,
+        issueIds: [row.issue.id],
       });
-      if (outcome === false) {
+      if (!outcome) {
         setActionError(`Could not dispatch ${row.issue.key}.`);
         return;
       }
@@ -649,16 +1116,13 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           return;
         }
         const snap = outcome.snapshot;
-        const updatedIssue = snap.issues.find((entry) => entry.id === row.issue!.id);
         const plannedAction = snap.lastTick?.actions.find((entry) => entry.issueId === row.issue!.id);
-        const actuallyDispatched = !snap.lastTick?.dryRun && Boolean(
-          updatedIssue?.liveTask?.status === "running"
-          || updatedIssue?.state === "in_progress"
-          || plannedAction?.action.startsWith("dispatch_"),
-        );
+        const actuallyDispatched = snap.lastTick?.dispatchedIssueIds?.includes(row.issue.id);
         if (!actuallyDispatched) {
           if (snap.lastTick?.dryRun || snap.config.mode === "dry_run") {
             setActionError(`${row.issue.key} wasn't dispatched because the Delivery loop is in dry run. Switch the loop to Live above.`);
+          } else if (snap.lastTick?.controls.errors[0]) {
+            setActionError(snap.lastTick.controls.errors[0]);
           } else if (plannedAction?.reason) {
             setActionError(`${row.issue.key} was not dispatched: ${plannedAction.reason}`);
           } else {
@@ -676,99 +1140,192 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   }
 
   const handleToggleEnrolled = () => {
-    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy) return;
     if (!loopEnrolled) {
-      const candidateTeam = watchedTrackers.includes("linear")
-        ? (linearTeamOptions.length > 0 ? activeTeamKey : teamInput).trim().toUpperCase()
-        : "";
-      const existingTeam = (deliveryLoopSnapshot.config.linearTeamKey ?? "").trim().toUpperCase();
-      const explicitTeam = candidateTeam && candidateTeam !== existingTeam ? candidateTeam : "";
       void onDeliveryLoopCommand({
         action: "enroll",
-        projectKey: deliveryLoopSnapshot.projectKey,
-        ...(explicitTeam ? { linearTeamKey: explicitTeam } : {}),
+        projectKey: activeLoopSnapshot.projectKey,
       });
     } else {
       void onDeliveryLoopCommand({
         action: "set_enrolled",
-        projectKey: deliveryLoopSnapshot.projectKey,
+        projectKey: activeLoopSnapshot.projectKey,
         enrolled: false,
       });
     }
   };
 
   const handleStepWip = (delta: -1 | 1) => {
-    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy) return;
     const nextWip = Math.max(1, Math.min(9, wipCap + delta));
     if (nextWip === wipCap) return;
     void onDeliveryLoopCommand({
       action: "update_caps",
-      projectKey: deliveryLoopSnapshot.projectKey,
+      projectKey: activeLoopSnapshot.projectKey,
       caps: { perTick: { implement: nextWip } },
     });
   };
 
+  // Single activation entry point for BOTH the Delivery loop header `Live` toggle
+  // and the Dry-run plan `Go live` button: ensures a preview exists for the exact
+  // selected project and opens `FactoryGoLiveConfirm` before any `set_mode live`.
+  const handleRequestGoLive = async () => {
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || !liveAvailable || loopLive || deliveryLoopBusy || goLiveSubmitting || goLivePreparing) {
+      return;
+    }
+    const targetProjectKey = activeLoopSnapshot.projectKey;
+    const requestScopeKey = activeLoopContextRef.current.scopeKey;
+    const requestSeq = ++goLiveRequestSeqRef.current;
+    setActionError("");
+    if (activeLoopSnapshot.lastTick) {
+      setGoLivePreviewSnapshot(undefined);
+      setGoLiveTargetProjectKey(targetProjectKey);
+      return;
+    }
+    setGoLivePreparing(true);
+    try {
+      const outcome = await onDeliveryLoopCommand({
+        action: "evaluate_tick",
+        projectKey: targetProjectKey,
+        dryRunOverride: true,
+      });
+      const currentContext = activeLoopContextRef.current;
+      if (
+        goLiveRequestSeqRef.current !== requestSeq
+        || currentContext.projectKey !== targetProjectKey
+        || currentContext.scopeKey !== requestScopeKey
+        || !currentContext.snapshotByProject.has(targetProjectKey)
+      ) {
+        return;
+      }
+      if (outcome === false) {
+        setActionError("Could not run delivery-loop dry run before going live.");
+        return;
+      }
+      if (outcome && typeof outcome === "object" && !outcome.ok) {
+        setActionError(outcome.error || "Could not run delivery-loop dry run before going live.");
+        return;
+      }
+      if (outcome && typeof outcome === "object" && "snapshot" in outcome) {
+        if (outcome.snapshot.projectKey !== targetProjectKey) {
+          setActionError("Dry-run preview returned a different repository. Re-run dry-run before going live.");
+          return;
+        }
+        if (!outcome.snapshot.lastTick) {
+          setActionError("Dry-run preview did not return a plan. Re-run dry-run before going live.");
+          return;
+        }
+        setGoLivePreviewSnapshot(outcome.snapshot);
+      } else if (!currentContext.snapshotByProject.get(targetProjectKey)?.lastTick) {
+        setActionError("Dry-run preview did not return a plan. Re-run dry-run before going live.");
+        return;
+      }
+      setGoLiveTargetProjectKey(targetProjectKey);
+    } catch (cause) {
+      if (goLiveRequestSeqRef.current === requestSeq) {
+        setActionError(formatFactoryError(cause, "Could not run delivery-loop dry run before going live."));
+      }
+    } finally {
+      if (goLiveRequestSeqRef.current === requestSeq) {
+        setGoLivePreparing(false);
+      }
+    }
+  };
+
   const handleSetMode = (mode: "dry_run" | "live") => {
-    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
-    if (deliveryLoopSnapshot.config.mode === mode) return;
-    void onDeliveryLoopCommand({ action: "set_mode", projectKey: deliveryLoopSnapshot.projectKey, mode });
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy || goLivePreparing) return;
+    if (activeLoopSnapshot.config.mode === mode) return;
+    if (mode === "live") {
+      void handleRequestGoLive();
+      return;
+    }
+    void onDeliveryLoopCommand({ action: "set_mode", projectKey: activeLoopSnapshot.projectKey, mode: "dry_run" });
+  };
+
+  const handleRunDryRun = async () => {
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy) return;
+    setActionError("");
+    try {
+      const outcome = await onDeliveryLoopCommand({
+        action: "evaluate_tick",
+        projectKey: activeLoopSnapshot.projectKey,
+        dryRunOverride: true,
+      });
+      if (outcome === false) {
+        setActionError("Could not run delivery-loop dry run.");
+      } else if (outcome && typeof outcome === "object" && !outcome.ok) {
+        setActionError(outcome.error || "Could not run delivery-loop dry run.");
+      }
+    } catch (cause) {
+      setActionError(formatFactoryError(cause, "Could not run delivery-loop dry run."));
+    }
   };
 
   const handleToggleTracker = (kind: FactoryTrackerKind) => {
-    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy) return;
     const next = selectedTrackers.includes(kind)
       ? selectedTrackers.filter((entry) => entry !== kind)
       : [...selectedTrackers, kind];
     void onDeliveryLoopCommand({
       action: "set_trackers",
-      projectKey: deliveryLoopSnapshot.projectKey,
+      projectKey: activeLoopSnapshot.projectKey,
       enabledTrackers: FACTORY_TRACKER_KINDS.filter((entry) => next.includes(entry)),
     });
   };
 
   const handleToggleRedMain = () => {
-    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy) return;
     void onDeliveryLoopCommand({
       action: "set_trackers",
-      projectKey: deliveryLoopSnapshot.projectKey,
+      projectKey: activeLoopSnapshot.projectKey,
       redMainEnabled: !redMainOn,
     });
   };
 
   const handleResetToRepoDefaults = () => {
-    const overridesRepo = deliveryLoopSnapshot?.configSources?.overridesRepo;
-    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy || !overridesRepo) return;
+    const overridesRepo = activeLoopSnapshot?.configSources?.overridesRepo;
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy || !overridesRepo) return;
     void onDeliveryLoopCommand({
       action: "set_trackers",
-      projectKey: deliveryLoopSnapshot.projectKey,
+      projectKey: activeLoopSnapshot.projectKey,
       ...(overridesRepo.trackers ? { enabledTrackers: null } : {}),
       ...(overridesRepo.redMain ? { redMainEnabled: null } : {}),
     });
   };
 
-  const handleTeamChange = (nextTeamRaw: string) => {
-    const nextTeam = nextTeamRaw.trim().toUpperCase();
-    if (!nextTeam || nextTeam === activeTeamKey) return;
-    onChangeLinearTeam?.(nextTeam);
-    if (onDeliveryLoopCommand && deliveryLoopSnapshot) {
-      // set_linear_team keeps the loop's mode; enroll would drop a Live loop to dry run.
-      void onDeliveryLoopCommand(
-        loopEnrolled
-          ? { action: "set_linear_team", projectKey: deliveryLoopSnapshot.projectKey, linearTeamKey: nextTeam }
-          : { action: "snapshot", projectKey: deliveryLoopSnapshot.projectKey, linearTeamKey: nextTeam },
-      );
-    }
-  };
-
   return (
     <div className="factory-backlog factory-backlog--v31" data-testid="factory-backlog">
-      {deliveryLoopSnapshot ? (
+      {loopAuthoritySummary ? (
+        <FactoryAuthoritySummary
+          summary={loopAuthoritySummary}
+          compact
+          headingLevel={2}
+          title="Who acts"
+        />
+      ) : null}
+      {activeLoopSnapshot ? (
         <section className="factory-loop-card" aria-label="Delivery loop" data-testid="factory-delivery-loop">
           <div className="factory-loop-card__head">
-            <h3>
+            <h2>
               Delivery loop
-              {deliveryLoopProject ? <span className="factory-loop-card__proj"> · {deliveryLoopProject.label}</span> : null}
-            </h3>
+              {scopedLoopSnapshots.length <= 1 && activeLoopProject ? (
+                <span className="factory-loop-card__proj"> · {activeLoopProject.label}</span>
+              ) : null}
+            </h2>
+            {scopedLoopSnapshots.length > 1 ? (
+              <Select
+                className="factory-loop-card__project-select"
+                aria-label="Delivery loop project"
+                value={activeLoopSnapshot.projectKey}
+                options={loopProjectOptions}
+                disabled={deliveryLoopBusy || goLivePreparing}
+                onChange={(nextProjectKey) => {
+                  setGoLiveTargetProjectKey(undefined);
+                  setGoLivePreviewSnapshot(undefined);
+                  setSelectedLoopProjectKey(nextProjectKey);
+                }}
+              />
+            ) : null}
             <div className="factory-loop-card__enroll">
               <button
                 type="button"
@@ -788,7 +1345,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     type="button"
                     className="factory-view-switch__button"
                     aria-pressed={!loopLive}
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
                     onClick={() => handleSetMode("dry_run")}
                   >
                     Dry run
@@ -797,8 +1354,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     type="button"
                     className="factory-view-switch__button"
                     aria-pressed={loopLive}
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                    onClick={() => handleSetMode("live")}
+                    disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
+                    onClick={() => void handleRequestGoLive()}
                   >
                     Live
                   </button>
@@ -812,39 +1369,83 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 </span>
               )
             ) : null}
-            <div className="factory-loop-card__wip">
-              <span className="factory-loop-card__wip-lbl">WIP cap</span>
-              <div className="factory-stepper" role="group" aria-label="WIP cap">
-                <button
-                  type="button"
-                  aria-label="Lower WIP cap"
-                  disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap <= 1}
-                  onClick={() => handleStepWip(-1)}
-                >
-                  −
-                </button>
-                <span className="factory-num" aria-live="polite">{wipCap}</span>
-                <button
-                  type="button"
-                  aria-label="Raise WIP cap"
-                  disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 9}
-                  onClick={() => handleStepWip(1)}
-                >
-                  +
-                </button>
+            {!effectiveStageCaps ? (
+              <div className="factory-loop-card__wip">
+                <span className="factory-loop-card__wip-lbl">WIP cap</span>
+                <div className="factory-stepper" role="group" aria-label="WIP cap">
+                  <button
+                    type="button"
+                    aria-label="Lower WIP cap"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap <= 1}
+                    onClick={() => handleStepWip(-1)}
+                  >
+                    −
+                  </button>
+                  <span className="factory-num" aria-live="polite">{wipCap}</span>
+                  <button
+                    type="button"
+                    aria-label="Raise WIP cap"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 9}
+                    onClick={() => handleStepWip(1)}
+                  >
+                    +
+                  </button>
+                </div>
               </div>
-            </div>
+            ) : null}
             <span className="factory-loop-card__pipe-count factory-num">
-              {pipelineIssues.length} of {wipCap} in pipeline
+              {totalStageSlotsCap !== undefined
+                ? `${totalStageSlotsUsed} of ${totalStageSlotsCap} slots in use`
+                : `${pipelineIssues.length} of ${wipCap} in pipeline`}
             </span>
           </div>
+
+          {effectiveStageCaps ? (
+            <DeliveryLoopCapacityStrip
+              occupancy={stageOccupancy}
+              caps={effectiveStageCaps}
+              hostCount={onlineHostCount}
+              containedCount={onlineContainedCount}
+            />
+          ) : null}
+
+          {dryRunPlan && loopEnrolled && !loopLive && Boolean(activeLoopSnapshot.lastTick) ? (
+            <>
+              {activeLoopSnapshot.lastTick && activeLoopSnapshot.lastTick.controls.errors.length > 0 ? (
+                <p className="factory-loop-dry-run__warn" role="status">
+                  {activeLoopSnapshot.lastTick.controls.errors[0]}
+                </p>
+              ) : null}
+              <FactoryDryRunPlan
+                plan={dryRunPlan}
+                gates={loopLandingGates}
+                variant="backlog"
+                live={loopLive}
+                busy={deliveryLoopBusy}
+                onOpenThread={onOpenThread}
+                onAdoptIssue={onDeliveryLoopCommand ? (issueId) => {
+                  setAdoptTarget(activeAdoptionTargets?.get(issueId));
+                } : undefined}
+                canAdoptIssue={(issueId) => !deliveryLoopBusy && Boolean(activeAdoptionTargets?.has(issueId))}
+                onRerun={onDeliveryLoopCommand
+                  ? () => void handleRunDryRun()
+                  : undefined}
+                onGoLive={liveAvailable && onDeliveryLoopCommand
+                  ? () => void handleRequestGoLive()
+                  : undefined}
+                onPauseLoop={onDeliveryLoopCommand
+                  ? () => handleSetMode("dry_run")
+                  : undefined}
+              />
+            </>
+          ) : null}
 
           <div className="factory-loop-card__sources">
             <span className="factory-loop-card__sources-lbl" id="factory-loop-sources-label">Watching</span>
             <div className="factory-loop-card__source-list" role="group" aria-labelledby="factory-loop-sources-label">
-              {FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind]).map((kind) => {
-                const on = watchedTrackers.includes(kind);
-                const lastWatched = on && watchedTrackers.length === 1;
+              {FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind] || (kind === "linear" && showLinearScope)).map((kind) => {
+                const on = kind === "linear" ? selectedTrackers.includes(kind) : watchedTrackers.includes(kind);
+                const lastWatched = watchedTrackers.length === 1 && watchedTrackers.includes(kind);
                 return (
                   <span key={kind} className="factory-loop-card__source">
                     <button
@@ -877,33 +1478,19 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       </button>
                     ) : null}
                     {kind === "linear" && on ? (
-                      linearTeamOptions.length > 0 ? (
-                        <Select
-                          className="factory-loop-card__team"
-                          aria-label="Linear team"
-                          value={activeTeamKey}
-                          options={linearTeamOptions}
-                          disabled={deliveryLoopBusy}
-                          onChange={handleTeamChange}
-                        />
-                      ) : (
-                        <input
-                          type="text"
-                          className="factory-loop-card__team-input factory-mono"
-                          aria-label="Linear team"
-                          placeholder="Team key"
-                          value={teamInput}
-                          disabled={deliveryLoopBusy}
-                          onChange={(event) => setTeamInput(event.target.value)}
-                          onBlur={() => handleTeamChange(teamInput)}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") {
-                              event.preventDefault();
-                              handleTeamChange(teamInput);
-                            }
-                          }}
-                        />
-                      )
+                      <FactoryLinearScopeFields
+                        key={activeLoopSnapshot.projectKey}
+                        selection={scopeDraft.selection}
+                        awaitingProject={scopeDraft.awaitingProject}
+                        onTeamChange={scopeDraft.changeTeam}
+                        options={linearOptions}
+                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                        teamTriggerRef={(element) => { linearTeamTriggerRef.current = element; }}
+                        projectTriggerRef={linearProjectTriggerRef}
+                        projectWarningId={wholeTeamWarning ? linearScopeWarningId : undefined}
+                        repositoryName={linearScopeRepo}
+                        onChange={scopeDraft.save}
+                      />
                     ) : null}
                   </span>
                 );
@@ -914,7 +1501,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 <span className="factory-loop-card__provenance" title={sourceProvenance.title}>
                   {sourceProvenance.label}
                 </span>
-                {deliveryLoopSnapshot.configSources?.overridesRepo ? (
+                {activeLoopSnapshot.configSources?.overridesRepo ? (
                   <button
                     type="button"
                     className="button button--ghost factory-btn--sm"
@@ -925,52 +1512,174 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     Reset to repo defaults
                   </button>
                 ) : null}
+                {activeLoopSnapshot.configSources?.linearScopeOverridesPolicy ? (
+                  <button type="button" className="button button--ghost factory-btn--sm"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    onClick={() => void onDeliveryLoopCommand?.({
+                      action: "set_linear_scope", projectKey: activeLoopSnapshot.projectKey, usePolicyDefaults: true,
+                    })}>
+                    Reset Linear scope
+                  </button>
+                ) : null}
               </span>
             ) : null}
           </div>
 
+          {wholeTeamWarning && linearScope.linearTeamKey ? (
+            <div className="factory-loop-card__scope-note">
+              <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} id={linearScopeWarningId} />
+              {suggestedLinearProject ? (
+                <button type="button" className="button button--secondary factory-btn--sm"
+                  disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                  onClick={() => saveLinearScope({ ...linearScope, linearProjectId: suggestedLinearProject.id })}>
+                  Use {suggestedLinearProject.name}
+                </button>
+              ) : null}
+              <button type="button" className="button button--ghost factory-btn--sm"
+                onClick={() => {
+                  linearProjectTriggerRef.current?.focus();
+                  linearProjectTriggerRef.current?.click();
+                }}>
+                Choose project
+              </button>
+            </div>
+          ) : null}
+
+          {(!loopLive || Boolean(activeLoopSnapshot.lastReclaim?.dryRun)) && reclaimEntries.length > 0 ? (
+            <ReclaimDisclosure
+              entries={reclaimEntries}
+              expanded={reclaimExpanded}
+              onToggle={() => setReclaimExpanded((prev) => !prev)}
+            />
+          ) : null}
+
           {loopEnrolled ? (
-            pipelineIssues.length > 0 ? (
-              <div className="factory-loop-pipe" role="list">
-                {pipelineIssues.map((issue) => (
-                  <div key={issue.id} className="factory-loop-pipe__row" role="listitem">
-                    <span className="factory-mono factory-loop-pipe__id">{issue.key}</span>
-                    <span className="factory-loop-pipe__title">{issue.title}</span>
-                    <span className="factory-loop-pipe__meta">
-                      <span>{formatPipelineStage(issue)}</span>
-                      {issue.pr ? (
-                        <>
-                          <span>·</span>
-                          {onJumpToPr ? (
+            <>
+              {pipelineIssues.length > 0 ? (
+                <div className="factory-loop-pipe" role="list">
+                  {pipelineIssues.map((issue) => {
+                    const blockDisplay = issue.placementBlockedReason
+                      ? formatPlacementBlockDisplay(issue.placementBlockedReason, issue.placementBlockedDetail)
+                      : undefined;
+                    const lease = issue.executionLease;
+                    const hostKind: "local" | "peer" | "outpost" = (
+                      lease?.isContainedOutpost || issue.liveTask?.isContainedOutpost
+                    )
+                      ? "outpost"
+                      : (lease && localInstanceId && lease.hostInstanceId !== localInstanceId && lease.hostInstanceId !== "local")
+                        ? "peer"
+                        : "local";
+                    const hostName = lease?.hostLabel ?? issue.liveTask?.hostLabel ?? lease?.hostInstanceId;
+                    const leaseIndicator = lease
+                      ? deriveIssueLeaseIndicator(lease, {
+                        now: Date.now(),
+                        dryRun: !loopLive,
+                        wouldReclaim: wouldReclaimIssueIds.has(issue.id),
+                      })
+                      : undefined;
+                    return (
+                      <div
+                        key={issue.id}
+                        className="factory-loop-pipe__row"
+                        role="listitem"
+                        data-blocked={blockDisplay ? "true" : undefined}
+                      >
+                        <span className="factory-mono factory-loop-pipe__id">{issue.key}</span>
+                        <span className="factory-loop-pipe__title">{issue.title}</span>
+                        <span className="factory-loop-pipe__meta">
+                          {issue.adoptedThread && issue.owningThreadId ? (
                             <button
                               type="button"
-                              className="button button--ghost factory-btn--sm factory-mono"
-                              onClick={() => onJumpToPr(issue.pr!.number)}
+                              className="factory-link-btn"
+                              onClick={() => onOpenThread(issue.owningThreadId!)}
                             >
-                              #{issue.pr.number}
+                              <HandoffIcon size={12} /> Adopted · Open thread
                             </button>
+                          ) : null}
+                          {blockDisplay ? (
+                            <>
+                              {issue.isExternalContributor || issue.pr?.isCrossRepository
+                                ? <PlacementBadge kind="external" />
+                                : null}
+                              <PlacementBadge kind="blocked" targetLabel={blockDisplay.targetLabel} />
+                            </>
                           ) : (
-                            <span className="factory-mono">#{issue.pr.number}</span>
+                            <>
+                              <span>{formatPipelineStage(issue)}</span>
+                              {issue.pr ? (
+                                <>
+                                  <span>·</span>
+                                  {onJumpToPr ? (
+                                    <button
+                                      type="button"
+                                      className="button button--ghost factory-btn--sm factory-mono"
+                                      onClick={() => onJumpToPr(issue.pr!.number, activeLoopSnapshot.projectKey)}
+                                    >
+                                      #{issue.pr.number}
+                                    </button>
+                                  ) : (
+                                    <span className="factory-mono">#{issue.pr.number}</span>
+                                  )}
+                                </>
+                              ) : null}
+                              {hostName ? (
+                                <>
+                                  <span>·</span>
+                                  <span className="factory-loop-pipe__place">
+                                    {lease || issue.liveTask?.isContainedOutpost ? (
+                                      <HostPill label={hostName} kind={hostKind} />
+                                    ) : (
+                                      <span>{hostName}</span>
+                                    )}
+                                    {leaseIndicator ? <LeaseIndicator {...leaseIndicator} /> : null}
+                                  </span>
+                                </>
+                              ) : null}
+                            </>
                           )}
-                        </>
-                      ) : null}
-                      {issue.liveTask?.hostLabel ? (
-                        <>
-                          <span>·</span>
-                          <span>{issue.liveTask.hostLabel}</span>
-                        </>
-                      ) : null}
-                    </span>
+                        </span>
+                        {blockDisplay ? (
+                          <span className="factory-loop-pipe__reason">{blockDisplay.message}</span>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : loopLive ? (
+                <p className="factory-loop-card__empty">
+                  Live · ready work from these sources starts in new worktrees, up to the WIP cap.
+                </p>
+              ) : null}
+
+              {!loopLive && (!dryRunPlan || !activeLoopSnapshot.lastTick) ? (
+                <div className="factory-loop-dry-run" data-testid="factory-backlog-dry-run-plan">
+                  <div className="factory-loop-dry-run__head">
+                    <div className="factory-loop-dry-run__title">
+                      <strong>Dry-run plan</strong>
+                      <span className="factory-loop-dry-run__meta">
+                        {activeLoopSnapshot.lastTick
+                          ? `Last tick ${formatDeliveryLoopClockTime(activeLoopSnapshot.lastTick.evaluatedAt)} · planned ${activeLoopSnapshot.lastTick.actions.length}, changed nothing`
+                          : "Preview what Live will dispatch without changing external state"}
+                      </span>
+                    </div>
+                    {onDeliveryLoopCommand ? (
+                      <button
+                        type="button"
+                        className="button button--secondary factory-btn--sm"
+                        data-testid="factory-backlog-run-dry-run"
+                        disabled={deliveryLoopBusy}
+                        onClick={() => void handleRunDryRun()}
+                      >
+                        {deliveryLoopBusy ? "Planning…" : "Run dry-run"}
+                      </button>
+                    ) : null}
                   </div>
-                ))}
-              </div>
-            ) : (
-              <p className="factory-loop-card__empty">
-                {loopLive
-                  ? "Live · ready work from these sources starts in new worktrees, up to the WIP cap."
-                  : "Dry run · the loop plans each tick from these sources and dispatches nothing."}
-              </p>
-            )
+                  <p className="factory-loop-card__empty">
+                    Dry run · plans each tick from these sources and dispatches nothing. Click Run dry-run to preview.
+                  </p>
+                </div>
+              ) : null}
+            </>
           ) : (
             <p className="factory-loop-card__empty">
               Not enrolled. Turn on Enrolled to have the loop plan from these sources. It starts in dry run.
@@ -979,9 +1688,39 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         </section>
       ) : null}
 
+      {adoptReceipt ? <p className="factory-banner" role="status">{adoptReceipt}</p> : null}
+      <FactoryExternalThreads
+        snapshots={scopedLoopSnapshots}
+        projectLabels={projectLabelByKey}
+        disabled={deliveryLoopBusy}
+        onOpenThread={onOpenThread}
+        onAdopt={onDeliveryLoopCommand ? setAdoptTarget : undefined}
+        onJumpToPr={onJumpToPr}
+      />
+      {adoptTarget && adoptionSnapshot && adoptingThread && onDeliveryLoopCommand ? (
+        <FactoryAdoptThreadDialog
+          key={`${adoptTarget.projectKey}:${adoptTarget.threadRef}:${adoptTarget.issueKey ?? ""}`}
+          thread={adoptingThread}
+          issues={adoptionSnapshot.issues}
+          target={adoptTarget}
+          returnFocus={intakeHeadingRef}
+          onClose={() => setAdoptTarget(undefined)}
+          onAdopt={async (issueKeys) => {
+            setAdoptReceipt("");
+            const result = await onDeliveryLoopCommand({
+              action: "adopt_thread", projectKey: adoptTarget.projectKey, threadRef: adoptTarget.threadRef, issueKeys,
+            });
+            if (typeof result === "object" && !result.ok) return { ok: false, error: result.error };
+            if (result === false) return { ok: false };
+            setAdoptReceipt(`Adopted ${issueKeys.join(", ")} into Factory.`);
+            return { ok: true };
+          }}
+        />
+      ) : null}
+
       <div className="factory-backlog__intake-head">
         <div className="factory-backlog__intake-title">
-          <h3>Intake</h3>
+          <h2 ref={intakeHeadingRef} tabIndex={-1}>Intake</h2>
           <span className="factory-num">{visibleRows.length}</span>
         </div>
         <div className="factory-segmented factory-segmented--sm" role="tablist" aria-label="Backlog source">
@@ -1006,22 +1745,91 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
       {actionError ? <p className="factory-banner" role="alert">{actionError}</p> : null}
 
-      <div className="factory-backlog__list" role="list">
+      <div className="factory-backlog__list" role={visibleRows.length > 0 ? "list" : undefined}>
         {visibleRows.length === 0 ? (
           <div className="factory-backlog__empty">
             {(() => {
-              if (filter === "linear" || filter === "github") {
-                const label = TRACKER_FILTER_LABELS[filter];
-                const projectName = deliveryLoopProject?.label ?? "this project";
-                if (trackerAvailability && !trackerAvailability[filter]) {
+              if (filter === "linear") {
+                if (scopedLoopSnapshots.length === 0) return <h3>Waiting for Linear intake status</h3>;
+                const summary = (snapshot: FactoryDeliveryLoopSnapshot) => {
+                  const { linearTeamKey: teamKey, linearProjectId: projectId, enabledTrackers } = snapshot.config;
+                  if (enabledTrackers && !enabledTrackers.includes("linear")) return <h3>Linear intake is disabled</h3>;
+                  if (!teamKey) return (
+                    <>
+                      <h3>Linear enabled, but no Team/Project configured</h3>
+                      {snapshot === activeLoopSnapshot && showLinearScope ? (
+                        <button type="button" className="button button--primary factory-btn--sm"
+                          disabled={deliveryLoopBusy || !onDeliveryLoopCommand} onClick={chooseLinearTeam}>
+                          Choose team
+                        </button>
+                      ) : null}
+                    </>
+                  );
+                  if (!snapshot.linearConnected) return <h3>Linear isn’t connected</h3>;
+                  const options = snapshot === activeLoopSnapshot && !scopeDraft.awaitingProject ? linearOptions : {};
+                  const matchedProject = resolveLinearProjectOption(projectId, options);
+                  const project = matchedProject?.name ?? projectId;
+                  const scope = <span className="factory-backlog__empty-scope">{teamKey}{project ? ` / ${project}` : ""}</span>;
+                  if (snapshot.linearReadFailed) return (
+                    <>
+                      <h3>Couldn’t read {scope}</h3>
+                      <button type="button" className="button button--secondary factory-btn--sm"
+                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                        onClick={() => void onDeliveryLoopCommand?.({ action: "snapshot", projectKey: snapshot.projectKey, refresh: true })}>
+                        Retry
+                      </button>
+                    </>
+                  );
                   return (
                     <>
-                      <h3>{filter === "linear" ? "Linear isn't connected" : "GitHub isn't connected"}</h3>
-                      <p>Connect {filter === "linear" ? "Linear" : "GitHub"} in Settings to bring {label} for {projectName} into this Backlog.</p>
+                      <h3>Connected to {scope}</h3>
+                      {snapshot.linearIssueCounts
+                        ? <FactoryLinearStatusCounts counts={snapshot.linearIssueCounts} />
+                        : <p>{deliveryLoopBusy ? "Checking Linear issues…" : "Waiting for Linear issue counts."}</p>}
+                      {matchedProject?.url ? (
+                        <button type="button" className="button button--ghost factory-btn--sm"
+                          onClick={() => { if (matchedProject.url) void openExternalUrl(matchedProject.url); }}>
+                          Open {matchedProject.name} in Linear
+                        </button>
+                      ) : null}
+                    </>
+                  );
+                };
+                return scopedLoopSnapshots.length === 1 ? summary(scopedLoopSnapshots[0]!) : (
+                  <ul className="factory-backlog__scope-rows" aria-label="Linear intake by repository">
+                    {scopedLoopSnapshots.map((snapshot) => (
+                      <li key={snapshot.projectKey} className="factory-backlog__scope-row">
+                        <strong>{projectLabelByKey.get(snapshot.projectKey) ?? snapshot.projectKey}</strong>
+                        <div>{summary(snapshot)}</div>
+                      </li>
+                    ))}
+                  </ul>
+                );
+              }
+              if (filter === "github") {
+                const label = TRACKER_FILTER_LABELS[filter];
+                const projectName = scopedLoopSnapshots.length > 1
+                  ? "your tracked projects"
+                  : (activeLoopProject?.label ?? "this project");
+                const anyAvailable = scopedLoopSnapshots.length > 0
+                  ? scopedLoopSnapshots.some((snap) => resolveTrackerAvailability(snap)[filter])
+                  : undefined;
+                const anyWatched = scopedLoopSnapshots.length > 0
+                  ? scopedLoopSnapshots.some((snap) => {
+                    const avail = resolveTrackerAvailability(snap);
+                    const enabled = snap.config.enabledTrackers ?? FACTORY_TRACKER_KINDS;
+                    return avail[filter] && enabled.includes(filter);
+                  })
+                  : undefined;
+                if (anyAvailable === false) {
+                  return (
+                    <>
+                      <h3>GitHub isn’t connected</h3>
+                      <p>Connect GitHub in Settings to bring {label} for {projectName} into this Backlog.</p>
                     </>
                   );
                 }
-                if (trackerAvailability && !watchedTrackers.includes(filter)) {
+                if (anyAvailable === true && anyWatched === false) {
                   return (
                     <>
                       <h3>The loop isn&apos;t watching {label}</h3>
@@ -1060,10 +1868,44 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               dispatchedIds[row.id]
               || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
             );
-            const nextInLoop = loopLive && !dispatched && wipFull && Boolean(row.issue) && row.ready;
-            const loopRowNote = row.issue && !dispatched ? loopDispatchNote : undefined;
+            const rowMeta = row.projectKey ? loopMetaByProject.get(row.projectKey) : activeLoopMeta;
+            const rowLoopEnrolled = Boolean(rowMeta?.enrolled);
+            const rowLoopLive = Boolean(rowMeta?.live);
+            const rowWipFull = Boolean(rowMeta?.wipFull);
+            const rowPlanned = row.issue ? rowMeta?.plannedByIssueId.get(row.issue.id) : undefined;
+            const nextInLoop = rowLoopLive && !dispatched && rowWipFull && Boolean(row.issue) && row.ready;
+            const planRow = row.issue && row.projectKey
+              ? planRowByProjectAndKey.get(`${row.projectKey}:${row.issue.id}`)
+              : undefined;
+            const loopRowNote = row.issue && !dispatched
+              ? (rowLoopEnrolled && !rowLoopLive && rowPlanned
+                ? `Dry run: ${rowPlanned.dryRunLabel}`
+                : rowMeta?.dispatchNote)
+              : undefined;
             const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
             const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
+            const rowSnapshot = (row.projectKey ? snapshotByProject.get(row.projectKey) : undefined) ?? activeLoopSnapshot;
+            const ownerHold = row.issue ? rowSnapshot?.dispatchHoldsByIssueId?.[row.issue.id] : undefined;
+            const rowAdoptTarget = row.issue && rowSnapshot
+              ? adoptionTargetsByProject.get(rowSnapshot.projectKey)?.get(row.issue.id)
+              : undefined;
+            const rowPlacementMeta = rowSnapshot ? placementMetaByProject.get(rowSnapshot.projectKey) : undefined;
+            const rowPlacementUiHosts = rowPlacementMeta?.hosts ?? EMPTY_PLACEMENT_HOSTS;
+            const rowOnlineContainedCount = rowPlacementMeta?.onlineContainedCount ?? 0;
+            const rowProjectPlacementTarget = rowPlacementMeta?.projectPlacementTarget ?? "any";
+            const isExternalIssue = Boolean(row.issue?.isExternalContributor || row.issue?.pr?.isCrossRepository);
+            const lockedToOutpost = Boolean(
+              row.issue && issueRequiresLockedOutpost(row.issue, rowSnapshot?.config.placement),
+            );
+            const rowBlockDisplay = row.issue?.placementBlockedReason
+              ? formatPlacementBlockDisplay(row.issue.placementBlockedReason, row.issue.placementBlockedDetail)
+              : (lockedToOutpost && rowPlacementUiHosts.length > 0 && rowOnlineContainedCount === 0
+                ? formatPlacementBlockDisplay("external_pr_requires_contained_outpost")
+                : undefined);
+            const lockedTooltip = lockedToOutpost
+              ? "External contributor · project requires a Contained Outpost"
+              : undefined;
+            const dispatchBlockedByIsolation = Boolean(rowBlockDisplay);
             return (
               <div key={row.id} className="factory-brow" role="listitem">
                 <div className="factory-brow__main">
@@ -1078,27 +1920,47 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       )}
                       {row.originLabel}
                     </span>
-                    {scope === "all" && row.projectLabel ? <FactoryRepoPill label={row.projectLabel} /> : null}
+                    {showMultiRepoPills && row.projectLabel ? <FactoryRepoPill label={row.projectLabel} /> : null}
                     {row.ageMs ? <span className="factory-num">{formatRelativeTime(row.ageMs)}</span> : null}
-                    <span className="factory-brow__dep" data-ready={row.ready ? "true" : "false"}>
-                      {row.dependencyLabel}
+                    <span className="factory-brow__dep" data-ready={row.ready && !dispatchBlockedByIsolation && !ownerHold ? "true" : "false"}>
+                      {ownerHold ? (ownerHold.kind === "adopted_thread" ? "Adopted" : "Managed outside Factory") : row.dependencyLabel}
                     </span>
-                    {nextInLoop ? (
+                    {isExternalIssue ? <PlacementBadge kind="external" /> : null}
+                    {rowBlockDisplay ? (
+                      <PlacementBadge kind="blocked" targetLabel={rowBlockDisplay.targetLabel} />
+                    ) : null}
+                    {ownerHold ? null : nextInLoop && !dispatchBlockedByIsolation ? (
                       <span className="factory-brow__wip-note">
                         Loop picks this up when a WIP slot opens
                       </span>
-                    ) : loopRowNote ? (
+                    ) : rowLoopEnrolled && !rowLoopLive && planRow && !dispatched && !dispatchBlockedByIsolation ? (
+                      <FactoryPlanChip row={planRow} />
+                    ) : rowLoopEnrolled && loopRowNote && !dispatchBlockedByIsolation ? (
                       <span className="factory-brow__wip-note">{loopRowNote}</span>
                     ) : null}
                   </div>
                   <div className="factory-brow__title">{row.title}</div>
                   <div className="factory-brow__stop">
                     <HandoffIcon size={12} />
-                    <span>{row.stopLine}</span>
+                    <span>{ownerHold?.reason ?? row.stopLine}</span>
                   </div>
+                  {rowBlockDisplay ? (
+                    <BacklogBlockedReason rowId={row.id}>{rowBlockDisplay.message}</BacklogBlockedReason>
+                  ) : null}
                 </div>
                 <div className="factory-brow__act">
-                  {row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
+                  {row.issue && rowSnapshot && !dispatched && !ownerHold ? (
+                    <BacklogPlacementSelect
+                      rowId={row.id}
+                      rowTitle={row.title}
+                      override={row.issue.placementOverride}
+                      projectTarget={rowProjectPlacementTarget}
+                      hosts={rowPlacementUiHosts}
+                      lockedReason={lockedTooltip}
+                      disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                      onChange={(nextOverride) => handleSetItemPlacement(rowSnapshot.projectKey, row.issue!.id, nextOverride)}
+                    />
+                  ) : row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
                     <Select
                       className="factory-brow__host"
                       aria-label={`Start host for ${row.title}`}
@@ -1116,12 +1978,30 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       }}
                     />
                   ) : null}
-                  {dispatched ? (
+                  {ownerHold?.kind === "external_thread" ? (
+                    <>
+                      <button type="button" className="button button--secondary factory-btn--sm" onClick={() => onOpenThread(ownerHold.threadRef)}>
+                        Open thread
+                      </button>
+                      {onDeliveryLoopCommand && rowAdoptTarget ? (
+                        <button
+                          type="button"
+                          className="button button--secondary factory-btn--sm"
+                          disabled={deliveryLoopBusy}
+                          onClick={() => setAdoptTarget(rowAdoptTarget)}
+                        >
+                          Adopt…
+                        </button>
+                      ) : null}
+                    </>
+                  ) : ownerHold ? null : dispatched ? (
                     <span className="factory-rail-row__receipt">
                       <CheckIcon size={13} />
                       Dispatched · in Board
                     </span>
-                  ) : loopRowNote ? null : row.todo && !row.todo.action ? (
+                  ) : row.issue && !rowLoopEnrolled && !dispatchBlockedByIsolation ? (
+                    <span className="factory-brow__loop-note">Enroll the loop to dispatch</span>
+                  ) : row.issue && !rowLoopLive && !dispatchBlockedByIsolation ? null : row.todo && !row.todo.action ? (
                     desktopApi?.resolveThreadTodo ? (
                       <button
                         type="button"
@@ -1135,14 +2015,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   ) : (
                     <button
                       type="button"
-                      className={row.ready && !nextInLoop ? "button button--primary factory-btn--sm" : "button button--secondary factory-btn--sm"}
-                      disabled={isBusy || !row.ready || (row.todo ? !desktopApi?.runThreadTodoAction : !onDeliveryLoopCommand)}
+                      className={row.ready && !nextInLoop && !dispatchBlockedByIsolation ? "button button--primary factory-btn--sm" : "button button--secondary factory-btn--sm"}
+                      disabled={isBusy || !row.ready || dispatchBlockedByIsolation || (row.todo ? !desktopApi?.runThreadTodoAction : !onDeliveryLoopCommand)}
                       onClick={() => {
                         if (row.todo) void dispatchTodo(row.todo);
                         else void dispatchLoopIssue(row);
                       }}
                     >
-                      {isBusy ? "Dispatching…" : nextInLoop ? "Dispatch now" : row.ready ? "Dispatch" : "Waiting"}
+                      {isBusy ? "Dispatching…" : dispatchBlockedByIsolation ? "Waiting" : nextInLoop ? "Dispatch now" : row.ready ? "Dispatch" : "Waiting"}
                     </button>
                   )}
                   <BacklogRowMenu
@@ -1228,6 +2108,103 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       ) : null}
 
       {fullAccessGate.fullAccessRiskDialog}
+      {goLiveTargetProjectKey && goLiveTargetPlan && goLiveTargetSnapshot?.lastTick ? (
+        <FactoryGoLiveConfirm
+          plan={goLiveTargetPlan}
+          projectKey={goLiveTargetProjectKey}
+          projectLabel={goLiveTargetProject?.label ?? projectLabelByKey.get(goLiveTargetProjectKey) ?? goLiveTargetProjectKey}
+          gates={goLiveTargetGates}
+          ownerLabel={resolveProjectOwnerHost(goLiveTargetProjectKey).label}
+          busy={Boolean(deliveryLoopBusy || goLiveSubmitting)}
+          onClose={() => {
+            if (!goLiveSubmitting) {
+              setGoLiveTargetProjectKey(undefined);
+              setGoLivePreviewSnapshot(undefined);
+            }
+          }}
+          onConfirm={(dispatchedRows, target) => {
+            if (goLiveSubmitting) return;
+            if (
+              target.projectKey !== goLiveTargetProjectKey
+              || target.planProjectKey !== goLiveTargetProjectKey
+              || goLiveTargetPlan.projectKey !== goLiveTargetProjectKey
+            ) {
+              setActionError("Dry-run preview does not match the selected repository. Re-run dry-run before going live.");
+              setGoLiveTargetProjectKey(undefined);
+              setGoLivePreviewSnapshot(undefined);
+              return;
+            }
+            const targetProjectKey = goLiveTargetProjectKey;
+            const targetProjectLabel = goLiveTargetProject?.label ?? projectLabelByKey.get(targetProjectKey) ?? targetProjectKey;
+            const targetEnrolled = Boolean(goLiveTargetSnapshot.config.enrolled);
+            setGoLiveSubmitting(true);
+            setActionError("");
+            void (async () => {
+              try {
+                if (onGoLive) {
+                  const res = await onGoLive({
+                    projectKey: targetProjectKey,
+                    projectLabel: targetProjectLabel,
+                    planProjectKey: goLiveTargetPlan.projectKey,
+                    dispatchedRows,
+                    linearTeamKey: goLiveTargetTeamKey,
+                  });
+                  setGoLiveTargetProjectKey(undefined);
+                  setGoLivePreviewSnapshot(undefined);
+                  if (!res.ok) {
+                    setActionError(res.error || "Could not switch delivery loop to Live.");
+                  }
+                  return;
+                }
+                if (!onDeliveryLoopCommand) {
+                  setGoLiveTargetProjectKey(undefined);
+                  setGoLivePreviewSnapshot(undefined);
+                  return;
+                }
+                if (!targetEnrolled) {
+                  const enrollOutcome = await onDeliveryLoopCommand({
+                    action: "enroll",
+                    projectKey: targetProjectKey,
+                    ...(goLiveTargetTeamKey ? { linearTeamKey: goLiveTargetTeamKey } : {}),
+                  });
+                  const enrollFailed = enrollOutcome === false
+                    || (typeof enrollOutcome === "object" && enrollOutcome !== null && "ok" in enrollOutcome && !enrollOutcome.ok);
+                  if (enrollFailed) {
+                    const errText = typeof enrollOutcome === "object" && enrollOutcome !== null && "error" in enrollOutcome && typeof enrollOutcome.error === "string"
+                      ? enrollOutcome.error
+                      : "Could not enroll the delivery loop.";
+                    setActionError(errText);
+                    setGoLiveTargetProjectKey(undefined);
+                    setGoLivePreviewSnapshot(undefined);
+                    return;
+                  }
+                }
+                const liveOutcome = await onDeliveryLoopCommand({
+                  action: "set_mode",
+                  projectKey: targetProjectKey,
+                  mode: "live",
+                });
+                const liveFailed = liveOutcome === false
+                  || (typeof liveOutcome === "object" && liveOutcome !== null && "ok" in liveOutcome && !liveOutcome.ok);
+                if (liveFailed) {
+                  const errText = typeof liveOutcome === "object" && liveOutcome !== null && "error" in liveOutcome && typeof liveOutcome.error === "string"
+                    ? liveOutcome.error
+                    : "Could not switch delivery loop to Live.";
+                  setActionError(errText);
+                }
+                setGoLiveTargetProjectKey(undefined);
+                setGoLivePreviewSnapshot(undefined);
+              } catch (cause) {
+                setActionError(cause instanceof Error ? cause.message : "Could not switch delivery loop to Live.");
+                setGoLiveTargetProjectKey(undefined);
+                setGoLivePreviewSnapshot(undefined);
+              } finally {
+                setGoLiveSubmitting(false);
+              }
+            })();
+          }}
+        />
+      ) : null}
     </div>
   );
 }

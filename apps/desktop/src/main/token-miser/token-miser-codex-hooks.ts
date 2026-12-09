@@ -172,7 +172,7 @@ export function legacyCodexTokenMiserDisableArgs(pluginIds: string[]): string[] 
     "pwragent-token-miser@pwragent-local",
     "pwragent-token-miser@pwragent-local-default",
     "pwragent-token-miser@pwragent-local-dev",
-    ...pluginIds,
+    ...pluginIds.filter((id) => LEGACY_PLUGIN_ID.test(id)),
   ]);
   return [...legacy].flatMap((id) => ["-c", `plugins.${id}.enabled=false`]);
 }

@@ -1,5 +1,33 @@
-import type { BoundedDurableTurnStart, DurableTurnPayload } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
+import {
+  pickFederatedForkThreadIngress,
+  pickFederatedReplaceQueuedMessageIngress,
+  pickFederatedStartThreadIngress,
+  pickFederatedStartTurnIngress,
+  pickFederatedSteerTurnIngress,
+  type FederationReplaceQueuedMessageRequest,
+  type FederationStartTurnRequest,
+  type FederationWireTurnInputItem,
+} from "./federation-turn-ingress";
+export {
+  FEDERATION_FORK_THREAD_INGRESS_POLICY,
+  FEDERATION_REPLACE_QUEUED_MESSAGE_INGRESS_POLICY,
+  FEDERATION_START_THREAD_INGRESS_POLICY,
+  FEDERATION_START_TURN_INGRESS_POLICY,
+  FEDERATION_STEER_TURN_INGRESS_POLICY,
+  pickFederatedForkThreadIngress,
+  pickFederatedReplaceQueuedMessageIngress,
+  pickFederatedStartThreadIngress,
+  pickFederatedStartTurnIngress,
+  pickFederatedSteerTurnIngress,
+  type FederationReplaceQueuedMessageIngressFieldPolicy,
+  type FederationReplaceQueuedMessageRequest,
+  type FederationStartTurnIngressFieldPolicy,
+  type FederationStartTurnRequest,
+  type FederationStripOrForwardPolicy,
+  type FederationTurnInputBlobReference,
+  type FederationWireTurnInputItem,
+} from "./federation-turn-ingress";
 import { isAgentMemoryRead } from "@pwragent/shared/contracts/agent-memory";
 import { registerNavigationBackendHandlers, type NavigationBackendOperations } from "./federation-navigation-handlers";
 import { startTurnInputOutcome, steerInputOutcome, type TurnInputOutcome } from "./turn-input-viewers";
@@ -55,6 +83,43 @@ import {
   THREAD_GIT_ACTIONS_FORBIDDEN_MESSAGE,
   THREAD_GIT_ACTIONS_UNSUPPORTED_MESSAGE,
 } from "../app-server/thread-git-actions-federation";
+import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
+import type {
+  FactoryPeerProjectsRequest,
+  FactoryPeerProjectsResponse,
+  FactoryPeerPrStatesRequest,
+  FactoryPeerPrStatesResponse,
+} from "@pwragent/shared/factory-projection";
+import type {
+  FactoryPeerPoliciesRequest,
+  FactoryPeerPoliciesResponse,
+  FactorySetPeerAutopilotModeRequest,
+  FactorySetPeerAutopilotModeResponse,
+  FactorySyncRefineryAssignmentRequest,
+  FactorySyncRefineryAssignmentResponse,
+} from "@pwragent/shared/factory-refinery";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryPeerLocalItemsRequest,
+  FactoryPeerLocalItemsResponse,
+} from "@pwragent/shared/factory-workflow";
+import {
+  validateFactoryPeerLocalItemsRequest,
+  validateFactoryPeerPoliciesRequest,
+  validateFactoryPeerProjectsRequest,
+  validateFactoryPeerPrStatesRequest,
+  validateFactoryRemoteAdvanceStepRequest,
+  validateFactoryRemoteControlContinuationRequest,
+  validateFactoryRemoteOpenPrRequest,
+  validateFactorySetPeerAutopilotModeRequest,
+  validateFactorySyncRefineryAssignmentRequest,
+} from "../factory/factory-federation-peer";
 import type {
   CommitAndPushThreadRequest,
   CommitAndPushThreadResponse,
@@ -113,7 +178,9 @@ import type {
   SetProjectForgeAutomationResponse,
 } from "@pwragent/shared/project-forge-automation";
 import {
-  projectFederationThreadRead, materializeFederationThreadRead,
+  federationReadThreadDedupKey,
+  projectFederationThreadRead,
+  materializeFederationThreadRead,
   type FederationThreadReadData, type FederationThreadReadRequest, type FederationThreadReadResponse,
 } from "./federation-thread-read";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
@@ -252,7 +319,6 @@ import type {
   SetThreadModelSettingsResponse,
   SteerTurnRequest,
   SteerTurnResponse,
-  StartTurnRequest,
   StartTurnResponse,
   StartReviewRequest,
   StartReviewResponse,
@@ -390,6 +456,7 @@ import {
   normalizeNavigationSnapshotThreadKeys,
 } from "@pwragent/shared/contracts/navigation";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
+import type { RemoteProjectAction, RemoteProjectRequest, RemoteProjectResult } from "@pwragent/shared/contracts/remote-projects";
 import type { FederationRouter } from "./federation-router";
 import { hasFederationErrorCode } from "./federation-rpc";
 import type {
@@ -627,14 +694,6 @@ export type FederationReadTurnAssistantReplyResponse = {
   message: AppServerThreadMessage | null;
 };
 
-export type FederationStartTurnRequest = StartTurnRequest & {
-  /** Used only by the validated durable inbox path. */
-  boundedStart?: BoundedDurableTurnStart;
-  factoryBuilderIsolation?: DurableTurnPayload["factoryBuilderIsolation"];
-  messageOrigin?: AppServerThreadMessageOrigin;
-  delivery?: "new_turn";
-};
-
 /** The caller supplies the receiver's authenticated peer and messaging-route admission. */
 export function federationTurnInputSource(
   sourceInstanceId: string,
@@ -650,23 +709,6 @@ export function federationTurnInputSource(
     || typeof sender.threadId !== "string" || !sender.threadId.trim()) return "unknown";
   return resolveTurnInputSource({ messageOrigin });
 }
-
-export type FederationReplaceQueuedMessageRequest = {
-  backend: StartTurnRequest["backend"];
-  threadId: string;
-  queueEntryId: string;
-  input: AppServerTurnInputItem[];
-  messageOrigin?: AppServerThreadMessageOrigin;
-};
-
-export type FederationTurnInputBlobReference = {
-  type: "federationBlob";
-  transferId: string;
-};
-
-export type FederationWireTurnInputItem =
-  | AppServerTurnInputItem
-  | FederationTurnInputBlobReference;
 
 export type FederationStarMapIntakeAttachment =
   | Pick<AppServerLocalImageInputItem, "type" | "name" | "path">
@@ -988,9 +1030,11 @@ export function additionalFederationBackendCapabilities(
   envelope: FederationRequestEnvelope,
 ): readonly FederationCapability[] {
   const required: FederationCapability[] = [];
-  const payload = envelope.params as { messageOrigin?: { kind?: string; causalMessagingSource?: unknown }; request?: { messageOrigin?: { kind?: string; causalMessagingSource?: unknown } } } | undefined;
+  type PlacementOrigin = Pick<AppServerThreadMessageOrigin, "kind" | "causalMessagingSource" | "causalMessagingAmbiguous">;
+  const payload = envelope.params as { messageOrigin?: PlacementOrigin; request?: { messageOrigin?: PlacementOrigin } } | undefined;
   const origin = envelope.method === FEDERATION_BACKEND_METHODS.submitTurnRequest ? payload?.request?.messageOrigin : payload?.messageOrigin;
   if (origin?.kind === "messaging" || origin?.causalMessagingSource
+    || (envelope.method === FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad && origin?.causalMessagingAmbiguous)
     || envelope.method === FEDERATION_BACKEND_METHODS.startMessagingClaudeReview) required.push("messaging_route");
   if (envelope.method === FEDERATION_BACKEND_METHODS.updateSubthreadOrder
     && (envelope.params as UpdateSubthreadOrderRequest | undefined)?.archivePromotion) required.push("archive_subthread_promotion_v1");
@@ -1420,11 +1464,58 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     request: FederationStarMapIntakeRequest,
     turnInputSource: "federation",
   ): Promise<StarMapIntakeResponse>;
+  /** Federated Factory peer reads & remote step execution (`factory_federation_v1`). */
+  readFactoryPeerLocalItems?(
+    request: FactoryPeerLocalItemsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerLocalItemsResponse>;
+  readFactoryPeerPrStates?(
+    request: FactoryPeerPrStatesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPrStatesResponse>;
+  advanceFactoryLocalStep?(
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryAdvanceLocalStepResultPayload>;
+  openFactoryLocalPullRequest?(
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryOpenLocalPrResultPayload>;
+  /** Federated Factory v2 RPCs (`factory_federation_v2`). */
+  listFactoryPeerProjects?(
+    request?: FactoryPeerProjectsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerProjectsResponse>;
+  readFactoryPeerPolicies?(
+    request: FactoryPeerPoliciesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPoliciesResponse>;
+  setFactoryPeerAutopilotMode?(
+    request: FactorySetPeerAutopilotModeRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySetPeerAutopilotModeResponse>;
+  syncFactoryRefineryAssignment?(
+    request: FactorySyncRefineryAssignmentRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySyncRefineryAssignmentResponse>;
+  controlFactoryThreadContinuation?(
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryControlThreadContinuationResult>;
 };
+
+export const REMOTE_PROJECT_METHODS = {
+  listRoots: FEDERATION_BACKEND_METHODS.listRemoteProjectRoots,
+  browse: FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders,
+  register: FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder,
+  clone: FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository,
+  cancelClone: FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone,
+} satisfies Record<RemoteProjectAction, FederationBackendMethod>;
 
 export function registerFederationBackendHandlers(params: {
   router: FederationRouter;
   backend: FederationBackendOperations;
+  remoteProjects?: (source: FederationInstanceId, action: RemoteProjectAction, input: unknown) => Promise<RemoteProjectResult>;
   durableTurnRequests?: DurableTurnRequestService;
   resolveSourceInstance?: (
     instanceId: string,
@@ -1445,6 +1536,13 @@ export function registerFederationBackendHandlers(params: {
     outcome: TurnInputOutcome,
   ) => void;
 }): void {
+  const remoteProjects = params.remoteProjects;
+  if (remoteProjects) {
+    for (const action of Object.keys(REMOTE_PROJECT_METHODS) as RemoteProjectAction[]) {
+      params.router.registerHandler(REMOTE_PROJECT_METHODS[action], (envelope) =>
+        remoteProjects(envelope.sourceInstanceId, action, envelope.params));
+    }
+  }
   const turnInputAccepted = (
     sourceInstanceId: FederationInstanceId,
     thread: { backend: AppServerBackendKind; threadId: string },
@@ -1689,7 +1787,9 @@ export function registerFederationBackendHandlers(params: {
         maxBytes: FEDERATION_RESPONSE_BYTE_BUDGET - responseWrapperBytes,
         measureJsonBytes: (value) => Buffer.byteLength(JSON.stringify(value), "utf8"),
       });
-      return projectFederationThreadRead(conditionalThreadRead({ ...response, replay }, request.knownRevision));
+      return projectFederationThreadRead(
+        conditionalThreadRead({ ...response, replay }, request.knownRevision, request.knownPrefixes),
+      );
     },
   );
   if (params.backend.readTurnAssistantReply) {
@@ -2065,14 +2165,14 @@ export function registerFederationBackendHandlers(params: {
     FEDERATION_BACKEND_METHODS.startThread,
     async (envelope) =>
       await params.backend.startThread(
-        envelope.params as StartThreadRequest,
+        pickFederatedStartThreadIngress(envelope.params),
       ),
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.forkThread,
     async (envelope) =>
       await params.backend.forkThread(
-        envelope.params as ForkThreadRequest,
+        pickFederatedForkThreadIngress(envelope.params),
         {
           onCodexEnvironmentSetupProgress: (event) => {
             forwardEnvironmentSetupProgress(event, envelope.sourceInstanceId);
@@ -2083,26 +2183,25 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.startTurn,
     async (envelope) => {
-      const { turnInputSource: _claimedSource, boundedStart: _unvalidatedBoundedStart,
-        factoryBuilderIsolation: _unvalidatedFactoryIsolation, ...request } = envelope.params as Omit<
+      const rawRequest = envelope.params as Omit<
         FederationStartTurnRequest,
         "input"
       > & { input: FederationWireTurnInputItem[]; turnInputSource?: unknown };
       const messageOrigin = authenticateMessageOrigin({
-        messageOrigin: request.messageOrigin,
+        messageOrigin: rawRequest?.messageOrigin,
         resolveSourceInstance: params.resolveSourceInstance,
         sourceInstanceId: envelope.sourceInstanceId,
       });
       const input = await resolveFederationTurnInput(
         params.resolveTurnInput,
-        request.input,
+        rawRequest?.input,
         envelope.sourceInstanceId,
       );
-      const response = await params.backend.startTurn({
-        ...request,
-        input,
-        ...(messageOrigin ? { messageOrigin } : {}),
-      }, federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true));
+      const request = pickFederatedStartTurnIngress(rawRequest, input, messageOrigin);
+      const response = await params.backend.startTurn(
+        request,
+        federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true),
+      );
       turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
         startTurnInputOutcome(response));
       return response;
@@ -2114,18 +2213,20 @@ export function registerFederationBackendHandlers(params: {
       if (!params.backend.replaceQueuedMessage) {
         throw new Error("Queued message replacement is unavailable on this instance.");
       }
-      const request = envelope.params as Omit<FederationReplaceQueuedMessageRequest, "input"> & { input: FederationWireTurnInputItem[] };
+      const rawRequest = envelope.params as Omit<FederationReplaceQueuedMessageRequest, "input"> & { input: FederationWireTurnInputItem[] };
       const messageOrigin = authenticateMessageOrigin({
-        messageOrigin: request.messageOrigin,
+        messageOrigin: rawRequest?.messageOrigin,
         resolveSourceInstance: params.resolveSourceInstance,
         sourceInstanceId: envelope.sourceInstanceId,
       });
       const input = await resolveFederationTurnInput(
         params.resolveTurnInput,
-        request.input,
+        rawRequest?.input,
         envelope.sourceInstanceId,
       );
-      return await params.backend.replaceQueuedMessage({ ...request, input, messageOrigin });
+      return await params.backend.replaceQueuedMessage(
+        pickFederatedReplaceQueuedMessageIngress(rawRequest, input, messageOrigin),
+      );
     },
   );
   params.router.registerHandler(
@@ -2422,7 +2523,7 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.steerTurn,
     async (envelope) => {
-      const request = envelope.params as SteerTurnRequest;
+      const request = pickFederatedSteerTurnIngress(envelope.params);
       const response = await params.backend.steerTurn(request, "federation");
       turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
         steerInputOutcome(response));
@@ -2868,6 +2969,87 @@ export function registerFederationBackendHandlers(params: {
       }, "federation");
     },
   );
+  if (params.backend.readFactoryPeerLocalItems) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems,
+      async (envelope) =>
+        await params.backend.readFactoryPeerLocalItems!(
+          validateFactoryPeerLocalItemsRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.readFactoryPeerPrStates) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates,
+      async (envelope) =>
+        await params.backend.readFactoryPeerPrStates!(
+          validateFactoryPeerPrStatesRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.advanceFactoryLocalStep) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep,
+      async (envelope) =>
+        await params.backend.advanceFactoryLocalStep!(
+          validateFactoryRemoteAdvanceStepRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.openFactoryLocalPullRequest) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest,
+      async (envelope) =>
+        await params.backend.openFactoryLocalPullRequest!(
+          validateFactoryRemoteOpenPrRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.listFactoryPeerProjects) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.listFactoryPeerProjects,
+      async (envelope) =>
+        await params.backend.listFactoryPeerProjects!(
+          validateFactoryPeerProjectsRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.readFactoryPeerPolicies) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies,
+      async (envelope) =>
+        await params.backend.readFactoryPeerPolicies!(
+          validateFactoryPeerPoliciesRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.setFactoryPeerAutopilotMode) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode,
+      async (envelope) =>
+        await params.backend.setFactoryPeerAutopilotMode!(
+          validateFactorySetPeerAutopilotModeRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.syncFactoryRefineryAssignment) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
+      async (envelope) =>
+        await params.backend.syncFactoryRefineryAssignment!(
+          validateFactorySyncRefineryAssignmentRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.controlFactoryThreadContinuation) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation,
+      async (envelope) =>
+        await params.backend.controlFactoryThreadContinuation!(
+          validateFactoryRemoteControlContinuationRequest(envelope.params),
+        ),
+    );
+  }
 }
 
 export class FederationRemoteBackendClient implements FederationBackendOperations {
@@ -2882,6 +3064,13 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     private readonly prepareTurnInput?: PrepareOutgoingFederationTurnInput,
     private readonly senderInstanceId?: () => FederationInstanceId,
   ) {}
+
+  async remoteProject(request: RemoteProjectRequest): Promise<RemoteProjectResult> {
+    return await this.rpc.request<RemoteProjectResult>({
+      method: REMOTE_PROJECT_METHODS[request.action], params: request,
+      ...(request.action === "clone" ? { timeoutMs: 300_000 } : {}),
+    });
+  }
 
   /**
    * A bare thread link means "a thread on the machine reading this", and the
@@ -3076,9 +3265,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async readThread(
     request: FederationThreadReadRequest,
   ): Promise<FederationThreadReadData> {
-    const key = JSON.stringify([request.backend, request.threadId, request.before, request.limit,
-      request.includeTurns, request.includeAccounting, request.includeEvaluation, request.includeAllToolInvocations, request.viewOnly,
-      request.knownRevision, request.readReason, request.display]);
+    const key = federationReadThreadDedupKey(request);
     const pending = this.pendingThreadReads.get(key);
     if (pending) return await pending;
     const read = this.rpc.request<FederationThreadReadResponse>({
@@ -4627,6 +4814,123 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       // Resolution + thread materialization can outlive the default 30s
       // (Grok call + worktree preparation), so give intake a longer leash.
       timeoutMs: 120_000,
+    });
+  }
+
+  async readFactoryPeerLocalItems(
+    request: FactoryPeerLocalItemsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerLocalItemsResponse> {
+    return await this.rpc.request<FactoryPeerLocalItemsResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readFactoryPeerPrStates(
+    request: FactoryPeerPrStatesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPrStatesResponse> {
+    return await this.rpc.request<FactoryPeerPrStatesResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async advanceFactoryLocalStep(
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryAdvanceLocalStepResultPayload> {
+    return await this.rpc.request<FactoryAdvanceLocalStepResultPayload>({
+      method: FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep,
+      params: request,
+      timeoutMs: 90_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async openFactoryLocalPullRequest(
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryOpenLocalPrResultPayload> {
+    return await this.rpc.request<FactoryOpenLocalPrResultPayload>({
+      method: FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest,
+      params: request,
+      timeoutMs: 120_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async listFactoryPeerProjects(
+    request: FactoryPeerProjectsRequest = { includeUntracked: true },
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerProjectsResponse> {
+    return await this.rpc.request<FactoryPeerProjectsResponse>({
+      method: FEDERATION_BACKEND_METHODS.listFactoryPeerProjects,
+      params: request,
+      timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readFactoryPeerPolicies(
+    request: FactoryPeerPoliciesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPoliciesResponse> {
+    return await this.rpc.request<FactoryPeerPoliciesResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies,
+      params: request,
+      timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async setFactoryPeerAutopilotMode(
+    request: FactorySetPeerAutopilotModeRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySetPeerAutopilotModeResponse> {
+    return await this.rpc.request<FactorySetPeerAutopilotModeResponse>({
+      method: FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async syncFactoryRefineryAssignment(
+    request: FactorySyncRefineryAssignmentRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySyncRefineryAssignmentResponse> {
+    return await this.rpc.request<FactorySyncRefineryAssignmentResponse>({
+      method: FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
+      params: request,
+      timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async controlFactoryThreadContinuation(
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryControlThreadContinuationResult> {
+    return await this.rpc.request<FactoryControlThreadContinuationResult>({
+      method: FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation,
+      params: request,
+      timeoutMs: 90_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
     });
   }
 }

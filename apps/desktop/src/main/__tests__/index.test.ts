@@ -132,6 +132,7 @@ const messagingRuntimeStartMock = vi.fn<() => Promise<void>>();
 const federationRuntimeRestartMock = vi.fn<() => Promise<void>>();
 const federationShutdownExitingMock = vi.fn();
 const disposeDesktopFederationRuntimeMock = vi.fn<() => Promise<void>>();
+const drainRemoteProjectClonesMock = vi.fn<() => Promise<void>>();
 const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
   target: { scope: "remote"; instanceId: string };
   label: string;
@@ -688,6 +689,10 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     onRemoteBackendEvent: vi.fn(() => () => {}),
     setAgentEventPublisher: vi.fn(),
     setEnvironmentSetupProgressPublisher: vi.fn(),
+    setFactoryPeerHandler: vi.fn(),
+    setRemoteProjectService: vi.fn(),
+    abortRemoteProjectClones: vi.fn(),
+    drainRemoteProjectClones: drainRemoteProjectClonesMock,
     shutdown: { exiting: federationShutdownExitingMock },
     hydrateLiveThreadMessageOrigin: (event: AgentEvent) => event,
     restart: federationRuntimeRestartMock,
@@ -793,6 +798,7 @@ const runtimeMessagingLeaseCoordinatorMock = {
 };
 
 const runtimeFederationLeaseCoordinatorMock = {
+  snapshot: () => ({ leaseHeld: false }),
   shutdownSync: federationLeaseShutdownSyncMock,
   stopRecovery: vi.fn(),
 };
@@ -804,6 +810,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     stopRunningTurnsForShutdown: vi.fn(async () => undefined),
   })),
   getDesktopBackendRegistry: vi.fn(() => ({
+    setFactoryPoolPathLookup: vi.fn(),
     setForgeReadHandlers: vi.fn(),
     setForgePrToolHandler: vi.fn(),
     setForgeToolPolicyResolver: vi.fn(),
@@ -1021,10 +1028,12 @@ describe("bootstrapApp", async () => {
       if (name === "registry.setThreadPullRequestCanonicalizer") return [name, "registry.setStackThreadActivityReader"];
       if (name === "registry.setPwrAgentAppManagementHandler") return ["registry.setResourceCheckoutHandler", name];
       if (name === "registry.setPwrAgentOpenAIDecisionsHandler") return [name, "registry.setPwrAgentFactoryHandler", "registry.setResearchHandler"];
+      if (name === "setNavigationDetailPendingWakesProjector") return [name, "federation.setFactoryPeerHandler"];
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
       return [name];
     });
     const handlers = [
+      "federation.setRemoteProjectService",
       ...coreHandlers,
       "registry.setThreadAutoCompactionReader",
       "registry.setThreadTurnRecoveryReader",
@@ -1032,7 +1041,7 @@ describe("bootstrapApp", async () => {
       "registry.setThreadTurnRecoveryOperatorActivityHook",
       "registry.setPwrAgentThreadTodoHandler",
     ];
-    expect(events.filter(isHandler)).toEqual(handlers);
+    expect(events.filter(isHandler)).toEqual([...handlers, "registry.setFactoryPoolPathLookup"]);
     // Core subscribers retain their recorded order.
     const coreSubscriber = /^(maintenance|working|renderer)\.subscribe$/;
     expect(events.filter((name) => coreSubscriber.test(name)))
@@ -1059,6 +1068,8 @@ describe("bootstrapApp", async () => {
       "registry.onCodexAppServerRestartStatusChanged",
       "registry.onThreadArchiveSweepStatusChanged",
     ]);
+    expect(events.filter((name) => name === "factoryWorktreePool.subscribe")).toHaveLength(1);
+    assertOwnerHooksBeforeWork(events, ["registry.setFactoryPoolPathLookup"], ["factoryWorktreePool.subscribe"]);
     assertOwnerHooksBeforeWork(events, [...coreHandlers, "research.subscribe", "factoryAutopilot.subscribe"], ["maintenance.start"]);
     // Both owners observe Factory Autopilot turn/queue lifecycle and mount membership before navigation and intake start.
     expect(events.filter((name) => name === "factoryAutopilot.subscribe")).toHaveLength(1);
@@ -1078,6 +1089,27 @@ describe("bootstrapApp", async () => {
     projectorSpy.mockRestore();
     progressSpy.mockRestore();
     previewSpy.mockRestore();
+  });
+
+  it("does not read Factory lease state when federation startup resolves after shutdown", async () => {
+    let finishFederation!: () => void;
+    const runningFederation = new Promise<void>((resolve) => { finishFederation = resolve; });
+    federationRuntimeRestartMock.mockReturnValueOnce(runningFederation);
+    const snapshot = vi.spyOn(runtimeFederationLeaseCoordinatorMock, "snapshot");
+    try {
+      await import("../index");
+      await flushMicrotasks();
+      expect(federationRuntimeRestartMock).toHaveBeenCalledOnce();
+      const { prepareOwnerShutdown } = await import("../owner-services");
+      prepareOwnerShutdown();
+      snapshot.mockClear();
+      finishFederation();
+      await flushMicrotasks();
+      expect(snapshot).not.toHaveBeenCalled();
+    } finally {
+      finishFederation();
+      snapshot.mockRestore();
+    }
   });
 
   it("never starts intake after shutdown wins an unfinished owner boot", async () => {
@@ -1255,6 +1287,7 @@ describe("bootstrapApp", async () => {
     federationRuntimeRestartMock.mockResolvedValue();
     federationShutdownExitingMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockReset();
+    drainRemoteProjectClonesMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockResolvedValue();
     connectedPeerTargetsMock.mockReset();
     connectedPeerTargetsMock.mockReturnValue([]);
@@ -3834,6 +3867,26 @@ describe("bootstrapApp", async () => {
     expect(federationLeaseShutdownSyncMock).toHaveBeenCalledTimes(1);
     expect(databaseOpen).toBe(false);
     expect(disposeAppStateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("quits within the shutdown deadline when remote clone publication stalls", async () => {
+    vi.useFakeTimers();
+    const publication = Promise.withResolvers<void>();
+    startupProfilerInstance.start.mockResolvedValue();
+    drainRemoteProjectClonesMock.mockReturnValue(publication.promise);
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    processEventHandlers.get("SIGTERM")?.("SIGTERM");
+    try {
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(drainRemoteProjectClonesMock).toHaveBeenCalledTimes(1);
+      expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledTimes(1);
+      expect(quitMock).toHaveBeenCalledTimes(1);
+    } finally {
+      publication.resolve();
+      await flushMicrotasks();
+    }
   });
 
   it("releases the federation lease from will-quit when the federation shutdown phase rejects", async () => {

@@ -8,6 +8,7 @@ import {
 } from "@pwragent/shared/factory-delivery-loop";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
+import { createFactoryDeliveryLoopLinearClient } from "../factory/factory-delivery-loop-linear";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
@@ -47,6 +48,22 @@ it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks",
 
   const store = new SqliteFactoryDeliveryLoopStore(db);
   let clock = 1_790_000_000_000;
+  const linear = createFactoryDeliveryLoopLinearClient({
+    listConnections: async () => [{
+      id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp", enabled: true,
+      configured: true, state: "ready", authMode: "oauth", kind: "remote",
+      createdAt: 1, updatedAt: 1,
+    }],
+    openSession: async () => ({
+      listToolNames: async () => ["list_teams", "list_projects"],
+      callTool: async (name) => ({
+        content: [{ type: "text", text: JSON.stringify(name === "list_teams"
+          ? { teams: [{ key: "AST", name: "Aster" }] }
+          : { projects: [{ id: "P-AST-1", uuid: "aster-project", name: "Aster Web" }] }) }],
+      }),
+      close: () => undefined,
+    }),
+  });
   const runtime = createFactoryDeliveryLoopRuntime({
     store,
     leaseHeld: () => true,
@@ -55,6 +72,7 @@ it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks",
       transitionIssueState: async () => undefined,
     },
     now: () => ++clock,
+    readLinearScopeOptions: linear.readScopeOptions,
   });
 
   const projectKey = "directory:/example/aster";
@@ -96,6 +114,21 @@ it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks",
     scenario: "factory-delivery-loop-dry-run-idle",
     note: "Zero SQLite commits across 10 dry-run ticks and snapshot reads on enrolled issues.",
     writes,
+  });
+
+  const metadata = await measureSqliteWrites(async () => {
+    expect(await runtime.readLinearScopeOptions()).toEqual({ teams: [{ key: "AST", name: "Aster" }] });
+    for (let i = 0; i < 5; i += 1) {
+      expect(await runtime.readLinearScopeOptions("AST")).toEqual({
+        projects: [{ id: "aster-project", identifier: "P-AST-1", name: "Aster Web" }],
+      });
+    }
+  });
+  expect(metadata.writes.commits).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-linear-scope-metadata",
+    note: "Cold team and project metadata reads and repeated cache hits make zero SQLite commits.",
+    writes: metadata.writes,
   });
 });
 
@@ -187,8 +220,8 @@ it("commits once per Linear team change and once per reset to repo defaults", as
 
   const { writes } = await measureSqliteWrites(async () => {
     // 1. Team change (1 commit); the same team again writes nothing (0 commits).
-    await runtime.command({ action: "set_linear_team", projectKey, linearTeamKey: "LAB" });
-    await runtime.command({ action: "set_linear_team", projectKey, linearTeamKey: "LAB" });
+    await runtime.command({ action: "set_linear_scope", projectKey, linearTeamKey: "LAB", linearProjectId: "P-LAB-1" });
+    await runtime.command({ action: "set_linear_scope", projectKey, linearTeamKey: "LAB", linearProjectId: "P-LAB-1" });
     // 2. Reset clears both stored choices in one save (1 commit); a repeat writes nothing (0 commits).
     await runtime.command({ action: "set_trackers", projectKey, enabledTrackers: null, redMainEnabled: null });
     await runtime.command({ action: "set_trackers", projectKey, enabledTrackers: null, redMainEnabled: null });
@@ -539,5 +572,142 @@ it("batches structured disposition settlement in 1 commit and makes zero commits
     scenario: "factory-delivery-loop-dispositions-idle",
     note: "One batched commit to settle five structured dispositions (no_change_needed, duplicate, blocked_needs_input, deferred, split_into_subtasks); zero commits across 10 subsequent idle live ticks.",
     writes,
+  });
+});
+
+it("makes zero idle SQLite commits on active-turn lease heartbeats, dry-run lease reclaim, and repeated fail-closed Outpost waits", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-leases-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    localInstanceId: "mac-local",
+    leaseTtlMs: 60_000,
+    leaseGraceMs: 15_000,
+    checkLeaseReality: async () => ({ kind: "thread_active" }),
+    ports: {
+      dispatchTask: async ({ issue }) => {
+        if (issue.isExternalContributor) {
+          return {
+            placed: false,
+            blockReason: "external_pr_requires_contained_outpost",
+            blockDetail: "Waiting for Contained Outpost.",
+          };
+        }
+        return {
+          placed: true,
+          taskId: `pwragent://thread/run-${issue.id}?backend=codex&instanceId=outpost-1`,
+          hostInstanceId: "outpost-1",
+          hostLabel: "outpost-arm-01",
+          isContainedOutpost: true,
+          refineryEpoch: 1,
+        };
+      },
+      transitionIssueState: async () => undefined,
+    },
+    now: () => clock,
+  });
+
+  const projectKey = "directory:/example/placement-budget";
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  await runtime.command({
+    action: "set_placement_policy",
+    projectKey,
+    placement: { executionTarget: "any", requireOutpostForExternalPrs: true },
+  });
+  store.saveIssuesBatch(projectKey, [
+    makeIssue({ id: "iss-run", key: "PWR-101", state: "todo" }),
+    makeIssue({ id: "iss-ext", key: "PWR-102", state: "todo", isExternalContributor: true }),
+  ]);
+
+  // First live tick acquires lease on iss-run and records initial fail-closed block on iss-ext (outside idle measurement).
+  await runtime.evaluateTick({ projectKey });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // 10 subsequent live ticks advancing clock (active-turn in-memory heartbeats + repeated fail-closed waits)
+    // AND dry-run lease reclaim sweeps MUST produce ZERO SQLite commits!
+    for (let i = 0; i < 10; i += 1) {
+      clock += 30_000;
+      await runtime.evaluateTick({ projectKey });
+      const dry = await runtime.command({ action: "reclaim_leases", projectKey, dryRun: true });
+      expect(dry.lastReclaim?.dryRun).toBe(true);
+    }
+  });
+
+  expect(writes.commits).toBe(0);
+  expect(writes.statements).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-leases-and-fail-closed-idle",
+    note: "Zero SQLite commits across 10 live ticks with in-memory active-turn lease heartbeats, dry-run lease reclaim checks, and repeated fail-closed Contained Outpost waits.",
+    writes,
+  });
+});
+
+it("writes the adoption batch once and makes zero commits during idle external ownership ticks", async () => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-adoption-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const projectKey = "directory:/example/aster";
+  const threadRef = "pwragent://thread/fixture-coordinator?backend=codex";
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    readRepoThreads: async () => [{
+      threadRef, title: "Run AST-237 and AST-238", status: "active", hostLabel: "Local",
+      branches: [], issueReferences: [], pullRequests: [],
+    }],
+    syncProjectIssues: async () => ({ issues: store.listIssues(projectKey) }),
+    ports: { dispatchTask: async () => { throw new Error("Active adopted work must not dispatch."); } },
+  });
+  await runtime.command({ action: "enroll", projectKey });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  store.saveIssuesBatch(projectKey, [
+    makeIssue({ id: "238", key: "AST-238", state: "in_progress" }),
+    makeIssue({ id: "237", key: "AST-237", state: "in_progress" }),
+  ]);
+
+  const command = { action: "adopt_thread", projectKey, threadRef, issueKeys: ["AST-237", "AST-238"] } as const;
+  const adoption = await measureSqliteWrites(() => runtime.command(command));
+  expect(adoption.writes.commits).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-adopt",
+    note: "One explicit adoption commit for two issues bound to the same existing coordinator.",
+    writes: adoption.writes,
+  });
+
+  const idle = await measureSqliteWrites(async () => {
+    await runtime.command(command);
+    for (let i = 0; i < 10; i += 1) {
+      const tick = await runtime.evaluateTick({ projectKey });
+      expect(tick.tick.actions.map((decision) => decision.dispatchHold?.kind)).toEqual(["adopted_thread", "adopted_thread"]);
+      await runtime.command({ action: "snapshot", projectKey, refresh: true });
+    }
+  });
+  expect(idle.writes.commits).toBe(0);
+  expect(idle.writes.statements).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-adoption-idle",
+    note: "Zero commits on repeated adoption, idle live ticks, and refreshed snapshots.",
+    writes: idle.writes,
   });
 });

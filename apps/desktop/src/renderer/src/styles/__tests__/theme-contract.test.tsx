@@ -1202,7 +1202,7 @@ describe("Tangerine Terminal theme contract", () => {
     for (const selector of [
       ".settings-archive-banner",
       ".settings-plugin-notice",
-      ".federation-disconnected-banner",
+      ".thread-peer-offline-notice",
       ".settings-inline-notice",
       ".rbac-callout",
       ".sidebar-error,\n.transcript-error",
@@ -1241,8 +1241,10 @@ describe("Tangerine Terminal theme contract", () => {
       .toContain("color: var(--status-warning-text);");
     expect(extractRuleBody(css, ".rbac-callout.is-danger .rbac-callout__icon"))
       .toContain("color: var(--danger-text);");
-    expect(extractRuleBody(css, ".federation-disconnected-banner__dot"))
+    expect(extractRuleBody(css, ".thread-peer-offline-notice__dot"))
       .toContain("background: var(--status-warning);");
+    expect(extractRuleBody(css, ".composer__queued--unavailable.composer__queued--warning .composer__queued-label"))
+      .toContain("color: var(--status-warning-text);");
   });
 
   it("sizes a notice to its content and scrolls only the text", () => {

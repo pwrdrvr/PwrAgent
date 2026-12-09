@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import fc from "fast-check";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -26,6 +26,7 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
+import { waitForWorkspaceTurn } from "./helpers/model-request-workspace-turn";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { contentText, deliveredProjectRules, projectInstructionFile } from "./fixtures/model-request-project-rules";
 
@@ -1031,8 +1032,8 @@ const reuseCeilings: Record<BenchmarkCase, { requests: readonly number[]; tools:
   claude: { requests: [87_000, 91_000, 92_000, 96_000, 97_000], tools: 43_000 },
   [antigravity]: { requests: [59_000, 64_000, 65_000, 70_000, 72_000], tools: 42_000 },
   [kimi]: { requests: [40_000, 44_000, 45_000, 49_000, 51_000], tools: 29_000 },
-  [geminiCli]: { requests: [283_000, 288_000, 291_000, 296_000, 299_000], tools: 260_000 },
-  [kimiCode]: { requests: [287_000, 293_000, 296_000, 301_000, 305_000], tools: 283_000 },
+  [geminiCli]: { requests: [286_000, 291_000, 294_000, 299_000, 302_000], tools: 263_000 },
+  [kimiCode]: { requests: [289_000, 295_000, 298_000, 303_000, 307_000], tools: 285_000 },
 };
 const secondInvocation = { tool: "fixture_reviews_lookup_78", searchId: searchId + "_b", callId: callId + "_b" };
 const reusedInvocation = { ...firstInvocation, callId: callId + "_reuse" };
@@ -1152,6 +1153,23 @@ async function exerciseToolReuse({
     return captures;
   } finally { stop(); }
 }
+
+describe("workspace benchmark Git configuration", () => {
+  const overrides = { GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" };
+
+  beforeAll(() => {
+    for (const [key, value] of Object.entries(overrides)) vi.stubEnv(key, value);
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("preserves caller overrides through benchmark setup", () => {
+    const { GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM } = process.env;
+    expect({ GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM }).toEqual(overrides);
+  });
+});
 
 async function captureModelRequests(
   scenario: BenchmarkCase,
@@ -1406,13 +1424,14 @@ async function captureModelRequests(
         if (phase === "post-compact") {
           const { threadId } = sessions[0]!;
           await registry.compactThread({ backend: provider, threadId });
-          await vi.waitFor(() => expect(terminal.get(threadId)?.[index]).toBe("turn/completed"), { timeout: 15_000 });
+          await waitForWorkspaceTurn(registry, { backend: provider, threadId }, terminal, index);
           terminal.get(threadId)!.pop();
         }
         const turns = sessions.map(({ name, threadId }) => ({ text: workspacePrompt(name, phase), threadId }));
         await Promise.all(turns.map(async ({ threadId, text }) => {
-          await registry!.startTurn({ backend: provider, threadId, input: [{ type: "text", text }] });
-          await vi.waitFor(() => expect(terminal.get(threadId)?.[index]).toBe("turn/completed"), { timeout: 15_000 });
+          const identity = { backend: provider, threadId };
+          await registry!.startTurn({ ...identity, input: [{ type: "text", text }] });
+          await waitForWorkspaceTurn(registry!, identity, terminal, index);
         }));
         const requests = endpoint.requests.slice(offset);
         offset = endpoint.requests.length;
@@ -1437,7 +1456,7 @@ async function captureModelRequests(
           const completed = terminal.get(threadId)?.length ?? 0;
           const first = endpoint.requests.length;
           await registry!.startTurn({ backend: antigravity, threadId, input: [{ type: "text", text }] });
-          await vi.waitFor(() => expect(terminal.get(threadId)?.[completed]).toBe("turn/completed"), { timeout: 15_000 });
+          await waitForWorkspaceTurn(registry!, { backend: antigravity, threadId }, terminal, completed);
           return endpoint.requests.slice(first);
         };
         const toolPrompt = "Check the scoped PwrAgent tools.";

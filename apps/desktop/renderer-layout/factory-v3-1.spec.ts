@@ -1,8 +1,19 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
+import type { FactoryFaultInjectionKind } from "./factory-v3-1-fixture";
 
 const SCREENSHOT_DIR = resolve(import.meta.dirname, "../../../.local/factory-v3-1-screenshots");
+
+const FACTORY_VIEWPORT_MATRIX: ReadonlyArray<{ label: string; width: number; height: number }> = [
+  { label: "wide-1440", width: 1440, height: 900 },
+  { label: "standard-1200", width: 1200, height: 840 },
+  { label: "medium-980", width: 980, height: 800 },
+  { label: "narrow-780", width: 780, height: 760 },
+  { label: "compact-720", width: 720, height: 760 },
+  { label: "min-420", width: 420, height: 760 },
+];
 
 // Rule: every queue-rail section header control, focus ring included, fits
 // inside its header, and a stuck header paints over every row scrolled
@@ -111,6 +122,110 @@ test("queue rail section headers hold their controls and cover scrolled rows", a
   expect(result.failures, `${result.failureCount} failures; first ${result.failures.length} shown`).toEqual([]);
 });
 
+type IconButtonMetrics = {
+  label: string;
+  width: number;
+  height: number;
+  padding: string;
+  svgWidth: number;
+  svgHeight: number;
+  svgInside: boolean;
+  contrast: number;
+};
+
+// Measures every visible `.factory-icon-btn` and its glyph. The icon's stroke
+// is `currentColor`, so its contrast is the button's text color against the
+// first opaque background behind it.
+async function measureFactoryIconButtons(page: Page): Promise<IconButtonMetrics[]> {
+  return page.evaluate(() => {
+    // Computed colors can serialize as `color(srgb 0-1 …)` (color-mix tokens),
+    // so let a canvas resolve every form to 8-bit sRGB.
+    const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const rgba = (value: string) => {
+      canvas.clearRect(0, 0, 1, 1);
+      canvas.fillStyle = value;
+      canvas.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = canvas.getImageData(0, 0, 1, 1).data;
+      return { r, g, b, a: a / 255 };
+    };
+    const luminance = ({ r, g, b }: { r: number; g: number; b: number }) => {
+      const channel = (c: number) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+    };
+    const backdrop = (start: Element) => {
+      for (let el: Element | null = start; el; el = el.parentElement) {
+        const color = rgba(getComputedStyle(el).backgroundColor);
+        if (color.a >= 0.99) return color;
+      }
+      return rgba(getComputedStyle(document.body).backgroundColor);
+    };
+    return [...document.querySelectorAll<HTMLElement>(".factory-icon-btn")]
+      .filter((button) => button.getClientRects().length > 0 && button.querySelector("svg"))
+      .map((button) => {
+        const style = getComputedStyle(button);
+        const rect = button.getBoundingClientRect();
+        const svg = button.querySelector("svg")!.getBoundingClientRect();
+        const fg = luminance(rgba(style.color));
+        const bg = luminance(backdrop(button));
+        return {
+          label: button.getAttribute("aria-label") ?? button.className,
+          width: rect.width,
+          height: rect.height,
+          padding: style.padding,
+          svgWidth: svg.width,
+          svgHeight: svg.height,
+          svgInside: svg.left >= rect.left && svg.right <= rect.right
+            && svg.top >= rect.top && svg.bottom <= rect.bottom,
+          contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
+        };
+      });
+  });
+}
+
+function expectLegibleIconButtons(buttons: IconButtonMetrics[], where: string) {
+  for (const button of buttons) {
+    const name = `${where}: ${button.label}`;
+    expect(button.svgWidth, `${name} icon width`).toBeGreaterThanOrEqual(12);
+    expect(button.svgHeight, `${name} icon height`).toBeGreaterThanOrEqual(12);
+    expect(button.padding, `${name} padding`).toBe("0px");
+    expect(button.width, `${name} width`).toBeGreaterThanOrEqual(24);
+    expect(button.height, `${name} height`).toBeGreaterThanOrEqual(24);
+    expect(button.height, `${name} height`).toBeLessThanOrEqual(28);
+    expect(button.svgInside, `${name} icon inside its button`).toBe(true);
+    // WCAG 1.4.11 non-text contrast for a graphical control.
+    expect(button.contrast, `${name} icon contrast`).toBeGreaterThanOrEqual(3);
+  }
+}
+
+// Rule: every Factory icon-only button draws its glyph at a legible size and
+// contrast in both themes. factory.css loads before app.css, so a bare
+// `.factory-icon-btn` lost to `.button { min-height: 34px; padding: 0 12px }`
+// and the 15px SVG inside a 24px-wide button collapsed to zero width.
+for (const theme of ["dark", "light"] as const) {
+  test(`Factory icon buttons render legible glyphs (${theme})`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/factory-v3-1.html?theme=${theme}`);
+    await expect(page.getByRole("button", { name: "Refresh pull requests" })).toBeVisible();
+
+    const toolbar = await measureFactoryIconButtons(page);
+    expect(toolbar.map((button) => button.label)).toEqual(
+      expect.arrayContaining(["Refresh pull requests", "Keyboard shortcuts"]),
+    );
+    expectLegibleIconButtons(toolbar, "toolbar");
+
+    await page.getByTestId("factory-autopilot-pill").click();
+    await expect(page.getByTestId("factory-local-autopilot")).toBeVisible();
+    await page.getByTestId("factory-local-autopilot").getByRole("button", { name: "Backlog" }).click();
+    await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
+    const backlog = await measureFactoryIconButtons(page);
+    expect(backlog.length, "icon buttons on the backlog view").toBeGreaterThan(toolbar.length);
+    expectLegibleIconButtons(backlog, "backlog");
+  });
+}
+
 for (const theme of ["dark", "light"] as const) {
   test(`Factory v3.1 usability layout & screenshots (${theme})`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -185,4 +300,386 @@ test("error banner stays compact and leaves the Factory body filling the viewpor
 
   expect(metrics.bannerHeight).toBeLessThan(80);
   expect(metrics.bodyHeight).toBeGreaterThan(metrics.shellHeight * 0.7);
+});
+
+test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invariants", () => {
+  test("layout, overflow, hit-test, layout-box, and viewbar focus-ring laws hold across 420px-1440px and Queue/Board/Backlog", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/factory-v3-1.html?theme=dark");
+    await expect(page.getByTestId("factory-merge-all")).toBeVisible();
+    await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+    for (const vp of FACTORY_VIEWPORT_MATRIX) {
+      await test.step(`${vp.label} (${vp.width}x${vp.height})`, async () => {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await page.evaluate(
+          (t: "dark" | "light") => window.factoryInvariants!.setTheme(t),
+          vp.width === 720 ? ("light" as const) : ("dark" as const),
+        );
+
+        // Queue view
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Queue/ }).click();
+        await expect(page.getByTestId("factory-queue-rail")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+        const queueCheck = await page.evaluate(() => window.factoryInvariants!.checkSurface({ surface: "factory-queue" }));
+        expect(queueCheck.stats.checkedControls, `Queue controls at ${vp.label}`).toBeGreaterThan(6);
+        expect(queueCheck.stats.hitTestedControls, `Queue hit-tests at ${vp.label}`).toBeGreaterThan(4);
+        expect(queueCheck.violations, `Queue violations at ${vp.label}`).toEqual([]);
+
+        const bodyCheck = await page.evaluate(() => window.factoryInvariants!.checkBodyLayoutPreserved());
+        expect(bodyCheck, `Body layout preserved at ${vp.label}`).toEqual([]);
+
+        // Enter keyboard focus modality so :focus-visible paints genuine focus rings.
+        await page.keyboard.press("Tab");
+        const focusCheck = await page.evaluate(() => window.factoryInvariants!.checkViewbarFocusRings());
+        expect(focusCheck.checked, `Viewbar focusable controls at ${vp.label}`).toBeGreaterThan(4);
+        expect(focusCheck.violations, `Viewbar focus rings at ${vp.label}`).toEqual([]);
+
+        // Board -> Kanban & Timeline
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Board/ }).click();
+        await expect(page.getByTestId("factory-board-mode")).toBeVisible();
+        await page.getByTestId("factory-board-mode").getByRole("tab", { name: "Kanban" }).click();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+        const kanbanCheck = await page.evaluate(() => window.factoryInvariants!.checkSurface({
+          surface: "factory-board-kanban",
+          allowHorizontalScrollSelector: ".factory-kanban, .factory-board__scroll",
+        }));
+        expect(kanbanCheck.stats.checkedControls, `Kanban controls at ${vp.label}`).toBeGreaterThan(5);
+        expect(kanbanCheck.violations, `Kanban violations at ${vp.label}`).toEqual([]);
+
+        await page.getByTestId("factory-board-mode").getByRole("tab", { name: "Timeline" }).click();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const timelineCheck = await page.evaluate(() => window.factoryInvariants!.checkSurface({
+          surface: "factory-board-timeline",
+          allowHorizontalScrollSelector: ".factory-timeline__grid, .factory-timeline__track",
+        }));
+        expect(timelineCheck.stats.checkedControls, `Timeline controls at ${vp.label}`).toBeGreaterThan(5);
+        expect(timelineCheck.violations, `Timeline violations at ${vp.label}`).toEqual([]);
+
+        // Backlog
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
+        await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const backlogCheck = await page.evaluate(() => window.factoryInvariants!.checkSurface({
+          surface: "factory-backlog",
+        }));
+        expect(backlogCheck.stats.checkedControls, `Backlog controls at ${vp.label}`).toBeGreaterThan(5);
+        expect(backlogCheck.violations, `Backlog violations at ${vp.label}`).toEqual([]);
+      });
+    }
+
+    expect(pageErrors, "no uncaught page errors").toEqual([]);
+  });
+
+  test("Factory popovers, menus, and sheets hold viewport bounds, hit-tests, outside-click dismissal, and Escape focus restoration across 420px and 1200px", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+
+    await page.setViewportSize({ width: 1200, height: 840 });
+    await page.goto("/factory-v3-1.html?theme=dark");
+    await expect(page.getByTestId("factory-merge-all")).toBeVisible();
+    await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+    for (const width of [1200, 420] as const) {
+      await test.step(`popovers & menus at ${width}px`, async () => {
+        await page.setViewportSize({ width, height: 840 });
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Queue/ }).click();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+        // 1. Scope picker dialog
+        const scopeTrigger = page.getByTestId("factory-scope");
+        await scopeTrigger.click();
+        await expect(page.getByTestId("factory-scope-menu")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+        const scopeCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          "[data-testid='factory-scope-menu']",
+          { surface: "factory-scope-menu" },
+        ));
+        expect(scopeCheck.hitTestedControls, `Scope menu controls at ${width}px`).toBeGreaterThan(2);
+        expect(scopeCheck.violations, `Scope menu bounds/hit-tests at ${width}px`).toEqual([]);
+
+        // Filter query keeps popover anchored inside viewport
+        await page.getByTestId("factory-scope-filter").fill("docs");
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const scopeFiltered = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          "[data-testid='factory-scope-menu']",
+          { surface: "factory-scope-menu-filtered" },
+        ));
+        expect(scopeFiltered.violations, `Filtered scope menu at ${width}px`).toEqual([]);
+
+        // Escape dismisses and restores focus to trigger
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("factory-scope-menu")).toHaveCount(0);
+        await expect(scopeTrigger).toBeFocused();
+
+        // Reopen and outside-click dismisses
+        await scopeTrigger.click();
+        await expect(page.getByTestId("factory-scope-menu")).toBeVisible();
+        await page.mouse.click(width - 10, 12);
+        await expect(page.getByTestId("factory-scope-menu")).toHaveCount(0);
+
+        // 2. Merge method menu inside DecisionCard (select a Ready PR first so Merge controls render)
+        await page.getByTestId("factory-queue-rail").getByRole("button", { name: /#5084/ }).click();
+        const methodTrigger = page.locator(".factory-method-toggle").first();
+        await expect(methodTrigger).toBeVisible();
+        await methodTrigger.scrollIntoViewIfNeeded();
+        await methodTrigger.click();
+        await expect(page.locator(".factory-method-menu")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const methodCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          ".factory-method-menu",
+          { surface: "factory-method-menu" },
+        ));
+        expect(methodCheck.hitTestedControls, `Merge method controls at ${width}px`).toBeGreaterThanOrEqual(3);
+        expect(methodCheck.violations, `Merge method menu at ${width}px`).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(page.locator(".factory-method-menu")).toHaveCount(0);
+        await expect(methodTrigger).toBeFocused();
+
+        await methodTrigger.click();
+        await expect(page.locator(".factory-method-menu")).toBeVisible();
+        await page.mouse.click(width - 10, 12);
+        await expect(page.locator(".factory-method-menu")).toHaveCount(0);
+
+        // 3. Drafts popover in Queue rail footer
+        const draftsTrigger = page.getByTestId("factory-drafts");
+        await draftsTrigger.scrollIntoViewIfNeeded();
+        await draftsTrigger.click();
+        await expect(page.getByTestId("factory-drafts-popover")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const draftsCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          "[data-testid='factory-drafts-popover']",
+          { surface: "factory-drafts-popover" },
+        ));
+        expect(draftsCheck.hitTestedControls, `Drafts popover controls at ${width}px`).toBeGreaterThan(0);
+        expect(draftsCheck.violations, `Drafts popover at ${width}px`).toEqual([]);
+
+        // Move focus inside Drafts popover, press Escape -> closes & restores focus to trigger
+        await page.getByTestId("factory-drafts-popover").getByRole("button", { name: "Adopt" }).first().focus();
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("factory-drafts-popover")).toHaveCount(0);
+        await expect(draftsTrigger).toBeFocused();
+
+        // Reopen and outside-click dismisses
+        await draftsTrigger.click();
+        await expect(page.getByTestId("factory-drafts-popover")).toBeVisible();
+        await page.mouse.click(width - 10, 12);
+        await expect(page.getByTestId("factory-drafts-popover")).toHaveCount(0);
+
+        // 4. Backlog row menu (both spacious below and bottom-edge upward flip)
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
+        await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const rowMenuTrigger = page.locator(".factory-brow-menu-wrap button[aria-haspopup='menu']").first();
+        await rowMenuTrigger.scrollIntoViewIfNeeded();
+        await rowMenuTrigger.click();
+        await expect(page.locator(".factory-brow-menu")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const rowMenuCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          ".factory-brow-menu",
+          { surface: "factory-backlog-row-menu" },
+        ));
+        expect(rowMenuCheck.hitTestedControls, `Backlog row menu controls at ${width}px`).toBeGreaterThan(0);
+        expect(rowMenuCheck.violations, `Backlog row menu at ${width}px`).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(page.locator(".factory-brow-menu")).toHaveCount(0);
+        await expect(rowMenuTrigger).toBeFocused();
+
+        await rowMenuTrigger.click();
+        await expect(page.locator(".factory-brow-menu")).toBeVisible();
+        await page.mouse.click(width - 10, 12);
+        await expect(page.locator(".factory-brow-menu")).toHaveCount(0);
+
+        // Pin the last Backlog row trigger right above the bottom of the
+        // Backlog scrollport so opening its menu exercises the upward flip.
+        const lastRowTrigger = page.locator(".factory-brow-menu-wrap button[aria-haspopup='menu']").last();
+        const triggerOffsetFromTop = await lastRowTrigger.evaluate((el) => {
+          const host = el.closest<HTMLElement>(".factory-backlog--v31");
+          if (host) host.scrollTop = 0;
+          return Math.ceil(el.getBoundingClientRect().bottom);
+        });
+        await page.setViewportSize({ width, height: Math.max(360, triggerOffsetFromTop + 20) });
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        await lastRowTrigger.click();
+        const flippedMenu = page.locator(".factory-brow-menu");
+        await expect(flippedMenu).toBeVisible();
+        await expect(flippedMenu).toHaveAttribute("data-placement", "above");
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const flippedMenuCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          ".factory-brow-menu",
+          { surface: "factory-backlog-row-menu-bottom-edge" },
+        ));
+        expect(flippedMenuCheck.hitTestedControls, `Bottom-edge Backlog menu controls at ${width}px`).toBeGreaterThan(0);
+        expect(flippedMenuCheck.violations, `Bottom-edge Backlog menu at ${width}px`).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(flippedMenu).toHaveCount(0);
+        await page.setViewportSize({ width, height: 840 });
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+        // 5. Merge all ready modal sheet (on Queue view)
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Queue/ }).click();
+        await expect(page.getByTestId("factory-merge-all")).toBeVisible();
+        await page.getByTestId("factory-merge-all").click();
+        await expect(page.getByTestId("factory-merge-all-sheet")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const mergeAllCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          "[data-testid='factory-merge-all-sheet']",
+          { surface: "factory-merge-all-sheet" },
+        ));
+        expect(mergeAllCheck.hitTestedControls, `Merge all sheet controls at ${width}px`).toBeGreaterThan(2);
+        expect(mergeAllCheck.violations, `Merge all sheet at ${width}px`).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("factory-merge-all-sheet")).toHaveCount(0);
+
+        // 6. Autopilot slideover & Shortcuts modal sheet
+        await page.getByTestId("factory-autopilot-pill").click();
+        await expect(page.getByTestId("factory-local-autopilot")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const autopilotCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          "[data-testid='factory-policy-slideover']",
+          { surface: "factory-local-autopilot" },
+        ));
+        expect(autopilotCheck.violations, `Autopilot slideover at ${width}px`).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("factory-local-autopilot")).toHaveCount(0);
+
+        await page.getByRole("button", { name: "Keyboard shortcuts" }).click();
+        await expect(page.getByTestId("factory-shortcuts-sheet")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const shortcutsCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          "[data-testid='factory-shortcuts-sheet']",
+          { surface: "factory-shortcuts-sheet" },
+        ));
+        expect(shortcutsCheck.violations, `Shortcuts sheet at ${width}px`).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("factory-shortcuts-sheet")).toHaveCount(0);
+      });
+    }
+
+    expect(pageErrors, "no uncaught page errors").toEqual([]);
+  });
+
+  test("fast axe-core WCAG 2.2 AA + label-content-name-mismatch + landmark audit passes in dark and light themes", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 840 });
+    await page.goto("/factory-v3-1.html?theme=dark");
+    await expect(page.getByTestId("factory-merge-all")).toBeVisible();
+
+    for (const theme of ["dark", "light"] as const) {
+      await test.step(`axe-core (${theme})`, async () => {
+        await page.evaluate((t) => window.factoryInvariants!.setTheme(t), theme);
+
+        // Queue view
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Queue/ }).click();
+        await expect(page.getByTestId("factory-queue-rail")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const queueAxe = await runAxeAudit(page);
+        expect(
+          queueAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
+          `Queue axe violations (${theme})`,
+        ).toEqual([]);
+
+        // Open Scope dialog
+        await page.getByTestId("factory-scope").click();
+        await expect(page.getByTestId("factory-scope-menu")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const scopeAxe = await runAxeAudit(page, "[data-testid='factory-scope-menu']");
+        expect(
+          scopeAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
+          `Scope dialog axe violations (${theme})`,
+        ).toEqual([]);
+        await page.keyboard.press("Escape");
+
+        // Open Merge all ready sheet
+        await page.getByTestId("factory-merge-all").click();
+        await expect(page.getByTestId("factory-merge-all-sheet")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const mergeAllAxe = await runAxeAudit(page, "[data-testid='factory-merge-all-sheet']");
+        expect(
+          mergeAllAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
+          `Merge all sheet axe violations (${theme})`,
+        ).toEqual([]);
+        await page.keyboard.press("Escape");
+
+        // Open Autopilot slideover
+        await page.getByTestId("factory-autopilot-pill").click();
+        await expect(page.getByTestId("factory-local-autopilot")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const autopilotAxe = await runAxeAudit(page, "[data-testid='factory-local-autopilot']");
+        expect(
+          autopilotAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
+          `Autopilot slideover axe violations (${theme})`,
+        ).toEqual([]);
+        await page.keyboard.press("Escape");
+
+        // Board view
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Board/ }).click();
+        await expect(page.getByTestId("factory-board-mode")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const boardAxe = await runAxeAudit(page);
+        expect(
+          boardAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
+          `Board axe violations (${theme})`,
+        ).toEqual([]);
+
+        // Backlog view
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
+        await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const backlogAxe = await runAxeAudit(page);
+        expect(
+          backlogAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
+          `Backlog axe violations (${theme})`,
+        ).toEqual([]);
+      });
+    }
+  });
+
+  test("the axe audit reports an unnamed Factory Projects dialog", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 840 });
+    await page.goto("/factory-v3-1.html?theme=dark");
+    await page.getByTestId("factory-scope").click();
+    const projects = page.getByRole("dialog", { name: "Projects in Factory" });
+    await expect(projects).toBeVisible();
+    await projects.evaluate((dialog) => dialog.removeAttribute("aria-label"));
+
+    const audit = await runAxeAudit(page, "[data-testid='factory-scope-menu']");
+    expect(audit.violations.map((violation) => violation.id)).toContain("aria-dialog-name");
+  });
+
+  test("mutation kill-power: injected Factory layout, popover-bounds, and occlusion regressions fail their invariants", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 840 });
+    await page.goto("/factory-v3-1.html?theme=dark");
+    await expect(page.getByTestId("factory-merge-all")).toBeVisible();
+    await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+    const runFault = async (fault: FactoryFaultInjectionKind) => {
+      await page.evaluate((f) => window.factoryInvariants!.injectFault(f), fault);
+    };
+
+    await runFault("viewbar-overflow");
+    const overflow = await page.evaluate(() => window.factoryInvariants!.checkSurface({ surface: "factory-queue" }));
+    expect(overflow.violations.some((v) => v.invariant === "no-horizontal-overflow" || v.invariant === "control-clipped")).toBe(true);
+    await runFault("none");
+
+    await page.getByTestId("factory-scope").click();
+    await expect(page.getByTestId("factory-scope-menu")).toBeVisible();
+    await runFault("scope-popover-clips-right");
+    const clipped = await page.evaluate(() => window.factoryInvariants!.checkPopover("[data-testid='factory-scope-menu']"));
+    expect(clipped.violations.some((v) => v.invariant === "popover-viewport-bounds")).toBe(true);
+    await runFault("none");
+    await page.keyboard.press("Escape");
+
+    await page.getByTestId("factory-queue-rail").getByRole("button", { name: /#5084/ }).click();
+    await expect(page.locator(".factory-method-toggle").first()).toBeVisible();
+    await runFault("merge-method-occluded");
+    const occluded = await page.evaluate(() => window.factoryInvariants!.checkSurface({ surface: "factory-queue" }));
+    expect(occluded.violations.some((v) => v.invariant === "interactive-hit-test")).toBe(true);
+    await runFault("none");
+  });
 });

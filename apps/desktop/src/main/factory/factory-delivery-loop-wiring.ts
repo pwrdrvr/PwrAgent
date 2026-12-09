@@ -25,6 +25,7 @@ import type {
   FactoryDeliveryLoopState,
   FactoryDeliveryLoopSubtaskProposal,
   FactoryDeliveryLoopTrackerAvailability,
+  FactoryPlacementBlockReason,
   FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { DeliveryLoopIntakeTriageResult } from "./factory-intake-triage";
@@ -288,6 +289,8 @@ export interface DispatchOrReuseDeliveryLoopThreadInput {
   branchName?: string;
   existingThreadId?: string;
   existingWorktreePath?: string;
+  requireExistingThread?: boolean;
+  readBoundWorktree?: () => Promise<{ threadId: string; worktreePath: string } | undefined>;
   hostLabel?: string;
   assertAutomationAllowed: (backend: AppServerBackendKind) => void;
   getThreadArchivedInMemory: (ref: { backend: AppServerBackendKind; threadId: string }) => boolean | undefined;
@@ -324,7 +327,12 @@ export async function dispatchOrReuseDeliveryLoopThread(
   hostLabel?: string;
   reusedOwningThread: boolean;
 }> {
-  const { workMode, prompt, existingThreadId, existingWorktreePath, hostLabel } = input;
+  const { workMode, prompt, hostLabel } = input;
+  const bound = workMode === "worktree" && !input.existingThreadId && !input.requireExistingThread
+    ? await input.readBoundWorktree?.()
+    : undefined;
+  const existingThreadId = input.existingThreadId ?? bound?.threadId;
+  const existingWorktreePath = input.existingWorktreePath ?? bound?.worktreePath;
 
   if (workMode === "worktree" && existingThreadId) {
     const ref = parseThreadUrl(existingThreadId);
@@ -404,6 +412,9 @@ export async function dispatchOrReuseDeliveryLoopThread(
     }
   }
 
+  if (input.requireExistingThread) {
+    throw new Error("The adopted Factory thread's workspace is unavailable.");
+  }
   const backend = await input.resolveNewBackend();
   input.assertAutomationAllowed(backend);
   const started = await input.startThread({
@@ -651,14 +662,24 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     prompt: string;
     issue: FactoryDeliveryLoopIssueInput;
     action: FactoryDeliveryLoopPlannedAction;
+    policy?: FactoryPolicy;
     /** Existing owning thread reference to continue for worktree-backed fix/continuation turns. */
     existingThreadId?: string;
     /** Existing isolated worktree path bound to `existingThreadId`, when known. */
     existingWorktreePath?: string;
   }) => Promise<{
-    threadId: string;
+    placed?: boolean;
+    blockReason?: FactoryPlacementBlockReason;
+    blockDetail?: string;
+    threadId?: string;
     worktreePath?: string;
     hostLabel?: string;
+    hostInstanceId?: string;
+    machineId?: string;
+    ownerProjectKey?: string;
+    isContainedOutpost?: boolean;
+    cpuCheckoutRequestId?: string;
+    refineryEpoch?: number;
     reusedOwningThread?: boolean;
   }>;
   interruptThread?: (input: {
@@ -901,7 +922,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       config: input.config,
       policy: input.policy,
     });
-    const linearTeamKey = input.config.linearTeamKey ?? input.policy?.intake.linearTeam;
+    const linearTeamKey = input.config.linearTeamKey === undefined ? input.policy?.intake.linearTeam : input.config.linearTeamKey;
     const linearRequested = Boolean(
       enabledTrackers.includes("linear")
       && linearTeamKey
@@ -915,8 +936,18 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       ? githubTrackerItems.map(trackerItemToHydratedGithubWorkItem)
       : undefined;
     const teamStatuses = fetched.linearWorkflowStatuses;
+    const linearIssueCounts = fetched.linearIssueCounts;
+    const fetchedLinearIssueIds = new Set(linearTrackerItems.map((item) => item.id));
     const linearSyncSucceeded = linearRequested && fetched.succeededByKind.linear;
-    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear;
+    const linearProject = input.config.linearProjectId === undefined ? input.policy?.intake.linearProject : input.config.linearProjectId;
+    const teamPrefix = linearTeamKey ? `${linearTeamKey.toUpperCase()}-` : undefined;
+    // A complete project page says nothing about issues in other projects.
+    // A team-wide list likewise cannot retire history from a previous team.
+    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear && !linearProject
+      && input.persistedIssues.every((issue) => (
+        (issue.source !== undefined && issue.source !== "linear")
+        || (teamPrefix !== undefined && issue.key.toUpperCase().startsWith(teamPrefix))
+      ));
     const githubFullSync = fetched.completeByKind.github;
 
     const hasPersistedLocal = input.persistedIssues.some(
@@ -937,7 +968,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       || githubTrackerItems.length > 0
       || hasPersistedGithub;
     if (linearFailedHard && !hasNonLinearToHydrate) {
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false };
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false, linearReadFailed: true };
     }
     const hasAnyToHydrate = linearSyncSucceeded
       || hasNonLinearToHydrate
@@ -1017,8 +1048,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         if (persisted.state !== "input_required" || !persisted.owningThreadId) continue;
         const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
         const isPersistedGithub = persisted.source === "github" && !githubFullSync;
-        const isPersistedLinear = (persisted.source === undefined || persisted.source === "linear") && !fullLinearSync;
-        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub && !isPersistedLinear) continue;
+        // Retired Linear rows still preserve history and running-task accounting.
+        // A reply can only resume a Linear issue verified by the current intake read.
+        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub) continue;
         if (input.signal.aborted) {
           const abortError = new Error("Factory delivery loop sync aborted.");
           abortError.name = "AbortError";
@@ -1068,12 +1100,17 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       || githubTrackerItems.length > 0
       || linearTrackerItems.some((item) => Boolean(item.parent || (item.blocks && item.blocks.length > 0))),
     );
+    const openPullRequests = pullRequests.filter((pr) => pr.state === "open");
     if (!shouldHydrateDag) {
       return {
         issues: mergedIssues,
+        openPullRequests,
         warnings,
         fullLinearSync,
         githubFullSync,
+        ...(linearIssueCounts ? { linearIssueCounts } : {}),
+        fetchedLinearIssueIds,
+        ...(linearFailedHard ? { linearReadFailed: true } : {}),
       };
     }
 
@@ -1105,12 +1142,21 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       && fetchWarningsCount === 0,
     );
 
+    const observedActiveTaskIds = [...taskStatuses.entries()]
+      .filter(([, observed]) => observed.status === "running")
+      .map(([taskId]) => taskId);
+
     return {
       issues: dagHydrated.issues,
+      openPullRequests,
       warnings,
       fullLinearSync,
       githubFullSync,
       readyFrontIds: dagHydrated.readyFrontIds,
+      ...(linearIssueCounts ? { linearIssueCounts } : {}),
+      fetchedLinearIssueIds,
+      ...(linearFailedHard ? { linearReadFailed: true } : {}),
+      ...(observedActiveTaskIds.length > 0 ? { observedActiveTaskIds } : {}),
       ...(canDeferCommit
         ? {
           commitDagSync: () => {
@@ -1300,12 +1346,30 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         prompt,
         issue,
         action,
+        ...(policy ? { policy } : {}),
         ...(existingThreadId ? { existingThreadId } : {}),
         ...(existingWorktreePath ? { existingWorktreePath } : {}),
       });
+      if (result.placed === false) {
+        return {
+          placed: false,
+          ...(result.blockReason ? { blockReason: result.blockReason } : {}),
+          ...(result.blockDetail ? { blockDetail: result.blockDetail } : {}),
+        };
+      }
+      if (!result.threadId) {
+        throw new Error(`Factory delivery loop dispatch for ${issue.key} returned neither a threadId nor a placement block.`);
+      }
       return {
+        placed: true,
         taskId: result.threadId,
         ...(result.hostLabel ? { hostLabel: result.hostLabel } : {}),
+        ...(result.hostInstanceId ? { hostInstanceId: result.hostInstanceId } : {}),
+        ...(result.machineId ? { machineId: result.machineId } : {}),
+        ...(result.ownerProjectKey ? { ownerProjectKey: result.ownerProjectKey } : {}),
+        ...(result.isContainedOutpost !== undefined ? { isContainedOutpost: result.isContainedOutpost } : {}),
+        ...(result.cpuCheckoutRequestId ? { cpuCheckoutRequestId: result.cpuCheckoutRequestId } : {}),
+        ...(result.refineryEpoch !== undefined ? { refineryEpoch: result.refineryEpoch } : {}),
         ...(isWorktreeAction ? { owningThreadId: result.threadId } : {}),
         ...(isWorktreeAction && (result.worktreePath ?? existingWorktreePath)
           ? { owningWorktreePath: result.worktreePath ?? existingWorktreePath }

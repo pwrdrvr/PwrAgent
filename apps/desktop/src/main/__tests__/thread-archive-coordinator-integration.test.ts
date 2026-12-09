@@ -3,7 +3,7 @@ import {
   mockArchiveWorktreePresence,
   flushAsync,
   createDeferred,
-  git,
+  git as runFixtureGit,
   pathExists,
   waitForCondition,
   createOverlayStoreMock,
@@ -22,6 +22,7 @@ import type { ClaudeBackend } from "../claude/claude-backend";
 import { DEFAULT_THREAD_ARCHIVE_POLICY } from "@pwragent/shared/thread-archive-policy";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
 import { resolveActiveProfilePath } from "../profile";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -71,6 +72,19 @@ import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { GitWorkspaceHandoffService } from "../app-server/git-workspace-handoff-service";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import { AcpSessionStore } from "../storage/acp-session-store";
+
+// macOS CI selects Xcode through DEVELOPER_DIR. Use that Git directly for
+// these fixtures so a cold /usr/bin/git tool lookup stays out of the tests.
+const xcodeGit = process.platform === "darwin" && process.env.DEVELOPER_DIR
+  ? path.join(process.env.DEVELOPER_DIR, "usr", "bin", "git")
+  : undefined;
+const archiveFixtureGit = xcodeGit && path.isAbsolute(xcodeGit) && existsSync(xcodeGit)
+  ? xcodeGit
+  : undefined;
+
+function git(cwd: string, args: string[]): Promise<string> {
+  return runFixtureGit(cwd, args, archiveFixtureGit);
+}
 
 describe("DesktopBackendRegistry", () => {
   it("lists active and archived PwrAgent Claude threads for checkout maintenance", async () => {
@@ -1672,7 +1686,7 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
-  it("retains parent worktree snapshots for archived same-worktree children", async () => {
+  it.each([false, true])("propagates shared archives only to matching checkout generations (Factory snapshot=%s)", async (factorySnapshot) => {
     const worktreePath = "/Users/test/.codex/worktrees/shared/PwrAgnt";
     const parentThread: AppServerThreadSummary = {
       id: "thread-parent",
@@ -1728,6 +1742,9 @@ describe("DesktopBackendRegistry", () => {
       state: "archived",
       ignoredFilesExcluded: true,
     };
+    const priorChildSnapshot: WorktreeSnapshotSummary = {
+      ...snapshot, threadId: "thread-child", snapshotRef: "refs/pwragent/snapshots/factory-older-occupant",
+    };
     const archiveWorktree = vi.fn(async () => snapshot);
     const overlayStore = createOverlayStoreMock({
       overlays: {
@@ -1737,6 +1754,7 @@ describe("DesktopBackendRegistry", () => {
           executionMode: "default",
           extraLinkedDirectories: [],
           parentThreadId: "thread-parent",
+          ...(factorySnapshot ? { worktreeSnapshots: [priorChildSnapshot] } : {}),
         },
       },
     });
@@ -1764,15 +1782,6 @@ describe("DesktopBackendRegistry", () => {
       },
     ]);
     expect(archiveWorktree).not.toHaveBeenCalled();
-    await expect(
-      overlayStore.getThreadOverlayState({
-        backend: "codex",
-        threadId: "thread-child",
-      }),
-    ).resolves.not.toMatchObject({
-      worktreeSnapshots: expect.any(Array),
-    });
-
     archivedThreads.push(childThread);
     codexClient.setThreads([parentThread]);
     const parentResponse = await registry.archiveThread({
@@ -1805,7 +1814,7 @@ describe("DesktopBackendRegistry", () => {
           id: "snapshot-1",
           threadId: "thread-child",
           worktreePath,
-          snapshotRef: "refs/codex/snapshots/snapshot-1",
+          snapshotRef: factorySnapshot ? priorChildSnapshot.snapshotRef : snapshot.snapshotRef,
         }),
       ],
     });
@@ -1929,6 +1938,123 @@ describe("DesktopBackendRegistry", () => {
     expect(mainLoggerMock.info.mock.calls.some(([event]) =>
       String(event).startsWith("archive thread worktree cleanup"),
     )).toBe(false);
+  });
+
+  it.each([false, true])("admits a parked Factory checkout only if no active thread uses it (active=%s)", async (active) => {
+    const worktreePath = "/repo/.worktrees/parked";
+    const occupant: AppServerThreadSummary = {
+      id: "regular-thread", title: "Regular thread", titleSource: "explicit", source: "codex", updatedAt: 1000,
+      linkedDirectories: [{ id: "worktree", label: "repo", kind: "worktree", path: "/repo", worktreePath }],
+    };
+    const codexClient = Object.assign(new MockBackendClient({ initializeResult: { methods: ["thread/list"] } }), {
+      listArchiveCleanupThreadsPage: vi.fn(async ({ archived }: { archived: boolean }) => ({
+        threads: active && !archived ? [occupant] : [], nextCursor: undefined,
+      })),
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    await mockArchiveWorktreePresence([worktreePath]);
+    const prepare = vi.fn(async (assertExclusive: () => void) => { assertExclusive(); });
+    const admission = registry.prepareUnownedFactoryCheckout(worktreePath, prepare);
+    if (active) {
+      await expect(admission).rejects.toThrow("another active thread");
+      expect(prepare).not.toHaveBeenCalled();
+    } else {
+      await expect(admission).resolves.toBeUndefined();
+      expect(prepare).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.each([1, 2, 4, 8])("pins the pooled snapshot for %i current siblings from one ownership inventory", async (siblingCount) => {
+    const worktreePath = "/repo/.worktrees/factory-shared";
+    const identity = { backend: "codex" as const, threadId: "builder" };
+    const siblings = Array.from({ length: siblingCount }, (_, i) => `child-${i}`);
+    const ids = [identity.threadId, ...siblings, "older-occupant", "older-snapshot"];
+    const archivedThreads: AppServerThreadSummary[] = ids.map((id) => ({
+      id, title: id, titleSource: "explicit", source: "codex",
+      linkedDirectories: [{ id: "worktree", label: "repo", kind: "worktree", path: "/repo", worktreePath }],
+      updatedAt: 1000,
+    }));
+    const snapshot: WorktreeSnapshotSummary = {
+      ...identity, id: "snapshot", worktreePath, repositoryPath: "/repo",
+      snapshotRef: "refs/pwragent/snapshots/factory-builder", snapshotCommit: "abc123", sourceHead: "abc123",
+      createdAt: 1000, archivedAt: 1000, state: "archived", ignoredFilesExcluded: true,
+    };
+    const prior = { ...snapshot, threadId: "older-snapshot", snapshotRef: "refs/pwragent/snapshots/factory-prior" };
+    const overlayStore = createOverlayStoreMock({
+      overlays: Object.fromEntries(ids.map((threadId) => [`codex:${threadId}`, {
+        ...identity, threadId, executionMode: "default", extraLinkedDirectories: [],
+        archiveRetentionStartedAt: threadId === "older-occupant" ? 500 : 900,
+        ...(threadId === "older-snapshot" ? { worktreeSnapshots: [prior] } : {}),
+      }])),
+    });
+    const pin = vi.fn(async (snapshot: WorktreeSnapshotSummary, sibling: Pick<WorktreeSnapshotSummary, "backend" | "threadId">) => ({
+      ...snapshot, ...sibling, snapshotRef: `refs/pwragent/snapshots/factory-${sibling.threadId}`,
+    }));
+    await mockArchiveWorktreePresence([worktreePath]);
+    const page = vi.fn(async ({ archived }: { archived: boolean }) => ({
+      threads: archived ? archivedThreads : [], nextCursor: undefined,
+    }));
+    const pointRead = vi.spyOn(overlayStore, "getThreadOverlayState");
+    const registry = createDesktopBackendRegistry({
+      codexClient: Object.assign(new MockBackendClient({ initializeResult: { methods: ["thread/list"] } }), {
+        listArchiveCleanupThreadsPage: page,
+      }),
+      overlayStore,
+      worktreeArchiveService: {
+        archive: vi.fn(async () => snapshot), pinFactorySnapshotForThread: pin,
+      } as unknown as WorktreeArchiveService,
+    });
+    onTestFinished(() => registry.close());
+    const recycle = vi.fn(async () => {});
+    const snapshotFailed = vi.fn();
+    await registry.recycleFactoryCheckout(identity, worktreePath, recycle, snapshotFailed, false, 800);
+    expect(snapshotFailed).not.toHaveBeenCalled();
+    expect(recycle).toHaveBeenCalledOnce();
+    expect(pin.mock.calls.map(([, sibling]) => sibling.threadId).sort()).toEqual(siblings);
+    expect(page).toHaveBeenCalledTimes(2); // One active page and one archived page.
+    expect(pointRead.mock.calls.map(([identity]) => identity.threadId)).toEqual(["builder"]);
+    for (const [threadId, saved] of [
+      ...siblings.map((threadId) => [threadId, { threadId, snapshotRef: `refs/pwragent/snapshots/factory-${threadId}` }] as const),
+      ["older-occupant", undefined],
+      ["older-snapshot", prior],
+    ] as const) {
+      const state = await overlayStore.getThreadOverlayState({ backend: "codex", threadId });
+      expect(state?.worktreeSnapshots).toEqual(saved ? [expect.objectContaining(saved)] : undefined);
+    }
+  });
+
+  it.each([false, true])("verifies the Factory checkout before unarchiving Codex (occupied=%s)", async (occupied) => {
+    const worktreePath = "/repo/.worktrees/factory-previous";
+    const snapshot: WorktreeSnapshotSummary = {
+      id: "snapshot-1", backend: "codex", threadId: "builder", worktreePath, repositoryPath: "/repo",
+      snapshotRef: "refs/pwragent/snapshots/factory-builder", snapshotCommit: "abc123",
+      createdAt: 1000, archivedAt: 1000, state: "archived", ignoredFilesExcluded: true,
+    };
+    await mockArchiveWorktreePresence([worktreePath], () => occupied);
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["thread/unarchive"] } });
+    const restore = vi.fn(async () => {
+      expect(codexClient.lastRestoreThreadParams).toBeUndefined();
+      return { ...snapshot, state: "restored" as const, restoredAt: 2000 };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock({ overlays: { "codex:builder": {
+        backend: "codex", threadId: "builder", executionMode: "default", extraLinkedDirectories: [], worktreeSnapshots: [snapshot],
+      } } }),
+      worktreeArchiveService: { restore } as unknown as WorktreeArchiveService,
+    });
+    onTestFinished(() => registry.close());
+    const result = registry.restoreThread({ backend: "codex", threadId: "builder" });
+    if (occupied) {
+      await expect(result).rejects.toThrow("A different checkout occupies the archived Factory worktree path");
+      expect(restore).not.toHaveBeenCalled();
+      expect(codexClient.lastRestoreThreadParams).toBeUndefined();
+    } else {
+      await expect(result).resolves.toMatchObject({ worktrees: [{ worktreePath, restored: true }] });
+      expect(restore).toHaveBeenCalledOnce();
+      expect(codexClient.lastRestoreThreadParams).toEqual({ threadId: "builder" });
+    }
   });
 
   it("restores archived thread worktrees from retained snapshots", async () => {

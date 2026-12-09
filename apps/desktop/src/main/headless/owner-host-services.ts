@@ -1,6 +1,7 @@
 import { createOutpostRuntimePolicy, type OwnerRuntimePolicy } from "../owner-runtime-policy";
 import os from "node:os";
 import path from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rename } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import type { OwnerHostServices } from "../owner-host";
@@ -8,6 +9,53 @@ import type { NodeRuntimeMetadata } from "../runtime-resources";
 import { forkOwnerWorker } from "../node-worker-process";
 import { createFileKeyEncryption } from "./file-key-encryption";
 import { createHeadlessImage } from "./image";
+import { parseTomlTables } from "../settings/toml-editor";
+
+const POLICY_ENV_OVERRIDES = {
+  "outpost.federation_role": ["PWRAGENT_OUTPOST_FEDERATION_ROLE"],
+  "outpost.execution_modes": ["PWRAGENT_OUTPOST_EXECUTION_MODES"],
+  "outpost.approvals": ["PWRAGENT_OUTPOST_APPROVALS"],
+  "outpost.codex_openai_provider": ["PWRAGENT_OUTPOST_OPENAI_PROVIDER"],
+  "outpost.agent_network.default": ["PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT", "PWRAGENT_OUTPOST_AGENT_NETWORK"],
+  "outpost.agent_network.auto": ["PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO", "PWRAGENT_OUTPOST_AGENT_NETWORK"],
+} as const;
+
+function unattendedApprovalDefaultPath(profileDirectory: string): string {
+  return path.join(profileDirectory, "state", "headless", "default-approvals-never");
+}
+
+function readConfigSource(file: string): string {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return "";
+  }
+}
+
+/** Snapshot the operator's policy before owner services and agent requests start. */
+export function readOutpostRuntimePolicy(profileDirectory: string, env = process.env): OwnerRuntimePolicy {
+  const file = path.join(profileDirectory, "config.toml");
+  const source = readConfigSource(file);
+  const requiredValuePaths = Object.entries(POLICY_ENV_OVERRIDES).flatMap(([field, keys]) =>
+    keys.some(key => env[key] !== undefined) ? [] : [field]);
+  const tables = parseTomlTables(source, file, { requiredValuePaths, canonicalTablePaths: ["outpost", "outpost.agent_network"] });
+  const unattended = existsSync(unattendedApprovalDefaultPath(profileDirectory))
+    || !existsSync(path.join(profileDirectory, "state", "state.db"));
+  return createOutpostRuntimePolicy(env, tables, unattended ? "never" : "ask");
+}
+
+/** New Outposts default to unattended. Existing profiles retain their approval behavior. */
+export function initializeOutpostPolicyDefaults(profileDirectory: string): void {
+  if (existsSync(path.join(profileDirectory, "state", "state.db"))) return;
+  const marker = unattendedApprovalDefaultPath(profileDirectory);
+  mkdirSync(path.dirname(marker), { mode: 0o700, recursive: true });
+  try {
+    writeFileSync(marker, "", { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+}
 
 export function createHeadlessOwnerHostServices(options: {
   runtime: NodeRuntimeMetadata;
@@ -16,7 +64,7 @@ export function createHeadlessOwnerHostServices(options: {
   runtimePolicy?: OwnerRuntimePolicy;
 }): OwnerHostServices {
   const unavailable = (): never => { throw new Error("This operation requires the desktop host."); };
-  const runtimePolicy = options.runtimePolicy ?? createOutpostRuntimePolicy();
+  const runtimePolicy = options.runtimePolicy ?? readOutpostRuntimePolicy(options.profileDirectory);
   return {
     runtimePolicy,
     application: {

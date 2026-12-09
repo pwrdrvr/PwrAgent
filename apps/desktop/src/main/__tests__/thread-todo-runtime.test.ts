@@ -26,6 +26,7 @@ import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federati
 import {
   createThreadTodoRunners,
   raiseThreadTodoPlan,
+  resolveDirectorTodoProject,
   setThreadTodoProject,
   type ThreadTodoRunnerRegistry,
 } from "../thread-todos/thread-todo-runtime";
@@ -1332,4 +1333,112 @@ describe("thread to-do peer start access resolution", () => {
     await expect(run()).resolves.toMatchObject({ threadId: "peer-thread" });
     expect(createdArgs()).toMatchObject({ executionMode: "full-access" });
   });
+});
+
+it("resolves Director proposals with a point lookup on the exact instance", async () => {
+  const destination = { instanceId: "studio", instanceLabel: "Studio", isLocal: false };
+  const first = { key: "directory:/other", label: "Shared name", path: "/other", kind: "directory" as const, hasLaunchpad: false };
+  const project = { ...first, key: "directory:/requested", path: "/requested" };
+  const federation = vi.fn<PwrAgentFederationHandler>()
+    .mockResolvedValueOnce({ ok: true, data: { ...destination, projects: [project], complete: true } });
+  const context = { backend: "codex" as const, threadId: "private-director", turnId: "active" };
+  await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).resolves.toMatchObject({
+    project: { key: project.key, label: project.label, path: project.path }, destination,
+  });
+  expect(federation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    args: { projectKey: project.key, instanceId: "studio" },
+  }));
+  federation.mockResolvedValueOnce({
+    ok: true, data: { ...destination, instanceId: "different-machine", projects: [project], complete: true },
+  });
+  await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).rejects.toThrow("unavailable");
+});
+
+async function dispatchDirectorCard(pages: number, targetPage: number, wrongInstance = false, unexpectedlyLocal = false) {
+  const registry = {
+    readThreadHandoffSettings: vi.fn(async () => FULL_ACCESS_SOL),
+    buildThreadTodoMessageOrigin: buildThreadTodoMessageOrigin(),
+  };
+  const project = { key: "requested", label: "Repo", path: "/requested" };
+  const listProjects = vi.fn(async () => []);
+  const federation = vi.fn<PwrAgentFederationHandler>(async (request) => {
+    if (request.operation === "list_instance_projects") {
+      const { projectKey, cursor } = request.args as { projectKey?: string; cursor?: string };
+      const page = Number(cursor ?? 1);
+      const directory = { ...project, kind: "directory" as const, hasLaunchpad: true };
+      const keyed = projectKey !== undefined;
+      return {
+        ok: true, data: {
+          instanceId: wrongInstance ? "wrong" : "win", instanceLabel: "Studio", isLocal: unexpectedlyLocal,
+          complete: keyed || page === pages, ...(!keyed && page < pages ? { nextCursor: String(page + 1) } : {}),
+          projects: keyed ? (projectKey === project.key && targetPage <= pages ? [directory] : []) : [
+            { key: `other-${page}`, label: "Repo", path: "/other", kind: "directory" as const, hasLaunchpad: true },
+            ...(page === targetPage ? [directory] : []),
+          ],
+        },
+      };
+    }
+    return { ok: true, data: {
+      backend: "codex", threadId: "created", isLocal: false, instanceId: "win", instanceLabel: "Studio",
+      executionMode: "full-access", workMode: "local", groupingMode: "none", message: "Started",
+    } };
+  });
+  const origin = vi.fn(() => federation);
+  const runners = createThreadTodoRunners({
+    registry: registry as unknown as ThreadTodoRunnerRegistry,
+    federation,
+    federationWithOrigin: origin,
+    listProjects,
+  });
+  const running = runners.startThreadOnInstance!({
+    instanceId: "win", sourceBackend: "codex", sourceThreadId: "director-todo:opaque", project, crossProject: true,
+    todo: CARD,
+    action: { type: "start_thread", prompt: "Preserved spoken task", executionMode: "full-access",
+      directorDestination: { instanceId: "win", instanceLabel: "Studio", isLocal: false },
+    },
+  });
+  if (targetPage > pages || wrongInstance || unexpectedlyLocal) {
+    await expect(running).rejects.toThrow("The named project is unavailable on that machine.");
+    expect(origin).not.toHaveBeenCalled();
+  } else {
+    await running;
+    expect(origin).toHaveBeenCalledWith({ kind: "agent", operatorApproved: true, threadTodo: CARD });
+    expect(federation).toHaveBeenLastCalledWith(expect.objectContaining({
+      operation: "create_instance_thread",
+      args: expect.objectContaining({
+        instanceId: "win", projectKey: project.key, input: "Preserved spoken task", executionMode: "full-access", groupingMode: "none",
+      }),
+    }));
+  }
+  expect(registry.readThreadHandoffSettings).not.toHaveBeenCalled();
+  expect(registry.buildThreadTodoMessageOrigin).not.toHaveBeenCalled();
+  return {
+    peerPages: federation.mock.calls.filter(([request]) => request.operation === "list_instance_projects").length,
+    localListings: listProjects.mock.calls.length,
+  };
+}
+
+it("dispatches a Director card with one peer lookup and no local inventory reads", async () => {
+  const work = [];
+  for (const pages of [16, 32, 64]) work.push(await dispatchDirectorCard(pages, 2));
+  expect(work).toEqual(Array.from({ length: 3 }, () => ({ peerPages: 1, localListings: 0 })));
+});
+
+it("refuses a Director project returned by the wrong instance", async () => {
+  expect(await dispatchDirectorCard(2, 1, true)).toEqual({ peerPages: 1, localListings: 0 });
+});
+
+it("does not dispatch a peer proposal to the local owner even if it reports the same ID and project", async () => {
+  expect(await dispatchDirectorCard(2, 1, false, true)).toEqual({ peerPages: 1, localListings: 0 });
+});
+
+it("uses one lookup regardless of where the requested Director project sits in the peer inventory", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 24 }), fc.integer({ min: 1, max: 25 }),
+    async (pages, targetPage) => {
+      expect(await dispatchDirectorCard(pages, targetPage)).toEqual({
+        peerPages: 1, localListings: 0,
+      });
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });

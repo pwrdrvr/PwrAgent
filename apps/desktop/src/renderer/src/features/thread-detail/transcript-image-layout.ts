@@ -1,3 +1,5 @@
+import { unwrapTranscriptImageProtocolSourceUrl } from "@pwragent/shared/transcript-image-sources";
+
 export const TRANSCRIPT_IMAGE_METADATA_CACHE_CAPACITY = 256;
 export const TRANSCRIPT_IMAGE_IO_ROOT_MARGIN = "240px 0px";
 
@@ -532,22 +534,7 @@ const OPAQUE_DATA_URL_MIME_PATTERN =
 const OPAQUE_EXTENSION_PATTERN = /\.(?:jpe?g|jpe|jfif|bmp)$/i;
 
 function unwrapProtocolImageSource(src: string): string {
-  if (!src.startsWith("pwragent-image://")) {
-    return src;
-  }
-  try {
-    const parsed = new URL(src);
-    const segments = parsed.pathname.replace(/^\//, "").split("/");
-    if (parsed.hostname === "file" && segments.length === 1) {
-      return decodeURIComponent(segments[0] ?? "");
-    }
-    if (parsed.hostname === "federation" && segments.length === 2) {
-      return decodeURIComponent(segments[1] ?? "");
-    }
-  } catch {
-    return src;
-  }
-  return src;
+  return unwrapTranscriptImageProtocolSourceUrl(src) ?? src;
 }
 
 export function shouldSkipAlphaProbe(src: string): boolean {

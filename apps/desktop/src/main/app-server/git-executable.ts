@@ -6,6 +6,8 @@ import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
 import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 import { sidebarCheckoutLaunchBudget, type CheckoutPathClass, type SidebarCheckoutObservation, type StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { gitCommandEnvironment, resolveRuntimeGitExecutable } from "../git-runtime";
+import { bundledGitEnvironment, validateBundledGit } from "../bundled-git";
+import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { terminateOwnedProcessTree } from "../process-tree";
@@ -30,11 +32,14 @@ type GitOutput = { stdout: string; stderr: string };
 type ScheduleGit = (launch: () => Promise<GitOutput>) => Promise<GitOutput>;
 type GitCommandOptions = {
   env?: NodeJS.ProcessEnv;
+  bundledOnly?: boolean;
   ownProcessTree?: boolean;
   timeout?: number;
   maxBuffer?: number;
   signal?: AbortSignal;
   input?: string;
+  /** Keeps stdin open for a prepared reference transaction on the same Git process. */
+  preparedRefUpdate?: () => Promise<void>;
   /** Bind relative Git paths to the working directory chosen when the child starts. */
   useProcessCwd?: boolean;
   beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
@@ -95,11 +100,16 @@ export async function runGitCommand(
 }
 
 async function launchGitCommand(cwd: string, args: string[], options: GitCommandOptions, started?: () => void): Promise<GitOutput> {
-  const env = gitCommandEnvironment(options.env ?? process.env, undefined, {
+  const sourceEnv = options.env ?? process.env;
+  const env = options.bundledOnly ? {
+    ...bundledGitEnvironment(buildPwrAgentChildProcessEnv(sourceEnv)),
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "Never",
+  } : gitCommandEnvironment(sourceEnv, undefined, {
     worktreeAdd: args[0] === "worktree" && args[1] === "add",
   });
   options.signal?.throwIfAborted();
-  const git = await resolveGitExecutable(options.env ?? process.env);
+  const git = await (options.bundledOnly ? validateBundledGit() : resolveRuntimeGitExecutable(sourceEnv));
   options.metadataRead?.signal?.throwIfAborted();
   if (options.metadataRead && gitLaunchCircuitBreaker.metadataReadDelayMs(options.metadataRead.selected?.())) {
     throw GIT_METADATA_CAPACITY_CHANGED;
@@ -129,7 +139,7 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
           env,
           cwd: childCwd,
           keepDrainEvidenceOnStop: true,
-          compiledLauncher: options.purpose && COMPILED_WINDOWS_JOB_PURPOSES.has(options.purpose)
+          compiledLauncher: options.bundledOnly || (options.purpose && COMPILED_WINDOWS_JOB_PURPOSES.has(options.purpose))
             ? windowsJobLauncherPath() : undefined,
         })
       : undefined;
@@ -171,8 +181,30 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
     // Git may exit before reading all revision exclusions. EPIPE is expected
     // then; other stdin failures must not become unhandled process errors.
     execution.child?.stdin?.on("error", () => undefined);
-    execution.child?.stdin?.end(options.input);
-    const { stdout, stderr } = await execution;
+    let preparedRefUpdate: Promise<void> | undefined;
+    const child = execution.child;
+    if (options.preparedRefUpdate && child?.stdout && child.stdin) {
+      const stdin = child.stdin;
+      const prepare = options.preparedRefUpdate;
+      let output = "";
+      child.stdout.on("data", (chunk: string | Buffer) => {
+        if (preparedRefUpdate) return;
+        output += chunk.toString();
+        if (!output.split(/\r?\n/).includes("prepare: ok")) return;
+        preparedRefUpdate = Promise.resolve().then(prepare).then(
+          () => { stdin.end("commit\n"); },
+          (error: unknown) => { stdin.end("abort\n"); throw error; },
+        );
+        void preparedRefUpdate.catch(() => undefined);
+      });
+      stdin.write(options.input);
+    } else {
+      child?.stdin?.end(options.input);
+    }
+    // A prepared update may still be changing the checkout after Git exits.
+    // The caller can only decide whether to roll it back once that callback settles.
+    const { stdout, stderr } = await execution.finally(() => preparedRefUpdate?.catch(() => undefined));
+    await preparedRefUpdate;
     failed = false;
     return {
       stdout,

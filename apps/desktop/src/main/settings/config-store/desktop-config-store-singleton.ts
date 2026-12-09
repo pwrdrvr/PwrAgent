@@ -7,7 +7,7 @@ import { DesktopConfigStore } from "./desktop-config-store";
 let desktopConfigStore: DesktopConfigStore | undefined;
 
 export function initializeDesktopConfigStore(
-  options?: Pick<ConstructorParameters<typeof DesktopConfigStore>[0], "appVersion" | "applyProviderModelDefaults">,
+  options?: Pick<ConstructorParameters<typeof DesktopConfigStore>[0], "appVersion" | "applyProviderModelDefaults" | "onboardingCompletedByHost">,
 ): DesktopConfigStore {
   if (!desktopConfigStore) {
     const bootstrap = getAppStateMode() === "bootstrap";
@@ -33,6 +33,7 @@ export function initializeDesktopConfigStore(
       configPath,
       appVersion: options?.appVersion,
       applyProviderModelDefaults: options?.applyProviderModelDefaults,
+      onboardingCompletedByHost: options?.onboardingCompletedByHost,
       storage: createDesktopConfigSnapshotStorage(),
       onDiagnostic: (event) => {
         log.debug("config-store-operation", event);

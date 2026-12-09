@@ -59,7 +59,7 @@ export function CheckoutHibernationSettings(props: {
       description="Remove an idle thread's worktree after saving its uncommitted changes to a recovery snapshot. The thread stays in your lists, and its checkout comes back on the same branch when you next use it."
     >
       <div className="settings-fields">
-        <SettingsField label="Hibernate idle checkouts"
+        <SettingsField layout="trailing" label="Hibernate idle checkouts"
           sub="A checkout is kept when it has commits on no branch, an operation or stash in progress, an open terminal, or another thread using it."
           control={<SettingsSwitch label="Hibernate idle checkouts" checked={policy.enabled}
             disabled={disabled} pending={pending}

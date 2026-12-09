@@ -548,6 +548,7 @@ it.each([false, true])("joins live gate metadata before pricing pagination (defe
   };
   const subAgentMonitorService = { liveCodexNativeSubAgentUsageRecords: new Map() };
   const registry: DesktopBackendRegistry = Object.assign(Object.create(DesktopBackendRegistry.prototype), {
+    codexClient: { isDirectorWorker: () => false },
     threadArchiveCoordinator: archiveCoordinatorStandIn({ registry: () => registry, overlayStore }),
     overlayStore,
     assertNotBootstrap: () => {},
@@ -601,6 +602,7 @@ it("swaps a live gate's accounting for its stored version in the savings total",
   };
   const subAgentMonitorService = { liveCodexNativeSubAgentUsageRecords: new Map() };
   const registry: DesktopBackendRegistry = Object.assign(Object.create(DesktopBackendRegistry.prototype), {
+    codexClient: { isDirectorWorker: () => false },
     threadArchiveCoordinator: archiveCoordinatorStandIn({ registry: () => registry, overlayStore }),
     overlayStore,
     assertNotBootstrap: () => {},
@@ -641,4 +643,123 @@ it("retains producer-proven navigation no-ops through subagent display projectio
   expect(projectThreadDisplayEvent({ backend: "codex", notification: { method: "thread/subAgents/updated",
     params: { threadId: "parent", navigationChanged: false, subAgents: [] },
   } }).notification.params).toEqual({ threadId: "parent", navigationChanged: false });
+});
+
+it("defers completed ACP/Antigravity activity details while keeping inline cards, edits, and live rows intact", () => {
+  const sizes: number[] = [];
+  for (const repeatCount of [200, 800, 3_200]) {
+    const data = snapshot(0);
+    data.backend = "acp:antigravity";
+    const bigOutput = "command output line\n".repeat(repeatCount);
+    data.replay.entries = [{
+      type: "activity",
+      id: "call_15855702195294638312",
+      summary: "Run tests",
+      status: "completed",
+      turn: { id: "pending:ag:1", status: "in_progress" },
+      details: [{
+        id: "call_15855702195294638312",
+        kind: "command",
+        label: "Run tests",
+        command: { displayCommand: "pnpm test", rawCommand: "pnpm test", output: bigOutput },
+      }],
+    }];
+    data.replay.messages = [];
+    const projected = projectThreadDisplay(data, {
+      backend: "acp:antigravity",
+      threadId: "fixture",
+      display: { resource: "transcript", deferActivityDetails: true },
+    });
+    const entry = projected.replay.entries[0]!;
+    expect(entry).toMatchObject({
+      type: "activity",
+      id: "call_15855702195294638312",
+      detailsRef: {
+        backend: "acp:antigravity",
+        threadId: "fixture",
+        turnId: "pending:ag:1",
+        entryId: "call_15855702195294638312",
+      },
+      details: [{ command: { output: undefined, rawCommand: undefined, displayCommand: "" } }],
+    });
+    sizes.push(Buffer.byteLength(JSON.stringify(projected), "utf8"));
+  }
+  // Deferred page size stays O(1) even as underlying command output grows 16x.
+  expect(sizes[2]).toBe(sizes[0]);
+  expect(sizes[0]!).toBeLessThan(2_048);
+
+  const big = "x".repeat(4_096);
+  const data = snapshot(0);
+  data.backend = "acp:antigravity";
+  const request = {
+    backend: "acp:antigravity" as const,
+    threadId: "fixture",
+    display: { resource: "transcript" as const, deferActivityDetails: true },
+  };
+  const inlineCases = [
+    { type: "activity" as const, id: "call_live", summary: "Running", status: "in_progress" as const, turn: { id: "t1", status: "in_progress" as const }, details: [{ id: "call_live", kind: "command" as const, label: "Running", command: { displayCommand: "ls", output: big } }] },
+    { type: "activity" as const, id: "call_active_no_status", summary: "Streaming", turn: { id: "t1", status: "in_progress" as const }, details: [{ id: "call_active_no_status", kind: "command" as const, label: "Streaming", command: { displayCommand: "ls", output: big } }] },
+    { type: "activity" as const, id: "call_warn", summary: "Warning", tone: "warning" as const, status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_warn", kind: "read" as const, label: "Warning", markdown: big }] },
+    { type: "activity" as const, id: "acp-notice:1", summary: "Notice", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "acp-notice:1", kind: "read" as const, label: "Notice", markdown: big }] },
+    { type: "activity" as const, id: "correspondence:1", summary: "Sent message", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "c1", kind: "read" as const, label: "Sent message", markdown: big }] },
+    { type: "activity" as const, id: "call_edit", summary: "Edited a.ts", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_edit", kind: "write" as const, label: "Edited a.ts", path: "/repo/a.ts", markdown: big, fileDiff: { kind: "update" as const, diff: "+1", additions: 1, removals: 0 } }] },
+    { type: "activity" as const, id: "call_pr_watch", summary: "watch_thread_pull_request", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_pr_watch", kind: "command" as const, label: "watch_thread_pull_request", command: { displayCommand: "watch_thread_pull_request", rawCommand: "mcp__pwragent__watch_thread_pull_request", source: "tool" as const, output: big } }] },
+    { type: "activity" as const, id: "call_read_thread", summary: "read_thread", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_read_thread", kind: "command" as const, label: "read_thread", command: { displayCommand: "read_thread", rawCommand: "mcp__pwragent__read_thread", source: "tool" as const, output: big } }] },
+  ];
+  for (const entry of inlineCases) {
+    data.replay.entries = [entry];
+    data.replay.messages = [];
+    const projected = projectThreadDisplay(data, request).replay.entries[0]!;
+    expect(projected).not.toHaveProperty("detailsRef");
+  }
+});
+
+it("keeps ACP activities inline when any detail is still in_progress or rawCommand has trailing whitespace on an inline card", () => {
+  const bigOutput = "output line\n".repeat(300);
+  const request = {
+    backend: "acp:antigravity" as const,
+    threadId: "ag-thread",
+    display: { resource: "transcript" as const, deferActivityDetails: true },
+  };
+  // Pinned MBT counterexample (seed 1015032540): completed entry shell containing an in_progress detail.
+  const partialActivity = {
+    type: "activity" as const,
+    id: "call_partial_live",
+    summary: "Run command",
+    status: "completed" as const,
+    turn: { id: "turn-1", status: "in_progress" as const },
+    details: [{
+      id: "call_partial_live:d",
+      kind: "command" as const,
+      label: "Run command",
+      status: "in_progress" as const,
+      command: { displayCommand: "pnpm test", rawCommand: "pnpm test", output: bigOutput },
+    }],
+  };
+  const inlineCardWithWhitespace = {
+    type: "activity" as const,
+    id: "call_read_thread",
+    summary: "Read thread",
+    status: "completed" as const,
+    turn: { id: "turn-1", status: "completed" as const },
+    details: [{
+      id: "call_read_thread:d",
+      kind: "read" as const,
+      label: "Read thread",
+      status: "completed" as const,
+      command: {
+        source: "tool" as const,
+        displayCommand: "read_thread",
+        rawCommand: "mcp__pwragent__read_thread ",
+        output: bigOutput,
+      },
+    }],
+  };
+  const data = snapshot(0);
+  data.backend = "acp:antigravity";
+  data.replay.entries = [partialActivity, inlineCardWithWhitespace];
+  data.replay.messages = [];
+  const projected = projectThreadDisplay(data, request).replay.entries;
+  expect(projected[0]).not.toHaveProperty("detailsRef");
+  expect(projected[1]).not.toHaveProperty("detailsRef");
 });

@@ -19,6 +19,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AcpStdioJsonRpcTransport,
   buildAcpChildProcessEnv,
+  relocatableGitRoot,
   type AcpStdioSpawn,
 } from "../acp/acp-stdio-transport";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
@@ -271,6 +272,25 @@ describe("AcpStdioJsonRpcTransport", () => {
         const kept = (env.PATH?.split(path.delimiter) ?? []).filter((entry) => entries.includes(entry));
         expect(kept).toEqual(dropped ? [] : entries);
       } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it("does not probe process.cwd() as a relocatable Git root for empty or blank PATH entries", () => {
+      const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-empty-path-git-"));
+      const root = path.join(directory, "runtimes", "git", "2.50.1-pwrdrvr.1");
+      const relocatableBin = path.join(root, "bin");
+      for (const child of ["bin", path.join("libexec", "git-core")]) {
+        mkdirSync(path.join(root, child), { recursive: true });
+      }
+      writeFileSync(path.join(root, "pwrgit-build.json"), "{}");
+      const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(relocatableBin);
+      try {
+        expect(relocatableGitRoot(relocatableBin)).toBe(root);
+        expect(relocatableGitRoot("")).toBeUndefined();
+        expect(relocatableGitRoot("   ")).toBeUndefined();
+      } finally {
+        cwdSpy.mockRestore();
         rmSync(directory, { recursive: true, force: true });
       }
     });

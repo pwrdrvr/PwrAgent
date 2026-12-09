@@ -325,8 +325,9 @@ import {
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
-  hashReferenceAnchorKey,
   isHashReferencePeerSearchOption,
+  isHashReferenceQueryCold,
+  retireHashReferenceQuery,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
 import { normalizeImageFile } from "../../lib/image-normalization";
@@ -411,6 +412,7 @@ import { HighlightedAutocompleteLabel } from "./HighlightedAutocompleteLabel";
 import { EmojiAutocompleteList } from "./EmojiAutocompleteList";
 import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
 import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
+import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
@@ -679,11 +681,10 @@ export type ComposerProps = {
   /** Retire the restore request so a later composer mount cannot replay it. */
   onDraftRestoreHandled?: (id: number) => void;
   /**
-   * Focus the input once this composer shows the named thread and can take
-   * input. Sent for a mouse click on the thread's sidebar row only; each id
-   * focuses once.
+   * Move focus from the request's origin to the matching Reply editor once
+   * per id. Sidebar Escape can focus an editable draft while sending is disabled.
    */
-  focusRequest?: { threadKey: string; id: number; origin: HTMLElement };
+  focusRequest?: { threadKey: string; id: number; origin: HTMLElement; trigger?: "sidebar-escape" };
   onFocusRequestHandled?: (id: number) => void;
   /**
    * Appends text to the named thread's draft, on a new line when the draft
@@ -713,7 +714,9 @@ export type ComposerProps = {
    * directory's editable `launchpad:<directoryKey>` scope.
    */
   launchpadComposerScopeKey?: string;
+  unavailableLabel?: string;
   unavailableReason?: string;
+  unavailableTone?: "danger" | "warning";
   onActiveTurnIdChange?: (turnId?: string) => void;
   fullAccessRiskWarningDismissed?: boolean;
   skillCatalogTargetKey?: string;
@@ -2477,6 +2480,11 @@ function ComposerThreadOptionsMenu(props: {
       setRequestedJobMonitorCreation(undefined);
     }
   };
+  const threadOptionsAriaLabel = props.mcpConnectionCount
+    ? `Thread options, ${props.mcpConnectionCount} PwrAgent ${
+        props.mcpConnectionCount === 1 ? "connection" : "connections"
+      }`
+    : "Thread options";
   const threadOptionsTooltip = (props.mcpConnectionCount
     ? `Thread options — ${props.mcpConnectionCount} PwrAgent ${
         props.mcpConnectionCount === 1 ? "connection" : "connections"
@@ -2491,7 +2499,7 @@ function ComposerThreadOptionsMenu(props: {
         aria-describedby={tooltipVisible ? tooltipId : undefined}
         aria-expanded={open}
         aria-haspopup="menu"
-        aria-label="Thread options"
+        aria-label={threadOptionsAriaLabel}
         className={`composer__toggle${
           props.agentThread ? " is-active" : ""
         }`}
@@ -3490,9 +3498,8 @@ function useComposerAutocompleteEffects({
       return;
     }
 
-    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
     setColdHashAnchors((current) =>
-      current.has(key) ? current : new Set(current).add(key),
+      retireHashReferenceQuery(current, rawHashReferenceQuery),
     );
   }, [
     federatedHashSearchSettled,
@@ -5175,8 +5182,7 @@ function useComposerController(props: ComposerProps) {
     // submitReplyText is recreated each render; the id guard sends once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.replySubmission, props.disabled, props.thread?.id, props.thread?.source, composerRequestOwner]);
-  // A mouse click on a sidebar row. The request can arrive before this
-  // composer shows the clicked thread, or while it is still disabled, so it
+  // A request can arrive before the selected thread's editor is ready, so it
   // waits for readiness and the editor's scope transition to commit. It yields
   // when focus has moved on from the row, so a slow load never pulls the
   // operator out of a field they went to since.
@@ -5188,7 +5194,8 @@ function useComposerController(props: ComposerProps) {
       || handledFocusRequestIdRef.current === request.id
       || !props.thread
       || threadSummaryIdentityKey(props.thread) !== request.threadKey
-      || props.disabled
+      // Escape targets the editor. It can accept draft edits while sending is disabled.
+      || (props.disabled && request.trigger !== "sidebar-escape")
       || editorScope.scopeKey !== composerScopeKey
       || !inputRef.current
     ) {
@@ -6339,10 +6346,15 @@ function useComposerController(props: ComposerProps) {
   const rawHashReferenceTrigger = referenceTriggers
     ? referenceTriggers["#"]
     : findHashReferenceTrigger(draft, selectionStart);
+  const hashReferenceDismissal = useHashReferenceDismissal(
+    rawHashReferenceTrigger,
+    `${props.launchpad?.directoryKey}:${props.thread?.id}`,
+  );
   const rawHashReferenceQuery = rawHashReferenceTrigger?.query;
   const hashReferenceTrigger =
     rawHashReferenceTrigger
-    && !coldHashAnchors.has(hashReferenceAnchorKey(rawHashReferenceTrigger.query))
+    && !isHashReferenceQueryCold(coldHashAnchors, rawHashReferenceTrigger.query)
+    && !hashReferenceDismissal.dismissed
       ? rawHashReferenceTrigger
       : undefined;
   const {
@@ -7192,7 +7204,9 @@ function useComposerController(props: ComposerProps) {
     directoryQuery: directoryRefTrigger?.query,
     directoryKey: props.launchpad?.directoryKey,
     threadId: props.thread?.id,
-    rawHashReferenceQuery,
+    // Only a live `#` can go cold. A dismissed one has no rows because
+    // Escape hid them, not because its query matched nothing.
+    rawHashReferenceQuery: hashReferenceTrigger && rawHashReferenceQuery,
     federatedHashSearchSettled,
     localHashSearchSettled,
     hashOptionCount: filteredHashReferenceOptions.length,
@@ -12046,6 +12060,7 @@ function useComposerController(props: ComposerProps) {
           },
           {
             stickySettingsChanged: true,
+            ...(filesystemFederationTarget ? { owner: filesystemFederationTarget } : {}),
           },
         );
       },
@@ -13363,11 +13378,19 @@ function useComposerController(props: ComposerProps) {
       return true;
     };
 
+    const dismissableHashReferenceStart = autocompleteKind === "hash-references"
+      ? hashReferenceTrigger?.start
+      : undefined;
+    const dismissHashReferenceAt = hashReferenceDismissal.dismiss;
     const dismissAutocomplete = useCallback((restoreFocus = false): void => {
       if (!autocompleteKey) {
         return;
       }
-      setDismissedAutocompleteKey(autocompleteKey);
+      if (dismissableHashReferenceStart !== undefined) {
+        dismissHashReferenceAt(dismissableHashReferenceStart);
+      } else {
+        setDismissedAutocompleteKey(autocompleteKey);
+      }
       setActiveSkillIndex(0);
       setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
@@ -13376,7 +13399,13 @@ function useComposerController(props: ComposerProps) {
       if (restoreFocus) {
         requestAnimationFrame(() => inputRef.current?.focus());
       }
-    }, [autocompleteKey, clearHashReferenceSelection, emojiAutocomplete.setActiveIndex]);
+    }, [
+      autocompleteKey,
+      clearHashReferenceSelection,
+      dismissHashReferenceAt,
+      dismissableHashReferenceStart,
+      emojiAutocomplete.setActiveIndex,
+    ]);
 
     const handleAutocompleteKeyDown = (
       event: ReactKeyboardEvent<HTMLElement>,
@@ -14037,7 +14066,9 @@ function useComposerController(props: ComposerProps) {
           props.disabled && backend?.available === false && !backend.discoveryPending,
         )}
         launchpad={Boolean(props.launchpad)}
+        unavailableLabel={props.unavailableLabel}
         unavailableReason={props.unavailableReason}
+        unavailableTone={props.unavailableTone}
       />
       <ComposerUnavailableModelRow
         model={
@@ -18216,14 +18247,19 @@ function ComposerView({ render }: { render: () => ReactNode }) {
 function ComposerUnavailableRow({
   backendUnavailable,
   launchpad,
+  unavailableLabel,
   unavailableReason,
+  unavailableTone = "danger",
 }: {
   backendUnavailable: boolean;
   launchpad: boolean;
+  unavailableLabel?: string;
   unavailableReason: string | undefined;
+  unavailableTone?: "danger" | "warning";
 }): ReactNode {
   if (!unavailableReason && !backendUnavailable) return null;
-  const label = backendUnavailable ? "Backend unavailable" : "Unavailable";
+  const label = unavailableLabel ?? (backendUnavailable ? "Backend unavailable" : "Unavailable");
+  const showBackendDraftingNote = backendUnavailable && !unavailableLabel;
   const draftingNote = unavailableReason
     ? launchpad
       ? "Your draft stays here until send is available again."
@@ -18231,15 +18267,20 @@ function ComposerUnavailableRow({
     : launchpad
       ? "This backend is unavailable right now. Your draft stays here until send is available again."
       : "This thread's backend is unavailable right now. You can keep drafting, but send is unavailable.";
+  const toneClass = unavailableTone === "warning"
+    ? "composer__queued--warning"
+    : unavailableReason
+      ? "composer__queued--failed"
+      : "";
 
   return (
     <div
       className={[
         "composer__queued",
         "composer__queued--unavailable",
-        unavailableReason ? "composer__queued--failed" : "",
+        toneClass,
       ].filter(Boolean).join(" ")}
-      role="group"
+      role={unavailableTone === "warning" ? "status" : "group"}
       aria-label={label}
     >
       <div className="composer__queued-copy">
@@ -18249,7 +18290,7 @@ function ComposerUnavailableRow({
             {unavailableReason}
           </span>
         ) : null}
-        {backendUnavailable ? (
+        {showBackendDraftingNote ? (
           <span
             className={
               unavailableReason

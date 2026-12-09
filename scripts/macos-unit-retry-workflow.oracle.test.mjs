@@ -5,8 +5,11 @@ function unitSteps(workflow, job) {
   const source = readFileSync(new URL(`../.github/workflows/${workflow}`, import.meta.url), "utf8");
   const jobs = source.split(/^ {2}(?=[\w-]+:\n)/m);
   const steps = jobs.find((section) => section.startsWith(`${job}:\n`)).split(/^ {6}- /m);
+  const ignored = workflow === "ci.yml"
+    ? /^\s*(?:#|PWRAGENT_(?:NATIVE_ORACLE_PROFILE|GIT_BUNDLE_HANDOFF_TRACE_DIR):)/
+    : /^\s*#/;
   return steps.filter((step) => /^ {8}id: unit-(?:tests|completion|retry)$/m.test(step))
-    .map((step) => step.split("\n").filter((line) => !/^\s*(?:#|PWRAGENT_NATIVE_ORACLE_PROFILE:)/.test(line)).join("\n").trim());
+    .map((step) => step.split("\n").filter((line) => !ignored.test(line)).join("\n").trim());
 }
 
 test("release and full macOS CI use the same reporters, completion checks, and retry environment", () => {

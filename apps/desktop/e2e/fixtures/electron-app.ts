@@ -57,9 +57,17 @@ import {
   type ElectronCloseExecution,
   type ElectronShutdownSummary,
 } from "./electron-shutdown-policy";
+import type { BoundaryTripwireSnapshot } from "@pwragent/shared/boundary-tripwire";
+import {
+  assertNoUnexpectedBoundaryTripwires,
+  resolveBoundaryTripwireGateOptions,
+  type E2eBoundaryTripwireGateConfig,
+  type E2eBoundaryTripwireSnapshots,
+  type ResolvedBoundaryTripwireGateOptions,
+} from "./boundary-tripwire-gate";
 import { removeTempRoot } from "./temp-root-cleanup";
 import { tolerateTransientRpcFailure } from "./transient-rpc-poll";
-import { registerMainProcessTiming } from "./electron-test";
+import { registerBoundaryTripwireGate, registerMainProcessTiming } from "./electron-test";
 import { configureReplayCodexDiscovery } from "./replay-codex-discovery";
 
 const fixtureDir = path.dirname(fileURLToPath(import.meta.url));
@@ -202,6 +210,7 @@ type LaunchResult = {
     count: number;
     sessionIds: string[];
   } | undefined>;
+  getBoundaryTripwireSnapshots: () => Promise<E2eBoundaryTripwireSnapshots>;
   advance: (params?: {
     executionMode?: ThreadExecutionMode;
     stepId?: string;
@@ -329,6 +338,13 @@ type LaunchElectronAppParams = {
    * `fixturePath`) — the replay driver isn't needed pre-thread.
    */
   requiresReplayDriver?: boolean;
+  /**
+   * Controls the teardown runtime boundary tripwire gate. Defaults to
+   * `"enforce"` for replay-backed launches (`fixturePath` set) and `"ignore"`
+   * for non-replay launches. Specs that intentionally trigger a specific
+   * boundary tripwire can pass `{ allowedKinds: [...] }` or `"ignore"`.
+   */
+  boundaryTripwireGate?: E2eBoundaryTripwireGateConfig;
 };
 
 export async function launchElectronApp(
@@ -502,6 +518,44 @@ export async function launchElectronApp(
   // first-run overlay check inside `finishElectronLaunch`, which throws by
   // design.
   let captureMainProcessTiming: () => Promise<unknown> = async () => undefined;
+  const tripwireGateOptions = resolveBoundaryTripwireGateOptions(
+    params.boundaryTripwireGate,
+    Boolean(env.PWRAGENT_REPLAY_FIXTURE_PATH),
+  );
+  const readBoundaryTripwireSnapshots = async (): Promise<E2eBoundaryTripwireSnapshots> => {
+    const main = await withTimeout(
+      electronApp.evaluate(() => globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__?.()),
+      ELECTRON_DIAGNOSTICS_TIMEOUT_MS,
+      "Main-process boundary tripwire snapshot did not respond",
+    ).catch(() => undefined);
+    const renderers: BoundaryTripwireSnapshot[] = [];
+    for (const page of electronApp.windows()) {
+      if (page.isClosed()) continue;
+      const snapshot = await withTimeout(
+        page.evaluate(() =>
+          (globalThis as unknown as {
+            __pwragentBoundaryTripwires?: { snapshot: () => BoundaryTripwireSnapshot };
+          }).__pwragentBoundaryTripwires?.snapshot(),
+        ),
+        ELECTRON_DIAGNOSTICS_TIMEOUT_MS,
+        "Renderer boundary tripwire snapshot did not respond",
+      ).catch(() => undefined);
+      if (snapshot) {
+        renderers.push(snapshot);
+      }
+    }
+    return {
+      ...(main ? { main } : {}),
+      renderers,
+    };
+  };
+  let registeredTripwireGate: {
+    capture: () => Promise<E2eBoundaryTripwireSnapshots>;
+    managedByTestFixture: boolean;
+  } = {
+    capture: async () => ({ renderers: [] }),
+    managedByTestFixture: false,
+  };
   try {
     captureMainProcessTiming = registerMainProcessTiming(async () => {
       if (!env.PWRAGENT_REPLAY_FIXTURE_PATH) return undefined;
@@ -511,6 +565,10 @@ export async function launchElectronApp(
         "Main-process timing snapshot did not respond",
       );
     });
+    registeredTripwireGate = registerBoundaryTripwireGate(
+      readBoundaryTripwireSnapshots,
+      tripwireGateOptions,
+    );
     // Onboarding may quit before teardown. Preserve Windows ownership while
     // the main-process RPC is alive; cmd.exe's exit alone does not close pipes
     // inherited by Electron descendants.
@@ -525,11 +583,17 @@ export async function launchElectronApp(
       homeRoot,
       launchId,
       params,
+      readBoundaryTripwireSnapshots,
+      registeredTripwireGate,
       seedConfigPath,
       suppressOnboarding,
+      tripwireGateOptions,
     });
   } catch (error) {
     await captureMainProcessTiming();
+    if (tripwireGateOptions.enabled) {
+      await registeredTripwireGate.capture();
+    }
     await closeElectronApplication(electronApp, {
       circuitEnabled,
       circuitStateFile,
@@ -555,8 +619,14 @@ async function finishElectronLaunch(args: {
   homeRoot: string;
   launchId: string;
   params: LaunchElectronAppParams;
+  readBoundaryTripwireSnapshots: () => Promise<E2eBoundaryTripwireSnapshots>;
+  registeredTripwireGate: {
+    capture: () => Promise<E2eBoundaryTripwireSnapshots>;
+    managedByTestFixture: boolean;
+  };
   seedConfigPath: string;
   suppressOnboarding: boolean;
+  tripwireGateOptions: ResolvedBoundaryTripwireGateOptions;
 }): Promise<LaunchResult> {
   const {
     captureMainProcessTiming,
@@ -568,8 +638,11 @@ async function finishElectronLaunch(args: {
     homeRoot,
     launchId,
     params,
+    readBoundaryTripwireSnapshots,
+    registeredTripwireGate,
     seedConfigPath,
     suppressOnboarding,
+    tripwireGateOptions,
   } = args;
   let teardownDeadline = Infinity;
   let detachedCleanup: Promise<void> | undefined;
@@ -583,8 +656,11 @@ async function finishElectronLaunch(args: {
   };
   const closeApplicationOnce = memoizeElectronClose(async () => {
     // Specs usually close in finally, before Playwright records a hard failure.
-    // Retain this bounded copy until the shared fixture knows the outcome.
+    // Retain bounded copies until the shared fixture knows the outcome.
     await captureMainProcessTiming();
+    if (tripwireGateOptions.enabled) {
+      await registeredTripwireGate.capture();
+    }
     return await closeElectronApplication(electronApp, {
       circuitEnabled,
       circuitStateFile,
@@ -644,6 +720,7 @@ async function finishElectronLaunch(args: {
       await electronApp.evaluate(() =>
         globalThis.__PWRAGENT_E2E_GET_INTEGRATED_TERMINAL_QUIT_SNAPSHOT__?.()
       ),
+    getBoundaryTripwireSnapshots: readBoundaryTripwireSnapshots,
     advance: async (advanceParams) => {
       await electronApp.evaluate(async (_electron, value) => {
         await globalThis.__PWRAGENT_REPLAY_DRIVER__?.advance(value);
@@ -723,6 +800,10 @@ async function finishElectronLaunch(args: {
         await removeTempRoot(homeRoot);
       },
     });
+    if (tripwireGateOptions.enabled && !registeredTripwireGate.managedByTestFixture) {
+      const snapshots = await registeredTripwireGate.capture();
+      assertNoUnexpectedBoundaryTripwires(snapshots, tripwireGateOptions);
+    }
   }
 }
 

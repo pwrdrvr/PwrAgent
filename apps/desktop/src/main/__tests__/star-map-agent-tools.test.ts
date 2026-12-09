@@ -765,7 +765,7 @@ describe("open_thread", () => {
     expect(description).toMatch(/replaces the thread the user is working in/);
     expect(description).toMatch(/does not read a thread or make one available to you/);
     expect(description).toMatch(/read_thread/);
-    expect(description).toMatch(/Voice manager only/);
+    expect(description).toMatch(/Active Director voice turns only/);
     expect(description).not.toMatch(/mount/i);
   });
 

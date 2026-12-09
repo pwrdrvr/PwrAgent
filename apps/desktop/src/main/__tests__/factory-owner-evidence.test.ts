@@ -1,16 +1,18 @@
 import fs from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { FactoryPrImportPolicy } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import { runGitCommand } from "../app-server/git-executable";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
 import * as navigationIndex from "../app-server/navigation-directory-index";
+import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import * as gitExecutable from "../app-server/git-executable";
 import { resolveReviewProvenance } from "../app-server/review-provenance";
 import { collectFactoryProject, FactoryForgeCache, hasVisualProof } from "../factory/factory-evidence-collector";
@@ -101,7 +103,41 @@ afterEach(() => {
   resetDesktopOverlayStoreForTests();
 });
 
-it("lists a cold GitHub sidebar directory and tracks it with one operator command", async () => {
+it.each(["checking", "degraded"] as const)("lists explicitly tracked projects when the navigation inventory is %s", async (state) => {
+  const fixture = createTempStateDb("factory-startup-projects-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  try {
+    const directory = path.join(fixture.tempDir, "registered");
+    const registeredKey = `directory:${directory}`;
+    const configuredKey = `directory:${path.join(fixture.tempDir, "configured")}`;
+    await store.upsertDirectoryLaunchpad({
+      directoryKey: registeredKey, directoryKind: "directory", directoryLabel: "Registered",
+      directoryPath: directory, registeredAt: 1, backend: "codex", executionMode: "default",
+      workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
+    });
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue({
+      read: () => ({ tracking: { [registeredKey]: true, [configuredKey]: true } }),
+    } as never);
+    const readPage = vi.spyOn(getDesktopNavigationQueryStore(), "readPage").mockResolvedValue({
+      protocol: 2, queryKey: "query", generation: "generation", ownerEpoch: "owner", countsRevision: "revision",
+      counts: { total: 0, active: 0, unread: 0, review: 0 }, coverage: { state },
+      entries: [], complete: true,
+    });
+    const projects = await appServerService.listFactoryProjects(true);
+    expect(readPage).toHaveBeenCalledOnce();
+    // Profile registrations and explicit tracking do not depend on provider startup.
+    expect(projects.map(({ key, tracked }) => ({ key, tracked })).sort((a, b) => a.key.localeCompare(b.key)))
+      .toEqual([{ key: configuredKey, tracked: true }, { key: registeredKey, tracked: true }]);
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
+it.each(["github", "local"] as const)("lists a cold %s Git sidebar directory and tracks it with one operator command", async (kind) => {
   const fixture = createTempStateDb("factory-sidebar-");
   const db = openFreshStateDb(fixture.dbPath);
   const store = new SqliteOverlayStore(db);
@@ -111,7 +147,7 @@ it("lists a cold GitHub sidebar directory and tracks it with one operator comman
   try {
     const projectKey = `directory:${root}`;
     await runGitCommand(root, ["init", "--template=", "-b", "main"]);
-    await runGitCommand(root, ["remote", "add", "origin", "https://github.com/pwrdrvr/Sidebar.git"]);
+    if (kind === "github") await runGitCommand(root, ["remote", "add", "origin", "https://github.com/pwrdrvr/Sidebar.git"]);
     const tracking: Record<string, boolean> = {};
     vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => ({ tracking }) } as never);
     vi.spyOn(navigationIndex, "readLocalNavigationDirectoryIndex").mockResolvedValue([{
@@ -122,11 +158,18 @@ it("lists a cold GitHub sidebar directory and tracks it with one operator comman
       tracking[projectKey] = input.factory.projectTracking.tracked;
     });
     vi.spyOn(desktopSettings, "getDesktopSettingsService").mockReturnValue({ writeConfigPatchTargeted } as never);
-    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false, requiresRegistration: true }]);
+    expect(await appServerService.listFactoryProjects()).toMatchObject([{
+      key: projectKey, tracked: false, requiresRegistration: true,
+      ...(kind === "local" ? { isGitRepository: true } : { origin: { owner: "pwrdrvr", repository: "Sidebar" } }),
+    }]);
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const { writes } = await measureSqliteWrites(async () => {
       await appServerService.setFactoryProjectTracking(projectKey, true);
       expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: true }]);
+      if (kind === "local") {
+        expect(await appServerService.readFactoryProjectsBatch({ projects: [{ projectKey }], refresh: true }))
+          .toEqual([{ projectKey, ok: true, localOnly: true }]);
+      }
       await appServerService.setFactoryProjectTracking(projectKey, true);
       expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
       await appServerService.setFactoryProjectTracking(projectKey, false);
@@ -139,8 +182,9 @@ it("lists a cold GitHub sidebar directory and tracks it with one operator comman
       directoryKey: projectKey, directoryKind: "directory", directoryLabel: "Sidebar", directoryPath: root,
       registeredAt: 1, backend: "codex", executionMode: "default", workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
     });
-    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false, requiresRegistration: true }]);
-    await expect(appServerService.setFactoryProjectTracking("directory:/unlisted", true)).rejects.toThrow(/local GitHub project/);
+    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false }]);
+    expect((await appServerService.listFactoryProjects())[0]?.requiresRegistration).toBeUndefined();
+    await expect(appServerService.setFactoryProjectTracking("directory:/unlisted", true)).rejects.toThrow(/local Git checkout/);
   } finally {
     db.close();
     removeTempStateDbDir(fixture.tempDir);
@@ -194,7 +238,7 @@ it("inspects only the targeted project when toggling tracking across many sideba
       await appServerService.setFactoryProjectTracking(targetKey, true);
       expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
       expect(gitSpy).toHaveBeenCalledTimes(1);
-      expect(gitSpy.mock.calls[0]?.[0]).toBe(root);
+      expect(gitSpy.mock.calls[0]?.[0]).toBe(await realpath(root));
     } finally {
       gitSpy.mockRestore();
     }
@@ -452,7 +496,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         {
           key,
           label: "Synthetic",
-          tracked: true,
+          tracked: false,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
@@ -469,7 +513,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         {
           key,
           label: "Synthetic",
-          tracked: true,
+          tracked: false,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
@@ -627,6 +671,9 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
     ]);
     resetAppServerServiceForTests();
     vi.spyOn(appServerService, "getForgeCiClient").mockReturnValue(client);
+    // An operator-owned repository set to import every open PR, so unattached PRs list.
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore")
+      .mockReturnValue({ read: () => ({ projectPolicies: { [key]: { prImport: "all" } } }) } as never);
     const services = { service: appServerService } as Parameters<typeof handleOutpostCommand>[0];
     const durable = vi.spyOn(store, "readPrStatusCache");
     const { writes } = await measureSqliteWrites(async () => {
@@ -766,6 +813,8 @@ function collector(fixture = forgeFixture()) {
     github: vi.fn(async () => fixture),
     cachedStatuses: vi.fn(() => new Map()),
     readReview: vi.fn(() => undefined),
+    // These tests read evidence, not scope: the repository imports every open PR.
+    prImportPolicy: (): FactoryPrImportPolicy | undefined => "all",
     now: () => 100_000,
   };
 }
@@ -790,7 +839,16 @@ it("reads each listed PR's author, size, review decision and the rollup of its o
     listed(4, { oid: headOid, statusCheckRollup: { state: "EXPECTED" } }, { reviewDecision: "SOMETHING_NEW" }),
   ] as never;
   const ports = collector(fixture);
+  ports.prImportPolicy = () => "linked";
+  const defaultResult = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+  // No thread owns these PRs, so the default policy lists all four as remote.
+  expect(defaultResult.pullRequests).toEqual([]);
+  expect(defaultResult.remotePullRequests?.map((pr) => [pr.number, pr.category])).toEqual([
+    [1, "bot"], [2, "unattributed"], [3, "unattributed"], [4, "unattributed"],
+  ]);
+  ports.prImportPolicy = () => "all";
   const result = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+  // Changing the import policy re-filters the warm Forge cache without a second GitHub query.
   expect(ports.github).toHaveBeenCalledTimes(1);
   expect(ports.github).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
     body: expect.objectContaining({ query: expect.stringMatching(/author \{ __typename login \} mergeable mergeStateStatus/) }),

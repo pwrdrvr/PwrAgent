@@ -1,3 +1,4 @@
+import { isFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import {
   FACTORY_PROJECTS_BATCH_LIMIT,
   type FactoryProjectsBatchRequest,
@@ -31,7 +32,7 @@ export async function readFactoryProjectsBatch(
     project: FactoryProjectsBatchRequest["projects"][number],
     waitForReviewCoverage: boolean,
     refresh: boolean,
-  ) => Promise<FactoryProjectProjection>,
+  ) => Promise<FactoryProjectProjection | { localOnly: true }>,
 ): Promise<FactoryProjectsBatchResult> {
   if (!Array.isArray(request?.projects) || request.projects.length > FACTORY_PROJECTS_BATCH_LIMIT
     || (request.refresh !== undefined && typeof request.refresh !== "boolean")
@@ -46,9 +47,15 @@ export async function readFactoryProjectsBatch(
       const project = request.projects[index]!;
       const projectKey = typeof project?.projectKey === "string" ? project.projectKey : "";
       try {
-        if (!projectKey.startsWith("directory:")) throw new Error("Invalid project key.");
-        const projection = await withProjectSlot(() => read(project, request.waitForReviewCoverage !== false, request.refresh === true));
-        results[index] = { ok: true, projectKey, projection };
+        if (!isFactoryProjectKey(projectKey)) throw new Error("Invalid project key.");
+        const projection = await withProjectSlot(() => read(
+          project,
+          request.waitForReviewCoverage !== false,
+          request.refresh === true,
+        ));
+        results[index] = "localOnly" in projection
+          ? { ok: true, projectKey, localOnly: true }
+          : { ok: true, projectKey, projection };
       } catch (error) {
         results[index] = { ok: false, projectKey, message: error instanceof Error ? error.message : String(error) };
       }

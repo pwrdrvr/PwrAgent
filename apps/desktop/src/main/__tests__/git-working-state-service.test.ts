@@ -8,7 +8,7 @@ import {
   GitWorkingStateService,
   probeWorktreeWorkingState,
 } from "../app-server/git-working-state-service";
-import gitSubprocessBudgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 
 const execFileAsync = promisify(execFile);
 
@@ -391,6 +391,9 @@ describe("probeWorktreeWorkingState", () => {
   });
 
   it("keeps cold base inference inside the fixed Git subprocess budget", async () => {
+    const candidateCount = 24;
+    const baselineGitCommands = 105;
+    const workingStateBudget = readProcessFanoutBudget("working-state-probe-100x");
     const headCommit = "a".repeat(40);
     const baseCommit = "b".repeat(40);
     const candidateNames = [
@@ -400,7 +403,7 @@ describe("probeWorktreeWorkingState", () => {
       "development",
       "trunk",
       ...Array.from(
-        { length: gitSubprocessBudgets.workingStateProbe.candidateCount - 5 },
+        { length: candidateCount - 5 },
         (_unused, index) => `release/${index}`,
       ),
     ];
@@ -436,15 +439,9 @@ describe("probeWorktreeWorkingState", () => {
       baseBehindCommitCount: 1,
       baseAheadCommitCount: 2,
     });
-    expect(candidateNames).toHaveLength(
-      gitSubprocessBudgets.workingStateProbe.candidateCount,
-    );
-    expect(
-      3 + 5 + (candidateNames.length * 4) + 1,
-    ).toBe(gitSubprocessBudgets.workingStateProbe.baselineGitCommands);
-    expect(calls).toHaveLength(
-      gitSubprocessBudgets.workingStateProbe.maxGitCommands,
-    );
+    expect(candidateNames).toHaveLength(candidateCount);
+    expect(3 + 5 + (candidateNames.length * 4) + 1).toBe(baselineGitCommands);
+    expect(calls).toHaveLength(workingStateBudget.coldGitSpawns);
   });
 
   it("does not infer a release base for an attached default branch checkout", async () => {
@@ -574,6 +571,139 @@ describe("probeWorktreeWorkingState", () => {
         isBehindBase: false,
       });
       expect(state).not.toHaveProperty("upstreamBranch");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // Oracle: the committed diff a pull request from this branch would show is
+  // Git's three-dot diff against the base. A branch with everything committed
+  // and no PR yet must still report it; uncommitted work is not part of it.
+  it("reports the branch's committed diff against its base like a pull request would", async () => {
+    const root = await mkdtemp(makeTempPrefix());
+    try {
+      await git(root, "init", "-b", "main");
+      await git(root, "config", "user.name", "PwrAgent Test");
+      await git(root, "config", "user.email", "test@example.com");
+      // A forge finds renames whatever this checkout's config says.
+      await git(root, "config", "diff.renames", "false");
+      await writeFile(path.join(root, "kept.txt"), "one\ntwo\nthree\n");
+      await writeFile(path.join(root, "moved.txt"), "a\nb\nc\nd\n");
+      await writeFile(path.join(root, "gone.txt"), "x\ny\n");
+      await git(root, "add", ".");
+      await git(root, "commit", "-m", "base");
+
+      await git(root, "checkout", "-b", "feat/branch-lines");
+      await writeFile(path.join(root, "kept.txt"), "one\nTWO\nthree\nfour\n");
+      await git(root, "mv", "moved.txt", "renamed.txt");
+      await git(root, "rm", "-q", "gone.txt");
+      await writeFile(path.join(root, "logo.png"), Buffer.from([0, 1, 2, 3, 0, 255]));
+      await git(root, "add", ".");
+      await git(root, "commit", "-m", "feature 1");
+      await writeFile(path.join(root, "added.txt"), "new 1\nnew 2\nnew 3\n");
+      await git(root, "add", ".");
+      await git(root, "commit", "-m", "feature 2");
+
+      // main moves on: its new commits are not the branch's changes.
+      await git(root, "checkout", "-q", "main");
+      await writeFile(path.join(root, "main-only.txt"), "m1\nm2\n");
+      await git(root, "add", ".");
+      await git(root, "commit", "-m", "main moves");
+      await git(root, "checkout", "-q", "feat/branch-lines");
+
+      // Uncommitted work stays in the dirty totals only.
+      await writeFile(path.join(root, "kept.txt"), "one\nTWO\nthree\nfour\nfive\n");
+      await writeFile(path.join(root, "scratch.txt"), "draft\n");
+
+      const oracle = (await git(root, "diff", "--numstat", "--find-renames", "main...HEAD"))
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => line.split("\t"));
+      const sum = (column: 0 | 1): number => oracle.reduce(
+        (total, fields) => total + (fields[column] === "-" ? 0 : Number(fields[column])),
+        0,
+      );
+
+      const state = await probeWorktreeWorkingState(root, {
+        runGit: async (_cwd, args) => git(root, ...args),
+      });
+
+      expect(state).toMatchObject({
+        baseBranch: "main",
+        baseAheadCommitCount: 2,
+        baseBehindCommitCount: 1,
+        baseDiffFiles: oracle.length,
+        baseDiffAdditions: sum(0),
+        baseDiffDeletions: sum(1),
+        dirtyAdditions: 2,
+        dirtyDeletions: 0,
+      });
+      // kept.txt, the rename, gone.txt, logo.png and added.txt.
+      expect(oracle).toHaveLength(5);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs the branch diff once per base and head across real refreshes", async () => {
+    const root = await mkdtemp(makeTempPrefix());
+    try {
+      await git(root, "init", "-b", "main");
+      await git(root, "config", "user.name", "PwrAgent Test");
+      await git(root, "config", "user.email", "test@example.com");
+      await writeFile(path.join(root, "kept.txt"), "one\n");
+      await git(root, "add", ".");
+      await git(root, "commit", "-m", "base");
+      await git(root, "checkout", "-b", "feat/refresh");
+      await writeFile(path.join(root, "kept.txt"), "one\ntwo\n");
+      await git(root, "commit", "-am", "feature 1");
+
+      const diffs: string[][] = [];
+      const service = new GitWorkingStateService({
+        runGit: async (_cwd, args) => {
+          if (args.includes("diff") && args.includes("--find-renames")) diffs.push(args);
+          return git(root, ...args);
+        },
+      });
+      const read = async () => {
+        service.invalidate(root);
+        return service.readWorkingState(root);
+      };
+
+      expect(await read()).toMatchObject({ baseDiffAdditions: 1, baseDiffDeletions: 0 });
+      expect(await read()).toMatchObject({ baseDiffAdditions: 1, baseDiffDeletions: 0 });
+      expect(diffs).toHaveLength(1);
+
+      await writeFile(path.join(root, "kept.txt"), "ONE\ntwo\nthree\n");
+      await git(root, "commit", "-am", "feature 2");
+      expect(await read()).toMatchObject({ baseDiffAdditions: 3, baseDiffDeletions: 1 });
+      expect(diffs).toHaveLength(2);
+      // The diff names the commit it measured, never the moving HEAD.
+      expect(diffs.at(-1)!.at(-1)).toBe((await git(root, "rev-parse", "HEAD")).trim());
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports no branch diff when HEAD has no commits past its base", async () => {
+    const root = await mkdtemp(makeTempPrefix());
+    try {
+      await git(root, "init", "-b", "main");
+      await git(root, "config", "user.name", "PwrAgent Test");
+      await git(root, "config", "user.email", "test@example.com");
+      await writeFile(path.join(root, "kept.txt"), "one\n");
+      await git(root, "add", ".");
+      await git(root, "commit", "-m", "base");
+      await git(root, "checkout", "-b", "feat/no-commits-yet");
+      await writeFile(path.join(root, "kept.txt"), "one\ntwo\n");
+
+      const state = await probeWorktreeWorkingState(root, {
+        runGit: async (_cwd, args) => git(root, ...args),
+      });
+
+      expect(state).toMatchObject({ baseBranch: "main", baseAheadCommitCount: 0, dirtyAdditions: 1 });
+      expect(state).not.toHaveProperty("baseDiffFiles");
+      expect(state).not.toHaveProperty("baseDiffAdditions");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

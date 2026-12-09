@@ -101,7 +101,7 @@ async function openPalette(): Promise<void> {
 }
 
 function search(query: string): void {
-  fireEvent.change(screen.getByRole("textbox", { name: "Fly to thread" }), {
+  fireEvent.change(screen.getByRole("combobox", { name: "Fly to thread" }), {
     target: { value: query },
   });
 }
@@ -114,7 +114,7 @@ function search(query: string): void {
  */
 async function pickResult(title: RegExp): Promise<void> {
   const palette = screen.getByRole("dialog", { name: "Fly to thread" });
-  fireEvent.click(await within(palette).findByRole("button", { name: title }));
+  fireEvent.click(await within(palette).findByRole("row", { name: title }));
 }
 
 describe("Star Map ⌘K", () => {
@@ -309,7 +309,7 @@ describe("Star Map ⌘K", () => {
     await openPalette();
     search("notarization");
     const palette = screen.getByRole("dialog", { name: "Fly to thread" });
-    const result = await within(palette).findByRole("button", {
+    const result = await within(palette).findByRole("row", {
       name: /Release notarization/,
     });
 

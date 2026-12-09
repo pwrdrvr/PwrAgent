@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
@@ -69,6 +69,8 @@ import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federati
 import { normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { describeCreatedThreadEnvironment } from "../app-server/created-thread-environment";
+import { acpRuntimeStateRequiresFullAccess, acpRuntimeModeDefaultsFromCapabilities } from "../app-server/thread-model-options";
+import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
 import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
@@ -141,10 +143,8 @@ type FederationAgentThreadStore = RemoteThreadTargetStore & {
  *
  * Everything remote rides the existing capability-gated federation RPCs
  * (`thread_navigation`, `environment_actions`, `federated_search`), so
- * agent-originated control is authorized exactly like operator-originated
- * control: enrollment is the trust boundary, per the PR #1202 capability
- * model. No agent-specific capability or allowlist exists by design. See the
- * agent tool catalog in docs/federation.md.
+ * the receiving owner enforces its peer grants. Agent placement also checks
+ * caller access and, for messaging requests, the original actor's authority.
  */
 export function createFederationAgentToolsHandler(
   options: {
@@ -179,7 +179,12 @@ export function createFederationAgentToolsHandler(
      */
     resolveMessageOrigin?: (
       context: PwrAgentFederationContext,
-    ) => AppServerThreadMessageOrigin;
+    ) => AppServerThreadMessageOrigin | Promise<AppServerThreadMessageOrigin>;
+    placementDenial?: (
+      context: PwrAgentFederationContext,
+      args: CreateInstanceThreadToolArgs,
+      origin: AppServerThreadMessageOrigin,
+    ) => Promise<string | null>;
     /**
      * The calling thread's own access mode: the most `create_instance_thread`
      * may ask for. Checked here, on the instance running the tool, because
@@ -194,6 +199,8 @@ export function createFederationAgentToolsHandler(
      * card that shows the mode is the approval, so no caller ceiling applies.
      */
     operatorApproved?: boolean;
+    /** The operator opened Star Map intake with the project's launch defaults. */
+    operatorProjectDefaults?: true;
   } = {},
 ): PwrAgentFederationHandler {
   const runtime = options.runtime ?? getDesktopFederationRuntime;
@@ -246,24 +253,34 @@ export function createFederationAgentToolsHandler(
         return await listAttentionThreads(runtime(), request.args, collectHostInfo);
       }
       if (request.operation === "create_instance_thread") {
-        if (request.args.executionMode !== undefined && !options.operatorApproved) {
-          const accessRefusal = checkAgentAccessRequest(
-            await options.resolveCallerExecutionMode?.(request.context) ?? "default",
-            { executionMode: request.args.executionMode },
-          );
-          if (accessRefusal) return failure(accessRefusal.code, accessRefusal.message);
-        }
+        const { context: caller, args } = request;
+        const messageOrigin: AppServerThreadMessageOrigin = options.resolveMessageOrigin
+          ? await options.resolveMessageOrigin(caller)
+          : { kind: "agent", sourceThread: { backend: caller.backend, threadId: caller.threadId } };
+        const checkAccess = async (executionMode: ThreadExecutionMode) => options.operatorApproved
+          ? undefined
+          : checkAgentAccessRequest(await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
+              "Report the refusal in the requesting thread. Ask the operator to start the thread on the named machine and project at the requested access, or authorize a lower mode for the task.");
+        const explicitRefusal = args.executionMode && await checkAccess(args.executionMode);
+        if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
         return await createInstanceThread(
           runtime(),
-          request.args,
-          request.context,
+          args,
+          caller,
           collectHostInfo,
           options.targetStore,
           options.onRemoteChildMounted,
           options.onLaunchedThreadRecorded,
           options.resolveSourceTurnAttachments,
-          options.resolveMessageOrigin,
+          messageOrigin,
           options.operatorApproved === true,
+          async (effectiveArgs, origin) => {
+            const usesOperatorDefaults = options.operatorProjectDefaults && args.executionMode === undefined;
+            const denial = options.operatorApproved ? undefined : await options.placementDenial?.(caller, effectiveArgs, origin);
+            if (denial) return failure("forbidden", denial);
+            const accessRefusal = !usesOperatorDefaults && effectiveArgs.executionMode && await checkAccess(effectiveArgs.executionMode);
+            return accessRefusal ? failure(accessRefusal.code, accessRefusal.message) : undefined;
+          },
         );
       }
       return await searchFederationThreads(
@@ -280,7 +297,7 @@ export function createFederationAgentToolsHandler(
           .replace(/^provider_automation_restricted:\s*/, "");
         return failure(
           "forbidden",
-          `${message} Raise a start_thread to-do card so the operator can dispatch it directly, or select an unrestricted provider.`,
+          `${message} Ask the operator to start the thread on the named machine and project, or select an unrestricted provider.`,
         );
       }
       return failure(
@@ -486,10 +503,14 @@ async function listInstanceProjects(
   }
   const instance = resolved.instance;
   const [page, backends] = await Promise.all([
-    readInstanceNavigation(runtime, instance, {
-      protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
-      pageSize: args.limit ?? NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor: args.cursor,
-    }),
+    args.projectKey
+      ? readExactInstanceProject(runtime, instance, args.projectKey).then((directory) => ({
+          directories: directory ? [directory] : [], complete: true, nextCursor: undefined,
+        }))
+      : readInstanceNavigation(runtime, instance, {
+          protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
+          pageSize: args.limit ?? NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor: args.cursor,
+        }),
     listInstanceBackends(backendFor(runtime, instance)),
   ]);
   const result: ListInstanceProjectsResult = {
@@ -654,10 +675,9 @@ async function createInstanceThread(
   resolveSourceTurnAttachments: ((
     context: PwrAgentFederationContext,
   ) => AppServerTurnInputItem[] | Promise<AppServerTurnInputItem[]>) | undefined,
-  resolveMessageOrigin: ((
-    context: PwrAgentFederationContext,
-  ) => AppServerThreadMessageOrigin) | undefined,
+  messageOrigin: AppServerThreadMessageOrigin,
   operatorApproved: boolean,
+  validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
   if (!resolved.ok) {
@@ -666,12 +686,7 @@ async function createInstanceThread(
   const instance = resolved.instance;
   const groupingMode = args.groupingMode ?? "none";
   const backend = backendFor(runtime, instance);
-  const page = await readInstanceNavigation(runtime, instance, {
-    protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index", keys: [args.projectKey] }, pageSize: 1,
-  });
-  const directory = page.directories?.find(
-    (candidate) => candidate.key === args.projectKey,
-  );
+  const directory = await readExactInstanceProject(runtime, instance, args.projectKey);
   if (!directory) {
     return failure(
       "not_found",
@@ -747,15 +762,19 @@ async function createInstanceThread(
     readCallerDetail,
   });
   const draft = environment.draft;
-  const messageOrigin: AppServerThreadMessageOrigin = resolveMessageOrigin
-    ? resolveMessageOrigin(context)
-    : {
-        kind: "agent",
-        sourceThread: {
-          backend: context.backend,
-          threadId: context.threadId,
-        },
-      };
+  if (!operatorApproved && messageOrigin.kind === "agent" && draft.backend === "acp:qwen" && draft.executionMode === "default") {
+    const refusal = "The selected Qwen runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.";
+    // Also check the destination menu for native mode keys and project defaults.
+    // A peer without that menu cannot prove a Default Access request stays there.
+    if (acpRuntimeStateRequiresFullAccess({ runtime: draft.acpRuntime })) return failure("forbidden", refusal);
+    const listed = await backend.listBackends({}).catch(() => undefined);
+    const summary = listed?.backends.find((entry) => entry.kind === draft.backend)?.acp;
+    const capabilities = summary?.runtime;
+    if (!capabilities || acpRuntimeStateRequiresFullAccess({
+      runtime: mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(capabilities, 0), draft.acpRuntime),
+      runtimeCapabilities: capabilities,
+    })) return failure("forbidden", refusal);
+  }
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)
     : [];
@@ -763,8 +782,18 @@ async function createInstanceThread(
     ...(args.input ? [{ type: "text" as const, text: args.input }] : []),
     ...attachmentInput,
   ];
+  const denied = await validatePlacement({ ...args, executionMode: draft.executionMode }, messageOrigin);
+  if (denied) return denied;
+  // The owner can return the same creation if the provider redelivers the
+  // tool call or the connection drops after the owner accepted it.
+  const operationId = context.turnId && context.callId
+    ? `create-instance-thread:${createHash("sha256").update(JSON.stringify([
+        context.backend, context.threadId, context.turnId, context.callId,
+      ])).digest("hex")}`
+    : undefined;
   const response = await backend.materializeDirectoryLaunchpad(
     {
+      ...(operationId ? { operationId } : {}),
       directoryKey: args.projectKey,
       launchpad: draft,
       ...(groupingParent
@@ -1200,6 +1229,28 @@ async function resolveInstance(
       target: { scope: "remote", instanceId },
     },
   };
+}
+
+async function readExactInstanceProject(
+  runtime: DesktopFederationRuntime,
+  instance: ResolvedInstance,
+  key: string,
+): Promise<NavigationDirectoryRow | undefined> {
+  let cursor: string | undefined;
+  const cursors = new Set<string>();
+  while (true) {
+    const page = await readInstanceNavigation(runtime, instance, {
+      protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index", keys: [key] },
+      pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor,
+    });
+    // A keyed navigation query can also return projects that list this
+    // checkout as an alias. The requested directory must own the key.
+    const directory = page.directories?.find((candidate) => candidate.key === key);
+    if (directory || page.complete) return directory;
+    cursor = page.nextCursor;
+    if (!cursor || cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
+    cursors.add(cursor);
+  }
 }
 
 async function readInstanceNavigation(runtime: DesktopFederationRuntime, instance: ResolvedInstance,

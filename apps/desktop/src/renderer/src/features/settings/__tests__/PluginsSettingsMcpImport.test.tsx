@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -119,6 +120,32 @@ function createApi(overrides: Partial<DesktopApi> = {}): DesktopApi {
   };
 }
 
+/**
+ * One server already set up, so the page lists the inventory with its
+ * Import from Agent CLIs button rather than the welcome panel's tiles.
+ */
+const installedConnection: McpConnectionStatus = {
+  id: "installed",
+  displayName: "Installed",
+  serverUrl: "https://installed.example.com/mcp",
+  authMode: "oauth",
+  kind: "remote",
+  enabled: true,
+  configured: true,
+  state: "ready",
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+/** The Add server card's front door: the one-line field at the top of Installed. */
+function frontDoor(): HTMLElement {
+  return screen.getByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+}
+
+function addCard(): HTMLElement {
+  return screen.getByRole("form", { name: "Add MCP server" });
+}
+
 function pasteInto(element: HTMLElement, text: string) {
   fireEvent.paste(element, {
     clipboardData: {
@@ -139,22 +166,18 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     );
 
     await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+    // Nothing is set up, so the welcome panel scans the agent CLIs: let it answer.
+    await screen.findByRole("group", { name: "Give your agents tools" });
+    await act(async () => undefined);
 
-    fireEvent.click(screen.getByRole("button", { name: "Plugin store" }));
-    const store = screen.getByRole("dialog", { name: "Plugin store" });
-    fireEvent.click(within(store).getByRole("button", { name: "Add server" }));
-
-    const dialog = screen.getByRole("dialog", { name: "Custom server" });
-    const pasteBox = within(dialog).getByLabelText("Quick paste");
-
+    // Pasted straight into the front door: the card opens already filled in.
     pasteInto(
-      pasteBox,
+      frontDoor(),
       "claude mcp add -e GITHUB_TOKEN=ghp_1234567890abcdef1234 -e LOG_LEVEL=info github -- npx -y @modelcontextprotocol/server-github",
     );
-
-    expect(within(dialog).getByRole("status")).toHaveTextContent(
-      /Filled from claude mcp add.*1 secret field routed to encrypted vault/i,
-    );
+    const dialog = addCard();
+    expect(within(dialog).getByText("Read from your paste.")).toBeInTheDocument();
+    expect(within(dialog).getByRole("radio", { name: /Local command/ })).toHaveAttribute("aria-checked", "true");
 
     // Automatically switched to Local command with Name, Command line, and split env vars
     expect(within(dialog).getByDisplayValue("github")).toBeInTheDocument();
@@ -177,8 +200,6 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
       "aria-pressed",
       "false",
     );
-
-    expect(tabEscapes(dialog)).toEqual({ forward: [], backward: [] });
   });
 
   it("parses remote URL paste into Server URL form and supports multi-server JSONC batch add", async () => {
@@ -192,18 +213,16 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     );
     await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
 
-    fireEvent.click(screen.getByRole("button", { name: "Plugin store" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add server" }));
-    const dialog = screen.getByRole("dialog", { name: "Custom server" });
-    const pasteBox = within(dialog).getByLabelText("Quick paste");
+    pasteInto(frontDoor(), "https://mcp.linear.app/mcp");
+    const dialog = addCard();
+    const pasteBox = within(dialog).getByLabelText("Server");
 
     // 1. Remote URL paste
-    pasteInto(pasteBox, "https://mcp.linear.app/mcp");
     expect(within(dialog).getByLabelText("Name")).toHaveValue("Linear");
-    expect(within(dialog).getByLabelText("MCP server URL")).toHaveValue("https://mcp.linear.app/mcp");
+    expect(pasteBox).toHaveValue("https://mcp.linear.app/mcp");
 
     // 2. Multi-server JSONC paste with one placeholder server and two ready servers
-    fireEvent.click(within(dialog).getByRole("button", { name: "Clear" }));
+    fireEvent.change(pasteBox, { target: { value: "" } });
     pasteInto(
       pasteBox,
       `{
@@ -216,15 +235,14 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
       }`,
     );
 
-    const multiRegion = within(dialog).getByRole("region", { name: "Parsed MCP servers" });
+    const multiRegion = within(dialog).getByRole("group", { name: "Servers in the paste" });
     expect(within(multiRegion).getByText("fetch")).toBeInTheDocument();
     expect(within(multiRegion).getByText("linear")).toBeInTheDocument();
     expect(within(multiRegion).getByText("needs-key")).toBeInTheDocument();
-    expect(within(multiRegion).getByText("Placeholder value")).toBeInTheDocument();
+    expect(within(multiRegion).getByText(/Placeholder value/)).toBeInTheDocument();
 
     // Placeholder server is unchecked by default; ready servers (2) are pre-selected
-    expect(within(multiRegion).getByRole("button", { name: "Add selected (2)" })).toBeInTheDocument();
-    fireEvent.click(within(multiRegion).getByRole("button", { name: "Add selected (2)" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add 2 servers" }));
 
     await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledTimes(2));
     expect(api.createMcpConnection).toHaveBeenCalledWith(
@@ -308,6 +326,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     };
 
     const api = createApi({
+      listMcpConnections: vi.fn(async () => ({ connections: [installedConnection] })),
       scanAgentMcpConfigs: vi.fn(async () => scanResponse),
     });
 
@@ -381,17 +400,20 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     );
     await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
 
-    fireEvent.click(screen.getByRole("button", { name: "Plugin store" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add server" }));
-    const dialog = screen.getByRole("dialog", { name: "Custom server" });
-    const pasteBox = within(dialog).getByLabelText("Quick paste");
+    pasteInto(frontDoor(), "https://mcp.example.com/mcp\nAuthorization: Bearer static-tok-123456");
+    const dialog = addCard();
+    const pasteBox = within(dialog).getByLabelText("Server");
 
-    // Single remote paste with static HTTP secret header routes secret to encrypted vault
-    pasteInto(pasteBox, "https://mcp.example.com/mcp\nAuthorization: Bearer static-tok-123456");
-    expect(within(dialog).getByRole("status")).toHaveTextContent(/1 header.*1 secret field routed to encrypted vault/i);
+    // Single remote paste with a static HTTP secret header: the URL lands in
+    // Server and the header opens as a keychain secret.
+    expect(pasteBox).toHaveValue("https://mcp.example.com/mcp");
+    expect(within(dialog).getByRole("button", { name: /HTTP headers/ })).toHaveTextContent("1 header \u00b7 1 secret");
+    const authValue = within(dialog).getByLabelText("Authorization value");
+    expect(authValue).toHaveAttribute("type", "password");
+    expect(authValue).toHaveValue("Bearer static-tok-123456");
 
     // Multi-server paste: placeholder remote server is unchecked; ready stdio server is selected
-    fireEvent.click(within(dialog).getByRole("button", { name: "Clear" }));
+    fireEvent.change(pasteBox, { target: { value: "" } });
     pasteInto(
       pasteBox,
       JSON.stringify({
@@ -402,22 +424,24 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
       }),
     );
 
-    const multiRegion = within(dialog).getByRole("region", { name: "Parsed MCP servers" });
-    expect(within(multiRegion).getByText("Placeholder value")).toBeInTheDocument();
-    expect(within(multiRegion).getByText(/1 secret · vault/i)).toBeInTheDocument();
-    expect(within(multiRegion).getByRole("button", { name: "Add selected (1)" })).toBeInTheDocument();
+    const multiRegion = within(dialog).getByRole("group", { name: "Servers in the paste" });
+    expect(within(multiRegion).getByText(/Placeholder value/)).toBeInTheDocument();
+    // A discarded placeholder header is not counted as a stored secret.
+    expect(within(multiRegion).queryByText(/kept in your keychain/)).not.toBeInTheDocument();
+    expect(within(multiRegion).getByRole("checkbox", { name: /authed/ })).not.toBeChecked();
 
-    // While batch add is in flight, dialog Close button is disabled via connectionPending
-    fireEvent.click(within(multiRegion).getByRole("button", { name: "Add selected (1)" }));
-    expect(within(dialog).getByRole("button", { name: "Close" })).toBeDisabled();
+    // While the add is in flight the button says so and a second press adds nothing.
+    const primary = within(dialog).getByRole("button", { name: "Add 1 server" });
+    fireEvent.click(primary);
+    await waitFor(() => expect(primary).toHaveAttribute("aria-busy", "true"));
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.click(primary);
 
     resolveCreate();
-    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Close" })).not.toBeDisabled());
-
-    // Added server is deselected, marked Added, and Add selected (0) is disabled to prevent duplicate creation
-    expect(within(multiRegion).getByText("Added")).toBeInTheDocument();
-    expect(within(multiRegion).getByRole("checkbox", { name: "Select fetch" })).toBeDisabled();
-    expect(within(multiRegion).getByRole("button", { name: "Add selected (0)" })).toBeDisabled();
+    // Done: the card folds back to its front door; nothing was added twice.
+    await waitFor(() => expect(screen.queryByRole("form", { name: "Add MCP server" })).not.toBeInTheDocument());
+    expect(api.createMcpConnection).toHaveBeenCalledTimes(1);
+    expect(api.createMcpConnection).toHaveBeenCalledWith(expect.objectContaining({ displayName: "fetch" }));
   });
 
   it("authorizes the new remote connection when the operator chooses Copy & authorize", async () => {
@@ -435,6 +459,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
       sources: [], warnings: [],
     };
     const api = createApi({
+      listMcpConnections: vi.fn(async () => ({ connections: [installedConnection] })),
       scanAgentMcpConfigs: vi.fn(async () => scanResponse),
       copyAgentMcpConfig: vi.fn(async () => ({ connection: remote })),
       authorizeMcpConnection: vi.fn(async () => ({ connection: remote })),
@@ -513,6 +538,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     };
 
     const api = createApi({
+      listMcpConnections: vi.fn(async () => ({ connections: [installedConnection] })),
       scanAgentMcpConfigs: vi.fn(async () => scanResponse),
     });
 
@@ -660,6 +686,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     }));
 
     const api = createApi({
+      listMcpConnections: vi.fn(async () => ({ connections: [installedConnection] })),
       scanAgentMcpConfigs: vi.fn(async () => {
         scanCallCount += 1;
         if (scanCallCount === 1) {
@@ -757,10 +784,9 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
         snapshot={createSnapshot()}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Add server" }));
-
-    const quickPaste = await screen.findByLabelText(/Quick paste/i);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+    fireEvent.click(within(frontDoor().parentElement!).getByRole("button", { name: "Add server" }));
+    const quickPaste = within(addCard()).getByLabelText("Server");
     fireEvent.change(quickPaste, {
       target: {
         value: JSON.stringify({
@@ -780,10 +806,10 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
         }),
       },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Parse" }));
-
-    const multiRegion = await screen.findByRole("region", { name: "Parsed MCP servers" });
-    fireEvent.click(within(multiRegion).getByRole("button", { name: "Add selected (2)" }));
+    // Typed rather than pasted: the config is read when the field is left.
+    fireEvent.blur(quickPaste);
+    await screen.findByRole("group", { name: "Servers in the paste" });
+    fireEvent.click(within(addCard()).getByRole("button", { name: "Add 2 servers" }));
 
     await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledTimes(2));
     expect(api.createMcpConnection).toHaveBeenCalledWith(

@@ -44,6 +44,23 @@ says when to read this document. Relative links were updated for this location.
   bar until the declarative path moved onto the portal. When a tooltip is
   clipped or buried, fix the layer it renders in. Do not move one
   tooltip's x or raise one control's z-index.
+  - **A tooltip that only repeats clipped text says so.** Add
+    `data-tooltip-if-clipped` to the target and `data-tooltip-clip` to the
+    text it repeats (or to the target itself): the layer opens it only while
+    that text is cut by an ellipsis or a line clamp, and closes it if a
+    rewrite makes the text fit. The thread card uses it for its title and its
+    branch, to-do, machine and model rows; a row whose value the card never
+    shows, such as a folder's path, always has its tooltip.
+  - **A branch name or a path opts into `data-tooltip-format="identifier"`.**
+    The layer then draws it through `IdentifierTooltipText`: mono, lines
+    decided in columns by `layoutIdentifierTooltip` (end after a `/`, fill a
+    line rather than strand a short first segment such as `fix/`, cut a long
+    name after a `-`, `_` or `.`), and a value past three lines elided in the
+    middle.
+    Put several values on separate lines with `\n` (a thread's folders). The
+    hidden label gives a screen reader the whole value. Prose tooltips keep
+    `PathWrappingText`; never change every plain tooltip's text rules to fix
+    one kind of value.
   - **A window shows one plain tooltip at a time.** Every hook instance,
     including the one `DataTooltipLayer` owns, takes a module-level slot on
     `show`, which hides the instance that held it. Without the slot, a hovered
@@ -71,11 +88,13 @@ says when to read this document. Relative links were updated for this location.
     itself; the card that shows next does. While the pointer heads for the
     open card (the safe triangle, `pointerAimsAtRect`), a trigger it crosses
     (a stack tag, a ✕, another thread row) waits its full hover delay, so a
-    pass never swaps. Otherwise it swaps after `HOVER_CARD_SWAP_REST_MS` of
-    rest, so a sweep down the chips stays quick without letting a slide
-    across one steal the card. A card shared by many triggers (every thread
-    row, every project header) passes `showsFor`, so another of its triggers
-    is a swap too. While the pointer is on any of its triggers the card
+    pass never swaps. The thread card asks again when that delay ends
+    (`HoverCardBridge.headsForOther`), so a slow crossing of its own row to a
+    card beside the sidebar does not swap either. Otherwise it swaps after
+    `HOVER_CARD_SWAP_REST_MS` of rest, so a sweep down the chips stays quick
+    without letting a slide across one steal the card. A card shared by
+    many triggers (every thread row, every project header) passes
+    `showsFor`, so another of its triggers is a swap too. While the pointer is on any of its triggers the card
     stays put; it moves only once the pointer rests on one. The host waits on
     its own timer, because the tooltip's delay re-anchors a visible card at
     once. A trigger with its own tooltip, as each lens tab has
@@ -113,7 +132,8 @@ says when to read this document. Relative links were updated for this location.
     it, and one scrolled out of its lane or the viewport has nothing to
     follow. Any other card closes on a move, as a plain tooltip does; plain
     tooltips never follow. `PrChip.held-card.model.test.tsx` states both
-    rules.
+    rules. The `+N PRs` list places itself rather than through this hook,
+    and keeps both rules with `readHeldTriggerRect`.
   - **A card with content worth hearing needs `aria-describedby`.** Point the
     trigger at the hook's `tooltipId` while `visible`; nothing else references
     the portal, so an unwired card is sighted-only. Do not solve this by

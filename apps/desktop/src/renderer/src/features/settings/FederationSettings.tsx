@@ -1,6 +1,17 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Select } from "../../components/Select";
+import { Select, type SelectOption } from "../../components/Select";
+import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
+import { FederationPeerCapabilities } from "./FederationPeerCapabilities";
+import { usePendingIds } from "./usePendingIds";
+import { useActionErrors } from "./useActionErrors";
+import { FederationTailscaleSection } from "./FederationTailscaleSection";
+import {
+  isLoopbackListenHost,
+  tailscaleExampleDnsSuffix,
+} from "./federation-tailscale-view";
+import { formatCoarsePairingRemaining } from "./guided-setup/federation-pair-flow";
+import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
 import { CloudflareSetup } from "./CloudflareSetup";
 import { FederationConnections } from "../federation-activity/FederationConnections";
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
@@ -13,26 +24,26 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import type {
   FederationConnectionState,
-  FederationCapability,
   FederationDiagnosticEvent,
   FederationEndpointStatus,
   FederationHealthStatus,
   FederationInstanceRole,
   FederationMemberContainment,
+  FederationPairingEvent,
+  FederationPairingSessionSnapshot,
   FederationPeerRole,
   FederationPinDisposition,
   FederationPinImpactScope,
-  FederationTailscaleMode,
   FederationTailscaleStatus,
   FederationTransferStats,
   ReadFederationPinImpactResponse,
 } from "@pwragent/shared/contracts/federation";
-import { CELESTIAL_ICON_IDS, isCelestialIconId } from "@pwragent/shared/contracts/celestial";
-import { DESKTOP_FEDERATION_MODES } from "@pwragent/shared/contracts/settings";
+import { CELESTIAL_ICON_IDS } from "@pwragent/shared/contracts/celestial";
 import {
   federationAssignedRoleMismatch,
   formatFederationPeerDisplayLabel,
   isFederationGatewayEndpointUrl,
+  OUTPOST_HOST_POLICY_CAPABILITY,
 } from "@pwragent/shared/contracts/federation";
 import { CelestialIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -69,6 +80,7 @@ type FederationSettingsProps = {
   snapshot: DesktopSettingsSnapshot;
   /** Section slug from the Settings nav (`FEDERATION_NAV_SECTIONS`). */
   focusSectionId?: string;
+  onOpenInvites?: () => void;
 };
 
 export function FederationSettings(props: FederationSettingsProps) {
@@ -78,24 +90,37 @@ export function FederationSettings(props: FederationSettingsProps) {
   >([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
+  const healthRead = useRef({ sequence: 0, pending: false });
   const [actionError, setActionError] = useState<string>();
   const transferTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const [tailscaleStatus, setTailscaleStatus] = useState<FederationTailscaleStatus>();
-  const [tailscaleLoading, setTailscaleLoading] = useState(false);
-  const [tailscaleConfiguring, setTailscaleConfiguring] =
-    useState<FederationTailscaleMode>();
-  const [funnelAcknowledged, setFunnelAcknowledged] = useState(false);
+  const [advertisedEndpointsPreview, setAdvertisedEndpointsPreview] =
+    useState<string[]>();
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [inviteRole, setInviteRole] = useState<"full" | "contained">("contained");
   const [generatedInvite, setGeneratedInvite] = useState("");
+  const [generatedInviteExpiresAt, setGeneratedInviteExpiresAt] = useState<number>();
   const [inviteCopied, setInviteCopied] = useState(false);
   const inviteCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
   const [inviteToImport, setInviteToImport] = useState("");
   const [importNotice, setImportNotice] = useState<string>();
-  const [revokingPeerId, setRevokingPeerId] = useState<string>();
-  const [settingRoleFor, setSettingRoleFor] = useState<string>();
-  const [settingIconFor, setSettingIconFor] = useState<string>();
+  const [pairingSession, setPairingSession] =
+    useState<FederationPairingSessionSnapshot | null>(null);
+  const [pairingNowMs, setPairingNowMs] = useState<number>(() => Date.now());
+  const [fullInvitesOpen, setFullInvitesOpen] = useState<boolean>(
+    () => props.focusSectionId === "invites",
+  );
+  const fullInvitesPanelId = useId();
+  const launchGuidedSetup = useGuidedSetupLauncher();
+  // Keyed per instance: requests for different peers overlap, and each must
+  // keep its own pending state until it settles.
+  const revoking = usePendingIds();
+  const settingRole = usePendingIds();
+  const settingIcon = usePendingIds();
+  // Each instance's own failures, shown on that instance's row.
+  const instanceErrors = useActionErrors();
   const [confirmingForget, setConfirmingForget] = useState(false);
   // Save asks once more when the save would change this instance's own
   // containment, because peers may keep a contained declaration.
@@ -220,45 +245,39 @@ export function FederationSettings(props: FederationSettingsProps) {
       setError("Federation diagnostics are unavailable.");
       return;
     }
+    const read = healthRead.current;
+    const sequence = ++read.sequence;
+    read.pending = true;
     setLoading(true);
     setError(undefined);
     try {
-      if (diagnosticsReader) {
-        const response = await diagnosticsReader({ limit: DIAGNOSTIC_EVENT_LIMIT });
-        setHealth(response.health);
-        setDiagnosticEvents(response.events);
-      } else if (healthReader) {
-        const response = await healthReader({});
-        setHealth(response.health);
-        setDiagnosticEvents([]);
+      const response = diagnosticsReader
+        ? await diagnosticsReader({ limit: DIAGNOSTIC_EVENT_LIMIT })
+        : { health: (await healthReader?.({}))?.health, events: [] };
+      if (read.sequence !== sequence) return;
+      setHealth(response.health);
+      setDiagnosticEvents(response.events);
+    } catch (err) {
+      if (read.sequence === sequence) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (read.sequence === sequence) {
+        read.pending = false;
+        setLoading(false);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const loadTailscaleStatus = async () => {
-    if (!props.desktopApi?.readFederationTailscaleStatus) return;
-    setTailscaleLoading(true);
-    try {
-      const response = await props.desktopApi.readFederationTailscaleStatus({});
-      setTailscaleStatus(response.status);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTailscaleLoading(false);
     }
   };
 
   useEffect(() => {
+    const read = healthRead.current;
     void loadHealth();
-    void loadTailscaleStatus();
     const refreshInterval = window.setInterval(() => {
-      void loadHealth();
+      if (!read.pending) void loadHealth();
     }, 2_000);
-    return () => window.clearInterval(refreshInterval);
+    return () => {
+      window.clearInterval(refreshInterval);
+      read.sequence += 1;
+      read.pending = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.desktopApi]);
 
@@ -293,59 +312,14 @@ export function FederationSettings(props: FederationSettingsProps) {
     }
   };
 
-  const configureTailscale = async (tailscaleMode: FederationTailscaleMode) => {
-    if (
-      !props.desktopApi?.configureFederationTailscale
-      || !props.desktopApi.readFederationHealth
-    ) return;
-    setActionError(undefined);
-    setTailscaleConfiguring(tailscaleMode);
-    try {
-      const parsedListenPort = parseFederationListenPort(listenPort);
-      const gatewayMode = mode === "dual" ? "dual" : "gateway";
-      const listenerWritten = await props.onWriteConfig({
-        federation: {
-          mode: gatewayMode,
-          listenHost: "127.0.0.1",
-          listenPort: parsedListenPort,
-        },
-      });
-      if (!listenerWritten) {
-        throw new Error(
-          "PwrAgent could not start the federation listener. Tailscale was not changed.",
-        );
-      }
-      const listenerHealth = await props.desktopApi.readFederationHealth({});
-      const expectedListenUrl = `ws://127.0.0.1:${parsedListenPort}`;
-      if (listenerHealth.health.listenUrl !== expectedListenUrl) {
-        throw new Error(
-          "PwrAgent did not bind the selected loopback port. Tailscale was not changed.",
-        );
-      }
-      const response = await props.desktopApi.configureFederationTailscale({
-        mode: tailscaleMode,
-        listenPort: parsedListenPort,
-      });
-      const written = await props.onWriteConfig({
-        federation: {
-          publicUrl: response.gatewayUrl,
-        },
-      });
-      if (!written) {
-        throw new Error(
-          "Tailscale was configured, but its Public URL could not be saved.",
-        );
-      }
-      // Those fields are saved now; show what was written.
-      configuration.discard("mode", "listenHost", "listenPort", "publicUrl");
-      setTailscaleStatus(response.status);
-      await props.onSettingsChanged();
-      await loadHealth();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTailscaleConfiguring(undefined);
-    }
+  const focusModeField = () => {
+    const field = document.getElementById("federation-mode-field");
+    if (!field) return;
+    field.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    const control = field.querySelector<HTMLElement>(
+      "button, [role='combobox'], select, input",
+    );
+    control?.focus({ preventScroll: true });
   };
 
   // Gateway-side fields only matter when this instance listens; the
@@ -387,20 +361,20 @@ export function FederationSettings(props: FederationSettingsProps) {
   const gatewayContains =
     effectiveHealth.memberContainment?.gatewayAssignedRole === "contained";
 
-  const changeCelestialIcon = (instanceId: string, value: string) => {
+  const changeCelestialIcon = (
+    instanceId: string,
+    value: "" | CelestialIconId,
+  ) => {
     // The empty value is the Auto option: it clears an operator override
-    // back to auto-assignment. Anything else must be a known icon id.
-    if (value !== "" && !isCelestialIconId(value)) return;
+    // back to auto-assignment.
     if (!props.desktopApi?.setCelestialIcon) return;
-    setActionError(undefined);
-    setSettingIconFor(instanceId);
+    instanceErrors.clear("icon", instanceId);
+    settingIcon.start(instanceId);
     props.desktopApi
       .setCelestialIcon({ instanceId, icon: value === "" ? null : value })
       .then(() => loadHealth())
-      .catch((err: unknown) =>
-        setActionError(err instanceof Error ? err.message : String(err)),
-      )
-      .finally(() => setSettingIconFor(undefined));
+      .catch((err: unknown) => instanceErrors.fail("icon", instanceId, err))
+      .finally(() => settingIcon.settle(instanceId));
   };
   /**
    * Read how many pinned threads a teardown would affect. A missing API
@@ -422,7 +396,7 @@ export function FederationSettings(props: FederationSettingsProps) {
   };
 
   const beginRevokePeer = (peerId: string) => {
-    setActionError(undefined);
+    instanceErrors.clear("revoke", peerId);
     setRevokeConfirm({ peerId });
     void readPinImpact({ kind: "peer", peerId }).then((impact) => {
       // Drop a late read whose confirm the operator already dismissed or
@@ -437,17 +411,19 @@ export function FederationSettings(props: FederationSettingsProps) {
     peerId: string,
     pinDisposition: FederationPinDisposition,
   ) => {
-    setActionError(undefined);
-    setRevokingPeerId(peerId);
+    instanceErrors.clear("revoke", peerId);
+    revoking.start(peerId);
     props.desktopApi?.revokeFederationPeer?.({ peerId, pinDisposition })
       .then(() => {
-        setRevokeConfirm(undefined);
+        // Close only this peer's confirm: the operator may have opened
+        // another peer's while this revoke was in flight.
+        setRevokeConfirm((current) =>
+          current?.peerId === peerId ? undefined : current,
+        );
         return loadHealth();
       })
-      .catch((err: unknown) =>
-        setActionError(err instanceof Error ? err.message : String(err)),
-      )
-      .finally(() => setRevokingPeerId(undefined));
+      .catch((err: unknown) => instanceErrors.fail("revoke", peerId, err))
+      .finally(() => revoking.settle(peerId));
   };
 
   const beginForgetGateway = () => {
@@ -610,11 +586,134 @@ export function FederationSettings(props: FederationSettingsProps) {
       ].filter(Boolean).join(" - ")
     : undefined;
 
+  useEffect(() => {
+    if (props.focusSectionId === "invites") {
+      setFullInvitesOpen(true);
+    }
+  }, [props.focusSectionId]);
+
+  useEffect(() => {
+    let active = true;
+    void props.desktopApi
+      ?.readFederationPairing?.({})
+      .then((res) => {
+        if (!active) return;
+        setPairingSession(res.session);
+        setPairingNowMs(Date.now());
+      })
+      .catch(() => undefined);
+    if (!props.desktopApi?.onFederationPairingEvent) {
+      return () => {
+        active = false;
+      };
+    }
+    const unsub = props.desktopApi.onFederationPairingEvent(
+      (event: FederationPairingEvent) => {
+        if (!active) return;
+        setPairingSession(event.session);
+        setPairingNowMs(Date.now());
+        if (event.kind === "enrolled") {
+          void loadHealth();
+        }
+      },
+    );
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [props.desktopApi]);
+
+  // Update the Pairing chip countdown at minute boundaries and the 30 s mark
+  // (never every second).
+  useEffect(() => {
+    if (!pairingSession || pairingSession.state !== "open") return;
+    const remaining = pairingSession.expiresAt - Date.now();
+    if (remaining <= 0) return;
+    const nextTickMs =
+      remaining > 60_000
+        ? (remaining % 60_000) || 60_000
+        : remaining > 30_000
+          ? remaining - 30_000
+          : remaining;
+    const timer = window.setTimeout(() => {
+      setPairingNowMs(Date.now());
+    }, Math.max(250, nextTickMs + 50));
+    return () => window.clearTimeout(timer);
+  }, [pairingSession, pairingNowMs]);
+
+  const activePairingCodeOpen =
+    pairingSession?.state === "open" && pairingSession.expiresAt > pairingNowMs;
+  const pairingRemainingMs = activePairingCodeOpen
+    ? Math.max(0, pairingSession.expiresAt - pairingNowMs)
+    : 0;
+  const connectedPeerCount = effectiveHealth.peers.filter(
+    (peer) => peer.status === "connected",
+  ).length;
+  const clientConnected = Boolean(
+    effectiveHealth.clientEnrollment
+      && gatewayEndpointStatuses.some((entry) => entry.state === "active"),
+  );
+  const enrolledGatewayLabel = effectiveHealth.clientEnrollment
+    ? peerDisplayName(
+        effectiveHealth.clientEnrollment.gatewayInstanceId,
+        effectiveHealth.peers,
+      )
+    : undefined;
+  const isUnpairedClient =
+    federation.mode.value === "client" && !effectiveHealth.clientEnrollment;
+  const savedGatewayMode =
+    federation.mode.value === "gateway" || federation.mode.value === "dual";
+  const savedDirectRoute =
+    savedGatewayMode && !isLoopbackListenHost(federation.listenHost.value);
+  const savedServeRoute =
+    savedGatewayMode
+    && (tailscaleStatus?.serve.state === "on"
+      || tailscaleStatus?.serve.state === "stale-port");
+  const savedGatewayRouteLabel = savedServeRoute && savedDirectRoute
+    ? "Direct over tailnet and Tailscale Serve"
+    : savedServeRoute
+      ? "Tailscale Serve"
+      : savedDirectRoute
+        ? "Direct over tailnet"
+        : undefined;
+
+  const pairingRemainingLabel = formatCoarsePairingRemaining(pairingRemainingMs);
+  const pairingChip = activePairingCodeOpen
+    ? {
+        label: `Code open · ${pairingRemainingLabel}`,
+        kind: "warn" as const,
+      }
+    : connectedPeerCount > 0
+      ? { label: `${connectedPeerCount} connected`, kind: "ok" as const }
+      : clientConnected
+        ? { label: "Connected", kind: "ok" as const }
+        : { label: "Not paired", kind: "muted" as const };
+
+  const hostTaskMeta = activePairingCodeOpen
+    ? `Code ${pairingSession.formattedCode} · ${pairingRemainingLabel}.`
+    : federation.mode.value === "disabled"
+      ? "Federation is off. You'll choose how other computers reach this one before anything turns on."
+      : savedGatewayRouteLabel
+        ? `Accepts computers over ${savedGatewayRouteLabel}.`
+        : savedGatewayMode
+          ? "This computer only accepts connections from itself. You'll choose a route first."
+          : "Turns on dual mode so this computer can accept connections too.";
+
+  const effectiveFocusSectionId =
+    props.focusSectionId === "invites" ? "pairing" : props.focusSectionId;
+
+  const generatedInviteExpiryLabel = generatedInviteExpiresAt
+    ? new Date(generatedInviteExpiresAt).toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : undefined;
+
   return (
     <SettingsSectionStack
       paneId="federation"
       aria-label="Federation settings"
-      focusSectionId={props.focusSectionId}
+      focusSectionId={effectiveFocusSectionId}
     >
       <SettingsPanelHead
         eyebrow="Federation"
@@ -631,7 +730,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
             onClick={() => {
               void loadHealth();
-              void loadTailscaleStatus();
+              setRefreshNonce((value) => value + 1);
             }}
           >
             {loading ? "Refreshing..." : "Refresh"}
@@ -643,6 +742,247 @@ export function FederationSettings(props: FederationSettingsProps) {
       {actionError ? (
         <p className="settings-row__error">{actionError}</p>
       ) : null}
+
+      <SettingsSection
+        sectionId="pairing"
+        eyebrow="Connect computers"
+        title="Pairing"
+        description="Connect this computer and another one with a short code."
+        chip={pairingChip.label}
+        chipKind={pairingChip.kind}
+      >
+        <div className="settings-fields">
+          <SettingsField
+            label="Let another computer connect"
+            sub="Shows a code to type on the other computer."
+            control={
+              <div className="pairing-task">
+                <div className="settings-button-row">
+                  <button
+                    className={
+                      isUnpairedClient
+                        ? "button button--secondary"
+                        : "button button--primary"
+                    }
+                    type="button"
+                    disabled={!launchGuidedSetup}
+                    onClick={() =>
+                      launchGuidedSetup?.({
+                        flow: "federation-pair-host",
+                        startAt: activePairingCodeOpen ? "code" : undefined,
+                      })
+                    }
+                  >
+                    {activePairingCodeOpen ? "Show code" : "Show a pairing code"}
+                  </button>
+                  {activePairingCodeOpen ? (
+                    <button
+                      className="button button--ghost"
+                      type="button"
+                      onClick={() => {
+                        void props.desktopApi
+                          ?.cancelFederationPairing?.({})
+                          .then(() => setPairingSession(null))
+                          .catch((err: unknown) =>
+                            setActionError(
+                              err instanceof Error ? err.message : String(err),
+                            ),
+                          );
+                      }}
+                    >
+                      Stop
+                    </button>
+                  ) : null}
+                </div>
+                <p className="pairing-task__meta">
+                  {activePairingCodeOpen ? (
+                    <>
+                      Code <strong>{pairingSession.formattedCode}</strong> ·{" "}
+                      {pairingRemainingLabel}.
+                    </>
+                  ) : (
+                    hostTaskMeta
+                  )}
+                </p>
+              </div>
+            }
+          />
+          <SettingsField
+            label="Connect to another computer"
+            sub="Type the code shown on the other computer."
+            control={
+              <div className="pairing-task">
+                <div className="settings-button-row">
+                  <button
+                    className={
+                      isUnpairedClient
+                        ? "button button--primary"
+                        : "button button--secondary"
+                    }
+                    type="button"
+                    disabled={!launchGuidedSetup}
+                    onClick={() =>
+                      launchGuidedSetup?.({ flow: "federation-pair-join" })
+                    }
+                  >
+                    Enter a pairing code
+                  </button>
+                </div>
+                {enrolledGatewayLabel ? (
+                  <p className="pairing-task__meta">
+                    Connected to {enrolledGatewayLabel}.
+                  </p>
+                ) : null}
+              </div>
+            }
+          />
+        </div>
+
+        <button
+          className="tailscale-setup__disclosure"
+          type="button"
+          aria-expanded={fullInvitesOpen}
+          aria-controls={fullInvitesPanelId}
+          onClick={() => setFullInvitesOpen((open) => !open)}
+        >
+          <span className="tailscale-setup__chevron" aria-hidden="true" />
+          <span>Full invites</span>
+          <span className="tailscale-setup__disclosure-meta">
+            For Outpost, SSH, or no network path yet
+          </span>
+        </button>
+
+        {fullInvitesOpen ? (
+          <div id={fullInvitesPanelId} className="settings-fields">
+            <SettingsField
+              label="Invite access"
+              help="Choose the peer's access before it connects. Contained peers can communicate with their users but cannot reach other instances."
+              control={
+                <Select
+                  className="settings-select"
+                  aria-label="Invite access"
+                  value={inviteRole}
+                  options={[
+                    { value: "contained", label: "Contained" },
+                    { value: "full", label: "Full" },
+                  ]}
+                  onChange={(role) => {
+                    if (role === "full" || role === "contained") {
+                      setInviteRole(role);
+                    }
+                  }}
+                />
+              }
+            />
+            <SettingsField
+              label="Generate invite"
+              sub={
+                listensForPeers
+                  ? "Copies a one-time invite. On the other computer, paste it under Federation → Pairing → Full invites."
+                  : "Invites are issued by the gateway. Switch Mode to gateway or dual to enroll clients from this instance."
+              }
+              control={
+                <div className="federation-invite">
+                  <button
+                    className="button button--secondary"
+                    type="button"
+                    disabled={
+                      !listensForPeers
+                      || !props.desktopApi?.generateFederationInvite
+                    }
+                    onClick={() => {
+                      setActionError(undefined);
+                      props.desktopApi
+                        ?.generateFederationInvite?.({
+                          permissionRole: inviteRole,
+                        })
+                        .then(async (response) => {
+                          setGeneratedInvite(response.invite);
+                          setGeneratedInviteExpiresAt(response.expiresAt);
+                          await copyGeneratedInvite(response.invite, {
+                            silent: true,
+                          });
+                        })
+                        .catch((err: unknown) =>
+                          setActionError(
+                            err instanceof Error ? err.message : String(err),
+                          ),
+                        );
+                    }}
+                  >
+                    Generate invite
+                  </button>
+                  {generatedInvite ? (
+                    <div className="federation-invite__message" role="status">
+                      <span>
+                        Copied · works once
+                        {generatedInviteExpiryLabel
+                          ? ` · expires ${generatedInviteExpiryLabel}`
+                          : ""}
+                      </span>
+                      <button
+                        className="button button--ghost"
+                        type="button"
+                        onClick={() => void copyGeneratedInvite()}
+                      >
+                        {inviteCopied ? "Copied" : "Copy again"}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              }
+            />
+            <SettingsField
+              label="Import invite"
+              sub="Paste the one-time invite from the computer you want to connect to."
+              control={
+                <textarea
+                  className="settings-input settings-input--multiline"
+                  rows={4}
+                  aria-label="Import invite"
+                  value={inviteToImport}
+                  disabled={!props.desktopApi?.importFederationInvite}
+                  onChange={(event) => setInviteToImport(event.target.value)}
+                />
+              }
+              actions={
+                <button
+                  className="button button--secondary"
+                  type="button"
+                  disabled={
+                    !props.desktopApi?.importFederationInvite
+                    || !inviteToImport.trim()
+                  }
+                  onClick={() => {
+                    setActionError(undefined);
+                    setImportNotice(undefined);
+                    props.desktopApi
+                      ?.importFederationInvite?.({ invite: inviteToImport })
+                      .then(async (response) => {
+                        setInviteToImport("");
+                        setImportNotice(
+                          `Invite imported. Connecting to ${response.gatewayInstanceId}...`,
+                        );
+                        await props.onSettingsChanged();
+                        await loadHealth();
+                      })
+                      .catch((err: unknown) =>
+                        setActionError(
+                          err instanceof Error ? err.message : String(err),
+                        ),
+                      );
+                  }}
+                >
+                  Import invite
+                </button>
+              }
+            />
+            {importNotice ? (
+              <p className="federation-security-note">{importNotice}</p>
+            ) : null}
+          </div>
+        ) : null}
+      </SettingsSection>
 
       <SettingsSection
         sectionId="configuration"
@@ -659,21 +999,31 @@ export function FederationSettings(props: FederationSettingsProps) {
       >
         <div className="settings-fields">
           <SettingsField
+            fieldId="federation-mode-field"
             label="Mode"
-            sub="Gateway listens for peers; client connects to a gateway."
+            sub="Gateway accepts peers. Client connects to one gateway. Dual does both."
             control={
-              <select
-                className="settings-select"
+              <Select
+                aria-label="Mode"
                 value={mode}
                 disabled={props.saving}
-                onChange={(event) => setMode(event.target.value as DesktopFederationMode)}
-              >
-                {DESKTOP_FEDERATION_MODES.map((entry) => (
-                  <option key={entry} value={entry}>
-                    {entry}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "disabled", label: "Off" },
+                  { value: "gateway", label: "Gateway" },
+                  { value: "client", label: "Client" },
+                  { value: "dual", label: "Dual" },
+                ]}
+                onChange={(next) => {
+                  if (
+                    next === "disabled"
+                    || next === "gateway"
+                    || next === "client"
+                    || next === "dual"
+                  ) {
+                    setMode(next);
+                  }
+                }}
+              />
             }
           />
           <SettingsField
@@ -705,40 +1055,28 @@ export function FederationSettings(props: FederationSettingsProps) {
           />
           <SettingsField
             label="Instance icon"
+            error={
+              effectiveHealth.instanceId
+                ? instanceErrors.get("icon", effectiveHealth.instanceId)
+                : undefined
+            }
             sub="This machine's celestial mark on the Star Map and thread viewers. Applies immediately and syncs across the federation."
             control={
-              <span className="federation-celestial-picker">
-                {effectiveHealth.localCelestialIcon ? (
-                  <CelestialIcon
-                    icon={effectiveHealth.localCelestialIcon}
-                    size={16}
-                  />
-                ) : null}
-                <select
-                  className="settings-select"
-                  aria-label="Instance icon"
-                  value={effectiveHealth.localCelestialIcon ?? ""}
-                  disabled={
-                    !effectiveHealth.instanceId
-                    || !props.desktopApi?.setCelestialIcon
-                    || settingIconFor === effectiveHealth.instanceId
-                  }
-                  onChange={(event) => {
-                    if (!effectiveHealth.instanceId) return;
-                    changeCelestialIcon(
-                      effectiveHealth.instanceId,
-                      event.target.value,
-                    );
-                  }}
-                >
-                  <option value="">Auto</option>
-                  {CELESTIAL_ICON_IDS.map((icon) => (
-                    <option key={icon} value={icon}>
-                      {celestialIconLabel(icon)}
-                    </option>
-                  ))}
-                </select>
-              </span>
+              <Select
+                className="settings-input select-trigger federation-celestial-picker"
+                aria-label="Instance icon"
+                value={effectiveHealth.localCelestialIcon ?? ""}
+                options={CELESTIAL_ICON_OPTIONS}
+                disabled={
+                  !effectiveHealth.instanceId
+                  || !props.desktopApi?.setCelestialIcon
+                  || settingIcon.has(effectiveHealth.instanceId)
+                }
+                onChange={(value) => {
+                  if (!effectiveHealth.instanceId) return;
+                  changeCelestialIcon(effectiveHealth.instanceId, value);
+                }}
+              />
             }
           />
           {effectiveHealth.instanceId ? (
@@ -752,10 +1090,12 @@ export function FederationSettings(props: FederationSettingsProps) {
                   shortLabel={effectiveHealth.localShortLabel}
                   source={effectiveHealth.localShortLabelSource}
                   desktopApi={props.desktopApi}
+                  onStart={() => instanceErrors.clear("shortName", effectiveHealth.instanceId!)}
                   onChanged={() => void loadHealth()}
-                  onError={setActionError}
+                  onError={(cause) => instanceErrors.fail("shortName", effectiveHealth.instanceId!, cause)}
                 />
               }
+              error={instanceErrors.get("shortName", effectiveHealth.instanceId)}
             />
           ) : null}
           <SettingsField
@@ -776,7 +1116,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Listen host"
             sub={
               listensForPeers
-                ? "127.0.0.1 accepts this computer only, which Tailscale setup requires. 0.0.0.0 also accepts peers on your network and works with Cloudflare Access. A single address, such as 192.168.1.10, works with neither."
+                ? "0.0.0.0 accepts peers on your tailnet and local network, and is needed for Direct over tailnet. 127.0.0.1 accepts this computer only, for use behind Tailscale Serve, Funnel or Cloudflare. A single address accepts only that network."
                 : "Only used when Mode is gateway or dual."
             }
             control={
@@ -793,7 +1133,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Listen port"
             sub={
               listensForPeers
-                ? "Local port for gateway mode."
+                ? "Port the gateway listens on. Direct over tailnet addresses include it."
                 : "Only used when Mode is gateway or dual."
             }
             control={
@@ -811,7 +1151,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Public URL"
             sub={
               listensForPeers
-                ? "Cloudflare Tunnel, Tailscale, or local WebSocket URL for peers."
+                ? "An address a tunnel or reverse proxy gives this gateway, listed first in new invites. Leave empty for Direct over tailnet and Tailscale Serve; PwrAgent adds those itself."
                 : "Only used when Mode is gateway or dual."
             }
             control={
@@ -819,6 +1159,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                 className="settings-input"
                 aria-label="Public URL"
                 value={publicUrl}
+                placeholder="wss://federation.example.com"
                 disabled={props.saving || !listensForPeers}
                 onChange={(event) => setPublicUrl(event.target.value)}
               />
@@ -828,16 +1169,21 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Gateway endpoints"
             sub={
               dialsGateway
-                ? "Connection paths on this client, one per line. Add or reorder them after enrollment without re-inviting. Startup and reconnects always try endpoints in this order. ws://, wss://, and ssh:// (user@host, optional ?forward=host:port) are supported."
+                ? "Addresses this client tries, in order, one per line. Change them any time; no new invite needed."
                 : "Edit these connection paths on the enrolled client, where Mode is client or dual."
             }
             help={
               <>
-                Direct Tailscale example: {" "}
-                <code>ws://gateway.tailnet.ts.net:47830</code>. Include the
-                listener port and bind the gateway to <code>0.0.0.0</code>.
-                Tailscale Serve instead uses {" "}
-                <code>wss://gateway.tailnet.ts.net/pwragent-federation</code>.
+                Direct over tailnet:{" "}
+                <code>
+                  ws://gateway.{tailscaleExampleDnsSuffix(tailscaleStatus)}:47830
+                </code>
+                . Tailscale Serve:{" "}
+                <code>
+                  wss://gateway.{tailscaleExampleDnsSuffix(tailscaleStatus)}/pwragent-federation
+                </code>
+                . SSH: <code>ssh://user@host?forward=127.0.0.1:47830</code>.
+                Copy these from the gateway&rsquo;s Tailscale section.
               </>
             }
             control={
@@ -854,16 +1200,24 @@ export function FederationSettings(props: FederationSettingsProps) {
           />
           <SettingsField
             label="Advertised endpoints"
-            sub="Gateway mode: endpoints written into new enrollment invites, one per line. Existing clients keep their current list."
+            sub="Addresses written into new invites, one per line. Leave empty to use this gateway’s current addresses. Enrolled clients keep their own list."
             help={
-              <>
-                Direct Tailscale example: {" "}
-                <code>ws://gateway.tailnet.ts.net:47830</code>. Include {" "}
-                <code>ws://</code> and the listener port. Leave empty to
-                advertise this machine&apos;s name, tailnet name, and current
-                addresses. To update an enrolled client, add the URL to Gateway
-                endpoints on that client.
-              </>
+              parseGatewayEndpoints(advertisedEndpointsText).length > 0 ? (
+                "New invites carry the list above. Clear it to go back to automatic addresses."
+              ) : advertisedEndpointsPreview && advertisedEndpointsPreview.length > 0 ? (
+                <>
+                  New invites now carry:{" "}
+                  {advertisedEndpointsPreview.map((endpoint, index) => (
+                    <span key={endpoint}>
+                      {index > 0 ? ", " : ""}
+                      <code>{endpoint}</code>
+                    </span>
+                  ))}
+                  .
+                </>
+              ) : (
+                "Leave empty to advertise this computer’s name, tailnet address, and current addresses automatically."
+              )
             }
             control={
               <textarea
@@ -871,7 +1225,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                 aria-label="Advertised endpoints"
                 rows={3}
                 value={advertisedEndpointsText}
-                placeholder="ws://gateway.tailnet.ts.net:47830"
+                placeholder="Automatic"
                 disabled={props.saving}
                 onChange={(event) =>
                   setAdvertisedEndpointsText(event.target.value)
@@ -880,6 +1234,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Protocol compression"
             sub="Use Brotli for larger messages when both peers allow it. Small messages stay uncompressed. Saving reconnects federation sessions."
             control={
@@ -892,6 +1247,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Contain this instance"
             sub="A contained instance sends no requests to other instances, so you cannot open or start work on peers from here. Its agents get only the read-only PwrAgent tools, and Codex Auto threads ask you to approve instead of the automatic reviewer."
             source={gatewayContains ? "gateway contains this instance" : undefined}
@@ -969,6 +1325,37 @@ export function FederationSettings(props: FederationSettingsProps) {
         </div>
       </SettingsSection>
 
+      <FederationTailscaleSection
+        desktopApi={props.desktopApi}
+        mode={federation.mode.value}
+        listenHost={federation.listenHost.value}
+        listenPort={federation.listenPort.value}
+        gatewayEndpoints={federation.gatewayEndpoints.value}
+        gatewayEndpointStatuses={gatewayEndpointStatuses}
+        activeConnections={effectiveHealth.activeConnections}
+        peers={effectiveHealth.peers}
+        listenUrl={effectiveHealth.listenUrl}
+        cloudflareEndpoint={federation.cloudflareEndpoint.value}
+        advertisedEndpoints={federation.advertisedEndpoints.value}
+        saving={props.saving}
+        refreshNonce={refreshNonce}
+        onWriteConfig={props.onWriteConfig}
+        onSettingsChanged={props.onSettingsChanged}
+        onOpenInvites={props.onOpenInvites}
+        onListenerWritten={() => configuration.discard("listenHost")}
+        onAdvertisedEndpointsWritten={() =>
+          configuration.discard("advertisedEndpointsText")
+        }
+        onPublicUrlChanged={() => configuration.discard("publicUrl")}
+        onStatusLoaded={(nextStatus, preview) => {
+          setTailscaleStatus(nextStatus);
+          if (preview?.hasPreview) {
+            setAdvertisedEndpointsPreview(preview.endpoints);
+          }
+        }}
+        focusModeField={focusModeField}
+      />
+
       <FederationCapabilities
         desktopApi={props.desktopApi}
         federation={federation}
@@ -1010,114 +1397,6 @@ export function FederationSettings(props: FederationSettingsProps) {
             Cloudflare, Tailscale, SSH, and TLS can add outer transport controls,
             but they do not replace this application-level encryption.
           </p>
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        sectionId="invites"
-        eyebrow="Enrollment"
-        title="Invites"
-        chip={generatedInvite ? "Generated" : "Ready"}
-        chipKind={generatedInvite ? "ok" : "muted"}
-      >
-        <div className="settings-fields">
-          <SettingsField label="Invite access"
-            help="Choose the peer's access before it connects. Contained peers can communicate with their users but cannot reach other instances."
-            control={<Select aria-label="Invite access" value={inviteRole}
-              options={[{ value: "contained", label: "Contained" }, { value: "full", label: "Full" }]}
-              onChange={(role) => { if (role === "full" || role === "contained") setInviteRole(role); }} />} />
-          <SettingsField
-            label="Generate invite"
-            sub={
-              listensForPeers
-                ? "Creates a one-time client enrollment payload and copies it to the clipboard."
-                : "Invites are issued by the gateway. Switch Mode to gateway or dual to enroll clients from this instance."
-            }
-            control={
-              <div className="federation-invite">
-                <button
-                  className="button button--secondary"
-                  type="button"
-                  disabled={
-                    !listensForPeers ||
-                    !props.desktopApi?.generateFederationInvite
-                  }
-                  onClick={() => {
-                    setActionError(undefined);
-                    props.desktopApi?.generateFederationInvite?.({ permissionRole: inviteRole })
-                      .then(async (response) => {
-                        setGeneratedInvite(response.invite);
-                        // Auto-copy so the operator can paste straight into
-                        // the client instance; best-effort with the Copy
-                        // button as the manual fallback.
-                        await copyGeneratedInvite(response.invite, {
-                          silent: true,
-                        });
-                      })
-                      .catch((err: unknown) =>
-                        setActionError(err instanceof Error ? err.message : String(err)),
-                      );
-                  }}
-                >
-                  Generate invite
-                </button>
-                {generatedInvite ? (
-                  <div className="federation-invite__message">
-                    <code>{generatedInvite}</code>
-                    <button
-                      className="button button--ghost"
-                      type="button"
-                      onClick={() => void copyGeneratedInvite()}
-                    >
-                      {inviteCopied ? "Copied" : "Copy"}
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            }
-          />
-          <SettingsField
-            label="Import invite"
-            sub="Paste a gateway invite on the client instance."
-            control={
-              <textarea
-                className="settings-input settings-input--multiline"
-                rows={4}
-                aria-label="Import invite"
-                value={inviteToImport}
-                disabled={!props.desktopApi?.importFederationInvite}
-                onChange={(event) => setInviteToImport(event.target.value)}
-              />
-            }
-          />
-          <div className="settings-button-row">
-            <button
-              className="button button--secondary"
-              type="button"
-              disabled={!props.desktopApi?.importFederationInvite || !inviteToImport.trim()}
-              onClick={() => {
-                setActionError(undefined);
-                setImportNotice(undefined);
-                props.desktopApi?.importFederationInvite?.({ invite: inviteToImport })
-                  .then(async (response) => {
-                    setInviteToImport("");
-                    setImportNotice(
-                      `Invite imported. Connecting to ${response.gatewayInstanceId}...`,
-                    );
-                    await props.onSettingsChanged();
-                    await loadHealth();
-                  })
-                  .catch((err: unknown) =>
-                    setActionError(err instanceof Error ? err.message : String(err)),
-                  );
-              }}
-            >
-              Import invite
-            </button>
-          </div>
-          {importNotice ? (
-            <p className="federation-security-note">{importNotice}</p>
-          ) : null}
         </div>
       </SettingsSection>
 
@@ -1348,6 +1627,7 @@ export function FederationSettings(props: FederationSettingsProps) {
 
       <SettingsSection
         sectionId="instances"
+        className="federation-peers"
         eyebrow="Peers"
         title="Federation Instances"
         chip={`${effectiveHealth.peers.length}`}
@@ -1358,38 +1638,72 @@ export function FederationSettings(props: FederationSettingsProps) {
           files stay on that machine.
         </p>
         {effectiveHealth.peers.length === 0 ? (
-          <p className="settings-empty">No federation instances.</p>
+          <div className="pairing-task">
+            <p className="settings-empty">No computers yet.</p>
+            {launchGuidedSetup ? (
+              <div className="settings-button-row">
+                <button
+                  className="button button--secondary"
+                  type="button"
+                  onClick={() =>
+                    launchGuidedSetup({ flow: "federation-pair-host" })
+                  }
+                >
+                  Show a pairing code
+                </button>
+              </div>
+            ) : null}
+          </div>
         ) : (
           <dl className="settings-aboutkv">
-            {effectiveHealth.peers.map((peer) => (
-              <div key={peer.id}>
+            {effectiveHealth.peers.map((peer) => {
+              const isOutpost = peer.host?.outpost?.kind === "outpost";
+              const connected = peer.status === "connected";
+              const supported = peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY);
+              return <OutpostHostPolicyRead key={peer.id} instanceId={peer.id} connected={connected} supported={supported}
+                connectedAt={peer.lastConnectedAt} role={peer.permissionRole} viewerRole={effectiveHealth.memberContainment?.effectiveRole}
+                refreshNonce={refreshNonce} read={props.desktopApi?.readOutpostHostPolicy}>
+                {({ policy, pending, authorized, reportedAt }) => <div>
                 <dt>{formatFederationPeerDisplayLabel(peer)}</dt>
                 <dd className="federation-peer-summary">
+                  {policy ? <OutpostPolicyBadges policy={policy} /> : null}
                   <span>
                     {roleLabel(peer.role)} · {statusLabel(peer.status)}
                   </span>
                   <span>
-                    Protocol {peer.protocolVersion ?? "unknown"} ·{" "}
-                    {peer.capabilities.length} capabilities · Instance{" "}
+                    Protocol {peer.protocolVersion ?? "unknown"} · Instance{" "}
                     <code>{peer.id}</code>
                   </span>
                   {peer.canRevoke && props.desktopApi?.setFederationPeerRole ? (
-                    <SettingsField label="Peer access" pending={settingRoleFor === peer.id}
+                    <SettingsField label="Peer access" pending={settingRole.has(peer.id)}
+                      error={instanceErrors.get("role", peer.id)}
                       help="Contained peers can reply to their users. Requests to operate other instances are blocked."
                       control={<Select value={peer.permissionRole ?? "full"}
                         aria-label={`Peer access for ${peer.label}`}
-                        disabled={settingRoleFor === peer.id}
+                        disabled={settingRole.has(peer.id)}
                         options={[{ value: "full", label: "Full" }, { value: "contained", label: "Contained" }]}
                         onChange={(role) => {
                           if (role !== "full" && role !== "contained") return;
-                          setSettingRoleFor(peer.id);
-                          setActionError(undefined);
+                          settingRole.start(peer.id);
+                          instanceErrors.clear("role", peer.id);
                           void props.desktopApi!.setFederationPeerRole!({ peerId: peer.id, role })
                             .then(() => loadHealth())
-                            .catch((cause: unknown) => setActionError(cause instanceof Error ? cause.message : String(cause)))
-                            .finally(() => setSettingRoleFor(undefined));
+                            .catch((cause: unknown) => instanceErrors.fail("role", peer.id, cause))
+                            .finally(() => settingRole.settle(peer.id));
                         }} />} />
                   ) : <span>Peer access: {peer.permissionRole === "contained" ? "Contained" : "Full"}</span>}
+                  {peer.receiverPermissions && (
+                    <span>
+                      Remote shells: {receiverPermissionState(peer.receiverPermissions.remoteShells)}
+                      {" · "}Port forwarding: {receiverPermissionState(peer.receiverPermissions.portForwarding)}
+                      {" · "}Incoming files: {receiverPermissionState(peer.receiverPermissions.filePush)}
+                      {" · "}File pull: {receiverPermissionState(peer.receiverPermissions.filePull)}
+                      {" · "}File pull outside thread directories:{" "}
+                      {receiverPermissionState(peer.receiverPermissions.filePullOutsideThreadDirectories)}
+                    </span>
+                  )}
+                  {(isOutpost || policy) && peer.status !== "revoked" ? <OutpostHostPolicy label={peer.label}
+                    policy={policy} pending={pending} connected={connected} supported={supported} authorized={authorized} reportedAt={reportedAt} /> : null}
                   {peer.assignsLocalRole ? (
                     <span>
                       {assignedRoleLabel(
@@ -1432,43 +1746,28 @@ export function FederationSettings(props: FederationSettingsProps) {
                       ↓ {formatByteCount(peer.transfer.bytesReceived)}
                     </span>
                   ) : null}
-                  <span>
-                    Available: {formatFederationCapabilities(peer.capabilities)}
-                  </span>
-                  {peer.receiverPermissions && (
-                    <span>
-                      Remote shells: {peer.receiverPermissions.remoteShells ? "allowed" : "blocked"}
-                      {" · "}Port forwarding: {peer.receiverPermissions.portForwarding === undefined ? "unknown" : peer.receiverPermissions.portForwarding ? "allowed" : "blocked"}
-                      {" · "}Incoming files: {peer.receiverPermissions.filePush ? "allowed" : "blocked"}
-                    </span>
-                  )}
                   {peer.unavailableReason ? (
                     <span>{peer.unavailableReason}</span>
                   ) : null}
-                  <span className="federation-celestial-picker">
-                    {peer.celestialIcon ? (
-                      <CelestialIcon icon={peer.celestialIcon} size={16} />
-                    ) : null}
-                    <select
-                      className="settings-select"
-                      aria-label={`Celestial icon for ${peer.label}`}
-                      value={peer.celestialIcon ?? ""}
-                      disabled={
-                        !props.desktopApi?.setCelestialIcon
-                        || settingIconFor === peer.id
-                      }
-                      onChange={(event) =>
-                        changeCelestialIcon(peer.id, event.target.value)
-                      }
-                    >
-                      <option value="">Auto</option>
-                      {CELESTIAL_ICON_IDS.map((icon) => (
-                        <option key={icon} value={icon}>
-                          {celestialIconLabel(icon)}
-                        </option>
-                      ))}
-                    </select>
-                  </span>
+                  <SettingsField
+                    layout="trailing"
+                    label="Celestial icon"
+                    sub="This peer's mark on the Star Map and thread viewers."
+                    error={instanceErrors.get("icon", peer.id)}
+                    control={
+                      <Select
+                        className="settings-input select-trigger federation-celestial-picker"
+                        aria-label={`Celestial icon for ${peer.label}`}
+                        value={peer.celestialIcon ?? ""}
+                        options={CELESTIAL_ICON_OPTIONS}
+                        disabled={
+                          !props.desktopApi?.setCelestialIcon
+                          || settingIcon.has(peer.id)
+                        }
+                        onChange={(value) => changeCelestialIcon(peer.id, value)}
+                      />
+                    }
+                  />
                   {/* The short-name map covers live instances with a real
                       label only, so a rename here could never apply. */}
                   {peer.status !== "revoked" && !peer.revokedAt && peer.label !== peer.id ? (
@@ -1478,83 +1777,101 @@ export function FederationSettings(props: FederationSettingsProps) {
                       shortLabel={peer.shortLabel}
                       source={peer.shortLabelSource}
                       desktopApi={props.desktopApi}
+                      onStart={() => instanceErrors.clear("shortName", peer.id)}
                       onChanged={() => void loadHealth()}
-                      onError={setActionError}
+                      onError={(cause) => instanceErrors.fail("shortName", peer.id, cause)}
                     />
                   ) : null}
-                  <button
-                    className="button button--secondary"
-                    type="button"
-                    disabled={
-                      peer.status !== "connected" ||
-                      !peer.capabilities.includes("remote_window") ||
-                      !props.desktopApi?.openFederationWindow
-                    }
-                    onClick={() => {
-                      void props.desktopApi?.openFederationWindow?.({
-                        target: { scope: "remote", instanceId: peer.id },
-                      });
-                    }}
-                  >
-                    Browse remote threads
-                  </button>
-                  {peer.canRevoke ? (
-                    revokeConfirm?.peerId === peer.id ? (
-                      <>
-                        <button
-                          className="button button--primary"
-                          type="button"
-                          disabled={revokingPeerId === peer.id}
-                          onClick={() => revokePeer(peer.id, "remember")}
-                        >
-                          {revokingPeerId === peer.id
-                            ? "Revoking..."
-                            : revokeConfirm.impact
-                              ? "Revoke, keep my threads"
-                              : "Confirm revoke"}
-                        </button>
-                        {revokeConfirm.impact ? (
+                  {instanceErrors.get("shortName", peer.id) ? (
+                    <p className="settings-row__error" role="alert">
+                      {instanceErrors.get("shortName", peer.id)}
+                    </p>
+                  ) : null}
+                  <div className="federation-peer-actions">
+                    <button
+                      className="button button--secondary"
+                      type="button"
+                      disabled={
+                        peer.status !== "connected" ||
+                        !peer.capabilities.includes("remote_window") ||
+                        !props.desktopApi?.openFederationWindow
+                      }
+                      onClick={() => {
+                        void props.desktopApi?.openFederationWindow?.({
+                          target: { scope: "remote", instanceId: peer.id },
+                        });
+                      }}
+                    >
+                      Browse remote threads
+                    </button>
+                    {peer.canRevoke ? (
+                      revokeConfirm?.peerId === peer.id ? (
+                        <>
+                          <button
+                            className="button button--primary"
+                            type="button"
+                            disabled={revoking.has(peer.id)}
+                            onClick={() => revokePeer(peer.id, "remember")}
+                          >
+                            {revoking.has(peer.id)
+                              ? "Revoking..."
+                              : revokeConfirm.impact
+                                ? "Revoke, keep my threads"
+                                : "Confirm revoke"}
+                          </button>
+                          {revokeConfirm.impact ? (
+                            <button
+                              className="button button--ghost"
+                              type="button"
+                              disabled={revoking.has(peer.id)}
+                              onClick={() => revokePeer(peer.id, "forget")}
+                            >
+                              Revoke and forget threads
+                            </button>
+                          ) : null}
                           <button
                             className="button button--ghost"
                             type="button"
-                            disabled={revokingPeerId === peer.id}
-                            onClick={() => revokePeer(peer.id, "forget")}
+                            disabled={revoking.has(peer.id)}
+                            onClick={() => setRevokeConfirm(undefined)}
                           >
-                            Revoke and forget threads
+                            Cancel
                           </button>
-                        ) : null}
+                        </>
+                      ) : (
                         <button
                           className="button button--ghost"
                           type="button"
-                          disabled={revokingPeerId === peer.id}
-                          onClick={() => setRevokeConfirm(undefined)}
+                          disabled={
+                            peer.status === "revoked" ||
+                            revoking.has(peer.id) ||
+                            !props.desktopApi?.revokeFederationPeer
+                          }
+                          onClick={() => beginRevokePeer(peer.id)}
                         >
-                          Cancel
+                          Revoke
                         </button>
-                      </>
-                    ) : (
-                      <button
-                        className="button button--ghost"
-                        type="button"
-                        disabled={
-                          peer.status === "revoked" ||
-                          revokingPeerId === peer.id ||
-                          !props.desktopApi?.revokeFederationPeer
-                        }
-                        onClick={() => beginRevokePeer(peer.id)}
-                      >
-                        Revoke
-                      </button>
-                    )
+                      )
+                    ) : null}
+                  </div>
+                  {instanceErrors.get("revoke", peer.id) ? (
+                    <p className="settings-row__error" role="alert">
+                      {instanceErrors.get("revoke", peer.id)}
+                    </p>
                   ) : null}
                   {revokeConfirm?.peerId === peer.id && revokeConfirm.impact ? (
                     <p className="federation-security-note">
                       {describePinImpact(revokeConfirm.impact, peer.label)}
                     </p>
                   ) : null}
+                  <FederationPeerCapabilities
+                    peerLabel={peer.label}
+                    capabilities={peer.capabilities}
+                  />
                 </dd>
-              </div>
-            ))}
+              </div>}
+              </OutpostHostPolicyRead>;
+            })}
           </dl>
         )}
         {transferTooltip.tooltipNode}
@@ -1601,121 +1918,6 @@ export function FederationSettings(props: FederationSettingsProps) {
         )}
       </SettingsSection>
 
-      <SettingsSection
-        sectionId="tailscale"
-        eyebrow="Private network / public relay"
-        title="Tailscale Serve / Funnel Setup"
-        chip={
-          tailscaleStatus?.funnelConfigured
-            ? "Funnel"
-            : tailscaleStatus?.serveConfigured
-              ? "Serve"
-              : tailscaleStatus?.connected
-                ? "Ready"
-                : "Not ready"
-        }
-        chipKind={
-          tailscaleStatus?.serveConfigured || tailscaleStatus?.funnelConfigured
-            ? "ok"
-            : "muted"
-        }
-      >
-        <div className="settings-fields">
-          <SettingsField
-            label="Tailscale CLI"
-            sub="PwrAgent delegates account login, HTTPS certificates, and routing to Tailscale."
-            control={
-              <span>
-                {tailscaleLoading
-                  ? "Checking..."
-                  : tailscaleStatus?.installed
-                    ? `Installed${tailscaleStatus.version ? ` · ${tailscaleStatus.version}` : ""}`
-                    : "Not found"}
-              </span>
-            }
-          />
-          <SettingsField
-            label="Tailnet"
-            sub="Serve is reachable only by devices authorized in this tailnet."
-            control={
-              <span>
-                {tailscaleStatus?.connected
-                  ? tailscaleStatus.tailnetName ?? "Connected"
-                  : tailscaleStatus?.unavailableReason ?? "Not connected"}
-              </span>
-            }
-          />
-          <SettingsField
-            label="Gateway URL"
-            sub="A dedicated path avoids replacing unrelated Serve or Funnel handlers."
-            control={
-              <code>{tailscaleStatus?.gatewayUrl ?? "Available after Tailscale login"}</code>
-            }
-          />
-          <SettingsField
-            label="Tailscale Serve"
-            sub="Private HTTPS/WebSocket reachability for authenticated tailnet devices."
-            control={
-              <button
-                className="button button--secondary"
-                type="button"
-                disabled={
-                  props.saving ||
-                  Boolean(tailscaleConfiguring) ||
-                  !tailscaleStatus?.connected ||
-                  !props.desktopApi?.configureFederationTailscale ||
-                  !props.desktopApi?.readFederationHealth
-                }
-                onClick={() => void configureTailscale("serve")}
-              >
-                {tailscaleConfiguring === "serve"
-                  ? "Setting up Serve..."
-                  : "Set up Tailscale Serve"}
-              </button>
-            }
-          />
-          <SettingsField
-            label="Tailscale Funnel"
-            sub="Public HTTPS/WebSocket reachability. Internet traffic reaches Tailscale's edge before PwrAgent authentication rejects unknown peers."
-            control={
-              <div className="federation-tailscale-actions">
-                <label>
-                  <input
-                    aria-label="Acknowledge public Funnel exposure"
-                    type="checkbox"
-                    checked={funnelAcknowledged}
-                    onChange={(event) => setFunnelAcknowledged(event.target.checked)}
-                  />
-                  I understand this creates a public endpoint
-                </label>
-                <button
-                  className="button button--secondary"
-                  type="button"
-                  disabled={
-                    props.saving ||
-                    Boolean(tailscaleConfiguring) ||
-                    !tailscaleStatus?.connected ||
-                    !funnelAcknowledged ||
-                    !props.desktopApi?.configureFederationTailscale ||
-                    !props.desktopApi?.readFederationHealth
-                  }
-                  onClick={() => void configureTailscale("funnel")}
-                >
-                  {tailscaleConfiguring === "funnel"
-                    ? "Setting up Funnel..."
-                    : "Set up Tailscale Funnel"}
-                </button>
-              </div>
-            }
-          />
-          <p className="federation-security-note">
-            Both modes proxy only <code>/pwragent-federation</code> to the local
-            loopback listener. PwrAgent does not run Tailscale reset commands or
-            remove other handlers.
-          </p>
-        </div>
-      </SettingsSection>
-
       {/* One Cloudflare section: the guided setup, with the manual credential
           form folded inside it for endpoints configured by hand. Two sibling
           sections both titled "Cloudflare" read as a duplicate. */}
@@ -1751,6 +1953,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="trailing"
               label="mTLS"
               sub="Cloudflare edge certificate gate."
               control={
@@ -1788,6 +1991,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="trailing"
               label="Access service auth"
               sub="Cloudflare Access service-token gate."
               control={
@@ -1823,6 +2027,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="trailing"
               label="Access sign-in"
               sub="Cloudflare Access sign-in (Managed OAuth). Sign in from the Connect this client steps above."
               control={
@@ -2024,114 +2229,6 @@ function formatTransferDetail(transfer: FederationTransferStats): string {
   )} across ${envelopes} envelopes since ${formatTimestamp(transfer.since)}`;
 }
 
-function parseFederationListenPort(value: string): number {
-  const trimmed = value.trim();
-  const port = Number(trimmed);
-  if (
-    !/^\d+$/.test(trimmed)
-    || !Number.isInteger(port)
-    || port < 1
-    || port > 65_535
-  ) {
-    throw new Error("Listen port must be an integer between 1 and 65535.");
-  }
-  return port;
-}
-
-const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
-  peer_roles_v1: "receiver-enforced peer access",
-  member_role_declaration_v1: "declare its own containment",
-  contained_messaging_upload_v1: "send scoped messaging attachments",
-  remote_window: "open a remote workspace",
-  thread_navigation: "browse and create threads",
-  navigation_snapshot_deltas: "exchange compact navigation updates",
-  navigation_page_deltas_v1: "", // Wire encoding for an existing navigation grant.
-  navigation_group_invalidations: "receive thread group membership changes",
-  thread_grouping: "reorder and collapse sub-threads",
-  // Owner-validated grouping negotiation; thread_grouping grants the action.
-  thread_parent_mutation_v1: "",
-  // Archive promotion negotiation; thread_grouping grants the action.
-  archive_subthread_promotion_v1: "",
-  thread_detail: "read transcripts",
-  turn_control: "prompt, steer, and interrupt",
-  durable_turn_requests_v1: "reconcile durable prompt receipts",
-  durable_steer_requests_v1: "reconcile durable steering receipts",
-  scheduled_actions: "schedule and manage messages",
-  pending_request_control: "handle approvals and questions",
-  environment_actions: "run environments and scripts",
-  launchpad_metadata: "read launchpad Git metadata",
-  federated_search: "search remote threads",
-  messaging_route: "route messaging threads",
-  messaging_destinations: "retain messaging destinations",
-  messaging_files: "use messaging file and PDF tools",
-  messaging_original_attachments_v1: "export original messaging attachments",
-  pwrsnap_connection: "read PwrSnap availability",
-  gateway_relay: "reach sibling instances",
-  remote_pty: "remote terminal protocol",
-  service_forward_v1: "port forwarding",
-  service_forward_v2: "fast port forwarding",
-  file_push: "file push protocol",
-  thread_handoff: "transfer existing threads",
-  thread_handoff_continuation_v1: "continue threads from a handoff summary",
-  file_pull: "File pull",
-  event_subscriptions: "stream explicitly subscribed events",
-  turn_input_blobs: "transfer turn attachments",
-  resumable_blobs: "resume binary file transfers",
-  // Transport negotiation is informational, not a remote action.
-  transport_brotli: "",
-  shutdown_notice: "receive shutdown notices",
-  navigation_directory_set_events: "announce directory changes",
-  thread_todos: "To-dos and tracked reviews",
-  thread_todo_feed: "stream To-do changes",
-  // Handoff dispatch fields are negotiation, not a remote action.
-  thread_todo_dispatch_target: "",
-  thread_todo_message: "",
-  thread_todo_start_from_message: "",
-  // Plan cards for handoffs ride on turn_control, which the operator grants.
-  thread_todo_plan: "",
-  // Placement of a handoff's thread is negotiation, not a remote action.
-  thread_todo_placement: "",
-  thread_todo_placement_sibling: "",
-  // Storing an Access pick rides on turn_control, which the operator grants.
-  thread_todo_access: "",
-  operator_requests: "operator request queue",
-  operator_questions: "dismiss async questions",
-  thread_mcp_connections: "Thread MCP connections",
-  thread_job_monitor_control: "Change thread Job Monitor settings",
-  turn_queue_reorder: "reorder queued messages",
-  turn_queue_pause: "pause queued messages",
-  // Negotiated support for a dismissal authorized by turn_control.
-  sub_agent_failure_dismissal: "",
-  // Display read sizes are negotiation, not a remote action.
-  thread_display_bulk_reads: "",
-  turn_assistant_reply: "read a turn's reply images",
-  thread_pr_watch_control_v1: "stop and start PR watches",
-  thread_pull_request_merge_v1: "merge pull requests",
-  thread_dependencies_v1: "manage Continue After waits",
-  thread_settle_snooze: "settle threads",
-  thread_git_actions_v1: "switch branches and commit & push",
-  // Keeping a contact's attribution is negotiation, not a remote action.
-  thread_dependency_provenance_v1: "",
-  project_forge_automation: "pause project forge activity",
-  thread_pull_request_auto_fix_v1: "switch Auto-fix for one pull request",
-  thread_research: "view and control Research runs",
-  // Reading and dismissing notices is authorized by thread_detail and
-  // turn_control.
-  agent_notifications: "",
-  // Screenshots on an answer ride on pending_request_control.
-  questionnaire_answer_images_v1: "",
-};
-
-function formatFederationCapabilities(
-  capabilities: FederationCapability[],
-): string {
-  const labels = capabilities
-    .map((capability) => FEDERATION_CAPABILITY_LABELS[capability])
-    .filter(Boolean);
-  if (labels.length === 0) return "no remote actions advertised";
-  return labels.join(" · ");
-}
-
 /**
  * Actionable next step for a client connection failure. Keyed off the
  * redacted failure strings the main process reports; returns undefined
@@ -2254,6 +2351,26 @@ function endpointStateLabel(state: FederationEndpointStatus["state"]): string {
       return "Idle";
   }
 }
+
+/**
+ * A peer's receiver permission as its line reads it. Older peers omit the
+ * newer fields, and an omitted field is unknown: it is never inferred from
+ * the capabilities the peer advertises.
+ */
+function receiverPermissionState(allowed: boolean | undefined): string {
+  if (allowed === undefined) return "unknown";
+  return allowed ? "allowed" : "blocked";
+}
+
+/** Auto clears an operator override back to auto-assignment. */
+const CELESTIAL_ICON_OPTIONS: readonly SelectOption<"" | CelestialIconId>[] = [
+  { value: "", label: "Auto" },
+  ...CELESTIAL_ICON_IDS.map((icon) => ({
+    value: icon,
+    label: celestialIconLabel(icon),
+    leading: <CelestialIcon icon={icon} size={16} />,
+  })),
+];
 
 function celestialIconLabel(icon: CelestialIconId): string {
   switch (icon) {

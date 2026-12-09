@@ -1580,7 +1580,6 @@
   display: inline-flex;
   align-items: center;
   margin-right: 4px;
-  pointer-events: auto;
 }
 
 :root[data-density="minimal"] .thread-row__title-reactions:not(:is(.density-preview, [data-xray-target]) *),
@@ -1590,11 +1589,11 @@
   align-items: center;
   gap: 2px;
   margin-right: var(--thread-row-action-gap, 4px);
-  pointer-events: auto;
 }
 
 .thread-row__pr-rollup .pr-chip {
   height: 20px;
+  pointer-events: auto;
 }
 
 /* Mission Control's `+N PRs` chip, after the lead PR's chip in the flow.
@@ -1611,6 +1610,7 @@
 
 .thread-row__title-reactions .thread-row__chip--reaction {
   height: 20px;
+  pointer-events: auto;
 }
 
 :root[data-density="minimal"] .thread-row__chips:not(:is(.density-preview, [data-xray-target]) *) > :not(.thread-row__chip--essential),
@@ -2393,6 +2393,21 @@ textarea,
   z-index: 50;
 }
 
+.new-thread-menu__project-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 2px;
+}
+
+.new-thread-menu__item.new-thread-menu__project-add {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+
 .new-thread-menu__item--target {
   display: flex;
   align-items: center;
@@ -3058,6 +3073,46 @@ textarea,
   font-family: var(--font-mono);
   font-size: 9.5px;
   font-weight: 600;
+}
+
+/* A Settings result's label is what the operator is reading, so it keeps its
+   whole width and its place: AI Providers › Codex › Agent dispatch fills only
+   what is left, from a zero basis, and ends in an ellipsis. The label shrinks
+   only once the path has nothing left to give. A shrink ratio between the two
+   still trimmed the label by a fraction of a pixel, enough for an ellipsis. */
+.jump-palette__row--setting .jump-palette__row-title {
+  flex: 0 1 auto;
+}
+
+.jump-palette__row-path {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jump-palette__row.is-active .jump-palette__row-path {
+  color: var(--text-secondary);
+}
+
+/* Why a Settings result is not on screen yet ("Connect Linear first"). Words,
+   not a colour, as in Settings search. */
+.jump-palette__row-reason {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* The row into Settings search reads as a way on, not one more result. */
+.jump-palette__row-title--quiet {
+  color: var(--text-secondary);
+  font-weight: 500;
 }
 
 /* The sidebar row's time column, in its type. It never shrinks, so the title
@@ -5809,8 +5864,11 @@ textarea,
 }
 
 .sidebar__menu--profile {
+  position: fixed;
   right: auto;
-  left: 0;
+  z-index: 50;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
 }
 
 .runtime-identity__button {
@@ -6327,8 +6385,12 @@ textarea,
 }
 
 .sidebar__menu--view {
-  top: calc(100% + 6px);
+  position: fixed;
+  right: auto;
+  z-index: 50;
   min-width: 248px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   gap: 2px;
   padding: 6px;
 }
@@ -6490,8 +6552,12 @@ textarea,
 }
 
 /* Scroll position is a 2px rail, never a tint: grey for a project on
-   screen, the accent for the project at the top of the list. Only the
-   selection tints, so the two never read as two selections. Each item's
+   screen, the accent for the project the operator last chose while it is on
+   screen: a name clicked here, then the selected project; else the project
+   at the top of the list (`projectIndexLocation`). Only the selection tints,
+   and the accent rail never sits on another project while the selected
+   project is on screen unless the operator clicked that one here, so the
+   two never read as two selections. Each item's
    rail runs its full height, so the on-screen run joins into one solid bar,
    as in PwrGit's repo index. An inset rail broke it into dashes, one per
    project, which read as unrelated marks. */
@@ -7642,7 +7708,6 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   .settings-field__help,
   .settings-row__error,
   .settings-mcp-local__field,
-  .settings-mcp-paste__status,
   .settings-mcp-create label,
   .settings-mcp-edit label,
   .table-viewer-modal__empty,
@@ -10118,6 +10183,12 @@ button.stack-display__thread,
   font-weight: 700;
 }
 
+/* The question is the thread's only open item, so no count chip shows, and it
+   arrived since the operator last looked. */
+.thread-row__chip--question.is-unread {
+  border-color: var(--accent-bright);
+}
+
 /* A thread that just woke from Snooze (`seenAt < snoozedUntil`). */
 .thread-row__chip--woke {
   border: 1px solid var(--accent-border);
@@ -11283,7 +11354,30 @@ button.stack-display__thread,
    the facts most worth reading whole. */
 .sidebar-thread-card {
   width: 312px;
-  padding-bottom: 8px;
+  padding: 0;
+}
+
+/* Scroll inside the card rather than on `.sidebar-thread-card` itself:
+   `.tooltip-hover-bridge` is a child positioned outside the card's border box,
+   so `overflow` on the outer card would clip the bridge. Subtract the 2px outer
+   border from `--viewport-tooltip-bounds-height` so the card's border box stays
+   below the macOS traffic-light gutter and above the bottom viewport margin. */
+.sidebar-thread-card__scroll {
+  box-sizing: border-box;
+  max-height: calc(var(--viewport-tooltip-bounds-height, calc(100vh - 24px)) - 2px);
+  padding: 12px 14px 8px;
+  border-radius: 7px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.sidebar-thread-card__scroll:focus {
+  outline: none;
+}
+
+.sidebar-thread-card__scroll:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .thread-info-card__eyebrow {
@@ -11333,12 +11427,60 @@ button.stack-display__thread,
   color: var(--text-muted);
 }
 
+/* A messaging platform with no mark: its first letters, as the row chip draws it. */
+.thread-info-card__platform {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
 .thread-info-card__fact--target {
   cursor: pointer;
 }
 
 .thread-info-card__fact--target:hover {
   background: var(--accent-soft);
+}
+
+/* The row the pointed-at sidebar chip answers for: the card says which of
+   its facts is about the chip under the pointer. One glow on arrival (the
+   odd/even pair replays it on the next), then a steady mark. */
+.thread-info-card__fact--pointed {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* Muted text on the accent-soft wash of a marked or hovered row read 4.36:1
+   in the light theme, under WCAG AA's 4.5:1: lift it a step. The unread
+   count keeps its accent. */
+.thread-info-card__fact--pointed .thread-info-card__aside,
+.thread-info-card__fact--pointed > .thread-info-card__fact-meta:not(.thread-info-card__fact-meta--unread),
+.thread-info-card__fact--target:hover .thread-info-card__aside,
+.thread-info-card__fact--target:hover > .thread-info-card__fact-meta:not(.thread-info-card__fact-meta--unread) {
+  color: var(--text-secondary);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .thread-info-card__fact--pointed-odd {
+    animation: thread-info-card-point-odd 600ms ease-out;
+  }
+
+  .thread-info-card__fact--pointed-even {
+    animation: thread-info-card-point-even 600ms ease-out;
+  }
+}
+
+@keyframes thread-info-card-point-odd {
+  from {
+    box-shadow: inset 2px 0 0 var(--accent), 0 0 0 3px var(--accent-soft), 0 0 0 1px var(--accent);
+  }
+}
+
+@keyframes thread-info-card-point-even {
+  from {
+    box-shadow: inset 2px 0 0 var(--accent), 0 0 0 3px var(--accent-soft), 0 0 0 1px var(--accent);
+  }
 }
 
 /* The branch row copies its name; the glyph says so on hover or focus. */
@@ -11358,6 +11500,22 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
+/* Base drift is a sentence, not an identifier: it wraps rather than hide
+   a fork parent or a long base name behind an ellipsis. */
+.thread-info-card__fact-value--wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* A to-do's title is prose: two lines before it ends in an ellipsis. */
+.thread-info-card__fact-value--clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .thread-info-card__fact-value--mono {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -11371,6 +11529,11 @@ button.stack-display__thread,
   font-family: var(--font-mono);
   font-size: 11px;
   white-space: nowrap;
+}
+
+/* A to-do or wait on the row arrived since the operator last looked. */
+.thread-info-card__fact-meta--unread {
+  color: var(--accent-bright);
 }
 
 .thread-info-card__add {
@@ -15018,14 +15181,6 @@ button.stack-display__thread,
   -webkit-app-region: drag;
 }
 
-/* The connectivity notice and the thread surface are vertical regions of the
-   same pane. Without this explicit column, `.app-main`'s default flex row
-   turns the notice into a second full-height pane and squeezes the retained
-   stale thread off to the right. */
-.app-main--federation-disconnected {
-  flex-direction: column;
-}
-
 .app-shell__settings-layer {
   display: flex;
   position: absolute;
@@ -15541,7 +15696,9 @@ button.stack-display__thread,
 
 .codex-config-warning-banner {
   position: fixed;
-  z-index: 82;
+  /* App-level warnings must stay visible over full-window surfaces such as
+     Settings and Automations (120), matching `.app-toast-stack` (140). */
+  z-index: 140;
   top: 16px;
   right: 16px;
   display: grid;
@@ -15559,6 +15716,10 @@ button.stack-display__thread,
   box-shadow: var(--shadow-popover);
   animation: app-update-banner-enter 160ms ease-out;
   -webkit-app-region: no-drag;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .codex-config-warning-banner {
+  top: calc(var(--win-titlebar-h) + 16px);
 }
 
 .codex-config-warning-banner__content {
@@ -17427,6 +17588,206 @@ button.stack-display__thread,
   scrollbar-gutter: stable;
 }
 
+/* The list's own `display: flex` would beat the `hidden` attribute, and
+   the section list would share the lane with the search results. */
+.settings-nav__sections[hidden] {
+  display: none;
+}
+
+/* Settings search — the field pinned under Exit Settings. Typing swaps the
+   section list for `.settings-search-results` in the same lane, so the lane
+   is the results' fixed box: the field never moves as the list grows or
+   shrinks (see the search-popover fixed-box rule). Borders and focus follow
+   `.settings-input`; the text is the nav's sans, not the input's mono. */
+.settings-search {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  margin: 2px 0 6px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--border-default, var(--border-subtle));
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+
+.settings-search:has(.settings-search__input:focus-visible) {
+  border-color: var(--accent-border);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.settings-search__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.settings-search__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-search__input::placeholder {
+  color: var(--text-muted);
+}
+
+/* The Find chord, as the jump palette shows Esc. Hidden from assistive
+   tech: the field's `aria-keyshortcuts` says it. */
+.settings-search__chord {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+/* 24px: a WCAG 2.5.8 target beside the text it clears. */
+.settings-search__clear {
+  display: inline-flex;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  appearance: none;
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.settings-search__clear:hover {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.settings-search__clear:focus-visible {
+  color: var(--text-primary);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* Same lane geometry as `.settings-nav__sections`: it takes that list's
+   place, so its rows sit where the section rows sat. */
+.settings-search-results {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  margin-inline: -8px;
+  padding-inline: 8px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.settings-search-results__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Two lines a result: the setting, then where it lives. The active result
+   takes the nav's active-row paint, since the arrows and the pointer both
+   move it. */
+.settings-search-results__option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+
+.settings-search-results__option.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+/* The result open in the pane now, so a second look finds its place. */
+.settings-search-results__option.is-opened {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.settings-search-results__label {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+/* Matched words in weight, not colour: tangerine text fails contrast on the
+   light theme's active row. */
+.settings-search-results__match {
+  background: none;
+  color: inherit;
+  font-weight: 700;
+}
+
+.settings-search-results__path {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-search-results__option.is-active .settings-search-results__path {
+  color: var(--text-secondary);
+}
+
+.settings-search-results__separator {
+  color: var(--text-muted);
+}
+
+/* Why a setting is not on screen yet. Words, not a colour. */
+.settings-search-results__reason {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.settings-search-results__empty,
+.settings-search-results__more {
+  margin: 4px 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.settings-search-results__status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* Section row: caret gutter + label button. Every row reserves the
    24px gutter (caret button or spacer) so section labels align whether
    or not the section expands into a sublist. The gutter is 24px rather
@@ -17494,13 +17855,22 @@ button.stack-display__thread,
   justify-content: flex-start;
   appearance: none;
   cursor: pointer;
-  padding: 5px 8px;
+  /* 4px, not 5px: Settings lists 22 sections, about twice what the
+     other PwrSuite apps list, so it runs one notch denser (26px rows
+     on a 28px pitch). The floor is the caret, not taste: it is a 24px
+     target flush against this button and takes the row's height, so a row
+     under 24px fails WCAG 2.5.8 (`a11y.spec.ts`,
+     `renderer-layout/settings-nav.spec.ts`). 3px lands on exactly 24px,
+     with no room left for a font whose line box runs a pixel short.
+     Weight 500 is a real Geist face; the faces are static (fonts.css), so
+     the old 650 drew in 700 and every row read as a heading. */
+  padding: 4px 8px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 500;
   text-align: left;
 }
 
@@ -17570,6 +17940,13 @@ button.stack-display__thread,
   overflow: hidden;
 }
 
+/* The open sublist's 2px off its row (see `.settings-nav__item`). A margin
+   inside the clip, which is its own formatting context, so it stays in the
+   clip and collapses to nothing with it. */
+.settings-nav__sublist-clip > :first-child {
+  margin-top: 2px;
+}
+
 /* Indent = the row's 24px caret gutter + the label button's 4px left
    padding, so the sublist's left rule lands under the section label's
    first character. The explicit width is load-bearing and must track the
@@ -17590,7 +17967,9 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 600;
+  /* One face with its parent row's: heavier than the row it hangs from,
+     a child reads as the more important of the two. */
+  font-weight: 500;
   text-align: left;
 }
 
@@ -17709,6 +18088,17 @@ button.stack-display__thread,
   margin-top: 4px;
 }
 
+/* One section: its row, plus its sublist when it has one. The lane gap runs
+   between these, not between a row and its own sublist: a collapsed sublist
+   is zero height, but as a lane item of its own it still took a 2px gap, so
+   every row with a caret sat 2px further from the next row than a plain row
+   did. An open sublist's 2px off its row lives inside the clip
+   (`.settings-nav__sublist-clip > :first-child`), so it collapses with it. */
+.settings-nav__item {
+  display: flex;
+  flex-direction: column;
+}
+
 .settings-content {
   min-height: 0;
   overflow: auto;
@@ -17721,6 +18111,14 @@ button.stack-display__thread,
      the layout is gone — the panels need breathing room from the
      window edges and from the nav's right border. */
   padding: 20px 24px 24px;
+}
+
+/* One reading column, centred, rather than rows stretched across a wide
+   window: a switch 1,100px from the label it sets is hard to pair with it.
+   880px leaves the label-column rows a 600px control column. */
+.settings-content > * {
+  max-width: 880px;
+  margin-inline: auto;
 }
 
 /* ==============================================}
@@ -18329,6 +18727,7 @@ button.stack-display__thread,
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel);
+  scroll-margin-top: 20px;
 }
 
 .settings-panel--collapsible {
@@ -18939,7 +19338,8 @@ button.stack-display__thread,
 }
 
 /* Field row — 220px label column, label + sub-line stack on left,
-   control + help stack on right. */
+   control + help stack on right. For controls that fill their column
+   (inputs, selects, paths); compact controls use `--trailing` below. */
 .settings-field {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
@@ -19007,7 +19407,6 @@ button.stack-display__thread,
 
 .settings-field__sub {
   display: block;
-  max-width: 28ch;
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 400;
@@ -19032,6 +19431,12 @@ button.stack-display__thread,
   min-width: 0;
 }
 
+/* A lone button keeps its own width. The column's default `stretch` drew
+   it as a bar across the whole control column. */
+.settings-field__control > :is(.button, .settings-button) {
+  align-self: flex-start;
+}
+
 .settings-field__help {
   display: block;
   margin-top: 2px;
@@ -19039,6 +19444,56 @@ button.stack-display__thread,
   font-size: 11.5px;
   font-weight: 400;
   line-height: 1.45;
+}
+
+/* Trailing row: a compact control (switch, segmented group) pinned to the
+   row's end, with the label and description filling the row in front of it.
+   Flex rather than grid so a control too wide to sit beside 18rem of label
+   wraps under it with no breakpoint, tracking the card's width rather than
+   the window's; a lone wrapped item starts at the left, under the label.
+   The description keeps a reading measure instead of the label column's
+   220px strip. Help, actions and errors take their own line underneath. */
+.settings-field.settings-field--trailing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+}
+
+.settings-field--trailing > .settings-field__label {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.settings-field--trailing .settings-field__sub,
+.settings-field--trailing > .settings-field__details {
+  max-width: 70ch;
+}
+
+.settings-field--trailing > .settings-field__control {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* The indicator lands before a trailing control, so the control keeps its
+   place at the row's end while a write is out. */
+.settings-field--trailing .settings-control-row {
+  flex-direction: row-reverse;
+}
+
+.settings-field--trailing > .settings-field__details {
+  display: flex;
+  flex: 1 0 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.settings-field--trailing > .settings-field__details > .settings-field__help {
+  margin-top: 0;
 }
 
 /* Settings -> Federation -> Capabilities -> Incoming files folder.
@@ -21400,22 +21855,27 @@ button.stack-display__thread,
   opacity: 0.55;
 }
 
-/* Switch — track + thumb + word, replaces native checkbox. */
+/* Switch — a bare track and thumb, no box around it. The button is the
+   track plus a 2px band above and below, so the hit target is 24px tall
+   (WCAG 2.2 target size) while the track draws at 20px. A hand-rolled
+   switch that still prints a word beside its track (the status popovers)
+   gets it at the gap. */
 .settings-switch {
   display: inline-flex;
+  flex: 0 0 auto;
   /* Opt out of `.settings-field__control`'s default `align-items: stretch`
-     (column flex) so the pill stays its natural width instead of spanning
-     the control column edge-to-edge — matches `.settings-segmented`. */
+     (column flex) so the switch stays its natural width — matches
+     `.settings-segmented`. */
   align-self: flex-start;
   align-items: center;
   gap: 8px;
-  height: 28px;
-  padding: 0 10px 0 6px;
+  min-height: 24px;
+  padding: 0;
   appearance: none;
   cursor: pointer;
-  border: 1px solid var(--border-subtle);
+  border: 0;
   border-radius: 8px;
-  background: var(--bg-panel);
+  background: transparent;
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 500;
@@ -21423,15 +21883,13 @@ button.stack-display__thread,
   -webkit-app-region: no-drag;
 }
 
-/* A neutral lift, per UI-THEME's "hover is a neutral wash": a bordered
-   control raises its border to `--border-strong`, and accent stays with
-   focus. This was grouped with `:focus-visible` until #4261 inserted the
-   enterprise host-list divider between the two selectors, which left the
-   switch's hover painting the divider's `--border-subtle` top border, the
-   colour it already had. A switch that cannot be pressed does not answer
-   the pointer, and a focused one keeps its focus border. */
-.settings-switch:hover:not(:disabled):not(.is-locked):not(:focus-visible) {
-  border-color: var(--border-strong);
+/* A neutral lift, per UI-THEME's "hover is a neutral wash": the off track's
+   edge steps up from muted to secondary text. An on track keeps its accent
+   edge; without `:not(.is-on)` this rule's higher specificity would ring the
+   accent fill in grey. A switch that cannot be pressed does not answer the
+   pointer. */
+.settings-switch:hover:not(:disabled):not(.is-locked):not(.is-on) .settings-switch__track {
+  border-color: var(--text-secondary);
 }
 
 .settings-enterprise-host-list .settings-field {
@@ -21462,12 +21920,8 @@ button.stack-display__thread,
 }
 
 .settings-switch:focus-visible {
-  border-color: var(--accent-border);
-}
-
-.settings-switch:focus-visible {
   outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 
 .settings-switch:disabled {
@@ -21484,20 +21938,23 @@ button.stack-display__thread,
 .settings-switch__track {
   position: relative;
   flex: 0 0 auto;
-  width: 26px;
-  height: 14px;
-  border: 1px solid var(--border-strong);
+  box-sizing: border-box;
+  width: 36px;
+  height: 20px;
+  /* The off track's edge is what marks the control's extent (WCAG 1.4.11),
+     so it is muted text, not a hairline. */
+  border: 1.5px solid var(--text-muted);
   border-radius: 999px;
-  background: var(--bg-panel-elevated);
+  background: var(--bg-input);
   transition: background 160ms ease, border-color 160ms ease;
 }
 
 .settings-switch__thumb {
   position: absolute;
-  top: 1px;
-  left: 1px;
-  width: 10px;
-  height: 10px;
+  top: 1.5px;
+  left: 1.5px;
+  width: 14px;
+  height: 14px;
   border-radius: 999px;
   background: var(--text-secondary);
   transition: left 160ms ease, background 160ms ease;
@@ -21507,14 +21964,24 @@ button.stack-display__thread,
   color: var(--accent-bright);
 }
 
+/* The edge is `--accent`, not the fill: a theme whose fill is a bright button
+   colour (Catppuccin Latte's) would otherwise leave the on track at 2.6:1
+   against the panel. */
 .settings-switch.is-on .settings-switch__track {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
+  border-color: var(--accent);
+  background: var(--accent-fill);
 }
 
 .settings-switch.is-on .settings-switch__thumb {
-  left: 13px;
-  background: var(--accent);
+  left: 17.5px;
+  background: var(--accent-on);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-switch__track,
+  .settings-switch__thumb {
+    transition: none;
+  }
 }
 
 .settings-secret {
@@ -23093,6 +23560,7 @@ button.stack-display__thread,
 
 .settings-mcp-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -23127,6 +23595,302 @@ button.stack-display__thread,
  * this is dashed and sits on the card's own background because it does not
  * yet.
  */
+.settings-mcp-row__address {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.settings-mcp-row__another {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* Add MCP server card (Settings → Plugins → MCP Gateway): the inline front door
+   at the top of the Installed list. One smart Server field, a quiet probe line,
+   and a sticky footer whose primary always says what happens next. */
+.settings-mcp-add {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 14px 16px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-add:focus-within {
+  border-color: var(--border-strong);
+}
+
+.settings-mcp-add--collapsed {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+}
+
+.settings-mcp-add__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.settings-mcp-add__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.settings-mcp-add__field {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: start;
+  gap: 4px 12px;
+}
+
+.settings-mcp-add__label {
+  padding-top: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.settings-mcp-add__control {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.settings-mcp-add__source {
+  width: 100%;
+  height: auto;
+  min-height: 34px;
+  padding: 7px 10px;
+  resize: none;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.settings-mcp-add__source--multi {
+  min-height: 96px;
+  max-height: 240px;
+  overflow: auto;
+  resize: vertical;
+}
+
+.settings-mcp-add__hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* One quiet line under the Server field: what the probe found. */
+.settings-mcp-add__status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 18px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__status--ok { color: var(--success-text); }
+.settings-mcp-add__status--warn { color: var(--status-warning-text); }
+.settings-mcp-add__status--err { color: var(--danger-text); }
+.settings-mcp-add__status--busy { color: var(--text-muted); }
+
+.settings-mcp-add__status-text {
+  min-width: 0;
+}
+
+.settings-mcp-add__tag {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.settings-mcp-add__status-action {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.settings-mcp-add__status-action:hover {
+  text-decoration-color: currentColor;
+}
+
+/* Same URL already connected: allowed, so neutral, not a warning. */
+.settings-mcp-add__note {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-strong);
+  border-radius: 0 6px 6px 0;
+  background: var(--bg-panel-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings-mcp-add__note strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-mcp-add__note-sub {
+  display: block;
+  color: var(--text-muted);
+}
+
+.settings-mcp-add__field-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
+}
+
+.settings-mcp-add__sections {
+  display: grid;
+  gap: 8px;
+}
+
+/* Sticky so the forward action never scrolls away. */
+.settings-mcp-add__foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  margin: 0 -16px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-add__foot-note {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__foot-status {
+  flex: 1 1 260px;
+  min-width: 0;
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__foot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.settings-mcp-add__primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 112px;
+  justify-content: center;
+}
+
+.settings-mcp-add__primary[aria-busy="true"] {
+  cursor: progress;
+}
+
+.settings-mcp-add__batch {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-mcp-add__batch-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.settings-mcp-add__batch-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-mcp-add__batch-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings-mcp-add__batch-detail {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-mcp-add__batch-note {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__batch-note strong {
+  color: var(--text-primary);
+}
+
+.settings-mcp-add__batch-note--err {
+  color: var(--danger-text);
+}
+
 .settings-mcp-create {
   display: flex;
   flex-direction: column;
@@ -23187,6 +23951,7 @@ button.stack-display__thread,
 }
 
 .settings-mcp-row {
+  min-width: 0;
   padding: 8px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -23223,11 +23988,13 @@ button.stack-display__thread,
  * left unbounded it ran the full width of the pane and the row read as a
  * paragraph rather than a status.
  */
+/* What the row says about itself (offered, parked, needs a sign-in): the
+   line an operator reads, so secondary rather than muted. */
 .settings-mcp-row__state {
-  max-width: 64ch;
+  max-width: 72ch;
   margin: 4px 0 0;
-  color: var(--text-muted);
-  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-size: 12px;
   line-height: 1.45;
 }
 
@@ -23279,7 +24046,7 @@ button.stack-display__thread,
 }
 
 /*
- * Settings → Plugins, local command (stdio) servers. A label column beside
+ * Settings → Plugins & MCPs, local command (stdio) servers. A label column beside
  * each control, the way the design review lays the form out; the add form's
  * `label` rule is overridden because these fields carry a hint under the name.
  */
@@ -23517,7 +24284,7 @@ button.stack-display__thread,
 }
 
 /*
- * Settings → Plugins, GitHub. Account and server are two-way choices drawn
+ * Settings → Plugins & MCPs, GitHub. Account and server are two-way choices drawn
  * as cards, each carrying its own status line; toolsets are toggle chips.
  * Both are buttons, with the indicator box the local command form's Secret
  * toggle uses, so no native radio or checkbox is drawn.
@@ -23696,6 +24463,198 @@ button.stack-display__thread,
   font-weight: 600;
 }
 
+.settings-mcp-row--add {
+  border-style: dashed;
+  background: transparent;
+}
+
+.settings-mcp-icon--add {
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.settings-mcp-row__meta code {
+  color: var(--text-secondary);
+}
+
+.settings-github-choice__title code {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.settings-github-choice__detail .settings-github__deploy {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-github-host {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-github-host .settings-input {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.settings-github-host .settings-input[aria-invalid="true"] {
+  border-color: var(--danger-text);
+}
+
+.settings-github-host__line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.settings-github-host__line > svg {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin-top: 1px;
+}
+
+.settings-github-host__line > span {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.settings-github-host__line b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-github-host__line code {
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-panel);
+  font-size: 11px;
+}
+
+.settings-github-host__line.is-ok > svg {
+  color: var(--status-ok);
+}
+
+.settings-github-host__line.is-warn {
+  color: var(--status-warning-text);
+}
+
+.settings-github-host__line.is-err {
+  color: var(--danger-text);
+}
+
+.settings-github-host__line.is-warn > svg,
+.settings-github-host__line.is-warn .settings-secret__mark,
+.settings-github-host__line.is-err > svg,
+.settings-github-host__line.is-err .settings-secret__mark {
+  color: inherit;
+}
+
+.settings-github-host__line.is-warn b,
+.settings-github-host__line.is-err b {
+  color: inherit;
+}
+
+.settings-github-host__line .button {
+  margin-left: 4px;
+}
+
+.settings-github-host__line > span > .button {
+  margin: -3px 0 0 8px;
+  vertical-align: baseline;
+}
+
+.settings-github .settings-github-choice--fixed {
+  grid-template-columns: minmax(0, 1fr) auto;
+  border-color: var(--accent-border);
+  background: var(--bg-row-active);
+  cursor: default;
+}
+
+.settings-github-choice--fixed .settings-github-choice__title {
+  color: var(--accent-bright);
+}
+
+.settings-github-choice--fixed .settings-github-choice__detail {
+  grid-column: 1 / -1;
+}
+
+.settings-github__why {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 7px 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-github__why b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-github__fix {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-github__fix .settings-copyvalue {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.settings-github-fixedhost {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+}
+
+.settings-github-fixedhost > code {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.settings-github__ext {
+  margin-left: 4px;
+  font-size: 11px;
+}
+
+.settings-github__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.settings-github__lede-action {
+  margin-left: 4px;
+  vertical-align: baseline;
+}
+
 /* Doubled class: the base dialog rule is declared later in this file. */
 .settings-confirm-dialog.settings-confirm-dialog--local-command {
   width: min(680px, calc(100vw - 48px));
@@ -23712,59 +24671,140 @@ button.stack-display__thread,
 }
 
 /*
- * The two per-connection switches, each named for the question it answers.
+ * A connection's policy, in its drawer: one setting per row, its name and a
+ * line saying what it changes on the left, its control on the right edge.
  *
- * They sat in a narrow column beside the actions with a one-word label, which
- * was room for one switch. Two there read as a pair of the same thing. Here
- * each gets its name and a line saying what it changes, and they share one
- * edge on every row because every row starts them at the same indent.
+ * It used to sit open on every row, switch first, in 280px columns, which
+ * made eight servers eight screens tall and left the right of each row empty.
+ * The DOM keeps the switch first (each row has one control, so focus order
+ * is unchanged); the grid draws it at the end.
  */
 .settings-mcp-row__policy {
   display: flex;
-  flex-wrap: wrap;
-  gap: 10px 28px;
-  margin: 8px 0 2px 26px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
+  flex: 1 1 100%;
+  flex-direction: column;
+  min-width: 0;
+  margin-bottom: 4px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .settings-mcp-row__policy-item {
-  display: flex;
-  flex: 0 1 280px;
-  align-items: flex-start;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 24px;
   min-width: 0;
+  padding: 10px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-mcp-row__policy-item:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+
+.settings-mcp-row__policy-item > .settings-switch {
+  order: 2;
+  align-self: center;
 }
 
 .settings-mcp-row__policy-text {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 
 .settings-mcp-row__policy-label {
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
 }
 
+/* Secondary, not muted: this line is what the setting does, the one thing
+   in the row worth reading. */
 .settings-mcp-row__policy-hint {
-  color: var(--text-muted);
-  font-size: 11px;
-  line-height: 1.4;
+  max-width: 72ch;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
-/* Tool approval is a field, not a switch: its label sits above the chip and
-   its line under it, and it takes a row of its own so the two switches above
-   keep their pairing. */
+/* Tool approval and Boat limits are fields, not switches: the label sits
+   above the control and the line under it, across the drawer. */
 .settings-mcp-row__policy-item--choice {
-  flex-basis: 100%;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .settings-mcp-row__policy-item--choice .settings-mcp-row__policy-text {
   align-items: flex-start;
   gap: 5px;
+}
+
+/* A working row's sign-in, Disconnect, Edit and Remove, at the foot of its
+   drawer rather than on every row. */
+.settings-mcp-row__manage {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* A managed row's header wraps: the name keeps room to be read and clicked,
+   and its chips, actions and Offer move to a line of their own, still at the
+   row's end, when they do not fit beside it. Without the wrap a row with a
+   lapsed sign-in squeezed its name to 0px at a 960px window. */
+.settings-mcp-row--managed .settings-mcp-row__main {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.settings-mcp-row--managed .settings-mcp-row__toggle {
+  flex: 1 1 240px;
+}
+
+/* In a narrow header the tool count yields before the name: both ellipsize,
+   and flex shrinks them by width, so the long name lost most. */
+.settings-mcp-row--managed .settings-mcp-row__meta {
+  flex-shrink: 1000;
+}
+
+.settings-mcp-row__controls {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+.settings-mcp-row__controls > .settings-mcp-row__actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* Offer, the policy switch flipped most, stays on the row itself. */
+.settings-mcp-row__offer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  margin-left: 6px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.settings-mcp-row__offer-label {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .settings-mcp-row__remove {
@@ -23859,8 +24899,11 @@ button.stack-display__thread,
 }
 
 .settings-mcp-row__meta {
+  min-width: 0;
+  overflow: hidden;
   color: var(--text-muted);
   font-size: 11.5px;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -23982,82 +25025,7 @@ button.stack-display__thread,
   margin-left: 0;
 }
 
-/* Quick paste zone inside the custom MCP server form */
-.settings-mcp-paste {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--bg-panel);
-}
-
-.settings-mcp-paste__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.settings-mcp-paste__label {
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.settings-mcp-paste__formats {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-}
-
-.settings-mcp-paste__clear {
-  margin-left: auto;
-  min-height: 24px;
-  padding: 2px 8px;
-  font-size: 11px;
-}
-
-.settings-mcp-paste__row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.settings-mcp-paste__input {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 54px;
-  max-height: 160px;
-  padding: 8px 10px;
-  resize: vertical;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.settings-mcp-paste__parse {
-  flex: 0 0 auto;
-  min-height: 30px;
-  padding: 5px 12px;
-  font-size: 12px;
-}
-
-.settings-mcp-paste__status {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.settings-mcp-paste__status-text {
-  color: var(--success-text);
-  font-weight: 500;
-}
-
+/* Messages and checkboxes shared by the CLI import view and the Add server card's batch list */
 .settings-mcp-paste__error {
   margin: 0;
   color: var(--danger-text);
@@ -24073,86 +25041,11 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
-.settings-mcp-paste__multi {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.settings-mcp-paste__multi-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.settings-mcp-paste__multi-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel-elevated);
-}
-
 .settings-mcp-paste__checkbox {
   flex: 0 0 auto;
   width: 15px;
   height: 15px;
   accent-color: var(--accent);
-}
-
-.settings-mcp-paste__multi-main {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.settings-mcp-paste__multi-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-primary);
-  font-size: 12px;
-}
-
-.settings-mcp-paste__multi-detail {
-  overflow: hidden;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.settings-mcp-paste__multi-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.settings-mcp-paste__multi-count {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
-.settings-mcp-paste__batch-result {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.settings-mcp-paste__batch-ok {
-  margin: 0;
-  color: var(--success-text);
-  font-size: 11.5px;
 }
 
 /* Read-only Agent CLI import view inside the Plugin Store dialog */
@@ -24962,6 +25855,51 @@ button.stack-display__thread,
 .settings-mcp-row--revealed {
   border-color: var(--accent-border);
   box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* A field, switch row or card a Settings search result opened: the
+   connection row's reveal outline, held for REVEAL_HIGHLIGHT_MS
+   (settings-reveal.tsx), then faded. An outline, never a fill: a tinted
+   row is the large orange panel the style guide rules out. A field spans
+   its card, so its outline is inset, where the card cannot clip it. */
+.settings-field,
+.settings-mcp-row__policy-item {
+  transition: box-shadow 600ms ease;
+}
+
+.settings-field[data-search-revealed] {
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px var(--accent-border), inset 0 0 0 3px var(--accent-soft);
+}
+
+.settings-mcp-row__policy-item[data-search-revealed] {
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px var(--accent-border), 0 0 0 3px var(--accent-soft);
+}
+
+/* A revealed row whose control is disabled takes focus itself. */
+.settings-field:focus,
+.settings-mcp-row__policy-item:focus {
+  outline: none;
+}
+
+.settings-field:focus-visible,
+.settings-mcp-row__policy-item:focus-visible {
+  border-radius: 6px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.settings-panel[data-search-revealed] {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-field,
+  .settings-mcp-row__policy-item {
+    transition: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -26302,7 +27240,9 @@ button.stack-display__thread,
 
 .settings-confirm-modal {
   position: fixed;
-  z-index: 120;
+  /* Clear full-window Settings/Automations (120) when portalled to body while
+     staying below the strip titlebar (130), notices (140), and Select (150). */
+  z-index: 125;
   inset: 0;
   display: flex;
   align-items: center;
@@ -26310,6 +27250,10 @@ button.stack-display__thread,
   padding: 24px;
   background: var(--scrim-strong);
   isolation: isolate;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .settings-confirm-modal {
+  top: var(--win-titlebar-h);
 }
 
 .settings-confirm-dialog {
@@ -26845,6 +27789,196 @@ button.stack-display__thread,
   gap: 6px;
 }
 
+.outpost-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-family: var(--font-sans);
+}
+
+.outpost-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-overlay-soft);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.outpost-badge svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.outpost-badge--contained {
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.outpost-badge--contained svg {
+  color: var(--success-text);
+}
+
+.outpost-badge--caution {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.host-policy {
+  container-type: inline-size;
+  align-self: stretch;
+  margin: 2px 0;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--border-strong);
+  font-family: var(--font-sans);
+}
+
+.host-policy__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  line-height: 16px;
+  text-transform: uppercase;
+}
+
+.host-policy__source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.settings-aboutkv .host-policy__rows,
+.host-policy__rows {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 6px 0 0;
+  padding: 0;
+}
+
+.settings-aboutkv .host-policy__rows dt,
+.host-policy__rows dt {
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 18px;
+  text-transform: none;
+}
+
+.settings-aboutkv .host-policy__rows dd,
+.host-policy__rows dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.host-policy__note {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 16px;
+}
+
+.host-policy__token {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.host-policy__token svg {
+  flex: none;
+}
+
+.host-policy__token[data-on="true"] svg {
+  color: var(--success-text);
+}
+
+.host-policy__token[data-on="false"],
+.host-policy__token[data-on="na"] {
+  color: var(--text-muted);
+}
+
+.host-policy__token[data-tone="caution"] {
+  color: var(--accent-bright);
+}
+
+.host-policy__token[data-tone="caution"] svg {
+  color: var(--accent-bright);
+}
+
+.host-policy__fallback {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+@container (max-width: 300px) {
+  .settings-aboutkv .host-policy__rows,
+  .host-policy__rows {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .settings-aboutkv .host-policy__rows dd,
+  .host-policy__rows dd {
+    margin-bottom: 6px;
+  }
+}
+
+.host-policy__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+
+.federation-peers {
+  container-type: inline-size;
+}
+
+@container (max-width: 620px) {
+  .federation-peers .settings-aboutkv {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .federation-peer-help {
   margin: 0;
   padding: 14px 18px 0;
@@ -26853,17 +27987,93 @@ button.stack-display__thread,
   line-height: 1.5;
 }
 
-/* Celestial identity icon picker: 16px preview + select, in both the
-   Configuration card (local instance) and each peer row. */
-.federation-celestial-picker {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-secondary);
+/* A peer's primary actions share one row and wrap rather than stacking. */
+.federation-peer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.federation-celestial-picker svg {
+/* A peer's advertised remote actions: a closed disclosure at the end of the
+   peer, so opening it never moves the peer's access or actions. */
+.federation-peer-capabilities {
+  align-self: stretch;
+  min-width: 0;
+}
+
+.federation-peer-capabilities__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  /* 24px for WCAG 2.2 target-size. */
+  min-height: 24px;
+  margin-left: -4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-secondary);
+  /* The `dd` around it is mono; the control is not. */
+  font: 600 12px var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.federation-peer-capabilities__toggle:hover {
+  color: var(--text-primary);
+}
+
+.federation-peer-capabilities__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.federation-peer-capabilities__chevron {
   flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+
+.federation-peer-capabilities__toggle[aria-expanded="true"] .federation-peer-capabilities__chevron {
+  transform: rotate(45deg);
+}
+
+.federation-peer-capabilities__count {
+  color: var(--text-muted);
+  font: 400 11px var(--font-mono);
+}
+
+.federation-peer-capabilities__list {
+  display: grid;
+  /* Two columns fit a peer card in the two-column grid. */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 170px), 1fr));
+  gap: 4px 16px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-secondary);
+  font: 400 12px/1.4 var(--font-sans);
+}
+
+.federation-peer-capabilities__list[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .federation-peer-capabilities__chevron {
+    transition: none;
+  }
+}
+
+/* Celestial icon Select, in the Configuration card and each peer row. Five
+   short names need no more than this, however wide the column. */
+.federation-celestial-picker {
+  width: 200px;
+  max-width: 100%;
 }
 
 /* Short name row: value, who chose it, and the rename controls, in both
@@ -30550,29 +31760,383 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
-.federation-tailscale-actions {
-  display: flex;
-  align-items: flex-start;
-  flex-direction: column;
+/* Tailscale Federation setup: device notices sit above field rows inside
+   the same 18px inset the field rows use. */
+.tailscale-setup__notices {
+  display: grid;
   gap: 10px;
+  padding: 14px 18px 0;
+}
+.tailscale-setup__notices:empty {
+  display: none;
 }
 
-.federation-tailscale-actions label {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+/* One notice per blocker. Tone lives on the edge and the title, never as a
+   tinted panel fill (warm tints read beige in the light theme). */
+.tailscale-setup__notice {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
   color: var(--text-secondary);
   font-size: 12px;
-  line-height: 1.4;
+  line-height: 1.6;
+}
+.tailscale-setup__notice p {
+  margin: 0;
+}
+.tailscale-setup__notice--warn {
+  border-left-color: var(--status-warning);
+}
+.tailscale-setup__notice--err {
+  border-left-color: var(--danger-text);
+}
+.tailscale-setup__notice--ok {
+  border-left-color: var(--success-text);
+}
+.tailscale-setup__notice-title {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.tailscale-setup__notice--warn .tailscale-setup__notice-kind {
+  color: var(--status-warning-text);
+}
+.tailscale-setup__notice--err .tailscale-setup__notice-kind {
+  color: var(--danger-text);
+}
+.tailscale-setup__notice-kind {
+  margin-right: 8px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.tailscale-setup__steps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+}
+.tailscale-setup__notice .settings-button-row,
+.tailscale-route .settings-button-row {
+  padding: 2px 0 0;
 }
 
-/* The Funnel acknowledgement stays a checkbox: it reads as part of the
-   sentence, not as a setting. Tint it like the thread-management toggles. */
-.federation-tailscale-actions label input[type="checkbox"] {
-  width: 14px;
-  height: 14px;
+/* A command the operator runs in a terminal: mono, selectable, one Copy. */
+.tailscale-setup__command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 6px 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+.tailscale-setup__command code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  user-select: all;
+}
+
+/* This device: one status line with a shape-coded mark, then muted facts. */
+.tailscale-device {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.tailscale-device__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.tailscale-device__facts {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+/* State mark: filled = on, hollow = off, hollow amber = needs you. Shape
+   carries the state as well as color. */
+.tailscale-mark {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--text-muted);
+  border-radius: 999px;
+}
+.tailscale-mark--ok {
+  border-color: var(--success-text);
+  background: var(--success-text);
+}
+.tailscale-mark--warn {
+  border-color: var(--status-warning);
+}
+.tailscale-mark--err {
+  border-color: var(--danger-text);
+}
+
+/* A route row's control column. */
+.tailscale-route {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.tailscale-route__state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.tailscale-route__state .settings-card__chip {
+  font-size: 10px;
+}
+.tailscale-route__urls {
+  display: grid;
+  gap: 6px;
   margin: 0;
-  accent-color: var(--accent);
+  padding: 0;
+  list-style: none;
+}
+.tailscale-route__url {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tailscale-route__url code {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.tailscale-route__url--preview code {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+.tailscale-route__url-kind {
+  flex: 0 0 64px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.tailscale-route__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__verify {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__verify strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.pairing-task {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.pairing-task .settings-button-row {
+  padding: 0;
+}
+.pairing-task__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__meta strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+/* Compact Copy button beside a URL or command. */
+.tailscale-copy {
+  flex: 0 0 auto;
+  min-width: 64px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+/* Prerequisites, shown only while one fails. Word first, then the fix. */
+.tailscale-route__checks {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+.tailscale-route__checks li {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 10px;
+  color: var(--text-secondary);
+}
+.tailscale-route__checks .is-pass > span:first-child {
+  color: var(--success-text);
+}
+.tailscale-route__checks .is-fail > span:first-child {
+  color: var(--status-warning-text);
+}
+.tailscale-route__checks li > span:first-child {
+  font: 600 10px var(--font-mono);
+  letter-spacing: 0.08em;
+}
+
+/* Text-weight link button (opens a fixed Tailscale page from main). */
+.tailscale-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-bright);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.tailscale-link:hover {
+  color: var(--accent);
+}
+.tailscale-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* The Funnel disclosure: a quiet full-width row, closed unless Funnel is on. */
+.tailscale-setup__disclosure {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 18px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: none;
+  color: var(--text-secondary);
+  font: 600 12.5px var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+.tailscale-setup__disclosure:hover {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+.tailscale-setup__disclosure:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.tailscale-setup__chevron {
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+.tailscale-setup__disclosure[aria-expanded="true"] .tailscale-setup__chevron {
+  transform: rotate(45deg);
+}
+.tailscale-setup__disclosure-meta {
+  margin-left: auto;
+  color: var(--text-muted);
+  font: 400 11px var(--font-mono);
+}
+@media (prefers-reduced-motion: reduce) {
+  .tailscale-setup__chevron {
+    transition: none;
+  }
+}
+
+/* Inline confirmation (Make public, Remove). Same shape as a notice. */
+.tailscale-route__confirm {
+  margin-top: 2px;
+}
+
+/* Diagnostics: sanitized fields only, never raw CLI output. */
+.tailscale-setup__diag {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 0;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.tailscale-setup__diag dt {
+  color: var(--text-muted);
+}
+.tailscale-setup__diag dd {
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* Client mode: the gateway endpoints, each tagged with its network. */
+.tailscale-endpoints {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tailscale-endpoints li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.tailscale-endpoints code {
+  min-width: 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.tailscale-endpoints .settings-source {
+  align-self: center;
+}
+
+@media (max-width: 720px) {
+  .tailscale-setup-panel .settings-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tailscale-route__url-kind {
+    flex-basis: 48px;
+  }
 }
 
 .federation-security-note {
@@ -31716,18 +33280,19 @@ button.stack-display__thread,
   max-width: min(26ch, 28%);
 }
 
-/* Window-level notice for a remote federation window whose peer is
-   unreachable: the composer disables and remote polling suspends, so
-   the banner is the one place that says why. Warning tones (not danger)
-   — the runtime is auto-reconnecting and the state is expected to heal.
-   The card is neutral and the dot carries the warning: an amber fill
-   read as a beige box in the cool themes. */
-.federation-disconnected-banner {
+/* In-body remote peer offline notice for views without a composer
+   (`.thread-empty-state`, `.thread-search__body`, or workspace-recovery
+   cards). Never mounted above `.thread-header`, so the window title bar and
+   header popovers never shift when a peer drops or Federation is toggled.
+   The card is neutral and the dot carries the warning: an amber fill read as
+   a beige box in the cool themes. */
+.thread-peer-offline-notice {
   display: flex;
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
-  margin: 10px 16px 0;
+  max-width: min(72vw, 760px);
+  margin: 12px 22px 0;
   padding: 8px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -31737,7 +33302,7 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
-.federation-disconnected-banner__dot {
+.thread-peer-offline-notice__dot {
   display: inline-block;
   flex: 0 0 auto;
   width: 8px;
@@ -36028,6 +37593,11 @@ a.transcript-message__messaging-origin:focus-visible {
 /* Rewind shares the copy control's chrome and draws HistoryIcon in place of
    the copy mask. */
 .transcript-rewind-button::before {
+  content: none;
+}
+
+/* Save as prompt does the same with BookmarkIcon. */
+.transcript-save-prompt-button::before {
   content: none;
 }
 
@@ -46986,6 +48556,43 @@ div.composer-error-row__toggle {
   overflow-wrap: anywhere;
 }
 
+/* A branch or path tooltip (`data-tooltip-format="identifier"`,
+   lib/identifier-tooltip-text.tsx). Mono glyphs share one advance, so
+   `layoutIdentifierTooltip` decides each line in columns
+   (IDENTIFIER_TOOLTIP_COLUMNS, 56ch, about 386px at this size, inside the
+   box's 420px cap) and every line is its own block. The browser only wraps a
+   line again when the window leaves the box narrower than that. The label is
+   the whole value for a screen reader; the lines are aria-hidden. */
+.identifier-tooltip {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.identifier-tooltip__values {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.identifier-tooltip__value,
+.identifier-tooltip__line {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.identifier-tooltip__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
 /* Messaging appears inside full-window Settings/Automations surfaces whose
    overlay layer is 120. Its portal tooltip escapes that DOM subtree, so give
    this one title-bar tooltip an explicit layer above the overlay and Windows
@@ -53601,6 +55208,13 @@ button.details-row {
   color: var(--danger-text);
 }
 
+/* Remote peer unreachable or local Federation stopped: neutral card with a
+   warning label so it explains why sending is disabled without flashing a
+   danger fill or moving the title bar above the thread. */
+.composer__queued--unavailable.composer__queued--warning .composer__queued-label {
+  color: var(--status-warning-text);
+}
+
 /* A paused row is in the band but out of line. A dashed edge marks it rather
    than a new color: the band already spends danger on held rows and the
    accent on scheduled ones. */
@@ -58642,6 +60256,7 @@ button.composer__subthread-source-parent:hover {
    option geometry so a machine reads the same here as in "New chat on". */
 .thread-handoff-dialog__machines {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   padding: 4px;
   border: 1px solid var(--border-subtle);
@@ -58653,6 +60268,7 @@ button.composer__subthread-source-parent:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   min-height: 32px;
   padding: 0 10px;
   border: 0;
@@ -58691,11 +60307,176 @@ button.composer__subthread-source-parent:hover {
   flex: 0 0 auto;
 }
 
-/* Move Work to Another Machine: the handoff dialog's frame, a thread table. */
+/*
+ * Move Work to Another Machine: the handoff dialog's frame, a thread table.
+ * The title and the actions stay put; only the body between them scrolls,
+ * and the thread list takes whatever height the body has left. Only when
+ * even the body's peek cannot fit (a small window at high zoom) does the
+ * dialog itself scroll, so the actions can always be reached.
+ */
 .evacuate-dialog {
+  display: flex;
+  flex-direction: column;
   width: min(760px, calc(100vw - 32px));
-  max-height: min(720px, calc(100vh - 64px));
+  max-height: min(720px, calc(100vh - 48px));
+  padding: 0;
+  overflow-x: hidden;
   overflow-y: auto;
+}
+
+.evacuate-dialog__header {
+  flex: 0 0 auto;
+  padding: 16px 16px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* Names, paths and errors can be one unbroken word; break them anywhere
+   rather than widen the dialog. */
+.evacuate-dialog h2,
+.evacuate-dialog p {
+  overflow-wrap: anywhere;
+}
+
+/* A title naming a long machine stops at two lines; its tooltip has it all. */
+.evacuate-dialog__header h2 {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.evacuate-dialog__header > p:first-of-type,
+.evacuate-dialog__header > .evacuate-dialog__bar {
+  margin-top: 6px;
+}
+
+.evacuate-dialog__header > .evacuate-dialog__bar + .evacuate-dialog__aggregate {
+  margin-top: 8px;
+}
+
+.evacuate-dialog__body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  /* Its content never runs shorter: the thread table keeps its head and a
+     two-row peek. */
+  min-height: 96px;
+  padding: 12px 16px;
+  overflow-y: auto;
+}
+
+.evacuate-dialog__body > .workspace-handoff-dialog__field {
+  margin-top: 0;
+}
+
+/* An auto track would grow to an untruncated machine or agent name. */
+.evacuate-dialog .workspace-handoff-dialog__field {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.evacuate-dialog__machines {
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.evacuate-dialog__options {
+  display: grid;
+  gap: 4px;
+}
+
+.evacuate-dialog__options-toggle {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.evacuate-dialog__options-label {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.evacuate-dialog__options-summary {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.evacuate-dialog__options-body {
+  display: grid;
+  gap: 12px;
+  padding: 4px 0 0 18px;
+}
+
+.evacuate-dialog__options-body > .workspace-handoff-dialog__field {
+  margin-top: 0;
+}
+
+.evacuate-dialog__options-body > p.workspace-handoff-dialog__note {
+  margin: 0;
+}
+
+.evacuate-dialog__footer {
+  display: grid;
+  flex: 0 0 auto;
+  /* An auto track would grow to the Move button's untruncated label. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* A long error scrolls in place rather than push the buttons away. */
+.evacuate-dialog__footer > p {
+  max-height: 4.5em;
+  margin: 0;
+  overflow-y: auto;
+}
+
+.evacuate-dialog__footer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.evacuate-dialog__footer-row > .evacuate-dialog__quit {
+  align-self: center;
+}
+
+.evacuate-dialog__footer .workspace-handoff-dialog__actions {
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 0;
+  margin-left: auto;
+}
+
+.evacuate-dialog__footer .workspace-handoff-dialog__actions > .button {
+  flex: 0 0 auto;
+}
+
+/* Cancel and Move share a line; Move's label truncates to fit it. */
+.evacuate-dialog__footer-row .workspace-handoff-dialog__actions {
+  flex-wrap: nowrap;
+}
+
+.evacuate-dialog__footer > p.evacuate-dialog__hint {
+  padding: 0;
+}
+
+/* The machine name in "Move 3 Threads to …" truncates; Cancel never does. */
+.evacuate-dialog__footer .workspace-handoff-dialog__actions > .evacuate-dialog__primary,
+.evacuate-dialog__open {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .evacuate-dialog__continue,
@@ -58732,12 +60513,17 @@ button.composer__subthread-source-parent:hover {
 }
 
 .evacuate-dialog__table {
+  container-type: inline-size;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
 }
 
 .evacuate-dialog__table-head {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 10px;
   padding: 6px 10px;
@@ -58752,26 +60538,100 @@ button.composer__subthread-source-parent:hover {
 
 .evacuate-dialog__rows,
 .evacuate-dialog__run-list {
-  max-height: 280px;
   margin: 0;
   padding: 0;
   overflow-y: auto;
   list-style: none;
 }
 
+/* However the head wraps, the list keeps a two-row peek. */
+.evacuate-dialog__rows {
+  flex: 1 1 auto;
+  min-height: 64px;
+}
+
+/* The run view has no body wrapper: its list is the part that scrolls. */
+.evacuate-dialog__run-list {
+  flex: 1 1 auto;
+  min-height: 32px;
+  padding: 4px 6px;
+}
+
+/*
+ * A row's title takes the room its metadata leaves, and never less than
+ * 40%; past that the metadata truncates, each piece with its full text in
+ * a tooltip. Nothing in a row may widen the list.
+ */
 .evacuate-dialog__row,
 .evacuate-dialog__run-row {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) auto auto auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 2px 10px;
   min-height: 32px;
   padding: 2px 10px;
   font-size: 13px;
 }
 
-.evacuate-dialog__run-row {
-  grid-template-columns: minmax(0, 1fr) auto auto;
+.evacuate-dialog__row > .evacuate-dialog__check {
+  flex: 0 0 auto;
+}
+
+.evacuate-dialog__row > .evacuate-dialog__title,
+.evacuate-dialog__run-row > .evacuate-dialog__title {
+  flex: 1 1 0;
+  min-width: 40%;
+}
+
+.evacuate-dialog__meta {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  /* 60% less the checkbox and two gaps, so it stays on the title's line. */
+  max-width: calc(60% - 44px);
+}
+
+.evacuate-dialog__meta > *,
+.evacuate-dialog__project-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.evacuate-dialog__meta > .evacuate-dialog__state {
+  flex: 0 0 auto;
+}
+
+.evacuate-dialog__meta > .evacuate-dialog__project,
+.evacuate-dialog__meta > .evacuate-dialog__agent {
+  flex: 0 1 auto;
+}
+
+.evacuate-dialog__run-row > .evacuate-dialog__status {
+  flex: 0 0 auto;
+}
+
+.evacuate-dialog__run-row > .evacuate-dialog__open {
+  max-width: 30%;
+}
+
+/* A long agent id truncates early, but always keeps a few letters. */
+.evacuate-dialog__meta > .evacuate-dialog__agent {
+  min-width: 3ch;
+  max-width: 14ch;
+}
+
+/* In a narrow list the metadata takes its own line under the title. */
+@container (max-width: 520px) {
+  .evacuate-dialog__row > .evacuate-dialog__meta {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    row-gap: 2px;
+    max-width: calc(100% - 34px);
+    margin-left: 34px;
+  }
 }
 
 .evacuate-dialog__row + .evacuate-dialog__row,
@@ -58849,13 +60709,13 @@ button.composer__subthread-source-parent:hover {
   color: var(--accent-bright);
 }
 
-.evacuate-dialog__reason {
-  grid-column: 3 / -1;
-}
-
 .evacuate-dialog__project {
   display: inline-flex;
   gap: 6px;
+}
+
+.evacuate-dialog__project > .evacuate-dialog__link {
+  flex: 0 0 auto;
 }
 
 .evacuate-dialog__link {
@@ -58869,7 +60729,9 @@ button.composer__subthread-source-parent:hover {
 }
 
 .evacuate-dialog__path {
-  grid-column: 2 / -1;
+  flex: 1 0 100%;
+  margin-left: 34px;
+  max-width: calc(100% - 34px);
 }
 
 .evacuate-dialog__run-row--failed .evacuate-dialog__status {
@@ -58881,9 +60743,11 @@ button.composer__subthread-source-parent:hover {
 }
 
 .evacuate-dialog__error {
-  grid-column: 1 / -1;
+  flex: 1 0 100%;
+  min-width: 0;
   color: var(--text-secondary);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .evacuate-dialog__open {
@@ -58910,10 +60774,12 @@ button.composer__subthread-source-parent:hover {
   background: transparent;
   font: inherit;
   font-size: 13px;
+  text-align: left;
   cursor: pointer;
 }
 
 .evacuate-dialog__quit .evacuate-dialog__check-mark {
+  flex: 0 0 auto;
   margin: 0;
 }
 
@@ -59496,7 +61362,9 @@ button.composer__subthread-source-parent:hover {
 
 .full-access-warning-modal {
   position: fixed;
-  z-index: 110;
+  /* Clear full-window Settings/Automations (120) and handoff dialogs (100)
+     while staying below the strip titlebar (130), notices (140), and Select (150). */
+  z-index: 125;
   inset: 0;
   display: flex;
   align-items: center;
@@ -59504,6 +61372,10 @@ button.composer__subthread-source-parent:hover {
   padding: 24px;
   background: var(--scrim-strong);
   isolation: isolate;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .full-access-warning-modal {
+  top: var(--win-titlebar-h);
 }
 
 .full-access-warning-dialog {
@@ -63512,10 +65384,25 @@ select.composer__review-input {
     overflow: auto;
   }
 
-  .app-shell {
+  /* Only stack the shell vertically when the sidebar is actually shown.
+     Focused / secondary windows with `data-sidebar-hidden="true"` have no
+     sidebar to stack above `<main>`, so keeping the full-height flex shell
+     prevents `.thread-view__primary` from collapsing to intrinsic content
+     height and clipping the pinned `.context-rail` tabs. */
+  .app-shell:not([data-sidebar-hidden="true"]) {
     height: auto;
     overflow: visible;
     grid-template-columns: 1fr;
+    /* Sidebar is stacked vertically rather than beside `<main>`, so reclaim
+       its horizontal footprint for `--context-rail-effective`. */
+    --sidebar-reserve: 0px;
+  }
+
+  /* Match the specificity of the win32/linux titlebar `.app-shell` rule
+     (`height: calc(100dvh - var(--win-titlebar-h))`) so narrow stacked shells
+     also switch to `height: auto` on Windows and Linux. */
+  :root:is([data-platform="win32"], [data-platform="linux"]) .app-shell:not([data-sidebar-hidden="true"]) {
+    height: auto;
   }
 
   .sidebar {
@@ -63525,7 +65412,7 @@ select.composer__review-input {
     border-bottom: 1px solid var(--border-subtle);
   }
 
-  .app-main {
+  .app-shell:not([data-sidebar-hidden="true"]) > .app-main {
     display: block;
     overflow: visible;
     padding: 20px 16px 24px;
@@ -63533,8 +65420,12 @@ select.composer__review-input {
 
   .app-shell__settings-layer {
     position: fixed;
-    overflow: auto;
-    padding: 20px 16px 24px;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  :root:is([data-platform="win32"], [data-platform="linux"]) .app-shell__settings-layer {
+    top: var(--win-titlebar-h);
   }
 
   .thread-header__title {
@@ -63927,7 +65818,12 @@ select.composer__review-input {
 .get-started-overlay {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  /* Replay Get Started can open while Settings or Automations (120) is active;
+     stay above those full-window layers and below the strip titlebar (130),
+     notices (140), and Select popovers (150). Keep `inset: 0` on every
+     platform so the `.get-started` card stays centered in the viewport while
+     `.app-titlebar` (130) remains unobstructed above the scrim. */
+  z-index: 125;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -64423,11 +66319,15 @@ select.composer__review-input {
 .onboarding-wizard-overlay {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 125;
   display: flex;
   align-items: center;
   justify-content: center;
   -webkit-app-region: no-drag;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .onboarding-wizard-overlay {
+  top: var(--win-titlebar-h);
 }
 /* Focused as a whole on open, ahead of its first control (Close
    onboarding). Its ring would outline the entire window. */

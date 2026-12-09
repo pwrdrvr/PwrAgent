@@ -134,7 +134,11 @@ tool results and exclude title generation.
 
 The job uploads `model-request-results-attempt-N` for the default case,
 `model-request-mcp-results-attempt-N` for the large catalog and tool-use cases,
-and `model-request-five-turn-results-attempt-N` for the eight-route table.
+`model-request-five-turn-results-attempt-N` for the eight-route table, and
+`federation-hydration-results-attempt-N` for the federated transcript hydration
+budgets (`apps/desktop/src/main/__tests__/federation-transcript-hydration-budget.test.ts`,
+measuring decoded and gzip wire sizes across every supported ACP provider,
+Codex, and Claude for initial reads and revisits).
 Completed MCP cases and budget violations remain visible when another case
 fails. The trusted publisher on `main` updates one numeric report per PR,
 including stacked PRs. Runs without a GitHub PR association must identify the

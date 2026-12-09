@@ -180,6 +180,8 @@ describe("createOwnerFactoryAutopilot", () => {
     const runtime = createOwnerFactoryAutopilot({
       store,
       leaseHeld: () => leaseHeld,
+      // A repository the operator runs alone: every open PR is a Factory item.
+      readLocalPolicy: () => ({ prImport: "all" }),
       resolveProjectDir: async () => "/example/aster",
       policyReader: {
         readDefaultBranchPolicy: async () => ({
@@ -399,6 +401,7 @@ describe("createOwnerFactoryAutopilot", () => {
     const runtime = createOwnerFactoryAutopilot({
       store,
       leaseHeld: () => true,
+      readLocalPolicy: () => ({ prImport: "all" }),
       resolveProjectDir: async () => "/example/aster",
       policyReader: {
         readDefaultBranchPolicy: async () => ({
@@ -458,6 +461,7 @@ describe("createOwnerFactoryAutopilot", () => {
     const runtime = createOwnerFactoryAutopilot({
       store,
       leaseHeld: () => true,
+      readLocalPolicy: () => ({ prImport: "all" }),
       resolveProjectDir: async () => "/example/aster",
       policyReader: {
         readDefaultBranchPolicy: async () => ({

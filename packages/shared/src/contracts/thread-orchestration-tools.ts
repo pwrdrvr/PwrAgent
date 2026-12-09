@@ -13,7 +13,9 @@ import type { ThreadWorktreeRegistration } from "./navigation";
 import type {
   CodexEnvironmentStartupFailure,
   CreatedThreadEnvironmentReport,
+  ReviewAfterAction,
   ReviewRunMode,
+  StartReviewRequest,
   ThreadAutoPinFailure,
 } from "./agent";
 import type { MessagingChannelKind, MessagingConversationKind } from "./messaging";
@@ -199,15 +201,78 @@ export type SteerThreadToolArgs = ThreadTurnControlToolTargetArgs & {
   prompt: string;
 };
 
-export type StartReviewToolArgs = {
-  runMode?: ReviewRunMode;
-  target: AppServerReviewTarget;
-  /**
-   * Optional linked workspace to review when the invoking thread has more than
-   * one directory. Omit it to use the thread's primary runtime workspace.
-   */
-  cwd?: string;
-};
+export const START_REVIEW_RUN_MODES = [
+  "codex-sub-agent",
+  "pwragent-sub-agent",
+  "claude-code-review",
+] as const satisfies readonly ReviewRunMode[];
+
+export const START_REVIEW_AFTER_ACTIONS = [
+  "auto-fix",
+  "wait",
+] as const satisfies readonly ReviewAfterAction[];
+
+export type StartReviewRequestAgentToolFieldPolicy =
+  | "tool_arg"
+  | "context_owned"
+  | "server_fixed";
+
+/**
+ * Exhaustive classification of every field on `StartReviewRequest` across the
+ * `start_review` agent-tool boundary. Adding a field to `StartReviewRequest`
+ * fails typecheck until it is explicitly exposed as a `tool_arg` or kept
+ * `context_owned` / `server_fixed`.
+ */
+export const START_REVIEW_REQUEST_AGENT_TOOL_POLICY = {
+  backend: "context_owned",
+  threadId: "context_owned",
+  federationTarget: "context_owned",
+  messagingSource: "context_owned",
+  delivery: "server_fixed",
+  target: "tool_arg",
+  runMode: "tool_arg",
+  afterReview: "tool_arg",
+  cwd: "tool_arg",
+  reviewBackend: "tool_arg",
+  model: "tool_arg",
+  reasoningEffort: "tool_arg",
+  serviceTier: "tool_arg",
+  fastMode: "tool_arg",
+} as const satisfies Record<keyof StartReviewRequest, StartReviewRequestAgentToolFieldPolicy>;
+
+export type StartReviewToolArgKey = {
+  [K in keyof typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY]:
+    (typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY)[K] extends "tool_arg" ? K : never;
+}[keyof typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY];
+
+export const START_REVIEW_TOOL_ARG_KEYS = (
+  Object.entries(START_REVIEW_REQUEST_AGENT_TOOL_POLICY) as Array<
+    [keyof StartReviewRequest, StartReviewRequestAgentToolFieldPolicy]
+  >
+)
+  .filter(([, policy]) => policy === "tool_arg")
+  .map(([key]) => key) as readonly StartReviewToolArgKey[];
+
+/**
+ * Exhaustive classification of every `AppServerReviewTarget["type"]` variant
+ * supported by `start_review`.
+ */
+export const START_REVIEW_TARGET_AGENT_TOOL_POLICY = {
+  uncommittedChanges: "supported",
+  baseBranch: "supported",
+  pullRequest: "supported",
+  pullRequests: "supported",
+  commit: "supported",
+  custom: "supported",
+  branch: "supported",
+  path: "supported",
+} as const satisfies Record<AppServerReviewTarget["type"], "supported">;
+
+export const START_REVIEW_TARGET_TYPES = Object.keys(
+  START_REVIEW_TARGET_AGENT_TOOL_POLICY,
+) as readonly AppServerReviewTarget["type"][];
+
+export type StartReviewToolArgs = Pick<StartReviewRequest, StartReviewToolArgKey>;
 
 export type MoveThreadWorkspaceToolArgs = {
   /**
@@ -563,6 +628,13 @@ export type StartReviewToolResult = {
   pendingReviewId: string;
   status: "scheduled";
   target: AppServerReviewTarget;
+  runMode?: ReviewRunMode;
+  afterReview?: ReviewAfterAction;
+  reviewBackend?: AppServerBackendKind;
+  model?: string;
+  reasoningEffort?: string;
+  serviceTier?: string;
+  fastMode?: boolean;
   cwd?: string;
   invokingTurnId: string;
   createdAt: number;

@@ -1,6 +1,10 @@
 import { flushRendererAgentEvents } from "../renderer-agent-event-delivery";
 import { disposeFederationServicesIpc, registerFederationServicesIpc } from "./federation-services";
-import { BrowserWindow, ipcMain } from "electron";
+import { BrowserWindow, ipcMain, shell } from "electron";
+import { hostname } from "node:os";
+import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
+import { REMOTE_PROJECT_METHODS } from "../../federation/federation-backend-bridge";
+import { parseRemoteProjectRequest } from "../../federation/remote-project-input";
 import { disposeCloudflareSetupIpc, registerCloudflareSetupIpc } from "./federation-cloudflare";
 import {
   disposeComposerFilePushIpc,
@@ -11,6 +15,11 @@ import {
   registerThreadHandoffIpc,
 } from "./federation-thread-handoff";
 import { disposeThreadEvacuationIpc, registerThreadEvacuationIpc } from "./federation-thread-evacuation";
+import {
+  disposeFederationPairingIpc,
+  invalidateFederationRouteChecks,
+  registerFederationPairingIpc,
+} from "./federation-pairing";
 import type {
   ReadFederationActivityRequest,
   ConfigureFederationTailscaleRequest,
@@ -20,12 +29,16 @@ import type {
   GenerateFederationInviteResponse,
   ImportFederationInviteRequest,
   ImportFederationInviteResponse,
+  OpenFederationTailscaleLinkRequest,
+  OpenFederationTailscaleLinkResponse,
   OpenFederationWindowRequest,
   OpenFederationWindowResponse,
   ResetFederationEnrollmentRequest,
   ResetFederationEnrollmentResponse,
   ReadFederationHealthRequest,
   ReadFederationHealthResponse,
+  ReadOutpostHostPolicyRequest,
+  ReadOutpostHostPolicyResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -53,6 +66,7 @@ import {
   isFederationEventClass,
   isFederationInstanceId,
   isFederationPinDisposition,
+  isFederationTailscaleLinkTarget,
 } from "@pwragent/shared/contracts/federation";
 import {
   FEDERATION_READ_ACTIVITY_CHANNEL,
@@ -62,6 +76,8 @@ import {
   FEDERATION_OPEN_ACTIVITY_CHANNEL,
   FEDERATION_ACTIVITY_TOPMOST_CHANNEL,
   FEDERATION_GET_HEALTH_CHANNEL,
+  FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
+  FEDERATION_REMOTE_PROJECT_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
   FEDERATION_GENERATE_INVITE_CHANNEL,
@@ -76,6 +92,7 @@ import {
   FEDERATION_SET_EVENT_SUBSCRIPTIONS_CHANNEL,
   FEDERATION_WATCH_DIRECTORY_SET_CHANNEL,
   FEDERATION_TAILSCALE_CONFIGURE_CHANNEL,
+  FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL,
   FEDERATION_TAILSCALE_STATUS_CHANNEL,
 } from "../../../shared/ipc";
 import {
@@ -84,10 +101,16 @@ import {
 } from "../federation-activity-window";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import {
+  buildFederationAdvertisedEndpoints,
+  collectFederationInterfaceAddresses,
   federationTailscaleAdvertisementFromStatus,
   type FederationTailscaleAdvertisement,
 } from "../../federation/federation-advertised-endpoints";
-import { getFederationTailscaleService } from "../../federation/federation-tailscale";
+import {
+  FEDERATION_TAILSCALE_LINK_URLS,
+  getFederationTailscaleService,
+} from "../../federation/federation-tailscale";
+import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import { createFederationWindow } from "../federation/federation-window";
 
 const rendererSubscriptionCleanupIds = new Set<number>();
@@ -119,6 +142,7 @@ export function registerFederationIpcHandlers(): void {
   registerComposerFilePushIpc();
   registerThreadHandoffIpc();
   registerThreadEvacuationIpc();
+  registerFederationPairingIpc();
   for (const channel of [
     FEDERATION_READ_ACTIVITY_CHANNEL,
     FEDERATION_RESET_ACTIVITY_CHANNEL,
@@ -126,9 +150,19 @@ export function registerFederationIpcHandlers(): void {
     FEDERATION_SET_ENABLED_CHANNEL,
     FEDERATION_OPEN_ACTIVITY_CHANNEL,
     FEDERATION_ACTIVITY_TOPMOST_CHANNEL,
+    FEDERATION_REMOTE_PROJECT_CHANNEL,
   ]) {
     ipcMain.removeHandler(channel);
   }
+  const remoteProject: InvokeRemoteProject = async (instanceId, request) => {
+    if (!isFederationInstanceId(instanceId) || !request || !Object.hasOwn(REMOTE_PROJECT_METHODS, request.action)) {
+      throw new Error("Invalid remote project request.");
+    }
+    return await getDesktopFederationRuntime().remoteProject(
+      { scope: "remote", instanceId }, parseRemoteProjectRequest(request.action, request),
+    );
+  };
+  ipcMain.handle(FEDERATION_REMOTE_PROJECT_CHANNEL, (_event, instanceId, request) => remoteProject(instanceId, request));
   ipcMain.handle(FEDERATION_READ_ACTIVITY_CHANNEL, (_event, request?: ReadFederationActivityRequest) =>
     getDesktopFederationRuntime().activity({
       includeHistory: request?.includeHistory !== false,
@@ -165,6 +199,7 @@ export function registerFederationIpcHandlers(): void {
   });
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_DIAGNOSTICS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);
@@ -174,6 +209,7 @@ export function registerFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_RESET_ENROLLMENT_CHANNEL);
   ipcMain.removeHandler(FEDERATION_TAILSCALE_STATUS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_TAILSCALE_CONFIGURE_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_CELESTIAL_ICON_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_SHORT_NAME_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_EVENT_SUBSCRIPTIONS_CHANNEL);
@@ -276,17 +312,45 @@ export function registerFederationIpcHandlers(): void {
     async (
       _event,
       _request?: ReadFederationTailscaleStatusRequest,
-    ): Promise<ReadFederationTailscaleStatusResponse> => ({
-      status: await getFederationTailscaleService().readStatus(),
-    }),
+    ): Promise<ReadFederationTailscaleStatusResponse> => {
+      const status = await getFederationTailscaleService().readStatus();
+      const advertisedEndpointsPreview = await readAdvertisedEndpointsPreview(status);
+      return {
+        status,
+        ...(advertisedEndpointsPreview ? { advertisedEndpointsPreview } : {}),
+      };
+    },
   );
   ipcMain.handle(
     FEDERATION_TAILSCALE_CONFIGURE_CHANNEL,
     async (
       _event,
       request: ConfigureFederationTailscaleRequest,
-    ): Promise<ConfigureFederationTailscaleResponse> =>
-      await getFederationTailscaleService().configure(request),
+    ): Promise<ConfigureFederationTailscaleResponse> => {
+      const result = await getFederationTailscaleService().configure(request);
+      invalidateFederationRouteChecks();
+      const advertisedEndpointsPreview = await readAdvertisedEndpointsPreview(
+        result.status,
+      );
+      return {
+        ...result,
+        ...(advertisedEndpointsPreview ? { advertisedEndpointsPreview } : {}),
+      };
+    },
+  );
+  ipcMain.handle(
+    FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL,
+    async (
+      _event,
+      request: OpenFederationTailscaleLinkRequest,
+    ): Promise<OpenFederationTailscaleLinkResponse> => {
+      if (!isFederationTailscaleLinkTarget(request?.target)) {
+        throw new Error("Invalid Tailscale link target.");
+      }
+      const url = FEDERATION_TAILSCALE_LINK_URLS[request.target];
+      await shell.openExternal(url);
+      return { opened: true };
+    },
   );
   ipcMain.handle(
     FEDERATION_GET_DIAGNOSTICS_CHANNEL,
@@ -354,6 +418,13 @@ export function registerFederationIpcHandlers(): void {
       return {
         health: await getDesktopFederationRuntime().health(),
       };
+    },
+  );
+  ipcMain.handle(
+    FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
+    async (_event, request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> => {
+      if (!isFederationInstanceId(request?.instanceId)) throw new Error("Invalid federation instance id");
+      return await getDesktopFederationRuntime().readRemoteOutpostHostPolicy(request.instanceId);
     },
   );
   ipcMain.handle(
@@ -500,6 +571,33 @@ async function readInviteTailscaleAdvertisement(): Promise<
   }
 }
 
+async function readAdvertisedEndpointsPreview(
+  status: ReadFederationTailscaleStatusResponse["status"],
+): Promise<string[] | undefined> {
+  try {
+    const config = getDesktopSettingsService().readFederationConfig();
+    if (config.mode !== "gateway" && config.mode !== "dual") {
+      return undefined;
+    }
+    const runtime = getDesktopFederationRuntime();
+    const listenHost = config.listenHost?.trim() || "127.0.0.1";
+    const listenPort = runtime.loopbackListenPort() ?? config.listenPort ?? 47830;
+    const publicUrl = config.publicUrl?.trim() ?? "";
+    const tailscale = federationTailscaleAdvertisementFromStatus(status);
+    return buildFederationAdvertisedEndpoints({
+      listenHost,
+      listenPort,
+      hostname: hostname(),
+      platform: process.platform,
+      interfaceAddresses: collectFederationInterfaceAddresses(),
+      ...(publicUrl ? { publicUrl } : {}),
+      ...(tailscale ? { tailscale } : {}),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * An absent or unrecognized disposition means "remember". Discarding an
  * operator's pinned threads is irreversible, so an out-of-date renderer or
@@ -512,6 +610,7 @@ function readPinDisposition(value: unknown): FederationPinDisposition {
 
 export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_READ_ACTIVITY_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_REMOTE_PROJECT_CHANNEL);
   ipcMain.removeHandler(FEDERATION_RESET_ACTIVITY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_TRAFFIC_CAPTURE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_ENABLED_CHANNEL);
@@ -519,6 +618,7 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_ACTIVITY_TOPMOST_CHANNEL);
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_DIAGNOSTICS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);
@@ -528,6 +628,7 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_RESET_ENROLLMENT_CHANNEL);
   ipcMain.removeHandler(FEDERATION_TAILSCALE_STATUS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_TAILSCALE_CONFIGURE_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_CELESTIAL_ICON_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_SHORT_NAME_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_EVENT_SUBSCRIPTIONS_CHANNEL);
@@ -538,5 +639,6 @@ export function disposeFederationIpcHandlers(): void {
   disposeComposerFilePushIpc();
   disposeThreadHandoffIpc();
   disposeThreadEvacuationIpc();
+  disposeFederationPairingIpc();
   rendererSubscriptionCleanupIds.clear();
 }

@@ -261,6 +261,7 @@ type RuntimeHarness = {
     id: FederationInstanceId;
     label?: string;
     role?: "gateway" | "client" | "dual";
+    permissionRole?: FederationPeerSummary["permissionRole"];
     status: string;
     capabilities?: FederationCapability[];
   }>;
@@ -621,6 +622,41 @@ describe("DesktopFederationRuntime", () => {
       expect(leave).toHaveBeenCalledTimes(2);
       await runtime.threadServiceAction(1, { ...watch, threadId: "different-thread" });
       expect(leave).toHaveBeenCalledTimes(3);
+    } finally { await runtime.stop(); }
+  });
+
+  it("cancels an in-flight watch superseded by a newer view without disturbing the newer view", async () => {
+    const runtime = new DesktopFederationRuntime();
+    (runtime as unknown as RuntimeHarness).localInstanceId = "service-owner";
+    const firstList = Promise.withResolvers<never[]>();
+    const secondService = {
+      backend: "codex" as const, threadId: "thread-2", serviceId: "svc-2", ownerInstanceId: "service-owner",
+      ownerSessionId: "session", address: "127.0.0.1" as const, port: 3001, name: "Second", description: "",
+      protocol: "http" as const, createdAt: 1, expiresAt: 2,
+    };
+    vi.spyOn(runtime, "threadServices").mockReturnValue({
+      list: async (thread: { threadId: string }) => thread.threadId === "thread-1" ? await firstList.promise : [secondService],
+      leaseHolders: () => [],
+    } as never);
+    vi.spyOn(runtime as unknown as { visiblePeers: () => unknown[] }, "visiblePeers").mockReturnValue([]);
+    vi.spyOn(runtime, "receiverPermissions").mockReturnValue({
+      remoteShells: false, portForwarding: true, filePush: false, filePull: false, filePullOutsideThreadDirectories: false,
+    });
+    const leave = vi.spyOn(runtime, "leaveThreadServices");
+    try {
+      const watch1 = runtime.threadServiceAction(1, { action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1" });
+      await runtime.threadServiceAction(1, { action: "leave", viewId: "view-1", backend: "codex", threadId: "thread-1" });
+      const watch2 = await runtime.threadServiceAction(1, { action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-2" });
+      expect(watch2.services).toEqual([secondService]);
+      const leaveCallsBeforeStale = leave.mock.calls.length;
+
+      firstList.resolve([]);
+      await expect(watch1).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+      expect(leave.mock.calls.length).toBe(leaveCallsBeforeStale);
+      await expect(runtime.threadServiceAction(1, { action: "list", viewId: "view-2", backend: "codex", threadId: "thread-2" }))
+        .resolves.toMatchObject({ services: [secondService] });
+      await expect(runtime.threadServiceAction(1, { action: "list", viewId: "view-1", backend: "codex", threadId: "thread-1" }))
+        .rejects.toThrow("Service viewer closed or changed thread.");
     } finally { await runtime.stop(); }
   });
 
@@ -1882,6 +1918,32 @@ describe("DesktopFederationRuntime", () => {
     expect(() => runtime.applyPeerDirectory(envelope("federation.peerDirectory", { peers: [old] })))
       .toThrow("Upgrade the PwrAgent gateway");
     expect(runtime.visiblePeers().map((peer) => peer.id)).toEqual(peers.map((peer) => peer.id));
+  });
+
+  it("publishes one complete health refresh when connected Outpost sessions or roles change in a gateway directory", () => {
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    runtime.localInstanceId = "client_one";
+    runtime.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
+    const snapshots: Array<Array<FederationPeerSummary["permissionRole"]>> = [];
+    runtime.setAgentEventPublisher(event => {
+      if (event.notification.method === "federation/health/changed") {
+        snapshots.push(runtime.visiblePeers().map(peer => peer.permissionRole));
+      }
+    });
+    const directory = (lastConnectedAt: number, permissionRole: "full" | "contained"): FederationProtocolEnvelope => ({
+      id: `directory-${lastConnectedAt}`, kind: "notification", method: "federation.peerDirectoryPage",
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "gateway_one", targetInstanceId: "client_one", createdAt: lastConnectedAt,
+      params: replacementPages(["outpost-one", "outpost-two"].map(id => ({ id, label: id, role: "client", status: "connected",
+        capabilities: ["outpost_host_policy_v1"], lastConnectedAt, permissionRole } satisfies FederationPeerSummary)))[0],
+    });
+    runtime.applyPeerDirectory(directory(100, "full"));
+    expect(snapshots).toEqual([]);
+    for (const [connectedAt, role] of [[200, "full"], [200, "contained"], [200, "full"]] as const) {
+      const count = snapshots.length;
+      runtime.applyPeerDirectory(directory(connectedAt, role));
+      runtime.applyPeerDirectory(directory(connectedAt, role));
+      expect(snapshots.slice(count)).toEqual([[role, role]]);
+    }
   });
 
   it("publishes peer status changes after installing the full directory", () => {

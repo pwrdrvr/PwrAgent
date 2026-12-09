@@ -10,6 +10,7 @@ import { OWNER_JOB_SCHEMA } from "./owner-job-schema";
 import { ensureAppUpdateNoticeSchema } from "./app-update-notice-store";
 import { RESEARCH_SCHEMA, ensureResearchProjections } from "./research-store";
 import { FACTORY_AUTOPILOT_SCHEMA } from "./factory-autopilot-store";
+import { FACTORY_WORKTREE_POOL_SCHEMA } from "./factory-worktree-pool-store";
 import { FACTORY_DELIVERY_LOOP_SCHEMA } from "./factory-delivery-loop-store";
 import { FACTORY_WORK_ITEM_DAG_SCHEMA } from "./factory-work-item-dag-store";
 import { removeUsageActivityIndex } from "./usage-activity-index";
@@ -3311,6 +3312,16 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         log_json TEXT,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS factory_thread_continuations (
+        thread_key TEXT PRIMARY KEY,
+        backend TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        loop_enabled INTEGER NOT NULL DEFAULT 0 CHECK (loop_enabled IN (0, 1)),
+        paused_until INTEGER,
+        wave_count INTEGER NOT NULL DEFAULT 0,
+        handled_prs_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
     if (!tableColumnExists(db, "factory_publications", "creation_state")) {
       db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'
@@ -3326,6 +3337,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(THREAD_REVIEW_SCHEMA);
     db.exec(FACTORY_AUTOPILOT_SCHEMA);
     db.exec(FACTORY_DELIVERY_LOOP_SCHEMA);
+    db.exec(FACTORY_WORKTREE_POOL_SCHEMA);
     db.exec(FACTORY_WORK_ITEM_DAG_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCOPE_INDEXES);

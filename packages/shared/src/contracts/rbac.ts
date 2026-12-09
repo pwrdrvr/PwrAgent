@@ -601,6 +601,10 @@ export function resolveEffectivePermissions(
 ): RbacResolution {
   const roleById = new Map<string, RbacRoleDefinition>();
   for (const role of input.roles) {
+    const existing = roleById.get(role.id);
+    if (existing?.builtIn && !role.builtIn) {
+      continue;
+    }
     roleById.set(role.id, role);
   }
 
@@ -670,7 +674,9 @@ const COMMAND_VERB_PERMISSIONS: Record<string, MessagingPermissionId> = {
 export function permissionForCommandVerb(
   verb: string,
 ): MessagingPermissionId | undefined {
-  return COMMAND_VERB_PERMISSIONS[verb];
+  return Object.hasOwn(COMMAND_VERB_PERMISSIONS, verb)
+    ? COMMAND_VERB_PERMISSIONS[verb]
+    : undefined;
 }
 
 /**
@@ -755,7 +761,9 @@ export function permissionForActionId(
   if (actionId.startsWith("todo:")) {
     return permissionForTodoActionId(actionId);
   }
-  return STATUS_ACTION_PERMISSIONS[actionId];
+  return Object.hasOwn(STATUS_ACTION_PERMISSIONS, actionId)
+    ? STATUS_ACTION_PERMISSIONS[actionId]
+    : undefined;
 }
 
 function permissionForTodoActionId(
@@ -826,6 +834,7 @@ export type MessagingDynamicToolCategory =
   | "app_management"
   | "thread_orchestration"
   | "messaging_context"
+  | "federation_placement"
   | "mcp_connections"
   | "star_map";
 
@@ -879,7 +888,7 @@ export function permissionForDynamicTool(
       if (tool === "apply_thread_maintenance") {
         return "thread.control.archive";
       }
-      if (tool === "mutate_thread") {
+      if (tool === "mutate_thread" || tool === "mutate_threads") {
         // Handled per-field by permissionsForThreadMutation (args-aware).
         return undefined;
       }
@@ -901,6 +910,8 @@ export function permissionForDynamicTool(
     case "thread_orchestration":
       if (tool === "register_thread_worktree") return "thread.control.archive";
       return "tools.thread_orchestration";
+    case "federation_placement":
+      return tool === "create_instance_thread" ? "thread.new" : "tools.thread_inspection";
     case "automation_inspection":
     case "app_management":
     case "mcp_connections":
@@ -936,9 +947,11 @@ export function permissionForDynamicTool(
  * `THREAD_MUTATION_FIELD_PERMISSIONS` map below fails to compile until you gate
  * it, closing the "new field ships ungated" hazard.
  *
- * The omitted fields SELECT the thread rather than change it, so they carry no
- * per-field permission of their own:
- *   - `backend` / `threadId` / `dryRun` — plain envelope.
+ * The omitted fields SELECT the thread or control execution rather than change
+ * thread state, so they carry no per-field permission of their own:
+ *   - `backend` / `threadId` / `dryRun` / `waitForCleanup` — plain envelope /
+ *     execution control (`waitForCleanup` is only accepted with `archive: true`,
+ *     which already requires `thread.control.archive`).
  *   - `instanceId` / `includeRemote` — federation targeting. `includeRemote`
  *     defaults to TRUE, so a messaging-originated `mutate_thread` already
  *     resolves across connected peers unless the caller opts out. Which
@@ -950,8 +963,23 @@ export function permissionForDynamicTool(
  */
 export type ThreadMutationFields = Omit<
   MutateThreadToolArgs,
-  "backend" | "threadId" | "dryRun" | "instanceId" | "includeRemote"
+  "backend" | "threadId" | "dryRun" | "waitForCleanup" | "instanceId" | "includeRemote"
 >;
+
+/**
+ * Compile-time exhaustiveness guard: every mutable field accepted by
+ * `mutate_threads` must exist in `ThreadMutationFields` so RBAC per-field
+ * permission checks can never silently miss a newly added bulk mutation field.
+ */
+type BulkThreadMutationFields = Omit<
+  import("./thread-tools").MutateThreadsToolArgs,
+  "targets" | "dryRun" | "waitForCleanup" | "includeRemote"
+>;
+type AssertBulkFieldsSubsetOfSingle = keyof BulkThreadMutationFields extends keyof ThreadMutationFields
+  ? true
+  : never;
+const _assertBulkThreadMutationFieldsMapped: AssertBulkFieldsSubsetOfSingle = true;
+void _assertBulkThreadMutationFieldsMapped;
 
 type ThreadMutationFieldRule = (value: unknown) => MessagingPermissionId[];
 
@@ -1018,26 +1046,39 @@ const THREAD_MUTATION_FIELD_PERMISSIONS: Record<
 export function toolArgsTargetRemoteInstance(
   args: Record<string, unknown> | null | undefined,
 ): boolean {
-  if (!args || typeof args !== "object") {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
     return false;
   }
-  const instanceId = args.instanceId;
+  const instanceId = Object.hasOwn(args, "instanceId") ? args.instanceId : undefined;
   if (typeof instanceId === "string" && instanceId.trim().length > 0) {
     return true;
   }
-  return args.includeRemote === true;
+  if (Object.hasOwn(args, "targets") && Array.isArray(args.targets)) {
+    for (const target of args.targets) {
+      if (!target || typeof target !== "object" || Array.isArray(target)) continue;
+      const targetRecord = target as Record<string, unknown>;
+      const targetInstanceId = Object.hasOwn(targetRecord, "instanceId")
+        ? targetRecord.instanceId
+        : undefined;
+      if (typeof targetInstanceId === "string" && targetInstanceId.trim().length > 0) {
+        return true;
+      }
+    }
+  }
+  return Object.hasOwn(args, "includeRemote") && args.includeRemote === true;
 }
 
 export function permissionsForThreadMutation(
   args: Record<string, unknown> | null | undefined,
 ): MessagingPermissionId[] {
-  if (!args || typeof args !== "object") {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
     return [];
   }
   const required = new Set<MessagingPermissionId>();
   for (const field of Object.keys(
     THREAD_MUTATION_FIELD_PERMISSIONS,
   ) as (keyof ThreadMutationFields)[]) {
+    if (!Object.hasOwn(args, field)) continue;
     const value = args[field];
     if (value === undefined) continue;
     for (const permission of THREAD_MUTATION_FIELD_PERMISSIONS[field](value)) {

@@ -323,6 +323,41 @@ describe("pure-renderer alpha probe", () => {
     }
   });
 
+  it("gives identical shouldSkipAlphaProbe results for raw file URLs, local protocol URLs, and double-wrapped federated URLs", () => {
+    fc.assert(
+      fc.property(
+        fc.record({
+          prefix: fc.constantFrom("file:///tmp/", "file:///C:/Users/pat/"),
+          name: fc.constantFrom("photo", "icon-1", "shot (v2)", "diagram"),
+          ext: fc.constantFrom(".png", ".webp", ".gif", ".svg", ".jpg", ".jpeg", ".bmp", ".JPG"),
+          query: fc.constantFrom("", "?v=1", "?alt=thumb.png", "?alt=thumb.jpg"),
+          hash: fc.constantFrom("", "#top", "#preview.jpg", "#preview.png"),
+          peerId: fc.constantFrom("peer-1", "owner_one"),
+        }),
+        ({ prefix, name, ext, query, hash, peerId }) => {
+          const rawFileUrl = `${prefix}${encodeURIComponent(name)}${ext}${query}${hash}`;
+          const localUrl = `pwragent-image://file/${encodeURIComponent(rawFileUrl)}`;
+          const federatedUrl = `pwragent-image://federation/${encodeURIComponent(peerId)}/${encodeURIComponent(localUrl)}`;
+          const expected = shouldSkipAlphaProbe(rawFileUrl);
+          expect(shouldSkipAlphaProbe(localUrl)).toBe(expected);
+          expect(shouldSkipAlphaProbe(federatedUrl)).toBe(expected);
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
+    );
+  });
+
+  // Shrunk counterexamples pinned from model-based bug hunt.
+  it("pinned: unwraps double-wrapped federated URLs with query or hash suffixes before checking opaque extensions", () => {
+    const pngWithJpgHash = "file:///tmp/photo.png#preview.jpg";
+    const jpgWithQuery = "file:///tmp/photo.jpg?v=1";
+    const wrapFederated = (raw: string) =>
+      `pwragent-image://federation/peer-1/${encodeURIComponent(`pwragent-image://file/${encodeURIComponent(raw)}`)}`;
+
+    expect(shouldSkipAlphaProbe(wrapFederated(pngWithJpgHash))).toBe(false);
+    expect(shouldSkipAlphaProbe(wrapFederated(jpgWithQuery))).toBe(true);
+  });
+
   it("keeps downsampled probe dimensions bounded within [1, 64] for any positive image size", () => {
     fc.assert(
       fc.property(

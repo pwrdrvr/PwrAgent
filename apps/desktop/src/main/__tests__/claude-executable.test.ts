@@ -1,6 +1,7 @@
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { claudeEnvironment, inspectClaudeInstallation as inspectInstallation, isClaudeMachOExecutable, resolveClaudeExecutable, selectClaudeExecutable, claudeLoginCommand, CLAUDE_SIGN_IN_REQUIRED, signInWithClaudeCode } from "../claude/claude-executable";
 
@@ -176,8 +177,22 @@ describe("Claude executable discovery", () => {
     expect(claudeEnvironment(input)).toEqual({
       PATH: "/bin", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
       CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+      CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
     });
     expect(input.ANTHROPIC_API_KEY).toBe("key");
+  });
+
+  it("starts every Bash call in the thread's directory unless the operator said otherwise", () => {
+    // A `cd` that carries between calls leaves the model guessing where the
+    // shell is, so it prefixes every command with an absolute `cd`. Rule: the
+    // operator's own value always wins; with none, every launch gets "1".
+    fc.assert(fc.property(
+      fc.option(fc.string().filter((value) => !value.includes("\0")), { nil: undefined }),
+      (operatorValue) => {
+        const input = operatorValue === undefined ? {} : { CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: operatorValue };
+        expect(claudeEnvironment(input).CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR).toBe(operatorValue ?? "1");
+      },
+    ), { examples: [[undefined], ["0"], ["false"]] });
   });
 
   it("asks Claude Code for a gateway's model list unless the operator said otherwise", () => {

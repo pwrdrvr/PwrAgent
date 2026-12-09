@@ -124,14 +124,16 @@ export function buildFederationAdvertisedEndpoints(
   if (publicUrl) candidates.push(publicUrl);
 
   if (LOOPBACK_LISTEN_HOSTS.has(listenHost)) {
-    // A loopback-bound gateway serves nothing off this machine, so the honest
-    // answer is the loopback URL itself — an invite imported by a second
-    // profile on this same box still connects through it. It must never be
-    // appended behind a public URL, though: on another machine that literal
+    // A loopback-bound gateway serves nothing off this machine directly, so
+    // only an outer proxy (publicUrl or a configured Tailscale Serve/Funnel
+    // handler) can reach it from another host. It must never append the
+    // loopback literal behind an outer URL: on another machine that literal
     // reaches the client's OWN listener, and a gateway-identity mismatch is an
     // auth-class failure, which aborts the endpoint walk rather than falling
     // through to the next candidate.
-    if (!publicUrl) candidates.push(formatEndpoint(listenHost, port));
+    const serveUrl = inputs.tailscale?.serveUrl?.trim();
+    if (serveUrl) candidates.push(serveUrl);
+    if (!publicUrl && !serveUrl) candidates.push(formatEndpoint(listenHost, port));
     return finalizeEndpoints(candidates);
   }
 
@@ -170,14 +172,75 @@ export function federationTailscaleAdvertisementFromStatus(
   status: FederationTailscaleStatus,
 ): FederationTailscaleAdvertisement | undefined {
   if (!status.connected) return undefined;
-  const serveUrl =
-    status.serveConfigured || status.funnelConfigured
-      ? status.gatewayUrl
-      : undefined;
-  if (!serveUrl && !status.dnsName) return undefined;
+  const serveActive = status.serve
+    ? status.serve.state === "on"
+    : (status.serveConfigured || status.funnelConfigured);
+  const serveUrl = serveActive ? status.gatewayUrl : undefined;
+  const dnsName = status.magicDnsEnabled === false ? undefined : status.dnsName;
+  if (!serveUrl && !dnsName) return undefined;
   return {
-    ...(status.dnsName ? { dnsName: status.dnsName } : {}),
+    ...(dnsName ? { dnsName } : {}),
     ...(serveUrl ? { serveUrl } : {}),
+  };
+}
+
+/** Tailscale's fd7a:115c:a1e0::/48 ULA prefix. */
+export function isTailscaleUlaIpv6(address: string): boolean {
+  return /^fd7a:115c:a1e0:/i.test(address.trim());
+}
+
+/**
+ * Tailscale's own addresses on this computer's network interfaces.
+ *
+ * CGNAT (100.64.0.0/10) is shared with other VPNs, so an IPv4 literal is
+ * accepted only when one of three Tailscale-identity checks holds: the same
+ * interface also carries a Tailscale ULA IPv6 address, the interface name is a
+ * Tailscale adapter (`tailscale*`), or Tailscale's CLI explicitly listed it in
+ * `Self.TailscaleIPs`.
+ */
+export function collectTailscaleInterfaceAddresses(
+  interfaceAddresses: readonly FederationInterfaceAddress[] = collectFederationInterfaceAddresses(),
+  cliTailscaleIps?: readonly string[],
+): { ipv4?: string; ipv6?: string } {
+  const cliIpSet = new Set(
+    (cliTailscaleIps ?? []).map((entry) => entry.trim()).filter(Boolean),
+  );
+  const byInterface = new Map<string, FederationInterfaceAddress[]>();
+  for (const entry of interfaceAddresses) {
+    if (entry.internal) continue;
+    const list = byInterface.get(entry.name);
+    if (list) list.push(entry);
+    else byInterface.set(entry.name, [entry]);
+  }
+
+  let ipv4: string | undefined;
+  let ipv6: string | undefined;
+
+  for (const [name, entries] of byInterface) {
+    const hasTailscaleUla = entries.some(
+      (entry) =>
+        (entry.family === "IPv6" || entry.family === 6)
+        && isTailscaleUlaIpv6(entry.address),
+    );
+    const isNamedTailscale = /^tailscale(?:\d+|ipv[46])?$/i.test(name.trim());
+
+    for (const entry of entries) {
+      const address = entry.address.trim();
+      if (!address) continue;
+      if (!ipv6 && (entry.family === "IPv6" || entry.family === 6) && isTailscaleUlaIpv6(address)) {
+        ipv6 = address.split("%")[0];
+      }
+      if (!ipv4 && (entry.family === "IPv4" || entry.family === 4) && isCarrierGradeNat(address)) {
+        if (hasTailscaleUla || isNamedTailscale || cliIpSet.has(address)) {
+          ipv4 = address;
+        }
+      }
+    }
+  }
+
+  return {
+    ...(ipv4 ? { ipv4 } : {}),
+    ...(ipv6 ? { ipv6 } : {}),
   };
 }
 
@@ -262,11 +325,16 @@ function isHostOnlyInterface(name: string): boolean {
 }
 
 /** Tailscale's 100.64.0.0/10 range. */
-function isCarrierGradeNat(address: string): boolean {
-  const octets = address.split(".");
+export function isCarrierGradeNat(address: string): boolean {
+  const octets = address.trim().split(".");
   if (octets.length !== 4 || octets[0] !== "100") return false;
+  for (const octet of octets) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(octet) || Number(octet) > 255) {
+      return false;
+    }
+  }
   const second = Number(octets[1]);
-  return Number.isInteger(second) && second >= 64 && second <= 127;
+  return second >= 64 && second <= 127;
 }
 
 function formatEndpoint(host: string, port: number): string {

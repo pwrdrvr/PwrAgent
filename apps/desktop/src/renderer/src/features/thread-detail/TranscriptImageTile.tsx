@@ -9,8 +9,14 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { transcriptImageUnavailableReason } from "@pwragent/shared/transcript-image-sources";
+import {
+  assertNever,
+  parseTranscriptImageUrl,
+  transcriptImageUnavailableReason,
+  unwrapTranscriptImageProtocolSourceUrl,
+} from "@pwragent/shared/transcript-image-sources";
 import type { AppServerThreadImagePart } from "@pwragent/shared/contracts/normalized-app-server";
+import { rendererBoundaryTripwire } from "../../lib/boundary-tripwire";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { TranscriptImage } from "./TranscriptImage";
@@ -27,6 +33,27 @@ import {
 } from "./transcript-image-layout";
 
 const MOSAIC_TOP_CROP_MIN_HEIGHT_RATIO = 1.25;
+
+function classifyMalformedProtocolImageUrl(
+  url: string,
+): "malformed-protocol" | "federated" | undefined {
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+    case "file":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return undefined;
+    case "federated":
+      return parsed.ownerImage ? undefined : "federated";
+    case "malformed-protocol":
+      return "malformed-protocol";
+    default:
+      return assertNever(parsed, "classifyMalformedProtocolImageUrl");
+  }
+}
 
 export type TranscriptImageTileLayoutMode =
   | "single"
@@ -215,7 +242,22 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
       : undefined,
     [fluid, layoutMetadata],
   );
-  const failed = failedSrc === props.imagePart.url;
+  // Nothing can serve these bytes here, so `url` is never loaded.
+  const unavailableReason = transcriptImageUnavailableReason(props.imagePart);
+  const malformedProtocolDetail = unavailableReason
+    ? undefined
+    : classifyMalformedProtocolImageUrl(props.imagePart.url);
+  useEffect(() => {
+    if (!malformedProtocolDetail) return;
+    rendererBoundaryTripwire.record({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "malformed-protocol-url",
+      detailCode: malformedProtocolDetail,
+    });
+  }, [malformedProtocolDetail, props.imagePart.url]);
+
+  const failed = failedSrc === props.imagePart.url || malformedProtocolDetail !== undefined;
   const sourceLabel = useMemo(
     () => formatTranscriptImageSourceLabel(props.imagePart.url),
     [props.imagePart.url],
@@ -227,8 +269,6 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
     ? { gridColumn: `span ${props.gridSpan}` }
     : undefined;
 
-  // Nothing can serve these bytes here, so `url` is never loaded.
-  const unavailableReason = transcriptImageUnavailableReason(props.imagePart);
   if (unavailableReason) {
     return (
       <span
@@ -429,43 +469,20 @@ function ContinuationTriangle(props: {
 }
 
 function formatTranscriptImageSourceLabel(url: string): string {
-  const transcriptImageSourceUrl = decodeTranscriptImageProtocolUrl(url);
-  if (transcriptImageSourceUrl) {
-    return formatTranscriptImageSourceLabel(transcriptImageSourceUrl);
-  }
+  const resolvedUrl = unwrapTranscriptImageProtocolSourceUrl(url) ?? url;
 
-  if (!url.startsWith("file://")) {
-    return url;
+  if (parseTranscriptImageUrl(resolvedUrl).kind !== "file") {
+    return resolvedUrl;
   }
 
   try {
-    return decodeURIComponent(new URL(url).pathname);
+    return decodeURIComponent(new URL(resolvedUrl).pathname);
   } catch {
-    const stripped = url.replace(/^file:\/\//, "");
+    const stripped = resolvedUrl.replace(/^file:\/\//, "");
     try {
       return decodeURIComponent(stripped);
     } catch {
       return stripped;
     }
-  }
-}
-
-function decodeTranscriptImageProtocolUrl(url: string): string | undefined {
-  if (!url.startsWith("pwragent-image://")) {
-    return undefined;
-  }
-
-  try {
-    const parsed = new URL(url);
-    const segments = parsed.pathname.replace(/^\//, "").split("/");
-    if (parsed.hostname === "file" && segments.length === 1) {
-      return decodeURIComponent(segments[0] ?? "");
-    }
-    if (parsed.hostname === "federation" && segments.length === 2) {
-      return decodeURIComponent(segments[1] ?? "");
-    }
-    return undefined;
-  } catch {
-    return undefined;
   }
 }

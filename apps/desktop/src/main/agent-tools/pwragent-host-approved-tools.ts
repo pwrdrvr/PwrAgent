@@ -26,6 +26,17 @@ export const PWRAGENT_CURRENT_THREAD_METADATA_TOOLS = [
 ] as const;
 
 /**
+ * Current-thread review scheduling tool. Always scoped to the authenticated
+ * calling thread, governed by PwrAgent's per-turn admission, per-thread review
+ * budget, review-fix refusal, and provider automation policy redirect, and
+ * already callable without prompting on Codex. Plan mode in Claude still asks
+ * because `readOnlyHint` is false.
+ */
+export const PWRAGENT_CURRENT_THREAD_REVIEW_START_TOOLS = [
+  "start_review",
+] as const;
+
+/**
  * Routine, self-governed PwrAgent tools scoped to the calling thread or
  * advisory local coordination. Both ACP (`pwragentToolSkipsAgentApproval`)
  * and Claude (`claudeAllowedTools`) auto-approve this exact set when served
@@ -40,6 +51,7 @@ export const PWRAGENT_CURRENT_THREAD_METADATA_TOOLS = [
 export const PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS: readonly string[] = [
   ...PWRAGENT_THREAD_TODO_OPERATION_NAMES,
   ...PWRAGENT_THREAD_REVIEW_OPERATION_NAMES,
+  ...PWRAGENT_CURRENT_THREAD_REVIEW_START_TOOLS,
   ...PWRAGENT_ADVISORY_RESOURCE_CHECKOUT_TOOLS,
   ...PWRAGENT_CURRENT_THREAD_METADATA_TOOLS,
   ...PWRAGENT_TERMINAL_OUTPUT_TOOL_NAMES,

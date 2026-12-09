@@ -1,9 +1,15 @@
 import path from "node:path";
 import type { FactoryAdmissionRow, FactoryOwner } from "@pwragent/owner-core/factory-admission";
+import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
+
+export interface FactoryTrackingConfigSlice {
+  tracking?: Readonly<Record<string, boolean>>;
+  projectPolicies?: Readonly<Record<string, FactoryLocalProjectPolicy>>;
+}
 
 export function localFactoryOwner(federation: DesktopFederationRuntime, leaseHeld: () => boolean): FactoryOwner | undefined {
   const instanceId = federation.knownLocalInstanceId();
@@ -11,8 +17,66 @@ export function localFactoryOwner(federation: DesktopFederationRuntime, leaseHel
   return instanceId && machineId && leaseHeld() ? { instanceId, machineId } : undefined;
 }
 
+/**
+ * Returns true when a project has an explicit non-default Factory policy saved in
+ * `config.toml` (e.g., Autopilot observe/semi-auto, Linear tracker, standing merge
+ * authority, or review/risk overrides). Used to preserve backwards-compatible
+ * tracking for projects configured before explicit `tracked = true` was written.
+ */
+export function hasExplicitFactoryPolicy(policy: FactoryLocalProjectPolicy | undefined): boolean {
+  if (!policy) return false;
+  return (
+    (policy.autopilotMode !== undefined && policy.autopilotMode !== "off")
+    || (policy.prImport !== undefined && policy.prImport !== "linked")
+    || policy.preferredBackend !== undefined
+    || policy.linearTeam !== undefined
+    || policy.dailySpendUsd !== undefined
+    || policy.maxConcurrentRuns !== undefined
+    || (policy.enabledTrackers !== undefined && policy.enabledTrackers.length > 0)
+    || policy.standingMergeAuthority === true
+    || policy.riskRouting !== undefined
+    || policy.reviewPolicy !== undefined
+  );
+}
+
+/**
+ * Explicit Factory project opt-in predicate.
+ *
+ * A local directory is tracked in Factory only when explicitly enabled
+ * (`tracking[key] === true`) or when it already has an explicit non-default
+ * Factory policy in `config.toml` (and has not been explicitly untracked with
+ * `tracking[key] === false`). Merely being registered in the PwrAgent sidebar
+ * (`launchpad.registeredAt`) does NOT auto-track a repository in Factory.
+ */
+export function isFactoryProjectTracked(
+  projectKey: string,
+  factoryConfig?: FactoryTrackingConfigSlice,
+): boolean {
+  const explicit = factoryConfig?.tracking?.[projectKey];
+  if (explicit !== undefined) return explicit;
+  return hasExplicitFactoryPolicy(factoryConfig?.projectPolicies?.[projectKey]);
+}
+
+export function hasFactoryAutomaticWorkflowGrant(projectKey: string, config?: FactoryTrackingConfigSlice): boolean {
+  return isFactoryProjectTracked(projectKey, config) && config?.projectPolicies?.[projectKey]?.autopilotMode === "semi_auto";
+}
+
+/**
+ * Resolves a local directory path only when the project is explicitly opted
+ * into Factory tracking (never auto-including sidebar-only registered folders).
+ */
+export function explicitlyTrackedFactoryPath(
+  projectKey: string,
+  factoryConfig?: FactoryTrackingConfigSlice,
+  launchpad?: { directoryPath?: string; directoryKind?: string; registeredAt?: number; federationTarget?: { scope: string } } | null,
+): string | undefined {
+  if (!isFactoryProjectTracked(projectKey, factoryConfig)) return undefined;
+  return trackedFactoryPath(projectKey, true, launchpad);
+}
+
 /** A legacy launchpad registration or an explicit Factory-only opt-in authorizes
- * this local directory. Neither pins nor the presence of a sidebar row grants it. */
+ * this local directory for targeted commands. Neither pins nor the presence of
+ * a sidebar row grants it. */
 export function trackedFactoryPath(
   projectKey: string, tracked: boolean | undefined,
   launchpad?: { directoryPath?: string; directoryKind?: string; registeredAt?: number; federationTarget?: { scope: string } } | null,

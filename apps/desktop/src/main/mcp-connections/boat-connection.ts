@@ -132,7 +132,7 @@ export class BoatConnection {
     return this.cached?.value ?? {
       configured: false,
       state: "connecting",
-      detail: "Boat status has not been checked yet. Refresh status in Settings → Plugins.",
+      detail: "Boat status has not been checked yet. Refresh status in Settings → Plugins & MCPs.",
     };
   }
 

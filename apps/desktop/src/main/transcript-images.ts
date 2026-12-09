@@ -1,8 +1,18 @@
 import {
+  mainBoundaryTripwire,
+  type BoundaryTripwireRegistry,
+} from "@pwragent/shared/boundary-tripwire";
+import { buildCodexImageGenerationDetail } from "@pwragent/shared/codex-protocol-items";
+import {
+  assertNever,
+  codexToolResultImageParts,
   isLegacyPwrSnapMediaUrl,
   isPwrSnapResourceUri,
   MAX_TRANSCRIPT_IMAGE_BYTES,
-  pwrSnapToolImageParts,
+  normalizeRenderableDynamicToolImageUrl,
+  normalizeSafeToolImageUrl,
+  parseTranscriptImageUrl,
+  TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
 } from "@pwragent/shared/transcript-image-sources";
 import {
   extractInlineMarkdownDestination,
@@ -18,6 +28,7 @@ import type {
   AppServerThreadMessage,
   AppServerThreadMessageEntry,
   AppServerThreadMessagePart,
+  AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationInstanceId } from "@pwragent/shared/contracts/federation";
 import { createHash, randomUUID } from "node:crypto";
@@ -48,7 +59,7 @@ import {
   SVG_HEADER_PROBE_BYTES,
 } from "./image-content-validation";
 
-export const TRANSCRIPT_IMAGE_PROTOCOL_SCHEME = "pwragent-image";
+export { TRANSCRIPT_IMAGE_PROTOCOL_SCHEME };
 
 const IMAGE_MIME_TYPES = new Map<string, string>([
   [".avif", "image/avif"],
@@ -60,6 +71,9 @@ const IMAGE_MIME_TYPES = new Map<string, string>([
   [".svg", "image/svg+xml"],
   [".webp", "image/webp"],
 ]);
+
+const ALLOWED_FEDERATED_IMAGE_MIME_TYPES = new Set<string>(IMAGE_MIME_TYPES.values());
+const MAX_FEDERATED_IMAGE_BASE64_CHARS = Math.ceil(MAX_TRANSCRIPT_IMAGE_BYTES / 3) * 4 + 64;
 
 const DATA_IMAGE_EXTENSIONS = new Map<string, string>([
   ["image/avif", "avif"],
@@ -494,18 +508,627 @@ export function rewriteFederatedTranscriptImageUrlForRenderer(
   url: string,
   instanceId: FederationInstanceId,
 ): string {
-  return isFederationOwnerImageUrl(url)
+  return isLocalTranscriptImageUrl(url)
     ? toFederatedTranscriptImageProtocolUrl(instanceId, url)
     : url;
+}
+
+/**
+ * Validates and scopes a peer-supplied image URL to `sourceInstanceId`.
+ * Owner-local `pwragent-image://file/...` URLs are rewritten to
+ * `pwragent-image://federation/<sourceInstanceId>/...`; cross-peer
+ * federation URLs, malformed/obfuscated protocol URLs, and `file:` URLs
+ * return `undefined` so every federated ingress path drops them uniformly.
+ */
+export function sanitizeFederatedTranscriptImageUrlForRenderer(
+  url: unknown,
+  sourceInstanceId: FederationInstanceId,
+): string | undefined {
+  if (typeof url !== "string" || !url.trim()) {
+    return undefined;
+  }
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+      return toFederatedTranscriptImageProtocolUrl(sourceInstanceId, url);
+    case "federated":
+      return parsed.ownerImage && parsed.instanceId === sourceInstanceId
+        ? url
+        : undefined;
+    case "malformed-protocol":
+    case "file":
+    case "blob":
+      return undefined;
+    case "inline-data":
+      return DATA_IMAGE_EXTENSIONS.has(parsed.mimeType) ? url : undefined;
+    case "remote-http":
+      return url;
+    case "other":
+      return isPwrSnapResourceUri(url) ? url : undefined;
+    default:
+      return assertNever(parsed, "sanitizeFederatedTranscriptImageUrlForRenderer");
+  }
+}
+
+/**
+ * Sanitizes peer-supplied queued turn `input` items (`readQueuedTurn`), scoping
+ * `type: "image"` URLs to `sourceInstanceId` and dropping unsafe/cross-peer/
+ * obfuscated/non-string image URLs (and `localImage` paths disguised as protocol
+ * or `file:` URLs).
+ */
+export function sanitizeFederatedTurnInputItems(
+  input: readonly AppServerTurnInputItem[],
+  sourceInstanceId: FederationInstanceId,
+): AppServerTurnInputItem[] {
+  const sanitized: AppServerTurnInputItem[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    if (item.type === "image") {
+      const safeUrl = sanitizeFederatedTranscriptImageUrlForRenderer(item.url, sourceInstanceId);
+      if (!safeUrl) {
+        continue;
+      }
+      sanitized.push(safeUrl === item.url ? item : { ...item, url: safeUrl });
+      continue;
+    }
+    if (item.type === "localImage") {
+      if (typeof item.path !== "string" || !item.path.trim()) {
+        continue;
+      }
+      const parsedPath = parseTranscriptImageUrl(item.path);
+      if (
+        parsedPath.kind === "local-file"
+        || parsedPath.kind === "federated"
+        || parsedPath.kind === "malformed-protocol"
+        || parsedPath.kind === "file"
+      ) {
+        continue;
+      }
+    }
+    sanitized.push(item);
+  }
+  return sanitized;
+}
+
+export type AppServerThreadImagePartSanitizePolicy =
+  | "literal_image"
+  | "federated_image_url"
+  | "non_empty_string"
+  | "positive_finite_number";
+
+/**
+ * Exhaustive ingress sanitization policy for every `AppServerThreadImagePart`
+ * field. Adding a new field to `AppServerThreadImagePart` fails typecheck
+ * until its federated sanitization rule is declared here.
+ */
+export const APP_SERVER_THREAD_IMAGE_PART_SANITIZE_POLICY = {
+  type: "literal_image",
+  url: "federated_image_url",
+  alt: "non_empty_string",
+  sourceUrl: "non_empty_string",
+  unavailableReason: "non_empty_string",
+  width: "positive_finite_number",
+  height: "positive_finite_number",
+} as const satisfies Record<
+  keyof AppServerThreadImagePart,
+  AppServerThreadImagePartSanitizePolicy
+>;
+
+const IMAGE_PART_SANITIZE_ENTRIES = Object.entries(
+  APP_SERVER_THREAD_IMAGE_PART_SANITIZE_POLICY,
+) as Array<[keyof AppServerThreadImagePart, AppServerThreadImagePartSanitizePolicy]>;
+
+function sanitizeFederatedImagePart(
+  candidate: unknown,
+  sourceInstanceId: FederationInstanceId,
+): AppServerThreadImagePart | undefined {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return undefined;
+  }
+  const part = candidate as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+  for (const [key, policy] of IMAGE_PART_SANITIZE_ENTRIES) {
+    const rawValue = Object.hasOwn(part, key) ? part[key] : undefined;
+    switch (policy) {
+      case "literal_image":
+        if (rawValue !== "image") {
+          return undefined;
+        }
+        result[key] = "image";
+        break;
+      case "federated_image_url": {
+        if (typeof rawValue !== "string") {
+          return undefined;
+        }
+        const safeUrl = sanitizeFederatedTranscriptImageUrlForRenderer(
+          rawValue,
+          sourceInstanceId,
+        );
+        if (!safeUrl) {
+          return undefined;
+        }
+        result[key] = safeUrl;
+        break;
+      }
+      case "non_empty_string":
+        if (typeof rawValue === "string" && rawValue) {
+          result[key] = rawValue;
+        }
+        break;
+      case "positive_finite_number":
+        if (typeof rawValue === "number" && Number.isFinite(rawValue) && rawValue > 0) {
+          result[key] = rawValue;
+        }
+        break;
+      default:
+        assertNever(policy, "sanitizeFederatedImagePart");
+    }
+  }
+  return result as AppServerThreadImagePart;
+}
+
+/**
+ * Validates peer-supplied `rendererImageParts` and scopes every protocol image
+ * URL to `sourceInstanceId`. Unrewritten owner-local URLs are scoped to the
+ * sending peer; cross-peer, raw `file://`, unknown protocol hosts, and
+ * malformed entries are dropped. Preserves an explicit `[]` so blocked local
+ * image items keep suppressing raw fallback URLs.
+ */
+export function sanitizeFederatedRendererImageParts(
+  value: unknown,
+  sourceInstanceId: FederationInstanceId,
+): AppServerThreadImagePart[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const sanitized: AppServerThreadImagePart[] = [];
+  for (const candidate of value) {
+    const part = sanitizeFederatedImagePart(candidate, sourceInstanceId);
+    if (part) {
+      sanitized.push(part);
+    }
+  }
+  const droppedCount = value.length - sanitized.length;
+  if (droppedCount > 0) {
+    mainBoundaryTripwire.record({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "sanitized-entries-dropped",
+      count: droppedCount,
+    });
+  }
+  return sanitized;
+}
+
+const FEDERATED_NOTIFICATION_IMAGE_CONTENT_TYPES = new Set([
+  "image",
+  "inputimage",
+  "imageurl",
+]);
+
+function sanitizeFederatedImageContentArray(
+  entries: readonly unknown[],
+  sourceInstanceId: FederationInstanceId,
+): { changed: boolean; items: unknown[] } {
+  let changed = false;
+  const sanitized: unknown[] = [];
+  for (const part of entries) {
+    if (!part || typeof part !== "object" || Array.isArray(part)) {
+      sanitized.push(part);
+      continue;
+    }
+    const record = part as Record<string, unknown>;
+    const normalizedType = typeof record.type === "string"
+      ? record.type.replace(/[-_\s]/g, "").toLowerCase()
+      : undefined;
+    if (!normalizedType || !FEDERATED_NOTIFICATION_IMAGE_CONTENT_TYPES.has(normalizedType)) {
+      sanitized.push(part);
+      continue;
+    }
+    const hasUrl = typeof record.url === "string";
+    const hasSnakeImageUrl = typeof record.image_url === "string";
+    const hasCamelImageUrl = typeof record.imageUrl === "string";
+    if (!hasUrl && !hasSnakeImageUrl && !hasCamelImageUrl) {
+      sanitized.push(part);
+      continue;
+    }
+    const nextUrl = hasUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.url as string, sourceInstanceId)
+      : undefined;
+    const nextSnakeImageUrl = hasSnakeImageUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.image_url as string, sourceInstanceId)
+      : undefined;
+    const nextCamelImageUrl = hasCamelImageUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.imageUrl as string, sourceInstanceId)
+      : undefined;
+    if (
+      (hasUrl && !nextUrl)
+      || (hasSnakeImageUrl && !nextSnakeImageUrl)
+      || (hasCamelImageUrl && !nextCamelImageUrl)
+    ) {
+      changed = true;
+      continue;
+    }
+    if (
+      (hasUrl && nextUrl !== record.url)
+      || (hasSnakeImageUrl && nextSnakeImageUrl !== record.image_url)
+      || (hasCamelImageUrl && nextCamelImageUrl !== record.imageUrl)
+    ) {
+      changed = true;
+      sanitized.push({
+        ...record,
+        ...(hasUrl ? { url: nextUrl } : {}),
+        ...(hasSnakeImageUrl ? { image_url: nextSnakeImageUrl } : {}),
+        ...(hasCamelImageUrl ? { imageUrl: nextCamelImageUrl } : {}),
+      });
+    } else {
+      sanitized.push(part);
+    }
+  }
+  return { changed, items: sanitized };
+}
+
+/**
+ * Sanitizes peer-supplied image URLs embedded inside live `item/started` and
+ * `item/completed` notification payloads (`item.content`, `item.contentItems`,
+ * `item.content_items`, and `item.images`), enforcing the same `sourceInstanceId`
+ * scoping and unsafe-scheme rejection as `rendererImageParts` and hydrated
+ * `readThread` replays.
+ */
+export function sanitizeFederatedNotificationImageContent(
+  notification: AgentEvent["notification"],
+  sourceInstanceId: FederationInstanceId,
+): AgentEvent["notification"] {
+  if (
+    notification.method !== "item/started"
+    && notification.method !== "item/completed"
+  ) {
+    return notification;
+  }
+  const params = notification.params as Record<string, unknown> | null | undefined;
+  if (!params || typeof params !== "object") {
+    return notification;
+  }
+  const itemValue = params.item;
+  if (!itemValue || typeof itemValue !== "object" || Array.isArray(itemValue)) {
+    return notification;
+  }
+  const item = itemValue as Record<string, unknown>;
+  let itemChanged = false;
+  let nextContent: unknown[] | undefined;
+  if (Array.isArray(item.content)) {
+    const result = sanitizeFederatedImageContentArray(item.content, sourceInstanceId);
+    if (result.changed) {
+      nextContent = result.items;
+      itemChanged = true;
+    }
+  }
+  let nextContentItems: unknown[] | undefined;
+  if (Array.isArray(item.contentItems)) {
+    const result = sanitizeFederatedImageContentArray(item.contentItems, sourceInstanceId);
+    if (result.changed) {
+      nextContentItems = result.items;
+      itemChanged = true;
+    }
+  }
+  let nextSnakeContentItems: unknown[] | undefined;
+  if (Array.isArray(item.content_items)) {
+    const result = sanitizeFederatedImageContentArray(item.content_items, sourceInstanceId);
+    if (result.changed) {
+      nextSnakeContentItems = result.items;
+      itemChanged = true;
+    }
+  }
+  let nextImages: AppServerThreadImagePart[] | undefined;
+  if (Array.isArray(item.images)) {
+    const sanitizedImages = sanitizeFederatedRendererImageParts(item.images, sourceInstanceId) ?? [];
+    if (item.images.length > 0 || sanitizedImages.length > 0) {
+      nextImages = sanitizedImages;
+      itemChanged = true;
+    }
+  }
+  if (!itemChanged) {
+    return notification;
+  }
+  return {
+    ...notification,
+    params: {
+      ...params,
+      item: {
+        ...item,
+        ...(nextContent !== undefined ? { content: nextContent } : {}),
+        ...(nextContentItems !== undefined ? { contentItems: nextContentItems } : {}),
+        ...(nextSnakeContentItems !== undefined ? { content_items: nextSnakeContentItems } : {}),
+        ...(nextImages !== undefined ? { images: nextImages } : {}),
+      },
+    },
+  } as AgentEvent["notification"];
+}
+
+function classifyFederatedImagePartUrl(
+  url: string,
+): "protocol-url" | "embedded-image" | undefined {
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+    case "federated":
+    case "malformed-protocol":
+      return "protocol-url";
+    case "inline-data":
+    case "remote-http":
+      return "embedded-image";
+    case "file":
+    case "blob":
+    case "other":
+      return undefined;
+    default:
+      return assertNever(parsed, "classifyFederatedImagePartUrl");
+  }
+}
+
+function normalizeFederatedToolImageUrl(value: string): string | undefined {
+  return normalizeSafeToolImageUrl(value, {
+    allowFile: true,
+    allowProtocol: "all",
+    allowPwrSnap: true,
+  });
+}
+
+function markdownContainsTranscriptImageProtocolDestination(text: string): boolean {
+  // Fast bailout: prose without the protocol scheme or CommonMark link/image
+  // syntax never needs Markdown AST parsing.
+  if (!text.toLowerCase().includes(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`)) {
+    return false;
+  }
+  if (!text.includes("](") && !text.includes("]:") && !text.includes("<")) {
+    return false;
+  }
+  const tree = fromMarkdown(text) as unknown as MdastLikeNode;
+  const definitions = new Map<string, string>();
+  const collectDefinitions = (node: MdastLikeNode): void => {
+    if (node.type === "definition" && typeof node.identifier === "string" && typeof node.url === "string") {
+      const key = node.identifier.toLowerCase();
+      if (!definitions.has(key)) {
+        definitions.set(key, node.url);
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        collectDefinitions(child);
+      }
+    }
+  };
+  collectDefinitions(tree);
+
+  let found = false;
+  const walk = (node: MdastLikeNode): void => {
+    if (found) return;
+    if (node.type === "image" || node.type === "link") {
+      const destination = typeof node.url === "string" ? node.url : "";
+      if (destination && classifyFederatedImagePartUrl(destination) === "protocol-url") {
+        found = true;
+        return;
+      }
+    } else if (node.type === "imageReference" || node.type === "linkReference") {
+      const destination = typeof node.identifier === "string"
+        ? definitions.get(node.identifier.toLowerCase())
+        : undefined;
+      if (destination && classifyFederatedImagePartUrl(destination) === "protocol-url") {
+        found = true;
+        return;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+        if (found) return;
+      }
+    }
+  };
+  walk(tree);
+  return found;
+}
+
+/**
+ * Flags incoming federated `item/completed` events whose payload carries
+ * owner-materializable images (`imageView`, `imageGeneration`, `pwragent-image://`
+ * protocol references, or embedded renderable image parts) yet arrived with
+ * `rendererImageParts === undefined`.
+ *
+ * Explicit `rendererImageParts: []` (e.g. blocked local image views) and plain
+ * markdown text referencing unmaterialized local paths or mentioning the
+ * protocol scheme in prose/code stay silent.
+ */
+export function observeFederatedCompletedItemRendererImageParts(
+  event: AgentEvent,
+  registry: BoundaryTripwireRegistry = mainBoundaryTripwire,
+): void {
+  if (
+    event.federationTarget?.scope !== "remote"
+    || event.notification.method !== "item/completed"
+    || event.rendererImageParts !== undefined
+  ) {
+    return;
+  }
+  const item = event.notification.params.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return;
+  }
+  const record = item as Record<string, unknown>;
+  if (typeof record.id !== "string") {
+    return;
+  }
+
+  let detailCode: "image-view" | "image-generation" | "protocol-url" | "embedded-image" | undefined;
+  if (event.backend === "codex" && record.type === "imageView") {
+    detailCode = "image-view";
+  } else if (event.backend === "codex" && record.type === "imageGeneration") {
+    detailCode = "image-generation";
+  } else {
+    const isMessage = record.type === "agentMessage"
+      && (typeof record.text === "string" || Array.isArray(record.content));
+    if (
+      isMessage
+      && typeof record.text === "string"
+      && markdownContainsTranscriptImageProtocolDestination(record.text)
+    ) {
+      detailCode = "protocol-url";
+    }
+    if (!detailCode) {
+      const candidateParts = [
+        ...(isMessage ? readCompletedItemImageParts(record.content) : []),
+        ...codexToolResultImageParts(record, {
+          normalizeDynamicImageUrl: normalizeFederatedToolImageUrl,
+        }),
+        ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeFederatedToolImageUrl)),
+      ];
+      for (const part of candidateParts) {
+        const classified = classifyFederatedImagePartUrl(part.url);
+        if (classified === "protocol-url") {
+          detailCode = "protocol-url";
+          break;
+        }
+        if (classified === "embedded-image") {
+          detailCode = "embedded-image";
+        }
+      }
+    }
+  }
+
+  if (detailCode) {
+    registry.record({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "missing-renderer-image-parts",
+      detailCode,
+    });
+  }
+}
+
+const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES = 64;
+const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Coalesces concurrent Federation image RPCs and retains a bounded byte/entry
+ * LRU of validated immutable image payloads so protocol `<img>` loads,
+ * immediate alpha probes, and Copy Image share a single transfer.
+ */
+export function createCachedFederatedImageResolver(
+  resolveFederatedImage: NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]>,
+  options: { maxEntries?: number; maxBytes?: number } = {},
+): NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]> {
+  const maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES);
+  const maxBytes = Math.max(1, options.maxBytes ?? DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES);
+  const cache = new Map<string, { response: FederatedTranscriptImageResponse; bytes: number }>();
+  const inFlight = new Map<string, Promise<FederatedTranscriptImageResponse>>();
+  let totalBytes = 0;
+
+  return async (request) => {
+    const key = `${request.instanceId}\u0000${request.url}`;
+    const hit = cache.get(key);
+    if (hit) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit.response;
+    }
+    const existing = inFlight.get(key);
+    if (existing) {
+      return await existing;
+    }
+    const pending = (async () => {
+      const response = await resolveFederatedImage(request);
+      const decoded = decodeFederatedTranscriptImageResponse(response);
+      if (decoded && decoded.bytes.byteLength <= maxBytes) {
+        const canonical: FederatedTranscriptImageResponse = {
+          dataBase64: decoded.bytes.toString("base64"),
+          mimeType: decoded.mimeType,
+        };
+        const previous = cache.get(key);
+        if (previous) {
+          totalBytes -= previous.bytes;
+          cache.delete(key);
+        }
+        while (cache.size >= maxEntries || totalBytes + decoded.bytes.byteLength > maxBytes) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey === undefined) break;
+          const oldest = cache.get(oldestKey);
+          cache.delete(oldestKey);
+          if (oldest) totalBytes -= oldest.bytes;
+        }
+        cache.set(key, { response: canonical, bytes: decoded.bytes.byteLength });
+        totalBytes += decoded.bytes.byteLength;
+        return canonical;
+      }
+      return response;
+    })();
+    inFlight.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (inFlight.get(key) === pending) {
+        inFlight.delete(key);
+      }
+    }
+  };
 }
 
 export function rewriteFederatedTranscriptImageUrlsForRenderer(
   response: AppServerReadThreadResponse,
   instanceId: FederationInstanceId,
 ): AppServerReadThreadResponse {
-  return rewriteTranscriptImageUrls(response, (url) =>
-    rewriteFederatedTranscriptImageUrlForRenderer(url, instanceId),
-  );
+  const sanitizeMessage = <T extends AppServerThreadMessage>(message: T): T => {
+    if (!message.parts?.some((part) => part?.type === "image")) {
+      return message;
+    }
+    const parts: AppServerThreadMessagePart[] = [];
+    for (const part of message.parts) {
+      if (!part || part.type !== "image") {
+        if (part) {
+          parts.push(part);
+        }
+        continue;
+      }
+      const sanitizedPart = sanitizeFederatedImagePart(part, instanceId);
+      if (sanitizedPart) {
+        parts.push(sanitizedPart);
+      }
+    }
+    return { ...message, parts };
+  };
+
+  return {
+    ...response,
+    replay: {
+      ...response.replay,
+      entries: response.replay.entries.map((entry) => {
+        if (entry.type === "activity") {
+          let entryChanged = false;
+          const details = entry.details.map((detail) => {
+            if (!detail.images?.length) {
+              return detail;
+            }
+            const images: AppServerThreadImagePart[] = [];
+            for (const image of detail.images) {
+              const sanitizedPart = sanitizeFederatedImagePart(image, instanceId);
+              if (sanitizedPart) {
+                images.push(sanitizedPart);
+              }
+            }
+            entryChanged = true;
+            return { ...detail, images };
+          });
+          return entryChanged ? { ...entry, details } : entry;
+        }
+        if (entry.type !== "message") {
+          return entry;
+        }
+        return sanitizeMessage(entry);
+      }),
+      messages: response.replay.messages.map((message) => sanitizeMessage(message)),
+    },
+  };
 }
 
 export async function materializeTranscriptImageUrlsForRenderer(
@@ -636,6 +1259,23 @@ async function withOwnedImageDimensions(
   };
 }
 
+/** True when a live event may carry images that must be retained for renderers. */
+export function shouldMaterializeLiveTranscriptImageEvent(event: AgentEvent): boolean {
+  if (event.notification.method !== "item/completed") return false;
+  const item = event.notification.params.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const record = item as Record<string, unknown>;
+  const normalizedType = typeof record.type === "string"
+    ? record.type.replace(/[-_\s]/g, "").toLowerCase()
+    : undefined;
+  return normalizedType === "agentmessage"
+    || normalizedType === "imageview"
+    || normalizedType === "imagegeneration"
+    || normalizedType === "mcptoolcall"
+    || normalizedType === "dynamictoolcall"
+    || (normalizedType === "commandexecution" && Array.isArray(record.images) && record.images.length > 0);
+}
+
 /** Live items use the same cache identities and trust checks as history reads. */
 export async function materializeTranscriptImageEventForRenderer(
   event: AgentEvent,
@@ -647,19 +1287,32 @@ export async function materializeTranscriptImageEventForRenderer(
   if (!item || typeof item !== "object") return event;
   const record = item as Record<string, unknown>;
   if (typeof record.id !== "string") return event;
-  const isMessage = record.type === "agentMessage" && typeof record.text === "string";
+  const isMessage = record.type === "agentMessage"
+    && (typeof record.text === "string" || Array.isArray(record.content));
   const isImageView = event.backend === "codex" && record.type === "imageView";
+  const isImageGeneration = event.backend === "codex" && record.type === "imageGeneration";
   const messageContentImages = isMessage ? readCompletedItemImageParts(record.content) : [];
+  const imageGenerationImages = isImageGeneration
+    ? buildCodexImageGenerationDetail(record, {
+        notificationMethod: "item/completed",
+        toFileUrl: (filePath) => pathToFileURL(filePath).toString(),
+      }).images ?? []
+    : [];
+  const normalizeOwnerImageUrl = (value: string) =>
+    normalizeRenderableDynamicToolImageUrl(value, process.platform === "win32");
   const toolImages = [
-    ...pwrSnapToolImageParts(record),
-    ...(isMessage ? [] : readCompletedItemImageParts(record.images)),
+    ...codexToolResultImageParts(record, {
+      normalizeDynamicImageUrl: normalizeOwnerImageUrl,
+    }),
+    ...imageGenerationImages,
+    ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeOwnerImageUrl)),
   ];
   const dedupedToolImages = dedupeImagePartsByUrl(toolImages);
-  if (!isMessage && !isImageView && dedupedToolImages.length === 0) return event;
+  if (!isMessage && !isImageView && !isImageGeneration && dedupedToolImages.length === 0) return event;
   const sourcePath = isImageView && typeof record.path === "string" && path.isAbsolute(record.path)
     ? record.path : undefined;
   const sourceUrl = sourcePath ? pathToFileURL(sourcePath).toString() : undefined;
-  const messageText = isMessage ? record.text as string : "";
+  const messageText = isMessage && typeof record.text === "string" ? record.text : "";
   const message: AppServerThreadMessage = {
     id: record.id,
     role: "assistant",
@@ -691,12 +1344,14 @@ export async function materializeTranscriptImageEventForRenderer(
     },
   }, dependencies, options);
   const activity = result.replay.entries[0];
-  const images = isImageView || dedupedToolImages.length
+  const images = isImageView || isImageGeneration || dedupedToolImages.length
     ? activity?.type === "activity" ? activity.details[0]?.images ?? [] : []
     : result.replay.messages[0]?.parts?.filter(
         (part): part is AppServerThreadImagePart => part.type === "image",
       ) ?? [];
-  return images.length || isImageView ? { ...event, rendererImageParts: images } : event;
+  return images.length || isImageView || isImageGeneration
+    ? { ...event, rendererImageParts: images }
+    : event;
 }
 
 /**
@@ -780,15 +1435,27 @@ async function transcriptImageUrlForMessaging(
   url: string,
   resolveApprovedLocalImageRoots: ApprovedLocalImageRootResolver,
 ): Promise<string | undefined> {
-  if (url.startsWith("data:image/") || /^https:\/\//iu.test(url)) {
-    return url;
+  const parsed = parseTranscriptImageUrl(url);
+  let sourcePath: string | undefined;
+  switch (parsed.kind) {
+    case "inline-data":
+      return parsed.mimeType.startsWith("image/") ? url : undefined;
+    case "remote-http":
+      return parsed.protocol === "https:" ? url : undefined;
+    case "local-file":
+      sourcePath = decodeTranscriptImageProtocolRequest(url);
+      break;
+    case "federated":
+    case "malformed-protocol":
+    case "blob":
+    case "other":
+      return undefined;
+    case "file":
+      sourcePath = isFileImageUrl(url) ? localImageLinkPath(url) : undefined;
+      break;
+    default:
+      return assertNever(parsed, "transcriptImageUrlForMessaging");
   }
-
-  const sourcePath = url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://`)
-    ? decodeTranscriptImageProtocolRequest(url)
-    : isFileImageUrl(url)
-      ? localImageLinkPath(url)
-      : undefined;
   if (!sourcePath) {
     return undefined;
   }
@@ -877,12 +1544,27 @@ async function federatedTranscriptImageUrlForMessaging(
 export function decodeFederatedTranscriptImageResponse(
   remote: FederatedTranscriptImageResponse,
 ): { bytes: Buffer; mimeType: string } | undefined {
+  if (
+    !remote
+    || typeof remote !== "object"
+    || typeof remote.mimeType !== "string"
+    || typeof remote.dataBase64 !== "string"
+    || remote.dataBase64.length === 0
+    || remote.dataBase64.length > MAX_FEDERATED_IMAGE_BASE64_CHARS
+  ) {
+    return undefined;
+  }
+  // Exact canonical MIME match prevents parameter/whitespace/CRLF injection
+  // (for example, `image/svg+xml; charset=utf-8` bypassing the SVG CSP guard).
   const mimeType = remote.mimeType.toLowerCase();
+  if (!ALLOWED_FEDERATED_IMAGE_MIME_TYPES.has(mimeType)) {
+    return undefined;
+  }
   const bytes = Buffer.from(remote.dataBase64, "base64");
   if (
-    !mimeType.startsWith("image/")
-    || bytes.byteLength === 0
+    bytes.byteLength === 0
     || bytes.byteLength > MAX_TRANSCRIPT_IMAGE_BYTES
+    || !isValidImageContentForMimeType(bytes, mimeType)
   ) {
     return undefined;
   }
@@ -1482,7 +2164,10 @@ function resolveMarkdownLinkedImage(
   return resolution;
 }
 
-function readCompletedItemImageParts(value: unknown): AppServerThreadImagePart[] {
+function readCompletedItemImageParts(
+  value: unknown,
+  normalizeUrl?: (url: string) => string | undefined,
+): AppServerThreadImagePart[] {
   if (!Array.isArray(value)) {
     return [];
   }
@@ -1495,11 +2180,23 @@ function readCompletedItemImageParts(value: unknown): AppServerThreadImagePart[]
     if (part.type !== "image" || typeof part.url !== "string" || !part.url.trim()) {
       continue;
     }
+    const url = normalizeUrl ? normalizeUrl(part.url) : part.url;
+    if (!url) {
+      continue;
+    }
+    const width = typeof part.width === "number" && Number.isFinite(part.width) && part.width > 0
+      ? part.width
+      : undefined;
+    const height = typeof part.height === "number" && Number.isFinite(part.height) && part.height > 0
+      ? part.height
+      : undefined;
     images.push({
       type: "image",
-      url: part.url,
+      url,
       ...(typeof part.alt === "string" && part.alt ? { alt: part.alt } : {}),
       ...(typeof part.sourceUrl === "string" && part.sourceUrl ? { sourceUrl: part.sourceUrl } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
       ...(typeof part.unavailableReason === "string" && part.unavailableReason
         ? { unavailableReason: part.unavailableReason }
         : {}),
@@ -1781,11 +2478,7 @@ function rewriteTranscriptMessageImageUrls<T extends AppServerThreadMessage>(
 }
 
 function isLocalTranscriptImageUrl(url: string): boolean {
-  return url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`);
-}
-
-function isFederationOwnerImageUrl(url: string): boolean {
-  return isLocalTranscriptImageUrl(url);
+  return parseTranscriptImageUrl(url).kind === "local-file";
 }
 
 function isFileImageUrl(url: string): boolean {
@@ -1793,13 +2486,25 @@ function isFileImageUrl(url: string): boolean {
 }
 
 function isMaterializableImageUrl(url: string): boolean {
-  return (
-    isFileImageUrl(url)
-    || url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`)
-    || url.startsWith("data:image/")
-    || isPwrSnapResourceUri(url)
-    || isLegacyPwrSnapMediaUrl(url)
-  );
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+      return true;
+    case "inline-data":
+      return parsed.mimeType.startsWith("image/");
+    case "federated":
+    case "malformed-protocol":
+    case "blob":
+      return false;
+    case "remote-http":
+      return isLegacyPwrSnapMediaUrl(url);
+    case "file":
+      return isFileImageUrl(url);
+    case "other":
+      return isPwrSnapResourceUri(url);
+    default:
+      return assertNever(parsed, "isMaterializableImageUrl");
+  }
 }
 
 export function transcriptImageResponse(
@@ -1820,37 +2525,11 @@ export function transcriptImageResponse(
 export function decodeFederatedTranscriptImageProtocolRequest(
   requestUrl: string,
 ): FederatedTranscriptImageRequest | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(requestUrl);
-  } catch {
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  if (parsed.kind !== "federated" || !parsed.ownerImage) {
     return undefined;
   }
-
-  if (
-    parsed.protocol !== `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`
-    || parsed.hostname !== "federation"
-  ) {
-    return undefined;
-  }
-
-  const [encodedInstanceId, encodedUrl, ...unexpected] = parsed.pathname
-    .replace(/^\//, "")
-    .split("/");
-  if (!encodedInstanceId || !encodedUrl || unexpected.length > 0) {
-    return undefined;
-  }
-
-  try {
-    const instanceId = decodeURIComponent(encodedInstanceId);
-    const url = decodeURIComponent(encodedUrl);
-    if (!instanceId || !isFederationOwnerImageUrl(url)) {
-      return undefined;
-    }
-    return { instanceId, url };
-  } catch {
-    return undefined;
-  }
+  return { instanceId: parsed.instanceId, url: parsed.ownerImageUrl };
 }
 
 export async function resolveTranscriptImageProtocolRequest(
@@ -1898,71 +2577,78 @@ export async function readTranscriptImageProtocolRequest(
   };
 }
 
-/** Match the image protocol's approved local roots before exposing bytes. */
+/** Match the image protocol's approved local roots or federation trust checks before exposing bytes. */
 export async function readTranscriptImageForRenderer(
   requestUrl: string,
-  options?: TranscriptImageProtocolOptions,
+  options?: TranscriptImageProtocolOptions & TranscriptImageProtocolInstallOptions,
 ): Promise<FederatedTranscriptImageResponse> {
-  if (!requestUrl.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`)) {
-    throw new Error("Only local transcript images can be read");
-  }
-  const resolution = await resolveTranscriptImageProtocolRequest(requestUrl, options);
-  if (!resolution.ok) throw new Error(resolution.message);
-
-  let bytes: Buffer;
-  try {
-    ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
-      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
-      minBytes: 1,
-    }));
-  } catch (error) {
-    if (error instanceof SafeFileReadError) {
-      throw new Error("Transcript image size is not supported", { cause: error });
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  switch (parsed.kind) {
+    case "federated": {
+      if (!parsed.ownerImage) {
+        throw new Error("Only local or federated transcript images can be read");
+      }
+      if (!options?.resolveFederatedImage) {
+        throw new Error("Federated transcript image transport unavailable");
+      }
+      const image = decodeFederatedTranscriptImageResponse(
+        await options.resolveFederatedImage({
+          instanceId: parsed.instanceId,
+          url: parsed.ownerImageUrl,
+        }),
+      );
+      if (!image) {
+        throw new Error("Invalid federated transcript image response");
+      }
+      return {
+        dataBase64: image.bytes.toString("base64"),
+        mimeType: image.mimeType,
+      };
     }
-    throw error;
+    case "local-file": {
+      const resolution = await resolveTranscriptImageProtocolRequest(requestUrl, options);
+      if (!resolution.ok) throw new Error(resolution.message);
+
+      let bytes: Buffer;
+      try {
+        ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
+          maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+          minBytes: 1,
+        }));
+      } catch (error) {
+        if (error instanceof SafeFileReadError) {
+          throw new Error("Transcript image size is not supported", { cause: error });
+        }
+        throw error;
+      }
+      if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
+        throw new Error("Unsupported transcript image content");
+      }
+      return {
+        dataBase64: bytes.toString("base64"),
+        mimeType: resolution.mimeType,
+      };
+    }
+    case "malformed-protocol":
+    case "file":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      throw new Error("Only local or federated transcript images can be read");
+    default:
+      return assertNever(parsed, "readTranscriptImageForRenderer");
   }
-  if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
-    throw new Error("Unsupported transcript image content");
-  }
-  return {
-    dataBase64: bytes.toString("base64"),
-    mimeType: resolution.mimeType,
-  };
 }
 
 function decodeTranscriptImageProtocolRequest(requestUrl: string): string | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(requestUrl);
-  } catch {
-    return undefined;
-  }
-
-  if (
-    parsed.protocol !== `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:` ||
-    parsed.hostname !== "file"
-  ) {
-    return undefined;
-  }
-
-  const encodedSource = parsed.pathname.replace(/^\//, "");
-  if (!encodedSource) {
-    return undefined;
-  }
-
-  let sourceUrl: string;
-  try {
-    sourceUrl = decodeURIComponent(encodedSource);
-  } catch {
-    return undefined;
-  }
-
-  if (!sourceUrl.startsWith("file://")) {
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  if (parsed.kind !== "local-file" || !parsed.fileUrl) {
     return undefined;
   }
 
   try {
-    return fileURLToPath(sourceUrl);
+    return fileURLToPath(parsed.fileUrl);
   } catch {
     return undefined;
   }

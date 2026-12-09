@@ -23,7 +23,8 @@ export function tokenMiserHooksNeedingConsent(hooks: CodexHookMetadataSummary[])
 }
 
 export function tokenMiserHooksApproved(hooks: CodexHookMetadataSummary[]): boolean {
-  return hooks.every((hook) => hook.trustStatus === "trusted" && hook.currentHash.length > 0);
+  return hooks.length > 0
+    && hooks.every((hook) => hook.trustStatus === "trusted" && hook.currentHash.length > 0);
 }
 
 export function tokenMiserConsentFingerprint(hooks: CodexHookMetadataSummary[]): string {

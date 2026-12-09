@@ -9,6 +9,7 @@ import type {
   NavigationThreadSummary,
   PrSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { ThreadMetaChips } from "../ThreadMetaChips";
 import { ThreadRow } from "../ThreadRow";
 import { createThreadRowPointerDragPreview } from "../thread-row-drag-preview";
 import {
@@ -16,6 +17,7 @@ import {
   endNativeDragInteraction,
 } from "../../../lib/native-drag-interaction";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
+import { checkLabelContentNameMatch } from "../../../test/ui-interaction-invariants";
 
 // Regression coverage for the unified chip-flow refactor (#188 / plan
 // 2026-05-05-001). The historical bug pattern was:
@@ -294,6 +296,35 @@ describe("ThreadRow chip flow", () => {
     expect(
       container.querySelector(".thread-row__heading")?.querySelector("button, [role='button']"),
     ).toBeNull();
+  });
+
+  it("hands a pointed-at binding chip to the row's card, not a tooltip of its own", () => {
+    const { container } = renderRow();
+    const chip = container.querySelector<HTMLElement>(".thread-row__chip--binding")!;
+    // The card marks the matching binding row (`messaging:<bindingId>`).
+    expect(chip).toHaveAttribute("data-card-fact", `messaging:${telegramBinding.bindingId}`);
+    fireEvent.mouseEnter(chip);
+    fireEvent.mouseOver(chip);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  // WCAG 2.5.3: a voice control user says the chip's visible label, elided or
+  // not, so its name starts with it. It used to start "Open binding actions for
+  // Telegram, …", which matched nothing on screen.
+  it.each([
+    ["with Unbind", true, "Wood chuck joke"],
+    ["without Unbind", false, "Git worktree sharing — research and every follow-up"],
+  ])("names the binding chip by its visible label (%s)", (_case, canUnbind, topic) => {
+    const { container } = renderRow({
+      thread: {
+        ...baseThread,
+        messagingBindings: [{ ...telegramBinding, conversationTitle: topic }],
+      },
+      ...(canUnbind ? {} : { onUnbindMessagingBinding: undefined }),
+    });
+    const chip = container.querySelector<HTMLElement>(".thread-row__chip--binding")!;
+    expect(chip.getAttribute("aria-label")).toContain("SuperGroup: PwrDrvr");
+    expect(checkLabelContentNameMatch(chip.parentElement!)).toEqual([]);
   });
 
   it("uses span[role=button] for the binding chip (not nested <button>)", () => {
@@ -914,6 +945,24 @@ describe("ThreadRow chip flow", () => {
   it("uses a fixed tooltip delay that does not require a stationary pointer", () => {
     vi.useFakeTimers();
     try {
+      // The branch tooltip shows where no row card does (the Star Map).
+      const chips = render(<ThreadMetaChips thread={baseThread} />);
+      const starMapBranchChip = within(chips.container).getByRole("button", {
+        name: "Copy branch feat/chips",
+      });
+      fireEvent.mouseEnter(starMapBranchChip);
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS / 2));
+      fireEvent.mouseMove(starMapBranchChip, { clientX: 40, clientY: 20 });
+      act(() => vi.advanceTimersByTime((TOOLTIP_HOVER_DELAY_MS / 2) - 1));
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByRole("tooltip")).toHaveTextContent("feat/chips");
+      fireEvent.mouseLeave(starMapBranchChip);
+      chips.unmount();
+
       renderRow({
         thread: {
           ...baseThread,
@@ -930,21 +979,6 @@ describe("ThreadRow chip flow", () => {
           ],
         },
       });
-
-      const branchChip = screen.getByRole("button", {
-        name: "Copy branch feat/chips",
-      });
-      fireEvent.mouseEnter(branchChip);
-      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
-
-      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS / 2));
-      fireEvent.mouseMove(branchChip, { clientX: 40, clientY: 20 });
-      act(() => vi.advanceTimersByTime((TOOLTIP_HOVER_DELAY_MS / 2) - 1));
-      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
-
-      act(() => vi.advanceTimersByTime(1));
-      expect(screen.getByRole("tooltip")).toHaveTextContent("feat/chips");
-      fireEvent.mouseLeave(branchChip);
 
       const prChip = screen.getByRole("button", {
         name: /Open pwrdrvr\/PwrAgent#123/,
@@ -978,12 +1012,8 @@ describe("ThreadRow chip flow", () => {
         baseAheadCommitCount: 0,
         isBehindBase: true,
       };
-      const props: React.ComponentProps<typeof ThreadRow> = {
-        thread: { ...baseThread, gitWorkingState },
-        onSelectThread: vi.fn(),
-        onOpenContextMenu: vi.fn(),
-      };
-      const view = render(<ThreadRow {...props} />);
+      // The Star Map's chips: no row card there, so the branch keeps its tooltip.
+      const view = render(<ThreadMetaChips thread={{ ...baseThread, gitWorkingState }} />);
 
       const branchChip = screen.getByRole("button", {
         name: "Copy branch feat/chips",
@@ -995,16 +1025,12 @@ describe("ThreadRow chip flow", () => {
       // An unchanged refresh result arrives as a new object; the open tooltip
       // must neither close nor change.
       view.rerender(
-        <ThreadRow
-          {...props}
-          thread={{ ...baseThread, gitWorkingState: { ...gitWorkingState } }}
-        />,
+        <ThreadMetaChips thread={{ ...baseThread, gitWorkingState: { ...gitWorkingState } }} />,
       );
       expect(screen.getByRole("tooltip")).toHaveTextContent("Behind base: 3 commits");
 
       view.rerender(
-        <ThreadRow
-          {...props}
+        <ThreadMetaChips
           thread={{
             ...baseThread,
             gitWorkingState: {

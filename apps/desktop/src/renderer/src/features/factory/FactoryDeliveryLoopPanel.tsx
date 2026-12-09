@@ -1,3 +1,4 @@
+import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, resolveLinearProjectOption, useLinearScopeDraft, useLinearScopeOptions } from "./FactoryLinearScope";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   FACTORY_DELIVERY_LOOP_COLUMNS,
@@ -299,29 +300,294 @@ export type FactoryDeliveryLoopCommandOutcome =
   | { ok: true; snapshot: FactoryDeliveryLoopSnapshot }
   | { ok: false; error: string };
 
+const DELIVERY_LOOP_IPC_CONCURRENCY = 2;
+
+export function FactoryDeliveryLoopPlanTable(props: {
+  actions: readonly FactoryDeliveryLoopPlannedAction[];
+  dryRun: boolean;
+}) {
+  const { actions, dryRun } = props;
+  return (
+    <div className="factory-dl-scroll-x">
+      <table className="factory-dl-plan">
+        <thead>
+          <tr>
+            <th>Issue</th>
+            <th>Action</th>
+            <th>Reason</th>
+          </tr>
+        </thead>
+        <tbody>
+          {actions.map((row) => {
+            const isDispatch = row.action.startsWith("dispatch_") && !row.deferredByTickCap;
+            const isHold = row.action === "hold" || row.action === "escalate" || row.action === "cancel_task";
+            const tone = isDispatch ? "dispatch" : isHold ? "hold" : "wait";
+            return (
+              <tr key={row.issueId}>
+                <td>{row.issueKey}</td>
+                <td className="factory-dl-plan__act" data-tone={tone}>
+                  {dryRun ? row.dryRunLabel : row.label}
+                </td>
+                <td className="factory-dl-plan__why">{row.reason}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function useFactoryDeliveryLoops(options: {
+  command?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
+  projectKeys: readonly string[];
+  linearTeamByProject?: Readonly<Record<string, string | undefined>>;
+  refreshNonce: number;
+  refreshOnSync?: boolean;
+  onReadSuccess?: (projectKey: string, observedAt: number) => void;
+  onReadFailure?: (projectKey: string, error: string) => void;
+}): {
+  snapshotsByProject: Readonly<Record<string, FactoryDeliveryLoopSnapshot | undefined>>;
+  snapshots: FactoryDeliveryLoopSnapshot[];
+  busy: boolean;
+  error?: string;
+  runCommand: (cmd: FactoryDeliveryLoopCommand) => Promise<boolean>;
+  runCommandResult: (cmd: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopCommandOutcome>;
+} {
+  const {
+    command,
+    projectKeys,
+    linearTeamByProject,
+    refreshNonce,
+    refreshOnSync,
+    onReadSuccess,
+    onReadFailure,
+  } = options;
+  const [snapshotsByProject, setSnapshotsByProject] = useState<
+    Record<string, FactoryDeliveryLoopSnapshot | undefined>
+  >({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const fetchedSignatureByKeyRef = useRef<Map<string, string>>(new Map());
+  const projectSeqRef = useRef<Map<string, number>>(new Map());
+  const inFlightCommandsRef = useRef(0);
+  const sessionRef = useRef(0);
+  const linearTeamByProjectRef = useRef(linearTeamByProject);
+  linearTeamByProjectRef.current = linearTeamByProject;
+  const onReadSuccessRef = useRef(onReadSuccess);
+  onReadSuccessRef.current = onReadSuccess;
+  const onReadFailureRef = useRef(onReadFailure);
+  onReadFailureRef.current = onReadFailure;
+
+  const nextProjectSeq = useCallback((projectKey: string): number => {
+    const next = (projectSeqRef.current.get(projectKey) ?? 0) + 1;
+    projectSeqRef.current.set(projectKey, next);
+    return next;
+  }, []);
+
+  const projectKeysSignature = projectKeys.join("\0");
+  const stableProjectKeys = useMemo(
+    () => (projectKeysSignature ? projectKeysSignature.split("\0") : []),
+    [projectKeysSignature],
+  );
+  const teamSignature = useMemo(
+    () => stableProjectKeys.map((key) => `${key}=${linearTeamByProject?.[key] ?? ""}`).join("\0"),
+    [linearTeamByProject, stableProjectKeys],
+  );
+
+  useEffect(() => {
+    fetchedSignatureByKeyRef.current.clear();
+  }, [command]);
+
+  useEffect(() => {
+    if (!command || stableProjectKeys.length === 0) {
+      fetchedSignatureByKeyRef.current.clear();
+      for (const key of projectSeqRef.current.keys()) {
+        nextProjectSeq(key);
+      }
+      setSnapshotsByProject({});
+      setError(undefined);
+      return;
+    }
+    const activeSet = new Set(stableProjectKeys);
+    for (const cachedKey of fetchedSignatureByKeyRef.current.keys()) {
+      if (!activeSet.has(cachedKey)) {
+        fetchedSignatureByKeyRef.current.delete(cachedKey);
+        nextProjectSeq(cachedKey);
+      }
+    }
+    setSnapshotsByProject((prev) => {
+      let pruned = false;
+      for (const key of Object.keys(prev)) {
+        if (!activeSet.has(key)) {
+          pruned = true;
+          break;
+        }
+      }
+      if (!pruned) return prev;
+      const next: Record<string, FactoryDeliveryLoopSnapshot | undefined> = {};
+      for (const key of stableProjectKeys) {
+        if (prev[key] !== undefined) next[key] = prev[key];
+      }
+      return next;
+    });
+    const pending: Array<{ projectKey: string; linearTeamKey?: string; signature: string; seq: number }> = [];
+    for (const projectKey of stableProjectKeys) {
+      const linearTeamKey = linearTeamByProjectRef.current?.[projectKey];
+      const signature = `${refreshNonce}:${refreshOnSync ? "sync" : "cache"}:${linearTeamKey ?? ""}`;
+      if (fetchedSignatureByKeyRef.current.get(projectKey) === signature) continue;
+      fetchedSignatureByKeyRef.current.set(projectKey, signature);
+      pending.push({ projectKey, linearTeamKey, signature, seq: nextProjectSeq(projectKey) });
+    }
+    if (pending.length === 0) return;
+
+    const session = ++sessionRef.current;
+    let active = true;
+    let cursor = 0;
+    const committedKeys = new Set<string>();
+    const concurrency = Math.min(DELIVERY_LOOP_IPC_CONCURRENCY, pending.length);
+
+    const worker = async () => {
+      while (active && cursor < pending.length) {
+        const entry = pending[cursor++]!;
+        try {
+          const result = await command({
+            action: "snapshot",
+            projectKey: entry.projectKey,
+            ...(entry.linearTeamKey ? { linearTeamKey: entry.linearTeamKey } : {}),
+            ...(refreshOnSync ? { refresh: true } : {}),
+          });
+          if (!active || sessionRef.current !== session) return;
+          if (projectSeqRef.current.get(entry.projectKey) !== entry.seq) {
+            committedKeys.add(entry.projectKey);
+            continue;
+          }
+          committedKeys.add(entry.projectKey);
+          setSnapshotsByProject((prev) => ({ ...prev, [entry.projectKey]: result }));
+          setError(undefined);
+          onReadSuccessRef.current?.(entry.projectKey, result.lastTick?.evaluatedAt ?? Date.now());
+        } catch (cause) {
+          if (fetchedSignatureByKeyRef.current.get(entry.projectKey) === entry.signature) {
+            fetchedSignatureByKeyRef.current.delete(entry.projectKey);
+          }
+          if (active && sessionRef.current === session && projectSeqRef.current.get(entry.projectKey) === entry.seq) {
+            const message = cause instanceof Error ? cause.message : "Could not read delivery loop.";
+            onReadFailureRef.current?.(entry.projectKey, message);
+          }
+        }
+      }
+    };
+
+    void Promise.all(Array.from({ length: concurrency }, worker));
+    return () => {
+      active = false;
+      for (const entry of pending) {
+        if (
+          !committedKeys.has(entry.projectKey)
+          && fetchedSignatureByKeyRef.current.get(entry.projectKey) === entry.signature
+        ) {
+          fetchedSignatureByKeyRef.current.delete(entry.projectKey);
+        }
+      }
+    };
+  }, [command, nextProjectSeq, refreshNonce, refreshOnSync, stableProjectKeys, teamSignature]);
+
+  const runCommandResult = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopCommandOutcome> => {
+    if (!command || !cmd.projectKey) {
+      return { ok: false, error: "Delivery loop is not available for this project." };
+    }
+    const requestedKey = cmd.projectKey;
+    const seq = nextProjectSeq(requestedKey);
+    inFlightCommandsRef.current += 1;
+    setBusy(true);
+    setError(undefined);
+    try {
+      let next = await command(cmd);
+      if (
+        refreshOnSync
+        && (cmd.action === "set_trackers" || cmd.action === "set_linear_team" || cmd.action === "set_linear_scope")
+      ) {
+        const refreshTeamKey = cmd.action === "set_linear_team"
+          ? cmd.linearTeamKey
+          : linearTeamByProjectRef.current?.[requestedKey];
+        try {
+          next = await command({
+            action: "snapshot",
+            projectKey: requestedKey,
+            ...(refreshTeamKey ? { linearTeamKey: refreshTeamKey } : {}),
+            refresh: true,
+          });
+        } catch {
+          // Keep the saved tracker configuration snapshot if read-only refresh fails.
+        }
+      }
+      if (projectSeqRef.current.get(requestedKey) === seq) {
+        setSnapshotsByProject((prev) => ({ ...prev, [requestedKey]: next }));
+      }
+      return { ok: true, snapshot: next };
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Could not update delivery loop.";
+      if (projectSeqRef.current.get(requestedKey) === seq) {
+        setError(message);
+      }
+      return { ok: false, error: message };
+    } finally {
+      inFlightCommandsRef.current = Math.max(0, inFlightCommandsRef.current - 1);
+      if (inFlightCommandsRef.current === 0) {
+        setBusy(false);
+      }
+    }
+  }, [command, nextProjectSeq, refreshOnSync]);
+
+  const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
+    const result = await runCommandResult(cmd);
+    return result.ok;
+  }, [runCommandResult]);
+
+  const snapshots = useMemo(() => {
+    const list: FactoryDeliveryLoopSnapshot[] = [];
+    for (const projectKey of stableProjectKeys) {
+      const snap = snapshotsByProject[projectKey];
+      if (snap && snap.projectKey === projectKey) list.push(snap);
+    }
+    return list;
+  }, [snapshotsByProject, stableProjectKeys]);
+
+  return { snapshotsByProject, snapshots, busy, error, runCommand, runCommandResult };
+}
+
 export function useFactoryDeliveryLoop(options: {
   command?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   projectKey?: string;
   linearTeamKey?: string;
   refreshNonce: number;
   refreshOnSync?: boolean;
+  onReadSuccess?: (projectKey: string, observedAt: number) => void;
+  onReadFailure?: (projectKey: string, error: string) => void;
 }): {
   snapshot?: FactoryDeliveryLoopSnapshot;
   busy: boolean;
+  stale: boolean;
   error?: string;
   runCommand: (cmd: FactoryDeliveryLoopCommand) => Promise<boolean>;
   runCommandResult: (cmd: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopCommandOutcome>;
 } {
-  const { command, projectKey, linearTeamKey, refreshNonce, refreshOnSync } = options;
+  const { command, projectKey, linearTeamKey, refreshNonce, refreshOnSync, onReadSuccess, onReadFailure } = options;
   const [snapshot, setSnapshot] = useState<FactoryDeliveryLoopSnapshot>();
   const [busy, setBusy] = useState(false);
+  const [stale, setStale] = useState(false);
   const [error, setError] = useState<string>();
   const activeKeyRef = useRef(projectKey);
   activeKeyRef.current = projectKey;
+  const onReadSuccessRef = useRef(onReadSuccess);
+  onReadSuccessRef.current = onReadSuccess;
+  const onReadFailureRef = useRef(onReadFailure);
+  onReadFailureRef.current = onReadFailure;
 
   useEffect(() => {
     if (!command || !projectKey) {
       setSnapshot(undefined);
+      setStale(false);
       setError(undefined);
       return;
     }
@@ -336,11 +602,17 @@ export function useFactoryDeliveryLoop(options: {
       (result) => {
         if (!active || activeKeyRef.current !== requestedKey) return;
         setSnapshot(result);
+        setStale(false);
         setError(undefined);
+        onReadSuccessRef.current?.(requestedKey, result.lastTick?.evaluatedAt ?? Date.now());
       },
-      () => {
+      (cause) => {
         if (!active || activeKeyRef.current !== requestedKey) return;
-        setSnapshot(undefined);
+        // Preserve the last good snapshot on failure and mark it stale (DESIGN_SPEC §5.3).
+        const message = cause instanceof Error ? cause.message : "Could not read delivery loop.";
+        setStale(true);
+        setError(message);
+        onReadFailureRef.current?.(requestedKey, message);
       },
     );
     return () => { active = false; };
@@ -355,7 +627,7 @@ export function useFactoryDeliveryLoop(options: {
       let next = await command(cmd);
       if (
         refreshOnSync
-        && (cmd.action === "set_trackers" || cmd.action === "set_linear_team")
+        && (cmd.action === "set_trackers" || cmd.action === "set_linear_team" || cmd.action === "set_linear_scope")
         && activeKeyRef.current === requestedKey
       ) {
         const refreshTeamKey = cmd.action === "set_linear_team" ? cmd.linearTeamKey : linearTeamKey;
@@ -393,7 +665,7 @@ export function useFactoryDeliveryLoop(options: {
   }, [runCommandResult]);
 
   const matched = snapshot && projectKey && snapshot.projectKey === projectKey ? snapshot : undefined;
-  return { snapshot: matched, busy, error, runCommand, runCommandResult };
+  return { snapshot: matched, busy, stale, error, runCommand, runCommandResult };
 }
 
 export function FactoryDeliveryLoopPanel(props: {
@@ -406,6 +678,34 @@ export function FactoryDeliveryLoopPanel(props: {
   const { snapshot, onCommand } = props;
   const { config, issues, lastTick } = snapshot;
   const busy = Boolean(props.busy);
+
+  const linearScope = {
+    linearTeamKey: config.linearTeamKey ?? null,
+    linearProjectId: config.linearProjectId ?? null,
+  };
+  const linearEnabled = config.enabledTrackers?.includes("linear") ?? true;
+  const linearDraft = useLinearScopeDraft(snapshot.projectKey, linearScope, (next) => {
+    const teamChanged = next.linearTeamKey !== linearScope.linearTeamKey;
+    void onCommand({
+      action: "set_linear_scope",
+      projectKey: snapshot.projectKey,
+      ...(teamChanged ? { linearTeamKey: next.linearTeamKey } : {}),
+      ...(teamChanged || next.linearProjectId !== linearScope.linearProjectId ? { linearProjectId: next.linearProjectId } : {}),
+    });
+  });
+  const linearOptions = useLinearScopeOptions(linearEnabled, linearDraft.selection.linearTeamKey);
+  const linearProjectName = (!linearDraft.awaitingProject
+    ? resolveLinearProjectOption(config.linearProjectId, linearOptions)?.name
+    : undefined) ?? config.linearProjectId;
+  const scopeControls = linearEnabled ? (
+    <div className="factory-loop-card__scope-note">
+      <FactoryLinearScopeFields selection={linearDraft.selection} options={linearOptions} disabled={busy}
+        awaitingProject={linearDraft.awaitingProject} onTeamChange={linearDraft.changeTeam} onChange={linearDraft.save} />
+      {!linearDraft.awaitingProject && linearScope.linearTeamKey && isWholeTeamScope(linearScope, linearOptions) ? (
+        <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} />
+      ) : null}
+    </div>
+  ) : null;
 
   const [selectedIssueId, setSelectedIssueId] = useState<string | undefined>(() => {
     const preferred = issues.find((item) => item.state === "requires_human")
@@ -472,6 +772,7 @@ export function FactoryDeliveryLoopPanel(props: {
                 <li>When a budget runs out, the issue moves to Requires human with its attempt log.</li>
               </ol>
               {props.error ? <p className="factory-warning" role="alert">{props.error}</p> : null}
+              {scopeControls}
               <div className="factory-dl-empty__actions">
                 <button
                   type="button"
@@ -480,7 +781,6 @@ export function FactoryDeliveryLoopPanel(props: {
                   onClick={() => void onCommand({
                     action: "enroll",
                     projectKey: snapshot.projectKey,
-                    ...(config.linearTeamKey ? { linearTeamKey: config.linearTeamKey } : {}),
                   })}
                 >
                   Enroll in dry run
@@ -570,11 +870,12 @@ export function FactoryDeliveryLoopPanel(props: {
         <div className="factory-dl__main">
           {props.error ? <p className="factory-warning" role="alert">{props.error}</p> : null}
 
+          {scopeControls}
           <div className="factory-dl-enroll">
             <div>
               <h2>
                 Delivery loop
-                {config.linearTeamKey ? ` · Linear team ${config.linearTeamKey}` : ""}
+                {config.linearTeamKey ? ` · Linear ${config.linearTeamKey}${linearProjectName ? ` / ${linearProjectName}` : " (whole team)"}` : ""}
               </h2>
               <p>
                 {liveAvailable ? (
@@ -711,33 +1012,7 @@ export function FactoryDeliveryLoopPanel(props: {
               <span className="factory-dl-sect__aside">one action per issue · live task fence</span>
             </div>
             {lastTick && lastTick.actions.length > 0 ? (
-              <div className="factory-dl-scroll-x">
-                <table className="factory-dl-plan">
-                  <thead>
-                    <tr>
-                      <th>Issue</th>
-                      <th>Action</th>
-                      <th>Reason</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {lastTick.actions.map((row) => {
-                      const isDispatch = row.action.startsWith("dispatch_") && !row.deferredByTickCap;
-                      const isHold = row.action === "hold" || row.action === "escalate" || row.action === "cancel_task";
-                      const tone = isDispatch ? "dispatch" : isHold ? "hold" : "wait";
-                      return (
-                        <tr key={row.issueId}>
-                          <td>{row.issueKey}</td>
-                          <td className="factory-dl-plan__act" data-tone={tone}>
-                            {dryRun ? row.dryRunLabel : row.label}
-                          </td>
-                          <td className="factory-dl-plan__why">{row.reason}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              <FactoryDeliveryLoopPlanTable actions={lastTick.actions} dryRun={dryRun} />
             ) : (
               <p className="factory-context">No issues are queued for the next tick yet.</p>
             )}

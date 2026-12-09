@@ -7,7 +7,9 @@ import {
   type McpConnectionStatus,
   type ScanAgentMcpConfigsResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
+import { GITHUB_MCP_PUBLIC_HOST, GITHUB_MCP_TOKEN_ENV } from "@pwragent/shared/github-mcp";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { GithubSetupPrefill } from "./GithubConnectionForm";
 import { tildifyPath } from "../../lib/tildify-path";
 import { McpServerIconBadge } from "./McpServerIconBadge";
 
@@ -30,6 +32,25 @@ function candidateTargetKey(candidate: AgentMcpImportCandidate): string {
     ?.toLowerCase()
     .replace(/\.(?:exe|cmd|bat)$/i, "") ?? "";
   return `stdio:${JSON.stringify([cmdBase, candidate.args ?? [], candidate.cwd ?? ""])}`;
+}
+
+/**
+ * The servers an agent-CLI scan found that are not set up here yet: one per
+ * server, though several CLIs may declare it, and none PwrAgent already has.
+ * `sourceLabels` names every CLI that declares one, in scan order.
+ */
+export function summarizeAgentMcpImport(scan: ScanAgentMcpConfigsResponse): {
+  count: number;
+  sourceLabels: string[];
+} {
+  const seenTargets = new Set<string>();
+  const sourceLabels: string[] = [];
+  for (const candidate of scan.candidates) {
+    if (candidate.conflict === "duplicate") continue;
+    seenTargets.add(candidateTargetKey(candidate));
+    if (!sourceLabels.includes(candidate.sourceLabel)) sourceLabels.push(candidate.sourceLabel);
+  }
+  return { count: seenTargets.size, sourceLabels };
 }
 
 function candidateSummaryLine(candidate: AgentMcpImportCandidate): string {
@@ -68,7 +89,7 @@ export function AgentMcpImportView(props: {
   disabled: boolean;
   onCopied: (connections: McpConnectionStatus | readonly McpConnectionStatus[], authorize?: boolean) => Promise<void>;
   onOpenCustom: (candidate: AgentMcpImportCandidate) => void;
-  onOpenGithub: (name?: string) => void;
+  onOpenGithub: (prefill?: GithubSetupPrefill) => void;
   onShowExisting: (connectionId: string) => void;
   onOpenBlankCustom: () => void;
 }) {
@@ -430,16 +451,34 @@ export function AgentMcpImportView(props: {
                             >
                               Show
                             </button>
-                          ) : candidate.importHint === "github_builtin" ? (
-                            <button
-                              className="button button--secondary"
-                              disabled={busy}
-                              type="button"
-                              onClick={() => props.onOpenGithub(candidate.serverName)}
-                            >
-                              Set up GitHub
-                            </button>
-                          ) : candidate.importHint === "missing_secret_value" ? (
+                          ) : candidate.importHint === "github_builtin" ? (() => {
+                            const hint = candidate.githubHint;
+                            const isEnterprise = hint
+                              ? (hint.enterprise ?? Boolean(hint.host && hint.host !== GITHUB_MCP_PUBLIC_HOST))
+                              : false;
+                            return (
+                              <button
+                                className="button button--secondary"
+                                disabled={busy}
+                                type="button"
+                                onClick={() => {
+                                  const droppedToken = Boolean(
+                                    candidate.env?.some((entry) => entry.name === GITHUB_MCP_TOKEN_ENV && entry.hasValue),
+                                  );
+                                  props.onOpenGithub({
+                                    name: candidate.serverName,
+                                    ...(hint?.host ? { host: hint.host } : (!isEnterprise ? { host: GITHUB_MCP_PUBLIC_HOST } : {})),
+                                    server: hint?.server ?? "hosted",
+                                    ...(hint?.command ? { command: hint.command } : {}),
+                                    enterprise: isEnterprise,
+                                    ...(droppedToken ? { importedTokenDropped: true } : {}),
+                                  });
+                                }}
+                              >
+                                {isEnterprise ? "Set up GitHub Enterprise" : "Set up GitHub"}
+                              </button>
+                            );
+                          })() : candidate.importHint === "missing_secret_value" ? (
                             <button
                               className="button button--secondary"
                               disabled={busy}

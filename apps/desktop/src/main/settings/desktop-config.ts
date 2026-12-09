@@ -178,7 +178,12 @@ import {
   sanitizeMessagingContactLabel,
 } from "@pwragent/shared/messaging-contact-labels";
 import { DEFAULT_PASTED_IMAGE_MAX_PATCHES } from "../../shared/image-normalization";
-import { factoryProjectSettingsEdit, readFactoryProjectSettings } from "./factory-project-policy";
+import {
+  factoryProjectSettingsEdit,
+  factoryRefineryAssignmentEdit,
+  readFactoryProjectSettings,
+  readFactoryRefineryAssignments,
+} from "./factory-project-policy";
 import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
@@ -318,6 +323,7 @@ export type DesktopSettingsConfig = {
     projectPolicies?: Record<string, import("@pwragent/shared/factory-autopilot").FactoryLocalProjectPolicy>;
     tracking?: Record<string, boolean>;
     workflowLibrary?: import("@pwragent/shared/factory-workflow").FactoryWorkflowLibrarySnapshot;
+    refineryAssignments?: Record<string, import("@pwragent/shared/factory-refinery").FactoryRefineryAssignment>;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -349,6 +355,8 @@ export type DesktopSettingsConfig = {
     allowFilePull?: boolean;
     allowFilePullOutsideThreadDirectories?: boolean;
     filePushDirectory?: string;
+    remoteProjectRoots?: string[];
+    remoteProjectManagerIds?: string[];
     publicUrl?: string;
     gatewayUrl?: string;
     gatewayEndpoints?: string[];
@@ -2608,6 +2616,9 @@ export function desktopSettingsPatchToEdits(
       value: patch.factory.requireExactHeadReview,
     });
   }
+  if (patch.factory?.refineryAssignment) {
+    edits.push(factoryRefineryAssignmentEdit(currentTables.factory?.refinery, patch.factory.refineryAssignment));
+  }
 
   return edits;
 }
@@ -3014,9 +3025,11 @@ function normalizeDesktopConfig(
       const hasWorkflowLibrary = workflowLibrary.workflows.length > 0
         || workflowLibrary.snippets.length > 0
         || Object.keys(workflowLibrary.assignments).length > 0;
+      const refineryAssignments = readFactoryRefineryAssignments(factory?.refinery);
       return {
         ...readFactoryProjectSettings(factory?.projects),
         ...(hasWorkflowLibrary ? { workflowLibrary } : {}),
+        ...(refineryAssignments ? { refineryAssignments } : {}),
         requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
       };
     })(),
@@ -3045,6 +3058,8 @@ function normalizeDesktopConfig(
       allowFilePull: readBoolean(federation?.allow_file_pull),
       allowFilePullOutsideThreadDirectories: readBoolean(federation?.allow_file_pull_outside_thread_directories),
       filePushDirectory: readString(federation?.file_push_directory),
+      remoteProjectRoots: readStringArray(federation?.remote_project_roots),
+      remoteProjectManagerIds: readStringArray(federation?.remote_project_manager_ids),
       publicUrl: readString(federation?.public_url),
       gatewayUrl: readString(federation?.gateway_url),
       gatewayEndpoints: readEndpointList(federation?.gateway_endpoints),

@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
-import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
-import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import { createEmptyDeliveryLoopAttempts, defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryAutopilotProjectSnapshot, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryProjectOption,
   FactoryProjectProjection,
@@ -9,9 +9,24 @@ import type {
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { FactoryLocalItem, FactoryPlannedStep } from "@pwragent/shared/factory-workflow";
 import { NAVIGATION_QUERY_PROTOCOL_VERSION } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
+import {
+  checkFocusRingContainment,
+  checkInlineIconGap,
+  checkInteractiveHitTests,
+  checkLayoutBoxPreserved,
+  checkNoHorizontalOverflow,
+  checkPaneContentInsets,
+  checkPopoverViewportBounds,
+  checkStackedSectionGaps,
+  describeElement,
+  rectSnapshot,
+  type InvariantViolation,
+  type RectSnapshot,
+} from "./ui-invariants";
 import "../src/renderer/src/styles/app.css";
 import "../src/renderer/src/features/factory/factory.css";
 
@@ -23,14 +38,25 @@ const HEAD_OID = (n: number) => `${n}`.padStart(40, "c");
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
+const linearScopeFixture = params.get("linearScope") === "1" || params.get("linearScope") === "many";
+// "many" lists enough projects that the project field becomes a search popover.
+const manyLinearProjects = params.get("linearScope") === "many";
+const LINEAR_PROJECT_NAMES = [
+  "Archive Tools", "Billing", "Cartography", "Dormer", "Echo", "Fjord", "Garnet", "Harbor", "Iris", "Juniper",
+  "Kestrel", "Lumen", "Mesa", "Nimbus", "Onyx", "Pylon", "Quill", "Rgit", "Sable", "Tern", "Umber",
+  "Vesper", "Willow", "Xenon", "Yarrow", "Zephyr", "Alder", "Basalt", "Cobalt", "Delta", "Ember",
+];
+const selectedLinearProject = new Map<string, string | null>();
 const errorBanner = params.get("errorBanner") === "1";
+const withLocalItem = params.get("local") === "1";
+const withSpecRun = params.get("spec") === "1";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 window.localStorage.clear();
 
 const pwrAgnt: FactoryProjectOption = {
   key: "directory:/Users/harold/pwrdrvr/PwrAgnt",
-  label: "PwrAgnt",
+  label: params.has("outside") ? "Aster" : "PwrAgnt",
   path: "/Users/harold/pwrdrvr/PwrAgnt",
   origin: { owner: "pwrdrvr", repository: "PwrAgnt" },
   tracked: true,
@@ -74,6 +100,48 @@ const untrackableDir: FactoryProjectOption = {
   path: "/Users/harold/notes/scratch-notes",
   tracked: false,
 };
+
+function externalThreadSnapshot(projectKey: string, showOutside: boolean): FactoryDeliveryLoopSnapshot {
+  const threadRef = "pwragent://thread/aster-rollout?backend=codex";
+  const issueFields = {
+    source: "linear" as const, labels: [], updatedAt: NOW, blockedBy: [],
+    preflightStatus: "posted" as const, attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const config = {
+    ...defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "AST" }),
+    enrolled: true,
+  };
+  return {
+    projectKey, config, linearConnected: true, liveExecutionAvailable: true,
+    issues: [
+      { ...issueFields, id: "export", key: "AST-16", title: "Stream large archive exports", state: "todo" },
+      { ...issueFields, id: "retry", key: "AST-19", title: "Retry stalled import batches", state: "in_progress" },
+      { ...issueFields, id: "schedule", key: "AST-25", title: "Keep archived schedules out of reports", state: "in_progress" },
+    ],
+    ...(showOutside ? {
+      externalThreads: [{
+        title: "Coordinate the Aster archive rollout", threadRef, hostLabel: "Studio Mac",
+        status: "active" as const, issueKeys: ["AST-16", "AST-19"], adoptableIssueKeys: ["AST-16", "AST-19"],
+      }, {
+        title: "Audit release notes", threadRef: "pwragent://thread/aster-notes?backend=claude",
+        hostLabel: "Build Mac", status: "idle" as const, issueKeys: [], adoptableIssueKeys: [],
+      }, ...Array.from({ length: params.get("outside") === "overflow" ? 40 : 0 }, (_, index) => ({
+        title: `Audit archive batch ${index + 1}`, threadRef: `pwragent://thread/batch-${index}?backend=codex`,
+        hostLabel: "Build Mac", status: "idle" as const, issueKeys: [], adoptableIssueKeys: [],
+      }))],
+      dispatchHoldsByIssueId: {
+        export: { kind: "external_thread", reason: "Active in thread Coordinate the Aster archive rollout (managed outside Factory)", threadRef },
+        retry: { kind: "external_thread", reason: "Active in thread Coordinate the Aster archive rollout (managed outside Factory)", threadRef },
+        schedule: { kind: "tracker_in_progress", reason: "Already In Progress in the tracker (managed outside Factory)" },
+      },
+      lastTick: {
+        dryRun: true, evaluatedAt: NOW, actions: [], cycleGroups: [],
+        controls: { ok: true, errors: [], issuesRead: 3 },
+        tickBudgetUsed: { implement: 0, fix: 0, reviewer: 0, preflight: 0, notifications: 0 },
+      },
+    } : {}),
+  };
+}
 
 function pr(
   repo: string,
@@ -298,6 +366,32 @@ const docsPrs: FactoryPullRequestProjection[] = [
   }),
 ];
 
+// A red-main run still in Spec: no PR yet, so its Queue row leads with the
+// spec chip instead of a PR number or branch mark.
+const specRuns = (policy: FactoryAutopilotProjectSnapshot["policy"]): FactoryRun[] => withSpecRun
+  ? [{
+    id: "run-spec-red-main",
+    projectKey: pwrAgnt.key,
+    repository: "pwrdrvr/PwrAgnt",
+    sourceKey: "red_main:ci",
+    source: { kind: "red_main", repository: "pwrdrvr/PwrAgnt", workflowName: "ci" },
+    title: "Restore the flaky snapshot upload retry on main",
+    referenceLabel: "main · ci",
+    policy,
+    stage: "spec",
+    status: "needs_you",
+    changedFiles: [],
+    spec: { required: true, approved: false },
+    review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+    threads: {},
+    steps: [],
+    spendUsd: 0,
+    revision: 1,
+    createdAt: NOW - 30 * MIN,
+    updatedAt: NOW - 12 * MIN,
+  }]
+  : [];
+
 const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
   [pwrAgnt.key]: {
     projectKey: pwrAgnt.key,
@@ -354,6 +448,9 @@ const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
     observedAt: NOW,
   },
 };
+
+const pwrAgntSnapshot = snapshots[pwrAgnt.key]!;
+pwrAgntSnapshot.runs = specRuns(pwrAgntSnapshot.policy);
 
 const sampleTodos: ThreadTodo[] = [
   {
@@ -423,6 +520,63 @@ const fixtureBackends = [
   },
 ] as unknown as BackendSummary[];
 
+const localCommitStep: FactoryPlannedStep = {
+  step: { id: "step-commit", kind: "commit", label: "Commit", gate: "auto" },
+  phase: "pre_pr",
+  status: "done",
+  subLabel: "↑3",
+};
+const localOpenPrStep: FactoryPlannedStep = {
+  step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask" },
+  phase: "pre_pr",
+  status: "current",
+  subLabel: "Ready",
+};
+
+// A detached pre-PR thread on this Mac: the Factory window shows it in the
+// Queue's Needs-you lane and, when selected, in FactoryLocalDrawer.
+const localItems: FactoryLocalItem[] = [
+  {
+    key: "thread:codex:thr-local-checksum",
+    projectKey: pwrAgnt.key,
+    projectLabel: pwrAgnt.label,
+    backend: "codex",
+    threadId: "thr-local-checksum",
+    threadRef: "pwragent://thread/codex/thr-local-checksum",
+    title: "Stream checksum validation for snapshot uploads",
+    harnessLabel: "Codex · gpt-5.5",
+    detached: true,
+    baseBranch: "main",
+    headOid: HEAD_OID(77),
+    agentRunning: false,
+    lastActivityAt: NOW - 42 * MIN,
+    git: {
+      dirtyFiles: 0,
+      dirtyAdditions: 0,
+      dirtyDeletions: 0,
+      untrackedFiles: 0,
+      unpushedCommits: 3,
+      baseAheadCommitCount: 3,
+      baseBehindCommitCount: 1,
+    },
+    review: { status: "none", open: 0, rounds: 0 },
+    workflowId: "pr-early",
+    workflowName: "PR Early",
+    prMode: "early",
+    plan: [localCommitStep, localOpenPrStep],
+    disposition: {
+      lane: "needs_you",
+      reasonRank: 1,
+      pill: "Open PR",
+      pillKind: "decision",
+      reasonLine: "Open PR · Ready",
+      auto: false,
+      nextStep: localOpenPrStep,
+    },
+    badges: [],
+  },
+];
+
 const api: Partial<DesktopApi> = {
   getNavigationLaunchpadConfig: async () => ({
     protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
@@ -432,7 +586,7 @@ const api: Partial<DesktopApi> = {
   materializeDirectoryLaunchpad: (async () => ({ backend: "codex", threadId: "fixture-brief" })) as unknown as DesktopApi["materializeDirectoryLaunchpad"],
   submitThreadReply: (async () => ({ backend: "codex", threadId: "fixture-brief", queueStatus: "started" })) as unknown as DesktopApi["submitThreadReply"],
   listBackends: async () => ({ fetchedAt: NOW, backends: fixtureBackends }),
-  listFactoryProjects: async () => projectsList,
+  listFactoryProjects: async () => params.has("outside") ? [pwrAgnt] : projectsList,
   readFactoryProjectsBatch: async (req) => {
     if (errorBanner) {
       throw new Error("Local Git is temporarily busy while loading Factory projects. Retry in a moment.");
@@ -450,6 +604,17 @@ const api: Partial<DesktopApi> = {
     return makeProjection(req.projectKey);
   },
   openFactoryThread: async () => undefined,
+  ...(withLocalItem
+    ? {
+      readFactoryLocalItems: async (req) => localItems.filter((item) => req.projectKeys.includes(item.projectKey)),
+    } satisfies Partial<DesktopApi>
+    : {}),
+  mergeFactoryPullRequest: async (req) => ({
+    ok: true as const,
+    prNumber: req.prNumber,
+    headOid: req.expectedHeadOid,
+    mergeCommitSha: req.expectedHeadOid,
+  }),
   factoryAutopilot: (async (req) => {
     if (req.action === "set_project_tracking") {
       projectsList = projectsList.map((p) => (p.key === req.projectKey ? { ...p, tracked: req.tracked } : p));
@@ -478,7 +643,51 @@ const api: Partial<DesktopApi> = {
     }
     return existing;
   }) as DesktopApi["factoryAutopilot"],
+  readFactoryLinearScopeOptions: linearScopeFixture ? async (teamKey) => teamKey
+    ? {
+      projects: manyLinearProjects
+        ? [
+          { id: "aster-project", name: "Aster Web", identifier: "AST-WEB" },
+          ...LINEAR_PROJECT_NAMES.map((name, index) => ({
+            id: index === 0 ? "archive-project" : `project-${index}`,
+            name,
+            identifier: `AST-${index}`,
+          })),
+        ]
+        : [{ id: "aster-project", name: "Aster Web" }, { id: "archive-project", name: "Archive Tools" }],
+    }
+    : { teams: [{ key: "AST", name: "Aster Engineering" }] }
+    : undefined,
   factoryDeliveryLoop: async (req) => {
+    if (linearScopeFixture) {
+      if (req.action === "set_linear_scope" && req.linearProjectId !== undefined) {
+        selectedLinearProject.set(req.projectKey, req.linearProjectId);
+      }
+      return {
+        projectKey: req.projectKey,
+        linearConnected: true,
+        liveExecutionAvailable: true,
+        config: {
+          ...defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "AST" }),
+          linearProjectId: selectedLinearProject.get(req.projectKey),
+          enrolled: true,
+          mode: "live",
+          enabledTrackers: ["local", "linear"],
+        },
+        linearIssueCounts: {
+          todo: 0,
+          otherStatuses: [{ name: "Backlog", count: 3 }, { name: "In Progress", count: 7 }],
+          truncated: false,
+        },
+        issues: [],
+      };
+    }
+    if (params.has("outside") && req.projectKey === pwrAgnt.key) {
+      if (req.action === "adopt_thread" && params.get("outside") === "busy") {
+        return new Promise<FactoryDeliveryLoopSnapshot>(() => undefined);
+      }
+      return externalThreadSnapshot(req.projectKey, params.get("outside") !== "before");
+    }
     const baseCfg = defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "PWR" });
     return {
       projectKey: req.projectKey,
@@ -569,13 +778,251 @@ const api: Partial<DesktopApi> = {
     };
   },
   listThreadTodos: async () => ({
-    todos: sampleTodos,
+    todos: params.has("outside") ? [] : sampleTodos,
     mergeMethods: { defaultMethod: "squash", byProject: {} },
   }),
   copyText: async () => undefined,
 };
 
-const host = window as unknown as { pwragent?: Partial<DesktopApi> };
+const host = window as unknown as {
+  pwragent?: Partial<DesktopApi>;
+  factoryInvariants?: FactoryInvariantsHandle;
+};
 host.pwragent = api;
+
+export type FactoryFaultInjectionKind =
+  | "none"
+  | "viewbar-overflow"
+  | "scope-popover-clips-right"
+  | "merge-method-occluded"
+  | "detail-pane-unpadded"
+  | "detail-pane-double-padding"
+  | "rail-mark-gap-collapsed";
+
+export interface FactoryInvariantsHandle {
+  waitSettled: () => Promise<void>;
+  setTheme: (nextTheme: "dark" | "light") => Promise<void>;
+  injectFault: (fault: FactoryFaultInjectionKind) => Promise<void>;
+  checkSurface: (options?: {
+    surface?: string;
+    allowHorizontalScrollSelector?: string;
+    ignoreControlSelector?: string;
+    ignoreHitTestSelector?: string;
+    probeCorners?: boolean;
+  }) => {
+    violations: InvariantViolation[];
+    stats: {
+      checkedLanes: number;
+      checkedControls: number;
+      hitTestedControls: number;
+    };
+  };
+  checkPopover: (selector: string, options?: {
+    surface?: string;
+    expectedBox?: RectSnapshot;
+  }) => {
+    box: RectSnapshot | null;
+    violations: InvariantViolation[];
+    hitTestedControls: number;
+  };
+  checkViewbarFocusRings: () => {
+    checked: number;
+    violations: InvariantViolation[];
+  };
+  checkBodyLayoutPreserved: () => InvariantViolation[];
+  checkDetailPanes: () => {
+    panes: Array<{
+      label: string;
+      checkedBoxes: number;
+      checkedPairs: number;
+      minLeftInset: number;
+      minRightInset: number;
+      minTopInset: number;
+    }>;
+    railMarks: number;
+    violations: InvariantViolation[];
+  };
+}
+
+/** Pane edges may only be touched by the bands that own the pane's padding. */
+const DETAIL_PANE_FULL_BLEED = ".factory-drawer-v3__head, .factory-drawer-v3__scroll";
+const DETAIL_PANE_MIN_INSET = 16;
+const DETAIL_PANE_MAX_INSET = 32;
+const DETAIL_PANE_MIN_TOP_INSET = 10;
+const DETAIL_SECTION_MIN_GAP = 8;
+const RAIL_ICON_MIN_GAP = 4;
+
+async function waitSettled(): Promise<void> {
+  if (document.fonts) {
+    await document.fonts.ready;
+  }
+  await new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  });
+}
+
+const FAULT_STYLE_ID = "factory-invariants-fault-style";
+
+const FAULT_CSS: Record<Exclude<FactoryFaultInjectionKind, "none">, string> = {
+  "viewbar-overflow": ".factory-viewbar { min-width: 1800px !important; }",
+  "scope-popover-clips-right": ".factory-scope-menu { left: calc(100vw - 80px) !important; width: 320px !important; }",
+  "merge-method-occluded": ".factory-decision-v3__row::after { content: ''; position: fixed; inset: 0; z-index: 9999; pointer-events: auto; }",
+  "detail-pane-unpadded": ".factory-drawer-v3__head, .factory-drawer-v3__scroll { padding: 0 !important; gap: 0 !important; }",
+  "detail-pane-double-padding": ".factory-drawer { padding-inline: 24px !important; }",
+  "rail-mark-gap-collapsed": ".factory-rail-row__branch-mark, .factory-rail-row__num, .factory-rail-row__title-wrap .factory-spec-chip { margin-right: 0 !important; }",
+};
+
+host.factoryInvariants = {
+  waitSettled,
+  async setTheme(nextTheme) {
+    document.documentElement.setAttribute("data-theme", nextTheme);
+    await waitSettled();
+  },
+  async injectFault(fault) {
+    document.getElementById(FAULT_STYLE_ID)?.remove();
+    if (fault !== "none") {
+      const style = document.createElement("style");
+      style.id = FAULT_STYLE_ID;
+      style.textContent = FAULT_CSS[fault];
+      document.head.appendChild(style);
+    }
+    await waitSettled();
+  },
+  checkSurface(options = {}) {
+    const surface = options.surface ?? "factory-window";
+    const root = document.querySelector<HTMLElement>("[data-testid='factory-window']") ?? document.body;
+    const overflow = checkNoHorizontalOverflow(root, {
+      surface,
+      allowHorizontalScrollSelector: options.allowHorizontalScrollSelector,
+      ignoreControlSelector: options.ignoreControlSelector,
+    });
+    const hit = checkInteractiveHitTests(root, {
+      surface,
+      probeCorners: options.probeCorners ?? true,
+      ignoreSelector: options.ignoreHitTestSelector,
+    });
+    return {
+      violations: [...overflow.violations, ...hit.violations],
+      stats: {
+        checkedLanes: overflow.checkedLanes,
+        checkedControls: overflow.checkedControls,
+        hitTestedControls: hit.checked,
+      },
+    };
+  },
+  checkPopover(selector, options = {}) {
+    const surface = options.surface ?? selector;
+    const popover = document.querySelector<HTMLElement>(selector);
+    if (!popover) {
+      return {
+        box: null,
+        violations: [{
+          invariant: "popover-viewport-bounds",
+          surface,
+          target: selector,
+          detail: `Expected popover ${selector} to be mounted`,
+        }],
+        hitTestedControls: 0,
+      };
+    }
+    const boundsViolations = checkPopoverViewportBounds(popover, {
+      surface,
+      expectedBox: options.expectedBox,
+    });
+    const overflow = checkNoHorizontalOverflow(popover, { surface });
+    const hit = checkInteractiveHitTests(popover, {
+      surface,
+      clipElement: popover,
+      probeCorners: true,
+    });
+    return {
+      box: rectSnapshot(popover.getBoundingClientRect()),
+      violations: [...boundsViolations, ...overflow.violations, ...hit.violations],
+      hitTestedControls: hit.checked,
+    };
+  },
+  checkViewbarFocusRings() {
+    const viewbar = document.querySelector<HTMLElement>(".factory-viewbar");
+    if (!viewbar) {
+      return {
+        checked: 0,
+        violations: [{
+          invariant: "focus-ring-containment",
+          surface: "factory-viewbar",
+          target: ".factory-viewbar",
+          detail: "Factory viewbar is not mounted",
+        }],
+      };
+    }
+    const controls = [...viewbar.querySelectorAll<HTMLElement>("button:not(:disabled)")].filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const violations: InvariantViolation[] = [];
+    for (const control of controls) {
+      violations.push(
+        ...checkFocusRingContainment(control, viewbar, {
+          surface: "factory-viewbar",
+          tolerancePx: 1.5,
+        }),
+      );
+    }
+    return { checked: controls.length, violations };
+  },
+  checkBodyLayoutPreserved() {
+    return checkLayoutBoxPreserved([
+      { surface: "factory-window", selector: ".factory-viewbar", minWidth: 280, minHeight: 32 },
+      { surface: "factory-window", selector: ".factory-v3-body", minWidth: 280, minHeight: 160 },
+    ]);
+  },
+  checkDetailPanes() {
+    const violations: InvariantViolation[] = [];
+    const panes = [...document.querySelectorAll<HTMLElement>("[data-testid='factory-window'] .factory-drawer")]
+      .filter((pane) => pane.getBoundingClientRect().width > 0)
+      .map((pane) => {
+        const label = pane.getAttribute("data-testid") ?? pane.getAttribute("aria-label") ?? describeElement(pane);
+        const insets = checkPaneContentInsets(pane, {
+          surface: label,
+          minInset: DETAIL_PANE_MIN_INSET,
+          maxInset: DETAIL_PANE_MAX_INSET,
+          minTopInset: DETAIL_PANE_MIN_TOP_INSET,
+          fullBleedSelector: DETAIL_PANE_FULL_BLEED,
+        });
+        violations.push(...insets.violations);
+        let checkedPairs = 0;
+        for (const column of pane.querySelectorAll(".factory-drawer-v3__scroll")) {
+          const gaps = checkStackedSectionGaps(column, { surface: label, minGap: DETAIL_SECTION_MIN_GAP });
+          violations.push(...gaps.violations);
+          checkedPairs += gaps.checkedPairs;
+        }
+        return {
+          label,
+          checkedBoxes: insets.checkedBoxes,
+          checkedPairs,
+          minLeftInset: Number(insets.minLeftInset.toFixed(1)),
+          minRightInset: Number(insets.minRightInset.toFixed(1)),
+          minTopInset: Number(insets.minTopInset.toFixed(1)),
+        };
+      });
+    let railMarks = 0;
+    for (const row of document.querySelectorAll(".factory-rail-row")) {
+      const mark = row.querySelector(".factory-rail-row__branch-mark, .factory-rail-row__num, .factory-spec-chip");
+      const title = row.querySelector(".factory-rail-row__title");
+      if (!mark || !title || mark.getBoundingClientRect().width === 0) continue;
+      railMarks += 1;
+      violations.push(...checkInlineIconGap(mark, title, {
+        surface: "factory-queue-rail",
+        minGap: RAIL_ICON_MIN_GAP,
+      }).violations);
+    }
+    return { panes, railMarks, violations };
+  },
+};
+
+declare global {
+  interface Window {
+    factoryInvariants?: FactoryInvariantsHandle;
+  }
+}
 
 createRoot(document.getElementById("root")!).render(<FactoryWindow />);

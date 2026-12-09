@@ -35,6 +35,7 @@ import {
   createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
 import { registryModules } from "../app-server/backend-registry-wiring";
+import { PWRAGENT_TOOL_SEARCH, VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
 import fc from "fast-check";
 import { FEDERATION_BACKEND_METHODS, FEDERATION_BACKEND_METHOD_CAPABILITIES, registerFederationBackendHandlers, type FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
@@ -1262,7 +1263,7 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
-  it("admits a newly created stock 0.160 director with its generic discovery catalog", async () => {
+  it("admits a newly created stock 0.160 thread with its generic discovery catalog", async () => {
     const codexClient = voiceClient({ initializeResult: { userAgent: "codex/0.160.0" }, serverCapabilities: {} });
     const onEvent = vi.spyOn(codexClient, "onRealtimeEvent");
     const onDisconnect = vi.spyOn(codexClient, "onRealtimeDisconnect");
@@ -1322,7 +1323,7 @@ describe("DesktopBackendRegistry", () => {
     const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
     try {
       await expect(registry.acquireNativeVoiceBackend("persisted-manager")).rejects.toThrow("Select a supported PwrAgent managed Codex runtime");
-      await expect(registry.acquireNativeVoiceBackend("changed-catalog")).rejects.toThrow("Restarting the app or recreating the Voice manager does not add tool-refresh support");
+      await expect(registry.acquireNativeVoiceBackend("changed-catalog")).rejects.toThrow("Restarting the app does not add tool-refresh support");
       expect(client.refreshThreadTools).not.toHaveBeenCalled();
       await emitStartedTurn(registry, "codex", "persisted-manager", "sample-active-turn");
       const voice = await registry.acquireNativeVoiceBackend("persisted-manager");
@@ -1331,83 +1332,81 @@ describe("DesktopBackendRegistry", () => {
     } finally { await registry.close(); }
   });
 
-  it("restores the remembered stock director after restart with current settings and no catalog replacement", async () => {
-    const threadId = "persisted-director";
-    const resume = vi.fn(async (_params: Parameters<CodexAppServerClient["resumeNativeVoiceThread"]>[0]) => {});
-    const client = Object.assign(voiceClient({ initializeResult: { userAgent: "codex/0.160.0" }, serverCapabilities: {} }), {
-      prepareFreshNativeVoiceThread: vi.fn(async () => false), resumeNativeVoiceThread: resume,
+  it("keeps a Director worker private and retires the saved manager identity only when idle", async () => {
+    const legacy = { backend: "codex", threadId: "renamed-legacy" };
+    const threadId = "private-director";
+    let status: AppServerThreadSummary["threadStatus"] = "active";
+    let saved: typeof legacy | undefined = legacy;
+    const clearVoiceManagerThread = vi.fn(() => { saved = undefined; });
+    const retire = vi.fn(async () => {});
+    let receive!: Parameters<CodexAppServerClient["startDirectorWorker"]>[1];
+    const startDirectorWorker = vi.fn(async (
+      _settings: Parameters<CodexAppServerClient["startDirectorWorker"]>[0],
+      handlers: Parameters<CodexAppServerClient["startDirectorWorker"]>[1],
+    ) => {
+      receive = handlers;
+      return {
+        threadId, retire,
+        start: async () => {}, stop: async () => {}, text: async () => {},
+        onEvent: () => () => {}, onDisconnect: () => () => {},
+      };
     });
-    const overlayStore = { ...createOverlayStoreMock({ overlays: {
-      [`codex:${threadId}`]: { backend: "codex", threadId, model: "gpt-5.4", reasoningEffort: "high", serviceTier: "priority", executionMode: "full-access", extraLinkedDirectories: [] },
-    } }), getVoiceManagerThread: () => ({ backend: "codex", threadId }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
-    try {
-      const voice = await registry.acquireNativeVoiceBackend(threadId);
-      expect(resume).toHaveBeenCalledWith(expect.objectContaining({
-        threadId, model: "gpt-5.4", reasoningEffort: "high", serviceTier: "priority", approvalPolicy: "never", sandbox: "danger-full-access",
-      }));
-      expect(resume.mock.calls[0]).toHaveLength(1);
-      expect(resume.mock.calls[0][0]).not.toHaveProperty("dynamicTools");
-      expect(client.refreshThreadTools).not.toHaveBeenCalled();
-      expect(client.startTurnCalls).toHaveLength(0);
-      expect(client.startRealtime).not.toHaveBeenCalled();
-      voice.release();
-      await emitStartedTurn(registry, "codex", threadId, "sample-active-turn");
-      const active = await registry.acquireNativeVoiceBackend(threadId);
-      expect(resume).toHaveBeenCalledOnce();
-      const searched = await client.emitRequest({ method: "item/tool/call", params: {
-        threadId, turnId: "sample-active-turn", callId: "restored-search", requestId: "restored-search",
-        namespace: "pwragent", tool: "tool_search", arguments: { query: "get_thread_status", limit: 1 },
-      } } as AppServerPendingRequestNotification) as { success: boolean; contentItems: Array<{ text: string }> };
-      expect(searched.success).toBe(true);
-      expect(JSON.parse(searched.contentItems[0].text).tools[0]).toMatchObject({ name: "get_thread_status", inputSchema: { type: "object" } });
-      active.release();
-    } finally { await registry.close(); }
-  });
-
-  it("keeps ordinary idle threads and custom director environments behind verified refresh", async () => {
-    const resume = vi.fn(async (_params: Parameters<CodexAppServerClient["resumeNativeVoiceThread"]>[0]) => {});
-    const client = Object.assign(voiceClient({ initializeResult: { userAgent: "codex/0.160.0" }, serverCapabilities: {} }), {
-      prepareFreshNativeVoiceThread: vi.fn(async () => false), resumeNativeVoiceThread: resume,
-    });
-    const runtime: CodexThreadEnvironmentRuntime = {
-      environmentId: "sample-env", environmentName: "Sample environment", executionTarget: "local",
-      cwd: "/sample/voice-manager", shellEnvironment: { SAMPLE_TOOLCHAIN: "changed" },
-    };
-    const overlayStore = { ...createOverlayStoreMock({ overlays: {
-      "codex:persisted-director": { backend: "codex", threadId: "persisted-director", codexEnvironmentRuntime: runtime, extraLinkedDirectories: [] },
-    } }), getVoiceManagerThread: () => ({ backend: "codex", threadId: "persisted-director" }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
-    try {
-      for (const threadId of ["ordinary-thread", "persisted-director"]) {
-        await expect(registry.acquireNativeVoiceBackend(threadId)).rejects.toThrow("Select a supported PwrAgent managed Codex runtime");
-      }
-      expect(resume).not.toHaveBeenCalled();
-    } finally { await registry.close(); }
-  });
-
-  it("prefers negotiated director refresh when available and propagates stock restoration failures", async () => {
-    const resume = vi.fn(async (_params: Parameters<CodexAppServerClient["resumeNativeVoiceThread"]>[0]) => { throw new Error("Sample restoration rejected"); });
     const client = Object.assign(voiceClient(), {
-      prepareFreshNativeVoiceThread: vi.fn(async () => false), resumeNativeVoiceThread: resume,
+      startDirectorWorker,
+      readThreadSummary: async (id: string): Promise<AppServerThreadSummary> => ({
+        source: "codex", id, threadStatus: status, title: "Legacy history", titleSource: "explicit", linkedDirectories: [],
+      }),
     });
-    const overlayStore = { ...createOverlayStoreMock(), getVoiceManagerThread: () => ({ backend: "codex", threadId: "persisted-director" }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: {
+      ...createOverlayStoreMock(),
+      getVoiceManagerThread: () => saved,
+      clearVoiceManagerThread,
+    } });
+    const events = vi.fn();
+    registry.onEvent(events);
     try {
-      const voice = await registry.acquireNativeVoiceBackend("persisted-director");
-      expect(client.refreshThreadTools).toHaveBeenCalledOnce();
-      expect(resume).not.toHaveBeenCalled();
-      voice.release();
+      const first = await registry.acquireDirectorVoiceBackend(vi.fn());
+      expect(clearVoiceManagerThread).not.toHaveBeenCalled();
+      expect(startDirectorWorker).toHaveBeenCalledWith(expect.objectContaining({
+        approvalPolicy: "on-request", sandbox: "workspace-write",
+        developerInstructions: expect.stringContaining("read_operator_focus"),
+      }), expect.anything());
+      const eagerTools = pwragentDynamicTools(startDirectorWorker.mock.calls[0]?.[0].dynamicTools)
+        .filter((tool) => !tool.deferLoading)
+        .map((tool) => tool.name)
+        .sort();
+      expect(eagerTools).toEqual([...VOICE_MANAGER_EAGER_TOOLS, PWRAGENT_TOOL_SEARCH].sort());
+      expect(registry.canDirectorOpenThread({ backend: "codex", threadId: legacy.threadId, turnId: "legacy-turn" })).toBe(false);
+      const active = { backend: "codex" as const, threadId, turnId: "director-turn" };
+      await expect(registry.readThread(active)).rejects.toThrow("Director voice workers");
+      await expect(registry.startTurn({ ...active, input: [{ type: "text", text: "generic send" }] })).rejects.toThrow("Director voice workers");
+      await expect(registry.interruptTurn(active)).rejects.toThrow("Director voice workers");
+      receive.notify({ method: "turn/started", params: { threadId, turn: { id: active.turnId } } });
+      expect(registry.canDirectorOpenThread(active)).toBe(true);
+      expect(registry.canDirectorOpenThread({ ...active, turnId: "stale" })).toBe(false);
+      const request = {
+        method: "item/commandExecution/requestApproval",
+        params: { threadId, turnId: active.turnId, requestId: "approval", command: "pwd" },
+      };
+      const pending = receive.request(request);
+      expect(registry.getPendingRequestForThread(active)).toBeUndefined();
+      expect(events).not.toHaveBeenCalled();
+      const response = { decision: "decline" };
+      await expect(registry.submitServerRequest({ ...active, requestId: "approval", response })).rejects.toThrow("Director voice workers");
+      first.respond({ sessionId: "voice", requestId: "approval", response });
+      await expect(pending).resolves.toEqual(response);
+      receive.notify({ method: "turn/completed", params: { threadId, turnId: active.turnId, turn: { id: active.turnId, status: "completed", output: [] } } });
+      expect(registry.canDirectorOpenThread(active)).toBe(false);
+      await first.retire();
+      first.release();
+
+      status = "idle";
+      const second = await registry.acquireDirectorVoiceBackend(vi.fn());
+      expect(clearVoiceManagerThread).toHaveBeenCalledExactlyOnceWith(legacy);
+      await second.retire();
+      second.release();
+      expect(client.startTurnCalls).toHaveLength(0);
     } finally { await registry.close(); }
-    const stock = Object.assign(voiceClient({ initializeResult: { userAgent: "codex/0.160.0" }, serverCapabilities: {} }), {
-      prepareFreshNativeVoiceThread: vi.fn(async () => false), resumeNativeVoiceThread: resume,
-    });
-    const stockRegistry = createDesktopBackendRegistry({ codexClient: stock, overlayStore });
-    try {
-      await expect(stockRegistry.acquireNativeVoiceBackend("persisted-director")).rejects.toThrow("Sample restoration rejected");
-      expect(stock.startRealtime).not.toHaveBeenCalled();
-      expect(stock.refreshThreadTools).not.toHaveBeenCalled();
-    } finally { await stockRegistry.close(); }
   });
 
   it("uses negotiated refresh when fresh voice proof no longer matches", async () => {

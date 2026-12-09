@@ -427,30 +427,33 @@ export class HotCpuProfiler {
       );
       const matches = this.evaluator.observe(cpuUsage.interval);
 
-      await this.session.appendSample({
-        capturedAt,
-        pid,
-        cpuPercent: cpuUsage.cpuPercent,
-        cpuMeasurementSource: cpuUsage.interval?.source ?? "baseline",
-        ...this.target.readHeapUsage?.(),
-        electronCpuPercent: cpuUsage.electronCpuPercent,
-        ...(cpuUsage.cumulativeCpuDeltaSeconds !== undefined
-          ? { cumulativeCpuDeltaSeconds: cpuUsage.cumulativeCpuDeltaSeconds }
-          : {}),
-        ...(cumulativeCpuSeconds !== undefined
-          ? { cumulativeCpuSeconds }
-          : {}),
-        ...(cpuUsage.recorderRotationCpuSeconds !== undefined
-          ? { recorderRotationCpuSeconds: cpuUsage.recorderRotationCpuSeconds }
-          : {}),
-        ...(cpuUsage.wallDeltaSeconds !== undefined
-          ? { wallDeltaSeconds: cpuUsage.wallDeltaSeconds }
-          : {}),
-        idleWakeupsPerSecond: metric.cpu.idleWakeupsPerSecond,
-        workingSetSize: metric.memory.workingSetSize,
-        peakWorkingSetSize: metric.memory.peakWorkingSetSize,
-        consecutiveHotSamples: this.evaluator.hotSampleCount(this.config.triggerMode),
-      });
+      // After the cap, observation still drives the one-time rearm notice.
+      if (this.profileCount < this.captureCap) {
+        await this.session.appendSample({
+          capturedAt,
+          pid,
+          cpuPercent: cpuUsage.cpuPercent,
+          cpuMeasurementSource: cpuUsage.interval?.source ?? "baseline",
+          ...this.target.readHeapUsage?.(),
+          electronCpuPercent: cpuUsage.electronCpuPercent,
+          ...(cpuUsage.cumulativeCpuDeltaSeconds !== undefined
+            ? { cumulativeCpuDeltaSeconds: cpuUsage.cumulativeCpuDeltaSeconds }
+            : {}),
+          ...(cumulativeCpuSeconds !== undefined
+            ? { cumulativeCpuSeconds }
+            : {}),
+          ...(cpuUsage.recorderRotationCpuSeconds !== undefined
+            ? { recorderRotationCpuSeconds: cpuUsage.recorderRotationCpuSeconds }
+            : {}),
+          ...(cpuUsage.wallDeltaSeconds !== undefined
+            ? { wallDeltaSeconds: cpuUsage.wallDeltaSeconds }
+            : {}),
+          idleWakeupsPerSecond: metric.cpu.idleWakeupsPerSecond,
+          workingSetSize: metric.memory.workingSetSize,
+          peakWorkingSetSize: metric.memory.peakWorkingSetSize,
+          consecutiveHotSamples: this.evaluator.hotSampleCount(this.config.triggerMode),
+        });
+      }
 
       if (revision === this.ruleRevision && matches.length > 0 && this.shouldStartProfile(capturedAtMs)) {
         await this.startProfile({

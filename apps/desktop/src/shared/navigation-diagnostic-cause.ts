@@ -33,6 +33,7 @@ export function safeNavigationDiagnosticTrigger(method: unknown): string | undef
   if (method === "action/create-thread" || method === "action/materialize-launchpad"
     || method === "action/show-thread" || method === "action/select-subthread-parent"
     || method === "action/pull-request-refresh"
+    || method === "federation/peerStatus/changed"
     || method === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
     || method === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD) return method;
   if (method.endsWith("/requestApproval")) return "approval-request";

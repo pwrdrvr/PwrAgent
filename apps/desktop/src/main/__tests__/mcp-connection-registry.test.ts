@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   McpConnectionRegistry,
@@ -278,12 +279,26 @@ updated_at = 456
     expect(registry.get(created.id)?.serverUrl).toBe("https://mcp.example.com/mcp");
   });
 
-  it("refuses a second connection for an address that already has one", () => {
-    // `uniqueId` only keeps the slug distinct, so the same endpoint could be
-    // registered repeatedly -- each row needing its own consent and showing
-    // up separately in every thread's picker. The agent tool reaches this
-    // without a person: a model retrying a `create` it never saw the answer
-    // to would write the second row.
+  it("adds a second account at an address that already has one", () => {
+    // Two Atlassian sites, one MCP endpoint: each connection signs in on its
+    // own, because credentials are stored per connection id.
+    const registry = new McpConnectionRegistry({ configPath: configPath() });
+    const acme = registry.create({
+      displayName: "Atlassian Rovo - Acme",
+      serverUrl: "https://mcp.atlassian.com/v2/mcp",
+    });
+    const globex = registry.create({
+      displayName: "Atlassian Rovo - Globex",
+      serverUrl: "https://mcp.atlassian.com/v2/mcp",
+    });
+    expect(globex.id).not.toBe(acme.id);
+    expect(registry.list().filter((entry) => entry.kind === "remote").map((entry) => entry.displayName))
+      .toEqual(["Atlassian Rovo - Acme", "Atlassian Rovo - Globex"]);
+  });
+
+  it("refuses the same address under the same name", () => {
+    // The agent tool reaches this without a person: a model retrying a
+    // `create` it never saw the answer to must not write a second row.
     const registry = new McpConnectionRegistry({ configPath: configPath() });
     registry.create({
       displayName: "Datadog",
@@ -291,11 +306,52 @@ updated_at = 456
     });
     expect(() =>
       registry.create({
-        displayName: "Datadog again",
-        serverUrl: "https://mcp.example.com/mcp",
+        displayName: "  datadog ",
+        serverUrl: "https://MCP.example.com/mcp",
       }),
-    ).toThrow("Datadog is already registered for that address.");
+    ).toThrow("Datadog already uses this name for that address. Give the new connection a different name.");
     expect(registry.list().filter((entry) => entry.kind === "remote")).toHaveLength(1);
+  });
+
+  it("refuses a rename or re-point onto another connection's address and name", () => {
+    const registry = new McpConnectionRegistry({ configPath: configPath() });
+    registry.create({ displayName: "Work", serverUrl: "https://a.example/mcp" });
+    const other = registry.create({ displayName: "Home", serverUrl: "https://a.example/mcp" });
+    const moved = registry.create({ displayName: "Work", serverUrl: "https://b.example/mcp" });
+    expect(() => registry.update({ connectionId: other.id, displayName: "work" }))
+      .toThrow("Work already uses this name for that address.");
+    expect(() => registry.update({ connectionId: moved.id, serverUrl: "https://a.example/mcp" }))
+      .toThrow("Work already uses this name for that address.");
+    // Renaming a connection to its own name in another case is not a clash.
+    expect(registry.update({ connectionId: other.id, displayName: "HOME" }).connection.displayName).toBe("HOME");
+  });
+
+  it("allows a create exactly when no stored connection has the same address and name (model)", () => {
+    // Model: a set of (normalized address, lower-cased name) pairs. Pre-fix,
+    // any second create at an address threw, whatever its name.
+    const urls = ["https://a.example/mcp", "https://A.example/mcp/", "https://b.example/mcp"];
+    const names = ["Work", "work", "Home", " Home  "];
+    fc.assert(
+      fc.property(
+        fc.array(fc.record({ url: fc.constantFrom(...urls), name: fc.constantFrom(...names) }), { minLength: 1, maxLength: 8 }),
+        (attempts) => {
+          const registry = new McpConnectionRegistry({ configPath: configPath() });
+          const model = new Set<string>();
+          for (const attempt of attempts) {
+            const key = `${normalizeMcpServerUrl(attempt.url)}\u0000${attempt.name.trim().toLowerCase()}`;
+            const create = () => registry.create({ displayName: attempt.name, serverUrl: attempt.url });
+            if (model.has(key)) {
+              expect(create).toThrow("already uses this name for that address");
+            } else {
+              create();
+              model.add(key);
+            }
+          }
+          expect(registry.list().filter((entry) => entry.kind === "remote")).toHaveLength(model.size);
+        },
+      ),
+      { numRuns: 5 },
+    );
   });
 
   it("refuses a connection that shadows a built-in's address", () => {
@@ -307,6 +363,47 @@ updated_at = 456
         serverUrl: "https://sandboxer.com/mcp",
       }),
     ).toThrow("Sandboxer is already registered for that address.");
+  });
+
+  it("refuses updating a remote connection onto a built-in server's address", () => {
+    const registry = new McpConnectionRegistry({ configPath: configPath() });
+    registry.setSandboxerTransport("hosted");
+    const created = registry.create({
+      displayName: "Custom",
+      serverUrl: "https://custom.example/mcp",
+    });
+    expect(() =>
+      registry.update({
+        connectionId: created.id,
+        serverUrl: "https://sandboxer.com/mcp",
+      }),
+    ).toThrow("Sandboxer is already registered for that address.");
+    expect(registry.get(created.id)?.serverUrl).toBe("https://custom.example/mcp");
+  });
+
+  it("refuses duplicate names that differ only in repeated internal whitespace on hand-edited rows", () => {
+    const target = configPath();
+    fs.writeFileSync(
+      target,
+      [
+        "[[mcp_connections.connections]]",
+        'id = "atlassian-work"',
+        'display_name = "Atlassian   Rovo"',
+        'server_url = "https://mcp.atlassian.com/v2/mcp"',
+        'auth_mode = "oauth"',
+        "enabled = true",
+        "created_at = 1",
+        "updated_at = 1",
+      ].join("\n"),
+      "utf8",
+    );
+    const registry = new McpConnectionRegistry({ configPath: target });
+    expect(() =>
+      registry.create({
+        displayName: "Atlassian Rovo",
+        serverUrl: "https://mcp.atlassian.com/v2/mcp",
+      }),
+    ).toThrow("already uses this name for that address");
   });
 
   it("re-points a connection in place instead of forcing remove-and-retype", () => {

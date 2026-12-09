@@ -14,6 +14,10 @@ import type {
   AppServerTurnInputItem,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  mainBoundaryTripwire,
+  type BoundaryTripwireSnapshot,
+} from "@pwragent/shared/boundary-tripwire";
 import type { AppServerCollaborationModeRequest } from "@pwragent/shared/contracts/agent";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { ReplayClient } from "./replay-client";
@@ -194,6 +198,7 @@ declare global {
     listings: ReturnType<typeof listingDiagnostics.snapshot>;
     git: ReturnType<typeof gitSubprocessDiagnostics.snapshot>;
   }) | undefined;
+  var __PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__: (() => BoundaryTripwireSnapshot) | undefined;
 }
 
 export function createReplayClientsFromEnv():
@@ -213,6 +218,9 @@ export function createReplayClientsFromEnv():
       listings: listingDiagnostics.snapshot(),
       git: gitSubprocessDiagnostics.snapshot(),
     });
+  }
+  if (process.env.PWRAGENT_E2E === "1" && app?.isPackaged === false) {
+    globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__ = () => mainBoundaryTripwire.snapshot();
   }
   if (!fixturePath) return undefined;
 

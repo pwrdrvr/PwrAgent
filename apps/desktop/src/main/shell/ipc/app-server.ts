@@ -394,6 +394,7 @@ export function registerAppServerIpcHandlers(
   factoryLanding?: Parameters<typeof registerFactoryIpcHandlers>[2],
   factoryAutopilot?: Parameters<typeof registerFactoryIpcHandlers>[3],
   factoryDeliveryLoop?: Parameters<typeof registerFactoryIpcHandlers>[4],
+  readFactoryLinearScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[5],
 ): void {
   registerFactoryIpcHandlers(
     appServerService,
@@ -401,6 +402,7 @@ export function registerAppServerIpcHandlers(
     factoryLanding,
     factoryAutopilot,
     factoryDeliveryLoop,
+    readFactoryLinearScopeOptions,
   );
   ipcMain.removeHandler(AGENT_PRESETS_CHANNEL);
   ipcMain.handle(AGENT_PRESETS_CHANNEL, (event, request: ManageAgentPresetsRequest) => {
@@ -411,13 +413,19 @@ export function registerAppServerIpcHandlers(
   });
   ipcMain.removeHandler(BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL);
   ipcMain.handle(BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL, (event) => {
-    if (subscribersForChannel(BUNDLED_GIT_LFS_ADVISORY_EVENT_CHANNEL).includes(event.sender)) {
+    if (
+      !isFederationWindowWebContents(event?.sender)
+      && subscribersForChannel(BUNDLED_GIT_LFS_ADVISORY_EVENT_CHANNEL).includes(event.sender)
+    ) {
       appServerService.acknowledgeBundledGitLfsAdvisory();
     }
   });
   ipcMain.removeHandler(GITHUB_PR_AUTHENTICATION_FAILURE_ACK_CHANNEL);
   ipcMain.handle(GITHUB_PR_AUTHENTICATION_FAILURE_ACK_CHANNEL, (event) => {
-    if (subscribersForChannel(GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL).includes(event.sender)) {
+    if (
+      !isFederationWindowWebContents(event?.sender)
+      && subscribersForChannel(GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL).includes(event.sender)
+    ) {
       appServerService.acknowledgeGithubPrAuthenticationNotice();
     }
   });
@@ -503,14 +511,22 @@ export function registerAppServerIpcHandlers(
   ipcMain.removeHandler(APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL);
   ipcMain.handle(
     APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL,
-    async (): Promise<PrAutoDispatchBudgetStatus> =>
-      await appServerService.getPrAutoDispatchBudgetStatus(),
+    async (event): Promise<PrAutoDispatchBudgetStatus> =>
+      isFederationWindowWebContents(event?.sender)
+        ? { availableTokens: 0, capacity: 0, refillPerMinute: 0, paused: false }
+        : await appServerService.getPrAutoDispatchBudgetStatus(),
   );
   ipcMain.removeHandler(APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL);
   ipcMain.handle(
     APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL,
-    async (): Promise<PrAutoDispatchBudgetStatus> =>
-      await appServerService.resumePrAutoDispatchBudget(),
+    async (event): Promise<PrAutoDispatchBudgetStatus> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot resume this machine's PR auto-dispatch budget.",
+        );
+      }
+      return await appServerService.resumePrAutoDispatchBudget();
+    },
   );
   ipcMain.removeHandler(APP_SERVER_GET_CODEX_RESTART_STATUS_CHANNEL);
   ipcMain.handle(

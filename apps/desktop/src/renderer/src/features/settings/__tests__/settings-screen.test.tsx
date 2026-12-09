@@ -74,6 +74,7 @@ import { AppNoticeToast, type AppNoticeToastNotice } from "../../notifications/A
 import { CodexLaunchNotice } from "../../notifications/CodexLaunchNotice";
 import type { ConfirmSettingsLeave } from "../UnsavedSettingsChanges";
 import type { DesktopSettingsState } from "../useDesktopSettings";
+import { createSettingsSnapshot } from "../../../test/settings-snapshot";
 
 const originalScrollTo = window.scrollTo;
 
@@ -135,496 +136,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function createSnapshot(
-  overrides: Partial<DesktopSettingsSnapshot> = {},
-): DesktopSettingsSnapshot {
-  return {
-    fetchedAt: 1,
-    configPath: "/tmp/pwragent/config.toml",
-    runtime: {
-      messaging: {
-        disabled: false,
-      },
-    },
-    secretStorage: {
-      available: true,
-      backend: "memory",
-      encrypted: false,
-    },
-    general: {
-      confirmQuitWithInProgressThreads: {
-        value: true,
-        source: "default",
-      },
-      attentionPromoteOnTurnEnd: {
-        value: true,
-        source: "default",
-      },
-      pinnedThreadsOnTop: {
-        value: true,
-        source: "default",
-      },
-      autoFixReviews: { value: true, source: "default" },
-      passSetupVariablesToAgents: {
-        value: true,
-        source: "default",
-      },
-      mcpGatewayEnabled: {
-        value: true,
-        source: "default",
-      },
-      developerMode: {
-        value: false,
-        source: "default",
-      },
-      pdfAnalysisEnabled: {
-        value: true,
-        source: "default",
-      },
-      hotCpuProfilingEnabled: {
-        value: false,
-        source: "default",
-      },
-      hotCpuProfilingStartDelayMs: {
-        value: 0,
-        source: "default",
-      },
-      hotCpuProfilingCaptureRules: {
-        value: migrateHotCpuCaptureRules(),
-        source: "default",
-        effective: {
-          intervalMs: 2_000,
-          rules: [{ id: "sustained", thresholdPercent: 50, durationMs: 4_000, sampleCount: 2 }],
-          overrides: {},
-        },
-      },
-      hotCpuProfilingTriggerMode: {
-        value: "sustained",
-        source: "default",
-      },
-      hotCpuProfilingSlowburnThresholdPercent: {
-        value: 15,
-        source: "default",
-      },
-      hotCpuProfilingCaptureChromiumTrace: { value: false, source: "default" },
-      hotCpuProfilingCaptureHeapSnapshot: {
-        value: false,
-        source: "default",
-      },
-      hotCpuProfilingHeapSnapshotLimit: {
-        value: 2,
-        source: "default",
-      },
-      notificationsEnabled: {
-        value: false,
-        source: "default",
-      },
-      toolOutputAlerts: {
-        outputCapHitsEnabled: { value: true, source: "config" },
-        repeatedLargeOutputsEnabled: { value: true, source: "config" },
-        repeatedLargeOutputMinimumCalls: { value: 5, source: "default" },
-        repeatedLargeOutputMinimumPercent: { value: 50, source: "default" },
-        repeatedQueuedChecksEnabled: { value: true, source: "config" },
-      },
-      spendAlerts: {
-        activeTurnSpendEnabled: { value: true, source: "config" },
-        activeTurnSpendThresholdUsd: { value: 5, source: "default" },
-        threadSpendEnabled: { value: false, source: "default" },
-        threadSpendThresholdUsd: { value: 25, source: "default" },
-      },
-      appearance: {
-        theme: { value: "system", source: "default" },
-        darkTheme: { value: "tangerine-dark", source: "default" },
-        lightTheme: { value: "tangerine-light", source: "default" },
-        themedDockIcon: { value: true, source: "default" },
-        terminalMinimumContrast: { value: false, source: "default" },
-        calmMotion: { value: false, source: "default" },
-        density: { value: "mission-control", source: "default" },
-        sidebarTextSize: { value: "md", source: "default" },
-        transcriptTextSize: { value: "md", source: "default" },
-      },
-      codexProfileModel: { value: "shared", source: "default" },
-      // On record, so Messaging tests reach the forms. The safety gate's own
-      // tests clear it.
-      messagingAcknowledgment: {
-        value: { acknowledgedAt: "2026-01-02T03:04:05.000Z", providers: [] },
-        source: "config",
-      },
-      interactiveSvgSkipNotice: { value: false, source: "default" },
-      interactiveSvgAutoOpen: { value: false, source: "default" },
-      htmlPreviewRunScripts: { value: false, source: "default" },
-    },
-    onboarding: {
-      completed: { value: true, source: "default" },
-      completedSource: { value: "migrated", source: "default" },
-    },
-    experimental: {
-      chatReplyComposer: {
-        value: "tiptap-wysiwyg-markdown-chips",
-        source: "default",
-      },
-      fullAccessRiskWarningDismissed: {
-        value: false,
-        source: "default",
-      },
-      threadPricingSummary: {
-        value: true,
-        source: "default",
-      },
-      threadPricingDisplayUsd: {
-        value: true,
-        source: "default",
-      },
-      threadPricingDisplayCodexCredits: {
-        value: false,
-        source: "default",
-      },
-      tokenMiserEnabled: {
-        value: false,
-        source: "default",
-      },
-      tokenMiserDefaultEnabled: {
-        value: true,
-        source: "default",
-      },
-      codexDefaultModeRequestUserInput: {
-        value: false,
-        source: "default",
-      },
-      codexSkillQuestionsWarningDismissed: {
-        value: false,
-        source: "default",
-      },
-    },
-    imageUploads: {
-      pastedImageMaxPatches: { value: 4096, source: "default" },
-    },
-    updates: {
-      channel: { value: "latest", source: "default" },
-      train: { value: "stable", source: "default" },
-      selectionSource: "inferred",
-    },
-    integratedTerminal: {
-      windowsShell: { value: "auto", source: "default" },
-    },
-    ui: {
-      sidebarHidden: { value: false, source: "default" },
-      contextRailPinned: { value: false, source: "default" },
-      projectIndexHidden: { value: false, source: "default" },
-      projectIndexWidth: { value: null, source: "default" },
-      activeContextTab: { value: "info", source: "default" },
-      editedFilesDock: { value: "above", source: "default" },
-      actionRunsDock: { value: "above", source: "default" },
-      launchpadConnectionsDock: { value: "launchpad", source: "default" },
-    },
-    federation: {
-      mode: { value: "disabled", source: "default" },
-      memberRole: { value: "full", source: "default" },
-      instanceLabel: { value: "", source: "default" },
-      instanceNotes: { value: "", source: "default" },
-      listenHost: { value: "127.0.0.1", source: "default" },
-      listenPort: { value: 47830, source: "default" },
-      compressionEnabled: { value: true, source: "default" },
-      allowRemoteShells: { value: true, source: "default" },
-      allowPortForwarding: { value: false, source: "default" },
-      allowFilePush: { value: false, source: "default" },
-      allowFilePull: { value: false, source: "default" },
-      allowFilePullOutsideThreadDirectories: { value: false, source: "default" },
-      filePushDirectory: { value: "", source: "default" },
-      publicUrl: { value: "", source: "default" },
-      gatewayUrl: { value: "", source: "default" },
-      gatewayEndpoints: { value: [], source: "default" },
-      advertisedEndpoints: { value: [], source: "default" },
-      cloudflareEndpoint: { value: "", source: "default" },
-      cloudflareMtlsEnabled: { value: false, source: "default" },
-      cloudflareAccessServiceAuthEnabled: {
-        value: false,
-        source: "default",
-      },
-      cloudflareAccessOAuthEnabled: {
-        value: false,
-        source: "default",
-      },
-      instancePrivateKey: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      noiseStaticPrivateKey: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      cloudflareClientCertificate: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      cloudflareClientPrivateKey: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      cloudflareAccessClientId: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      cloudflareAccessClientSecret: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-    },
-    messaging: {
-      enabled: { value: true, source: "default" },
-      allowFullAccessEscalation: { value: true, source: "default" },
-      allowFullAccessThreadResume: { value: true, source: "default" },
-      fullAccessWarning: { value: "dismissable", source: "default" },
-      inputDebounceMs: { value: 500, source: "default" },
-      toolUpdateMode: { value: "show_some", source: "default" },
-      managerToolUpdateMode: { value: "show_none", source: "default" },
-      showStreamingOption: { value: false, source: "default" },
-      telegram: {
-        enabled: { value: false, source: "default" },
-        responseMode: { value: "every_message", source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        botToken: { configured: false, source: "unset", writable: true },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedSupergroups: { value: [], source: "default" },
-      },
-      discord: {
-        enabled: { value: false, source: "default" },
-        responseMode: { value: "every_message", source: "default" },
-        responseModeOverrides: { value: [], source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        botToken: { configured: false, source: "unset", writable: true },
-        applicationId: { value: "", source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedGuilds: { value: [], source: "default" },
-      },
-      mattermost: {
-        enabled: { value: false, source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        botToken: { configured: false, source: "unset", writable: true },
-        hmacSecret: { configured: false, source: "unset", writable: true },
-        serverUrl: { value: "", source: "default" },
-        callbackBaseUrl: { value: "", source: "default" },
-        slashCommandPrefix: { value: "pwragent_", source: "default" },
-        registerSlashCommands: { value: false, source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedTeams: { value: [], source: "default" },
-        authorizedConversations: { value: [], source: "default" },
-      },
-      slack: {
-        enabled: { value: false, source: "default" },
-        liveWorkingCards: { value: false, source: "default" },
-        responseMode: { value: "mention_only", source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        botToken: { configured: false, source: "unset", writable: true },
-        appToken: { configured: false, source: "unset", writable: true },
-        signingSecret: { configured: false, source: "unset", writable: true },
-        appName: { value: "PwrAgent - fixture-user", source: "default" },
-        workspaceUrl: { value: "", source: "default" },
-        inboundMode: { value: "socket", source: "default" },
-        teamAuthorizationMode: { value: "approved_only", source: "default" },
-        channelAuthorizationMode: { value: "approved_only", source: "default" },
-        dmAccessMode: { value: "authorized_users", source: "default" },
-        groupDmAccessMode: { value: "none", source: "default" },
-        channelUserAccessMode: { value: "authorized_users", source: "default" },
-        slashCommandPrefix: { value: "pwragent_", source: "default" },
-        registerSlashCommands: { value: false, source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedWorkspaces: { value: [], source: "default" },
-        authorizedChannels: { value: [], source: "default" },
-      },
-      feishu: {
-        enabled: { value: false, source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        appId: { configured: false, source: "unset", writable: true },
-        appSecret: { configured: false, source: "unset", writable: true },
-        encryptKey: { configured: false, source: "unset", writable: true },
-        verificationToken: { configured: false, source: "unset", writable: true },
-        inboundMode: { value: "persistent", source: "default" },
-        tenantRegion: { value: "feishu", source: "default" },
-        tenantUrl: { value: "", source: "default" },
-        callbackBaseUrl: { value: "", source: "default" },
-        slashCommandPrefix: { value: "pwragent_", source: "default" },
-        registerSlashCommands: { value: false, source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedChats: { value: [], source: "default" },
-        authorizedTenants: { value: [], source: "default" },
-      },
-      line: {
-        enabled: { value: false, source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        channelAccessToken: { configured: false, source: "unset", writable: true },
-        channelSecret: { configured: false, source: "unset", writable: true },
-        webhookUrl: { value: "", source: "default" },
-        callbackBaseUrl: { value: "", source: "default" },
-        botUserId: { value: "", source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedGroups: { value: [], source: "default" },
-        authorizedRooms: { value: [], source: "default" },
-      },
-      attachments: {
-        imageProfile: { value: "medium", source: "default" },
-        pdfProfile: { value: "high", source: "default" },
-        maxAttachmentBytes: { value: 10485760, source: "default" },
-        maxAttachmentCount: { value: 4, source: "default" },
-      },
-    },
-    models: {
-      codex: {
-        path: { value: "", source: "default" },
-        profile: { value: "", source: "default" },
-        discovery: {
-          selectedCommand: "/usr/local/bin/codex",
-          selectedSource: "path",
-          candidates: [
-            {
-              command: "/usr/local/bin/codex",
-              executable: true,
-              selected: true,
-              source: "path",
-              version: "0.130.0",
-            },
-            {
-              command: "/Applications/Codex.app/Contents/Resources/codex",
-              executable: true,
-              selected: false,
-              source: "application",
-              version: "0.120.0",
-            },
-          ],
-        },
-        profiles: {
-          profileRoot: "/home/example/.codex/profiles",
-          effectiveCodexHome: "/home/example/.codex",
-          profiles: [
-            {
-              name: "",
-              displayName: "System default",
-              codexHome: "/home/example/.codex",
-              source: "default",
-              exists: true,
-              selected: true,
-              hasAuthFile: true,
-              hasConfigFile: true,
-            },
-            {
-              name: "work",
-              displayName: "work",
-              codexHome: "/home/example/.codex/profiles/work",
-              accountEmail: "work@example.com",
-              source: "directory",
-              exists: true,
-              selected: false,
-              hasAuthFile: true,
-              hasConfigFile: false,
-            },
-          ],
-        },
-      },
-    },
-    acpAgents: {
-      antigravity: { cliPath: { value: "", source: "default" }, enabled: true },
-      gemini: { cliPath: { value: "", source: "default" }, enabled: true },
-      grok: { cliPath: { value: "", source: "default" }, enabled: true },
-      kimi: { cliPath: { value: "", source: "default" }, enabled: true },
-      qwen: { cliPath: { value: "", source: "default" }, enabled: true },
-    },
-    git: {
-      backgroundPrPolling: { value: true, source: "default" },
-      prAutoDispatchAllowed: { value: true, source: "default" },
-      defaultPrAutoDispatchEnabled: { value: true, source: "default" },
-      prAutoDispatchBudgetCapacity: { value: 30, source: "default" },
-      prAutoDispatchBudgetRefillPerMinute: {
-        value: 1,
-        source: "default",
-      },
-      pausePrAutoDispatchWhenBudgetEmpty: {
-        value: true,
-        source: "default",
-      },
-      defaultMergeMethod: { value: "squash", source: "default" },
-      agentTools: {
-        enabled: { value: true, source: "default" },
-        access: {
-          read: { value: "allow", source: "default" },
-          pull_requests: { value: "auto", source: "default" },
-          comments: { value: "auto", source: "default" },
-          issues: { value: "auto", source: "default" },
-          ci: { value: "auto", source: "default" },
-          stacks: { value: "auto", source: "default" },
-          stack_publish: { value: "ask", source: "default" },
-          approve_merge: { value: "ask", source: "default" },
-        },
-      },
-    },
-    applications: {
-      editors: [
-        {
-          id: "vscode",
-          kind: "editor",
-          name: "VS Code",
-          source: "application",
-          appPath: "/Applications/Visual Studio Code.app",
-          iconDataUrl: "data:image/png;base64,editor",
-          canOpenWorkspace: true,
-        },
-      ],
-      terminals: [
-        {
-          id: "terminal",
-          kind: "terminal",
-          name: "Terminal",
-          source: "application",
-          appPath: "/System/Applications/Utilities/Terminal.app",
-          iconDataUrl: "data:image/png;base64,terminal",
-          canOpenWorkspace: true,
-        },
-        {
-          id: "ghostty",
-          kind: "terminal",
-          name: "Ghostty",
-          source: "application",
-          appPath: "/Applications/Ghostty.app",
-          iconDataUrl: "data:image/png;base64,terminal",
-          canOpenWorkspace: true,
-        },
-      ],
-      preferredEditorId: { value: "", source: "default" },
-      preferredTerminalId: { value: "", source: "default" },
-      gh: {
-        enabled: { value: false, source: "default" },
-        path: { value: "", source: "default" },
-        discovery: { candidates: [] },
-      },
-      git: {
-        path: { value: "", source: "default" },
-        discovery: {
-          selectedCommand: "/opt/homebrew/bin/git",
-          selectedSource: "homebrew",
-          candidates: [
-            {
-              command: "/opt/homebrew/bin/git",
-              source: "homebrew",
-              executable: true,
-              selected: true,
-              version: "2.39.1",
-            },
-          ],
-        },
-      },
-    },
-    worktrees: {
-      storage: { value: "user-home", source: "default" },
-      effectivePath: "/home/example/.pwragent/worktrees",
-    },
-    ...overrides,
-  };
-}
+const createSnapshot = createSettingsSnapshot;
 
 function createSettingsState(
   snapshot = createSnapshot(),
@@ -643,13 +155,11 @@ function createSettingsState(
 }
 
 
-/** Open Plugin store → Custom server, where the URL and local-command form lives. */
-async function openCustomServerForm(): Promise<void> {
-  fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-  fireEvent.click(
-    within(screen.getByRole("dialog", { name: "Plugin store" }))
-      .getByRole("button", { name: "Add server" }),
-  );
+/** Open the Add server card from its front door at the top of the Installed list. */
+async function openCustomServerForm(): Promise<HTMLElement> {
+  const composer = await screen.findByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+  fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+  return screen.findByRole("form", { name: "Add MCP server" });
 }
 
 describe("SettingsScreen agent forge tools", () => {
@@ -2140,7 +1650,7 @@ describe("SettingsScreen", () => {
     ]);
     expect(categories).toEqual([
       ["App", ["General", "Keyboard", "Saved Prompts", "Updates", "Applications", "Profiles"]],
-      ["Agents", ["AI Providers", "Plugins", "Agent Presets", "Usage & Pricing"]],
+      ["Agents", ["AI Providers", "Plugins & MCPs", "Agent Presets", "Usage & Pricing"]],
       ["Projects", ["Git", "Worktrees", "Environments", "Factory"]],
       ["Threads", ["Thread Management", "Archived Threads"]],
       ["Remote Access", ["Messaging", "Access Control", "Federation"]],
@@ -10683,7 +10193,7 @@ describe("SettingsScreen", () => {
       "Applications",
       "Profiles",
       "AI Providers",
-      "Plugins",
+      "Plugins & MCPs",
       "Agent Presets",
       "Usage & Pricing",
       "Git",
@@ -10708,7 +10218,7 @@ describe("SettingsScreen", () => {
     ).map((button) => button.getAttribute("aria-label"));
     expect(caretLabels).toEqual([
       "Expand AI Providers",
-      "Expand Plugins",
+      "Expand Plugins & MCPs",
       "Expand Git",
       "Expand Messaging",
       "Expand Federation",
@@ -10719,7 +10229,7 @@ describe("SettingsScreen", () => {
       within(nav).queryByRole("button", { name: "MCP Gateway" }),
     ).not.toBeInTheDocument();
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
     expect(
       within(nav).getByRole("button", { name: "MCP Gateway" }),
@@ -10801,7 +10311,7 @@ describe("SettingsScreen", () => {
     );
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
     const sublist = document.getElementById("settings-nav-sublist-plugins")!;
     expect(
@@ -10841,9 +10351,9 @@ describe("SettingsScreen", () => {
     );
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
-    fireEvent.click(within(nav).getByRole("button", { name: "Plugins" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "Plugins & MCPs" }));
 
     // The pane opens at the gateway section, so that child holds the marker
     // -- the contract Plugins has always had, with two children now.
@@ -10851,7 +10361,7 @@ describe("SettingsScreen", () => {
       within(nav).getByRole("button", { name: "MCP Gateway" }),
     ).toHaveAttribute("aria-current", "page");
     expect(
-      within(nav).getByRole("button", { name: "Plugins" }),
+      within(nav).getByRole("button", { name: "Plugins & MCPs" }),
     ).not.toHaveAttribute("aria-current");
   });
 
@@ -10873,7 +10383,7 @@ describe("SettingsScreen", () => {
     render(<SettingsScreen settings={settings} onClose={() => undefined} />);
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
 
     expect(
@@ -10931,14 +10441,14 @@ describe("SettingsScreen", () => {
         (label) => label.textContent,
       ),
     ).toEqual([
+      "Pairing",
       "Configuration",
+      "Tailscale",
       "Capabilities",
       "Encryption",
-      "Invites",
       "Connection",
       "Instances",
       "Activity",
-      "Tailscale",
       "Cloudflare Access",
     ]);
 
@@ -10955,7 +10465,7 @@ describe("SettingsScreen", () => {
     expect(
       within(nav).getByRole("button", { name: "Cloudflare Access" }),
     ).toHaveAttribute("aria-current", "page");
-    for (const sub of ["configuration", "encryption", "invites", "connection", "instances", "activity", "tailscale"]) {
+    for (const sub of ["pairing", "configuration", "encryption", "connection", "instances", "activity", "tailscale"]) {
       expect(
         document.querySelector(`[aria-controls="settings-section-federation-${sub}-body"]`),
       ).not.toBeNull();
@@ -11001,6 +10511,61 @@ describe("SettingsScreen", () => {
     );
     fireEvent.click(within(nav).getByRole("button", { name: "Codex" }));
     expect(writes).toEqual([0, 0]);
+  });
+
+  it.each([
+    ["disabled", "Enter a pairing code", "Connect to another computer"],
+    ["client", "Enter a pairing code", "Connect to another computer"],
+    ["gateway", "Show a pairing code", "Pair a computer"],
+  ] as const)("opens the guided pairing dialog from Tailscale in %s mode without changing settings", async (mode, actionName, dialogTitle) => {
+    const snapshot = createSnapshot();
+    snapshot.federation.mode = { value: mode, source: "config" };
+    snapshot.federation.listenHost = { value: "0.0.0.0", source: "config" };
+    const settings = createSettingsState(snapshot);
+    const importFederationInvite = vi.fn();
+    const generateFederationInvite = vi.fn();
+    render(
+      <SettingsScreen
+        initialSection="federation"
+        initialSubsection="tailscale"
+        settings={settings}
+        desktopApi={{
+          importFederationInvite,
+          generateFederationInvite,
+          readFederationPairing: async () => ({ session: null }),
+          listFederationPairCandidates: async () => ({
+            candidates: [],
+            offlineCount: 0,
+            unavailable: { deviceState: "not-installed" },
+          }),
+          readFederationTailscaleStatus: async () => ({
+            status: {
+              installed: true,
+              connected: true,
+              deviceState: "running",
+              platform: "darwin",
+              tailnetIPv4: "100.64.0.9",
+              serveConfigured: false,
+              funnelConfigured: false,
+              serve: { state: "off", funnel: false },
+            },
+          }),
+        }}
+      />,
+    );
+    const tailscaleSection = document.querySelector<HTMLElement>(
+      ".tailscale-setup-panel",
+    )!;
+    const action = await within(tailscaleSection).findByRole("button", {
+      name: actionName,
+    });
+    fireEvent.click(action);
+    expect(
+      await screen.findByRole("dialog", { name: dialogTitle }),
+    ).toBeInTheDocument();
+    expect(settings.writeConfig).not.toHaveBeenCalled();
+    expect(importFederationInvite).not.toHaveBeenCalled();
+    expect(generateFederationInvite).not.toHaveBeenCalled();
   });
 
   it("jumps to a Federation section again after visiting the pane's label", () => {
@@ -11686,12 +11251,14 @@ describe("SettingsScreen", () => {
         listMcpConnections: vi.fn(async () => ({ connections })),
         listCodexMcpServers: vi.fn(async () => ({ codexHome: "/fixture", detail: "toolsAndAuthOnly" as const, servers: [] })),
       }} initialSection="plugins" settings={createSettingsState()} onClose={() => undefined} />);
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByPlaceholderText("https://mcp.example.com/mcp"), { target: { value: connection.serverUrl } });
-    fireEvent.change(screen.getByPlaceholderText("Datadog"), { target: { value: "Native app" } });
-    fireEvent.change(screen.getByLabelText("Session bearer token (optional)"), { target: { value: "approved-session-ticket" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Add connection" }));
+    const form = await openCustomServerForm();
+    const server = within(form).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: connection.serverUrl } });
+    fireEvent.blur(server);
+    fireEvent.change(within(form).getByLabelText("Name"), { target: { value: "Native app" } });
+    fireEvent.change(within(form).getByLabelText("Session bearer token (optional)"), { target: { value: "approved-session-ticket" } });
+    expect(await within(form).findByText(/Wants a session token/)).toBeInTheDocument();
+    fireEvent.click(within(form).getByRole("button", { name: "Add server" }));
     await waitFor(() => expect(createMcpConnection).toHaveBeenCalledWith({ displayName: "Native app", serverUrl: connection.serverUrl, ipcBearerToken: "approved-session-ticket" }));
     expect(probeMcpConnection).toHaveBeenCalledWith({ serverUrl: connection.serverUrl });
     expect(authorizeMcpConnection).not.toHaveBeenCalled();
@@ -11754,27 +11321,19 @@ describe("SettingsScreen", () => {
       />,
     );
 
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByLabelText("Name"), {
-      target: { value: "Datadog" },
-    });
-    fireEvent.change(screen.getByLabelText("MCP server URL"), {
+    const form = await openCustomServerForm();
+    fireEvent.change(within(form).getByLabelText("Server"), {
       target: { value: "https://mcp.example.com/mcp" },
     });
-    // Nothing is written until the endpoint has been checked: the button is a
-    // check first and a commit second, so a typo or a stdio command line
-    // cannot leave a saved row behind.
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    // No Check step: the forward action is there at once, and pressed before
+    // the probe answers it waits for it. Nothing is written until the probe
+    // says the address is a server PwrAgent can add.
+    fireEvent.click(within(form).getByRole("button", { name: "Add & sign in" }));
     await waitFor(() => {
       expect(probeMcpConnection).toHaveBeenCalledWith({
         serverUrl: "https://mcp.example.com/mcp",
       });
     });
-    expect(createMcpConnection).not.toHaveBeenCalled();
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Add and authorize" }),
-    );
 
     await waitFor(() => {
       expect(createMcpConnection).toHaveBeenCalledWith({
@@ -11794,8 +11353,9 @@ describe("SettingsScreen", () => {
     await waitFor(() => {
       expect(within(row!).queryByRole("status")).not.toBeInTheDocument();
     });
-    // "Adding Datadog..." was the form's to say, and the form is done.
-    expect(screen.queryByText("Adding Datadog...")).not.toBeInTheDocument();
+    // One probe for one address, and the card folded back to its front door.
+    expect(probeMcpConnection).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("form", { name: "Add MCP server" })).not.toBeInTheDocument();
   });
 
   it("refuses to save a command as a URL, and turns it into a local command", async () => {
@@ -11803,7 +11363,7 @@ describe("SettingsScreen", () => {
       ok: false as const,
       problem: "looks_like_stdio" as const,
       message:
-        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins.",
+        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins & MCPs.",
     }));
     const createMcpConnection = vi.fn(async () => ({
       connection: localCommandConnection(),
@@ -11835,22 +11395,17 @@ describe("SettingsScreen", () => {
       />,
     );
 
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByLabelText("MCP server URL"), {
+    const form = await openCustomServerForm();
+    const server = within(form).getByLabelText("Server");
+    fireEvent.change(server, {
       target: { value: "npx -y @modelcontextprotocol/server-filesystem '/home/example/My Projects'" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    fireEvent.blur(server);
 
-    expect(
-      await screen.findByText(/That looks like a command, not a URL/),
-    ).toBeInTheDocument();
-    // The record was never written, so there is no dead row to remove.
+    // Read as a command where it was typed: no probe, no record written.
+    expect(await within(form).findByText("Read from your paste.")).toBeInTheDocument();
+    expect(probeMcpConnection).not.toHaveBeenCalled();
     expect(createMcpConnection).not.toHaveBeenCalled();
-    expect(
-      screen.queryByRole("button", { name: "Add and authorize" }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Use as local command" }));
     // Split once, for the operator to check: quotes kept one argument whole.
     expect(screen.getByRole("radio", { name: /Local command/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByLabelText(/^Command line/)).toHaveValue(
@@ -11858,7 +11413,7 @@ describe("SettingsScreen", () => {
     );
     // The split is on screen, one chip per word, before anything runs.
     expect(screen.getByText("/home/example/My Projects", { selector: "code" })).toBeInTheDocument();
-    expect(screen.getByText(/this computer, as you/)).toBeInTheDocument();
+    expect(screen.getByText("Runs on this computer as you.")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Test" }));
     expect(
@@ -11872,10 +11427,10 @@ describe("SettingsScreen", () => {
       },
     });
     expect(screen.getByText("/opt/fixture/bin/npx")).toBeInTheDocument();
-    // The server's own name filled the empty Name field.
-    expect(screen.getByPlaceholderText("Project files")).toHaveValue("Project files");
+    // The server's own name replaced the one guessed from the command.
+    expect(within(form).getByLabelText("Name")).toHaveValue("Project files");
 
-    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(within(form).getByRole("button", { name: "Add server" }));
     await waitFor(() => {
       expect(createMcpConnection).toHaveBeenCalledWith({
         displayName: "Project files",
@@ -12041,6 +11596,9 @@ describe("SettingsScreen", () => {
       ),
     ).toBeInTheDocument();
     // Nothing to sign in to, and nothing to disconnect from.
+    // Edit waits in the drawer of a working row; open it so the absences
+    // below cover the drawer too.
+    fireEvent.click(row.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
     expect(within(row).queryByRole("button", { name: /Authorize/ })).not.toBeInTheDocument();
     expect(within(row).queryByRole("button", { name: "Disconnect" })).not.toBeInTheDocument();
     expect(within(row).getByRole("switch", { name: "Offer Project files to threads" })).toBeInTheDocument();
@@ -12999,6 +12557,44 @@ describe("SettingsScreen unsaved changes", () => {
     expect(settings.writeConfig).not.toHaveBeenCalled();
   });
 
+  it("drops the question about leaving when a newer request stays on the page", async () => {
+    // The ⌘K palette opens over the prompt. A first result on another page
+    // asked about the Federation edits; a second, on Federation itself,
+    // leaves nothing behind. Answering the prompt afterwards must not carry
+    // the operator to the first result's page.
+    const settings = createSettingsState();
+    const view = (props: Partial<Parameters<typeof SettingsScreen>[0]>) => (
+      <SettingsScreen settings={settings} onClose={() => undefined} {...props} />
+    );
+    const { rerender } = render(view({}));
+    await openFederation();
+
+    rerender(view({
+      initialSection: "general",
+      openRequest: {
+        id: 1,
+        reveal: {
+          kind: "field",
+          label: "Confirm quit when threads or terminals are active",
+          sectionSlug: "quit-confirmation",
+        },
+      },
+    }));
+    await screen.findByRole("alertdialog", { name: "Save changes to Federation?" });
+
+    rerender(view({
+      initialSection: "federation",
+      openRequest: {
+        id: 2,
+        reveal: { kind: "field", label: "Instance name", sectionSlug: "configuration" },
+      },
+    }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    const field = screen.getByLabelText("Instance name");
+    expect(field).toHaveValue("Studio Mac");
+    await waitFor(() => expect(field).toHaveFocus());
+  });
+
   it("saves on the way out, and stays put when the save fails", async () => {
     const writeConfig = vi.fn(async () => false);
     const settings = { ...createSettingsState(), writeConfig };
@@ -13319,5 +12915,318 @@ describe("Settings → Messaging safety gate", () => {
       within(reopened).getByRole("button", { name: "Continue with messaging →" }),
     );
     expect(settings.writeConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe("SettingsScreen search", () => {
+  const QUIT = "Confirm quit when threads or terminals are active";
+
+  function searchField() {
+    return screen.getByRole("combobox", { name: "Search settings" });
+  }
+
+  function typeSearch(query: string) {
+    fireEvent.change(searchField(), { target: { value: query } });
+  }
+
+  function options() {
+    return within(screen.getByRole("listbox", { name: "Settings search results" })).getAllByRole("option");
+  }
+
+  it("lists matching settings with where each lives, in place of the section list", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    const sections = document.querySelector(".settings-nav__sections")!;
+    expect(sections).not.toHaveAttribute("hidden");
+    expect(searchField()).toHaveAttribute("aria-expanded", "false");
+
+    // "quit warning" is a keyword; neither word is in the label together.
+    typeSearch("quit warning");
+    expect(sections).toHaveAttribute("hidden");
+    expect(searchField()).toHaveAttribute("aria-expanded", "true");
+    const first = options()[0]!;
+    expect(first).toHaveTextContent(QUIT);
+    expect(first).toHaveTextContent("General › Quit confirmation");
+    expect(first).toHaveAttribute("aria-selected", "true");
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first.id);
+    expect(screen.getByRole("status")).toHaveTextContent(/^\d+ results?$/);
+  });
+
+  it("says so when nothing matches", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("zzqx");
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(screen.getByText("No settings match “zzqx”.")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("No settings match zzqx");
+  });
+
+  it("moves the active result with the arrows, wrapping at either end, and keeps focus in the field", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("codex");
+    searchField().focus();
+    const all = options();
+    const [first, second] = all;
+    const last = all.at(-1)!;
+    fireEvent.keyDown(searchField(), { key: "ArrowDown" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", second!.id);
+    expect(second).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(searchField(), { key: "ArrowUp" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
+    fireEvent.keyDown(searchField(), { key: "ArrowUp" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", last.id);
+    fireEvent.keyDown(searchField(), { key: "ArrowDown" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
+    expect(searchField()).toHaveFocus();
+  });
+
+  it("leaves keys that compose text in an input method to the IME", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("codex");
+    searchField().focus();
+    const [first] = options();
+    // Enter commits a composed character; it must not open a result.
+    const enter = createEvent.keyDown(searchField(), { key: "Enter", isComposing: true });
+    fireEvent(searchField(), enter);
+    expect(enter.defaultPrevented).toBe(false);
+    fireEvent.keyDown(searchField(), { key: "Process", keyCode: 229 });
+    fireEvent.keyDown(searchField(), { key: "ArrowDown", isComposing: true });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
+    expect(screen.getByRole("navigation", { name: "Settings sections" })).toBeInTheDocument();
+    expect(options()[0]).not.toHaveClass("is-opened");
+  });
+
+  it("opens a result's page, opens its collapsed card, and puts focus on the setting", async () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    // Collapse the card first: a revealed field must not stay behind its header.
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    const header = await screen.findByRole("button", { name: /Quit confirmation/ });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+
+    typeSearch("confirm quit");
+    searchField().focus();
+    fireEvent.keyDown(searchField(), { key: "Enter" });
+
+    const control = await screen.findByRole("switch", { name: QUIT });
+    await waitFor(() => expect(control).toHaveFocus());
+    expect(screen.getByRole("button", { name: /Quit confirmation/ })).toHaveAttribute("aria-expanded", "true");
+    expect(control.closest(".settings-field")).toHaveAttribute("data-search-revealed");
+    // The results stay, so another one is a keystroke away.
+    expect(options()[0]).toHaveClass("is-opened");
+  });
+
+  it("clears the query on Escape and brings the section list back", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("theme");
+    searchField().focus();
+    const escape = createEvent.keyDown(searchField(), { key: "Escape" });
+    fireEvent(searchField(), escape);
+    expect(escape.defaultPrevented).toBe(true);
+    expect(searchField()).toHaveValue("");
+    expect(searchField()).toHaveFocus();
+    expect(document.querySelector(".settings-nav__sections")).not.toHaveAttribute("hidden");
+    // Empty, Escape is left for whatever is behind the field.
+    const second = createEvent.keyDown(searchField(), { key: "Escape" });
+    fireEvent(searchField(), second);
+    expect(second.defaultPrevented).toBe(false);
+  });
+
+  it("focuses the field on / outside a text field and on the app's Find chord", () => {
+    const { rerender } = render(
+      <SettingsScreen initialSection="general" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    const exit = screen.getByRole("button", { name: /Exit Settings/ });
+    exit.focus();
+    fireEvent.keyDown(exit, { key: "/" });
+    expect(searchField()).toHaveFocus();
+
+    // Typed into a text field, `/` is text.
+    const input = document.createElement("input");
+    document.body.append(input);
+    input.focus();
+    const slash = createEvent.keyDown(input, { key: "/" });
+    fireEvent(input, slash);
+    expect(slash.defaultPrevented).toBe(false);
+    expect(input).toHaveFocus();
+    input.remove();
+
+    exit.focus();
+    rerender(
+      <SettingsScreen initialSection="general" searchFocusRequest={1} settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    expect(searchField()).toHaveFocus();
+  });
+
+  it("says to connect Linear before its paste switch exists, and reveals the switch once it does", async () => {
+    const linear: McpConnectionStatus = {
+      id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
+      authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: true,
+      state: "ready", linearPasteImages: true,
+    };
+    let connections: McpConnectionStatus[] = [];
+    const desktopApi: DesktopApi = {
+      listMcpConnections: vi.fn(async () => ({ connections, linearPasteImages: true })),
+      listCodexMcpServers: vi.fn(async () => ({ codexHome: "/fixture", detail: "toolsAndAuthOnly" as const, servers: [] })),
+      setLinearPasteImages: vi.fn(async () => undefined),
+    };
+    const { unmount } = render(
+      <SettingsScreen desktopApi={desktopApi} initialSection="about" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    typeSearch("linear images");
+    await waitFor(() => expect(options()[0]).toHaveTextContent("Connect Linear first"));
+    unmount();
+
+    connections = [linear];
+    render(
+      <SettingsScreen desktopApi={desktopApi} initialSection="about" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    typeSearch("linear images");
+    await waitFor(() => expect(options()[0]).not.toHaveTextContent("Connect Linear first"));
+    expect(options()[0]).toHaveTextContent("Attach images in text pasted from Linear");
+    searchField().focus();
+    fireEvent.keyDown(searchField(), { key: "Enter" });
+    const control = await screen.findByRole("switch", { name: "Attach images in text pasted from Linear" });
+    await waitFor(() => expect(control).toHaveFocus());
+    expect(control.parentElement).toHaveAttribute("data-search-revealed");
+  });
+});
+
+describe("SettingsScreen search: states and handoffs", () => {
+  function searchField() {
+    return screen.getByRole("combobox", { name: "Search settings" });
+  }
+
+  it("says to review the messaging safety notice before a messaging setting can open", () => {
+    const snapshot = createSnapshot();
+    snapshot.general.messagingAcknowledgment = { value: null, source: "default" } as typeof snapshot.general.messagingAcknowledgment;
+    render(<SettingsScreen initialSection="about" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    fireEvent.change(searchField(), { target: { value: "input debounce" } });
+    const first = within(screen.getByRole("listbox")).getAllByRole("option")[0]!;
+    expect(first).toHaveTextContent("Input debounce");
+    expect(first).toHaveTextContent("Review the messaging safety notice first");
+  });
+
+  it("leaves focus in a dialog over Settings when the Find chord arrives", () => {
+    const { rerender } = render(
+      <SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    const dialog = document.createElement("div");
+    dialog.setAttribute("aria-modal", "true");
+    const inside = document.createElement("button");
+    dialog.append(inside);
+    document.body.append(dialog);
+    inside.focus();
+    rerender(
+      <SettingsScreen initialSection="about" searchFocusRequest={1} settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    expect(inside).toHaveFocus();
+    dialog.remove();
+  });
+
+  it("still scrolls to a card from its nav row after search revealed that card", async () => {
+    const scrolled: Element[] = [];
+    // The card itself, which is what both the nav and a reveal scroll to.
+    const isActivityCard = (element: Element) =>
+      element.matches("section.settings-panel")
+      && element.querySelector("h2")?.textContent === "Recent Federation Activity";
+    const scrollIntoView = vi.fn(function (this: Element) {
+      scrolled.push(this);
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+    try {
+      render(<SettingsScreen initialSection="federation" settings={createSettingsState()} onClose={() => undefined} />);
+      // The card's own result: its nav row is "Activity", which this query
+      // does not match, so the search reveals the card itself.
+      fireEvent.change(searchField(), { target: { value: "recent federation activity" } });
+      const card = within(screen.getByRole("listbox")).getAllByRole("option")[0]!;
+      expect(card).toHaveTextContent(/^Recent Federation Activity/);
+      fireEvent.click(card);
+      await waitFor(() => expect(scrolled.some(isActivityCard)).toBe(true));
+      // Let the reveal's own follow-up alignment frame run before counting.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      scrolled.length = 0;
+      fireEvent.change(searchField(), { target: { value: "" } });
+      const nav = screen.getByRole("navigation", { name: "Settings sections" });
+      fireEvent.click(within(nav).getByRole("button", { name: "Activity" }));
+      await waitFor(() => expect(scrolled.some(isActivityCard)).toBe(true));
+    } finally {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+});
+
+describe("SettingsScreen search: keyboard model", () => {
+  type Step =
+    | { kind: "type"; text: string }
+    | { kind: "key"; key: "ArrowDown" | "ArrowUp" | "Enter" | "Escape" }
+    | { kind: "clear" };
+  const stepArbitrary: fc.Arbitrary<Step> = fc.oneof(
+    fc.record({ kind: fc.constant("type" as const), text: fc.constantFrom("codex", "linear", "quit", "zzqx", "  ", "!!", "git token", "Théme") }),
+    fc.record({ kind: fc.constant("key" as const), key: fc.constantFrom("ArrowDown", "ArrowUp", "Enter", "Escape") }),
+    fc.constant({ kind: "clear" as const }),
+  );
+
+  // After every step the combobox describes what is on screen: expanded
+  // exactly when a listbox renders, its active descendant the one selected
+  // option, and the section list hidden exactly while a query is showing.
+  function checkCombobox(label: string) {
+    const field = screen.getByRole("combobox", { name: "Search settings" });
+    const query = (field as HTMLInputElement).value;
+    const listbox = screen.queryByRole("listbox", { name: "Settings search results" });
+    const selected = listbox ? within(listbox).getAllByRole("option").filter((option) => option.getAttribute("aria-selected") === "true") : [];
+    const active = field.getAttribute("aria-activedescendant");
+    expect({
+      label,
+      expanded: field.getAttribute("aria-expanded") === "true",
+      controls: field.getAttribute("aria-controls") ?? undefined,
+      activeIsSelected: active ? selected.length === 1 && selected[0]!.id === active : selected.length === 0,
+      sectionsHidden: document.querySelector(".settings-nav__sections")!.hasAttribute("hidden"),
+    }).toEqual({
+      label,
+      expanded: listbox !== null,
+      controls: listbox?.id,
+      activeIsSelected: true,
+      sectionsHidden: query.trim() !== "",
+    });
+  }
+
+  async function replaySteps(steps: readonly Step[]) {
+    const view = render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    try {
+      const field = screen.getByRole("combobox", { name: "Search settings" });
+      field.focus();
+      for (const [index, step] of steps.entries()) {
+        if (step.kind === "type") {
+          fireEvent.change(field, { target: { value: step.text } });
+        } else if (step.kind === "clear") {
+          const clear = screen.queryByRole("button", { name: "Clear search" });
+          if (clear) fireEvent.click(clear);
+        } else {
+          const active = field.getAttribute("aria-activedescendant");
+          fireEvent.keyDown(field, { key: step.key });
+          if (step.key === "Enter" && active) {
+            // Enter opens the active result, and only that one.
+            expect([...document.querySelectorAll(".settings-search-results__option.is-opened")].map((option) => option.id))
+              .toEqual([active]);
+          }
+        }
+        checkCombobox(`${index}: ${JSON.stringify(step)}`);
+      }
+    } finally {
+      view.unmount();
+    }
+  }
+
+  // Shrunk from a mutant that kept `aria-expanded` on while a punctuation-only
+  // query matched nothing: the field then pointed at a listbox that was not
+  // rendered (axe aria-valid-attr-value).
+  it("does not claim a listbox for a query that matches nothing", async () => {
+    await replaySteps([{ kind: "type", text: "!!" }, { kind: "type", text: "codex" }]);
+  });
+
+  it("keeps the combobox truthful through any sequence of typing and keys", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(stepArbitrary, { minLength: 1, maxLength: 12 }), replaySteps), { numRuns: 5 });
   });
 });

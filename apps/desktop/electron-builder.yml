@@ -2,6 +2,11 @@ appId: com.pwrdrvr.pwragent
 productName: PwrAgent
 copyright: "Copyright © 2026 PwrDrvr LLC."
 
+protocols:
+  - name: PwrAgent
+    schemes:
+      - pwragent
+
 # Give the main executable a PwrAgent-specific UUID for macOS local network
 # privacy, and sign the nested Dock tile plug-in before electron-builder
 # seals the parent PwrAgent.app for notarization.

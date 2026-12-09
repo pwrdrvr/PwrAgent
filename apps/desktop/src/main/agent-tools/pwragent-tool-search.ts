@@ -1,4 +1,5 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/federation-tools";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { agentToolFailure, agentToolSuccess, type AgentToolDefinition } from "./agent-tool-definition";
 import { AgentToolRouter, type AgentMcpTool } from "./agent-tool-router";
@@ -76,6 +77,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   create_pull_request_stack: "github native register registration link associate existing open branch chain stacked PR pull requests gh stack forge",
   manage_stack_operation: "stack undo abort status local stack operation",
   handoff_task: "delegate delegation child subagent split parallel tasks worktree",
+  start_review: "review code review run start launch trigger schedule reviewer sub agent pwragent codex claude model reasoning effort auto fix autofix pr pull request branch commit uncommitted changes",
   create_monitor_delegation: "job monitor polling long running command parallel tasks collect results",
   watch_thread_pull_request: "wake notify stop cancel list watches watching",
   manage_thread_dependencies: "wait waiting prerequisite dependency dependencies dag notify notification continue after turn completion compaction compact recovery instruction reread subscription hook CI PR remind reminder operator todo mark done blocked hold merge do not merge until finishes follow up checklist peer local_file watch existing watcher marker terminal file",
@@ -83,6 +85,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   notify_operator: "notify notification alert remind reminder ping tell operator user human attention toast desktop banner message later blocked approval finished done render complete scheduled at time cancel list",
   schedule_follow_up: "schedule later remind reminder wake timer time delay follow up check back again in minutes hours tomorrow sleep wait until cron loop one-shot survive restart cancel list",
   mutate_thread: "close closing archive restore rename pin lock unlock settle settled supersede park freeze model fast priority mode settings",
+  mutate_threads: "bulk batch multiple many close closing archive restore pin unpin lock unlock settle settled unread read cleanup worktrees async wave",
   rename_current_thread: "rename name title this thread conversation self",
   mark_project_read: "bulk batch clear dismiss unread read project folder directory repository all",
   // A single-thread archive stays with mutate_thread; these cover bulk cleanup.
@@ -347,6 +350,7 @@ export const MESSAGING_EAGER_TOOLS: ReadonlySet<string> = new Set([
   "attach_thread_here",
   // Messaging-bound Codex threads intentionally receive the handoff declaration eagerly.
   "handoff_task",
+  ...FEDERATION_THREAD_PLACEMENT_TOOLS,
   "read_thread",
   "get_thread_status",
   "check_thread_pull_request_status",

@@ -9,7 +9,7 @@ import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import { getProcessRuntimeIdentity, resolveActiveProfileName } from "../profile";
-import { resolveGitHubFetchUrl } from "../pr-status/git-remote";
+import { parseGitFetchRemotes, resolveGitHubFetchUrl, type GitHubRepoRef } from "../pr-status/git-remote";
 
 type ReviewLookup = (id: string) => ThreadReview | undefined;
 
@@ -97,6 +97,10 @@ async function checkout(directory: string, withHead = false) {
   return realCommon ? { path: localPath, common: realCommon, headRef } : undefined;
 }
 
+export async function readFactoryGitCheckout(directory: string): Promise<boolean> {
+  return Boolean(await checkout(directory));
+}
+
 async function readGitHubRemote(
   root: string,
   name: string,
@@ -111,6 +115,17 @@ export function readFactoryOrigin(
   resolveSsh?: (host: string) => Promise<string | undefined>,
 ) {
   return readGitHubRemote(root, "origin", resolveSsh);
+}
+
+export async function readFactoryDeliveryRemote(root: string, resolveSsh?: (host: string) => Promise<string | undefined>): Promise<(GitHubRepoRef & { remoteName?: string }) | undefined> {
+  const origin = await readFactoryOrigin(root, resolveSsh);
+  if (origin?.host === "github.com" && !origin.owner.includes("/")) return origin;
+  const remotes = parseGitFetchRemotes(await git(root, ["remote", "-v"]) ?? "");
+  const choices = await Promise.all(remotes.filter((remote) => remote.name !== "origin").map(async ({ name, url }) => {
+    const repo = await resolveGitHubFetchUrl(url, resolveSsh);
+    return repo?.host === "github.com" && !repo.owner.includes("/") ? { ...repo, remoteName: name } : undefined;
+  }));
+  return choices.find((remote): remote is GitHubRepoRef & { remoteName: string } => Boolean(remote));
 }
 
 /** Git's check_refname_format(ref, 0) for printable ASCII refs. Non-ASCII

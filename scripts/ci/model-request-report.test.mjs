@@ -5,7 +5,11 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, vi } from "vitest";
 import report from "./model-request-report.cjs";
-import { currentSha, legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
+import { currentSha, hydrationResult, legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
+
+function stripDetails(markdown) {
+  return markdown.replace(/<details>[\s\S]*?<\/details>/g, "");
+}
 
 function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSha, baseRef = "main" } = {}) {
   const pull = {
@@ -27,9 +31,13 @@ function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSh
   const artifacts = new Map();
   const downloads = new Map();
   function upload({ id, run_attempt: attempt }, archive, kind = "default") {
-    const artifactId = id * 100 + attempt + (kind === "wire" ? 75 : kind === "mcp" ? 50 : 0);
+    const offset = kind === "hydration" ? 90 : kind === "wire" ? 75 : kind === "mcp" ? 50 : 0;
+    const artifactId = id * 100 + attempt + offset;
     const retained = artifacts.get(id) ?? [];
-    const name = kind === "wire" ? "model-request-five-turn-results" : kind === "mcp" ? "model-request-mcp-results" : "model-request-results";
+    const name = kind === "hydration" ? "federation-hydration-results"
+      : kind === "wire" ? "model-request-five-turn-results"
+      : kind === "mcp" ? "model-request-mcp-results"
+      : "model-request-results";
     retained.push({ name: `${name}-attempt-${attempt}`, id: artifactId, size_in_bytes: archive.length });
     artifacts.set(id, retained);
     downloads.set(artifactId, archive);
@@ -410,4 +418,271 @@ it.skipIf(process.platform === "win32")("publishes completed MCP catalog and exe
   expect(body).toContain("| Claude | First turn total body bytes | — | 350 B | — | 300 B | ❌ |");
   expect(body).toContain("Codex with Kimi K3");
   expect(body).toContain("| Codex | Total model calls | 4 | 4 | 0 | 3 | ❌ |");
+});
+
+it("folds passing detail tables into details disclosures while keeping a compact top-level summary", () => {
+  const wireRequest = {
+    bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
+  };
+  const wireProviders = ["codex", "claude", "acp:antigravity", "codex:kimi-k3", "acp:gemini", "acp:kimi", "acp:qwen", "acp:grok"];
+  const currentWire = wireProviders.map((provider) => ({ version: 1, provider, requests: Array(10).fill(wireRequest) }));
+  const body = report.renderComment({
+    current: { ...splitResult(100, 200), baseSha: mainSha },
+    baseline: splitResult(100, 200),
+    currentMcp: { ...splitMcpResult(100, 200), baseSha: mainSha },
+    baselineMcp: splitMcpResult(100, 200),
+    currentWire,
+    currentHydration: hydrationResult({ baseSha: mainSha }),
+    baselineHydration: hydrationResult({ baseSha: null }),
+    source,
+    baselineRun: { id: 10, sha: mainSha },
+    baselineMcpRun: { id: 10, sha: mainSha },
+    baselineHydrationRun: { id: 10, sha: mainSha },
+    exactBase: true,
+    exactMcpBase: true,
+    exactHydrationBase: true,
+    runUrl,
+  });
+
+  const topLevel = stripDetails(body);
+  expect(topLevel).toContain("<!-- pwragent-model-request -->");
+  expect(topLevel).toContain("| Default requests | ✅ |");
+  expect(topLevel).toContain("| MCP (240 tools and tool use) | ✅ |");
+  expect(topLevel).toContain("| Five-turn wire | ✅ |");
+  expect(topLevel).toContain("| Federation hydration | ✅ |");
+  expect(topLevel).not.toContain("| Provider | Metric |");
+  expect(topLevel).not.toContain("| Route | First request |");
+  expect(topLevel).not.toContain("| Scenario | Backends |");
+  expect(topLevel).not.toContain("| Scenario | Metric |");
+  expect(topLevel).not.toContain("Real agent processes sent these HTTP request bodies");
+  expect(topLevel).not.toContain("**Budget breaches**");
+  expect(topLevel).not.toContain("**Increases vs main**");
+  const nonEmptyTopLevelLines = topLevel.split("\n").filter((line) => line.trim().length > 0);
+  expect(nonEmptyTopLevelLines.length).toBeLessThanOrEqual(12);
+});
+
+it("keeps breaches, regressions, ceiling changes, and missing-case warnings visible at top level outside details", () => {
+  const current = { ...splitResult(301, 210), baseSha: mainSha };
+  current.results[0].ceilings.nextBytes = 60_010;
+  const baseline = splitResult(300, 200);
+  baseline.results[0].ceilings.nextBytes = 60_000;
+  baseline.results[1].ceilings.firstCalls = 2;
+  const currentMcp = { ...splitMcpResult(100, 350, 200), baseSha: mainSha };
+  currentMcp.results[2].fullSchemasAdvertised[0] = true;
+  const baselineMcp = splitMcpResult(100, 300, 200);
+  const passingWireReq = {
+    bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
+  };
+  const currentWire = [
+    {
+      version: 1,
+      provider: "codex",
+      requests: [
+        ...Array(9).fill(passingWireReq),
+        { ...passingWireReq, bytes: 19_000 },
+      ],
+    },
+    {
+      version: 1,
+      provider: "claude",
+      requests: [
+        ...Array(9).fill(passingWireReq),
+        { ...passingWireReq, toolBytes: 3_500 },
+      ],
+    },
+    {
+      version: 1,
+      provider: "acp:qwen",
+      requests: [
+        ...Array(9).fill(passingWireReq),
+        { ...passingWireReq, bytes: 19_500, toolBytes: 3_400 },
+      ],
+    },
+  ];
+  const currentHydration = hydrationResult({
+    baseSha: mainSha, acpDecoded: 60_010, acpActivity: 512, revisitDecoded: 500,
+  });
+  currentHydration.scenarios[0].ceilings.decodedBytes = 60_005;
+  currentHydration.scenarios = currentHydration.scenarios.slice(0, 3);
+  const baselineHydration = hydrationResult({ baseSha: null });
+  baselineHydration.scenarios[1].ceilings.gzipBytes = 10_000;
+
+  const body = report.renderComment({
+    current, baseline, currentMcp, baselineMcp, currentWire, currentHydration, baselineHydration,
+    source,
+    baselineRun: { id: 10, sha: mainSha },
+    baselineMcpRun: { id: 10, sha: mainSha },
+    baselineHydrationRun: { id: 10, sha: mainSha },
+    exactBase: true, exactMcpBase: true, exactHydrationBase: true, runUrl,
+  });
+
+  const topLevel = stripDetails(body);
+  expect(topLevel).toContain("**Budget breaches**");
+  expect(topLevel).toContain("❌ **Default** · Codex · First turn conversation bytes: 301 B > 300 B");
+  expect(topLevel).toContain("❌ **240 MCP tools** · Claude · First turn conversation bytes: 350 B > 300 B");
+  expect(topLevel).toContain("❌ Antigravity advertised full fixture schemas on the first turn.");
+  expect(topLevel).toContain("| Five-turn wire | ❌ | 3/8 routes · 3 routes exceeded ceiling |");
+  expect(topLevel).toContain("- ❌ **Five-turn wire** · Codex: request body 19,000 B > 18,000 B");
+  expect(topLevel).toContain("- ❌ **Five-turn wire** · Claude: peak tools 3,500 B > 3,000 B");
+  expect(topLevel).toContain("- ❌ **Five-turn wire** · Qwen Code: request body 19,500 B > 18,000 B, peak tools 3,400 B > 3,000 B");
+  expect(topLevel).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, Grok Build in this attempt.");
+  // Rounded-value collision (60,010 vs 60,005 both round to 58.6 KiB) uses exact bytes.
+  expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Decoded bytes: 60,010 B > 60,005 B");
+  // Zero baseline delta must never show Infinity%.
+  expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Activity details bytes: 512 B > 0 B · Δ +512 B");
+  expect(topLevel).not.toContain("Infinity");
+  expect(topLevel).not.toContain("NaN");
+  expect(topLevel).toContain("**Increases vs main**");
+  expect(topLevel).toContain("**Default** · Claude:");
+  expect(topLevel).toContain("**Federation hydration** · Revisit stable: Decoded bytes +80 B (+19.0%)");
+  expect(topLevel).toContain("**Ceiling changes**");
+  expect(topLevel).toContain("Codex · Follow-up conversation bytes from 60,000 B to 60,010 B");
+  expect(topLevel).toContain("Claude · First turn conversation calls from 2 to 1");
+  expect(topLevel).toContain("Federation hydration · ACP initial · Decoded bytes from 60,000 B to 60,005 B");
+  expect(topLevel).toContain("Federation hydration · Codex initial · Gzip bytes from 9.8 KiB to 11.7 KiB");
+  expect(topLevel).toContain("This CI attempt has no Federation hydration measurement for Revisit +1 turn, Revisit metadata-only, Revisit active-turn settle.");
+
+  // Partial wire coverage without breaches shows a top-level warning status and missing-route note.
+  const partialWireBody = report.renderComment({
+    currentWire: [
+      { version: 1, provider: "codex", requests: Array(10).fill(passingWireReq) },
+      { version: 1, provider: "claude", requests: Array(10).fill(passingWireReq) },
+    ],
+    source,
+    runUrl,
+  });
+  const partialWireTop = stripDetails(partialWireBody);
+  expect(partialWireTop).toContain("| Five-turn wire | ⚠️ | 2/8 routes · within ceilings (partial coverage) |");
+  expect(partialWireTop).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, Qwen Code, Grok Build in this attempt.");
+  expect(partialWireTop).not.toContain("**Budget breaches**");
+});
+
+it.skipIf(process.platform === "win32")("publishes federation hydration budgets with exact, fallback, and missing main baselines", async () => {
+  const member = "federation-hydration-result.json";
+  const prHydration = hydrationResult({ baseSha: mainSha, acpDecoded: 45_000, acpGzip: 17_000 });
+  const mainHydration = hydrationResult({ baseSha: null, acpDecoded: 42_000, acpGzip: 12_400 });
+
+  // 1. Exact main baseline present.
+  const api = fixtureApi();
+  api.upload(api.run, archiveFixture(JSON.stringify({ ...splitResult(100, 200), baseSha: mainSha })));
+  api.upload(api.run, archiveFixture(JSON.stringify(prHydration), member), "hydration");
+  api.upload(api.exact, archiveFixture(JSON.stringify(splitResult(100, 200))));
+  api.upload(api.exact, archiveFixture(JSON.stringify(mainHydration), member), "hydration");
+  await report.publish(api);
+
+  const exactBody = api.comments[0].body;
+  expect(stripDetails(exactBody)).toContain("| Federation hydration | ❌ |");
+  expect(stripDetails(exactBody)).toContain("❌ **Federation hydration** · ACP initial · Gzip bytes: 16.6 KiB > 15.6 KiB · Δ +4.5 KiB (+37.1%)");
+  expect(stripDetails(exactBody)).toContain("**Federation hydration** · ACP initial: Decoded bytes +2.9 KiB (+7.1%)");
+  expect(exactBody).toContain("| ACP initial | Decoded bytes | 42,000 B | 45,000 B | **+2.9 KiB (+7.1%)** | 60,000 B | ✅ |");
+  expect(exactBody).toContain("| ACP initial | Gzip bytes | 12,400 B | 17,000 B | **+4.5 KiB (+37.1%)** | 16,000 B | ❌ |");
+  expect(exactBody).toContain("| Revisit stable | Entries sent | 0 | 0 | 0 | 0 | ✅ |");
+  expect(exactBody).toContain(runUrl(api.exact.id));
+
+  // 2. Main has no hydration artifact yet (older main runs): no failure, breaches still surface at top level.
+  const noBaseApi = fixtureApi();
+  noBaseApi.upload(noBaseApi.run, archiveFixture(JSON.stringify({ ...splitResult(100, 200), baseSha: mainSha })));
+  noBaseApi.upload(noBaseApi.run, archiveFixture(JSON.stringify(prHydration), member), "hydration");
+  noBaseApi.upload(noBaseApi.exact, archiveFixture(JSON.stringify(splitResult(100, 200))));
+  await report.publish(noBaseApi);
+
+  const noBaseTop = stripDetails(noBaseApi.comments[0].body);
+  expect(noBaseTop).toContain("No `main` Federation hydration baseline is available yet.");
+  expect(noBaseTop).toContain("❌ **Federation hydration** · ACP initial · Gzip bytes: 16.6 KiB > 15.6 KiB");
+  expect(noBaseApi.comments[0].body).toContain("| ACP initial | Gzip bytes | — | 17,000 B | — | 16,000 B | ❌ |");
+
+  // 3. Exact base lacks hydration, recent main has it: links both baselines cleanly.
+  const fallbackApi = fixtureApi();
+  fallbackApi.upload(fallbackApi.run, archiveFixture(JSON.stringify({ ...splitResult(100, 200), baseSha: mainSha })));
+  fallbackApi.upload(fallbackApi.run, archiveFixture(JSON.stringify(prHydration), member), "hydration");
+  fallbackApi.upload(fallbackApi.exact, archiveFixture(JSON.stringify(splitResult(100, 200))));
+  fallbackApi.upload(fallbackApi.recent, archiveFixture(JSON.stringify(mainHydration), member), "hydration");
+  await report.publish(fallbackApi);
+
+  const fallbackTop = stripDetails(fallbackApi.comments[0].body);
+  expect(fallbackTop).toContain("Federation hydration deltas use a recent successful `main` measurement");
+  expect(fallbackTop).toContain(`Default baseline [\`${mainSha.slice(0, 7)}\`](${runUrl(fallbackApi.exact.id)})`);
+  expect(fallbackTop).toContain(`Hydration baseline [\`${"c".repeat(7)}\`](${runUrl(fallbackApi.recent.id)})`);
+
+  // 4. Older PR without hydration artifact omits Federation hydration completely.
+  const legacyPrApi = fixtureApi();
+  legacyPrApi.upload(legacyPrApi.run, archiveFixture(JSON.stringify({ ...splitResult(100, 200), baseSha: mainSha })));
+  legacyPrApi.upload(legacyPrApi.exact, archiveFixture(JSON.stringify(splitResult(100, 200))));
+  await report.publish(legacyPrApi);
+  expect(legacyPrApi.comments[0].body).not.toContain("Federation hydration");
+  expect(legacyPrApi.comments[0].body).not.toContain("federation-hydration-results");
+});
+
+it.skipIf(process.platform === "win32")("enforces fork-PR baseSha matching and archive limits for standalone hydration artifacts", async () => {
+  const member = "federation-hydration-result.json";
+  const valid = hydrationResult({ baseSha: mainSha });
+  const archive = archiveFixture(JSON.stringify(valid), member);
+  expect(report.readArtifact(Uint8Array.from(archive).buffer, "hydration")).toEqual(valid);
+  expect(report.readArtifact(archiveFixture(JSON.stringify(valid), "wrong.json"), "hydration")).toBeUndefined();
+  expect(report.readArtifact(archiveFixture(` ${" ".repeat(20_000)}${JSON.stringify(valid)}`, member), "hydration")).toBeUndefined();
+
+  // Unassociated fork PR with matching baseSha publishes standalone hydration.
+  const matchingFork = fixtureApi({ associated: false, eventBase: mainSha });
+  matchingFork.upload(matchingFork.run, archive, "hydration");
+  await report.publish(matchingFork);
+  expect(matchingFork.comments).toHaveLength(1);
+  expect(stripDetails(matchingFork.comments[0].body)).toContain("| Federation hydration | ✅ |");
+
+  // Unassociated fork PR with mismatched baseSha is refused.
+  const mismatchedFork = fixtureApi({ associated: false, eventBase: "d".repeat(40) });
+  mismatchedFork.upload(mismatchedFork.run, archive, "hydration");
+  await report.publish(mismatchedFork);
+  expect(mismatchedFork.comments).toHaveLength(0);
+
+  // A main-shaped hydration artifact (baseSha: null) is refused as a PR upload.
+  const nullBaseFork = fixtureApi({ associated: false, eventBase: mainSha });
+  nullBaseFork.upload(nullBaseFork.run, archiveFixture(JSON.stringify(hydrationResult({ baseSha: null })), member), "hydration");
+  await report.publish(nullBaseFork);
+  expect(nullBaseFork.comments).toHaveLength(0);
+});
+
+it.skipIf(process.platform === "win32")("lists each run's artifacts once per run when complete and falls back to name filtering when truncated", async () => {
+  const api = fixtureApi();
+  const prDefault = archiveFixture(JSON.stringify({ ...splitResult(100, 200), baseSha: mainSha }));
+  const prMcp = archiveFixture(JSON.stringify({ ...splitMcpResult(100, 200), baseSha: mainSha }), "model-request-mcp-result.json");
+  const prHydration = archiveFixture(JSON.stringify(hydrationResult({ baseSha: mainSha })), "federation-hydration-result.json");
+  const mainDefault = archiveFixture(JSON.stringify(splitResult(100, 200)));
+  const mainMcp = archiveFixture(JSON.stringify(splitMcpResult(100, 200)), "model-request-mcp-result.json");
+  const mainHydration = archiveFixture(JSON.stringify(hydrationResult({ baseSha: null })), "federation-hydration-result.json");
+
+  api.upload(api.run, prDefault);
+  api.upload(api.run, prMcp, "mcp");
+  api.upload(api.run, prHydration, "hydration");
+  api.upload(api.exact, mainDefault);
+  api.upload(api.exact, mainMcp, "mcp");
+  api.upload(api.exact, mainHydration, "hydration");
+
+  await report.publish(api);
+  expect(api.comments).toHaveLength(1);
+  // One artifact listing for the PR run and one for the exact main run (2 total instead of 7).
+  expect(api.github.rest.actions.listWorkflowRunArtifacts).toHaveBeenCalledTimes(2);
+
+  // When a run has more than 100 retained artifacts (truncated page 1), fall back to name-filtered lookup.
+  const truncatedApi = fixtureApi();
+  const hiddenHydration = { id: 9999, name: "federation-hydration-results-attempt-1", size_in_bytes: prHydration.length };
+  truncatedApi.downloads.set(hiddenHydration.id, prHydration);
+  truncatedApi.github.rest.actions.listWorkflowRunArtifacts.mockImplementation(({ run_id, name }) => {
+    if (run_id !== truncatedApi.run.id) return Promise.resolve({ data: { total_count: 0, artifacts: [] } });
+    if (name === hiddenHydration.name) return Promise.resolve({ data: { total_count: 1, artifacts: [hiddenHydration] } });
+    return Promise.resolve({
+      data: {
+        total_count: 105,
+        artifacts: name ? [] : Array.from({ length: 100 }, (_, i) => ({
+          id: i + 1, name: `unrelated-artifact-${i}`, size_in_bytes: 100,
+        })),
+      },
+    });
+  });
+
+  await report.publish(truncatedApi);
+  expect(truncatedApi.comments).toHaveLength(1);
+  expect(stripDetails(truncatedApi.comments[0].body)).toContain("| Federation hydration | ✅ |");
+  expect(truncatedApi.github.rest.actions.listWorkflowRunArtifacts).toHaveBeenCalledWith(
+    expect.objectContaining({ run_id: truncatedApi.run.id, name: "federation-hydration-results-attempt-1" }),
+  );
 });

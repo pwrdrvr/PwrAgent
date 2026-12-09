@@ -5,6 +5,11 @@ import {
 import { flushRendererAgentEvents, forgetRendererAgentEvents } from "./renderer-agent-event-delivery";
 import { BrowserWindow, type WebContents } from "electron";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
+import { isFederationWindowWebContents } from "./federation-window-registry";
+import {
+  isLocalOnlyMainWindowEventChannel,
+  type LocalOnlyMainWindowEventChannel,
+} from "./main-window-channels";
 
 /**
  * Per-window channel-subscription registry.
@@ -78,6 +83,11 @@ interface Entry {
 }
 
 const entries = new Map<WebContents, Entry>();
+let localMainRegistrationEpoch = 0;
+
+export function getLocalMainWindowRegistrationEpoch(): number {
+  return localMainRegistrationEpoch;
+}
 
 export function registerWindowChannels(
   window: BrowserWindow,
@@ -86,13 +96,19 @@ export function registerWindowChannels(
   federationTarget?: FederationRemoteTarget,
 ): void {
   const webContents = window.webContents;
+  const effectiveChannels = federationTarget
+    ? channels.filter((channel) => !isLocalOnlyMainWindowEventChannel(channel))
+    : channels;
   flushRendererAgentEvents(webContents);
   entries.set(webContents, {
     kind,
-    channels: new Set(channels),
+    channels: new Set(effectiveChannels),
     webContents,
     ...(federationTarget ? { federationTarget } : {}),
   });
+  if (kind === WINDOW_KIND_MAIN && !federationTarget) {
+    localMainRegistrationEpoch += 1;
+  }
   if ((kind === WINDOW_KIND_MAIN && !federationTarget) || kind === WINDOW_KIND_FACTORY) {
     setActiveOperatorWindowResolver(() => {
       const focused = typeof BrowserWindow?.getFocusedWindow === "function"
@@ -150,7 +166,9 @@ export function isLocalMainWindowWebContents(
   webContents: WebContents | undefined,
 ): boolean {
   const entry = webContents ? entries.get(webContents) : undefined;
-  return entry?.kind === WINDOW_KIND_MAIN && entry.federationTarget === undefined;
+  return entry?.kind === WINDOW_KIND_MAIN
+    && entry.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents);
 }
 
 /**
@@ -163,26 +181,63 @@ export function isLocalResearchWebContents(
 ): boolean {
   const entry = webContents ? entries.get(webContents) : undefined;
   return entry?.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents)
     && (entry?.kind === WINDOW_KIND_MAIN || entry?.kind === WINDOW_KIND_RESEARCH);
 }
 
 export function isLocalResourceCheckoutWebContents(webContents: WebContents): boolean {
-  return isLocalMainWindowWebContents(webContents) || entries.get(webContents)?.kind === WINDOW_KIND_RESOURCES;
+  const entry = entries.get(webContents);
+  return entry?.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents)
+    && (entry?.kind === WINDOW_KIND_MAIN || entry?.kind === WINDOW_KIND_RESOURCES);
 }
 
 export function isFactoryWindowWebContents(webContents: WebContents): boolean {
-  return entries.get(webContents)?.kind === WINDOW_KIND_FACTORY;
+  const entry = entries.get(webContents);
+  return entry?.kind === WINDOW_KIND_FACTORY
+    && entry.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents);
 }
 
 /** Return every WebContents that has subscribed to the given channel. */
 export function subscribersForChannel(channel: string): WebContents[] {
+  const localOnly = isLocalOnlyMainWindowEventChannel(channel);
   const result: WebContents[] = [];
   for (const entry of entries.values()) {
-    if (entry.channels.has(channel) && !entry.webContents.isDestroyed()) {
+    if (
+      entry.channels.has(channel)
+      && !entry.webContents.isDestroyed()
+      && (!localOnly
+        || (entry.federationTarget === undefined
+          && !isFederationWindowWebContents(entry.webContents)))
+    ) {
       result.push(entry.webContents);
     }
   }
   return result;
+}
+
+/**
+ * Broadcast a compile-time `"local_only"` push channel to every subscribed
+ * non-destroyed local window, enforcing remote-viewer exclusion at both the
+ * type level and the runtime delivery boundary.
+ */
+export function broadcastLocalMainWindowEvent(
+  channel: LocalOnlyMainWindowEventChannel,
+  ...args: unknown[]
+): number {
+  let delivered = 0;
+  for (const webContents of subscribersForChannel(channel)) {
+    if (
+      !webContents.isDestroyed()
+      && !isFederationWindowWebContents(webContents)
+      && typeof webContents.send === "function"
+    ) {
+      webContents.send(channel, ...args);
+      delivered += 1;
+    }
+  }
+  return delivered;
 }
 
 /** Whether any BrowserWindow is currently registered with window-channels. */

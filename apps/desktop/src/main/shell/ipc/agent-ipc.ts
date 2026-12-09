@@ -28,10 +28,14 @@ import {
   QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE,
   type SubmitServerRequestDispatchRequest,
 } from "../../../shared/questionnaire-answer-images";
-import { rewriteFederatedTranscriptImageUrlForRenderer } from "../transcript-image-protocol";
+import {
+  sanitizeFederatedRendererImageParts,
+  sanitizeFederatedTurnInputItems,
+} from "../transcript-image-protocol";
 import type { ReadQueuedTurnRequest, ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { issueProviderDiscoveryPermit } from "../../settings/provider-discovery-permit";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 import {
   federationTargetForChannelSubscriber,
   isLocalMainWindowWebContents,
@@ -492,7 +496,16 @@ export function broadcastCodexEnvironmentSetupProgress(
   for (const webContents of subscribersForChannel(
     CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
   )) {
-    if (typeof webContents.send !== "function") continue;
+    if (webContents.isDestroyed() || typeof webContents.send !== "function") continue;
+    const windowTarget = federationTargetForChannelSubscriber(webContents);
+    if (windowTarget) {
+      if (
+        rendererEvent.federationTarget?.scope !== "remote"
+        || rendererEvent.federationTarget.instanceId !== windowTarget.instanceId
+      ) {
+        continue;
+      }
+    }
     webContents.send(CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL, rendererEvent);
   }
 }
@@ -767,13 +780,19 @@ export function registerAgentIpcHandlers(): void {
         const response = await getDesktopFederationRuntime()
           .remoteBackend(federationTarget)
           .readQueuedTurn(remoteRequest);
+        const stagedInput = request.forEdit
+          ? await stageQueuedFileInputs(response.input)
+          : response.input;
         return {
           ...response,
-          input: request.forEdit ? await stageQueuedFileInputs(response.input) : response.input,
-          imageParts: response.imageParts?.map((image) => ({
-            ...image,
-            url: rewriteFederatedTranscriptImageUrlForRenderer(image.url, federationTarget.instanceId),
-          })),
+          input: sanitizeFederatedTurnInputItems(
+            stagedInput,
+            federationTarget.instanceId,
+          ),
+          imageParts: sanitizeFederatedRendererImageParts(
+            response.imageParts,
+            federationTarget.instanceId,
+          ),
         };
       }
       return registry.readQueuedTurn(request);
@@ -1675,19 +1694,38 @@ export function registerAgentIpcHandlers(): void {
     },
   );
 
+  const isLocalMainTopFrame = (event: IpcMainInvokeEvent | undefined): boolean => {
+    const sender = event?.sender;
+    return Boolean(
+      sender
+      && event?.senderFrame
+      && event.senderFrame === sender.mainFrame
+      && !federationTargetForChannelSubscriber(sender)
+      && !isFederationWindowWebContents(sender)
+      && isLocalMainWindowWebContents(sender),
+    );
+  };
+
   ipcMain.removeHandler(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL);
   ipcMain.handle(
     AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
-    async (_event, options?: ReadCodexTokenMiserHookConsent): Promise<CodexTokenMiserHookConsent | null> =>
-      await registry.readCodexTokenMiserHookConsent({
+    async (event, options?: ReadCodexTokenMiserHookConsent): Promise<CodexTokenMiserHookConsent | null> => {
+      if (!isLocalMainTopFrame(event)) {
+        return null;
+      }
+      return await registry.readCodexTokenMiserHookConsent({
         revealDeclined: options?.revealDeclined === true,
         includeSettled: options?.includeSettled === true,
-      }),
+      });
+    },
   );
   ipcMain.removeHandler(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL);
   ipcMain.handle(
     AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
-    async (_event, id: string, decision: string): Promise<CodexTokenMiserHookConsent | null> => {
+    async (event, id: string, decision: string): Promise<CodexTokenMiserHookConsent | null> => {
+      if (!isLocalMainTopFrame(event)) {
+        throw new Error("Token Miser hook consent is available only on this profile's local operator window.");
+      }
       if (typeof id !== "string" || (decision !== "approve" && decision !== "continue")) {
         throw new Error("Invalid Token Miser hook consent decision.");
       }
@@ -1699,7 +1737,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_LIST_CODEX_HOOKS_CHANNEL,
     async (
-      _event,
+      event,
       request?: ListCodexHooksRequest,
     ): Promise<ListCodexHooksResponse> => {
       if (
@@ -1707,6 +1745,9 @@ export function registerAgentIpcHandlers(): void {
         && isRemoteFederationTarget(request.federationTarget)
       ) {
         throw new Error("Listing Codex hooks over Federation is not supported yet.");
+      }
+      if (!isLocalMainTopFrame(event)) {
+        throw new Error("Listing Codex hooks is available only on this profile's local operator window.");
       }
       return await registry.listCodexHooks(request);
     },

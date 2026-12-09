@@ -3,6 +3,7 @@ import type {
   AppServerBackendKind,
   AppServerBackendScope,
   AppServerThreadSummary,
+  ThreadExecutionMode,
   ThreadIdentifier,
 } from "./normalized-app-server";
 
@@ -26,6 +27,7 @@ export const FEDERATION_CAPABILITIES = [
   "scheduled_actions",
   "pending_request_control",
   "environment_actions",
+  "remote_project_management_v1",
   "launchpad_metadata",
   "federated_search",
   "messaging_route",
@@ -37,6 +39,7 @@ export const FEDERATION_CAPABILITIES = [
   "peer_roles_v1",
   /** A member declares its own containment; a contained declaration is sticky at the receiver. */
   "member_role_declaration_v1",
+  "outpost_host_policy_v1",
   "contained_messaging_upload_v1",
   "remote_pty",
   "service_forward_v1",
@@ -214,6 +217,20 @@ export const FEDERATION_CAPABILITIES = [
    * an older owner's questions, which would drop them silently.
    */
   "questionnaire_answer_images_v1",
+  /**
+   * The owner answers Federated Factory peer RPCs (`backend.readFactoryPeerLocalItems`,
+   * `backend.readFactoryPeerPrStates`, `backend.advanceFactoryLocalStep`, and
+   * `backend.openFactoryLocalPullRequest`) matched by canonical repository key.
+   */
+  "factory_federation_v1",
+  /**
+   * The owner answers Federated Factory v2 RPCs: peer repository discovery
+   * (`backend.listFactoryPeerProjects`), peer Semi-auto policy inspection &
+   * toggling (`backend.readFactoryPeerPolicies`, `backend.setFactoryPeerAutopilotMode`),
+   * and fenced singleton per-repo Refinery assignment sync
+   * (`backend.syncFactoryRefineryAssignment`).
+   */
+  "factory_federation_v2",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";
@@ -494,6 +511,22 @@ export type FederationTransferStats = {
 
 /** Receiver-owned permission role, independent of the peer's topology role. */
 export type FederationPeerRole = "full" | "contained";
+
+export const OUTPOST_HOST_POLICY_CAPABILITY = "outpost_host_policy_v1" satisfies FederationCapability;
+export const OUTPOST_HOST_POLICY_METHOD = "federation.outpostHostPolicy.read.v1";
+
+/** Operator settings projected by the owner. Paths, command configuration and secrets stay local. */
+export type OutpostHostPolicyFacts = {
+  federationRole: FederationPeerRole;
+  effectiveRole: FederationPeerRole;
+  executionModes: readonly ThreadExecutionMode[];
+  agentNetworkByMode: Readonly<Record<"default" | "auto", boolean>>;
+  approvals: "ask" | "never";
+  codexOpenAiProviderEnabled: boolean;
+};
+
+export type ReadOutpostHostPolicyRequest = { instanceId: FederationInstanceId };
+export type ReadOutpostHostPolicyResponse = { policy: OutpostHostPolicyFacts | null };
 
 /** Preserve missing legacy trust; a malformed new role never widens it. */
 export function normalizeFederationPeerRole(value: unknown): FederationPeerRole {
@@ -834,33 +867,384 @@ export type ReadFederationInstanceLoadResponse = {
 
 export type FederationTailscaleMode = "serve" | "funnel";
 
+export type FederationTailscaleDeviceState =
+  | "not-installed"
+  | "cli-blocked"
+  | "stopped"
+  | "starting"
+  | "needs-login"
+  | "needs-approval"
+  | "running"
+  | "unknown";
+
+export type FederationTailscaleDiagnosticCode =
+  | "cli-not-found"
+  | "cli-launched-gui"
+  | "macos-app-data-blocked"
+  | "macos-admin-required"
+  | "daemon-unreachable"
+  | "linux-operator-required"
+  | "funnel-not-allowed"
+  | "https-disabled"
+  | "timeout"
+  | "unparseable-output"
+  | "command-failed";
+
+export type FederationTailscaleDiagnosticCommand =
+  | "version"
+  | "status"
+  | "serve-status"
+  | "serve"
+  | "funnel";
+
+export type FederationTailscalePlatform = "darwin" | "linux" | "win32" | "other";
+
+export type FederationTailscaleAppVariant = "app-store" | "standalone" | "unknown";
+
+export type FederationTailscaleServeState = {
+  state: "off" | "on" | "stale-port";
+  proxyPort?: number;
+  funnel: boolean;
+};
+
+export type FederationTailscaleDiagnostic = {
+  code: FederationTailscaleDiagnosticCode;
+  command: FederationTailscaleDiagnosticCommand;
+  /** ISO-8601 timestamp when the diagnostic was recorded. */
+  checkedAt: string;
+};
+
 export type FederationTailscaleStatus = {
   installed: boolean;
   connected: boolean;
   version?: string;
   backendState?: string;
   dnsName?: string;
+  hostName?: string;
   tailnetName?: string;
+  /** DNS domain suffix for MagicDNS hostnames (e.g. `tail1234.ts.net`), distinct from display `tailnetName`. */
+  magicDnsSuffix?: string;
   serveConfigured: boolean;
   funnelConfigured: boolean;
   gatewayUrl?: string;
   unavailableReason?: string;
+  deviceState: FederationTailscaleDeviceState;
+  platform: FederationTailscalePlatform;
+  appVariant?: FederationTailscaleAppVariant;
+  cliPath?: string;
+  tailnetIPv4?: string;
+  tailnetIPv6?: string;
+  addressSource?: "cli" | "interface";
+  magicDnsEnabled?: boolean;
+  httpsCertificatesEnabled?: boolean;
+  funnelAllowed?: boolean;
+  serve: FederationTailscaleServeState;
+  operatorRequired?: boolean;
+  diagnostic?: FederationTailscaleDiagnostic;
 };
+
+export const FEDERATION_TAILSCALE_ACTIONS = [
+  "serve-on",
+  "funnel-on",
+  "funnel-off",
+  "remove",
+  "repoint",
+] as const;
+
+export type FederationTailscaleAction =
+  (typeof FEDERATION_TAILSCALE_ACTIONS)[number];
+
+export function isFederationTailscaleAction(
+  value: unknown,
+): value is FederationTailscaleAction {
+  return (
+    typeof value === "string"
+    && (FEDERATION_TAILSCALE_ACTIONS as readonly string[]).includes(value)
+  );
+}
 
 export type ReadFederationTailscaleStatusRequest = Record<string, never>;
 
 export type ReadFederationTailscaleStatusResponse = {
   status: FederationTailscaleStatus;
+  /** Live automatic endpoints a new invite would carry right now. */
+  advertisedEndpointsPreview?: string[];
 };
 
 export type ConfigureFederationTailscaleRequest = {
-  mode: FederationTailscaleMode;
+  /** Legacy alias: `"serve"` maps to `"serve-on"`, `"funnel"` maps to `"funnel-on"`. */
+  mode?: FederationTailscaleMode;
+  action?: FederationTailscaleAction;
   listenPort: number;
 };
 
 export type ConfigureFederationTailscaleResponse = {
   status: FederationTailscaleStatus;
-  gatewayUrl: string;
+  gatewayUrl?: string;
+  /** Live automatic endpoints a new invite would carry right now. */
+  advertisedEndpointsPreview?: string[];
+  diagnosticCode?: FederationTailscaleDiagnosticCode;
+  error?: string;
+};
+
+export const FEDERATION_TAILSCALE_LINK_TARGETS = [
+  "download",
+  "admin-machines",
+  "admin-dns",
+  "admin-acls",
+  "macos-variants",
+  "macos-privacy",
+  "macos-users",
+] as const;
+
+export type FederationTailscaleLinkTarget =
+  (typeof FEDERATION_TAILSCALE_LINK_TARGETS)[number];
+
+export function isFederationTailscaleLinkTarget(
+  value: unknown,
+): value is FederationTailscaleLinkTarget {
+  return (
+    typeof value === "string"
+    && (FEDERATION_TAILSCALE_LINK_TARGETS as readonly string[]).includes(value)
+  );
+}
+
+export type OpenFederationTailscaleLinkRequest = {
+  target: FederationTailscaleLinkTarget;
+};
+
+export type OpenFederationTailscaleLinkResponse = {
+  opened: boolean;
+};
+
+export type FederationPairingSessionState =
+  | "open"
+  | "claimed"
+  | "enrolled"
+  | "expired"
+  | "locked"
+  | "cancelled";
+
+export type FederationPairingEnrolledPeer = {
+  peerId: FederationInstanceId;
+  label: string;
+  permissionRole: FederationPeerRole;
+  remoteAddress?: string;
+  via?: FederationConnectionVia;
+};
+
+export type FederationPairingSessionSnapshot = {
+  id: string;
+  /** Raw 8-character normalized code without hyphen. */
+  code: string;
+  /** Formatted 4-4 code (`XXXX-XXXX`). */
+  formattedCode: string;
+  permissionRole: FederationPeerRole;
+  createdAt: number;
+  expiresAt: number;
+  attemptsLeft: number;
+  state: FederationPairingSessionState;
+  lastWrongAttempt?: {
+    remoteAddress?: string;
+    at: number;
+  };
+  claimedBy?: {
+    remoteAddress?: string;
+    at: number;
+  };
+  enrolledPeer?: FederationPairingEnrolledPeer;
+};
+
+export type FederationPairingEvent =
+  | {
+      kind: "snapshot";
+      session: FederationPairingSessionSnapshot | null;
+      fullInvite?: string;
+    }
+  | {
+      kind: "attempt-failed";
+      session: FederationPairingSessionSnapshot;
+      attemptsLeft: number;
+      remoteAddress?: string;
+    }
+  | {
+      kind: "claimed";
+      session: FederationPairingSessionSnapshot;
+      remoteAddress?: string;
+    }
+  | {
+      kind: "enrolled";
+      session: FederationPairingSessionSnapshot;
+      peer: FederationPairingEnrolledPeer;
+    }
+  | {
+      kind: "expired";
+      session: FederationPairingSessionSnapshot;
+    }
+  | {
+      kind: "locked";
+      session: FederationPairingSessionSnapshot;
+    }
+  | {
+      kind: "cancelled";
+      session: FederationPairingSessionSnapshot;
+    };
+
+export type StartFederationPairingRequest = {
+  permissionRole?: FederationPeerRole;
+};
+
+export type StartFederationPairingResponse = {
+  session: FederationPairingSessionSnapshot;
+  fullInvite: string;
+};
+
+export type UpdateFederationPairingRequest = {
+  permissionRole: FederationPeerRole;
+};
+
+export type UpdateFederationPairingResponse = {
+  session: FederationPairingSessionSnapshot;
+  fullInvite: string;
+};
+
+export type CancelFederationPairingRequest = Record<string, never>;
+
+export type CancelFederationPairingResponse = {
+  cancelled: boolean;
+};
+
+export type ReadFederationPairingRequest = Record<string, never>;
+
+export type ReadFederationPairingResponse = {
+  session: FederationPairingSessionSnapshot | null;
+  fullInvite?: string;
+};
+
+export type FederationPairCandidate = {
+  /** Opaque per-call identifier for the selected tailnet device. */
+  id: string;
+  hostName: string;
+  dnsName?: string;
+  ipv4?: string;
+  os?: string;
+  showingCode: boolean;
+};
+
+export type ListFederationPairCandidatesRequest = Record<string, never>;
+
+export type ListFederationPairCandidatesResponse = {
+  candidates: FederationPairCandidate[];
+  offlineCount: number;
+  tailnetName?: string;
+  magicDnsSuffix?: string;
+  unavailable?: {
+    deviceState: FederationTailscaleDeviceState;
+    diagnosticCode?: FederationTailscaleDiagnosticCode;
+    appVariant?: FederationTailscaleAppVariant;
+  };
+};
+
+export type FederationPairClaimErrorCode =
+  | "unreachable"
+  | "wrong-server"
+  | "not-open"
+  | "version"
+  | "wrong-code"
+  | "locked"
+  | "expired"
+  | "rate-limited"
+  | "bad-format"
+  | "auth-required"
+  | "enroll-failed";
+
+export type FederationPairingDeepLinkPayload = {
+  host: string;
+  code: string;
+};
+
+export type FederationPairClaimTarget =
+  | { candidateId: string; hostName?: string }
+  | { address: string };
+
+export type ClaimFederationPairingRequest = {
+  target: FederationPairClaimTarget;
+  code: string;
+  claimId?: string;
+};
+
+export type FederationPairClaimProgressStage =
+  | "found"
+  | "code-accepted"
+  | "connecting";
+
+export type FederationPairClaimProgressEvent = {
+  claimId: string;
+  stage: FederationPairClaimProgressStage;
+  hostDisplay?: string;
+};
+
+export type ClaimFederationPairingResponse =
+  | {
+      ok: true;
+      result: "connected" | "enrolled-not-connected";
+      gatewayInstanceId: FederationInstanceId;
+      gatewayLabel: string;
+      permissionRole?: FederationPeerRole;
+      endpoint?: string;
+      endpointStatuses?: FederationEndpointStatus[];
+      helloReachedHost: boolean;
+    }
+  | {
+      ok: false;
+      errorCode: FederationPairClaimErrorCode;
+      attemptsLeft?: number;
+      triedUrls?: string[];
+      hostDisplay?: string;
+      reason?: string;
+    };
+
+export type FederationRouteProbeKind =
+  | "direct-dns"
+  | "direct-ipv4"
+  | "direct-lan"
+  | "serve";
+
+export type FederationRouteCheckStatus =
+  | "verified"
+  | "wrong-server"
+  | "not-answering";
+
+export type FederationRouteCheckFailureReason =
+  | "refused"
+  | "timeout"
+  | "tls"
+  | "error";
+
+export type FederationRouteRemoteConfirmation = {
+  status: FederationRouteCheckStatus;
+  peerId: FederationInstanceId;
+  peerLabel: string;
+  checkedAt: string;
+  reason?: FederationRouteCheckFailureReason;
+};
+
+export type FederationRouteProbeResult = {
+  kind: FederationRouteProbeKind;
+  url: string;
+  status: FederationRouteCheckStatus;
+  reason?: FederationRouteCheckFailureReason;
+  checkedAt: string;
+  remoteConfirmation?: FederationRouteRemoteConfirmation;
+};
+
+export type CheckFederationRoutesRequest = {
+  force?: boolean;
+};
+
+export type CheckFederationRoutesResponse = {
+  checkedAt: string;
+  results: FederationRouteProbeResult[];
 };
 
 export type FederationDiagnosticEventKind =

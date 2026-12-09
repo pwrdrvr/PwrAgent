@@ -10,6 +10,8 @@ import {
 import {
   advanceFactoryLocalStep,
   collectFactoryLocalItems,
+  indexFactoryOwnershipThreads,
+  projectFactoryRepoThreads,
   openFactoryLocalPullRequest,
   reconcileSettledWorkflowRun,
   settleFactoryWorkflowRun,
@@ -21,6 +23,29 @@ const PROJECT_KEY = "directory:/Users/dev/PwrAgnt";
 const HEAD_A = "a".repeat(40);
 const HEAD_B = "b".repeat(40);
 const BASE_COMMIT = "c".repeat(40);
+
+it("keeps a review that could not run from clearing a verified local branch", async () => {
+  const run: FactoryWorkflowRun = {
+    backend: "codex", threadId: "t-1", workflowId: "local-delivery",
+    done: [{ stepId: "verify", headOid: HEAD_A, baseOid: BASE_COMMIT, at: NOW }], resumedGates: [], updatedAt: NOW,
+  };
+  const review: ThreadReview = {
+    backend: "codex", threadId: "t-1", id: "unavailable", title: "Review unavailable", sourceKey: "test",
+    status: "handled", origin: "automatic", items: [], createdAt: NOW, updatedAt: NOW,
+    context: { workspacePath: "/Users/dev/.pwragent/worktrees/wt1/PwrAgnt", headCommit: HEAD_A, baseCommit: BASE_COMMIT },
+    couldNotRun: { reason: "no_verdict", explanation: "No reviewer verdict" },
+  };
+  const items = await collectFactoryLocalItems({
+    listThreads: () => [makeThread()], hasActiveTurn: () => false, isLiveReviewRunning: () => false,
+    iterateThreadReviews: () => [review], readWorkflowRun: () => run,
+    readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: {} }), readProjectAutopilotMode: () => "off",
+    projectLabel: () => "Fixture", isLocalOnly: () => true, localBaseRef: () => "refs/heads/main", readHeadOid: () => HEAD_A,
+    git: async (_cwd, args) => args[0] === "symbolic-ref" ? "refs/heads/delivery" : args[1] === "--verify" ? BASE_COMMIT
+      : args[0] === "rev-list" ? "0\t1" : "",
+  }, [PROJECT_KEY]);
+  expect(items[0]?.review.status).toBe("none");
+  expect(items[0]?.disposition.nextStep?.step.kind).toBe("review");
+});
 
 function makeThread(overrides: Partial<NavigationThreadSummary> & {
   id?: string;
@@ -431,6 +456,51 @@ describe("factory-local-threads main-process orchestration", () => {
     expect(saveWorkflowRun).not.toHaveBeenCalled();
   });
 
+  it.each([1, 2])("checks authority at publication boundary %s before the next write", async (deniedCheck) => {
+    let checks = 0;
+    const git = vi.fn(async (_cwd: string, args: string[]) => {
+      if (args[0] === "symbolic-ref") return "feature";
+      if (args[0] === "rev-parse") return HEAD_A;
+      if (args[0] === "rev-list") return "0";
+      return "";
+    });
+    const requestGithub = vi.fn();
+    await expect(openFactoryLocalPullRequest({
+      git, requestGithub, attachPullRequest: vi.fn(),
+      resolveWorktree: async () => ({ cwd: "/fixture", origin: { host: "github.com", owner: "example", repo: "fixture" },
+        title: "Fixture", baseBranch: "main", badges: [], rebaseRequired: false }),
+      authorize: async (head) => {
+        expect(head).toBe(HEAD_A);
+        if (++checks === deniedCheck) throw new Error("Factory grant revoked");
+      },
+    }, { projectKey: PROJECT_KEY, backend: "codex", threadId: "t-1" })).rejects.toThrow("Factory grant revoked");
+    expect(git.mock.calls.map(([, args]) => args)).toContainEqual([
+      "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--", "origin", "+refs/heads/main:refs/remotes/origin/main",
+    ]);
+    expect(git.mock.calls.filter(([, args]) => args[0] === "push")).toHaveLength(deniedCheck - 1);
+    expect(requestGithub).not.toHaveBeenCalled();
+  });
+
+  it.each(["fetch", "rev-list"])("stops automatic publication when the base %s fails", async (failedCommand) => {
+    const git = vi.fn(async (_cwd: string, args: string[]) => {
+      if (args[0] === failedCommand) throw new Error("Delivery base unavailable");
+      if (args[0] === "symbolic-ref") return "feature";
+      if (args[0] === "rev-parse") return HEAD_A;
+      if (args[0] === "rev-list") return "0";
+      return "";
+    });
+    const requestGithub = vi.fn().mockResolvedValue({ number: 9 });
+    const attachPullRequest = vi.fn();
+    await expect(openFactoryLocalPullRequest({
+      git, requestGithub, attachPullRequest, authorize: async () => {},
+      resolveWorktree: async () => ({ cwd: "/fixture", origin: { host: "github.com", owner: "example", repo: "fixture" },
+        remoteName: "publish", title: "Fixture", baseBranch: "main", badges: [], rebaseRequired: true }),
+    }, { projectKey: PROJECT_KEY, backend: "codex", threadId: "t-1" })).rejects.toThrow(/could not refresh/i);
+    expect(git.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(requestGithub).not.toHaveBeenCalled();
+    expect(attachPullRequest).not.toHaveBeenCalled();
+  });
+
   it("validates branchName before git switch -c in openFactoryLocalPullRequest and appends badge checklist", async () => {
     const gitCalls: string[][] = [];
     const fakeGit = vi.fn(async (_cwd: string, args: string[]) => {
@@ -490,4 +560,57 @@ describe("factory-local-threads main-process orchestration", () => {
     expect(githubBody).toContain("Audited");
     expect(attachPullRequest).toHaveBeenCalledTimes(1);
   });
+});
+
+it("offers adoption only in the effective workspace, even when another repo is linked", () => {
+  const thread = {
+    ...makeThread({
+      linkedDirectories: [
+        { id: "a", path: "/work/aster", label: "Aster", kind: "worktree", worktreePath: "/worktrees/aster" },
+        { id: "b", path: "/work/birch", label: "Birch", kind: "worktree", worktreePath: "/worktrees/birch" },
+      ],
+      projectKey: "directory:/work/aster",
+    }),
+    factoryTurnCwd: "/worktrees/aster",
+  };
+  const read = (projectKey: string) => projectFactoryRepoThreads({
+    projectKey, threads: [thread], localHostLabel: "Local", hasActiveTurn: () => false,
+  });
+  expect(read("directory:/work/aster")[0]).toMatchObject({ adoptionAllowed: true, worktreePath: "/worktrees/aster" });
+  expect(read("directory:/work/birch")[0]).toMatchObject({ adoptionAllowed: false });
+  expect(read("directory:/work/birch")[0]?.worktreePath).toBeUndefined();
+});
+
+it.each([false, true])("keeps short issue numbers in the thread's repository (federated=%s)", (remote) => {
+  const thread = {
+    ...makeThread({
+      title: "Implement #17, follow up on other/birch#20",
+      linkedDirectories: [
+        { id: "a", path: "/work/aster", label: "Aster", kind: "local", repositoryKey: "github.com/fixture/aster" },
+        { id: "b", path: "/work/birch", label: "Birch", kind: "local", repositoryKey: "github.com/other/birch" },
+      ],
+      projectKey: "directory:/work/aster",
+      ...(remote ? { remotePeer: { instanceId: "peer-a", instanceLabel: "Peer" } } : {}),
+    }),
+    ...(remote ? {} : { factoryTurnCwd: "/work/aster" }),
+  };
+  const read = (projectKey: string, repositoryKey: string) => projectFactoryRepoThreads({
+    projectKey, repositoryKey, threads: [thread], localHostLabel: "Local", hasActiveTurn: () => false,
+  });
+  expect(read("directory:/work/aster", "github.com/fixture/aster")[0]?.issueReferences).toEqual(["#17"]);
+  expect(read("directory:/work/birch", "github.com/other/birch")[0]?.issueReferences).toEqual([]);
+});
+
+it("indexes every thread workspace once for a fleet of distinct projects", () => {
+  const projects = Array.from({ length: 40 }, (_, index) => `/work/project-${index}`);
+  let visits = 0;
+  const lookup = indexFactoryOwnershipThreads(projects.map((path, n) => ({
+    ...makeThread({ id: `thread-${n}`, projectKey: `directory:${path}` }),
+    get linkedDirectories() {
+      visits += 1;
+      return [{ id: path, kind: "local" as const, path, label: path }];
+    },
+  })));
+  expect(projects.map((path) => lookup(`directory:${path}`).length)).toEqual(projects.map(() => 1));
+  expect(visits).toBe(projects.length);
 });

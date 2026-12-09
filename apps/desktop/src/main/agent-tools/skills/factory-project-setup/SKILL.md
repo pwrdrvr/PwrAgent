@@ -12,13 +12,15 @@ Inspect repository instructions, CI workflow triggers and job names, package scr
 
 ## Profile workflows
 
-Use the returned presets, including `pr-early` and `pr-late`, or a custom library ID. Assign a preset with `configure_factory_project_workflow`:
+Use the returned presets, including `pr-early`, `pr-late`, and `local-delivery`, or a custom library ID. Assign a preset with `configure_factory_project_workflow`:
 
 ```json
 {"projectKey":"directory:/path/to/repo","action":"assign_workflow","workflowId":"pr-late"}
 ```
 
-Omitting `steps` restores the preset for this project. To customize it, supply the complete ordered step list. Start from the existing steps to preserve unrelated gates. Each step has a unique `id`, `kind`, `label` (up to 40 characters) and `gate`, with optional `badge` (up to 18 characters) and `enabled`. Commit is first and open_pr appears once. Both are always enabled. Other steps can run before or after open_pr.
+Set `openPrAuthority` to `ask`, `auto_draft`, or `auto_ready` to retain or lower an existing ceiling. The operator raises this ceiling from Factory's controls. Repository workflow gates can require stricter authority. Local delivery uses `.pwragent/FACTORY.md` `verify.commands`, independent review, and operator-confirmed landing.
+
+Omitting `steps` restores the preset for this project. To customize it, supply the complete ordered step list. Start from the existing steps to preserve unrelated gates. Each step has a unique `id`, `kind`, `label` (up to 40 characters) and `gate`, with optional `badge` (up to 18 characters) and `enabled`. Commit is first. PR workflows include one enabled `open_pr` step. Local delivery includes Verify, independent review, Rebase and `land_local`.
 
 | Kind | Gate | Profile options |
 | --- | --- | --- |
@@ -26,9 +28,11 @@ Omitting `steps` restores the preset for this project. To customize it, supply t
 | review | auto or pause | resolveFindings, fixRounds (1–3) |
 | prompt | auto or pause | when (always or logic), inline text or snippetId |
 | rebase | auto or pause | |
-| open_pr | ask or auto | draft |
+| open_pr | ask, auto_draft, or auto_ready | Legacy `auto` still accepts `draft` |
+| verify | auto or pause | Reads repository `verify.commands` |
+| land_local | ask | The operator chooses Squash merge or Fast-forward in the drawer |
 
-A pause stops semi-auto after the step. An ask gate waits for permission to open the PR. Prompt text can mention a discovered skill as `[$skill](path)`. Reuse a returned snippet ID when appropriate. Snippets have id, name, text, revision and scope (`profile` or the directory key). The project-scoped snippet wins on an ID collision. A project override records the preset revision it was based on. Re-read after changing the assignment. A default-branch workflow takes precedence over the saved profile assignment.
+A pause stops semi-auto after the step. An ask gate waits for the operator. Prompt text can mention a discovered skill as `[$skill](path)`. Reuse a returned snippet ID when appropriate. Snippets have id, name, text, revision and scope (`profile` or the directory key). The project-scoped snippet wins on an ID collision. A project override records the preset revision it was based on. Re-read after changing the assignment. A default-branch workflow supplies the steps and can request up to the profile's Open PR ceiling.
 
 ## Shared repository policy
 
@@ -59,7 +63,7 @@ Use only the sections the project needs. The policy reader accepts these YAML fi
 | Section | Fields |
 | --- | --- |
 | autopilot | mode (off, observe, semi_auto, enforce), preferred_backend, daily_spend_usd (nonnegative), max_concurrent_runs (1–20) |
-| intake | linear_team, label, red_main (boolean) |
+| intake | trackers (local, github, linear), github_labels (string list), linear_team, linear_project, label, red_main (boolean) |
 | triage | spec_needed_threshold (0–1), sensitive_forces_human (boolean) |
 | verify | commands, ui_paths (string lists) |
 | risk_routing | allow_github_approved_ready, allow_low_risk_fast_path (booleans), low_risk_max_lines, low_risk_max_files (nonnegative integers) |
@@ -71,6 +75,8 @@ Repository steps use id, kind, label, badge, gate and enabled. Kind-specific YAM
 
 ## Enroll in dry run
 
-Read tracker readiness, enrollment, mode, requiredChecks and caps. Tracker discovery reports the last local observation. An untested connection needs verification in the operator controls. Check the team scope before expecting Linear intake. If the operator wants enrollment, call the same configure tool with action `enroll_dry_run` and the project key. Supply linearTeamKey or linearProjectId only when known. Re-read and report the observed enrollment and mode. Inspect the dry-run plan before the operator considers live execution in Factory. Keep standing authority and live-mode decisions in the operator controls.
+Read multi-tracker readiness (`trackers.local`, `trackers.github`, `trackers.redMain`, `trackers.linear`, and `trackers.readySources`), enrollment, mode, requiredChecks and caps. Local to-dos, GitHub Issues, and red-main CI work without a Linear connection when enabled in `intake.trackers` (and GitHub forge integration is enabled with a GitHub origin for GitHub Issues / red-main). Linear discovery reports the last local observation; an untested Linear connection needs verification in the operator controls, and Linear intake requires a team scope (`linearTeamKey`). In `.pwragent/FACTORY.md`, set `intake.linear_team` and, for a shared team, `intake.linear_project`. The project accepts a name, an identifier such as `P-PWR-11`, or a UUID. Factory queries only that project within the team. If the operator wants enrollment, call the same configure tool with action `enroll_dry_run` and the project key. Supply `linearTeamKey` or `linearProjectId` only when Linear intake is used and known. Use `set_linear_scope` on the same configure tool to change the scope of an existing loop while preserving its mode and enrollment. Omit a field to keep it. Pass `linearProjectId: null` to explicitly use the whole team, or `linearTeamKey: null` to clear the team. Re-read and report the observed enrollment, ready intake sources, and mode. Inspect the dry-run plan in Backlog before the operator considers live execution in Factory. Keep standing authority and live-mode decisions in the operator controls.
+
+If the operator requests handoff from an existing coordinator, call `configure_factory_project_workflow` from that thread with action `adopt_current_thread`, the project key, and its in-flight `issueKeys`. Factory verifies the project, thread, and tracker work items before binding them. The thread keeps its current turn and checkout. Use only keys that this thread owns. For another thread, use **Adopt into Factory** in Backlog. An enrolled live project stays live during setup and adoption.
 
 The loop reports per-issue caps for implement, ciFix, reviewFix, mergeQueueFix, noCiTicks, totalAttempts, reviewerBootRetries and infraFailures. The perTick limits cover implement, fix, reviewer, preflight and notifications. Preserve the operator’s caps, required checks and review gate during enrollment.

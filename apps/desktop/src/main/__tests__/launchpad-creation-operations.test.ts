@@ -6,6 +6,52 @@ const request = { operationId: "creation-1", directoryKey: "repo", submittedAt: 
 const result: MaterializeDirectoryLaunchpadResponse = { backend: "codex", threadId: "thread-1", executionMode: "default", workMode: "local" };
 
 describe("launchpad creation operations", () => {
+  it("publishes the operation promise before startup can synchronously redeliver it", async () => {
+    const operations = new LaunchpadCreationOperations();
+    const repeatWork = vi.fn(async () => result);
+    let duplicate: Promise<MaterializeDirectoryLaunchpadResponse> | undefined;
+    const first = operations.run(request, "peer", async () => {
+      duplicate = operations.run(request, "peer", repeatWork);
+      return result;
+    });
+    expect(duplicate).toBe(first);
+    await expect(first).resolves.toEqual(result);
+    expect(repeatWork).not.toHaveBeenCalled();
+  });
+
+  it("does not return a different project's receipt for a reused operation ID", async () => {
+    const operations = new LaunchpadCreationOperations();
+    const work = vi.fn(async () => result);
+    await operations.run(request, "peer", work);
+    await expect(operations.run({ ...request, directoryKey: "other-project" }, "peer", work)).rejects.toThrow("another project");
+    await expect(operations.run(request, "peer", work)).resolves.toEqual(result);
+    expect(work).toHaveBeenCalledOnce();
+  });
+
+  it("does not reread completed receipts while polling a pending launch", async () => {
+    const operations = new LaunchpadCreationOperations();
+    const size = 32;
+    let terminalReads = 0;
+    for (let i = 0; i < size; i++) {
+      await operations.run({ ...request, operationId: `finished-${i}` }, "peer", async (operation) => {
+        let finishedAt: number | undefined;
+        Object.defineProperty(operation.status, "finishedAt", {
+          get: () => { terminalReads++; return finishedAt; },
+          set: (value: number) => { finishedAt = value; },
+          enumerable: true,
+        });
+        return result;
+      });
+    }
+    const finish = Promise.withResolvers<MaterializeDirectoryLaunchpadResponse>();
+    const pending = operations.run(request, "peer", () => finish.promise);
+    terminalReads = 0;
+    try {
+      for (let i = 0; i < size; i++) operations.manage({ action: "read", operationId: request.operationId }, "peer");
+      expect(terminalReads).toBe(0);
+    } finally { finish.resolve(result); await pending; }
+  });
+
   it("remembers cancellation that overtakes the startup request, scoped to its authenticated viewer", async () => {
     const operations = new LaunchpadCreationOperations();
     const work = vi.fn(async () => result);

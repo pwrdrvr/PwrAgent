@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { appStyleRules } from "./css-style-rules";
+import { appStyleRules, parseStyleRules } from "./css-style-rules";
 
 /**
  * A popover with its own search field keeps one box while the operator types.
@@ -17,6 +20,8 @@ import { appStyleRules } from "./css-style-rules";
  * cannot depend on how many rows match. `max-*` caps stay allowed; they bound
  * the box by the viewport, not by the results. The messaging surface picker
  * sets its height inline from `placePanel`, and its own test checks that.
+ *
+ * Factory's panels live in its feature stylesheet, which is read alongside.
  */
 const FIXED_BOX_PANELS: ReadonlyArray<readonly [string, string]> = [
   [".project-picker__pop", "directory picker (composer and to-do card)"],
@@ -26,13 +31,20 @@ const FIXED_BOX_PANELS: ReadonlyArray<readonly [string, string]> = [
   [".branch-picker__menu--portal", "Details rail branch row"],
   [".review-branch-picker__menu", "review base-branch picker"],
   [".reaction-picker", "message reaction picker"],
+  [".factory-linear-project-picker", "Factory Linear project field past 30 projects"],
 ];
+
+const factoryCss = readFileSync(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../features/factory/factory.css"),
+  "utf8",
+);
+const STYLE_RULES = [...appStyleRules, ...parseStyleRules(factoryCss)];
 
 const CONTENT_SIZED = /^(?:auto|fit-content|max-content|min-content)$/;
 
 function effectiveDeclarations(selector: string): Map<string, string> {
   const declarations = new Map<string, string>();
-  for (const rule of appStyleRules) {
+  for (const rule of STYLE_RULES) {
     if (rule.atRules.length > 0 || !rule.selectors.includes(selector)) {
       continue;
     }

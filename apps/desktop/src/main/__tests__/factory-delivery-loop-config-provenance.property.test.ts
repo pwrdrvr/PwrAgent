@@ -10,6 +10,8 @@ import type {
   FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
+import { createDeliveryLoopIntakeTriager } from "../factory/factory-intake-triage";
+import { createEmptyDeliveryLoopAttempts } from "@pwragent/shared/factory-delivery-loop";
 
 const PROJECT_KEY = "directory:/example/aster";
 const SOURCE = { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), found: true };
@@ -45,6 +47,7 @@ interface RepoIntake {
   trackers?: FactoryTrackerKind[];
   redMain?: boolean;
   linearTeam?: string;
+  linearProject?: string;
 }
 
 function repoPolicy(intake: RepoIntake): ParsedFactoryPolicy {
@@ -52,6 +55,7 @@ function repoPolicy(intake: RepoIntake): ParsedFactoryPolicy {
   if (intake.trackers) lines.push(`  trackers: [${intake.trackers.join(", ")}]`);
   if (intake.redMain !== undefined) lines.push(`  red_main: ${intake.redMain}`);
   if (intake.linearTeam) lines.push(`  linear_team: ${intake.linearTeam}`);
+  if (intake.linearProject) lines.push(`  linear_project: ${intake.linearProject}`);
   lines.push("  label: agent-ready", "---", "");
   return parseFactoryPolicy(lines.join("\n"), SOURCE);
 }
@@ -110,6 +114,109 @@ function createRuntime(readPolicy: () => ParsedFactoryPolicy, options?: { live?:
 }
 
 describe("Delivery loop config provenance (PWR-242)", () => {
+  async function replayScopeEditWhileTriaging(releaseBeforeEdit: boolean) {
+    const entered = Promise.withResolvers<void>();
+    const releaseTriage = Promise.withResolvers<void>();
+    const issue: FactoryDeliveryLoopIssueInput = {
+      id: "scoped", key: "PWR-101", title: "Check fixture input", source: "linear", state: "todo",
+      labels: [], updatedAt: 1, blockedBy: [], preflightStatus: "none", attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    const policy = repoPolicy({ linearTeam: "PWR", linearProject: "P-PWR-11" });
+    const triager = createDeliveryLoopIntakeTriager({
+      askJev: async () => {
+        entered.resolve();
+        await releaseTriage.promise;
+        return { route: { choice: "agent-ready" }, kind: { choice: "chore" }, spec_needed: { value: 0.1 } };
+      },
+    });
+    const writes: string[] = [];
+    const duplicateCandidates: string[] = [];
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: createMemoryStore(), leaseHeld: () => true, readRepoPolicy: async () => policy,
+      syncProjectIssues: async () => ({
+        issues: [issue, { ...issue, id: "outside", key: "PWR-102" }],
+        fetchedLinearIssueIds: new Set([issue.id]),
+      }),
+      ports: {
+        triageIssue: (args) => {
+          duplicateCandidates.push(...args.existingIssues.map(({ key }) => key));
+          return triager.triageIssue(args);
+        },
+        dispatchTask: async () => undefined,
+        applyIssueLabel: async () => { writes.push("label"); },
+      },
+    });
+    await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+    await runtime.command({ action: "set_intake_triage", projectKey: PROJECT_KEY, enabled: true });
+    await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+    const tick = runtime.evaluateTick({ projectKey: PROJECT_KEY }).then(() => undefined, () => undefined);
+    await Promise.race([entered.promise, tick.then(() => { throw new Error("Tick skipped the triage fixture."); })]);
+    if (releaseBeforeEdit) {
+      releaseTriage.resolve();
+      await tick;
+    }
+    const changed = await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, linearProjectId: "P-PWR-14" });
+    expect(changed.config.mode).toBe("live");
+    releaseTriage.resolve();
+    await tick;
+    expect(duplicateCandidates).toEqual(["PWR-101"]);
+    expect(writes).toEqual(releaseBeforeEdit ? ["label"] : []);
+  }
+
+  it("counterexample: a scope edit acknowledged during triage fences the old label write", async () => {
+    await replayScopeEditWhileTriaging(false);
+  });
+
+  it("agrees with the tracker-write ordering model around a scope edit", async () => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), replayScopeEditWhileTriaging), { numRuns: 8 });
+  });
+
+  it("offers reset when an operator overrides a team-only repository policy", async () => {
+    const { runtime } = createRuntime(() => repoPolicy({ linearTeam: "PWR" }));
+    const changed = await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, linearTeamKey: "AST", linearProjectId: null });
+    expect(changed.configSources?.linearScopeOverridesPolicy).toBe(true);
+    const restored = await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, usePolicyDefaults: true });
+    expect(restored.config.linearTeamKey).toBe("PWR");
+  });
+
+  it("resolves Linear project references from repository policy until explicitly overridden or cleared", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("River Git", "P-PWR-11"),
+      fc.uuid(),
+      async (repoProject, chosenProject) => {
+        const policy = repoPolicy({ linearTeam: "PWR", linearProject: repoProject });
+        expect(policy.policy.intake.linearProject).toBe(repoProject);
+        const { store, runtime } = createRuntime(() => policy, { live: true });
+        const read = () => runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+        await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+        await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+        expect(store.configs.get(PROJECT_KEY)?.linearProjectId).toBeUndefined();
+        expect((await read()).config.linearProjectId).toBe(repoProject);
+
+        for (const linearProjectId of [chosenProject, null]) {
+          await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, linearProjectId });
+          const snapshot = await read();
+          expect(snapshot.config).toMatchObject({ enrolled: true, mode: "live", linearTeamKey: "PWR", linearProjectId });
+        }
+      },
+    ), { numRuns: 12 });
+  });
+
+  it("can reset a cleared project to the profile policy while preserving Live mode", async () => {
+    const policy = parseFactoryPolicy(
+      "---\nintake:\n  linear_team: PWR\n  linear_project: River Git\n---\n",
+      SOURCE,
+      { linearProject: "P-PWR-11" },
+    );
+    const { runtime, store } = createRuntime(() => policy, { live: true });
+    await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+    await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+    await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, linearProjectId: null });
+    const reset = await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, usePolicyDefaults: true });
+    expect(store.configs.get(PROJECT_KEY)?.linearProjectId).toBeUndefined();
+    expect(reset.config).toMatchObject({ enrolled: true, mode: "live", linearProjectId: "P-PWR-11" });
+  });
+
   it("never freezes repo .pwragent/FACTORY.md intake defaults into the profile after unrelated commands", async () => {
     await fc.assert(
       fc.asyncProperty(
@@ -147,6 +254,7 @@ describe("Delivery loop config provenance (PWR-242)", () => {
           expect(snapshot.configSources).toEqual({
             trackers: after.trackers ? "repo" : "default",
             redMain: after.redMain !== undefined ? "repo" : "default",
+            ...(after.linearTeam ? { linearScope: "repo" } : {}),
           });
         },
       ),
@@ -183,6 +291,7 @@ describe("Delivery loop config provenance (PWR-242)", () => {
           expect(set.configSources).toEqual({
             trackers: "profile",
             redMain: "profile",
+            ...(before.linearTeam ? { linearScope: "repo" } : {}),
             ...expectedOverridesRepo(before, bothStored),
           });
           for (const command of commands) {
@@ -196,6 +305,7 @@ describe("Delivery loop config provenance (PWR-242)", () => {
           expect(snapshot.configSources).toEqual({
             trackers: "profile",
             redMain: "profile",
+            ...(after.linearTeam ? { linearScope: "repo" } : {}),
             ...expectedOverridesRepo(after, bothStored),
           });
         },
@@ -300,6 +410,7 @@ describe("Delivery loop config provenance (PWR-242)", () => {
           expect(reset.configSources).toEqual({
             trackers: clear.trackers ? (before.trackers ? "repo" : "default") : "profile",
             redMain: clear.redMain ? (before.redMain !== undefined ? "repo" : "default") : "profile",
+            ...(before.linearTeam ? { linearScope: "repo" } : {}),
             ...expectedOverridesRepo(before, kept),
           });
           if (clear.trackers) expect(reset.config.enabledTrackers).toEqual(expectedTrackers(before));

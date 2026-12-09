@@ -3,6 +3,8 @@ import {
   deliveryLoopTaskClassificationId,
   extractAndValidateTaskDisposition,
 } from "@pwragent/owner-core/factory-delivery-loop";
+import { extractLinearIssueReferences } from "@pwragent/owner-core/factory-delivery-ownership";
+import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import {
   computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
@@ -33,8 +35,20 @@ const DELIVERY_LOOP_PR_FIELDS = `
   number
   url
   title
+  body
+  baseRepository { nameWithOwner }
+  closingIssuesReferences(first: 20) {
+    nodes { number repository { nameWithOwner } }
+    pageInfo { hasNextPage endCursor }
+  }
   state
   isDraft
+  isCrossRepository
+  author {
+    __typename
+    login
+  }
+  authorAssociation
   headRefName
   headRefOid
   mergeable
@@ -112,12 +126,13 @@ const DELIVERY_LOOP_PR_FIELDS = `
   }
 `;
 
-const FETCH_DELIVERY_LOOP_PRS_QUERY = `query($owner: String!, $name: String!) {
+const FETCH_DELIVERY_LOOP_PRS_QUERY = `query($owner: String!, $name: String!, $after: String, $includeMerged: Boolean!) {
   repository(owner: $owner, name: $name) {
-    openPullRequests: pullRequests(first: 40, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    openPullRequests: pullRequests(first: 40, after: $after, states: [OPEN], orderBy: { field: CREATED_AT, direction: DESC }) {
       nodes {${DELIVERY_LOOP_PR_FIELDS}}
+      pageInfo { hasNextPage endCursor }
     }
-    mergedPullRequests: pullRequests(first: 20, states: [MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    mergedPullRequests: pullRequests(first: 20, states: [MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) @include(if: $includeMerged) {
       nodes {${DELIVERY_LOOP_PR_FIELDS}}
     }
   }
@@ -127,6 +142,17 @@ const FETCH_PR_NODE_ID_QUERY = `query($owner: String!, $name: String!, $number: 
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       id
+    }
+  }
+}`;
+
+const FETCH_PR_CLOSING_ISSUES_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      closingIssuesReferences(first: 100, after: $after) {
+        nodes { number repository { nameWithOwner } }
+        pageInfo { hasNextPage endCursor }
+      }
     }
   }
 }`;
@@ -395,6 +421,16 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
     }
   }
 
+  const prAuthor = asRecord(node.author);
+  const prAuthorLogin = nonEmptyString(prAuthor?.login);
+  const prAuthorAssociation = node.authorAssociation !== undefined
+    ? parseAuthorAssociation(node.authorAssociation)
+    : undefined;
+  const isCrossRepository = node.isCrossRepository === true;
+  const issueReferences = extractLinearIssueReferences(nonEmptyString(node.body));
+  const baseRepository = nonEmptyString(asRecord(node.baseRepository)?.nameWithOwner)?.toLowerCase();
+  issueReferences.push(...closingIssueKeys(asRecord(node.closingIssuesReferences), baseRepository));
+
   return {
     nodeId: nonEmptyString(node.id),
     pr: {
@@ -404,6 +440,7 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
       state,
       headBranch,
       headOid,
+      ...(issueReferences.length ? { issueReferences: [...new Set(issueReferences)] } : {}),
       ...(headCommittedAt !== undefined ? { headCommittedAt } : {}),
       mergeableState: normalizeDeliveryLoopMergeableState(
         typeof node.mergeable === "string" ? node.mergeable : undefined,
@@ -414,8 +451,23 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
       reviews,
       reviewThreads,
       ...(externalTeamsPending.length > 0 ? { externalTeamsPending } : {}),
+      ...(prAuthorLogin ? { authorLogin: prAuthorLogin } : {}),
+      ...(prAuthorAssociation ? { authorAssociation: prAuthorAssociation } : {}),
+      ...(isCrossRepository ? { isCrossRepository: true } : {}),
     },
   };
+}
+
+function closingIssueKeys(connection: Record<string, unknown> | undefined, baseRepository: string | undefined): string[] {
+  const keys: string[] = [];
+  for (const node of Array.isArray(connection?.nodes) ? connection.nodes : []) {
+    const issue = asRecord(node);
+    const repository = nonEmptyString(asRecord(issue?.repository)?.nameWithOwner);
+    const number = issue?.number;
+    if (!repository || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) continue;
+    keys.push(repository.toLowerCase() === baseRepository ? `#${number}` : `${repository}#${number}`);
+  }
+  return keys;
 }
 
 export function parseDeliveryLoopPullRequests(raw: unknown): {
@@ -752,6 +804,28 @@ function applyOperatorReplyAssistantWatermark(
   };
 }
 
+function preservedPlacementAndLeaseFields(
+  prev: FactoryDeliveryLoopIssueInput | undefined,
+  liveTask: FactoryDeliveryLoopLiveTask | undefined,
+): Partial<FactoryDeliveryLoopIssueInput> {
+  if (!prev) return {};
+  const taskRunning = liveTask?.status === "running";
+  return {
+    ...(prev.authorLogin ? { authorLogin: prev.authorLogin } : {}),
+    ...(prev.authorAssociation ? { authorAssociation: prev.authorAssociation } : {}),
+    ...(prev.isExternalContributor !== undefined ? { isExternalContributor: prev.isExternalContributor } : {}),
+    ...(prev.placementOverride ? { placementOverride: prev.placementOverride } : {}),
+    // Always preserve prev.executionLease across hydration even when the task is no longer running
+    // so factory-delivery-loop-runtime can clear heartbeats and release CPU checkouts before dropping it.
+    // Keep canonical key order (`executionLease` before `leaseGeneration`) matching applyPlannedActionToIssue
+    // so idle JSON diffing makes zero spurious SQLite commits.
+    ...(prev.executionLease ? { executionLease: prev.executionLease } : {}),
+    ...(prev.leaseGeneration !== undefined ? { leaseGeneration: prev.leaseGeneration } : {}),
+    ...(!taskRunning && prev.placementBlockedReason ? { placementBlockedReason: prev.placementBlockedReason } : {}),
+    ...(!taskRunning && prev.placementBlockedDetail ? { placementBlockedDetail: prev.placementBlockedDetail } : {}),
+  };
+}
+
 export function mergeHydratedDeliveryLoopIssues(input: {
   linearIssues: readonly HydratedLinearIssue[];
   linearFullSync?: boolean;
@@ -899,6 +973,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
       ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
+      ...(prev?.adoptedThread ? { adoptedThread: true } : {}),
       ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
@@ -912,6 +987,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
+      ...preservedPlacementAndLeaseFields(prev, reconciled.liveTask),
     });
   }
 
@@ -999,6 +1075,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
       ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
+      ...(prev?.adoptedThread ? { adoptedThread: true } : {}),
       ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
@@ -1012,6 +1089,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
+      ...preservedPlacementAndLeaseFields(prev, reconciled.liveTask),
     });
   }
 
@@ -1123,6 +1201,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(effectivePrev?.owningThreadId ? { owningThreadId: effectivePrev.owningThreadId } : {}),
       ...(effectivePrev?.owningWorktreePath ? { owningWorktreePath: effectivePrev.owningWorktreePath } : {}),
+      ...(effectivePrev?.adoptedThread ? { adoptedThread: true } : {}),
       ...(effectivePrev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: effectivePrev.worktreeCleanedUpAt } : {}),
       ...(!redMainRecurred && reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
@@ -1136,6 +1215,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
+      ...preservedPlacementAndLeaseFields(effectivePrev, redMainRecurred ? undefined : reconciled.liveTask),
     });
   }
 
@@ -1189,13 +1269,14 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       merged.push(prev);
       continue;
     }
-    const { liveTask: _prevLiveTask, pr: _prevPr, ...restPrev } = prev;
+    const { liveTask: _prevLiveTask, pr: _prevPr, executionLease: _prevLease, ...restPrev } = prev;
     merged.push({
       ...restPrev,
       updatedAt: Math.max(prev.updatedAt, input.now),
       preflightStatus: reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
+      ...(prev.executionLease ? { executionLease: prev.executionLease } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
       ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
       ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),
@@ -1270,28 +1351,81 @@ export function createFactoryDeliveryLoopGithubClient(
     return id;
   }
 
+  async function completeClosingIssues(
+    repo: ForgeRepository, pr: FactoryDeliveryLoopPullRequest, firstPage: Record<string, unknown> | undefined,
+    signal?: AbortSignal,
+  ): Promise<FactoryDeliveryLoopPullRequest> {
+    let pageInfo = asRecord(firstPage?.pageInfo);
+    if (pageInfo?.hasNextPage !== true) return pr;
+    const keys = new Set(pr.issueReferences);
+    const cursors = new Set<string>();
+    while (pageInfo?.hasNextPage === true) {
+      signal?.throwIfAborted();
+      const after = nonEmptyString(pageInfo.endCursor);
+      if (!after || cursors.has(after)) throw new Error(`Closing issue pagination for PR #${pr.number} did not advance.`);
+      cursors.add(after);
+      const raw = await options.requestGithub(repo, {
+        graphql: true, path: "",
+        body: {
+          query: FETCH_PR_CLOSING_ISSUES_QUERY,
+          variables: { owner: repo.owner, name: repo.repo, number: pr.number, after },
+        },
+      }, signal);
+      assertGraphqlSuccess(raw, "pullRequest closing issue hydration");
+      const repository = asRecord(asRecord(asRecord(raw)?.data)?.repository);
+      const connection = asRecord(asRecord(repository?.pullRequest)?.closingIssuesReferences);
+      pageInfo = asRecord(connection?.pageInfo);
+      if (!connection || typeof pageInfo?.hasNextPage !== "boolean" || !Array.isArray(connection.nodes)) {
+        throw new Error(`Closing issue inventory for PR #${pr.number} was incomplete.`);
+      }
+      for (const key of closingIssueKeys(connection, `${repo.owner}/${repo.repo}`.toLowerCase())) keys.add(key);
+    }
+    return { ...pr, issueReferences: [...keys] };
+  }
+
   return {
     async fetchPullRequests({ projectKey, signal }): Promise<FactoryDeliveryLoopPullRequest[]> {
       const repo = await options.resolveRepository(projectKey);
       if (!repo) return [];
-      const raw = await options.requestGithub(
-        repo,
-        {
-          graphql: true,
-          path: "",
-          body: {
-            query: FETCH_DELIVERY_LOOP_PRS_QUERY,
-            variables: { owner: repo.owner, name: repo.repo },
+      const byNumber = new Map<number, FactoryDeliveryLoopPullRequest>();
+      const openedCursors = new Set<string>();
+      let after: string | undefined;
+      for (;;) {
+        signal?.throwIfAborted();
+        const raw = await options.requestGithub(
+          repo,
+          {
+            graphql: true,
+            path: "",
+            body: {
+              query: FETCH_DELIVERY_LOOP_PRS_QUERY,
+              variables: { owner: repo.owner, name: repo.repo, after: after ?? null, includeMerged: !after },
+            },
           },
-        },
-        signal,
-      );
-      assertGraphqlSuccess(raw, "pullRequests hydration");
-      const { pullRequests, nodeIdsByNumber } = parseDeliveryLoopPullRequests(raw);
-      for (const [prNumber, nodeId] of nodeIdsByNumber) {
-        rememberPrNodeId(projectKey, prNumber, nodeId);
+          signal,
+        );
+        assertGraphqlSuccess(raw, "pullRequests hydration");
+        const repository = asRecord(asRecord(asRecord(raw)?.data)?.repository);
+        const open = asRecord(repository?.openPullRequests);
+        const closingByPrNumber = new Map<unknown, Record<string, unknown> | undefined>();
+        for (const node of Array.isArray(open?.nodes) ? open.nodes : []) {
+          const entry = asRecord(node);
+          closingByPrNumber.set(entry?.number, asRecord(entry?.closingIssuesReferences));
+        }
+        const repositoryKey = normalizeCanonicalRepositoryKey(`${repo.host}/${repo.owner}/${repo.repo}`);
+        const { pullRequests, nodeIdsByNumber } = parseDeliveryLoopPullRequests(raw);
+        for (const pr of pullRequests) {
+          const complete = await completeClosingIssues(repo, pr, closingByPrNumber.get(pr.number), signal);
+          byNumber.set(pr.number, { ...complete, ...(repositoryKey ? { repositoryKey } : {}) });
+        }
+        for (const [prNumber, nodeId] of nodeIdsByNumber) rememberPrNodeId(projectKey, prNumber, nodeId);
+        const pageInfo = asRecord(open?.pageInfo);
+        if (pageInfo?.hasNextPage !== true) break;
+        after = nonEmptyString(pageInfo.endCursor);
+        if (!after || openedCursors.has(after)) throw new Error("GitHub open pull request pagination did not advance.");
+        openedCursors.add(after);
       }
-      return pullRequests;
+      return [...byNumber.values()];
     },
 
     async disarmAutoMerge({ projectKey, prNumber, signal }): Promise<void> {

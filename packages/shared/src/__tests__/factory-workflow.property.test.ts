@@ -10,6 +10,7 @@ import {
   derivePostPrWorkflowPlan,
   disposeLocalThread,
   factoryPrModeOf,
+  factoryOpenPrAuthority,
   formatWorkflowBadgeChecklist,
   inspectOpenPrNowOverride,
   isFactoryLocalThread,
@@ -17,6 +18,7 @@ import {
   resolveEffectiveProjectWorkflow,
   resolvePromptSnippet,
   resolveWorkflowPromptSkills,
+  withProjectOpenPrAuthority,
   type FactoryProjectSkillCatalogEntry,
   type FactoryPromptSnippet,
   type FactoryWorkflow,
@@ -400,6 +402,45 @@ describe("factory-workflow properties", () => {
         assignments: {},
       }).workflowId,
     ).toBe(BUILTIN_PR_EARLY_WORKFLOW_ID);
+  });
+
+  it.each([false, true])("honors a profile Ask lock when the repo requests auto with draft=%s", (draft) => {
+    const projectKey = "directory:/locked";
+    const resolved = resolveEffectiveProjectWorkflow(projectKey, {
+      workflows: [], snippets: [], assignments: { [projectKey]: { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID } },
+    }, { steps: [{ id: "publish", kind: "open_pr", label: "Publish", gate: "auto", draft }] });
+    expect(resolved.steps.find((step) => step.id === "publish")?.gate).toBe("ask");
+  });
+
+  it("keeps the effective Open PR authority at the lowest grant across the full matrix", () => {
+    const authorities = ["ask", "auto_draft", "auto_ready"] as const;
+    const projectKey = "directory:/matrix";
+    for (const [profileIndex, profile] of authorities.entries()) {
+      const library = withProjectOpenPrAuthority({ workflows: [], snippets: [], assignments: {} }, projectKey, profile);
+      for (const [repoIndex, gate] of authorities.entries()) {
+        const repoWorkflow = { steps: [{ id: "open_pr", kind: "open_pr" as const, label: "Open PR", gate }] };
+        const resolved = resolveEffectiveProjectWorkflow(projectKey, library, repoWorkflow);
+        expect(factoryOpenPrAuthority(resolved.steps.find((step) => step.kind === "open_pr"))).toBe(authorities[Math.min(profileIndex, repoIndex)]);
+      }
+    }
+  });
+
+  it("keeps mandatory local clearance steps when a repo workflow reuses their IDs", () => {
+    const workflow = resolveEffectiveProjectWorkflow("directory:/local", { workflows: [], snippets: [], assignments: {} }, {
+      steps: [{ id: "verify", kind: "prompt", label: "Custom prompt", gate: "auto" }],
+    }, true);
+    expect(workflow.steps.map((step) => step.kind)).toEqual(["commit", "verify", "review", "rebase", "land_local"]);
+  });
+
+  it("preserves the repo's manual draft preference and unrelated step gates under an Ask ceiling", () => {
+    const projectKey = "directory:/ask";
+    const library = withProjectOpenPrAuthority({ workflows: [], snippets: [], assignments: {} }, projectKey, "ask");
+    const resolved = resolveEffectiveProjectWorkflow(projectKey, library, { steps: [
+      { id: "review", kind: "review", label: "Review", gate: "auto" },
+      { id: "open_pr", kind: "open_pr", label: "Open PR", gate: "ask", draft: true },
+    ] });
+    expect(resolved.steps.find((step) => step.kind === "review")?.gate).toBe("auto");
+    expect(resolved.steps.find((step) => step.kind === "open_pr")?.draft).toBe(true);
   });
 
   it("dedupeProjectSkills merges harnesses and prioritizes repo > user > builtin", () => {

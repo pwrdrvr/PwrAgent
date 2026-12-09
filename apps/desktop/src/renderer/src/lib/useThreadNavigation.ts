@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/contracts/thread-snooze";
 import { useSnoozeWakeClock } from "../features/navigation/snooze-wake-clock";
 import {
+  archiveCleanupCoveredByUndo,
   archiveCleanupJobKey,
   assignArchiveCleanupSlots,
   formatArchiveCleanupNotice,
@@ -160,7 +161,12 @@ import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import type { DesktopApi } from "./desktop-api";
 import { useNavigationDirectoryDisclosure, type NavigationDirectoryDisclosure } from "./useNavigationDirectoryDisclosure";
 import { type ComposerConfigurationPreview, useComposerConfigurationPreview } from "./useComposerConfigurationPreview";
+import { navigationDiagnosticTrigger } from "../../../shared/navigation-diagnostic-cause";
 import { useNavigationSelectedDetail } from "./useNavigationSelectedDetail";
+import {
+  observeNavigationLoadedRowStaleReads,
+  pickNavigationChangedPageTrigger,
+} from "./navigation-stale-read-tripwire";
 import { observeNavigationLoadedRowWiggles } from "./navigation-wiggle-tripwire";
 import {
   navigationIdentityFromThreadKey,
@@ -3470,6 +3476,9 @@ export function useThreadNavigation(
    * each running job in the row it keeps. A bulk archive's own view draws it
    * in place of that notice. */
   archiveCleanupProgress?: { progress: ArchiveCleanupProgress; slots: ArchiveCleanupSlots };
+  /** The threads the visible Undo card announces as archived. A lone cleanup
+   * of one of them shows no progress card while that card names it. */
+  setArchiveUndoShownKeys: (keys: readonly string[]) => void;
   archiveCleanupSummaryNotice?: AppNoticeToastNotice;
   dismissArchiveCleanupSummaryNotice: () => void;
   dismissArchiveCleanupProgressNotice: () => void;
@@ -3524,6 +3533,7 @@ export function useThreadNavigation(
     localDirectory: ProjectIdentity,
     targetLabel?: string,
   ) => Promise<void>;
+  openRegisteredFederatedProject: (target: FederationRemoteTarget, project: import("@pwragent/shared/contracts/remote-projects").RegisteredRemoteProject) => Promise<void>;
   /**
    * The branch a sub-thread's new worktree would start from on `instanceId`
    * (undefined is this machine); undefined when it has no such project.
@@ -4059,21 +4069,46 @@ export function useThreadNavigation(
   const archiveBatchReporters = useRef(new Map<string, ArchiveBatchReporter>());
   // Progress keeps its rows across updates: a job stays in its slot until it
   // ends, so a card that runs for minutes never reshuffles or resizes.
+  // `ownerKeys` names each running job by its thread identity key, in the
+  // order of `progress.active`.
   const [archiveCleanupProgress, setArchiveCleanupProgress] = useState<{
     progress: ArchiveCleanupProgress;
     slots: ArchiveCleanupSlots;
+    ownerKeys: readonly string[];
   }>();
+  const [archiveUndoShownKeys, setArchiveUndoShownKeysState] = useState<ReadonlySet<string>>(() => new Set());
+  const setArchiveUndoShownKeys = useCallback((keys: readonly string[]) => {
+    setArchiveUndoShownKeysState((current) =>
+      current.size === new Set(keys).size && keys.every((key) => current.has(key)) ? current : new Set(keys));
+  }, []);
+  // Threads this window is archiving whose archive has not returned yet. The
+  // owner reports cleanup progress as soon as it queues the job, but the
+  // caller offers the Undo card only after the archive (and its refresh)
+  // returns; until then the coming card stands for the cleanup.
+  const [archivesAwaitingUndo, setArchivesAwaitingUndo] = useState<ReadonlySet<string>>(() => new Set());
   // One choice for the session: a later batch opens the way the last was left.
   const [archiveCleanupProgressMinimized, setArchiveCleanupProgressMinimized] = useState(false);
   const toggleArchiveCleanupProgressMinimized = useCallback(() => {
     setArchiveCleanupProgressMinimized((minimized) => !minimized);
   }, []);
-  const archiveCleanupProgressNotice = useMemo(() => archiveCleanupProgress
-    && formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
+  const archiveCleanupProgressNotice = useMemo(() => {
+    if (!archiveCleanupProgress) return undefined;
+    const undoKeys = archivesAwaitingUndo.size
+      ? new Set([...archiveUndoShownKeys, ...archivesAwaitingUndo])
+      : archiveUndoShownKeys;
+    if (archiveCleanupCoveredByUndo(archiveCleanupProgress.progress, archiveCleanupProgress.ownerKeys, undoKeys)) return undefined;
+    return formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
       slots: archiveCleanupProgress.slots,
       minimized: archiveCleanupProgressMinimized,
       onToggleMinimized: toggleArchiveCleanupProgressMinimized,
-    }), [archiveCleanupProgress, archiveCleanupProgressMinimized, toggleArchiveCleanupProgressMinimized]);
+    });
+  }, [
+    archiveCleanupProgress,
+    archiveCleanupProgressMinimized,
+    archiveUndoShownKeys,
+    archivesAwaitingUndo,
+    toggleArchiveCleanupProgressMinimized,
+  ]);
   const [archiveCleanupSummaryNotice, setArchiveCleanupSummaryNotice] = useState<AppNoticeToastNotice>();
   const [backgroundCleanupReport] = useState(() => new BackgroundArchiveCleanupReport());
   const backgroundCleanupReportTimer = useRef<number | undefined>(undefined);
@@ -4252,6 +4287,9 @@ export function useThreadNavigation(
     | undefined
   >(undefined);
   const suppressedArchivedThreadKeysRef = useRef<Set<string>>(new Set());
+  const rowMutationMetaRef = useRef<
+    WeakMap<NavigationLoadedRows, { trigger?: string; restoredFromCache: boolean }>
+  >(new WeakMap());
   const archivedThreadKeysRef = useRecoverableRef("navigation.archivedThreadKeys", () => new Set<string>());
   const [archivedThreadKeys, setArchivedThreadKeys] = useState<ReadonlySet<string>>(archivedThreadKeysRef.current);
   const updateArchivedThreadKey = useCallback((key: string, archived: boolean): void => {
@@ -4378,15 +4416,25 @@ export function useThreadNavigation(
       },
       snapshotReadSequencesRef.current(),
     );
-    setState((current) => ({
-      ...current,
-      rows: markThreadSeenInLoadedRows(current.rows, {
+    setState((current) => {
+      const nextRows = markThreadSeenInLoadedRows(current.rows, {
         backend: retainedThread.source,
         federationTarget: retainedThread.federation?.ref.target,
         threadId: retainedThread.id,
         seenUpdatedAt: retainedThread.updatedAt,
-      }),
-    }));
+      });
+      if (nextRows === current.rows) return current;
+      if (nextRows) {
+        rowMutationMetaRef.current.set(nextRows, {
+          trigger: "navigation/thread/seen",
+          restoredFromCache: false,
+        });
+      }
+      return {
+        ...current,
+        rows: nextRows,
+      };
+    });
     setRetainedUnreadThread(undefined);
   }, []);
 
@@ -4570,6 +4618,14 @@ export function useThreadNavigation(
     const loading = enabled && primary.some((resource) => !resource.state.page && !resource.state.error);
     if (changed && pages.size) {
       const changedPages = [...pages].filter(([id, page]) => acceptedPages.get(id) !== page);
+      const changedPagesTrigger = pickNavigationChangedPageTrigger(
+        changedPages.map(([id]) => id),
+        boundedNavigation.resources,
+      );
+      const changedPagesAllRestoredFromCache = changedPages.length > 0
+        && changedPages.every(
+          ([id]) => boundedNavigation.resources.get(id)?.restoredFromCache === true,
+        );
       for (const [id, page] of changedPages) {
         const resource = boundedNavigation.resources.get(id);
         // A cursor extends the same immutable owner observation. Its retained
@@ -4799,6 +4855,12 @@ export function useThreadNavigation(
         const startupSelectionSettled = primary.length > 0 && primary.every((resource) => pages.get(resource.id)?.coverage.state === "complete");
         if (current.rows === reconciled && current.loading === loading && current.refreshing === refreshing
           && current.error === error && current.startupSelectionSettled === startupSelectionSettled) return current;
+        if (reconciled !== current.rows) {
+          rowMutationMetaRef.current.set(reconciled, {
+            trigger: changedPagesTrigger,
+            restoredFromCache: changedPagesAllRestoredFromCache,
+          });
+        }
         return { loading, refreshing, error, rows: reconciled, startupSelectionSettled };
       });
     } else {
@@ -4814,9 +4876,9 @@ export function useThreadNavigation(
         ? current : { ...current, loading, refreshing, error });
     }
   }, [acceptedPages, contextWindows, boundedNavigation.resources, boundedNavigation.selectionAncestry, boundedNavigation.directories, boundedNavigation.admissionError, boundedNavigation.connectionError, launchpadConfiguration.value, rendererFederationTarget, enabled, browseMode, draftStore, getLaunchpadSelectionDirectoryKey]);
-  // Observe wiggle transitions on committed renders only (never inside the
-  // setState updater, which React StrictMode invokes twice) and include
-  // owner-switch frames so pending drops reset across owner boundaries.
+  // Observe wiggle and stale-read transitions on committed renders only (never
+  // inside the setState updater, which React StrictMode invokes twice) and
+  // include owner-switch frames so pending drops reset across owner boundaries.
   const previousWiggleRowsRef = useRef<NavigationLoadedRows | undefined>(undefined);
   useEffect(() => {
     const nextRows = state.rows;
@@ -4825,8 +4887,14 @@ export function useThreadNavigation(
       return;
     }
     const previousRows = previousWiggleRowsRef.current;
+    if (previousRows === nextRows) return;
     previousWiggleRowsRef.current = nextRows;
-    observeNavigationLoadedRowWiggles(previousRows, nextRows, undefined, browseMode);
+    const meta = rowMutationMetaRef.current.get(nextRows);
+    observeNavigationLoadedRowWiggles(previousRows, nextRows, meta?.trigger, browseMode);
+    observeNavigationLoadedRowStaleReads(previousRows, nextRows, {
+      restoredFromCache: meta?.restoredFromCache ?? false,
+      trigger: meta?.trigger,
+    });
   }, [state.rows, browseMode]);
   // The effect above folds a landed page into the rows, so a render in which
   // a page lands still shows the rows from before it. In that render the page
@@ -5152,7 +5220,21 @@ export function useThreadNavigation(
       return;
     }
 
+    const applyNavigationState = setState;
     return desktopApi.onAgentEvent((event) => {
+      const eventTrigger = navigationDiagnosticTrigger(event);
+      const setState: typeof applyNavigationState = (update) => {
+        applyNavigationState((current) => {
+          const next = typeof update === "function" ? update(current) : update;
+          if (next !== current && next.rows && next.rows !== current.rows) {
+            rowMutationMetaRef.current.set(next.rows, {
+              trigger: eventTrigger,
+              restoredFromCache: false,
+            });
+          }
+          return next;
+        });
+      };
       const windowTarget = readRendererFederationTarget();
       const method = event.notification.method as string;
       const owners: FederationTarget[] = [event.federationTarget ?? { scope: "local" }];
@@ -5668,13 +5750,15 @@ export function useThreadNavigation(
           setArchiveCleanupProgress(undefined);
           return;
         }
+        // The owner publishes progress as "codex" for every backend; the job
+        // carries the archived thread's own.
+        const jobKey = (job: ArchiveCleanupProgress["active"][number]) =>
+          agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
         // The owner names each thread from its cache; this window's archive
         // context and loaded rows cover a thread the owner had not cached.
         const active = progress.active.map((job) => {
           if (job.threadTitle) return job;
-          // The owner publishes progress as "codex" for every backend; the
-          // job carries the archived thread's own.
-          const key = agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
+          const key = jobKey(job);
           const threadTitle = archiveCleanupContexts.current.get(key)?.threadLink?.title
             ?? stateRef.current.rows?.threadRows.get(key)?.title;
           // An error context titles an untitled thread with its id.
@@ -5684,6 +5768,7 @@ export function useThreadNavigation(
           progress: { ...progress, active },
           slots: assignArchiveCleanupSlots(current?.progress.batchId === progress.batchId ? current.slots : [],
             active.map(archiveCleanupJobKey)),
+          ownerKeys: active.map(jobKey),
         }));
         return;
       }
@@ -8208,7 +8293,6 @@ export function useThreadNavigation(
           directoryPath: directory.path,
           ...(directory.gitStatus ? { gitStatus: directory.gitStatus } : {}),
           currentBranch: directory.gitStatus?.currentBranch,
-          preferredBackend: directory.launchpad?.backend,
         });
         if (federatedLaunchpadOpenRevisionRef.current !== openRevision) {
           return;
@@ -8342,6 +8426,29 @@ export function useThreadNavigation(
       );
     },
     [openFederatedLaunchpadFromOwnerIndex],
+  );
+
+  const openRegisteredFederatedProject = useCallback(
+    async (target: FederationRemoteTarget, project: import("@pwragent/shared/contracts/remote-projects").RegisteredRemoteProject) => {
+      const revision = ++federatedLaunchpadOpenRevisionRef.current;
+      await openFederatedDirectoryLaunchpad(target, {
+        key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath,
+        kind: "directory",
+      }, undefined, revision);
+      if (federatedLaunchpadOpenRevisionRef.current !== revision || !desktopApi?.getNavigationQueryPage) return;
+      const read = federatedDirectoryIndexes.begin(target.instanceId);
+      void readOwnerDirectoryIndex(target, `workspace-launchpad:${attentionViewId}:${revision}`,
+        () => federatedLaunchpadOpenRevisionRef.current !== revision).then((directories) => {
+        if (federatedLaunchpadOpenRevisionRef.current !== revision) return;
+        federatedDirectoryIndexes.record(read, directories);
+        setFederatedLaunchpad((current) => current && federationTargetsEqual(current.target, target)
+          && current.directory.key === project.directoryKey ? {
+            ...current,
+            directories: upsertLaunchpadDirectory(directories, current.launchpad),
+          } : current);
+      }).catch(() => { /* The registered project is already open. */ });
+    },
+    [attentionViewId, desktopApi, federatedDirectoryIndexes, openFederatedDirectoryLaunchpad, readOwnerDirectoryIndex, setFederatedLaunchpad],
   );
 
   const federatedTargetHasProject = useCallback(
@@ -8918,8 +9025,6 @@ export function useThreadNavigation(
 
       const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
-      // Carry the same edit identity in optimistic state and the eventual owner write.
-      const patch = { ...changes, draftEditId: crypto.randomUUID() };
       const draftOwner = localLaunchpadsRef.current[directoryKey]?.federationTarget;
       const owner = options?.owner ?? (isSubthreadLaunchpadKey(directoryKey) ? draftOwner : undefined);
       // This window's own drafts: local in the main window, the peer's in a
@@ -8936,6 +9041,20 @@ export function useThreadNavigation(
         && (!owner || federationTargetsEqual(owner, activeFederatedLaunchpad.target))
           ? activeFederatedLaunchpad
           : undefined;
+      // Carry the same edit identity in optimistic state and the eventual owner write,
+      // sourcing `syncedOwnerSettingsKey` only from the matching target's draft.
+      const syncedOwnerSettingsKey = federatedSelection
+        ? federatedSelection.launchpad.syncedOwnerSettingsKey
+        : ownsWindowDraft || !owner
+          ? localLaunchpadsRef.current[directoryKey]?.syncedOwnerSettingsKey
+          : undefined;
+      const patch = {
+        ...(syncedOwnerSettingsKey !== undefined && !("syncedOwnerSettingsKey" in changes)
+          ? { syncedOwnerSettingsKey }
+          : {}),
+        ...changes,
+        draftEditId: crypto.randomUUID(),
+      };
       if (owner?.scope === "remote" && !ownsWindowDraft && !federatedSelection) {
         // A peer's draft this window no longer shows: save it, change nothing
         // on screen.
@@ -10117,7 +10236,7 @@ export function useThreadNavigation(
         ? threadSummaryIdentityKey(optimisticThreadRef.current)
         : undefined;
       const rowsAtRemoval = stateRef.current.rows;
-      const ungroupedChildKeys: string[] = [];
+      const ungroupedChildTokens: Array<{ childKey: string; token: number | undefined }> = [];
       if (!options?.includeSubthreads && !deferRemoval && rowsAtRemoval) {
         const rows = loadedThreadRows(rowsAtRemoval);
         const byKey = new Map(rows.map((row) => [threadSummaryIdentityKey(row), row]));
@@ -10126,12 +10245,12 @@ export function useThreadNavigation(
           if (resolveThreadParentKey(row, byKey) !== threadKey) continue;
           const childKey = threadSummaryIdentityKey(row);
           if (targetThreadKeys.has(childKey)) continue;
-          ungroupedChildKeys.push(childKey);
-          optimisticOverlayRef.current?.beginOptimistic(
+          const token = optimisticOverlayRef.current?.beginOptimistic(
             childKey,
             { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
             reads,
           );
+          ungroupedChildTokens.push({ childKey, token });
         }
       }
 
@@ -10208,6 +10327,7 @@ export function useThreadNavigation(
       const refreshOptions = { owners: [...refreshOwners.values()] };
       let archiveTarget: NavigationArchiveMember | undefined;
       const failures: Array<{ target: NavigationArchiveMember; error: unknown }> = [];
+      const awaitingUndoKeys: string[] = [];
       try {
         const archiveMember = async (target: NavigationArchiveMember): Promise<void> => {
           const federationTarget = target.federationTarget ?? target.federation?.ref.target
@@ -10215,6 +10335,8 @@ export function useThreadNavigation(
           const cleanupContextKey = federationTarget?.scope === "remote"
             ? federatedThreadIdentityKey({ backend: target.source, threadId: target.id, target: federationTarget })
             : buildThreadIdentityKey(target.source, target.id);
+          awaitingUndoKeys.push(cleanupContextKey);
+          setArchivesAwaitingUndo((current) => new Set(current).add(cleanupContextKey));
           const context = threadActionErrorContext(target, federationTarget);
           archiveCleanupContexts.current.set(cleanupContextKey, context);
           if (reporter) {
@@ -10296,31 +10418,33 @@ export function useThreadNavigation(
           throw failures.length === 1 ? error : new Error(`${failures.length} archive operations failed. ${error instanceof Error ? error.message : String(error)}`);
         }
         archiveTarget = undefined;
-        if (ungroupedChildKeys.length > 0) {
+        if (ungroupedChildTokens.length > 0) {
           const settledReads = snapshotReadSequences();
-          for (const childKey of ungroupedChildKeys) {
+          for (const { childKey, token } of ungroupedChildTokens) {
             optimisticOverlayRef.current?.settleOptimistic(
               childKey,
               { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
               settledReads,
+              token,
             );
           }
         }
         await refreshAfterArchive(undefined, undefined, false, refreshOptions);
       } catch (error) {
-        if (ungroupedChildKeys.length > 0) {
+        if (ungroupedChildTokens.length > 0) {
           if (archivedKeys.has(threadKey)) {
             const settledReads = snapshotReadSequences();
-            for (const childKey of ungroupedChildKeys) {
+            for (const { childKey, token } of ungroupedChildTokens) {
               optimisticOverlayRef.current?.settleOptimistic(
                 childKey,
                 { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
                 settledReads,
+                token,
               );
             }
           } else {
-            for (const childKey of ungroupedChildKeys) {
-              optimisticOverlayRef.current?.abortOptimistic(childKey, "parent");
+            for (const { childKey, token } of ungroupedChildTokens) {
+              optimisticOverlayRef.current?.abortOptimistic(childKey, "parent", token);
             }
           }
         }
@@ -10343,6 +10467,15 @@ export function useThreadNavigation(
             ...(archiveTarget ? threadActionErrorContext(archiveTarget, archiveTarget.federationTarget ?? archiveTarget.federation?.ref.target ?? readRendererFederationTarget()) : {}) });
         }
         await refreshAfterArchive(archivedKeys.has(threadKey) ? undefined : threadKey, undefined, !archivedKeys.has(threadKey), refreshOptions);
+      } finally {
+        // The caller offers the Undo card right after this returns.
+        if (awaitingUndoKeys.length) {
+          setArchivesAwaitingUndo((current) => {
+            const next = new Set(current);
+            for (const key of awaitingUndoKeys) next.delete(key);
+            return next;
+          });
+        }
       }
       return archived;
     },
@@ -10773,7 +10906,7 @@ export function useThreadNavigation(
         ?? thread.reactions
         ?? [];
       const optimisticReactions = applyPendingThreadReactions(baseReactions, [{ emoji, present }]);
-      optimisticOverlayRef.current?.beginOptimistic(
+      const reactionToken = optimisticOverlayRef.current?.beginOptimistic(
         threadKey,
         { field: "reactions", reactions: optimisticReactions },
         snapshotReadSequences(),
@@ -10832,6 +10965,7 @@ export function useThreadNavigation(
             threadKey,
             { field: "reactions", reactions: reconciled },
             snapshotReadSequences(),
+            reactionToken,
           );
           setState((current) => ({
             ...current,
@@ -10844,7 +10978,7 @@ export function useThreadNavigation(
           }));
         } catch {
           removePending();
-          optimisticOverlayRef.current?.abortOptimistic(threadKey, "reactions");
+          optimisticOverlayRef.current?.abortOptimistic(threadKey, "reactions", reactionToken);
           // On failure, fall back to the next snapshot poll.
         }
       };
@@ -11012,7 +11146,7 @@ export function useThreadNavigation(
         if (isLatest) applyPinRank(result.pinnedRank);
       } catch (error) {
         if (optimisticUnpin) {
-          optimisticOverlayRef.current?.abortOptimistic(threadKey, "pin");
+          optimisticOverlayRef.current?.abortOptimistic(threadKey, "pin", pinToken);
         }
         // Never cleared at the start of a pin: the sidebar pins a selection
         // one call per thread, and a later success must not hide an earlier
@@ -11152,7 +11286,7 @@ export function useThreadNavigation(
         }
         return true;
       } catch (error) {
-        optimisticOverlayRef.current?.abortOptimistic(threadKey, "parent");
+        optimisticOverlayRef.current?.abortOptimistic(threadKey, "parent", parentToken);
         // Not cleared at the start: the sidebar's fallback unlinks a
         // selection one call per thread, like a bulk pin.
         publishThreadActionError(
@@ -11312,7 +11446,7 @@ export function useThreadNavigation(
           }));
         }
       } catch (error) {
-        optimisticOverlayRef.current?.abortOptimistic(parentKey, "subthreadsCollapsed");
+        optimisticOverlayRef.current?.abortOptimistic(parentKey, "subthreadsCollapsed", collapsedToken);
         publishThreadActionError("save-collapsed", error);
         await refresh(threadSummaryIdentityKey(parent));
       }
@@ -12177,6 +12311,7 @@ export function useThreadNavigation(
     archivedThreadKeys,
     archiveThreadNotice,
     dismissArchiveThreadNotice,
+    setArchiveUndoShownKeys,
     archiveCleanupProgressNotice,
     archiveCleanupProgress,
     archiveCleanupSummaryNotice,
@@ -12197,6 +12332,7 @@ export function useThreadNavigation(
     openWorkspaceLaunchpad,
     openFederatedWorkspaceLaunchpad,
     openFederatedProjectLaunchpad,
+    openRegisteredFederatedProject,
     federatedTargetHasProject,
     findFederatedCounterpartDirectory,
     readSubthreadWorktreeBase,

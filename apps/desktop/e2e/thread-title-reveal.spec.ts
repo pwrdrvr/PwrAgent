@@ -242,7 +242,7 @@ test("quick jump opens with ten recent threads and restores them after searching
   try {
     await app.window.keyboard.press(process.platform === "darwin" ? "Meta+K" : "Control+K");
     const dialog = app.window.getByRole("dialog", { name: "Jump to thread" });
-    const input = dialog.getByRole("textbox");
+    const input = dialog.getByRole("combobox");
     const titles = dialog.locator(".jump-palette__row-title");
     const recentTitles = [
       "Pinned anchor thread",
@@ -257,9 +257,9 @@ test("quick jump opens with ten recent threads and restores them after searching
     await expect(titles).toHaveText(["Hidden linked child thread"]);
     await input.fill("");
     await expect(titles).toHaveText(recentTitles);
-    await expect(dialog.getByRole("option", { selected: true })).toContainText("Pinned anchor thread");
+    await expect(dialog.getByRole("row", { selected: true })).toContainText("Pinned anchor thread");
     await input.press("ArrowUp");
-    await expect(dialog.getByRole("option", { selected: true })).toContainText("Parent thread with child link");
+    await expect(dialog.getByRole("row", { selected: true })).toContainText("Parent thread with child link");
     await input.press("Enter");
     await expect(dialog).toBeHidden();
     await expect(app.window.getByRole("heading", { level: 2, name: "Parent thread with child link" })).toBeVisible();
@@ -542,10 +542,10 @@ test("quick jump reveals a hidden child before restoring a hidden sidebar", asyn
     const jumpDialog = app.window.getByRole("dialog", { name: "Jump to thread" });
     await expect(jumpDialog).toBeVisible();
     await jumpDialog
-      .getByRole("textbox", { name: "Jump to thread" })
+      .getByRole("combobox", { name: "Jump to thread" })
       .fill("Hidden linked child thread");
     await jumpDialog
-      .getByRole("button", { name: /Hidden linked child thread/ })
+      .getByRole("row", { name: /Hidden linked child thread/ })
       .click();
 
     await expect(

@@ -58,7 +58,7 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
       });
       if (signInAttempt.current === attempt && inventory) setServers(inventory.servers);
     } catch {
-      if (signInAttempt.current === attempt) setReloadStatus("Sign-in or reload did not finish. Try again or open Settings → Plugins.");
+      if (signInAttempt.current === attempt) setReloadStatus("Sign-in or reload did not finish. Try again or open Settings → Plugins & MCPs.");
     } finally {
       if (signInAttempt.current === attempt) {
         signInAttempt.current = undefined;

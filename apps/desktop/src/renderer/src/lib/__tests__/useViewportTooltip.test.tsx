@@ -12,6 +12,7 @@ import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HOVER_TRANSITION_GRACE_MS } from "../useHoverTransitionGrace";
 import {
+  TOOLTIP_BOUNDS_HEIGHT_PROPERTY,
   TOOLTIP_HOVER_DELAY_MS,
   useViewportTooltip,
 } from "../useViewportTooltip";
@@ -1112,20 +1113,27 @@ describe("beside viewport tooltips", () => {
   });
 });
 
-// A beside card told to keep an element in place puts it back at the same
-// screen position after its content changes, wherever the window lets it:
-// the card's new top is the kept top less the element's new offset, clamped
-// to the window like any other placement.
-describe("beside cards that keep an element in place", () => {
+// A card told to keep an element in place puts it back at the same screen
+// position after its content changes, wherever the window lets it: the card's
+// new top is the kept top less the element's new offset, clamped to the window
+// like any other placement. A card above or below its target (a transcript
+// PR chip's) also keeps its column: placed afresh, a card grown by the merge
+// confirmation flipped beside its chip, out from under the pointer, and closed.
+describe.each([
+  { placement: "beside" as const },
+  { placement: "above-below" as const },
+])("$placement cards that keep an element in place", ({ placement }) => {
   const PADDING = 12;
   const VIEWPORT = 900;
 
   function KeepFixture(props: { generation: number; keepTop?: number }) {
-    const tooltip = useViewportTooltip({
-      className: "pr-status-card",
-      placement: "beside",
-      getAnchorRect: (target) => target.parentElement!.getBoundingClientRect(),
-    });
+    const tooltip = useViewportTooltip(placement === "beside"
+      ? {
+        className: "pr-status-card",
+        placement: "beside",
+        getAnchorRect: (target) => target.parentElement!.getBoundingClientRect(),
+      }
+      : { className: "pr-status-card", placement });
     const update = tooltip.update;
     const { generation, keepTop } = props;
     useEffect(() => {
@@ -1172,6 +1180,7 @@ describe("beside cards that keep an element in place", () => {
           const { rerender } = render(<KeepFixture generation={0} />);
           fireEvent.focus(screen.getByRole("button"));
           const keptTop = screen.getByTestId("kept-row").getBoundingClientRect().top;
+          const firstLeft = screen.getByRole("tooltip").style.left;
           // The content changes: the card grows or shrinks, the row moves inside it.
           geometry.height = Math.max(60, firstHeight + growth);
           geometry.offset = Math.floor(secondPlace * (geometry.height - 30));
@@ -1181,6 +1190,9 @@ describe("beside cards that keep an element in place", () => {
           expect(Number.parseFloat(screen.getByRole("tooltip").style.top)).toBe(expectedTop);
           if (expectedTop === keptTop - geometry.offset) {
             expect(screen.getByTestId("kept-row").getBoundingClientRect().top).toBe(keptTop);
+          }
+          if (placement === "above-below") {
+            expect(screen.getByRole("tooltip").style.left).toBe(firstLeft);
           }
         },
       ),
@@ -1196,6 +1208,13 @@ describe("beside cards that keep an element in place", () => {
           [300, 300, 40, 0.8, 0.9],
           // Near the top: the window's top edge stops the card.
           [20, 300, 60, 0.5, 0.7],
+          // A transcript chip low in the window, its card above it with little
+          // room to spare: the confirmation grows it, and placed afresh it
+          // went beside the chip.
+          [700, 600, 100, 0.95, 0.8075],
+          // The counterexample the inline card's fresh placement failed on: the
+          // row slid 1px inside the card, and the card stayed put around it.
+          [0, 120, 0, 0, 0.011111111111111112],
         ],
       },
     );
@@ -1626,5 +1645,47 @@ describe("observeTooltipAnchor native geometry", () => {
   it("ignores floating-point roundoff and still detects a 1/64-pixel move", () => {
     expect(anchorRectsMatch({ ...baseline, top: 100 + 1e-13 }, baseline)).toBe(true);
     expect(anchorRectsMatch({ ...baseline, left: 200 + 1 / 64 }, baseline)).toBe(false);
+  });
+
+  it("exposes available vertical viewport bounds height below the macOS masthead gutter", () => {
+    const previousInnerHeight = window.innerHeight;
+    const previousPlatform = document.documentElement.dataset.platform;
+    const masthead = document.createElement("div");
+    masthead.className = "sidebar__masthead";
+    masthead.getBoundingClientRect = () => new DOMRect(0, 0, 320, 44);
+    document.body.append(masthead);
+    try {
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 460 });
+      document.documentElement.dataset.platform = "darwin";
+      function Fixture() {
+        const tooltip = useViewportTooltip({
+          className: "pr-status-card sidebar-thread-card",
+          placement: "beside",
+        });
+        return (
+          <>
+            <button
+              type="button"
+              onFocus={(event) => tooltip.show(event.currentTarget, "Details")}
+            >
+              Trigger
+            </button>
+            {tooltip.tooltipNode}
+          </>
+        );
+      }
+      render(<Fixture />);
+      const trigger = screen.getByRole("button", { name: "Trigger" });
+      trigger.getBoundingClientRect = () => new DOMRect(12, 160, 280, 32);
+      fireEvent.focus(trigger);
+      const shown = screen.getByRole("tooltip");
+      // 460px viewport - 12px bottom padding - 44px macOS masthead gutter = 404px
+      expect(shown.style.getPropertyValue(TOOLTIP_BOUNDS_HEIGHT_PROPERTY)).toBe("404px");
+    } finally {
+      masthead.remove();
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: previousInnerHeight });
+      if (previousPlatform === undefined) delete document.documentElement.dataset.platform;
+      else document.documentElement.dataset.platform = previousPlatform;
+    }
   });
 });

@@ -218,9 +218,9 @@ it("admits a new thread and two independently identified turns while both thread
   // Owner shutdown must retire the in-flight forge probe and drain its pipes,
   // even when the probe cannot complete on its own.
   const host = await builtHost(signal, undefined, true);
-  // Claude, an unallowed mode and a sandbox above the mode's are refused. An
-  // approval policy is not: the default Outpost asks for approval as a desktop does.
-  expect(await host.policyProbe()).toEqual(["refused", "refused", "admitted", "refused"]);
+  // New Outposts require unattended approvals as well as an allowed backend,
+  // execution mode, and sandbox.
+  expect(await host.policyProbe()).toEqual(["refused", "refused", "refused", "refused"]);
   const a = await host.startThread();
   const b = await host.startThread();
   const turnA = await host.startTurn(a, "concurrent-a");
@@ -231,7 +231,7 @@ it("admits a new thread and two independently identified turns while both thread
     .toMatchObject({ queueA: "started", queueB: "started", states: ["active", "active"], newThread: { thread: { backend: "codex", threadId: expect.any(String) } } });
   const providerRequests = await host.requests();
   for (const request of providerRequests.filter(value => value.method === "turn/start")) {
-    expect(request.params).toMatchObject({ approvalPolicy: "on-request", permissions: "pwragent-outpost-workspace-write" });
+    expect(request.params).toMatchObject({ approvalPolicy: "never", permissions: "pwragent-outpost-workspace-write" });
     expect(request.params).not.toHaveProperty("sandboxPolicy");
   }
   expect(providerRequests.filter(value => value.method === "turn/start")).toHaveLength(2);

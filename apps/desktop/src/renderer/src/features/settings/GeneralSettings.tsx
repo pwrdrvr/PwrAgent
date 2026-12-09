@@ -198,6 +198,7 @@ function TextSizeField(props: {
 }) {
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       control={
@@ -351,7 +352,9 @@ export function GeneralSettings(props: {
         <SettingsSection eyebrow="General" title="Appearance">
           <div className="settings-fields">
             <SettingsField
+              layout="trailing"
               label="Theme"
+              searchKeywords={["dark mode", "light mode", "appearance"]}
               sub="System follows your OS appearance and flips live when you change it."
               help={
                 appearance.theme === "system"
@@ -465,6 +468,7 @@ export function GeneralSettings(props: {
               checked={appearance.calmMotion}
               disabled={props.saving}
               label="Calm motion"
+              searchKeywords={["animation", "reduce motion"]}
               sub="Spinners, the thinking scanner and status pulses move twice when they start, then hold still. Saves GPU work. Your system's Reduce Motion setting stops them entirely."
               source={sourceBadge(calmMotion)}
               onChange={async (next) => {
@@ -473,6 +477,7 @@ export function GeneralSettings(props: {
             />
             <SettingsField
               label="Info density"
+              searchKeywords={["compact", "thread rows"]}
               sub="How much rides on each thread row. Each preview is the same four threads."
               help={`In Compact and Minimal, hold ${xrayKeyLabel(props.desktopApi?.platform)} to x-ray every chip of the thread under the pointer, or of the selected thread. Press it twice to keep X-ray on.`}
               control={
@@ -665,6 +670,7 @@ export function GeneralSettings(props: {
             checked={confirmQuitWithInProgressThreads.value}
             disabled={props.saving}
             label="Confirm quit when threads or terminals are active"
+            searchKeywords={["quit warning"]}
             sub="Warn before quitting while agent turns, integrated terminal commands, or environment actions are running. On macOS and Linux, idle terminal prompts do not block quit. The prompt auto-quits after a short countdown so shutdown can continue."
             source={sourceBadge(confirmQuitWithInProgressThreads)}
             onChange={(next) => {
@@ -684,6 +690,7 @@ export function GeneralSettings(props: {
             checked={notificationsEnabled.value}
             disabled={props.saving}
             label="Desktop notifications"
+            searchKeywords={["alerts"]}
             sub="Native alerts for approval/questions and turn completion while PwrAgent is unfocused or minimized."
             help="If you don't see notifications, allow them for PwrAgent in your OS notification settings."
             source={sourceBadge(notificationsEnabled)}

@@ -10,8 +10,12 @@ import { loadLocalNavigationQueryIndex } from "./navigation-query-source";
 
 const MAX_DIRECTORY_INDEX_BYTES = 8 * 1024 * 1024;
 
-/** Complete compact directory metadata for an explicit owner-local operation. */
-export async function readLocalNavigationDirectoryIndex(): Promise<NavigationDirectoryRow[]> {
+export class IncompleteNavigationDirectoryInventoryError extends Error {
+  constructor() { super("Directory inventory has no complete matching owner generation."); }
+}
+
+/** Complete compact directory metadata, optionally scoped to one owner directory. */
+export async function readLocalNavigationDirectoryIndex(projectKey?: string): Promise<NavigationDirectoryRow[]> {
   const pool = getDesktopNavigationQueryPool();
   const store = getDesktopNavigationQueryStore();
   const consumerId = `owner-directory-index:${randomUUID()}`;
@@ -26,7 +30,9 @@ export async function readLocalNavigationDirectoryIndex(): Promise<NavigationDir
         do {
           if (Date.now() >= deadlineAt) throw new Error("Directory inventory read deadline expired.");
           const request: NavigationQueryRequest = {
-            protocol: 2, consumer: "star-map", query: { kind: "directory-index" }, pageSize: 100,
+            protocol: 2, consumer: "star-map",
+            query: { kind: "directory-index", ...(projectKey ? { keys: [projectKey] } : {}) },
+            pageSize: 100,
             cursor: previous?.nextCursor, deadlineAt,
           };
           const page = await pool.read({ consumerId, request, load: async ({ signal }) => {
@@ -37,12 +43,13 @@ export async function readLocalNavigationDirectoryIndex(): Promise<NavigationDir
               return index;
             } });
           } });
-          if (page.protocol !== 2 || page.unchanged || page.coverage.state !== "complete"
+          if (page.protocol !== 2 || page.unchanged
             || page.complete === Boolean(page.nextCursor)
             || (previous && (previous.generation !== page.generation || previous.ownerEpoch !== page.ownerEpoch
               || previous.queryKey !== page.queryKey || previous.countsRevision !== page.countsRevision))) {
             throw new Error("Directory inventory has no complete matching owner generation.");
           }
+          if (page.coverage.state !== "complete") throw new IncompleteNavigationDirectoryInventoryError();
           bytes += Buffer.byteLength(JSON.stringify(page));
           if (bytes > MAX_DIRECTORY_INDEX_BYTES) throw new Error("Directory inventory exceeds its metadata budget.");
           for (const directory of page.directories ?? []) directories.set(directory.key, directory);

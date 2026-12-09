@@ -156,7 +156,7 @@ export class SandboxerConnection {
     return this.cached?.value ?? {
       configured: false,
       state: "connecting",
-      detail: "Sandboxer CLI status has not been checked yet. Refresh status in Settings → Plugins.",
+      detail: "Sandboxer CLI status has not been checked yet. Refresh status in Settings → Plugins & MCPs.",
     };
   }
 
@@ -303,7 +303,7 @@ export class SandboxerConnection {
         configured: false, state: "temporarily_unavailable",
         sandboxerCliState: missing ? "cli_missing" : "unavailable",
         detail: missing
-          ? `Sandboxer CLI missing. Install the official CLI at ${SANDBOXER_CLI_PATH}, then refresh status in Settings → Plugins.`
+          ? `Sandboxer CLI missing. Install the official CLI at ${SANDBOXER_CLI_PATH}, then refresh status in Settings → Plugins & MCPs.`
           : `Could not check Sandboxer. Run ${SANDBOXER_CLI_PATH} status in a terminal, check access and connectivity, then refresh status.`,
       } };
     }

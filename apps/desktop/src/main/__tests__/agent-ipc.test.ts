@@ -64,6 +64,7 @@ const channelSubscriberTargets = new Map<number, {
   scope: "remote";
   instanceId: string;
 }>();
+const localMainWindowIds = new Set<number>([1]);
 let registryListener: ((event: AgentEvent) => void | Promise<void>) | undefined;
 
 const registry = {
@@ -224,6 +225,20 @@ const registry = {
     _onProgress?: (event: CodexEnvironmentSetupProgressEvent) => void,
   ) => ({ backend: request.backend, threadId: request.threadId })),
   getLatestCodexConfigWarning: vi.fn(() => ({})),
+  readCodexTokenMiserHookConsent: vi.fn(async () => ({
+    id: "consent-1",
+    hooks: [],
+    status: "pending" as const,
+  })),
+  decideCodexTokenMiserHookConsent: vi.fn(async (_id: string, _decision: "approve" | "continue") => ({
+    id: "consent-1",
+    hooks: [],
+    status: "approved" as const,
+  })),
+  listCodexHooks: vi.fn(async () => ({
+    supported: true,
+    data: [],
+  })),
 };
 
 const federationMock = vi.hoisted(() => {
@@ -471,6 +486,8 @@ vi.mock("electron", () => ({
 vi.mock("../shell/window-channels", () => ({
   federationTargetForChannelSubscriber: (webContents: { id: number }) =>
     channelSubscriberTargets.get(webContents.id),
+  isLocalMainWindowWebContents: (webContents: { id: number } | undefined) =>
+    Boolean(webContents && localMainWindowIds.has(webContents.id) && !channelSubscriberTargets.has(webContents.id)),
   subscribersForChannel: () => channelSubscribers.map((contents) => Object.assign(contents, { isDestroyed: () => false })),
   WINDOW_KIND_MAIN: "main",
   WINDOW_KIND_MESSAGING_ACTIVITY: "messaging-activity",
@@ -1227,6 +1244,64 @@ describe("agent ipc", () => {
         imageParts: [
           imageParts[0], imageParts[1],
           { ...imageParts[2], url: toFederatedTranscriptImageProtocolUrl("peer-1", ownerUrl) },
+        ],
+      });
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+  });
+
+  it("drops cross-peer, whitespace-obfuscated, and file queued image URLs in both imageParts and input from a federation peer", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const { AGENT_READ_QUEUED_TURN_CHANNEL } = await import("../../shared/ipc");
+    const { toTranscriptImageProtocolUrl, toFederatedTranscriptImageProtocolUrl } = await import("../shell/transcript-image-protocol");
+    const ownerUrl = toTranscriptImageProtocolUrl("file:///tmp/fixture.png");
+    const otherPeerUrl = toFederatedTranscriptImageProtocolUrl("other-peer", ownerUrl);
+    const scopedOwnerUrl = toFederatedTranscriptImageProtocolUrl("peer-1", ownerUrl);
+    const response = {
+      queueEntryId: "queue-2",
+      contentHash: "hash",
+      input: [
+        { type: "text", text: "Check attachment" },
+        { type: "image", url: otherPeerUrl, name: "Cross-peer" },
+        { type: "image", url: ` ${ownerUrl}`, name: "Whitespace-prefixed" },
+        { type: "image", url: `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/secret.png")}`, name: "Tab-obfuscated" },
+        { type: "image", url: "file:///etc/passwd", name: "Local file" },
+        { type: "image", url: null as unknown as string, name: "Null URL" },
+        { type: "image", url: ownerUrl, name: "Valid owner input image" },
+        { type: "localImage", path: otherPeerUrl, name: "Spoofed localImage" },
+        { type: "localImage", path: "/tmp/owner-local.png", name: "Owner local path" },
+      ],
+      imageParts: [
+        { type: "image", url: otherPeerUrl, alt: "Cross-peer" },
+        { type: "image", url: ` ${ownerUrl}`, alt: "Whitespace-prefixed" },
+        { type: "image", url: `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/secret.png")}`, alt: "Tab-obfuscated" },
+        { type: "image", url: "file:///etc/passwd", alt: "Local file" },
+        { type: "image", url: ownerUrl, alt: "Valid owner diagram" },
+      ],
+    };
+    federationMock.remoteBackend.readQueuedTurn.mockResolvedValueOnce(response);
+    registerAgentIpcHandlers();
+    try {
+      const result = await handlers.get(AGENT_READ_QUEUED_TURN_CHANNEL)?.({}, {
+        backend: "codex",
+        threadId: "thread-1",
+        queueEntryId: "queue-2",
+        federationTarget: { scope: "remote", instanceId: "peer-1" },
+      });
+      expect(result).toEqual({
+        ...response,
+        input: [
+          { type: "text", text: "Check attachment" },
+          { type: "image", url: scopedOwnerUrl, name: "Valid owner input image" },
+          { type: "localImage", path: "/tmp/owner-local.png", name: "Owner local path" },
+        ],
+        imageParts: [
+          {
+            type: "image",
+            url: scopedOwnerUrl,
+            alt: "Valid owner diagram",
+          },
         ],
       });
     } finally {
@@ -2121,6 +2196,102 @@ describe("agent ipc", () => {
     expect(federationWindowSend).toHaveBeenCalledTimes(1);
 
     disposeAgentIpcHandlers();
+  });
+
+  it("restricts Token Miser hook consent and Codex hook listing to top-level local main windows", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const {
+      AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+      AGENT_LIST_CODEX_HOOKS_CHANNEL,
+      AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+
+    registry.readCodexTokenMiserHookConsent.mockClear();
+    registry.decideCodexTokenMiserHookConsent.mockClear();
+    registry.listCodexHooks.mockClear();
+    registerAgentIpcHandlers();
+
+    const readConsent = handlers.get(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL)!;
+    const decideConsent = handlers.get(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL)!;
+    const listHooks = handlers.get(AGENT_LIST_CODEX_HOOKS_CHANNEL)!;
+
+    const mainFrame = {};
+    const localMainSender = { id: 1, mainFrame };
+    const localEvent = { sender: localMainSender, senderFrame: mainFrame };
+    const subframeEvent = { sender: localMainSender, senderFrame: {} };
+    const missingFrameEvent = { sender: localMainSender, senderFrame: undefined };
+    const missingSenderEvent = {};
+    const auxiliaryWindowEvent = { sender: { id: 503, mainFrame }, senderFrame: mainFrame };
+    const remoteViaChannelEvent = { sender: { id: 501, mainFrame }, senderFrame: mainFrame };
+    const remoteViaRegistryEvent = { sender: { id: 502, mainFrame }, senderFrame: mainFrame };
+
+    localMainWindowIds.add(501);
+    localMainWindowIds.add(502);
+    channelSubscriberTargets.set(501, { scope: "remote", instanceId: "peer-channel" });
+    const unregisterRegistry = registerFederationWindowWebContents(502, {
+      scope: "remote",
+      instanceId: "peer-registry",
+    });
+
+    try {
+      // Positive controls: top-level local main window reaches registry methods with exact arguments.
+      await expect(readConsent(localEvent, { revealDeclined: true, includeSettled: false })).resolves.toMatchObject({
+        id: "consent-1",
+        status: "pending",
+      });
+      expect(registry.readCodexTokenMiserHookConsent).toHaveBeenCalledExactlyOnceWith({
+        revealDeclined: true,
+        includeSettled: false,
+      });
+
+      await expect(decideConsent(localEvent, "consent-1", "approve")).resolves.toMatchObject({
+        id: "consent-1",
+        status: "approved",
+      });
+      expect(registry.decideCodexTokenMiserHookConsent).toHaveBeenCalledExactlyOnceWith("consent-1", "approve");
+
+      await expect(listHooks(localEvent, {})).resolves.toEqual({ supported: true, data: [] });
+      expect(registry.listCodexHooks).toHaveBeenCalledTimes(1);
+
+      // Invalid decision payload rejected locally before touching registry.
+      await expect(decideConsent(localEvent, "consent-1", "deny")).rejects.toThrow("Invalid Token Miser hook consent decision.");
+      await expect(decideConsent(localEvent, 123 as unknown as string, "approve")).rejects.toThrow("Invalid Token Miser hook consent decision.");
+      // Explicit remote federationTarget on listCodexHooks rejected.
+      await expect(listHooks(localEvent, {
+        federationTarget: { scope: "remote", instanceId: "peer-explicit" },
+      })).rejects.toThrow("Listing Codex hooks over Federation is not supported yet.");
+
+      registry.readCodexTokenMiserHookConsent.mockClear();
+      registry.decideCodexTokenMiserHookConsent.mockClear();
+      registry.listCodexHooks.mockClear();
+
+      // Denied senders: remote viewers (either registry), subframes, missing frames, missing sender, and auxiliary windows.
+      for (const deniedEvent of [
+        remoteViaChannelEvent,
+        remoteViaRegistryEvent,
+        subframeEvent,
+        missingFrameEvent,
+        missingSenderEvent,
+        auxiliaryWindowEvent,
+      ]) {
+        await expect(readConsent(deniedEvent, { revealDeclined: true, includeSettled: true })).resolves.toBeNull();
+        await expect(decideConsent(deniedEvent, "consent-1", "approve"))
+          .rejects.toThrow("local operator window");
+        await expect(listHooks(deniedEvent, {}))
+          .rejects.toThrow("local operator window");
+      }
+
+      expect(registry.readCodexTokenMiserHookConsent).not.toHaveBeenCalled();
+      expect(registry.decideCodexTokenMiserHookConsent).not.toHaveBeenCalled();
+      expect(registry.listCodexHooks).not.toHaveBeenCalled();
+    } finally {
+      unregisterRegistry();
+      localMainWindowIds.delete(501);
+      localMainWindowIds.delete(502);
+      channelSubscriberTargets.delete(501);
+      disposeAgentIpcHandlers();
+    }
   });
 });
 

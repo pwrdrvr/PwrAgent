@@ -283,13 +283,38 @@ export function commandTitleMatchesInvocation(title: string, command: string): b
     || (scriptEchoes?.some((echo) => candidate === oneLine(echo)) ?? false);
 }
 
+// `cd`, its `-L`/`-P`/`-e`/`-@` options and `--`, and at most one shell word.
+// A word with `$(`, a pipe or a redirect does not match, so the label keeps
+// that `cd`.
+const CD_HEAD =
+  "\\s*cd(?:[ \\t]+-[LPe@]+)*(?:[ \\t]+--)?"
+  + "(?:[ \\t]+(?:'[^']*'|\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|\\\\[\\s\\S]|[^\\s'\"\\\\;&|<>()])+)?[ \\t]*";
+// A cd step followed by `&&`, `;` or a newline.
+const LEADING_CD_STEP_RE = new RegExp(`^${CD_HEAD}(?:&&|;|\\n)\\s*`);
+// A cd step with nothing after it.
+const LONE_CD_STEP_RE = new RegExp(`^${CD_HEAD};?\\s*$`);
+
+/**
+ * A command without its leading `cd <directory> &&` steps, for a row label.
+ * The step only moves the shell, and a long path would push the command
+ * itself out of the label. A command made only of `cd` steps is kept whole.
+ */
+export function stripLeadingCdSteps(command: string): string {
+  let rest = command;
+  for (let match = LEADING_CD_STEP_RE.exec(rest); match; match = LEADING_CD_STEP_RE.exec(rest)) {
+    rest = rest.slice(match[0].length);
+  }
+  return rest === command || !rest.trim() || LONE_CD_STEP_RE.test(rest) ? command : rest;
+}
+
 /**
  * The label of a command row, live and replayed: one line of at most 72
- * characters. A multi-line script would otherwise fill the transcript as the
- * row's heading; the full command stays in the row's expanded details.
+ * characters, without leading `cd` steps. A multi-line script would otherwise
+ * fill the transcript as the row's heading; the full command stays in the
+ * row's expanded details.
  */
 export function formatCommandLabel(command: string | undefined): string {
-  const collapsed = command ? normalizeCommandText(command) : "";
+  const collapsed = command ? oneLine(stripLeadingCdSteps(unwrapCommandText(command))) : "";
   if (!collapsed) {
     return "Ran command";
   }

@@ -110,6 +110,26 @@ async function runModelBenchmark() {
   return { status, results };
 }
 
+async function runFederationHydrationBudget() {
+  const env = {};
+  if (process.env.RUNNER_TEMP) {
+    env.PWRAGENT_FEDERATION_HYDRATION_BENCH_RESULT = `${process.env.RUNNER_TEMP}/federation-hydration-result.json`;
+  }
+  if (process.env.GITHUB_EVENT_NAME === "pull_request") {
+    env.PWRAGENT_MODEL_BENCH_BASE_SHA = require("./model-request-report.cjs").testedMergeBase();
+  }
+  return await runCommand(
+    "Federation transcript hydration budgets",
+    "pnpm",
+    [
+      "test",
+      "apps/desktop/src/main/__tests__/federation-transcript-hydration-budget.test.ts",
+      "--maxWorkers=1",
+    ],
+    env,
+  );
+}
+
 console.log("Runner", JSON.stringify({
   model: os.cpus()[0]?.model ?? "unknown",
   workers: os.availableParallelism(),
@@ -156,10 +176,19 @@ const trackDepcruise = (async () => {
   };
 })();
 
-const trackBytecode = runSequence("bytecode-budgets", [
-  { label: "Renderer function bytecode budget", command: "pnpm", args: ["check:renderer-bytecode"] },
-  { label: "Main function bytecode budget", command: "pnpm", args: ["check:main-bytecode", "--report", "main-bytecode.json"] },
-]);
+const trackBytecode = (async () => {
+  const bytecodeSeq = await runSequence("bytecode-budgets", [
+    { label: "Renderer function bytecode budget", command: "pnpm", args: ["check:renderer-bytecode"] },
+    { label: "Main function bytecode budget", command: "pnpm", args: ["check:main-bytecode", "--report", "main-bytecode.json"] },
+  ]);
+  const hydration = await runFederationHydrationBudget();
+  return {
+    name: bytecodeSeq.name,
+    status: bytecodeSeq.status || hydration.status,
+    results: [...bytecodeSeq.results, hydration],
+    federationHydrationOutcome: hydration.status === 0 ? "success" : "failure",
+  };
+})();
 
 const trackQuality = runSequence("static-and-types", [
   { label: "AGENTS.md sizes", command: "pnpm", args: ["lint:agent-instructions"] },
@@ -177,9 +206,11 @@ const trackQuality = runSequence("static-and-types", [
 
 const tracks = await Promise.all([trackDepcruise, trackBytecode, trackQuality]);
 const depcruiseTrack = tracks[0];
+const bytecodeTrack = tracks[1];
 
 if (outputPath) {
   appendFileSync(outputPath, `model_request_outcome=${depcruiseTrack.modelRequestOutcome}\n`);
+  appendFileSync(outputPath, `federation_hydration_outcome=${bytecodeTrack.federationHydrationOutcome}\n`);
 }
 
 let exitCode = 0;

@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -25,6 +26,8 @@ import {
   clampProjectIndexWidth,
   NO_PROJECT_SPY,
   PROJECT_INDEX_KEYBOARD_STEP,
+  projectIndexLocation,
+  projectSelectionSignature,
   projectTypeaheadIndex,
   sameProjectSpy,
   spyProjects,
@@ -327,7 +330,19 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
   const [measuredSpy, setMeasuredSpy] = useState<ProjectSpy>(NO_PROJECT_SPY);
   const lastSpy = useRef(NO_PROJECT_SPY);
   const spy = spyEnabled ? measuredSpy : NO_PROJECT_SPY;
-  const currentProjectKey = spy.current;
+  const selectedKeys = useMemo(
+    () => new Set(props.projects.filter((project) => project.containsSelection).map((project) => project.key)),
+    [props.projects],
+  );
+  const selection = projectSelectionSignature(selectedKeys);
+  // The name last clicked here, and the selection it was clicked under. It
+  // marks the operator's place until the selection changes.
+  const [jump, setJump] = useState<{ key: string; selection: string } | null>(null);
+  // Dropped, not just ignored, once the selection moves: a selection that
+  // later returns to its old value must not bring an old click back.
+  if (jump !== null && jump.selection !== selection) setJump(null);
+  const jumpedKey = jump !== null && jump.selection === selection ? jump.key : null;
+  const currentProjectKey = projectIndexLocation(spy, selectedKeys, jumpedKey);
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   // A name moved by ⌘⇧↑/↓, until its new place renders. React reorders by
   // moving <li>s, and Chromium drops focus from a node it moves, so ⌘⇧↓
@@ -814,6 +829,7 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
                   onClick={() => {
                     tooltip.hide();
                     props.projectCard?.hide();
+                    setJump({ key: project.key, selection });
                     props.onJump(project.key);
                   }}
                   onContextMenu={props.onOpenContextMenu

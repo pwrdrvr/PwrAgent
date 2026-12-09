@@ -11,6 +11,8 @@ export const THREAD_SEARCH_PROGRESS_CHANNEL = "thread-search:progress";
 export const THREAD_SEARCH_CANCEL_CHANNEL = "thread-search:cancel";
 export const FEDERATION_OPEN_WINDOW_CHANNEL = "federation:open-window";
 export const FEDERATION_GET_HEALTH_CHANNEL = "federation:get-health";
+export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outpost-host-policy";
+export const FEDERATION_REMOTE_PROJECT_CHANNEL = "federation:remote-project";
 export const FEDERATION_READ_INSTANCE_LOAD_CHANNEL =
   "federation:read-instance-load";
 export const FEDERATION_GET_DIAGNOSTICS_CHANNEL = "federation:get-diagnostics";
@@ -54,6 +56,23 @@ export const FEDERATION_TAILSCALE_STATUS_CHANNEL = "federation:tailscale-status"
 export const FEDERATION_CLOUDFLARE_SETUP_CHANNEL = "federation:cloudflare-setup";
 export const FEDERATION_TAILSCALE_CONFIGURE_CHANNEL =
   "federation:tailscale-configure";
+export const FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL =
+  "federation:tailscale-open-link";
+export const FEDERATION_PAIRING_START_CHANNEL = "federation:pairing-start";
+export const FEDERATION_PAIRING_UPDATE_CHANNEL = "federation:pairing-update";
+export const FEDERATION_PAIRING_CANCEL_CHANNEL = "federation:pairing-cancel";
+export const FEDERATION_PAIRING_READ_CHANNEL = "federation:pairing-read";
+export const FEDERATION_PAIRING_EVENT_CHANNEL = "federation:pairing-event";
+export const FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL =
+  "federation:pairing-list-candidates";
+export const FEDERATION_PAIRING_CLAIM_CHANNEL = "federation:pairing-claim";
+export const FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL =
+  "federation:pairing-claim-progress";
+export const FEDERATION_PAIRING_DEEP_LINK_CHANNEL =
+  "federation:pairing-deep-link";
+export const FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL =
+  "federation:pairing-consume-deep-link";
+export const FEDERATION_CHECK_ROUTES_CHANNEL = "federation:check-routes";
 export const FEDERATION_SET_CELESTIAL_ICON_CHANNEL =
   "federation:set-celestial-icon";
 export const FEDERATION_SET_SHORT_NAME_CHANNEL =
@@ -1173,6 +1192,7 @@ export const FACTORY_SNOOZE_PR_CHANNEL = "factory:snooze-pr";
 export const FACTORY_UNSNOOZE_PR_CHANNEL = "factory:unsnooze-pr";
 export const FACTORY_READY_PR_CHANNEL = "factory:markFactoryPullRequestReady";
 export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch";
+export const FACTORY_REMOTE_PR_SEARCH_CHANNEL = "factory:searchRemotePullRequests";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
@@ -1219,9 +1239,14 @@ export const FACTORY_LANDING_CHANNEL = "factory:landing";
 export const FACTORY_ADMISSION_CHANNEL = "factory:admission";
 export const FACTORY_AUTOPILOT_CHANNEL = "factory:autopilot";
 export const FACTORY_DELIVERY_LOOP_CHANNEL = "factory:delivery-loop";
+export const FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL = "factory:linear-scope-options";
 export const FACTORY_READ_LOCAL_ITEMS_CHANNEL = "factory:readLocalItems";
 export const FACTORY_ADVANCE_LOCAL_STEP_CHANNEL = "factory:advanceLocalStep";
 export const FACTORY_OPEN_LOCAL_PR_CHANNEL = "factory:openLocalPullRequest";
+export const FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL = "factory:controlThreadContinuation";
 export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";
 export const FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL = "factory:readWorkflowLibrary";
 export const FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL = "factory:saveWorkflowLibrary";
+export const FACTORY_READ_FEDERATION_POLICIES_CHANNEL = "factory:readFederationPolicies";
+export const FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL = "factory:setPeerAutopilotMode";
+export const FACTORY_SET_REFINERY_HOST_CHANNEL = "factory:setRefineryHost";

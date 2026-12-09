@@ -99,8 +99,8 @@ describe("Factory origin cache MBT and Git scaling audit", () => {
       const batch = await appServerService.readFactoryProjectsBatch({
         projects: [{ projectKey, repository: "Repo" }],
       });
-      expect(batch[0]?.ok).toBe(true);
-      if (batch[0]?.ok) {
+      expect(batch[0]?.ok && "projection" in batch[0]).toBe(true);
+      if (batch[0]?.ok && "projection" in batch[0]) {
         expect(batch[0].projection.repository.owner).toBe("org-b");
       }
       const listed2 = await appServerService.listFactoryProjects();
@@ -353,8 +353,8 @@ describe("Factory origin cache MBT and Git scaling audit", () => {
                   lastObserved = { known: true, origin: diskOrigin };
                 }
                 if (lastObserved.known && lastObserved.origin) {
-                  expect(item.ok).toBe(true);
-                  if (item.ok) expect(item.projection.repository.owner).toBe(lastObserved.origin);
+                  expect(item.ok && "projection" in item).toBe(true);
+                  if (item.ok && "projection" in item) expect(item.projection.repository.owner).toBe(lastObserved.origin);
                 } else if (throttled && (!lastObserved.known || cmd.refresh)) {
                   expect(item.ok).toBe(false);
                   if (!item.ok) expect(item.message).toMatch(/temporarily busy/i);

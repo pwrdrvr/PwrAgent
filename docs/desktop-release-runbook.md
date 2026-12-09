@@ -609,15 +609,10 @@ versioned asset name through the GitHub Releases API. GitHub serves
 `/releases/latest/download/` only from a release promoted to Latest, so these
 URLs keep serving the previous release until the promotion step below runs.
 
-For the current arm64-only beta, backfill the stable alias:
-
-```bash
-tmpdir=$(mktemp -d)
-cd "$tmpdir"
-gh release download v1.0.0-beta.4 --repo pwrdrvr/PwrAgent --pattern "*arm64.dmg"
-mv PwrAgent-*-arm64.dmg PwrAgent.dmg
-gh release upload v1.0.0-beta.4 PwrAgent.dmg --repo pwrdrvr/PwrAgent --clobber
-```
+For release smoke tests, use the exact installer from the successful original
+build with `python3 scripts/build-artifact.py --smoke-asset TAG ASSET --output PATH`.
+It verifies the file using the public Release metadata's SHA-256 and size.
+Use the resulting file for the native signature and install checks.
 
 ---
 
@@ -749,20 +744,29 @@ Promote only once all of these hold:
   is attached and names the published version.
 - The release body carries the matching `CHANGELOG.md` entry.
 - The build has been smoke-checked on at least one machine.
+- The original tag-push run concluded successfully, the npm receipt was
+  verified, and the original macOS and Windows Actions artifacts are retained.
 
 ```bash
-gh release edit v<version> --repo pwrdrvr/PwrAgent --latest --prerelease=false
+RELEASE_TAG=v<version>
+python3 scripts/build-artifact.py --preflight-promotion "$RELEASE_TAG" &&
+  gh release edit "$RELEASE_TAG" --repo pwrdrvr/PwrAgent --latest --prerelease=false
 ```
+
+The preflight reads GitHub Release and Actions metadata. Attached installers
+can be visible while the shared workflow is still running. Package-manager
+validation requires artifacts from an already successful run, so promotion
+must wait for that conclusion.
 
 No retag is needed. Clearing the flag on a suffix-free tag moves it from
 Stable · Prerelease into Stable · Latest.
 
 Promotion also begins the [Homebrew and Winget channel procedure](package-manager-distribution.md).
 Monitor `package-manager-distribution.yml` through checksum/architecture,
-signature, install/upgrade validation and package submissions. Dispatch it
-with `submit=true` if the promotion event did not start a run. Review and merge
-the tap PR, monitor Microsoft's manifest validation/review, then verify both
-authoritative files and refreshed package-manager clients. Include versions,
+signature, install/upgrade validation and Winget submission. Dispatch it
+with `submit=true` if the promotion event did not start a run. Verify the
+tap's automatic publication, monitor Microsoft's manifest validation and
+review, then verify both authoritative files and refreshed clients. Include versions,
 submission links, last check times and next actions in the release handoff.
 Pending review, credentials, CLA or cache/index propagation remains an explicit
 channel blocker; do not report publication merely because a PR is open.

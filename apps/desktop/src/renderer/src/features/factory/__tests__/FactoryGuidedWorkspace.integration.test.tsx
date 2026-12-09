@@ -1,0 +1,969 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FactoryAutopilotMode, FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import {
+  createEmptyDeliveryLoopAttempts,
+  defaultFactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopCommand,
+  type FactoryDeliveryLoopSnapshot,
+} from "@pwragent/shared/factory-delivery-loop";
+import { FACTORY_HEALTH_THRESHOLDS_MS } from "@pwragent/shared/factory-guided-setup";
+import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
+import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import { useFactoryActionReceipts } from "../FactoryActionReceipt";
+import { useFactoryReadHealth } from "../FactoryStallRecovery";
+import { FactoryWindow } from "../FactoryWindow";
+import { readFactorySetupLocalState } from "../factory-guided-setup-storage";
+import { useFactoryGuidedWorkspace } from "../useFactoryGuidedWorkspace";
+
+const NOW = 1_790_000_000_000;
+
+const LOCAL_PROJECT: FactoryProjectOption = {
+  key: "directory:/Users/dev/acme",
+  label: "acme",
+  path: "/Users/dev/acme",
+  origin: { owner: "acme", repository: "app" },
+  tracked: true,
+};
+
+const REMOTE_PROJECT: FactoryProjectOption = {
+  key: "remote:outpost-lab:github.com/acme/remote-app",
+  label: "remote-app",
+  path: "",
+  repositoryKey: "github.com/acme/remote-app",
+  origin: { owner: "acme", repository: "remote-app" },
+  tracked: true,
+  remoteOnly: true,
+  peers: [{ instanceId: "outpost-lab", instanceLabel: "Lab Outpost", ownerProjectKey: "directory:/srv/remote-app" }],
+};
+
+function makeEmptyProjection(projectKey: string, repoName = "app"): FactoryProjectProjection {
+  return {
+    projectKey,
+    repository: { host: "github.com", owner: "acme", name: repoName, defaultBranch: "main" },
+    authority: {
+      observedAt: NOW,
+      source: "github",
+      stale: false,
+      freshnessMs: 1_000,
+    },
+    pullRequests: [],
+  } as unknown as FactoryProjectProjection;
+}
+
+function makeAutopilotSnapshot(
+  projectKey: string,
+  mode: FactoryAutopilotMode = "off",
+  runs: FactoryAutopilotProjectSnapshot["runs"] = [],
+): FactoryAutopilotProjectSnapshot {
+  return {
+    projectKey,
+    policySource: "local",
+    repoPolicyFound: false,
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/FACTORY.md", found: false },
+      autopilot: { mode, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" },
+      seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: [], agentApprovalCounts: false },
+      riskRouting: { allowLowRiskFastPath: true, allowGithubApprovedReady: true },
+    },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    activeRunCount: runs.length,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {},
+    runs,
+    observeSummary: {
+      windowDays: 7,
+      rows: [],
+      mergedCount: 0,
+      revertedCount: 0,
+      spendUsd: 0,
+      capUsd: 60,
+    },
+    observeEntries: [],
+    observedAt: NOW,
+  };
+}
+
+function makeLocalPrePrItem(overrides: Partial<FactoryLocalItem> = {}): FactoryLocalItem {
+  return {
+    projectKey: LOCAL_PROJECT.key,
+    threadId: "thr-1",
+    backend: "codex",
+    title: "Add streaming checksum validation",
+    branch: "feat/checksum",
+    baseBranch: "main",
+    headOid: "a".repeat(40),
+    detached: false,
+    threadRef: "pwragent://thread/codex/thr-1",
+    lastActivityAt: NOW - 30_000,
+    agentRunning: false,
+    workflowId: "pr-early",
+    workflowName: "PR Early",
+    prMode: "early",
+    git: {
+      dirtyFiles: 0,
+      dirtyAdditions: 0,
+      dirtyDeletions: 0,
+      untrackedFiles: 0,
+      unpushedCommits: 1,
+      baseAheadCommitCount: 1,
+    },
+    review: { status: "none", open: 0, rounds: 0 },
+    plan: [
+      {
+        step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true },
+        phase: "pre_pr",
+        status: "current",
+      },
+    ],
+    disposition: {
+      lane: "needs_you",
+      reasonRank: 1,
+      pill: "Open PR",
+      pillKind: "decision",
+      reasonLine: "Ready to open PR",
+      auto: false,
+      nextStep: {
+        step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true },
+        phase: "pre_pr",
+        status: "current",
+      },
+    },
+    badges: [],
+    ...overrides,
+  } as unknown as FactoryLocalItem;
+}
+
+function makeOfflineRefineryPolicy(repositoryKey = "github.com/acme/app"): FactoryFederationRepositoryPolicySummary {
+  return {
+    repositoryKey,
+    hosts: [
+      {
+        instanceId: "local",
+        instanceLabel: "This Mac",
+        isLocal: true,
+        status: "connected",
+        supportsRemotePolicy: true,
+        canTogglePolicy: true,
+        refineryEligible: true,
+        hasCheckout: true,
+        effectiveMode: "semi_auto",
+        localMode: "semi_auto",
+      },
+      {
+        instanceId: "peer-mini",
+        instanceLabel: "Mac Mini",
+        isLocal: false,
+        status: "disconnected",
+        supportsRemotePolicy: true,
+        canTogglePolicy: true,
+        refineryEligible: true,
+        hasCheckout: true,
+        ownerProjectKey: "directory:/srv/app",
+        effectiveMode: "semi_auto",
+        localMode: "semi_auto",
+        refineryRole: "primary",
+        refineryAuthorized: false,
+      },
+    ],
+    assignment: {
+      repositoryKey,
+      mode: "pinned",
+      hostInstanceId: "peer-mini",
+      hostLabel: "Mac Mini",
+      epoch: 4,
+      updatedAt: NOW - 600_000,
+    },
+    authority: {
+      repositoryKey,
+      role: "standby",
+      authorized: false,
+      mode: "pinned",
+      activeHostInstanceId: "peer-mini",
+      activeHostLabel: "Mac Mini",
+      epoch: 4,
+      reason: "pinned_remote",
+      detail: "Pinned to Mac Mini (offline)",
+    },
+  };
+}
+
+function makeDryRunSnapshot(projectKey = LOCAL_PROJECT.key): FactoryDeliveryLoopSnapshot {
+  const config = defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "ACM", now: NOW });
+  config.enrolled = true;
+  config.mode = "dry_run";
+  config.caps.perTick.implement = 2;
+  const issues: FactoryDeliveryLoopSnapshot["issues"] = [
+    {
+      id: "iss-1",
+      key: "ACM-101",
+      title: "Harden webhook timeout handling",
+      source: "github",
+      state: "todo",
+      labels: [],
+      updatedAt: NOW - 60_000,
+      blockedBy: [],
+      preflightStatus: "posted",
+      attempts: createEmptyDeliveryLoopAttempts(),
+    },
+  ];
+  return {
+    projectKey,
+    linearConnected: false,
+    githubConnected: true,
+    availableTrackers: { local: true, github: true, linear: false },
+    liveExecutionAvailable: true,
+    config,
+    issues,
+    lastTick: {
+      dryRun: true,
+      evaluatedAt: NOW - 10_000,
+      controls: { ok: true, issuesRead: 1, errors: [] },
+      actions: [
+        {
+          issueId: "iss-1",
+          issueKey: "ACM-101",
+          state: "todo",
+          nextState: "in_progress",
+          action: "dispatch_implement",
+          label: "Implement",
+          dryRunLabel: "Would implement",
+          reason: "Oldest ready",
+          deferredByTickCap: false,
+          disarmAutoMerge: false,
+          nextAttempts: createEmptyDeliveryLoopAttempts(),
+          quotedUntrustedComments: [],
+          blockedByKeys: [],
+        },
+      ],
+      tickBudgetUsed: { implement: 1, fix: 0, reviewer: 0, preflight: 0, notifications: 0 },
+      cycleGroups: [],
+    },
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("Factory Guided Setup & Recovery workspace integration", () => {
+  it("re-executes backend IPC on Retry after a failed receipt, avoids premature ack, and enforces 10s requested ack timeout", async () => {
+    let callCount = 0;
+    const advanceFactoryLocalStep = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        throw new Error("Host timed out after 30s");
+      }
+      return { ok: true as const };
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+      readFactoryProject: vi.fn(async () => makeEmptyProjection(LOCAL_PROJECT.key)),
+      readFactoryLocalItems: vi.fn(async () => [makeLocalPrePrItem()]),
+      advanceFactoryLocalStep,
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    const openPrButtons = await screen.findAllByRole("button", { name: "Open PR" });
+    await act(async () => {
+      fireEvent.click(openPrButtons[0]!);
+      await Promise.resolve();
+    });
+
+    // Attempt 1 failed: receipt pane shows failure reason, Attempt 1 history, and Retry action.
+    const receiptPane = await screen.findByTestId("factory-receipt-pane");
+    expect(receiptPane).toHaveTextContent(/Host timed out after 30s/);
+    expect(screen.getByTestId("factory-attempts")).toHaveTextContent("Attempt 1");
+    expect(advanceFactoryLocalStep).toHaveBeenCalledTimes(1);
+
+    // Clicking Retry actually re-executes advanceFactoryLocalStep, materializes with the canonical
+    // queue row ID, and transitions selection cleanly back to the local item (§6.2).
+    await act(async () => {
+      fireEvent.click(within(receiptPane).getByRole("button", { name: "Retry" }));
+      await Promise.resolve();
+    });
+
+    expect(advanceFactoryLocalStep).toHaveBeenCalledTimes(2);
+    await waitFor(() => {
+      expect(screen.getByTestId("factory-receipt-card")).toHaveAttribute("data-state", "materialized");
+    });
+    expect(screen.getByTestId("factory-receipt-card")).toHaveTextContent("Replaces attempt 1");
+    expect(await screen.findByTestId("factory-local-drawer")).toHaveTextContent("Add streaming checksum validation");
+
+    // Also verify useFactoryActionReceipts enforces receiptAckTimeoutMs on un-acked `requested` receipts.
+    window.sessionStorage.clear();
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useFactoryActionReceipts());
+    act(() => {
+      result.current.begin({
+        actionKey: "test:hang",
+        verb: "Dispatch",
+        itemTitle: "Hanging item",
+        at: Date.now(),
+      });
+    });
+    expect(result.current.receipts[0]!.state).toBe("requested");
+
+    act(() => {
+      vi.advanceTimersByTime(FACTORY_HEALTH_THRESHOLDS_MS.receiptAckTimeoutMs + 2_500);
+    });
+    expect(result.current.receipts[0]!.state).toBe("failed");
+    expect(result.current.receipts[0]!.failure?.code).toBe("timeout");
+    // Now terminal -> dismissible.
+    act(() => {
+      result.current.dismiss(result.current.receipts[0]!.id);
+    });
+    expect(result.current.receipts).toHaveLength(0);
+  });
+
+  it("awaits Go-live backend commands before materializing, surfaces failures honestly, and omits invalid projectKey itemId", async () => {
+    let failSetMode = true;
+    const snap = makeDryRunSnapshot();
+    const factoryDeliveryLoop = vi.fn(async (cmd: FactoryDeliveryLoopCommand) => {
+      if (cmd.action === "set_mode" && failSetMode) {
+        throw new Error("Refinery host rejected live mode");
+      }
+      if (cmd.action === "set_mode") {
+        return { ...snap, config: { ...snap.config, mode: "live" as const } };
+      }
+      return snap;
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+      readFactoryProject: vi.fn(async () => makeEmptyProjection(LOCAL_PROJECT.key)),
+      readFactoryLocalItems: vi.fn(async () => []),
+      listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+      factoryDeliveryLoop,
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+    const backlogTab = await screen.findByRole("tab", { name: /^Backlog/ });
+    await act(async () => {
+      fireEvent.click(backlogTab);
+    });
+
+    // Open Go-live confirmation and trigger failed set_mode.
+    const goLiveTrigger = await screen.findByTestId("factory-go-live-trigger");
+    await act(async () => {
+      fireEvent.click(goLiveTrigger);
+    });
+    const goLiveConfirm = await screen.findByTestId("factory-go-live-confirm");
+    await act(async () => {
+      fireEvent.click(goLiveConfirm);
+      await Promise.resolve();
+    });
+
+    expect(factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({ action: "set_mode", mode: "live" }));
+    expect(screen.queryByText(/Delivery loop live/i)).toBeNull();
+    expect(await screen.findByText(/Refinery host rejected live mode/)).toBeVisible();
+
+    // Now allow set_mode("live") to succeed and verify receipt materializes cleanly without bogus projectKey itemId.
+    failSetMode = false;
+    const goLiveTrigger2 = await screen.findByTestId("factory-go-live-trigger");
+    await act(async () => {
+      fireEvent.click(goLiveTrigger2);
+    });
+    const goLiveConfirm2 = await screen.findByTestId("factory-go-live-confirm");
+    await act(async () => {
+      fireEvent.click(goLiveConfirm2);
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText(/Delivery loop live · 1 queued to start/)).toBeVisible();
+    // Switch to Queue and verify newest receipt is materialized with no broken "Go to" button pointing at primaryProject.key.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /^Queue/ }));
+    });
+    const receiptCards = await screen.findAllByTestId("factory-receipt-card");
+    const materializedCard = receiptCards.find((card) => card.getAttribute("data-state") === "materialized");
+    expect(materializedCard).toBeDefined();
+    expect(within(materializedCard!).queryByRole("button", { name: /^Go to/i })).toBeNull();
+  });
+
+  it("fetches federation/Refinery policies automatically outside Policy overlay and surfaces offline Refinery in Fleet Health and Stuck", async () => {
+    const readFactoryFederationPolicies = vi.fn(async () => ({
+      repositories: {
+        "github.com/acme/app": makeOfflineRefineryPolicy("github.com/acme/app"),
+      },
+    }));
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+      readFactoryProject: vi.fn(async () => makeEmptyProjection(LOCAL_PROJECT.key)),
+      readFactoryLocalItems: vi.fn(async () => []),
+      readFactoryFederationPolicies,
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    await waitFor(() => {
+      expect(readFactoryFederationPolicies).toHaveBeenCalledWith({
+        repositoryKeys: ["github.com/acme/app"],
+      });
+    });
+
+    // Without ever opening the Policy overlay, Fleet Health strip and Stuck show the offline Refinery.
+    const fleetStrip = await screen.findByTestId("factory-fleet-health");
+    expect(fleetStrip).toHaveTextContent("Refinery offline");
+    expect(screen.getByRole("region", { name: "Stuck" })).toHaveTextContent("Mac Mini");
+  });
+
+  it("wires Guided Setup Step 2 prTiming persistence and Step 4 remote-only peer authority saves", async () => {
+    const saveFactoryWorkflowLibrary = vi.fn(async (next) => next);
+    const liveSnap = {
+      ...makeDryRunSnapshot(REMOTE_PROJECT.key),
+      config: {
+        ...makeDryRunSnapshot(REMOTE_PROJECT.key).config,
+        enrolled: true,
+        mode: "live" as const,
+      },
+    };
+    const factoryDeliveryLoop = vi.fn(async (cmd: FactoryDeliveryLoopCommand) => (
+      cmd.action === "set_mode" && cmd.mode === "dry_run"
+        ? makeDryRunSnapshot(cmd.projectKey)
+        : liveSnap
+    ));
+    const setFactoryPeerAutopilotMode = vi.fn(async () => ({ ok: true }));
+    const factoryAutopilot = vi.fn(async (cmd: { projectKey: string }) => makeAutopilotSnapshot(cmd.projectKey, "off"));
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [REMOTE_PROJECT]),
+      readFactoryProject: vi.fn(async () => makeEmptyProjection(REMOTE_PROJECT.key, "remote-app")),
+      readFactoryLocalItems: vi.fn(async () => []),
+      readFactoryFederationPolicies: vi.fn(async () => ({
+        repositories: {
+          "github.com/acme/remote-app": {
+            ...makeOfflineRefineryPolicy("github.com/acme/remote-app"),
+            hosts: [
+              {
+                instanceId: "local",
+                instanceLabel: "This Mac",
+                isLocal: true,
+                status: "connected",
+                supportsRemotePolicy: true,
+                canTogglePolicy: false,
+                refineryEligible: false,
+                hasCheckout: false,
+              },
+              {
+                instanceId: "outpost-lab",
+                instanceLabel: "Lab Outpost",
+                isLocal: false,
+                status: "connected",
+                supportsRemotePolicy: true,
+                canTogglePolicy: true,
+                refineryEligible: true,
+                hasCheckout: true,
+                ownerProjectKey: "directory:/srv/remote-app",
+              },
+            ],
+            assignment: undefined,
+            authority: {
+              repositoryKey: "github.com/acme/remote-app",
+              role: "disabled",
+              authorized: false,
+              mode: "disabled",
+              epoch: 0,
+              reason: "refinery_disabled",
+              detail: "Disabled",
+            },
+          },
+        },
+      })),
+      setFactoryPeerAutopilotMode,
+      factoryAutopilot,
+      factoryDeliveryLoop,
+      saveFactoryWorkflowLibrary,
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      openFactoryThread: vi.fn(async () => undefined),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    // Open Step 2 from setup checklist, pick PR Late, and save.
+    const checklist = await screen.findByTestId("factory-setup-checklist");
+    await act(async () => {
+      fireEvent.click(within(checklist).getByRole("button", { name: /Choose workflow and intake/i }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /PR Late/i }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Save and preview a dry run/i }));
+      await Promise.resolve();
+    });
+
+    expect(saveFactoryWorkflowLibrary).toHaveBeenCalledWith(expect.objectContaining({
+      assignments: expect.objectContaining({
+        [REMOTE_PROJECT.key]: { workflowId: "pr-late" },
+      }),
+    }));
+    expect(factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({
+      action: "set_trackers",
+      projectKey: REMOTE_PROJECT.key,
+    }));
+
+    // Jump to Step 4, pick Semi-auto and keep delivery loop off -> routes to setFactoryPeerAutopilotMode + set_mode("dry_run").
+    await act(async () => {
+      fireEvent.click(within(screen.getByTestId("factory-setup-checklist")).getByRole("button", { name: /Enable scoped authority/i }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("radio", { name: /Semi-auto/i }));
+    });
+    const loopSwitch = screen.getByRole("switch", { name: /Delivery loop live/i });
+    if (loopSwitch.getAttribute("aria-checked") === "true") {
+      await act(async () => {
+        fireEvent.click(loopSwitch);
+      });
+    }
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Enable Semi-auto/i }));
+      await Promise.resolve();
+    });
+
+    expect(setFactoryPeerAutopilotMode).toHaveBeenCalledWith(expect.objectContaining({
+      repositoryKey: "github.com/acme/remote-app",
+      instanceId: "outpost-lab",
+      mode: "semi_auto",
+      ownerProjectKey: "directory:/srv/remote-app",
+    }));
+    expect(factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({
+      action: "set_mode",
+      projectKey: REMOTE_PROJECT.key,
+      mode: "dry_run",
+    }));
+    expect(factoryAutopilot).not.toHaveBeenCalledWith(expect.objectContaining({ action: "update_local_policy" }));
+  });
+
+  it("keeps Step 1 in reading while inventory is pending, crosses 5m/15m thresholds on clock tick while idle, and prunes untracked read health", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+
+    const runningItem = makeLocalPrePrItem({
+      agentRunning: true,
+      lastActivityAt: NOW,
+    });
+
+    const { result, rerender } = renderHook(
+      (props: { hasInventory: boolean }) => useFactoryGuidedWorkspace({
+        primaryProject: LOCAL_PROJECT,
+        localMachineLabel: "This Mac",
+        fleetEntry: props.hasInventory
+          ? {
+            projectKey: LOCAL_PROJECT.key,
+            label: LOCAL_PROJECT.label,
+            inventory: makeEmptyProjection(LOCAL_PROJECT.key),
+            details: new Map(),
+          }
+          : { projectKey: LOCAL_PROJECT.key, label: LOCAL_PROJECT.label, details: new Map() },
+        localItems: [runningItem],
+        queueItems: [],
+        readHealth: { sources: [] },
+        readHealthBySource: {},
+        attemptsByItem: {},
+      }),
+      { initialProps: { hasInventory: false } },
+    );
+
+    // While inventory is still pending, Step 1 is NOT done and receipt status is "reading".
+    expect(result.current.setupReceipt?.status).toBe("reading");
+    expect(result.current.setupProgress?.steps[0]!.state).not.toBe("done");
+    expect(result.current.fleetHealth.workers[0]!.state).toBe("working");
+
+    // Advance 6 minutes while idle -> periodic 30s tick moves worker from working -> stale!
+    act(() => {
+      vi.advanceTimersByTime(6 * 60_000);
+    });
+    expect(result.current.fleetHealth.workers[0]!.state).toBe("stale");
+
+    // Advance another 10 minutes (16m total) -> worker crosses 15m into stuck & appears in Stuck problems!
+    act(() => {
+      vi.advanceTimersByTime(10 * 60_000);
+    });
+    expect(result.current.fleetHealth.workers[0]!.state).toBe("stuck");
+    expect(result.current.problems.some((p) => p.kind === "stalled")).toBe(true);
+
+    // Once inventory arrives, Step 1 completes and lastDoneCount is persisted; a later regression clears dismissedAt.
+    rerender({ hasInventory: true });
+    expect(result.current.setupReceipt?.status).toBe("ok");
+    expect(result.current.setupProgress?.steps[0]!.state).toBe("done");
+    expect(readFactorySetupLocalState()[LOCAL_PROJECT.key]?.lastDoneCount).toBe(1);
+    act(() => {
+      result.current.dismissSetup(LOCAL_PROJECT.key);
+    });
+    expect(readFactorySetupLocalState()[LOCAL_PROJECT.key]?.dismissedAt).toBeDefined();
+    expect(result.current.setupProgress?.dismissedAt).toBeDefined();
+    rerender({ hasInventory: false });
+    expect(result.current.setupProgress?.steps[0]!.state).not.toBe("done");
+    expect(readFactorySetupLocalState()[LOCAL_PROJECT.key]?.dismissedAt).toBeUndefined();
+    expect(result.current.setupProgress?.dismissedAt).toBeUndefined();
+
+    // Read health prunes untracked projects cleanly.
+    const readHook = renderHook(() => useFactoryReadHealth());
+    act(() => {
+      readHook.result.current.recordFailure({
+        id: "inventory:directory:/removed/repo",
+        label: "GitHub PRs",
+        scopeLabel: "removed",
+        error: "404 Not Found",
+      });
+      readHook.result.current.recordSuccess({
+        id: `inventory:${LOCAL_PROJECT.key}`,
+        label: "GitHub PRs",
+        scopeLabel: "acme",
+      });
+    });
+    expect(readHook.result.current.health.sources).toHaveLength(2);
+    act(() => {
+      readHook.result.current.pruneProjects(new Set([LOCAL_PROJECT.key]));
+    });
+    expect(readHook.result.current.health.sources).toHaveLength(1);
+    expect(readHook.result.current.health.sources[0]!.ok).toBe(true);
+  });
+
+  it("handles Stuck problem recovery actions on background PRs via itemById and opens pre-filled fix Brief", async () => {
+    const failedPrProjection: FactoryProjectProjection = {
+      ...makeEmptyProjection(LOCAL_PROJECT.key),
+      pullRequests: [
+        {
+          number: 88,
+          title: "Fix flaky archive upload check",
+          url: "https://github.com/acme/app/pull/88",
+          lifecycle: "open",
+          draft: true,
+          firstParty: true,
+          revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+          activity: {
+            checks: "failed",
+            review: "review_required",
+            updatedAt: NOW - 25 * 60_000,
+          },
+          localState: {
+            agentRunning: false,
+            snoozed: false,
+            settled: false,
+            mergeable: "mergeable",
+            threads: [{ threadRef: "pwragent://thread/thr-88?backend=codex", running: false, snoozed: false, settled: false, title: "Fix archive upload" }],
+          },
+        },
+      ],
+    };
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+      readFactoryProject: vi.fn(async () => failedPrProjection),
+      readFactoryLocalItems: vi.fn(async () => []),
+      factoryAutopilot: vi.fn(async () => makeAutopilotSnapshot(LOCAL_PROJECT.key, "semi_auto", [
+        {
+          id: "run-88",
+          projectKey: LOCAL_PROJECT.key,
+          prNumber: 88,
+          repository: "acme/app",
+          repositoryId: "github.com/acme/app",
+          status: "waiting",
+          stage: "verify",
+          source: {
+            kind: "manual_pr",
+            repository: "acme/app",
+            repositoryId: "github.com/acme/app",
+            prNumber: 88,
+            url: "https://github.com/acme/app/pull/88",
+          },
+          spec: { required: false, approved: false },
+          review: {
+            round: 0,
+            maxRounds: 3,
+            postedFindingKeys: [],
+            settled: false,
+            openBlockers: 0,
+            roundCapHit: false,
+            stewardPushes: 0,
+          },
+          approvals: [],
+          policy: makeAutopilotSnapshot(LOCAL_PROJECT.key, "semi_auto").policy,
+          threads: {},
+          steps: [],
+          createdAt: NOW - 30 * 60_000,
+          updatedAt: NOW - 25 * 60_000,
+        } as unknown as FactoryAutopilotProjectSnapshot["runs"][number],
+      ])),
+      getNavigationLaunchpadConfig: vi.fn(async () => ({
+        backend: "codex",
+        availableBackends: ["codex"],
+        modelsByBackend: { codex: [] },
+        defaultModelByBackend: {},
+      })),
+      materializeDirectoryLaunchpad: vi.fn(async () => ({ threadId: "thr-fix", threadRef: "pwragent://thread/thr-fix?backend=codex" })),
+      submitThreadReply: vi.fn(async () => ({ ok: true })),
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    const stuckRegion = await screen.findByRole("region", { name: "Stuck" });
+    await act(async () => {
+      fireEvent.click(within(stuckRegion).getByRole("button", { name: /#88 Fix flaky archive upload check/i }));
+    });
+
+    const detail = await screen.findByTestId("factory-problem-detail");
+    const fixButton = within(detail).getByRole("button", { name: "Start fix thread" });
+    await act(async () => {
+      fireEvent.click(fixButton);
+    });
+
+    // Opening Start fix thread on a background PR opens the Brief overlay pre-filled for PR #88.
+    expect(await screen.findByRole("dialog")).toHaveTextContent(/Fix failing CI checks on PR #88/i);
+  });
+
+  it("MBT/DST regression: preserves monotonic attempt numbering across dismiss, guards non-failed retry, and prevents same-ms receipt ID collisions", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+
+    const { result } = renderHook(() => useFactoryActionReceipts());
+    const handler = vi.fn();
+
+    let first!: ReturnType<typeof result.current.begin>;
+    let concurrent!: ReturnType<typeof result.current.begin>;
+    act(() => {
+      result.current.registerRetryHandler("open_pr:thr-1", handler);
+      first = result.current.begin({ actionKey: "open_pr:thr-1", verb: "Open PR", itemTitle: "Add checksum", itemId: "item-1" });
+      concurrent = result.current.begin({ actionKey: "open_pr:thr-1", verb: "Open PR", itemTitle: "Add checksum", itemId: "item-1" });
+    });
+
+    // Two begins in the same millisecond must never collide on ID.
+    expect(first.id).not.toBe(concurrent.id);
+
+    // Calling retryAndExecute on a non-failed (requested) receipt must be a no-op and not fire handler.
+    let invalidRetry: unknown;
+    act(() => {
+      invalidRetry = result.current.retryAndExecute(first.id);
+    });
+    expect(invalidRetry).toBeUndefined();
+    expect(handler).not.toHaveBeenCalled();
+
+    // Fail attempt 1, dismiss it, then begin again -> MUST be attempt 2+ and keep both attempts in history.
+    act(() => {
+      result.current.fail({
+        id: first.id,
+        failedAt: 1,
+        code: "timeout",
+        reason: "Timed out",
+        createdNothing: true,
+      });
+    });
+    act(() => {
+      result.current.dismiss(first.id);
+      result.current.dismiss(concurrent.id);
+    });
+
+    let afterDismiss!: ReturnType<typeof result.current.begin>;
+    act(() => {
+      afterDismiss = result.current.begin({ actionKey: "open_pr:thr-1", verb: "Open PR", itemTitle: "Add checksum", itemId: "item-1" });
+      result.current.materialize(afterDismiss.id, { label: "PR #12 opened" });
+    });
+    expect(afterDismiss.attempt).toBeGreaterThanOrEqual(2);
+    expect(result.current.attemptsForItem("item-1")).toHaveLength(2);
+  });
+
+  it("DST/scaling regression: fences stale out-of-order read health updates and preserves object identity on unchanged entries", () => {
+    const { result } = renderHook(() => useFactoryReadHealth());
+
+    act(() => {
+      result.current.recordSuccess({
+        id: "inventory:directory:/acme",
+        label: "Pull requests",
+        scopeLabel: "acme",
+        observedAt: NOW,
+      });
+    });
+    const afterSuccess = result.current.sourcesById;
+
+    // Out-of-order stale failure (earlier timestamp) MUST NOT overwrite newer success.
+    act(() => {
+      result.current.recordFailure({
+        id: "inventory:directory:/acme",
+        label: "Pull requests",
+        scopeLabel: "acme",
+        error: "Stale timeout",
+        attemptedAt: NOW - 5_000,
+      });
+    });
+    expect(result.current.sourcesById["inventory:directory:/acme"]?.ok).toBe(true);
+    expect(result.current.sourcesById).toBe(afterSuccess);
+
+    // Identical repeated success MUST preserve sourcesById reference (O(1) no-op on unchanged projects).
+    act(() => {
+      result.current.recordSuccess({
+        id: "inventory:directory:/acme",
+        label: "Pull requests",
+        scopeLabel: "acme",
+        observedAt: NOW,
+      });
+    });
+    expect(result.current.sourcesById).toBe(afterSuccess);
+  });
+
+  it("Parity & isolation regression: online remote pinned Refinery is active in fleetHealth and PR numbers never collide across projects", () => {
+    const onlineRemotePolicy = {
+      ...makeOfflineRefineryPolicy("github.com/acme/app"),
+      hosts: [
+        {
+          instanceId: "local",
+          instanceLabel: "This Mac",
+          isLocal: true,
+          status: "connected" as const,
+          supportsRemotePolicy: true,
+          canTogglePolicy: true,
+          refineryEligible: true,
+          hasCheckout: true,
+        },
+        {
+          instanceId: "peer-mini",
+          instanceLabel: "Mac Mini",
+          isLocal: false,
+          status: "connected" as const,
+          supportsRemotePolicy: true,
+          canTogglePolicy: true,
+          refineryEligible: true,
+          hasCheckout: true,
+        },
+      ],
+      authority: {
+        repositoryKey: "github.com/acme/app",
+        role: "standby" as const,
+        authorized: false,
+        mode: "pinned" as const,
+        activeHostInstanceId: "peer-mini",
+        activeHostLabel: "Mac Mini",
+        epoch: 2,
+        reason: "pinned_remote" as const,
+        detail: "Pinned to Mac Mini",
+      },
+    };
+
+    const otherRepoFailedPr = {
+      id: "other:pr:88",
+      projectKey: "directory:/other-repo",
+      section: "needs_you",
+      hasOwningThread: false,
+      row: {
+        title: "Unrelated repo PR #88",
+        pr: {
+          number: 88,
+          activity: { checks: "failed", updatedAt: NOW - 10 * 60_000 },
+          localState: { agentRunning: false },
+        },
+      },
+    } as unknown as Parameters<typeof useFactoryGuidedWorkspace>[0]["queueItems"][number];
+
+    const { result } = renderHook(() => useFactoryGuidedWorkspace({
+      primaryProject: LOCAL_PROJECT,
+      localMachineLabel: "This Mac",
+      autopilotSnapshot: makeAutopilotSnapshot(LOCAL_PROJECT.key, "semi_auto", [
+        {
+          id: "run-88",
+          projectKey: LOCAL_PROJECT.key,
+          prNumber: 88,
+          repository: "acme/app",
+          repositoryId: "github.com/acme/app",
+          status: "waiting",
+          stage: "verify",
+          source: { kind: "manual_pr", repository: "acme/app", repositoryId: "github.com/acme/app", prNumber: 88, url: "https://github.com/acme/app/pull/88" },
+          spec: { required: false, approved: false },
+          review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+          approvals: [],
+          policy: makeAutopilotSnapshot(LOCAL_PROJECT.key, "semi_auto").policy,
+          threads: {},
+          steps: [],
+          createdAt: NOW - 30 * 60_000,
+          updatedAt: NOW - 25 * 60_000,
+        } as unknown as FactoryAutopilotProjectSnapshot["runs"][number],
+      ]),
+      federationPolicy: onlineRemotePolicy,
+      fleetEntry: { projectKey: LOCAL_PROJECT.key, label: LOCAL_PROJECT.label, inventory: makeEmptyProjection(LOCAL_PROJECT.key), details: new Map() },
+      localItems: [],
+      queueItems: [otherRepoFailedPr],
+      readHealth: { sources: [] },
+      readHealthBySource: {},
+      attemptsByItem: {},
+    }));
+
+    // Parity: Authority summary land row, Merge gate, and Fleet health refinery MUST ALL agree online remote Refinery is active!
+    expect(result.current.setupAuthority?.rows.find((r) => r.id === "land")?.health).toBe("ok");
+    expect(result.current.setupGates.find((g) => g.id === "merge")?.autonomousMerge).toBe("on");
+    expect(result.current.fleetHealth.refinery.state).toBe("active");
+
+    // Project isolation: PR #88 in /other-repo MUST NOT match Project A's run #88!
+    expect(result.current.problems.some((p) => p.subjectItemId === "other:pr:88")).toBe(false);
+  });
+
+  it("DST async-race regression: fences stale mount readFactoryLocalItems rejection arriving after a newer focus read succeeded", async () => {
+    let rejectFirst!: (err: Error) => void;
+    const firstRead = new Promise<FactoryLocalItem[]>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    const freshItem = makeLocalPrePrItem({ title: "Fresh focus-read item" });
+    let callCount = 0;
+    const readFactoryLocalItems = vi.fn(() => {
+      callCount += 1;
+      return callCount === 1 ? firstRead : Promise.resolve([freshItem]);
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+      readFactoryProject: vi.fn(async () => makeEmptyProjection(LOCAL_PROJECT.key)),
+      readFactoryLocalItems,
+      factoryAutopilot: vi.fn(async () => makeAutopilotSnapshot(LOCAL_PROJECT.key, "off")),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      openFactoryThread: vi.fn(async () => undefined),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    // Wait for initial mount read (#1) to start, then trigger a newer focus read (#2) that succeeds first.
+    await waitFor(() => expect(readFactoryLocalItems).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    expect((await screen.findAllByText("Fresh focus-read item")).length).toBeGreaterThan(0);
+
+    // Now the stale initial mount read (#1) rejects late -> MUST NOT flip read health to failed or overwrite rows!
+    await act(async () => {
+      rejectFirst(new Error("Stale mount timeout"));
+      await Promise.resolve();
+    });
+
+    expect(screen.getAllByText("Fresh focus-read item").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("factory-read-health-trigger")).toBeNull();
+  });
+});

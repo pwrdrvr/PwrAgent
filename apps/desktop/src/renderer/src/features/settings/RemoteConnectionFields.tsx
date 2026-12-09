@@ -284,6 +284,15 @@ export function hasUnfilledSecretHeaders(headers: readonly RemoteHeaderDraft[]):
 
 const LOOPBACK_REDIRECT_EXAMPLE = "http://127.0.0.1/oauth/callback";
 
+/** The HTTP headers disclosure's summary: "None", "1 header", "2 headers · 1 secret". */
+export function describeRemoteHeaderCount(headers: readonly RemoteHeaderDraft[]): string {
+  const filled = headers.filter((entry) => entry.name.trim() || entry.value.trim());
+  if (filled.length === 0) return "None";
+  const secrets = filled.filter((entry) => entry.secret).length;
+  const count = filled.length === 1 ? "1 header" : `${filled.length} headers`;
+  return secrets > 0 ? `${count} \u00b7 ${secrets} secret` : count;
+}
+
 export function RemoteConnectionFields(props: {
   /** Completes "when you …" on a secret's status line: the form's button. */
   commit?: string;
@@ -306,6 +315,8 @@ export function RemoteConnectionFields(props: {
   onFocusHeaderHandled?: () => void;
   /** Hide the Custom OAuth client section when editing an authMode "none" server. */
   showOAuthClient?: boolean;
+  /** Fold the headers behind a disclosure and leave out the "Held by" panel (the add card). */
+  headersDisclosure?: { expanded: boolean; onToggle: () => void };
   onToggleOAuthExpanded: () => void;
   onChange: (draft: RemoteConnectionDraft) => void;
 }) {
@@ -375,175 +386,203 @@ export function RemoteConnectionFields(props: {
       }
     : clientSecretView;
 
-  return (
-    <>
-      <div className="settings-mcp-local">
-        <div className="settings-mcp-local__field">
-          <span className="settings-mcp-local__label" id={`${id}-headers`}>
-            HTTP headers
-            <small>Sent with every request to this server</small>
-          </span>
-          <div aria-labelledby={`${id}-headers`} className="settings-mcp-local__control" role="group">
-            {draft.headers.map((entry, index) => {
-              const inspection = inspectRemoteHeaderRow(entry, draft.headers);
-              const isFlagged = inspection?.kind === "name_error" || inspection?.kind === "placeholder";
-              const isPlaceholder = inspection?.kind === "placeholder";
-              const isNameError = inspection?.kind === "name_error";
-              const secretView = entry.secret && !isFlagged && inspection?.kind !== "env_ref"
-                ? describeFormSecret(
-                    secretStoreState(entry.stored),
-                    { dirty: entry.value !== "" },
-                    props.commit,
-                  )
-                : undefined;
-              const statusId = `${id}-${entry.key}-status`;
-              const hasSubline = Boolean(inspection || secretView);
+  const headersGroup = (
+    <div aria-labelledby={`${id}-headers`} className="settings-mcp-local__control" role="group">
+      {draft.headers.map((entry, index) => {
+        const inspection = inspectRemoteHeaderRow(entry, draft.headers);
+        const isFlagged = inspection?.kind === "name_error" || inspection?.kind === "placeholder";
+        const isPlaceholder = inspection?.kind === "placeholder";
+        const isNameError = inspection?.kind === "name_error";
+        const secretView = entry.secret && !isFlagged && inspection?.kind !== "env_ref"
+          ? describeFormSecret(
+              secretStoreState(entry.stored),
+              { dirty: entry.value !== "" },
+              props.commit,
+            )
+          : undefined;
+        const statusId = `${id}-${entry.key}-status`;
+        const hasSubline = Boolean(inspection || secretView);
 
-              return (
-                <div
-                  key={entry.key}
-                  className={`settings-mcp-local__env${isPlaceholder ? " is-flagged" : ""}`}
-                >
-                  <input
-                    aria-invalid={isNameError ? true : undefined}
-                    aria-label={`Header ${index + 1} name`}
-                    autoCapitalize="off"
-                    autoComplete="off"
-                    className="settings-input"
-                    disabled={disabled}
-                    placeholder="Header-Name"
-                    spellCheck={false}
-                    value={entry.name}
-                    onChange={(event) => {
-                      const nextName = event.target.value;
-                      const autoSecret = !entry.secretPinned
-                        && !isMcpHeaderEnvReference(entry.value)
-                        && looksLikeSecretHeaderName(nextName);
-                      updateHeader(entry.key, {
-                        name: nextName,
-                        ...(autoSecret ? { secret: true } : {}),
-                      });
-                    }}
-                  />
-                  <input
-                    ref={(node) => {
-                      if (node) {
-                        headerValueRefs.current.set(entry.key, node);
-                      } else {
-                        headerValueRefs.current.delete(entry.key);
-                      }
-                    }}
-                    aria-describedby={hasSubline ? statusId : undefined}
-                    aria-label={`${entry.name || `Header ${index + 1}`} value`}
-                    autoComplete="off"
-                    className="settings-input"
-                    disabled={disabled}
-                    placeholder={secretView?.placeholder ?? "value or ${ENV_VAR}"}
-                    spellCheck={false}
-                    type={entry.secret && !isPlaceholder ? "password" : "text"}
-                    value={entry.value}
-                    onChange={(event) => {
-                      const nextValue = event.target.value;
-                      // A pure ${NAME} reference carries no literal secret, so turn Secret off
-                      // unless the operator explicitly pinned it.
-                      const turnOffSecret = !entry.secretPinned
-                        && entry.secret
-                        && isMcpHeaderEnvReference(nextValue);
-                      updateHeader(entry.key, {
-                        value: nextValue,
-                        ...(turnOffSecret ? { secret: false, stored: false } : {}),
-                      });
-                    }}
-                  />
-                  <button
-                    aria-label={`Keep ${entry.name || `header ${index + 1}`} secret`}
-                    aria-pressed={entry.secret}
-                    className={`settings-mcp-local__secret${entry.secret ? " is-on" : ""}`}
-                    disabled={disabled}
-                    title={entry.secret
-                      ? "Saved in the keychain. Never written to config.toml or shown again."
-                      : "Stored in config.toml as plain text."}
-                    type="button"
-                    onClick={() => updateHeader(entry.key, {
-                      secret: !entry.secret,
-                      secretPinned: true,
-                      stored: entry.secret ? false : entry.stored,
-                    })}
-                  >
-                    <span aria-hidden="true" className="settings-mcp-local__secret-box" />
-                    Secret
-                  </button>
-                  <button
-                    aria-label={`Remove ${entry.name || `header ${index + 1}`}`}
-                    className="button button--ghost settings-mcp-local__remove"
-                    disabled={disabled}
-                    type="button"
-                    onClick={() => changeHeaders(draft.headers.filter((item) => item.key !== entry.key))}
-                  >
-                    ×
-                  </button>
-
-                  {isNameError ? (
-                    <span
-                      className="settings-mcp-local__flag settings-mcp-local__flag--err"
-                      id={statusId}
-                      role="alert"
-                    >
-                      <span>{inspection.message}</span>
-                    </span>
-                  ) : isPlaceholder ? (
-                    <span
-                      className="settings-mcp-local__flag"
-                      id={statusId}
-                      role="status"
-                    >
-                      <span>
-                        This is the example from the docs. Paste your real token
-                        {inspection.hasBearerPrefix ? (
-                          <>: <code>Bearer</code> then the key</>
-                        ) : null}.
-                      </span>
-                    </span>
-                  ) : secretView ? (
-                    <SecretStatusLine id={statusId} view={secretView} />
-                  ) : inspection?.kind === "env_ref" ? (
-                    <span
-                      className={`settings-mcp-local__ref${inspection.defaultValue !== undefined ? " is-default" : ""}`}
-                      id={statusId}
-                    >
-                      <span>
-                        Reads <code>{inspection.varName}</code> from PwrAgent&rsquo;s environment
-                        {inspection.defaultValue !== undefined ? (
-                          <> &middot; fallback <code>{inspection.defaultValue}</code></>
-                        ) : null}
-                      </span>
-                    </span>
-                  ) : null}
-                </div>
-              );
-            })}
+        return (
+          <div
+            key={entry.key}
+            className={`settings-mcp-local__env${isPlaceholder ? " is-flagged" : ""}`}
+          >
+            <input
+              aria-invalid={isNameError ? true : undefined}
+              aria-label={`Header ${index + 1} name`}
+              autoCapitalize="off"
+              autoComplete="off"
+              className="settings-input"
+              disabled={disabled}
+              placeholder="Header-Name"
+              spellCheck={false}
+              value={entry.name}
+              onChange={(event) => {
+                const nextName = event.target.value;
+                const autoSecret = !entry.secretPinned
+                  && !isMcpHeaderEnvReference(entry.value)
+                  && looksLikeSecretHeaderName(nextName);
+                updateHeader(entry.key, {
+                  name: nextName,
+                  ...(autoSecret ? { secret: true } : {}),
+                });
+              }}
+            />
+            <input
+              ref={(node) => {
+                if (node) {
+                  headerValueRefs.current.set(entry.key, node);
+                } else {
+                  headerValueRefs.current.delete(entry.key);
+                }
+              }}
+              aria-describedby={hasSubline ? statusId : undefined}
+              aria-label={`${entry.name || `Header ${index + 1}`} value`}
+              autoComplete="off"
+              className="settings-input"
+              disabled={disabled}
+              placeholder={secretView?.placeholder ?? "value or ${ENV_VAR}"}
+              spellCheck={false}
+              type={entry.secret && !isPlaceholder ? "password" : "text"}
+              value={entry.value}
+              onChange={(event) => {
+                const nextValue = event.target.value;
+                // A pure ${NAME} reference carries no literal secret, so turn Secret off
+                // unless the operator explicitly pinned it.
+                const turnOffSecret = !entry.secretPinned
+                  && entry.secret
+                  && isMcpHeaderEnvReference(nextValue);
+                updateHeader(entry.key, {
+                  value: nextValue,
+                  ...(turnOffSecret ? { secret: false, stored: false } : {}),
+                });
+              }}
+            />
             <button
-              className="button button--secondary settings-mcp-local__add"
+              aria-label={`Keep ${entry.name || `header ${index + 1}`} secret`}
+              aria-pressed={entry.secret}
+              className={`settings-mcp-local__secret${entry.secret ? " is-on" : ""}`}
+              disabled={disabled}
+              title={entry.secret
+                ? "Saved in the keychain. Never written to config.toml or shown again."
+                : "Stored in config.toml as plain text."}
+              type="button"
+              onClick={() => updateHeader(entry.key, {
+                secret: !entry.secret,
+                secretPinned: true,
+                stored: entry.secret ? false : entry.stored,
+              })}
+            >
+              <span aria-hidden="true" className="settings-mcp-local__secret-box" />
+              Secret
+            </button>
+            <button
+              aria-label={`Remove ${entry.name || `header ${index + 1}`}`}
+              className="button button--ghost settings-mcp-local__remove"
               disabled={disabled}
               type="button"
-              onClick={() => changeHeaders([
-                ...draft.headers,
-                { key: nextHeaderKey(), name: "", value: "", secret: false, stored: false },
-              ])}
+              onClick={() => changeHeaders(draft.headers.filter((item) => item.key !== entry.key))}
             >
-              Add header
+              ×
             </button>
+
+            {isNameError ? (
+              <span
+                className="settings-mcp-local__flag settings-mcp-local__flag--err"
+                id={statusId}
+                role="alert"
+              >
+                <span>{inspection.message}</span>
+              </span>
+            ) : isPlaceholder ? (
+              <span
+                className="settings-mcp-local__flag"
+                id={statusId}
+                role="status"
+              >
+                <span>
+                  This is the example from the docs. Paste your real token
+                  {inspection.hasBearerPrefix ? (
+                    <>: <code>Bearer</code> then the key</>
+                  ) : null}.
+                </span>
+              </span>
+            ) : secretView ? (
+              <SecretStatusLine id={statusId} view={secretView} />
+            ) : inspection?.kind === "env_ref" ? (
+              <span
+                className={`settings-mcp-local__ref${inspection.defaultValue !== undefined ? " is-default" : ""}`}
+                id={statusId}
+              >
+                <span>
+                  Reads <code>{inspection.varName}</code> from PwrAgent&rsquo;s environment
+                  {inspection.defaultValue !== undefined ? (
+                    <> &middot; fallback <code>{inspection.defaultValue}</code></>
+                  ) : null}
+                </span>
+              </span>
+            ) : null}
           </div>
+        );
+      })}
+      <button
+        className="button button--secondary settings-mcp-local__add"
+        disabled={disabled}
+        type="button"
+        onClick={() => changeHeaders([
+          ...draft.headers,
+          { key: nextHeaderKey(), name: "", value: "", secret: false, stored: false },
+        ])}
+      >
+        Add header
+      </button>
+    </div>
+  );
+
+  return (
+    <>
+      {props.headersDisclosure ? (
+        <div className={`settings-mcp-oauth${props.headersDisclosure.expanded ? "" : " is-collapsed"}`}>
+          <button
+            aria-controls={`${id}-headers-panel`}
+            aria-expanded={props.headersDisclosure.expanded}
+            className="settings-mcp-disclosure"
+            disabled={disabled}
+            id={`${id}-headers`}
+            type="button"
+            onClick={props.headersDisclosure.onToggle}
+          >
+            <span aria-hidden="true" className="settings-mcp-disclosure__chevron" />
+            <span>HTTP headers</span>
+            <span className="settings-mcp-disclosure__meta">{describeRemoteHeaderCount(draft.headers)}</span>
+          </button>
+          {props.headersDisclosure.expanded ? (
+            <div className="settings-mcp-local" id={`${id}-headers-panel`}>
+              {headersGroup}
+            </div>
+          ) : null}
         </div>
-        <p className="settings-mcp-local__where settings-mcp-local__where--gateway">
-          <span className="settings-mcp-local__where-key">Held by</span>
-          <span>
-            <strong>PwrAgent&rsquo;s gateway</strong>. Agents reach this server through PwrAgent and never see
-            these headers. Secret values stay in the keychain, not in <code>config.toml</code>; values like{" "}
-            <code>{"${NAME}"}</code> read PwrAgent&rsquo;s own environment when it connects.
-          </span>
-        </p>
-      </div>
+      ) : null}
+      {props.headersDisclosure ? null : (
+        <div className="settings-mcp-local">
+          <div className="settings-mcp-local__field">
+            <span className="settings-mcp-local__label" id={`${id}-headers`}>
+              HTTP headers
+              <small>Sent with every request to this server</small>
+            </span>
+            {headersGroup}
+          </div>
+          <p className="settings-mcp-local__where settings-mcp-local__where--gateway">
+            <span className="settings-mcp-local__where-key">Held by</span>
+            <span>
+              <strong>PwrAgent&rsquo;s gateway</strong>. Agents reach this server through PwrAgent and never see
+              these headers. Secret values stay in the keychain, not in <code>config.toml</code>; values like{" "}
+              <code>{"${NAME}"}</code> read PwrAgent&rsquo;s own environment when it connects.
+            </span>
+          </p>
+        </div>
+      )}
 
       {props.showOAuthClient !== false ? (
         <div

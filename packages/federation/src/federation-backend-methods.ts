@@ -6,6 +6,11 @@ import type { FederationCapability } from "@pwragent/shared/contracts/federation
 // methods, never assign a different capability.
 export const FEDERATION_BACKEND_METHODS = {
   getNavigationQueryPage: "backend.getNavigationQueryPage",
+  listRemoteProjectRoots: "backend.listRemoteProjectRoots",
+  browseRemoteProjectFolders: "backend.browseRemoteProjectFolders",
+  registerRemoteProjectFolder: "backend.registerRemoteProjectFolder",
+  cloneRemoteProjectRepository: "backend.cloneRemoteProjectRepository",
+  cancelRemoteProjectClone: "backend.cancelRemoteProjectClone",
   removeNavigationDirectory: "backend.removeNavigationDirectory",
   archiveNavigationDirectory: "backend.archiveNavigationDirectory",
   markNavigationDirectorySeen: "backend.markNavigationDirectorySeen",
@@ -189,6 +194,18 @@ export const FEDERATION_BACKEND_METHODS = {
   setCelestialIcon: "backend.setCelestialIcon",
   setFederationShortName: "backend.setFederationShortName",
   starMapIntake: "backend.starMapIntake",
+  // Owners advertising `factory_federation_v1`: Federated Factory reads & step execution.
+  readFactoryPeerLocalItems: "backend.readFactoryPeerLocalItems",
+  readFactoryPeerPrStates: "backend.readFactoryPeerPrStates",
+  advanceFactoryLocalStep: "backend.advanceFactoryLocalStep",
+  openFactoryLocalPullRequest: "backend.openFactoryLocalPullRequest",
+  controlFactoryThreadContinuation: "backend.controlFactoryThreadContinuation",
+  // Owners advertising `factory_federation_v2`: remote-only repo discovery,
+  // cross-machine Semi-auto policy control, and singleton Refinery fencing.
+  listFactoryPeerProjects: "backend.listFactoryPeerProjects",
+  readFactoryPeerPolicies: "backend.readFactoryPeerPolicies",
+  setFactoryPeerAutopilotMode: "backend.setFactoryPeerAutopilotMode",
+  syncFactoryRefineryAssignment: "backend.syncFactoryRefineryAssignment",
 } as const;
 
 export type FederationBackendMethod =
@@ -199,6 +216,11 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   FederationCapability
 > = {
   [FEDERATION_BACKEND_METHODS.getNavigationQueryPage]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.listRemoteProjectRoots]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone]: "remote_project_management_v1",
   [FEDERATION_BACKEND_METHODS.removeNavigationDirectory]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.archiveNavigationDirectory]: "turn_control",
   [FEDERATION_BACKEND_METHODS.markNavigationDirectorySeen]: "thread_navigation",
@@ -410,12 +432,30 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   // Intake creates a thread and starts its first turn on the owning
   // instance — the same trust the materialize-launchpad path carries.
   [FEDERATION_BACKEND_METHODS.starMapIntake]: "environment_actions",
+  // Federated Factory projections are read-only summaries scoped by canonical repository key.
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]: "thread_navigation",
+  // Advancing a pre-PR step, opening a PR, or dispatching post-merge continuation runs turns and Git/GitHub actions on the owner.
+  [FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation]: "turn_control",
+  // Peer repo discovery and Autopilot/Refinery policy inspection are read-only navigation metadata.
+  [FEDERATION_BACKEND_METHODS.listFactoryPeerProjects]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies]: "thread_navigation",
+  // Toggling a peer's Semi-auto mode or syncing a Refinery host assignment authorizes automated turns/merges.
+  [FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment]: "turn_control",
 };
 
 // Explicit deny decisions are exhaustive over the owner contract. Adding a new
 // owner method requires a security decision here, even though unknowns fail closed.
 export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.getNavigationQueryPage]: "deny",
+  [FEDERATION_BACKEND_METHODS.listRemoteProjectRoots]: "deny",
+  [FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders]: "deny",
+  [FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder]: "deny",
+  [FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository]: "deny",
+  [FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone]: "deny",
   [FEDERATION_BACKEND_METHODS.removeNavigationDirectory]: "deny",
   [FEDERATION_BACKEND_METHODS.archiveNavigationDirectory]: "deny",
   [FEDERATION_BACKEND_METHODS.markNavigationDirectorySeen]: "deny",
@@ -584,6 +624,15 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.setCelestialIcon]: "deny",
   [FEDERATION_BACKEND_METHODS.setFederationShortName]: "deny",
   [FEDERATION_BACKEND_METHODS.starMapIntake]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]: "deny",
+  [FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]: "deny",
+  [FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]: "deny",
+  [FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation]: "deny",
+  [FEDERATION_BACKEND_METHODS.listFactoryPeerProjects]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies]: "deny",
+  [FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode]: "deny",
+  [FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment]: "deny",
 } satisfies Record<(typeof FEDERATION_BACKEND_METHODS)[keyof typeof FEDERATION_BACKEND_METHODS], "deny" | "allow">;
 
 export const FEDERATION_PEER_ROLE_METHOD = "federation.peerRole.v1";
@@ -601,6 +650,15 @@ export const FEDERATION_PEER_ROLE_CHANGED_METHOD = "federation.peerRole.changed.
  * The reply is the role the peer now assigns.
  */
 export const FEDERATION_MEMBER_ROLE_DECLARE_METHOD = "federation.memberRole.declare.v1";
+/**
+ * A gateway asks a directly connected peer to verify reachability of the
+ * gateway's own configured route URLs using an armed `X-PwrAgent-Security-Probe`
+ * challenge. The peer strictly constrains target origins to its known gateway
+ * endpoints (never loopback or arbitrary hosts) and returns only the status and
+ * echoed `X-PwrAgent-Probe-Proof` header so the gateway can verify off-host
+ * reachability cryptographically.
+ */
+export const FEDERATION_PROBE_ROUTE_METHOD = "federation.probeRoute.v1";
 
 // Replies and subscription events are envelopes, not new owner requests.
 export function containedFederationMethodAllowed(method: string): boolean {

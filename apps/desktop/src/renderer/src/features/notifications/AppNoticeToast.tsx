@@ -381,7 +381,7 @@ export function AppNoticeToast(props: {
   const dismissNotice = props.notice.onDismiss ?? props.onDismiss;
 
   return (
-    <aside
+    <div
       ref={setCardRef}
       className="app-notice-toast"
       data-navigable={navigation ? "true" : undefined}
@@ -650,6 +650,6 @@ export function AppNoticeToast(props: {
             : { animationDuration: `${autoDismissMs}ms` }}
         />
       ) : null}
-    </aside>
+    </div>
   );
 }

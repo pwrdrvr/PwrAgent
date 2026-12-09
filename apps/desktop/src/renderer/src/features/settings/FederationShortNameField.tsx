@@ -21,8 +21,10 @@ export function FederationShortNameField(props: {
   shortLabel?: string;
   source?: "auto" | "override";
   desktopApi?: Pick<DesktopApi, "setFederationShortName">;
+  /** A rename or reset is about to be sent. */
+  onStart?: () => void;
   onChanged: () => void;
-  onError: (message: string) => void;
+  onError: (cause: unknown) => void;
 }) {
   const [draft, setDraft] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -41,12 +43,13 @@ export function FederationShortNameField(props: {
   const apply = (shortLabel: string | null) => {
     if (!setter) return;
     setSaving(true);
+    props.onStart?.();
     setter({ instanceId: props.instanceId, shortLabel })
       .then(() => {
         setDraft(undefined);
         props.onChanged();
       })
-      .catch((err: unknown) => props.onError(err instanceof Error ? err.message : String(err)))
+      .catch((err: unknown) => props.onError(err))
       .finally(() => setSaving(false));
   };
 

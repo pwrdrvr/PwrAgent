@@ -1,0 +1,162 @@
+/* Settings → Plugins & MCPs → MCP Gateway status strip. State first, one
+   sentence, the switch pinned to the right edge. */
+.mcp-gateway-status {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px 16px;
+  margin: 14px 18px 4px;
+  transition: box-shadow 600ms ease;
+  padding: 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+/* A search result for the gateway switch outlines the strip, as a revealed
+   settings field is outlined (app.css). */
+.mcp-gateway-status[data-search-revealed] {
+  box-shadow: 0 0 0 1px var(--accent-border), 0 0 0 3px var(--accent-soft);
+}
+
+.mcp-gateway-status--off {
+  border-color: color-mix(in srgb, var(--status-warning) 50%, transparent);
+  background: color-mix(in srgb, var(--status-warning) 7%, var(--bg-panel-elevated));
+}
+
+.mcp-gateway-status__mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--accent-border-soft);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mcp-gateway-status__mark svg {
+  width: 20px;
+  height: 20px;
+}
+
+.mcp-gateway-status--off .mcp-gateway-status__mark {
+  border-color: color-mix(in srgb, var(--status-warning) 40%, transparent);
+  background: color-mix(in srgb, var(--status-warning) 14%, transparent);
+  color: var(--status-warning-text);
+}
+
+.mcp-gateway-status__pip {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--status-ok);
+  box-shadow: 0 0 0 2px var(--bg-panel-elevated);
+}
+
+/* A one-shot "it's live" ping when the strip mounts or the gateway comes on.
+   It never loops: an infinite animation wakes the compositor every frame. */
+.mcp-gateway-status__pip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--status-ok);
+  border-radius: 50%;
+  opacity: 0;
+  animation: mcp-gateway-status-ping 1.4s ease-out 0.3s 2;
+}
+
+.mcp-gateway-status--off .mcp-gateway-status__pip {
+  background: var(--text-muted);
+}
+
+.mcp-gateway-status--off .mcp-gateway-status__pip::after {
+  display: none;
+}
+
+@keyframes mcp-gateway-status-ping {
+  from {
+    opacity: 0.8;
+    transform: scale(1);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(2.6);
+  }
+}
+
+.mcp-gateway-status__text {
+  min-width: 0;
+}
+
+.mcp-gateway-status__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.mcp-gateway-status__line {
+  margin: 4px 0 0;
+  max-width: 72ch;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.mcp-gateway-status > .settings-switch {
+  justify-self: end;
+  align-self: center;
+}
+
+/* Off: the switch is the remedy, so its track draws the eye once. The track,
+   not the button: the bare switch's round track is the visible control. */
+.mcp-gateway-status--off .settings-switch__track {
+  animation: mcp-gateway-status-glow 1.6s ease-out 0.4s 1;
+}
+
+@keyframes mcp-gateway-status-glow {
+  0% {
+    box-shadow: 0 0 0 0 var(--accent-shadow);
+  }
+
+  60% {
+    box-shadow: 0 0 0 8px transparent;
+  }
+
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mcp-gateway-status {
+    transition: none;
+  }
+
+  .mcp-gateway-status__pip::after,
+  .mcp-gateway-status--off .settings-switch__track {
+    animation: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .mcp-gateway-status {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .mcp-gateway-status > .settings-switch {
+    grid-column: 2;
+    justify-self: start;
+  }
+}

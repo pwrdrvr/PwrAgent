@@ -165,8 +165,8 @@ export interface OutpostCodexSandboxOptions {
    * workspace root. The rewriter refuses a working directory inside one.
    */
   readOnlyRoots?: readonly string[];
-  /** PWRAGENT_OUTPOST_AGENT_NETWORK: network for commands in both profiles. */
-  network?: boolean;
+  /** Network for agent commands, keyed by the permission profile's sandbox mode. */
+  networkBySandbox?: Readonly<Record<OutpostSandboxMode, boolean>>;
   /** The operator allowed Full Access, which reaches Codex as a legacy sandbox. */
   allowFullAccess?: boolean;
 }
@@ -203,7 +203,7 @@ export function buildOutpostCodexPermissionOverrides(
   return [
     ...(Object.entries(OUTPOST_PERMISSION_PROFILE_IDS) as Array<[OutpostSandboxMode, string]>).flatMap(([mode, id]) => [
       `permissions.${id}.filesystem=${filesystem(mode)}`,
-      `permissions.${id}.network.enabled=${options.network === true}`,
+      `permissions.${id}.network.enabled=${options.networkBySandbox?.[mode] === true}`,
     ]),
     `default_permissions=${JSON.stringify(OUTPOST_PERMISSION_PROFILE_IDS["read-only"])}`,
   ];
