@@ -6,7 +6,9 @@ import { SqliteFactoryWorktreePoolStore } from "@pwragent/sqlite-storage/factory
 import { runGitCommand } from "../app-server/git-executable";
 import { createFactoryWorktreePool } from "../factory/factory-worktree-pool";
 import { factoryPoolPathLookup } from "../factory/factory-worktree-pool-owner";
-import { factoryPoolBranchName, readFactoryPoolRepository } from "../factory/factory-worktree-pool-git";
+import {
+  createFactoryPoolCheckout, factoryPoolBranchName, factoryPoolRootIdentity, readFactoryPoolRepository,
+} from "../factory/factory-worktree-pool-git";
 import { StateDb } from "../state/state-db";
 
 it("keeps the standard pool branch name for valid issue slugs", () => {
@@ -56,8 +58,33 @@ async function makeFixture() {
     const releaseCheckout = vi.fn(async (_slot, recycle: (assertExclusive: () => void, verify: () => Promise<void>) => Promise<void>) => {
       await recycle(() => {}, verifySnapshot);
     });
+    const allocatePath = async () => {
+      await beforeAllocation();
+      const dir = path.join(worktreeRoot, `slot-${++allocation}`);
+      await mkdir(dir, { recursive: true });
+      return path.join(dir, "repo");
+    };
+    const readStore = () => new SqliteFactoryWorktreePoolStore(db);
+    // Set up the Git registration and durable state without dispatching or
+    // recycling a different issue first.
+    const seedCheckout = async (issueId: string, threadId?: string) => {
+      const checkout = await allocatePath();
+      const rootIdentity = await factoryPoolRootIdentity(checkout);
+      const checkoutIdentity = await createFactoryPoolCheckout(repository, checkout, "HEAD", () => {});
+      const branch = `factory/${issueId}`;
+      const store = readStore();
+      const claimed = store.claim({ projectKey, path: checkout, capacity, issueId, branch, rootIdentity })!;
+      const registered = store.change(claimed, { state: "leased", checkoutIdentity, threadId })!;
+      if (threadId) {
+        await runGitCommand(checkout, ["checkout", "-b", branch]);
+      } else {
+        const resetting = store.change(registered, { state: "resetting" })!;
+        expect(store.change(resetting, { state: "idle" })?.state).toBe("idle");
+      }
+      return checkout;
+    };
     const makePool = () => createFactoryWorktreePool({
-      store: new SqliteFactoryWorktreePoolStore(db),
+      store: readStore(),
       assertAuthority: () => {
         if (!hasAuthority) throw new Error("Inactive owner lease");
       },
@@ -66,12 +93,7 @@ async function makeFixture() {
       prepareReusedCheckout,
       readCapacity: () => capacity,
       readPolicy: async () => ({ cwd: repository, capacity }),
-      allocatePath: async () => {
-        await beforeAllocation();
-        const dir = path.join(worktreeRoot, `slot-${++allocation}`);
-        await mkdir(dir, { recursive: true });
-        return path.join(dir, "repo");
-      },
+      allocatePath,
       shouldRecover: async () => true,
       releaseCheckout,
       reportQuarantine,
@@ -85,7 +107,7 @@ async function makeFixture() {
       setCapacity: (value: number) => { capacity = value; },
       moveRoot: () => { worktreeRoot = path.join(path.dirname(repository), "new-root"); },
       setAuthority: (held: boolean) => { hasAuthority = held; },
-      readStore: () => new SqliteFactoryWorktreePoolStore(db),
+      readStore, seedCheckout,
       restart: () => { db.close(); db = StateDb.open(database); },
     };
   } catch (error) {
@@ -97,10 +119,7 @@ async function makeFixture() {
 it("reconciles a terminal lease after restart, keeping only Git-ignored files", async () => {
   const fixture = await makeFixture();
   try {
-    const first = await fixture.claim(fixture.makePool(), "one");
-    expect(first).toBeDefined();
-    first!.bind("thread-one");
-    const checkout = first!.workspace.cwd!;
+    const checkout = await fixture.seedCheckout("one", "thread-one");
     const tracked = path.join(checkout, "tracked.txt");
     const baseBytes = await readFile(tracked);
     await mkdir(path.join(checkout, "target"));
@@ -131,16 +150,14 @@ it("skips a contaminated idle worktree and provisions a separate checkout", asyn
   const fixture = await makeFixture();
   try {
     const pool = fixture.makePool();
-    const first = await fixture.claim(pool, "one");
-    const checkout = first!.workspace.cwd!;
+    const checkout = await fixture.seedCheckout("one");
     // Model an external write after the owner verified and parked this path.
-    await runGitCommand(checkout, ["checkout", "--detach", "HEAD"]);
-    const store = fixture.readStore();
-    store.change(store.change(store.read(checkout)!, { state: "resetting" })!, { state: "idle" });
-    await writeFile(path.join(checkout, "stray.txt"), "external change");
+    const stray = path.join(checkout, "stray.txt");
+    await writeFile(stray, "external change");
 
     expect(await fixture.claim(pool, "two")).toBeUndefined();
     expect(pool.summary(fixture.projectKey).slots[0]?.state).toBe("dirty_quarantined");
+    expect(await readFile(stray, "utf8")).toBe("external change");
     const replacement = await fixture.claim(pool, "two");
     expect(replacement?.workspace.cwd).toBeDefined();
     expect(replacement?.workspace.cwd).not.toBe(checkout);
@@ -299,9 +316,7 @@ it("retires an obsolete idle checkout before claiming in the new root at capacit
   const fixture = await makeFixture();
   try {
     const pool = fixture.makePool();
-    const first = (await fixture.claim(pool, "old"))!;
-    first.bind("thread-old");
-    await pool.finishThread(fixture.projectKey, "thread-old");
+    const parked = await fixture.seedCheckout("old");
     fixture.moveRoot();
     fixture.discardUnownedCheckout.mockImplementationOnce(async (slot, assertCurrent, verifyCheckout) => {
       await verifyCheckout();
@@ -310,7 +325,8 @@ it("retires an obsolete idle checkout before claiming in the new root at capacit
     });
     const replacement = await fixture.claim(pool, "new");
     expect(replacement?.workspace.cwd).toBeDefined();
-    expect(replacement?.workspace.cwd).not.toBe(first.workspace.cwd);
+    expect(replacement?.workspace.cwd).not.toBe(parked);
+    await expect(readFile(path.join(parked, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(fixture.readStore().list(fixture.projectKey)).toMatchObject([{ path: replacement?.workspace.cwd, state: "leased" }]);
   } finally {
     await fixture.close();
@@ -321,8 +337,7 @@ it("finishes draining a checkout when the pool is disabled during archival", asy
   const fixture = await makeFixture();
   try {
     const pool = fixture.makePool();
-    const claim = (await fixture.claim(pool, "one"))!;
-    claim.bind("thread-one");
+    await fixture.seedCheckout("one", "thread-one");
     fixture.releaseCheckout.mockImplementationOnce(async (_slot, recycle) => {
       fixture.setCapacity(0);
       await pool.trim(fixture.projectKey, 0);
