@@ -133,6 +133,42 @@ it("leaves a lone cleanup to its archive's Undo card only while that card names 
   expect(result.current.archiveCleanupProgressNotice?.id).toBe("archive-cleanup:growing");
 });
 
+// Caught: the owner reports a lone cleanup as soon as it queues the job, but
+// the Undo card is offered only once the archive and its refresh return. In
+// between, the progress card showed and then vanished when the Undo card
+// came. A thread this window is still archiving counts as named by its card.
+it("holds a lone cleanup's card while its archive has yet to offer the Undo card", async () => {
+  const f = await mount();
+  const { result } = f.hook;
+  let release: (() => void) | undefined;
+  vi.mocked(f.api.archiveThread!).mockImplementationOnce(async ({ backend, threadId }) => {
+    await new Promise<void>((resolve) => { release = resolve; });
+    return { backend, threadId, archivedAt: 1, cleanup: [], cleanupPending: true };
+  });
+  let archiving: Promise<unknown> | undefined;
+  await act(async () => {
+    archiving = result.current.archiveThread(result.current.threads.find((thread) => thread.id === "b")!);
+  });
+  await waitFor(() => expect(release).toBeDefined());
+  const job = { backend: "codex" as const, threadId: "b", worktreePath: "/contrived/worktrees/b/PwrAgnt" };
+  act(() => f.emit(progressEvent({ batchId: "in-flight", queued: 1, completed: 0, total: 1, active: [] })));
+  expect(result.current.archiveCleanupProgressNotice).toBeUndefined();
+  act(() => f.emit(progressEvent({ batchId: "in-flight", queued: 0, completed: 0, total: 1, active: [job] })));
+  expect(result.current.archiveCleanupProgressNotice).toBeUndefined();
+  // Another thread's lone cleanup is not this archive's.
+  act(() => f.emit(progressEvent({ batchId: "other", queued: 0, completed: 0, total: 1,
+    active: [{ ...job, threadId: "a", worktreePath: "/contrived/worktrees/a/PwrAgnt" }] })));
+  expect(result.current.archiveCleanupProgressNotice?.id).toBe("archive-cleanup:other");
+  act(() => f.emit(progressEvent({ batchId: "in-flight", queued: 0, completed: 0, total: 1, active: [job] })));
+  // The archive returns; this hook offers no Undo card, so the cleanup that
+  // is still running gets its progress card.
+  await act(async () => {
+    release!();
+    await archiving;
+  });
+  expect(result.current.archiveCleanupProgressNotice?.id).toBe("archive-cleanup:in-flight");
+});
+
 type Command =
   | { kind: "progress"; batch: 0 | 1; active: string[]; queued: number }
   | { kind: "drain"; batch: 0 | 1 }

@@ -4081,19 +4081,34 @@ export function useThreadNavigation(
     setArchiveUndoShownKeysState((current) =>
       current.size === new Set(keys).size && keys.every((key) => current.has(key)) ? current : new Set(keys));
   }, []);
+  // Threads this window is archiving whose archive has not returned yet. The
+  // owner reports cleanup progress as soon as it queues the job, but the
+  // caller offers the Undo card only after the archive (and its refresh)
+  // returns; until then the coming card stands for the cleanup.
+  const [archivesAwaitingUndo, setArchivesAwaitingUndo] = useState<ReadonlySet<string>>(() => new Set());
   // One choice for the session: a later batch opens the way the last was left.
   const [archiveCleanupProgressMinimized, setArchiveCleanupProgressMinimized] = useState(false);
   const toggleArchiveCleanupProgressMinimized = useCallback(() => {
     setArchiveCleanupProgressMinimized((minimized) => !minimized);
   }, []);
-  const archiveCleanupProgressNotice = useMemo(() => archiveCleanupProgress
-    && !archiveCleanupCoveredByUndo(archiveCleanupProgress.progress, archiveCleanupProgress.ownerKeys, archiveUndoShownKeys)
-    ? formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
+  const archiveCleanupProgressNotice = useMemo(() => {
+    if (!archiveCleanupProgress) return undefined;
+    const undoKeys = archivesAwaitingUndo.size
+      ? new Set([...archiveUndoShownKeys, ...archivesAwaitingUndo])
+      : archiveUndoShownKeys;
+    if (archiveCleanupCoveredByUndo(archiveCleanupProgress.progress, archiveCleanupProgress.ownerKeys, undoKeys)) return undefined;
+    return formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
       slots: archiveCleanupProgress.slots,
       minimized: archiveCleanupProgressMinimized,
       onToggleMinimized: toggleArchiveCleanupProgressMinimized,
-    })
-    : undefined, [archiveCleanupProgress, archiveCleanupProgressMinimized, archiveUndoShownKeys, toggleArchiveCleanupProgressMinimized]);
+    });
+  }, [
+    archiveCleanupProgress,
+    archiveCleanupProgressMinimized,
+    archiveUndoShownKeys,
+    archivesAwaitingUndo,
+    toggleArchiveCleanupProgressMinimized,
+  ]);
   const [archiveCleanupSummaryNotice, setArchiveCleanupSummaryNotice] = useState<AppNoticeToastNotice>();
   const [backgroundCleanupReport] = useState(() => new BackgroundArchiveCleanupReport());
   const backgroundCleanupReportTimer = useRef<number | undefined>(undefined);
@@ -10312,6 +10327,7 @@ export function useThreadNavigation(
       const refreshOptions = { owners: [...refreshOwners.values()] };
       let archiveTarget: NavigationArchiveMember | undefined;
       const failures: Array<{ target: NavigationArchiveMember; error: unknown }> = [];
+      const awaitingUndoKeys: string[] = [];
       try {
         const archiveMember = async (target: NavigationArchiveMember): Promise<void> => {
           const federationTarget = target.federationTarget ?? target.federation?.ref.target
@@ -10319,6 +10335,8 @@ export function useThreadNavigation(
           const cleanupContextKey = federationTarget?.scope === "remote"
             ? federatedThreadIdentityKey({ backend: target.source, threadId: target.id, target: federationTarget })
             : buildThreadIdentityKey(target.source, target.id);
+          awaitingUndoKeys.push(cleanupContextKey);
+          setArchivesAwaitingUndo((current) => new Set(current).add(cleanupContextKey));
           const context = threadActionErrorContext(target, federationTarget);
           archiveCleanupContexts.current.set(cleanupContextKey, context);
           if (reporter) {
@@ -10449,6 +10467,15 @@ export function useThreadNavigation(
             ...(archiveTarget ? threadActionErrorContext(archiveTarget, archiveTarget.federationTarget ?? archiveTarget.federation?.ref.target ?? readRendererFederationTarget()) : {}) });
         }
         await refreshAfterArchive(archivedKeys.has(threadKey) ? undefined : threadKey, undefined, !archivedKeys.has(threadKey), refreshOptions);
+      } finally {
+        // The caller offers the Undo card right after this returns.
+        if (awaitingUndoKeys.length) {
+          setArchivesAwaitingUndo((current) => {
+            const next = new Set(current);
+            for (const key of awaitingUndoKeys) next.delete(key);
+            return next;
+          });
+        }
       }
       return archived;
     },

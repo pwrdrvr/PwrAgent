@@ -88,19 +88,20 @@ export function archiveCleanupSlotRows(
 /**
  * Whether the archive's own Undo card already stands for this cleanup, so
  * the progress card would repeat it. Only a lone cleanup qualifies: its one
- * running job belongs to a thread the shown Undo card announces, or, while
- * any such card shows, the job is still waiting unnamed (the owner's queue
- * also paces audits and repair). Once that card leaves, the progress card
- * shows for a cleanup still running.
+ * running job belongs to a thread in `undoKeys` (those the shown Undo card
+ * announces, or whose archive is about to offer one), or, while any such
+ * thread exists, the job is still waiting unnamed (the owner's queue also
+ * paces audits and repair). Once that card leaves, the progress card shows
+ * for a cleanup still running.
  */
 export function archiveCleanupCoveredByUndo(
   progress: Pick<ArchiveCleanupProgress, "total">,
   ownerKeys: readonly string[],
-  shownUndoKeys: ReadonlySet<string>,
+  undoKeys: ReadonlySet<string>,
 ): boolean {
-  if (progress.total !== 1 || shownUndoKeys.size === 0) return false;
+  if (progress.total !== 1 || undoKeys.size === 0) return false;
   const [onlyKey] = ownerKeys;
-  return onlyKey === undefined || shownUndoKeys.has(onlyKey);
+  return onlyKey === undefined || undoKeys.has(onlyKey);
 }
 
 export function formatArchiveCleanupProgress(
