@@ -515,6 +515,9 @@ jobs:
       - name: Install Chromium headless shell
         run: pnpm --filter @pwragent/desktop exec playwright install --with-deps --only-shell chromium
 
+      - name: Check renderer layout startup with port 5591 occupied
+        run: node --test apps/desktop/renderer-layout/web-server-collision.test.mjs
+
       - name: Check renderer layout
         run: pnpm --filter @pwragent/desktop test:renderer-layout
 
