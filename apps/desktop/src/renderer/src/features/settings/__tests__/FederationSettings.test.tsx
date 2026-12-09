@@ -704,10 +704,17 @@ describe("FederationSettings", () => {
       "Choose Browse remote threads to open a separate window for a connected instance. Threads, prompts, approvals, environments, and files stay on that machine.",
     )).toBeInTheDocument();
     expect(screen.getByText(/Current session 1m 5s/)).toBeInTheDocument();
-    expect(screen.getByText(
-      /Available: open a remote workspace · browse and create threads/,
-    )).toBeInTheDocument();
-    expect(screen.getByText(/schedule and manage messages/)).toBeInTheDocument();
+    // The remote actions sit behind a closed disclosure after the peer's
+    // actions.
+    const capabilities = screen.getByRole("button", {
+      name: "Capabilities 5 remote actions",
+    });
+    expect(capabilities).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(capabilities);
+    const actions = screen.getByRole("list", { name: "Capabilities of Mac Mini" });
+    expect(within(actions).getByText("Open a remote workspace")).toBeInTheDocument();
+    expect(within(actions).getByText("Browse and create threads")).toBeInTheDocument();
+    expect(within(actions).getByText("Schedule and manage messages")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", {
       name: "Browse remote threads",
