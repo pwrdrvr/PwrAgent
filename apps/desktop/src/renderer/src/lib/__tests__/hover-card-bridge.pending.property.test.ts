@@ -97,11 +97,15 @@ function replay(ops: Op[]): void {
   let waiting: number | undefined;
   for (const [step, op] of ops.entries()) {
     switch (op.kind) {
-      case "show":
+      case "show": {
+        // Only a change of visible card completes or cancels the pending
+        // delay. A repeated notification or a show refused by a pin leaves it.
+        const changesVisibleCard = !visible.has(op.card) && pinned.size === 0;
         visible.add(op.card);
         bridge.shown(cards[op.card]!);
-        if (waiting !== op.card) waiting = undefined;
+        if (changesVisibleCard) waiting = undefined;
         break;
+      }
       case "selfHide":
         visible.delete(op.card);
         pinned.delete(op.card);
@@ -180,6 +184,36 @@ describe("HoverCardBridge pending and heading", () => {
     replay([
       { kind: "show", card: 0 },
       { kind: "delaying", card: 0 },
+      { kind: "dismissPending" },
+    ]);
+  });
+
+  // v1.6.15 macOS lane 3, seed 631030489, path "127:13:2:6:9:8".
+  it("consumes the pending delay when that card first shows", () => {
+    replay([
+      { kind: "delaying", card: 0 },
+      { kind: "show", card: 0 },
+      { kind: "selfHide", card: 0 },
+      { kind: "dismissPending" },
+    ]);
+  });
+
+  // v1.6.15 macOS lane 3 retry, seed -456456274, path "175:2:6:14".
+  it("preserves the pending delay when the visible card reports shown again", () => {
+    replay([
+      { kind: "show", card: 2 },
+      { kind: "delaying", card: 0 },
+      { kind: "show", card: 2 },
+      { kind: "dismissPending" },
+    ]);
+  });
+
+  it("preserves the pending delay when the pinned card refuses a different card", () => {
+    replay([
+      { kind: "show", card: 2 },
+      { kind: "pin", card: 2, pinned: true },
+      { kind: "delaying", card: 0 },
+      { kind: "show", card: 1 },
       { kind: "dismissPending" },
     ]);
   });
