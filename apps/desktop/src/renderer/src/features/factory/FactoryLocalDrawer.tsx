@@ -209,7 +209,7 @@ export function FactoryLocalDrawer(props: {
         : `Local thread ${item.title}`}
       data-testid="factory-local-drawer"
     >
-      <header className="factory-drawer__header factory-local-drawer__header">
+      <header className="factory-drawer-v3__head factory-local-drawer__header">
         <div className="factory-local-drawer__title-row">
           <span className="factory-branch-chip factory-mono" title={branchLabel}>
             <BranchIcon size={12} />
@@ -226,7 +226,7 @@ export function FactoryLocalDrawer(props: {
             </button>
           ) : null}
         </div>
-        <h2 ref={titleRef} className="factory-drawer__title" tabIndex={-1}>
+        <h2 ref={titleRef} className="factory-drawer-v3__title" tabIndex={-1}>
           {item.title}
         </h2>
         <div className="factory-local-drawer__meta">
@@ -258,7 +258,7 @@ export function FactoryLocalDrawer(props: {
         ) : null}
       </header>
 
-      <div className="factory-drawer__body">
+      <div className="factory-drawer-v3__scroll">
         {error ? <p className="factory-banner" role="alert">{error}</p> : null}
 
         {continuation && onControlContinuation ? (

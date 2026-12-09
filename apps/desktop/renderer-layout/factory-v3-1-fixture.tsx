@@ -9,15 +9,20 @@ import type {
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { FactoryLocalItem, FactoryPlannedStep } from "@pwragent/shared/factory-workflow";
 import { NAVIGATION_QUERY_PROTOCOL_VERSION } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
 import {
   checkFocusRingContainment,
+  checkInlineIconGap,
   checkInteractiveHitTests,
   checkLayoutBoxPreserved,
   checkNoHorizontalOverflow,
+  checkPaneContentInsets,
   checkPopoverViewportBounds,
+  checkStackedSectionGaps,
+  describeElement,
   rectSnapshot,
   type InvariantViolation,
   type RectSnapshot,
@@ -34,6 +39,7 @@ const HEAD_OID = (n: number) => `${n}`.padStart(40, "c");
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const errorBanner = params.get("errorBanner") === "1";
+const withLocalItem = params.get("local") === "1";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 window.localStorage.clear();
@@ -433,6 +439,63 @@ const fixtureBackends = [
   },
 ] as unknown as BackendSummary[];
 
+const localCommitStep: FactoryPlannedStep = {
+  step: { id: "step-commit", kind: "commit", label: "Commit", gate: "auto" },
+  phase: "pre_pr",
+  status: "done",
+  subLabel: "↑3",
+};
+const localOpenPrStep: FactoryPlannedStep = {
+  step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask" },
+  phase: "pre_pr",
+  status: "current",
+  subLabel: "Ready",
+};
+
+// A detached pre-PR thread on this Mac: the Factory window shows it in the
+// Queue's Needs-you lane and, when selected, in FactoryLocalDrawer.
+const localItems: FactoryLocalItem[] = [
+  {
+    key: "thread:codex:thr-local-checksum",
+    projectKey: pwrAgnt.key,
+    projectLabel: pwrAgnt.label,
+    backend: "codex",
+    threadId: "thr-local-checksum",
+    threadRef: "pwragent://thread/codex/thr-local-checksum",
+    title: "Stream checksum validation for snapshot uploads",
+    harnessLabel: "Codex · gpt-5.5",
+    detached: true,
+    baseBranch: "main",
+    headOid: HEAD_OID(77),
+    agentRunning: false,
+    lastActivityAt: NOW - 42 * MIN,
+    git: {
+      dirtyFiles: 0,
+      dirtyAdditions: 0,
+      dirtyDeletions: 0,
+      untrackedFiles: 0,
+      unpushedCommits: 3,
+      baseAheadCommitCount: 3,
+      baseBehindCommitCount: 1,
+    },
+    review: { status: "none", open: 0, rounds: 0 },
+    workflowId: "pr-early",
+    workflowName: "PR Early",
+    prMode: "early",
+    plan: [localCommitStep, localOpenPrStep],
+    disposition: {
+      lane: "needs_you",
+      reasonRank: 1,
+      pill: "Open PR",
+      pillKind: "decision",
+      reasonLine: "Open PR · Ready",
+      auto: false,
+      nextStep: localOpenPrStep,
+    },
+    badges: [],
+  },
+];
+
 const api: Partial<DesktopApi> = {
   getNavigationLaunchpadConfig: async () => ({
     protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
@@ -460,6 +523,11 @@ const api: Partial<DesktopApi> = {
     return makeProjection(req.projectKey);
   },
   openFactoryThread: async () => undefined,
+  ...(withLocalItem
+    ? {
+      readFactoryLocalItems: async (req) => localItems.filter((item) => req.projectKeys.includes(item.projectKey)),
+    } satisfies Partial<DesktopApi>
+    : {}),
   mergeFactoryPullRequest: async (req) => ({
     ok: true as const,
     prNumber: req.prNumber,
@@ -601,7 +669,10 @@ export type FactoryFaultInjectionKind =
   | "none"
   | "viewbar-overflow"
   | "scope-popover-clips-right"
-  | "merge-method-occluded";
+  | "merge-method-occluded"
+  | "detail-pane-unpadded"
+  | "detail-pane-double-padding"
+  | "rail-mark-gap-collapsed";
 
 export interface FactoryInvariantsHandle {
   waitSettled: () => Promise<void>;
@@ -634,7 +705,27 @@ export interface FactoryInvariantsHandle {
     violations: InvariantViolation[];
   };
   checkBodyLayoutPreserved: () => InvariantViolation[];
+  checkDetailPanes: () => {
+    panes: Array<{
+      label: string;
+      checkedBoxes: number;
+      checkedPairs: number;
+      minLeftInset: number;
+      minRightInset: number;
+      minTopInset: number;
+    }>;
+    railMarks: number;
+    violations: InvariantViolation[];
+  };
 }
+
+/** Pane edges may only be touched by the bands that own the pane's padding. */
+const DETAIL_PANE_FULL_BLEED = ".factory-drawer-v3__head, .factory-drawer-v3__scroll";
+const DETAIL_PANE_MIN_INSET = 16;
+const DETAIL_PANE_MAX_INSET = 32;
+const DETAIL_PANE_MIN_TOP_INSET = 10;
+const DETAIL_SECTION_MIN_GAP = 8;
+const RAIL_ICON_MIN_GAP = 4;
 
 async function waitSettled(): Promise<void> {
   if (document.fonts) {
@@ -651,6 +742,9 @@ const FAULT_CSS: Record<Exclude<FactoryFaultInjectionKind, "none">, string> = {
   "viewbar-overflow": ".factory-viewbar { min-width: 1800px !important; }",
   "scope-popover-clips-right": ".factory-scope-menu { left: calc(100vw - 80px) !important; width: 320px !important; }",
   "merge-method-occluded": ".factory-decision-v3__row::after { content: ''; position: fixed; inset: 0; z-index: 9999; pointer-events: auto; }",
+  "detail-pane-unpadded": ".factory-drawer-v3__head, .factory-drawer-v3__scroll { padding: 0 !important; gap: 0 !important; }",
+  "detail-pane-double-padding": ".factory-drawer { padding-inline: 24px !important; }",
+  "rail-mark-gap-collapsed": ".factory-rail-row__branch-mark, .factory-rail-row__num { margin-right: 0 !important; }",
 };
 
 host.factoryInvariants = {
@@ -755,6 +849,48 @@ host.factoryInvariants = {
       { surface: "factory-window", selector: ".factory-viewbar", minWidth: 280, minHeight: 32 },
       { surface: "factory-window", selector: ".factory-v3-body", minWidth: 280, minHeight: 160 },
     ]);
+  },
+  checkDetailPanes() {
+    const violations: InvariantViolation[] = [];
+    const panes = [...document.querySelectorAll<HTMLElement>("[data-testid='factory-window'] .factory-drawer")]
+      .filter((pane) => pane.getBoundingClientRect().width > 0)
+      .map((pane) => {
+        const label = pane.getAttribute("data-testid") ?? pane.getAttribute("aria-label") ?? describeElement(pane);
+        const insets = checkPaneContentInsets(pane, {
+          surface: label,
+          minInset: DETAIL_PANE_MIN_INSET,
+          maxInset: DETAIL_PANE_MAX_INSET,
+          minTopInset: DETAIL_PANE_MIN_TOP_INSET,
+          fullBleedSelector: DETAIL_PANE_FULL_BLEED,
+        });
+        violations.push(...insets.violations);
+        let checkedPairs = 0;
+        for (const column of pane.querySelectorAll(".factory-drawer-v3__scroll")) {
+          const gaps = checkStackedSectionGaps(column, { surface: label, minGap: DETAIL_SECTION_MIN_GAP });
+          violations.push(...gaps.violations);
+          checkedPairs += gaps.checkedPairs;
+        }
+        return {
+          label,
+          checkedBoxes: insets.checkedBoxes,
+          checkedPairs,
+          minLeftInset: Number(insets.minLeftInset.toFixed(1)),
+          minRightInset: Number(insets.minRightInset.toFixed(1)),
+          minTopInset: Number(insets.minTopInset.toFixed(1)),
+        };
+      });
+    let railMarks = 0;
+    for (const row of document.querySelectorAll(".factory-rail-row")) {
+      const mark = row.querySelector(".factory-rail-row__branch-mark, .factory-rail-row__num");
+      const title = row.querySelector(".factory-rail-row__title");
+      if (!mark || !title || mark.getBoundingClientRect().width === 0) continue;
+      railMarks += 1;
+      violations.push(...checkInlineIconGap(mark, title, {
+        surface: "factory-queue-rail",
+        minGap: RAIL_ICON_MIN_GAP,
+      }).violations);
+    }
+    return { panes, railMarks, violations };
   },
 };
 
