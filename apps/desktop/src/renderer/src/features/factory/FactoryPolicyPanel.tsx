@@ -603,23 +603,26 @@ export function FactoryLocalAutopilotPanel(props: {
 
   if (libraryOpen && workflowLibrary && onSaveWorkflowLibrary) {
     return (
-      <FactoryWorkflowLibraryView
-        project={selectedProject}
-        projects={projects}
-        library={workflowLibrary}
-        skills={projectSkills}
-        configuredHarnesses={configuredHarnesses}
-        onSaveLibrary={async (next) => {
-          await onSaveWorkflowLibrary(next);
-        }}
-        onBack={() => setLibraryOpen(false)}
-      />
+      <div className="factory-ap-local" data-testid="factory-workflow-library-wrap">
+        {error ? <p className="factory-banner factory-ap-error" role="alert">{error}</p> : null}
+        <FactoryWorkflowLibraryView
+          project={selectedProject}
+          projects={projects}
+          library={workflowLibrary}
+          skills={projectSkills}
+          configuredHarnesses={configuredHarnesses}
+          onSaveLibrary={async (next) => {
+            await onSaveWorkflowLibrary(next);
+          }}
+          onBack={() => setLibraryOpen(false)}
+        />
+      </div>
     );
   }
 
   return (
     <div className="factory-ap-local" data-testid="factory-local-autopilot">
-      {error ? <p className="factory-banner" role="alert">{error}</p> : null}
+      {error ? <p className="factory-banner factory-ap-error" role="alert">{error}</p> : null}
 
       <FactoryAuthoritySummary
         summary={authoritySummary}
@@ -1057,7 +1060,7 @@ export function FactoryLocalAutopilotPanel(props: {
       <div className="factory-ap-field">
         <span className="factory-ap-field__label">Delivery loop</span>
         <div className="factory-ap-help factory-ap-inline-action">
-          <span>Linear intake and WIP now live in</span>
+          <span>Intake sources (to-dos, GitHub Issues, red-main CI, Linear) and WIP live in</span>
           <button
             type="button"
             className="button button--ghost factory-btn--sm"

@@ -128,6 +128,8 @@ export interface FactoryViewBarProps {
   onRetryReadSource?: (sourceId: FactoryReadSourceId) => void;
   fleetHealth?: FactoryFleetHealth;
   onShowInStuck?: () => void;
+  hasRefreshFailure?: boolean;
+  refreshFailureText?: string;
   busy: boolean;
   online: boolean;
   onRefresh: () => void;
@@ -167,6 +169,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onRetryReadSource,
     fleetHealth,
     onShowInStuck,
+    hasRefreshFailure = false,
+    refreshFailureText,
     busy,
     online,
     onRefresh,
@@ -352,10 +356,23 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     }
   };
 
-  const effectiveReadHealth = useMemo<FactoryReadHealth>(
-    () => readHealth ?? { sources: [] },
-    [readHealth],
-  );
+  const effectiveReadHealth = useMemo<FactoryReadHealth>(() => {
+    if (readHealth) return readHealth;
+    if (hasRefreshFailure) {
+      return {
+        sources: [{
+          id: "local-items",
+          label: "Pre-PR work",
+          scopeLabel: "This machine",
+          ok: false,
+          error: refreshFailureText ?? "Partial refresh",
+          lastSuccessAt: observedAt,
+          lastAttemptAt: observedAt ?? Date.now(),
+        }],
+      };
+    }
+    return { sources: [] };
+  }, [hasRefreshFailure, observedAt, readHealth, refreshFailureText]);
 
   return (
     <nav className="factory-viewbar" aria-label="Factory">

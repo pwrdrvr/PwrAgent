@@ -380,18 +380,35 @@ export function FactoryActionReceipt(props: FactoryActionReceiptProps) {
         </>
       );
     }
-    if (receipt.state === "materialized" && receipt.result?.itemId && onGoToResult) {
+    if (receipt.state === "materialized" && (receipt.result?.itemId || onOpenThread)) {
       return (
-        <button
-          type="button"
-          className={pane ? "button button--primary" : "button button--secondary factory-btn--sm"}
-          onClick={(e) => {
-            e.stopPropagation();
-            onGoToResult(receipt.result!.itemId!, receipt);
-          }}
-        >
-          {receipt.replaces ? `Open ${receipt.result.label.toLowerCase()}` : `Go to ${receipt.result.label}`}
-        </button>
+        <>
+          {receipt.result?.itemId && onGoToResult ? (
+            <button
+              type="button"
+              className={pane ? "button button--primary" : "button button--secondary factory-btn--sm"}
+              onClick={(e) => {
+                e.stopPropagation();
+                onGoToResult(receipt.result!.itemId!, receipt);
+              }}
+            >
+              {receipt.replaces ? `Open ${receipt.result.label.toLowerCase()}` : `Go to ${receipt.result.label}`}
+            </button>
+          ) : null}
+          {pane && onOpenThread ? (
+            <button
+              type="button"
+              className="button button--secondary factory-btn--icon"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenThread(receipt);
+              }}
+            >
+              <ThreadIcon size={13} />
+              Open thread
+            </button>
+          ) : null}
+        </>
       );
     }
     return null;

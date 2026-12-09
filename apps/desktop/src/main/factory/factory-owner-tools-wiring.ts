@@ -670,6 +670,21 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         });
       },
       linearDiscovery: () => mcpGateway.peekConnectionDiscovery(isEnabledLinearConnection, (names) => Boolean(findLinearIssueListingTool(names))),
+      githubStatus: async (projectKey) => {
+        const enabled = settings.isForgeEnabled("github");
+        const projects = await service.listFactoryProjects().catch(() => []);
+        const project = projects.find((entry) => entry.key === projectKey);
+        const hasGithubOrigin = Boolean(project?.origin);
+        const repository = project?.origin
+          ? `${project.origin.owner}/${project.origin.repository}`
+          : undefined;
+        return {
+          enabled,
+          hasGithubOrigin,
+          ...(repository ? { repository } : {}),
+          ready: enabled && hasGithubOrigin,
+        };
+      },
     } : undefined,
     listProjects: async () => {
       const projects = await service.listFactoryProjects();

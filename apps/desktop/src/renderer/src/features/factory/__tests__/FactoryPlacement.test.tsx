@@ -428,4 +428,132 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     });
     expect(callOrder).toEqual(["settings:start", "settings:done", "deliveryLoop"]);
   });
+
+  it("scopes per-row placement lock, override target, and card capacity to each row's own project under All tracked", () => {
+    const onDeliveryLoopCommand = vi.fn();
+    const secondProject: FactoryProjectOption = {
+      key: "directory:/repos/docs",
+      label: "Docs",
+      path: "/repos/docs",
+      origin: { owner: "pwrdrvr", repository: "docs.pwragent.ai" },
+    };
+    const primaryBase = makeLoopSnapshot();
+    const primarySnap = makeLoopSnapshot({
+      config: {
+        ...primaryBase.config,
+        placement: {
+          executionTarget: "any",
+          requireOutpostForExternalPrs: false,
+        },
+      },
+      issues: [
+        {
+          id: "iss-primary",
+          key: "PWR-401",
+          title: "Primary repo task",
+          state: "todo",
+          source: "linear",
+          labels: [],
+          updatedAt: 1_790_000_000_000,
+          blockedBy: [],
+          preflightStatus: "posted",
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+      ],
+    });
+    const secondConfig = defaultFactoryDeliveryLoopConfig(secondProject.key, { now: 1_790_000_000_000 });
+    const secondSnap = makeLoopSnapshot({
+      projectKey: secondProject.key,
+      config: {
+        ...secondConfig,
+        enrolled: true,
+        mode: "dry_run",
+        placement: {
+          executionTarget: "local",
+          requireOutpostForExternalPrs: true,
+        },
+        caps: {
+          ...secondConfig.caps,
+          stageWip: {
+            implement: 1,
+            fix: 1,
+            review: 1,
+            preflight: 1,
+            reservedReviewSlots: 0,
+            maxTotalConcurrent: 4,
+          },
+        },
+      },
+      placementHosts: [primaryBase.placementHosts![0]!],
+      issues: [
+        {
+          id: "iss-docs-ext",
+          key: "#88",
+          title: "External docs contribution",
+          state: "todo",
+          source: "github",
+          labels: [],
+          updatedAt: 1_790_000_000_000,
+          blockedBy: [],
+          preflightStatus: "posted",
+          isExternalContributor: true,
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+        {
+          id: "iss-docs-normal",
+          key: "#89",
+          title: "Update docs landing page",
+          state: "todo",
+          source: "github",
+          labels: [],
+          updatedAt: 1_790_000_000_000,
+          blockedBy: [],
+          preflightStatus: "posted",
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+      ],
+    });
+
+    render(
+      <FactoryBacklogView
+        scope="all"
+        projects={[PROJECT, secondProject]}
+        todos={[]}
+        localInstanceId="mac-local"
+        localMachineLabel="Dev Mac"
+        startHostOptions={[]}
+        deliveryLoopSnapshot={primarySnap}
+        deliveryLoopSnapshots={[primarySnap, secondSnap]}
+        deliveryLoopProject={PROJECT}
+        onDeliveryLoopCommand={onDeliveryLoopCommand}
+        onOpenThread={vi.fn()}
+      />,
+    );
+
+    // External docs issue must be locked using Docs's own policy & hosts (0 Contained Outposts),
+    // not PwrAgnt's policy (requireOutpostForExternalPrs: false + 1 Contained Outpost).
+    const extSelect = screen.getByRole("combobox", { name: "Run External docs contribution on" });
+    expect(extSelect).toBeDisabled();
+    expect(screen.getByText("Waiting for Contained Outpost")).toBeVisible();
+
+    // Changing placement on a Docs backlog item must send projectKey = Docs, not PwrAgnt.
+    const docsSelect = screen.getByRole("combobox", { name: "Run Update docs landing page on" });
+    fireEvent.click(docsSelect);
+    fireEvent.click(screen.getByRole("option", { name: /^Outpost$/ }));
+    expect(onDeliveryLoopCommand).toHaveBeenCalledWith({
+      action: "set_item_placement",
+      projectKey: secondProject.key,
+      issueId: "iss-docs-normal",
+      override: { executionTarget: "outpost_contained" },
+    });
+
+    // Switching the Delivery loop card selector to Docs updates the card-level capacity strip.
+    const loopCard = screen.getByTestId("factory-delivery-loop");
+    expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/2 hosts · 1 Contained/);
+    const projectSelect = within(loopCard).getByRole("combobox", { name: "Delivery loop project" });
+    fireEvent.click(projectSelect);
+    fireEvent.click(screen.getByRole("option", { name: "Docs" }));
+    expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/1 host/);
+    expect(within(loopCard).getByText("0 of 4 slots in use")).toBeVisible();
+  });
 });

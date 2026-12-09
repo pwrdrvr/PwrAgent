@@ -12,6 +12,10 @@ import { BranchIcon, CloseIcon, ThreadIcon } from "../../icons";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
 import { FactoryRepoPill } from "./FactoryQueueView";
+import {
+  resolveFactoryLocalDrawerOwnerCopy,
+  resolveFactoryPrePrItemHostLabel,
+} from "./factory-prepr-state";
 
 export function FactoryLocalDrawer(props: {
   item: FactoryLocalItem;
@@ -84,6 +88,7 @@ export function FactoryLocalDrawer(props: {
     : undefined;
 
   const branchLabel = item.detached ? "HEAD (detached)" : (item.branch ?? "HEAD");
+  const ownerCopy = resolveFactoryLocalDrawerOwnerCopy(item);
 
   const workingTreeTile = totalDirty === 0
     ? { tone: "ok" as const, value: "Clean", sub: "Everything is committed" }
@@ -125,7 +130,7 @@ export function FactoryLocalDrawer(props: {
           value: `${item.review.open} open ${item.review.open === 1 ? "finding" : "findings"}`,
           sub: `Round ${Math.max(1, item.review.rounds)}`,
         }
-        : { tone: "info" as const, value: "Not run", sub: `Local diff vs ${item.baseBranch}` };
+        : { tone: "info" as const, value: "Not run", sub: ownerCopy.reviewNotRunSub };
 
   const primaryAction = (() => {
     if (pausedAfter && nextStep) {
@@ -199,7 +204,9 @@ export function FactoryLocalDrawer(props: {
     <aside
       ref={drawerRef}
       className="factory-drawer factory-local-drawer"
-      aria-label={item.peer ? `Pre-PR thread ${item.title} on ${item.peer.instanceLabel}` : `Local thread ${item.title}`}
+      aria-label={resolveFactoryPrePrItemHostLabel(item)
+        ? `Pre-PR thread ${item.title} on ${resolveFactoryPrePrItemHostLabel(item)}`
+        : `Local thread ${item.title}`}
       data-testid="factory-local-drawer"
     >
       <header className="factory-drawer__header factory-local-drawer__header">
@@ -404,7 +411,7 @@ export function FactoryLocalDrawer(props: {
           </div>
         </section>
 
-        <section className="factory-local-proof" data-testid="factory-local-proof" aria-label="Local branch evidence">
+        <section className="factory-local-proof" data-testid="factory-local-proof" aria-label={ownerCopy.proofAriaLabel}>
           <div className="factory-proof-tile" data-tone={workingTreeTile.tone}>
             <div className="factory-proof-tile__k">Working tree</div>
             <div className="factory-proof-tile__v">{workingTreeTile.value}</div>
@@ -417,7 +424,7 @@ export function FactoryLocalDrawer(props: {
           </div>
           {item.prMode === "late" ? (
             <div className="factory-proof-tile" data-tone={reviewTile.tone}>
-              <div className="factory-proof-tile__k">Local review</div>
+              <div className="factory-proof-tile__k">{ownerCopy.reviewTileTitle}</div>
               <div className="factory-proof-tile__v">{reviewTile.value}</div>
               <div className="factory-proof-tile__s">{reviewTile.sub}</div>
             </div>
@@ -427,7 +434,7 @@ export function FactoryLocalDrawer(props: {
             <div className="factory-proof-tile__v">
               +{item.git.dirtyAdditions} −{item.git.dirtyDeletions} · ↑{ahead}
             </div>
-            <div className="factory-proof-tile__s">Local branch · not pushed</div>
+            <div className="factory-proof-tile__s">{ownerCopy.blastRadiusSub}</div>
           </div>
         </section>
         <p className="factory-local-proof__note">
@@ -511,11 +518,11 @@ export function FactoryLocalDrawer(props: {
           {commitDialogOpen ? (
             <div className="factory-local-commit-box">
               <label className="factory-ap-field">
-                <span>Local commit message (never pushes)</span>
+                <span>{ownerCopy.commitLabel}</span>
                 <input
                   type="text"
                   className="factory-input"
-                  placeholder="fix(desktop): describe local changes"
+                  placeholder="fix(desktop): describe changes"
                   value={commitMessage}
                   onChange={(event) => setCommitMessage(event.target.value)}
                 />
@@ -536,7 +543,7 @@ export function FactoryLocalDrawer(props: {
                     });
                   }}
                 >
-                  Commit locally
+                  {ownerCopy.commitButton}
                 </button>
                 <button
                   type="button"
@@ -638,7 +645,7 @@ export function FactoryLocalDrawer(props: {
           </div>
         </section>
 
-        <div className="factory-drawer-tabs" role="tablist" aria-label="Local thread details">
+        <div className="factory-drawer-tabs" role="tablist" aria-label={ownerCopy.tabsAriaLabel}>
           <button
             type="button"
             role="tab"
@@ -659,7 +666,7 @@ export function FactoryLocalDrawer(props: {
 
         {activeTab === "overview" ? (
           <div className="factory-local-overview">
-            <div className="factory-ap-field__label">Local branch status</div>
+            <div className="factory-ap-field__label">{ownerCopy.overviewHeading}</div>
             <ul className="factory-local-overview__list">
               <li>Branch: <code>{branchLabel}</code> targeting <code>{item.baseBranch}</code></li>
               <li>Working tree: {workingTreeTile.value}</li>

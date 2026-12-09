@@ -49,6 +49,10 @@ import {
 } from "./factory-dwell";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { FactoryChip, FactoryHostBadge, FactoryScanner } from "./FactoryPrimitives";
+import {
+  formatFactoryPrePrThreadCount,
+  resolveFactoryPrePrHostLabels,
+} from "./factory-prepr-state";
 
 type AgentFilter = "active" | "pr";
 
@@ -392,18 +396,35 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
         <div className="factory-timeline__left" ref={leftRailRef}>
           <div className="factory-timeline__axis-left" data-testid="factory-timeline-axis-left">
             <span className="factory-timeline__axis-left-label">
-              {projection.prCount > 0 && projection.localCount > 0
-                ? `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"} · ${projection.localCount} local`
-                : projection.localCount > 0
-                  ? `${projection.localCount} local ${projection.localCount === 1 ? "thread" : "threads"}`
-                  : projection.prCount > 0
-                    ? `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"}`
-                    : "Timeline"}
+              {(() => {
+                const timelineLocalItems = projection.groups
+                  .filter((group) => group.key === "local")
+                  .flatMap((group) => group.rows.map((item) => item.row.localItem))
+                  .filter((local): local is NonNullable<typeof local> => Boolean(local));
+                const axisPrePrLabels = resolveFactoryPrePrHostLabels(timelineLocalItems);
+                if (projection.prCount > 0 && projection.localCount > 0) {
+                  return `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"} · ${projection.localCount} ${axisPrePrLabels.boardCountSuffix}`;
+                }
+                if (projection.localCount > 0) {
+                  return formatFactoryPrePrThreadCount(projection.localCount, axisPrePrLabels);
+                }
+                if (projection.prCount > 0) {
+                  return `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"}`;
+                }
+                return "Timeline";
+              })()}
             </span>
           </div>
 
           {projection.groups.map((group) => {
             const isExpanded = !collapsed[group.key];
+            const groupLabel = group.key === "local"
+              ? resolveFactoryPrePrHostLabels(
+                group.rows
+                  .map((item) => item.row.localItem)
+                  .filter((local): local is NonNullable<typeof local> => Boolean(local)),
+              ).columnLabel
+              : group.label;
             return (
               <Fragment key={group.key}>
                 <button
@@ -414,7 +435,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                   onClick={() => toggleGroup(group.key)}
                 >
                   <ChevronRightIcon size={12} className="factory-timeline__group-chevron" />
-                  <span>{group.label}</span>{" "}
+                  <span>{groupLabel}</span>{" "}
                   <span className="factory-timeline__group-count">{group.rows.length}</span>
                   {group.aside ? (
                     <>{" "}<span className="factory-timeline__group-aside">{group.aside}</span></>
@@ -623,10 +644,16 @@ const DwellSummaryBand = memo(function DwellSummaryBand(props: { projection: Fac
         return `${bucket.label} ${pct}%`;
       }).join(", ")
     : "No observed dwell time";
+  const dwellLocalItems = projection.groups
+    .filter((group) => group.key === "local")
+    .flatMap((group) => group.rows.map((item) => item.row.localItem))
+    .filter((local): local is NonNullable<typeof local> => Boolean(local));
+  const dwellPrePrLabels = resolveFactoryPrePrHostLabels(dwellLocalItems);
+  const localThreadLabel = formatFactoryPrePrThreadCount(localCount, dwellPrePrLabels);
   const scopeCountLabel = localCount > 0
     ? prCount > 0
-      ? `${prCount} ${prCount === 1 ? "PR" : "PRs"} and ${localCount} ${localCount === 1 ? "local thread" : "local threads"}`
-      : `${localCount} ${localCount === 1 ? "local thread" : "local threads"}`
+      ? `${prCount} ${prCount === 1 ? "PR" : "PRs"} and ${localThreadLabel}`
+      : localThreadLabel
     : `${prCount} ${prCount === 1 ? "PR" : "PRs"}`;
 
   return (

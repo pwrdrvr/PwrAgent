@@ -15,6 +15,10 @@ import { FactoryReceiptStack } from "./FactoryActionReceipt";
 import { FactorySetupChecklist, FactorySetupCollapsed } from "./FactorySetupGuide";
 import { FactoryProblemRow, FactoryStaleNotice } from "./FactoryStallRecovery";
 import {
+  resolveFactoryPrePrHostLabels,
+  resolveFactoryPrePrItemHostLabel,
+} from "./factory-prepr-state";
+import {
   effectiveQueueRuntimeEntry,
   type groupFactoryRailNeeds,
   isTombstonePhase,
@@ -77,9 +81,10 @@ function QueueRailRow(props: {
   const updatedAt = local?.lastActivityAt ?? pr?.activity?.updatedAt ?? item.row.run?.updatedAt;
   const ageText = updatedAt ? formatRelativeTime(updatedAt) : "";
   const botAuthor = item.author ? item.author.replace(/\[bot\]$/i, "") : "bot";
+  const localHostLabel = resolveFactoryPrePrItemHostLabel(local);
   const selectLabel = [
     showRepo ? item.projectLabel : undefined,
-    pr ? `#${pr.number}` : local ? (local.branch || "local") : undefined,
+    pr ? `#${pr.number}` : local ? (local.branch || localHostLabel || "local") : undefined,
     item.row.title,
     tomb ? (runtime?.tombLabel ?? "Done") : item.reasonLine,
   ].filter(Boolean).join(" · ");
@@ -88,7 +93,7 @@ function QueueRailRow(props: {
   const visibleLocalBadges = localBadges.slice(0, 2);
   const hiddenLocalBadgeCount = Math.max(0, localBadges.length - visibleLocalBadges.length);
   const localStageLabel = local
-    ? (local.disposition.pill || local.disposition.nextStep?.step.label || "Local")
+    ? (local.disposition.pill || local.disposition.nextStep?.step.label || localHostLabel || "Local")
     : undefined;
   const localDiffLabel = local && (local.git.dirtyAdditions > 0 || local.git.dirtyDeletions > 0)
     ? `+${local.git.dirtyAdditions} −${local.git.dirtyDeletions}`
@@ -241,6 +246,13 @@ export interface FactoryQueueRailProps {
   onToggleQuiet: () => void;
   failedProjects?: readonly { projectKey: string; label: string; error: string }[];
   onRetryProject?: (projectKey: string) => void;
+  prePrReadStatus?: {
+    error?: string;
+    lastSuccessAt?: number;
+    staleCount: number;
+    busy?: boolean;
+    onRetry?: () => void;
+  };
   onSelect: (id: string, pointer: boolean) => void;
   onMergeAll: () => void;
   onJumpBoard: (subView: "kanban" | "timeline") => void;
@@ -290,6 +302,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     onToggleQuiet,
     failedProjects,
     onRetryProject,
+    prePrReadStatus,
     onSelect,
     onMergeAll,
     onJumpBoard,
@@ -336,7 +349,11 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
   const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const needsOpenCount = visibleNeeds.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
-  const hasRemotePrePr = prePr.some((item) => Boolean(item.localItem?.peer));
+  const prePrHostLabels = resolveFactoryPrePrHostLabels(
+    prePr
+      .map((item) => item.localItem)
+      .filter((item): item is NonNullable<typeof item> => Boolean(item)),
+  );
   const waitingCount = readyOpenCount + needsOpenCount;
   const showTrackPrompt = Boolean(untrackedProjects && untrackedProjects.length > 0);
   const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0 && prePr.length === 0;
@@ -346,6 +363,38 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
   return (
     <section className="factory-rail" aria-label="Decision queue" data-testid="factory-queue-rail">
       <div className="factory-rail__scroll">
+        {prePrReadStatus?.error ? (
+          <div
+            className="factory-prepr-error"
+            role="alert"
+            data-testid="factory-prepr-read-error"
+          >
+            <div className="factory-prepr-error__body">
+              <strong className="factory-prepr-error__title">
+                Couldn&apos;t refresh pre-PR work
+              </strong>
+              <p className="factory-prepr-error__detail">
+                {prePrReadStatus.staleCount > 0 && prePrReadStatus.lastSuccessAt !== undefined
+                  ? `Showing ${prePrReadStatus.staleCount} cached ${prePrReadStatus.staleCount === 1 ? "row" : "rows"} from ${formatRelativeTime(prePrReadStatus.lastSuccessAt)}. `
+                  : prePrReadStatus.lastSuccessAt !== undefined
+                    ? `Last read ${formatRelativeTime(prePrReadStatus.lastSuccessAt)}. `
+                    : "Pre-PR work may be missing until this read succeeds. "}
+                {prePrReadStatus.error}
+              </p>
+            </div>
+            {prePrReadStatus.onRetry ? (
+              <button
+                type="button"
+                className="button button--secondary factory-btn--sm"
+                disabled={prePrReadStatus.busy}
+                onClick={prePrReadStatus.onRetry}
+              >
+                {prePrReadStatus.busy ? "Retrying…" : "Retry"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         {receipts && receipts.length > 0 && onSelectReceipt && onDismissReceipt ? (
           <FactoryReceiptStack
             receipts={receipts}
@@ -573,9 +622,9 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         ) : null}
 
         {prePr.length > 0 ? (
-          <section aria-label={hasRemotePrePr ? "Pre-PR" : "Pre-PR · local"} data-testid="factory-prepr-section">
+          <section aria-label={prePrHostLabels.queueSectionLabel} data-testid="factory-prepr-section">
             <div className="factory-rail-section__head">
-              <span>{hasRemotePrePr ? "Pre-PR" : "Pre-PR · local"}</span>
+              <span>{prePrHostLabels.queueSectionLabel}</span>
               <span className="factory-rail-section__count">{prePrOpenCount}</span>
             </div>
             {localItemsStale && onRetryLocalItems ? (
@@ -653,7 +702,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         {prePrOpenCount > 0 ? (
           <>
             <button type="button" onClick={() => onJumpBoard("kanban")}>
-              {prePrOpenCount} {hasRemotePrePr ? "pre-PR" : "local"}
+              {prePrOpenCount} {prePrHostLabels.pacingLabel}
             </button>
             <span>·</span>
           </>

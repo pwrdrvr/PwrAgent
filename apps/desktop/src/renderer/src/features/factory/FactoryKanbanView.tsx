@@ -12,6 +12,10 @@ import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import { FactoryTrackView } from "./FactoryTrackView";
 import {
+  resolveFactoryPrePrHostLabels,
+  resolveFactoryPrePrItemHostLabel,
+} from "./factory-prepr-state";
+import {
   FACTORY_PRIMARY_KANBAN_COLUMNS,
   factoryCardStatus,
   factoryKanbanRailColumn,
@@ -27,6 +31,8 @@ export function FactoryKanbanView(props: {
   selectedKey?: string;
   preparedPrUrls?: ReadonlySet<string>;
   projectLabelsByRowKey?: ReadonlyMap<string, string>;
+  remoteOnlyHostLabel?: string;
+  isRemoteOnly?: boolean;
   /**
    * The detail drawer is open beside the board. The four columns would wrap
    * out of sight in the narrowed pane, so the board becomes a rail showing
@@ -36,6 +42,15 @@ export function FactoryKanbanView(props: {
   onSelect: (row: FactoryRow) => void;
 }) {
   const columns = partitionKanbanRows(props.rows);
+  const prePrHostLabels = resolveFactoryPrePrHostLabels(
+    columns["Local · pre-PR"]
+      .map((row) => row.localItem)
+      .filter((item): item is NonNullable<typeof item> => Boolean(item)),
+    {
+      remoteOnlyHostLabel: props.remoteOnlyHostLabel,
+      isRemoteOnly: props.isRemoteOnly,
+    },
+  );
   const { drawerOpen, selectedKey } = props;
   const [railChoice, setRailChoice] = useState<{ selectedKey: string | undefined; column: FactoryKanbanColumn }>();
   // A column picked from the switcher lasts only while the drawer stays open.
@@ -133,7 +148,7 @@ export function FactoryKanbanView(props: {
                 onClick={() => setRailChoice({ selectedKey, column })}
               >
                 <span className="factory-column-mark" data-column={column} aria-hidden="true" />
-                {RAIL_LABEL[column]}{" "}
+                {column === "Local · pre-PR" ? prePrHostLabels.railLabel : RAIL_LABEL[column]}{" "}
                 <span className="factory-filter-count">{columns[column].length}</span>
               </button>
             ))}
@@ -143,6 +158,8 @@ export function FactoryKanbanView(props: {
           <FactoryKanbanColumnView
             key={column}
             column={column}
+            displayLabel={column === "Local · pre-PR" ? prePrHostLabels.columnLabel : column}
+            emptyCopy={column === "Local · pre-PR" ? prePrHostLabels.emptyCopy : EMPTY_COLUMN_COPY[column]}
             rows={columns[column]}
             selectedKey={selectedKey}
             preparedPrUrls={props.preparedPrUrls}
@@ -218,6 +235,8 @@ const RAIL_LABEL: Record<FactoryKanbanColumn, string> = {
 
 function FactoryKanbanColumnView(props: {
   column: FactoryKanbanColumn;
+  displayLabel: string;
+  emptyCopy: string;
   rows: readonly FactoryRow[];
   selectedKey?: string;
   preparedPrUrls?: ReadonlySet<string>;
@@ -225,13 +244,13 @@ function FactoryKanbanColumnView(props: {
   onSelect: (row: FactoryRow) => void;
   id?: string;
 }) {
-  const { column, rows } = props;
+  const { column, displayLabel, emptyCopy, rows } = props;
   const tone = rows.length > 0 && column === "Needs you" ? "active" : "idle";
   return (
-    <section id={props.id} className="factory-kanban-column" aria-label={column} data-kanban-column={column}>
+    <section id={props.id} className="factory-kanban-column" aria-label={displayLabel} data-kanban-column={column}>
       <header className="factory-kanban-column__header">
         <h2>
-          <span>{column}</span>
+          <span>{displayLabel}</span>
           <SignalCount
             count={rows.length}
             tone={tone}
@@ -255,7 +274,7 @@ function FactoryKanbanColumnView(props: {
           ))}
         </ul>
       ) : (
-        <p className="factory-column-empty">{EMPTY_COLUMN_COPY[column]}</p>
+        <p className="factory-column-empty">{emptyCopy}</p>
       )}
     </section>
   );
@@ -273,7 +292,10 @@ const EMPTY_COLUMN_COPY: Record<FactoryKanbanColumn, string> = {
 function cardReferenceBadge(row: FactoryRow): string {
   if (row.pr) return `#${row.pr.number}`;
   if (row.run?.referenceLabel) return row.run.referenceLabel;
-  if (row.branch) return "Local branch";
+  if (row.branch) {
+    const peerHost = resolveFactoryPrePrItemHostLabel(row.localItem);
+    return peerHost ? `${peerHost} branch` : "Local branch";
+  }
   return row.context;
 }
 
