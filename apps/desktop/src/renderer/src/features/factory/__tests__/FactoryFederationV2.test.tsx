@@ -165,7 +165,7 @@ describe("Federated Factory v2 UI", () => {
       },
     };
 
-    const { getByText, getByRole } = render(
+    const { getAllByText, getByText, getByRole } = render(
       <FactoryLocalAutopilotPanel
         projects={[remoteProject]}
         selectedProject={remoteProject}
@@ -181,7 +181,7 @@ describe("Federated Factory v2 UI", () => {
     expect(getByText(/Remote-only repository/i)).toBeInTheDocument();
     expect(getByText(/Connected peers · Semi-auto/i)).toBeInTheDocument();
     expect(getByText(/Singleton Refinery host/i)).toBeInTheDocument();
-    expect(getByText("Linux Outpost")).toBeInTheDocument();
+    expect(getAllByText("Linux Outpost").length).toBeGreaterThanOrEqual(2);
 
     // Toggle Linux Outpost from Observe -> Semi-auto.
     const outpostGroup = getByRole("radiogroup", { name: "Autopilot mode on Linux Outpost" });

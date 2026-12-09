@@ -202,6 +202,8 @@ describe("classifyFactoryAgentEventRefresh", () => {
 describe("FactoryWindow federated remote refresh & action routing", () => {
   afterEach(() => {
     cleanup();
+    window.localStorage.clear();
+    window.sessionStorage.clear();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -359,6 +361,9 @@ describe("FactoryWindow federated remote refresh & action routing", () => {
         prNumber: 88,
       }),
     );
-    expect(screen.getByText(/no longer eligible to start the next chunk/i)).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/no longer eligible to start the next chunk/i).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByTestId("factory-receipt-card")).toHaveTextContent(/no longer eligible to start the next chunk/i);
   });
 });
