@@ -281,6 +281,7 @@ function AutoCompactionRuleEditor(props: {
         }
       />
       <SettingsField
+        layout="trailing"
         label="Auto-compaction"
         sub="Off leaves compaction to the agent."
         control={

@@ -106,6 +106,7 @@ export function PricingSettings(props: {
             }}
           />
           <SettingsField
+            layout="trailing"
             label="Price displays"
             sub="Choose one or both estimates to show with thread usage."
             help="List Price uses each provider's published rates. Codex Credits use Codex's token-based credit rate card."

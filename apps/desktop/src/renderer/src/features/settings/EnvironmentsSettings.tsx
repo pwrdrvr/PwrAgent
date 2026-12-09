@@ -983,6 +983,7 @@ function ScriptFields(props: {
   return (
     <>
       <SettingsField
+        layout="trailing"
         label="Platforms"
         control={
           <SegmentedControl

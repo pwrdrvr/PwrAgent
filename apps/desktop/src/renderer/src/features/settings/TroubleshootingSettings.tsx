@@ -582,6 +582,7 @@ export function TroubleshootingSettings(props: {
             help={`Capture runs in the main process, so you can close Settings while the countdown finishes. ${HEAP_SNAPSHOT_SECRET_WARNING}`}
           />
           <SettingsField
+            layout="trailing"
             label="Heap snapshot delay"
             sub="Wait before capturing so you can reproduce the state you want to inspect."
             control={

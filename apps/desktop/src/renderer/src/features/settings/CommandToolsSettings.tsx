@@ -619,6 +619,7 @@ export function GhToolSection(props: {
                 {hostRows.map((row) => (
                   <div role="listitem" key={row.host}>
                     <SettingsField
+                      layout="trailing"
                       label={row.host}
                       sub={
                         <>
