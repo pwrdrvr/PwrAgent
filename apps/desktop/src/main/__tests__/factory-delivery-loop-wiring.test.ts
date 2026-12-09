@@ -124,6 +124,48 @@ describe("factory-delivery-loop-linear adapter", () => {
     },
   );
 
+  it("keeps concurrent Linear sessions alive when another one closes", async () => {
+    // The MCP gateway keys a bridge grant by connection and scope key: a second
+    // session on the same key reuses the grant, and any one close revokes it
+    // and stops the upstream server for every session that shares it.
+    const grants = new Map<string, { revoked: boolean }>();
+    let announceClose!: () => void;
+    const firstClose = new Promise<void>((resolve) => { announceClose = resolve; });
+    const client = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [makeLinearConnection({ id: "linear" })],
+      openSession: async ({ connectionId, scopeKey }) => {
+        const key = `${connectionId}:${scopeKey}`;
+        const grant = grants.get(key) ?? { revoked: false };
+        grants.set(key, grant);
+        return {
+          listToolNames: async () => ["list_teams", "list_projects"],
+          callTool: async (name: string) => {
+            // The projects page is still in flight when the teams read closes.
+            if (name === "list_projects") await firstClose;
+            if (grant.revoked) throw new Error("MCP bridge grant was revoked.");
+            return name === "list_teams"
+              ? mcpJson({ teams: [{ key: "AST", name: "Aster" }] })
+              : mcpJson({ projects: [{ id: "p-1", name: "Aster" }, { id: "p-2", name: "Billing" }] });
+          },
+          close: () => {
+            grant.revoked = true;
+            grants.delete(key);
+            announceClose();
+          },
+        };
+      },
+    });
+    const signal = new AbortController().signal;
+
+    const [teams, projects] = await Promise.all([
+      client.readScopeOptions!(undefined, signal),
+      client.readScopeOptions!("AST", signal),
+    ]);
+
+    expect(teams).toEqual({ teams: [{ key: "AST", name: "Aster" }] });
+    expect(projects).toEqual({ projects: [{ id: "p-1", name: "Aster" }, { id: "p-2", name: "Billing" }] });
+  });
+
   it("maps Linear states, parses blockedBy relations, selects ready connections, and closes MCP sessions", async () => {
     expect(mapLinearStateToDeliveryLoopState("In Progress")).toBe("in_progress");
     expect(mapLinearStateToDeliveryLoopState("Ready for Owner Review")).toBe("ready_for_owner_review");
