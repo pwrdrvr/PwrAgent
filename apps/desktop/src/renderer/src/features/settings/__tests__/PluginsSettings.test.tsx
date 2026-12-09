@@ -10,6 +10,7 @@ import {
 } from "../../../test/phase-probes";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  AgentMcpImportCandidate,
   AuthorizeMcpConnectionResponse,
   McpConnectionStatus,
 } from "@pwragent/shared/contracts/mcp-connections";
@@ -257,7 +258,7 @@ describe("PluginsSettings", () => {
       screen.getByRole("heading", { name: "Suggested" }).compareDocumentPosition(article)
         & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    expect(screen.getByText("No connections set up yet.", { exact: false })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Give your agents tools" })).toBeInTheDocument();
   });
 
   it.each([
@@ -3055,5 +3056,189 @@ describe("Remote MCP gateway UI review regressions", () => {
     } finally {
       vi.stubGlobal("MutationObserver", originalObserver);
     }
+  });
+});
+
+describe("PluginsSettings with no connections set up", () => {
+  function candidate(
+    overrides: Partial<AgentMcpImportCandidate> & Pick<AgentMcpImportCandidate, "importId" | "sourceLabel">,
+  ): AgentMcpImportCandidate {
+    return {
+      sourceId: overrides.sourceLabel === "Codex" ? "codex" : "claude-code",
+      scope: "user",
+      configPath: "/Users/operator/.agent/config.json",
+      serverName: "linear",
+      suggestedName: "Linear",
+      kind: "remote",
+      serverUrl: "https://mcp.linear.example/mcp",
+      secretCount: 0,
+      hasPlaceholders: false,
+      canDirectImport: true,
+      conflict: "none",
+      warnings: [],
+      ...overrides,
+    } as AgentMcpImportCandidate;
+  }
+
+  function emptyApi(overrides: Partial<DesktopApi> = {}): DesktopApi {
+    return {
+      ...createDesktopApi([]),
+      listMcpConnections: vi.fn().mockResolvedValue({ connections: [pwrGitRecord(false)] }),
+      readPwrGitConnectionStatus: vi.fn().mockResolvedValue({
+        connectionId: "pwrgit", displayName: "PwrGit", availability: "not_installed", configured: false,
+      }),
+      probeMcpConnection: vi.fn(),
+      createMcpConnection: vi.fn(),
+      ...overrides,
+    } as unknown as DesktopApi;
+  }
+
+  async function findWelcome(): Promise<HTMLElement> {
+    return await screen.findByRole("group", { name: "Give your agents tools" });
+  }
+
+  it("offers paste, import and the catalog above the suggestions, under the gateway strip", async () => {
+    const scanAgentMcpConfigs = vi.fn().mockResolvedValue({
+      candidates: [
+        // One server two CLIs both declare counts once, from both.
+        candidate({ importId: "claude:linear", sourceLabel: "Claude Code" }),
+        candidate({ importId: "codex:linear", sourceLabel: "Codex", configPath: "/Users/operator/.codex/config.toml" }),
+        candidate({
+          importId: "codex:files",
+          sourceLabel: "Codex",
+          kind: "stdio",
+          serverUrl: undefined,
+          command: "npx",
+          args: ["-y", "files-mcp"],
+        }),
+        // Already set up here: nothing to import.
+        candidate({
+          importId: "claude:sentry",
+          sourceLabel: "Claude Code",
+          serverUrl: "https://mcp.sentry.example/mcp",
+          conflict: "duplicate",
+          existingConnectionId: "sentry",
+        }),
+      ],
+      sources: [],
+      warnings: [],
+    });
+    render(<PluginsSettings desktopApi={emptyApi({ scanAgentMcpConfigs })} snapshot={createSnapshot()} />);
+
+    const welcome = await findWelcome();
+    const tiles = within(welcome);
+    expect(tiles.getByText(/PwrAgent holds each server.s sign-in/)).toBeInTheDocument();
+    expect(tiles.getByRole("heading", { name: "Paste a server" })).toBeInTheDocument();
+    expect(await tiles.findByRole("heading", { name: "Import from your agents" })).toBeInTheDocument();
+    expect(tiles.getByText("Found 2 servers in Claude Code and Codex.", { exact: false })).toBeInTheDocument();
+    expect(tiles.getByRole("heading", { name: "Browse the catalog" })).toBeInTheDocument();
+    expect(tiles.getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent))
+      .toEqual(["Paste a server", "Import from your agents", "Browse the catalog"]);
+    expect(scanAgentMcpConfigs).toHaveBeenCalledWith({});
+
+    // The empty inventory's header, its buttons and the old line are gone.
+    expect(screen.queryByRole("heading", { name: "Installed" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Browse catalog" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Import from Agent CLIs" })).not.toBeInTheDocument();
+    expect(screen.queryByText("No connections set up yet.", { exact: false })).not.toBeInTheDocument();
+
+    // The gateway switch stays above it, so a search for it still lands, and
+    // the suggestions stay below it.
+    const gatewaySwitch = screen.getByRole("switch", { name: "Managed MCP gateway" });
+    expect(gatewaySwitch.compareDocumentPosition(welcome) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const suggested = screen.getByRole("heading", { name: "Suggested" });
+    expect(welcome.compareDocumentPosition(suggested) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(await findPwrGitRow()).getByRole("button", { name: "Get PwrGit" })).toBeInTheDocument();
+
+    // Review opens the import, and Open catalog the plugin store.
+    fireEvent.click(tiles.getByRole("button", { name: "Review 2 servers" }));
+    expect(screen.getByRole("dialog", { name: "Import from Agent CLIs" })).toBeInTheDocument();
+    pressEscape();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    fireEvent.click(tiles.getByRole("button", { name: "Open catalog" }));
+    expect(screen.getByRole("dialog", { name: "Plugin store" })).toBeInTheDocument();
+    // The store's PwrGit tile reads the app's status as it opens.
+    await act(async () => undefined);
+  });
+
+  it("puts the Add server composer in the paste tile", async () => {
+    render(<PluginsSettings desktopApi={emptyApi()} snapshot={createSnapshot()} />);
+    const welcome = await findWelcome();
+    const composer = within(welcome).getByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+    expect(screen.getAllByRole("textbox", { name: "Add an MCP server: URL, command, or config" })).toEqual([composer]);
+    fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+    const form = await screen.findByRole("form", { name: "Add MCP server" });
+    expect(welcome).toContainElement(form);
+  });
+
+  it.each([
+    ["finds nothing", [] as AgentMcpImportCandidate[]],
+    ["finds only servers already set up", [
+      candidate({ importId: "claude:linear", sourceLabel: "Claude Code", conflict: "duplicate", existingConnectionId: "linear" }),
+    ]],
+  ])("hides the import tile when the agent-CLI scan %s", async (_label, candidates) => {
+    const scanAgentMcpConfigs = vi.fn().mockResolvedValue({ candidates, sources: [], warnings: [] });
+    render(<PluginsSettings desktopApi={emptyApi({ scanAgentMcpConfigs })} snapshot={createSnapshot()} />);
+    const welcome = await findWelcome();
+    await waitFor(() => expect(scanAgentMcpConfigs).toHaveBeenCalled());
+    await act(async () => undefined);
+    expect(within(welcome).queryByRole("heading", { name: "Import from your agents" })).not.toBeInTheDocument();
+    expect(within(welcome).queryByRole("button", { name: /^Review/ })).not.toBeInTheDocument();
+    expect(within(welcome).getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent))
+      .toEqual(["Paste a server", "Browse the catalog"]);
+  });
+
+  it("hides the import tile when this build cannot scan agent CLIs", async () => {
+    render(<PluginsSettings desktopApi={emptyApi()} snapshot={createSnapshot()} />);
+    const welcome = await findWelcome();
+    expect(within(welcome).queryByRole("heading", { name: "Import from your agents" })).not.toBeInTheDocument();
+  });
+
+  // The composer keeps its place when the first connection arrives: a
+  // remount would drop the open form and replay the last add request.
+  it("keeps an open Add server form when the first connection appears", async () => {
+    let notifyChanged: (() => void) | undefined;
+    const listMcpConnections = vi.fn().mockResolvedValue({ connections: [] });
+    const api = emptyApi({
+      listMcpConnections,
+      onMcpConnectionsChanged: vi.fn((listener) => {
+        notifyChanged = () => listener({ connectionIds: ["linear"] });
+        return () => undefined;
+      }),
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    const welcome = await findWelcome();
+    const composer = within(welcome).getByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+    fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+    const form = await screen.findByRole("form", { name: "Add MCP server" });
+    fireEvent.change(within(form).getByLabelText("Name"), { target: { value: "Half typed" } });
+
+    listMcpConnections.mockResolvedValue({
+      connections: [{
+        id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.example/mcp", kind: "remote",
+        authMode: "oauth", enabled: true, configured: true, state: "ready", createdAt: 0, updatedAt: 0,
+      }],
+    });
+    await act(async () => {
+      notifyChanged?.();
+    });
+    expect(await screen.findByRole("heading", { name: "Installed" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Give your agents tools" })).not.toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "Add MCP server" })).toBe(form);
+    expect(within(form).getByLabelText("Name")).toHaveValue("Half typed");
+  });
+
+  it("lists the inventory instead once a connection is set up", async () => {
+    const api = emptyApi({
+      listMcpConnections: vi.fn().mockResolvedValue({
+        connections: [{
+          id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.example/mcp", kind: "remote",
+          authMode: "oauth", enabled: true, configured: true, state: "ready", createdAt: 0, updatedAt: 0,
+        }],
+      }),
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    expect(await screen.findByRole("heading", { name: "Installed" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Give your agents tools" })).not.toBeInTheDocument();
   });
 });
