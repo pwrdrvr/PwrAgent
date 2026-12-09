@@ -6981,7 +6981,7 @@ class DesktopAppServerService {
     const available: FactoryProjectOption[] = [];
     for (let start = 0; start < projects.length; start += 4) {
       const batch = await Promise.all(projects.slice(start, start + 4).map(inspect));
-      available.push(...batch.filter((row) => !row.requiresRegistration || row.origin));
+      available.push(...batch.filter((row) => !row.requiresRegistration || row.origin || row.isGitRepository));
     }
     available.sort((a, b) => compareFactoryProjectPriority(a, b, now));
     if (!includePinned) return available;

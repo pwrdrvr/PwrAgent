@@ -125,7 +125,11 @@ export function FactoryLocalDrawer(props: {
         sub: "Not pushed",
       };
 
-  const reviewTile = item.review.status === "clean"
+  const reviewStale = localOnly && item.review.status === "clean"
+    && (item.review.reviewedHeadOid !== item.headOid || item.review.baseOid !== item.git.baseTipCommit || totalDirty > 0);
+  const reviewTile = reviewStale
+    ? { tone: "warn" as const, value: "Review is stale", sub: "Run /review at current head and base" }
+    : item.review.status === "clean"
     ? {
       tone: "ok" as const,
       value: "Reviewed · 0 open",
@@ -249,7 +253,7 @@ export function FactoryLocalDrawer(props: {
         </h2>
         <div className="factory-local-drawer__meta">
           <span className="factory-local-tag">
-            {item.peer ? `${item.peer.instanceLabel.toUpperCase()} · NO PR` : "LOCAL · NO PR"}
+            {localOnly ? "LOCAL ONLY" : item.peer ? `${item.peer.instanceLabel.toUpperCase()} · NO PR` : "LOCAL · NO PR"}
           </span>
           {showRepo ? <FactoryRepoPill label={item.projectLabel} /> : null}
           <span>base {item.baseBranch}</span>
@@ -433,7 +437,7 @@ export function FactoryLocalDrawer(props: {
           <div className="factory-proof-tile" data-tone={localOnly ? verify?.status === "done" ? "ok" : "warn" : workingTreeTile.tone}>
             <div className="factory-proof-tile__k">{localOnly ? "Verify" : "Working tree"}</div>
             <div className="factory-proof-tile__v">{localOnly ? verify?.status === "done" ? "Passed" : verify?.subLabel ?? "Pending" : workingTreeTile.value}</div>
-            <div className="factory-proof-tile__s">{localOnly ? "Repository verify commands" : workingTreeTile.sub}</div>
+            <div className="factory-proof-tile__s">{localOnly ? "Repository commands" : workingTreeTile.sub}</div>
           </div>
           <div className="factory-proof-tile" data-tone={branchTile.tone}>
             <div className="factory-proof-tile__k">Branch vs {item.baseBranch}</div>
@@ -655,7 +659,7 @@ export function FactoryLocalDrawer(props: {
                     ? "Autopilot is paused for this thread."
                     : item.disposition.auto
                       ? `Semi-auto is ready to advance ${nextStep?.step.label ?? "this workflow"}.`
-                      : "Merging always stays with you."}
+                      : localOnly ? "Landing stays with you." : "Merging always stays with you."}
                 </span>
                 <button
                   type="button"

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   createEmptyDeliveryLoopAttempts,
@@ -7,6 +7,7 @@ import {
 } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import { deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import {
   deriveFactoryDryRunPlan,
   deriveFactoryFleetHealthAndProblems,
@@ -24,6 +25,7 @@ import { FactoryAttemptHistory } from "../src/renderer/src/features/factory/Fact
 import { FactoryBacklogView } from "../src/renderer/src/features/factory/FactoryBacklogView";
 import { FactoryFleetHealthStrip } from "../src/renderer/src/features/factory/FactoryFleetHealthStrip";
 import { FactoryLocalAutopilotPanel } from "../src/renderer/src/features/factory/FactoryPolicyPanel";
+import { FactoryLocalDrawer } from "../src/renderer/src/features/factory/FactoryLocalDrawer";
 import {
   FactorySetupChecklist,
   FactorySetupCollapsed,
@@ -363,12 +365,35 @@ const attemptsFixture: FactoryItemAttempt[] = [
   },
 ];
 
+function localLandingFixture(): FactoryLocalItem {
+  const projectKey = "directory:/Projects/Dormer";
+  const headOid = "a41f9e2".padEnd(40, "0");
+  const baseOid = "4e9a0c1".padEnd(40, "0");
+  const workflow = resolveEffectiveProjectWorkflow(projectKey, { assignments: {}, workflows: [], snippets: [] }, undefined, true);
+  const git = { baseTipCommit: baseOid, baseAheadCommitCount: 3, baseBehindCommitCount: 0,
+    dirtyFiles: 0, untrackedFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, unpushedCommits: 3, branchAdditions: 94, branchDeletions: 16 };
+  const review = { status: "clean" as const, open: 0, rounds: 1, headOid, baseOid, reviewedHeadOid: headOid };
+  const run = { threadId: "fixture", backend: "codex" as const, workflowId: workflow.workflowId,
+    done: [{ stepId: "verify", headOid, baseOid, at: NOW }], resumedGates: [], updatedAt: NOW };
+  const { plan, badges } = deriveLocalPrePrPlan({ headOid, agentRunning: false, git, review }, workflow.steps, run);
+  return {
+    projectKey, key: "thread:codex:fixture", backend: "codex", threadId: "fixture",
+    threadRef: "pwragent://thread/fixture", projectLabel: "Dormer", title: "Snap gutters to the 4 px grid",
+    worktreePath: "/Projects/Dormer/.worktrees/grid", branch: "layout-grid", baseBranch: "main", detached: false,
+    headOid, agentRunning: false, lastActivityAt: NOW - 240_000, git, review, plan, run, badges,
+    workflowId: workflow.workflowId, workflowName: workflow.workflowName, prMode: "local",
+    disposition: disposeLocalThread({ plan, headOid, autopilotMode: "semi_auto", agentRunning: false, now: NOW, run }),
+  };
+}
+
 function GuidedSetupSceneApp() {
   const [readFailed, setReadFailed] = useState(scene === "read-failure");
   const [retried, setRetried] = useState(scene === "receipt-retried");
   const isRemote = scene === "setup-remote";
   const localDelivery = scene === "setup-local-delivery";
   const authority = scene === "setup-open-pr";
+  const landingDrawer = useRef<HTMLElement>(null);
+  const landingTitle = useRef<HTMLHeadingElement>(null);
   const snap = makeDryRunSnapshot();
   const plan = deriveFactoryDryRunPlan({
     projectKey: sampleProject.key,
@@ -559,7 +584,11 @@ function GuidedSetupSceneApp() {
                     />
                   ) : null}
 
-                  {scene === "fleet-stuck" || scene === "fleet-popover" ? (
+                  {scene === "local-landing" ? (
+                    <FactoryLocalDrawer item={localLandingFixture()} showRepo closable={false} snippets={[]} skills={[]}
+                      drawerRef={landingDrawer} titleRef={landingTitle} onClose={() => undefined} onOpenThread={() => undefined}
+                      onEditWorkflow={() => undefined} onAdvanceStep={() => undefined} />
+                  ) : scene === "fleet-stuck" || scene === "fleet-popover" ? (
                     <>
                       <FactorySetupCollapsed progress={progress} onReview={() => undefined} onDismiss={() => undefined} />
                       <section className="factory-rail-section" aria-label="Stuck">

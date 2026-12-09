@@ -61,6 +61,26 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
     }
   });
 
+  test("PWR-377 local landing shows four proof tiles and both landing methods", async ({ page }) => {
+    for (const theme of ["light", "dark"]) {
+      for (const width of [1200, 650]) {
+        await page.setViewportSize({ width, height: 950 });
+        await page.goto(`/factory-guided-setup.html?scene=local-landing&theme=${theme}`);
+        const drawer = page.getByTestId("factory-local-drawer");
+        await expect(drawer.getByTestId("factory-local-proof").locator(".factory-proof-tile")).toHaveCount(4);
+        await expect(drawer.getByRole("button", { name: "Squash merge into main" })).toBeEnabled();
+        if (CAPTURE_PW377 === "after" && width === 1200) {
+          await mkdir(PR_SHOT_DIR, { recursive: true });
+          await drawer.screenshot({ path: resolve(PR_SHOT_DIR, `pwr377-after-local-landing-${theme}.png`) });
+        }
+        const method = drawer.getByRole("radiogroup", { name: "Local landing method" });
+        await method.getByRole("radio", { name: "Squash merge" }).press("ArrowRight");
+        await expect(method.getByRole("radio", { name: "Fast-forward" })).toBeFocused();
+        await expect(drawer.getByRole("button", { name: "Fast-forward main" })).toBeEnabled();
+      }
+    }
+  });
+
   test("geometric, hit-test, and zero-overflow invariants hold across 1440/900/440px for every scene", async ({ page }) => {
     for (const vp of VIEWPORTS) {
       await page.setViewportSize({ width: vp.width, height: vp.height });
