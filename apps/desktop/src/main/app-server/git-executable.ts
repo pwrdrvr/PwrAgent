@@ -6,6 +6,8 @@ import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
 import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 import { sidebarCheckoutLaunchBudget, type CheckoutPathClass, type SidebarCheckoutObservation, type StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { gitCommandEnvironment, resolveRuntimeGitExecutable } from "../git-runtime";
+import { bundledGitEnvironment, validateBundledGit } from "../bundled-git";
+import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { terminateOwnedProcessTree } from "../process-tree";
@@ -30,6 +32,7 @@ type GitOutput = { stdout: string; stderr: string };
 type ScheduleGit = (launch: () => Promise<GitOutput>) => Promise<GitOutput>;
 type GitCommandOptions = {
   env?: NodeJS.ProcessEnv;
+  bundledOnly?: boolean;
   ownProcessTree?: boolean;
   timeout?: number;
   maxBuffer?: number;
@@ -95,11 +98,16 @@ export async function runGitCommand(
 }
 
 async function launchGitCommand(cwd: string, args: string[], options: GitCommandOptions, started?: () => void): Promise<GitOutput> {
-  const env = gitCommandEnvironment(options.env ?? process.env, undefined, {
+  const sourceEnv = options.env ?? process.env;
+  const env = options.bundledOnly ? {
+    ...bundledGitEnvironment(buildPwrAgentChildProcessEnv(sourceEnv)),
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "Never",
+  } : gitCommandEnvironment(sourceEnv, undefined, {
     worktreeAdd: args[0] === "worktree" && args[1] === "add",
   });
   options.signal?.throwIfAborted();
-  const git = await resolveGitExecutable(options.env ?? process.env);
+  const git = await (options.bundledOnly ? validateBundledGit() : resolveRuntimeGitExecutable(sourceEnv));
   options.metadataRead?.signal?.throwIfAborted();
   if (options.metadataRead && gitLaunchCircuitBreaker.metadataReadDelayMs(options.metadataRead.selected?.())) {
     throw GIT_METADATA_CAPACITY_CHANGED;

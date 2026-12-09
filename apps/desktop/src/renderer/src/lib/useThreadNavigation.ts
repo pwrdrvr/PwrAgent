@@ -3529,6 +3529,7 @@ export function useThreadNavigation(
     localDirectory: ProjectIdentity,
     targetLabel?: string,
   ) => Promise<void>;
+  openRegisteredFederatedProject: (target: FederationRemoteTarget, directoryKey: string) => Promise<void>;
   /**
    * The branch a sub-thread's new worktree would start from on `instanceId`
    * (undefined is this machine); undefined when it has no such project.
@@ -8395,6 +8396,15 @@ export function useThreadNavigation(
     [openFederatedLaunchpadFromOwnerIndex],
   );
 
+  const openRegisteredFederatedProject = useCallback(
+    (target: FederationRemoteTarget, directoryKey: string) => openFederatedLaunchpadFromOwnerIndex(
+      target,
+      (directories) => directories.find((directory) => directory.key === directoryKey),
+      "The owner did not return the registered project.",
+    ),
+    [openFederatedLaunchpadFromOwnerIndex],
+  );
+
   const federatedTargetHasProject = useCallback(
     async (
       target: FederationRemoteTarget,
@@ -12263,6 +12273,7 @@ export function useThreadNavigation(
     openWorkspaceLaunchpad,
     openFederatedWorkspaceLaunchpad,
     openFederatedProjectLaunchpad,
+    openRegisteredFederatedProject,
     federatedTargetHasProject,
     findFederatedCounterpartDirectory,
     readSubthreadWorktreeBase,

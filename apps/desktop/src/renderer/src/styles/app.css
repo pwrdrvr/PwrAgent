@@ -2393,6 +2393,21 @@ textarea,
   z-index: 50;
 }
 
+.new-thread-menu__project-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 2px;
+}
+
+.new-thread-menu__item.new-thread-menu__project-add {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+
 .new-thread-menu__item--target {
   display: flex;
   align-items: center;

@@ -1,0 +1,66 @@
+import { expect, test } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
+
+for (const theme of ["dark", "light"] as const) {
+  test(`remote project dialog layout and keyboard flows in ${theme}`, async ({ page }) => {
+    await page.goto(`/remote-project.html?theme=${theme}`);
+    const trigger = page.getByRole("button", { name: "New thread" });
+    const add = page.getByRole("menuitem", { name: "Add project on Build box / studio…" });
+    await trigger.focus();
+    await expect(add).toBeVisible();
+    await add.click();
+    const dialog = page.getByRole("dialog", { name: "Add a project on Build box / studio" });
+    const url = dialog.getByRole("textbox", { name: "Repository URL" });
+    await expect(url).toBeFocused();
+
+    for (const width of [650, 900, 1200, 1440]) {
+      await page.setViewportSize({ width, height: 720 });
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      const geometry = await page.evaluate(() => (window as typeof window & {
+        checkRemoteProjectGeometry: () => {
+          overflow: { checkedControls: number; violations: unknown[] };
+          hitTests: { checked: number; violations: unknown[] };
+        };
+      }).checkRemoteProjectGeometry());
+      expect(geometry.overflow.checkedControls).toBeGreaterThan(3);
+      expect(geometry.hitTests.checked).toBeGreaterThan(3);
+      expect(geometry.overflow.violations, `overflow at ${width}px`).toEqual([]);
+      expect(geometry.hitTests.violations, `hit tests at ${width}px`).toEqual([]);
+    }
+
+    const cloneAudit = await runAxeAudit(page, ".remote-project");
+    expect(cloneAudit.violations).toEqual([]);
+    await url.fill("https://git.example.org/team/private");
+    await dialog.getByRole("button", { name: "Clone and add project" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("Check Git credentials");
+    await expect(dialog.getByRole("alert")).toBeFocused();
+
+    await dialog.getByRole("radio", { name: /^Existing folder/ }).check();
+    const list = dialog.getByRole("listbox", { name: "Folders" });
+    await expect(list.getByRole("option", { name: "orbit-web" })).toBeVisible();
+    const folderAudit = await runAxeAudit(page, ".remote-project");
+    expect(folderAudit.violations).toEqual([]);
+
+    await dialog.getByRole("combobox", { name: "Allowed project root" }).click();
+    await expect(dialog.getByRole("combobox", { name: "Allowed project root" })).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("combobox", { name: "Allowed project root" })).toHaveAttribute("aria-expanded", "false");
+    await list.focus();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await expect(dialog.getByRole("alert")).toContainText("can’t read restricted");
+    await dialog.getByRole("button", { name: "Go back" }).click();
+    await list.getByRole("option", { name: "orbit-web" }).click();
+    await page.keyboard.press("Enter");
+    await expect(dialog.getByRole("status")).toContainText("no subfolders");
+    await dialog.getByRole("button", { name: "Add orbit-web" }).click();
+    await expect(dialog.getByRole("status")).toContainText("orbit-web is a project");
+    await dialog.getByRole("button", { name: "Start chat in orbit-web" }).click();
+    await expect(page.locator("output")).toHaveText("directory:/home/outpost/workspace/orbit-web");
+    await expect(trigger).toBeFocused();
+  });
+}

@@ -1,4 +1,5 @@
 {
+  "federation-remote-project-registration": {"commits": 4, "note": "Register a folder and a clone, then replay each request. Four commits and about 33 KB across two registrations and their replays. At 100 registrations/day, approximately 1.65 MB/day. Browsing makes no commits.", "observedWalBytes": 32992, "rowsChanged": 8, "statements": 9},
   "factory-delivery-loop-leases-and-fail-closed-idle": {"commits": 0, "note": "Zero SQLite commits across 10 live ticks with in-memory active-turn lease heartbeats, dry-run lease reclaim checks, and repeated fail-closed Contained Outpost waits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-thread-continuation-lifecycle": {"commits": 3, "note": "Three commits across opt-in loop toggle, Wave 1 dispatch, and Wave 2 dismiss; zero commits on reads and duplicate no-op upserts.", "observedWalBytes": 16480, "rowsChanged": 3, "statements": 3},
   "director-access-proposal-create": {"commits": 1, "note": "One commit per Director access proposal. The card is owned by its named project and remains available after the call.", "observedWalBytes": 20632, "rowsChanged": 1, "statements": 1},

@@ -89,6 +89,7 @@ export async function serve({ directory, workspace, home, command, profile }) {
     lock.record(owner.processRuntimeInstanceId());
     services = await owner.startHeadlessHost(undefined, {
       manageSignals: false, exitedRuntimeInstanceIds: lock.previousInstanceIds,
+      remoteProjectWorkspaceRoot: workspace,
       factoryBuilderWorkspaceRoot: process.env.PWRAGENT_OUTPOST_FACTORY_BUILDER === "on" ? workspace : undefined,
     });
     if (shutdown) { await owner.shutdownHeadlessHost("outpost-startup-cancelled"); return await done; }

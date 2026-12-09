@@ -96,7 +96,8 @@ import {
   RESEARCH_DECISION_OPEN_RESULTS_CHANNEL,
 } from "../shared/ipc";
 import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
-import { FEDERATION_SERVICES_CHANNEL } from "../shared/ipc";
+import { FEDERATION_REMOTE_PROJECT_CHANNEL, FEDERATION_SERVICES_CHANNEL } from "../shared/ipc";
+import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
 import {
   DICTATION_AUDIO_CHANNEL, DICTATION_CANCEL_CHANNEL, DICTATION_EVENT_CHANNEL,
   DICTATION_FINISH_CHANNEL, DICTATION_INSTALL_APPLE_ASSETS_CHANNEL, DICTATION_START_CHANNEL,
@@ -2287,6 +2288,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FEDERATION_GET_HEALTH_CHANNEL, request),
   readOutpostHostPolicy: async (request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> =>
     await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL, request),
+  remoteProject: ((instanceId, request) =>
+    ipcRenderer.invoke(FEDERATION_REMOTE_PROJECT_CHANNEL, instanceId, request)) satisfies InvokeRemoteProject,
   readFederationInstanceLoad: async (
     request?: ReadFederationInstanceLoadRequest,
   ): Promise<ReadFederationInstanceLoadResponse> =>

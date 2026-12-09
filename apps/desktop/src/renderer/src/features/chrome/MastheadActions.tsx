@@ -4,7 +4,7 @@ import { SearchIcon, SettingsIcon } from "../../icons";
 import { AutomationsButton } from "./AutomationsButton";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import type { FederationThreadTarget } from "./federation-thread-targets";
-import { NewThreadButton } from "./NewThreadButton";
+import { NewThreadButton, type RemoteProjectMenuActions } from "./NewThreadButton";
 
 /**
  * The window-level action buttons (Search / Automations / Settings / New
@@ -28,6 +28,7 @@ export type MastheadActionsProps = {
   /** Directory the default New Thread action resolves to (flyout label). */
   newThreadDirectoryLabel?: string;
   newThreadFederationTargets?: readonly FederationThreadTarget[];
+  remoteProjectActions?: RemoteProjectMenuActions;
   onAddProjectDirectory?: () => void | Promise<void>;
   onOpenAutomations?: () => void;
   onOpenSettings?: () => void;
@@ -88,6 +89,7 @@ export function MastheadActions(props: MastheadActionsProps): ReactElement {
         onCreateThreadWithoutDirectory={props.onCreateThreadWithoutDirectory}
         onCreateThreadOnTarget={props.onCreateThreadOnFederationTarget}
         remoteTargets={props.newThreadFederationTargets}
+        remoteProjectActions={props.remoteProjectActions}
       />
     </div>
   );

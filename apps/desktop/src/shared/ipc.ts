@@ -12,6 +12,7 @@ export const THREAD_SEARCH_CANCEL_CHANNEL = "thread-search:cancel";
 export const FEDERATION_OPEN_WINDOW_CHANNEL = "federation:open-window";
 export const FEDERATION_GET_HEALTH_CHANNEL = "federation:get-health";
 export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outpost-host-policy";
+export const FEDERATION_REMOTE_PROJECT_CHANNEL = "federation:remote-project";
 export const FEDERATION_READ_INSTANCE_LOAD_CHANNEL =
   "federation:read-instance-load";
 export const FEDERATION_GET_DIAGNOSTICS_CHANNEL = "federation:get-diagnostics";

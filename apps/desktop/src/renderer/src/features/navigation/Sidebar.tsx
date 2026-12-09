@@ -168,7 +168,7 @@ import {
   type FederationProjectDirectory,
 } from "../chrome/useFederationProjectStates";
 import { AutomationsButton } from "../chrome/AutomationsButton";
-import { NewThreadButton } from "../chrome/NewThreadButton";
+import { NewThreadButton, type RemoteProjectMenuActions } from "../chrome/NewThreadButton";
 import { SidebarShowMore } from "./SidebarShowMore";
 import {
   runSequentialArchiveBatch,
@@ -628,6 +628,7 @@ type SidebarProps = {
   /** Whether a peer has a directory row's project, for its machine menu. */
   checkFederationTargetProject?: CheckFederationTargetProject;
   newThreadFederationTargets?: readonly FederationThreadTarget[];
+  remoteProjectActions?: RemoteProjectMenuActions;
   /** This machine's federation label, for the sub-thread machine list. */
   localMachineLabel?: string;
   /** This machine's editors and terminals, for a local thread's card. */
@@ -4684,6 +4685,7 @@ function SidebarContent(props: SidebarProps) {
               onCreateThreadWithoutDirectory={props.onCreateThreadWithoutDirectory}
               onCreateThreadOnTarget={props.onCreateThreadOnFederationTarget}
               remoteTargets={props.newThreadFederationTargets}
+              remoteProjectActions={props.remoteProjectActions}
             />
           </div>
         </header>

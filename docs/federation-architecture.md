@@ -75,6 +75,16 @@ require the dedicated `scheduled_actions` capability rather than inheriting
 broad turn control. Capability checks remain attached to every method, so an
 older or restricted peer fails closed instead of silently executing locally.
 
+Remote project management uses `remote_project_management_v1` and requires an
+owner-side grant for the authenticated viewer. Set
+`remote_project_manager_ids = ["<viewer instance ID>"]` in the owner's
+`[federation]` profile table. Desktop owners also set
+`remote_project_roots = ["/absolute/canonical/projects"]`. Outposts use the
+workspace passed to `serve --workspace`. Roots default to empty on desktop and
+the grant defaults to empty on every host. The owner runs HTTPS clones with
+its bundled Git and its own Git credential helpers. Contained callers cannot
+use these methods.
+
 Transcript images stay behind the renderer-safe `pwragent-image://` protocol.
 For a remote thread, the viewer rewrites owner-local image URLs to identify the
 owning instance and lazily fetches the validated bytes with

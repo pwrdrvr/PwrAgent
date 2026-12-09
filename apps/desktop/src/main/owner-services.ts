@@ -164,6 +164,9 @@ import type {
 } from "@pwragent/shared/contracts/federation-tools";
 import { createStarMapAgentToolsHandler } from "./star-map/star-map-agent-tools-service";
 import { createFederationAgentToolsHandler } from "./federation/federation-agent-tools-service";
+import { RemoteProjectService, remoteProjectLaunchpadRequest } from "./federation/remote-project-service";
+import { readGithubAuthToken } from "./pr-status/github-graphql-client";
+import { discoverGhCommands } from "./settings/gh-discovery";
 import { createFederatedThreadInspectionHandler } from "./federation/federated-thread-inspection-service";
 import { createFederatedThreadMutationHandler } from "./federation/federated-thread-mutation-service";
 import { createFederatedThreadControlHandler, createFederatedThreadMessageHandler } from "./federation/federated-thread-message-service";
@@ -588,6 +591,22 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
   }
   const federationRuntime = initializeDesktopFederationRuntime();
+  if (bootMode === "active-profile") {
+    federationRuntime.setRemoteProjectService(new RemoteProjectService({
+      roots: () => host.runtimePolicy
+        ? (host.runtimePolicy.remoteProjectWorkspaceRoot ? [host.runtimePolicy.remoteProjectWorkspaceRoot] : [])
+        : settings.readFederationConfig().remoteProjectRoots ?? [],
+      canManageProjects: (source) => federationRuntime.remoteProjectViewerIsUncontained(source)
+        && settings.readFederationConfig().remoteProjectManagerIds?.includes(source) === true,
+      readGithubToken: async () => {
+        const gh = await discoverGhCommands({ configuredCommand: settings.resolveGhCommandPreference() });
+        return gh.selectedCommand ? readGithubAuthToken(gh.selectedCommand, "github.com") : null;
+      },
+      register: async (project) => {
+        await registry.ensureDirectoryLaunchpad(remoteProjectLaunchpadRequest(project));
+      },
+    }));
+  }
   const resourceCheckoutsEnabled = () => getDesktopSettingsService().resolveResourceCheckoutsEnabled?.() === true;
   const resourceCheckouts = bootMode === "active-profile"
     ? await initializeResourceCheckouts(

@@ -2,6 +2,9 @@ import { flushRendererAgentEvents } from "../renderer-agent-event-delivery";
 import { disposeFederationServicesIpc, registerFederationServicesIpc } from "./federation-services";
 import { BrowserWindow, ipcMain, shell } from "electron";
 import { hostname } from "node:os";
+import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
+import { REMOTE_PROJECT_METHODS } from "../../federation/federation-backend-bridge";
+import { parseRemoteProjectRequest } from "../../federation/remote-project-input";
 import { disposeCloudflareSetupIpc, registerCloudflareSetupIpc } from "./federation-cloudflare";
 import {
   disposeComposerFilePushIpc,
@@ -74,6 +77,7 @@ import {
   FEDERATION_ACTIVITY_TOPMOST_CHANNEL,
   FEDERATION_GET_HEALTH_CHANNEL,
   FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
+  FEDERATION_REMOTE_PROJECT_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
   FEDERATION_GENERATE_INVITE_CHANNEL,
@@ -146,9 +150,19 @@ export function registerFederationIpcHandlers(): void {
     FEDERATION_SET_ENABLED_CHANNEL,
     FEDERATION_OPEN_ACTIVITY_CHANNEL,
     FEDERATION_ACTIVITY_TOPMOST_CHANNEL,
+    FEDERATION_REMOTE_PROJECT_CHANNEL,
   ]) {
     ipcMain.removeHandler(channel);
   }
+  const remoteProject: InvokeRemoteProject = async (instanceId, request) => {
+    if (!isFederationInstanceId(instanceId) || !request || !Object.hasOwn(REMOTE_PROJECT_METHODS, request.action)) {
+      throw new Error("Invalid remote project request.");
+    }
+    return await getDesktopFederationRuntime().remoteProject(
+      { scope: "remote", instanceId }, parseRemoteProjectRequest(request.action, request),
+    );
+  };
+  ipcMain.handle(FEDERATION_REMOTE_PROJECT_CHANNEL, (_event, instanceId, request) => remoteProject(instanceId, request));
   ipcMain.handle(FEDERATION_READ_ACTIVITY_CHANNEL, (_event, request?: ReadFederationActivityRequest) =>
     getDesktopFederationRuntime().activity({
       includeHistory: request?.includeHistory !== false,
@@ -596,6 +610,7 @@ function readPinDisposition(value: unknown): FederationPinDisposition {
 
 export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_READ_ACTIVITY_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_REMOTE_PROJECT_CHANNEL);
   ipcMain.removeHandler(FEDERATION_RESET_ACTIVITY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_TRAFFIC_CAPTURE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_ENABLED_CHANNEL);

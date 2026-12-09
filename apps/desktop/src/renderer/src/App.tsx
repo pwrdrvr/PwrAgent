@@ -92,12 +92,15 @@ import { useThreadJump } from "./features/navigation/useThreadJump";
 import { useLensHotkeys } from "./features/navigation/useLensHotkeys";
 import { revealSelectedSidebarThreadRow } from "./features/navigation/reveal-selected-thread-row";
 import { AppTitleBar } from "./features/chrome/AppTitleBar";
+import type { RemoteProjectMenuActions } from "./features/chrome/NewThreadButton";
+import { REMOTE_PROJECT_MANAGEMENT_CAPABILITY } from "@pwragent/shared/contracts/remote-projects";
 import {
   buildFederationThreadTargets,
   listedFederationPeerTargets,
 } from "./features/chrome/federation-thread-targets";
 import { FederationDisplayLabelsProvider, federationLocalDisplayLabel } from "./lib/federation-display-label";
 import { buildThreadHandoffTargets } from "./features/federation/thread-handoff-targets";
+import { RemoteProjectDialog } from "./features/federation/RemoteProjectDialog";
 import {
   SendThreadToMachineDialog,
   type FindThreadHandoffRepository,
@@ -785,6 +788,20 @@ function DesktopAppShell(props: {
     () => buildFederationThreadTargets(liveFederationHealth),
     [liveFederationHealth],
   );
+  const [remoteProjectDialog, setRemoteProjectDialog] = useState<{
+    target: RemoteProjectMenuActions["targets"][number];
+    returnFocus: { current: HTMLButtonElement | null };
+  }>();
+  const invokeRemoteProject = desktopApi?.remoteProject;
+  const remoteProjectActions = useMemo<RemoteProjectMenuActions | undefined>(() => {
+    if (!invokeRemoteProject || liveFederationHealth?.memberContainment?.effectiveRole === "contained") return;
+    const capable = new Set(liveFederationHealth?.peers.filter((peer) => peer.status === "connected"
+      && peer.capabilities.includes(REMOTE_PROJECT_MANAGEMENT_CAPABILITY)).map((peer) => peer.id));
+    return {
+      targets: federationMachines.filter((target) => capable.has(target.instanceId)),
+      open: (target, trigger) => setRemoteProjectDialog({ target, returnFocus: { current: trigger } }),
+    };
+  }, [federationMachines, invokeRemoteProject, liveFederationHealth]);
   useEffect(() => {
     return desktopApi?.onWindowFocus?.(() => {
       refreshFederationHealth();
@@ -3823,6 +3840,7 @@ function DesktopAppShell(props: {
     creatingThread: Boolean(navigation.creatingThread),
     newThreadDirectoryLabel: navigation.newThreadDirectoryLabel,
     newThreadFederationTargets: listedNewThreadFederationTargets,
+    remoteProjectActions,
     onAddProjectDirectory: readRendererFederationTarget()
       ? undefined
       : addProjectDirectory,
@@ -4568,6 +4586,21 @@ function DesktopAppShell(props: {
             )}
           </LiveThreadHandoff>
         ) : null}
+        {remoteProjectDialog && invokeRemoteProject ? (
+          <RemoteProjectDialog
+            instanceId={remoteProjectDialog.target.instanceId}
+            machine={remoteProjectDialog.target.shortLabel ?? remoteProjectDialog.target.label}
+            invoke={invokeRemoteProject}
+            returnFocus={remoteProjectDialog.returnFocus}
+            onClose={() => setRemoteProjectDialog(undefined)}
+            onStartChat={(project) => {
+              const instanceId = remoteProjectDialog.target.instanceId;
+              setRemoteProjectDialog(undefined);
+              setMainView("thread");
+              void navigation.openRegisteredFederatedProject({ scope: "remote", instanceId }, project.directoryKey);
+            }}
+          />
+        ) : null}
         {continueAfter ? (
           <ContinueAfterDialog
             key={`${continueAfter.thread.federation?.ref.target.scope === "remote" ? continueAfter.thread.federation.ref.target.instanceId : "local"}:${continueAfter.thread.source}:${continueAfter.thread.id}`}
@@ -4742,6 +4775,7 @@ function DesktopAppShell(props: {
               });
             }}
             newThreadFederationTargets={newThreadFederationTargets}
+            remoteProjectActions={remoteProjectActions}
             localMachineLabel={federationLocalDisplayLabel(liveFederationHealth)}
             localApplications={settings.snapshot?.applications}
             contextWindows={navigation.contextWindows}

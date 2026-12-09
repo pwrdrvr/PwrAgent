@@ -1,0 +1,63 @@
+import { useState } from "react";
+import { createRoot } from "react-dom/client";
+import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
+import "../src/renderer/src/styles/fonts.css";
+import "../src/renderer/src/styles/app.css";
+import { NewThreadButton } from "../src/renderer/src/features/chrome/NewThreadButton";
+import { RemoteProjectDialog } from "../src/renderer/src/features/federation/RemoteProjectDialog";
+import { checkInteractiveHitTests, checkNoHorizontalOverflow } from "./ui-invariants";
+
+const params = new URLSearchParams(location.search);
+document.documentElement.dataset.theme = params.get("theme") ?? "dark";
+const rootPath = "/home/outpost/workspace";
+const target = { instanceId: "fixture-linux", label: "Build box / studio", availability: "available" } as const;
+const invoke: InvokeRemoteProject = async (_instanceId, request) => {
+  switch (request.action) {
+    case "listRoots": return { action: request.action, roots: [rootPath, "/srv/team"] };
+    case "browse": {
+      if (request.location.segments[0] === "restricted") throw new Error("The folder is unavailable.");
+      const folders = request.location.segments.length ? [] : ["docs", "orbit-web", "restricted"];
+      return { action: request.action, folders: folders.filter((folder) => !request.filter || folder.includes(request.filter)), truncated: false };
+    }
+    case "clone":
+      if (request.url.includes("/private")) throw new Error("The repository could not be accessed. Check Git credentials on the owning instance.");
+      return { action: request.action, project: { directoryKey: `directory:${rootPath}/orbit-web`, directoryPath: `${rootPath}/orbit-web`, directoryLabel: "orbit-web" } };
+    case "cancelClone": return { action: request.action, requested: false };
+    case "register": {
+      const name = request.location.segments.at(-1) ?? "workspace";
+      const directoryPath = [request.location.root, ...request.location.segments].join("/");
+      return { action: request.action, project: { directoryKey: `directory:${directoryPath}`, directoryPath, directoryLabel: name } };
+    }
+  }
+};
+
+function Fixture() {
+  const [opener, setOpener] = useState<{ current: HTMLElement | null }>();
+  const [started, setStarted] = useState("");
+  return <main style={{ background: "var(--bg-sidebar)", minHeight: "100vh", padding: "24px 256px" }}>
+    <NewThreadButton directoryLabel="orbit-web" remoteTargets={[target]} onCreateThread={() => {}}
+      onAddProjectDirectory={() => {}} onCreateThreadWithoutDirectory={() => {}} onCreateThreadOnTarget={() => {}}
+      remoteProjectActions={params.has("before") ? undefined : {
+        targets: [target], open: (_target, trigger) => setOpener({ current: trigger }),
+      }} />
+    {opener ? <RemoteProjectDialog instanceId={target.instanceId} machine={target.label} returnFocus={opener}
+      invoke={invoke} onClose={() => setOpener(undefined)} onStartChat={(project) => {
+        setStarted(project.directoryKey);
+        setOpener(undefined);
+      }} /> : null}
+    <output>{started}</output>
+  </main>;
+}
+
+Object.assign(window, {
+  checkRemoteProjectGeometry() {
+    const dialog = document.querySelector(".remote-project")!;
+    return {
+      overflow: checkNoHorizontalOverflow(dialog, { surface: "Add a remote project" }),
+      hitTests: checkInteractiveHitTests(dialog, {
+        surface: "Add a remote project", selector: "button, input:not([type=radio])", clipElement: dialog,
+      }),
+    };
+  },
+});
+createRoot(document.getElementById("root")!).render(<Fixture />);
