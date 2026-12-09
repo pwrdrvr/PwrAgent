@@ -601,6 +601,10 @@ export function resolveEffectivePermissions(
 ): RbacResolution {
   const roleById = new Map<string, RbacRoleDefinition>();
   for (const role of input.roles) {
+    const existing = roleById.get(role.id);
+    if (existing?.builtIn && !role.builtIn) {
+      continue;
+    }
     roleById.set(role.id, role);
   }
 
@@ -670,7 +674,9 @@ const COMMAND_VERB_PERMISSIONS: Record<string, MessagingPermissionId> = {
 export function permissionForCommandVerb(
   verb: string,
 ): MessagingPermissionId | undefined {
-  return COMMAND_VERB_PERMISSIONS[verb];
+  return Object.hasOwn(COMMAND_VERB_PERMISSIONS, verb)
+    ? COMMAND_VERB_PERMISSIONS[verb]
+    : undefined;
 }
 
 /**
@@ -755,7 +761,9 @@ export function permissionForActionId(
   if (actionId.startsWith("todo:")) {
     return permissionForTodoActionId(actionId);
   }
-  return STATUS_ACTION_PERMISSIONS[actionId];
+  return Object.hasOwn(STATUS_ACTION_PERMISSIONS, actionId)
+    ? STATUS_ACTION_PERMISSIONS[actionId]
+    : undefined;
 }
 
 function permissionForTodoActionId(
@@ -1018,26 +1026,27 @@ const THREAD_MUTATION_FIELD_PERMISSIONS: Record<
 export function toolArgsTargetRemoteInstance(
   args: Record<string, unknown> | null | undefined,
 ): boolean {
-  if (!args || typeof args !== "object") {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
     return false;
   }
-  const instanceId = args.instanceId;
+  const instanceId = Object.hasOwn(args, "instanceId") ? args.instanceId : undefined;
   if (typeof instanceId === "string" && instanceId.trim().length > 0) {
     return true;
   }
-  return args.includeRemote === true;
+  return Object.hasOwn(args, "includeRemote") && args.includeRemote === true;
 }
 
 export function permissionsForThreadMutation(
   args: Record<string, unknown> | null | undefined,
 ): MessagingPermissionId[] {
-  if (!args || typeof args !== "object") {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
     return [];
   }
   const required = new Set<MessagingPermissionId>();
   for (const field of Object.keys(
     THREAD_MUTATION_FIELD_PERMISSIONS,
   ) as (keyof ThreadMutationFields)[]) {
+    if (!Object.hasOwn(args, field)) continue;
     const value = args[field];
     if (value === undefined) continue;
     for (const permission of THREAD_MUTATION_FIELD_PERMISSIONS[field](value)) {

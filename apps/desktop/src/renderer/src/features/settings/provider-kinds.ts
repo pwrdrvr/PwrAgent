@@ -5,17 +5,41 @@ import {
   type DecisionModelListing,
   type DecisionProviderId,
 } from "@pwragent/shared/decision-models";
-import { type DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import {
-  DECISION_PROVIDER_FOCUS,
-  DECISION_PROVIDER_NAMES,
-  decisionSecrets,
-} from "./DecisionModelSettings";
-import {
-  OPENAI_DECISIONS_FOCUS,
-  openAIDecisionsEnabled,
-  openAIDecisionsKeyState,
-} from "./OpenAIDecisionsSettings";
+  type DesktopSettingsSecretState,
+  type DesktopSettingsSnapshot,
+} from "@pwragent/shared/contracts/settings";
+
+// The providers' routes, names and on/off state live here rather than in
+// their panes, so the nav and the jump palette's Settings results can list
+// them without loading the panes.
+
+export const DECISION_PROVIDER_FOCUS: Record<DecisionProviderId, string> = {
+  local: "decision-local",
+  jev: "decision-jev",
+};
+
+export const DECISION_PROVIDER_NAMES: Record<DecisionProviderId, string> = {
+  local: "Local decision model",
+  jev: "TypeSafe Jev",
+};
+
+const UNSET_SECRET: DesktopSettingsSecretState = { configured: false, source: "unset", writable: false };
+
+export function decisionSecrets(snapshot: DesktopSettingsSnapshot) {
+  return snapshot.models.decisionSecrets ?? { localApiKey: UNSET_SECRET, jevApiKey: UNSET_SECRET };
+}
+
+export const OPENAI_DECISIONS_FOCUS = "openai-decisions";
+
+export function openAIDecisionsKeyState(snapshot: DesktopSettingsSnapshot): DesktopSettingsSecretState {
+  return snapshot.models.openaiDecisions?.apiKey ?? UNSET_SECRET;
+}
+
+/** Whether agents may run decisions on OpenAI. On unless turned off. */
+export function openAIDecisionsEnabled(snapshot: DesktopSettingsSnapshot): boolean {
+  return snapshot.models.openaiDecisions?.enabled !== false;
+}
 
 export const AUDIO_TRANSCRIPTION_FOCUS = "audio-transcription";
 

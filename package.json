@@ -54,6 +54,7 @@
     "eval:review:score": "pnpm --filter @pwragent/evals review:score",
     "eval:review:compare": "pnpm --filter @pwragent/evals review:compare",
     "eval:review:verify-isolation": "pnpm --filter @pwragent/evals review:verify-isolation",
+    "eval:start-review": "pnpm --filter @pwragent/evals start-review",
     "test": "node ./scripts/run-vitest.mjs",
     "test:process-budgets": "node ./scripts/run-process-fanout-budgets.mjs",
     "test:sqlite-writes": "node ./scripts/run-sqlite-write-report.mjs",

@@ -3060,6 +3060,46 @@ textarea,
   font-weight: 600;
 }
 
+/* A Settings result's label is what the operator is reading, so it keeps its
+   whole width and its place: AI Providers › Codex › Agent dispatch fills only
+   what is left, from a zero basis, and ends in an ellipsis. The label shrinks
+   only once the path has nothing left to give. A shrink ratio between the two
+   still trimmed the label by a fraction of a pixel, enough for an ellipsis. */
+.jump-palette__row--setting .jump-palette__row-title {
+  flex: 0 1 auto;
+}
+
+.jump-palette__row-path {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jump-palette__row.is-active .jump-palette__row-path {
+  color: var(--text-secondary);
+}
+
+/* Why a Settings result is not on screen yet ("Connect Linear first"). Words,
+   not a colour, as in Settings search. */
+.jump-palette__row-reason {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* The row into Settings search reads as a way on, not one more result. */
+.jump-palette__row-title--quiet {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
 /* The sidebar row's time column, in its type. It never shrinks, so the title
    and branch give way first. Its minimum fits the widest date label ("May 28",
    41.7px in Geist at 12px), so the project chips beside it line up down the
@@ -15613,7 +15653,9 @@ button.stack-display__thread,
 
 .codex-config-warning-banner {
   position: fixed;
-  z-index: 82;
+  /* App-level warnings must stay visible over full-window surfaces such as
+     Settings and Automations (120), matching `.app-toast-stack` (140). */
+  z-index: 140;
   top: 16px;
   right: 16px;
   display: grid;
@@ -15631,6 +15673,10 @@ button.stack-display__thread,
   box-shadow: var(--shadow-popover);
   animation: app-update-banner-enter 160ms ease-out;
   -webkit-app-region: no-drag;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .codex-config-warning-banner {
+  top: calc(var(--win-titlebar-h) + 16px);
 }
 
 .codex-config-warning-banner__content {
@@ -26992,7 +27038,9 @@ button.stack-display__thread,
 
 .settings-confirm-modal {
   position: fixed;
-  z-index: 120;
+  /* Clear full-window Settings/Automations (120) when portalled to body while
+     staying below the strip titlebar (130), notices (140), and Select (150). */
+  z-index: 125;
   inset: 0;
   display: flex;
   align-items: center;
@@ -27000,6 +27048,10 @@ button.stack-display__thread,
   padding: 24px;
   background: var(--scrim-strong);
   isolation: isolate;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .settings-confirm-modal {
+  top: var(--win-titlebar-h);
 }
 
 .settings-confirm-dialog {
@@ -60805,7 +60857,9 @@ button.composer__subthread-source-parent:hover {
 
 .full-access-warning-modal {
   position: fixed;
-  z-index: 110;
+  /* Clear full-window Settings/Automations (120) and handoff dialogs (100)
+     while staying below the strip titlebar (130), notices (140), and Select (150). */
+  z-index: 125;
   inset: 0;
   display: flex;
   align-items: center;
@@ -60813,6 +60867,10 @@ button.composer__subthread-source-parent:hover {
   padding: 24px;
   background: var(--scrim-strong);
   isolation: isolate;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .full-access-warning-modal {
+  top: var(--win-titlebar-h);
 }
 
 .full-access-warning-dialog {
@@ -64821,10 +64879,25 @@ select.composer__review-input {
     overflow: auto;
   }
 
-  .app-shell {
+  /* Only stack the shell vertically when the sidebar is actually shown.
+     Focused / secondary windows with `data-sidebar-hidden="true"` have no
+     sidebar to stack above `<main>`, so keeping the full-height flex shell
+     prevents `.thread-view__primary` from collapsing to intrinsic content
+     height and clipping the pinned `.context-rail` tabs. */
+  .app-shell:not([data-sidebar-hidden="true"]) {
     height: auto;
     overflow: visible;
     grid-template-columns: 1fr;
+    /* Sidebar is stacked vertically rather than beside `<main>`, so reclaim
+       its horizontal footprint for `--context-rail-effective`. */
+    --sidebar-reserve: 0px;
+  }
+
+  /* Match the specificity of the win32/linux titlebar `.app-shell` rule
+     (`height: calc(100dvh - var(--win-titlebar-h))`) so narrow stacked shells
+     also switch to `height: auto` on Windows and Linux. */
+  :root:is([data-platform="win32"], [data-platform="linux"]) .app-shell:not([data-sidebar-hidden="true"]) {
+    height: auto;
   }
 
   .sidebar {
@@ -64834,7 +64907,7 @@ select.composer__review-input {
     border-bottom: 1px solid var(--border-subtle);
   }
 
-  .app-main {
+  .app-shell:not([data-sidebar-hidden="true"]) > .app-main {
     display: block;
     overflow: visible;
     padding: 20px 16px 24px;
@@ -64842,8 +64915,12 @@ select.composer__review-input {
 
   .app-shell__settings-layer {
     position: fixed;
-    overflow: auto;
-    padding: 20px 16px 24px;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  :root:is([data-platform="win32"], [data-platform="linux"]) .app-shell__settings-layer {
+    top: var(--win-titlebar-h);
   }
 
   .thread-header__title {
@@ -65236,7 +65313,12 @@ select.composer__review-input {
 .get-started-overlay {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  /* Replay Get Started can open while Settings or Automations (120) is active;
+     stay above those full-window layers and below the strip titlebar (130),
+     notices (140), and Select popovers (150). Keep `inset: 0` on every
+     platform so the `.get-started` card stays centered in the viewport while
+     `.app-titlebar` (130) remains unobstructed above the scrim. */
+  z-index: 125;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -65732,11 +65814,15 @@ select.composer__review-input {
 .onboarding-wizard-overlay {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 125;
   display: flex;
   align-items: center;
   justify-content: center;
   -webkit-app-region: no-drag;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .onboarding-wizard-overlay {
+  top: var(--win-titlebar-h);
 }
 /* Focused as a whole on open, ahead of its first control (Close
    onboarding). Its ring would outline the entire window. */

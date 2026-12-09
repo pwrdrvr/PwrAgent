@@ -1264,6 +1264,17 @@ function FactoryWorkspace(props: {
     () => scopedProjects.map((project) => project.key),
     [scopedProjects],
   );
+  const deliveryLoopProjectKeys = useMemo(() => {
+    if (
+      props.overlay === "policy"
+      && autopilotSelectedKey
+      && !scopedProjectKeys.includes(autopilotSelectedKey)
+      && projectByKey.has(autopilotSelectedKey)
+    ) {
+      return [...scopedProjectKeys, autopilotSelectedKey];
+    }
+    return scopedProjectKeys;
+  }, [autopilotSelectedKey, projectByKey, props.overlay, scopedProjectKeys]);
   const linearTeamByProject = useMemo(() => {
     const record: Record<string, string | undefined> = {};
     for (const project of props.projects) {
@@ -1275,11 +1286,15 @@ function FactoryWorkspace(props: {
 
   const deliveryLoopState = useFactoryDeliveryLoops({
     command: props.deliveryLoop,
-    projectKeys: scopedProjectKeys,
+    projectKeys: deliveryLoopProjectKeys,
     linearTeamByProject,
     refreshNonce: autopilotRefreshNonce,
     refreshOnSync: homeView === "backlog",
   });
+  const scopedDeliveryLoopSnapshots = useMemo(() => {
+    const scopedSet = new Set(scopedProjectKeys);
+    return deliveryLoopState.snapshots.filter((snapshot) => scopedSet.has(snapshot.projectKey));
+  }, [deliveryLoopState.snapshots, scopedProjectKeys]);
 
   // Build rows & queue items across all loaded projects with per-project memoization
   // so updating one project's PR detail or policy rebuilds only that project (O(M), not O(P * M)).
@@ -1683,10 +1698,10 @@ function FactoryWorkspace(props: {
   );
   const deliveryLoopOpenCount = useMemo(
     () => countOpenDeliveryLoopIssues(
-      deliveryLoopState.snapshots,
+      scopedDeliveryLoopSnapshots,
       new Set(backlogTodos.map((todo) => todo.id)),
     ),
-    [backlogTodos, deliveryLoopState.snapshots],
+    [backlogTodos, scopedDeliveryLoopSnapshots],
   );
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
 
@@ -3436,7 +3451,7 @@ function FactoryWorkspace(props: {
               localMachineLabel={federationTodos.localMachineLabel}
               startHostOptions={federationTodos.startHostOptions}
               deliveryLoopSnapshot={primaryProjectKey ? deliveryLoopState.snapshotsByProject[primaryProjectKey] : undefined}
-              deliveryLoopSnapshots={deliveryLoopState.snapshots}
+              deliveryLoopSnapshots={scopedDeliveryLoopSnapshots}
               deliveryLoopBusy={deliveryLoopState.busy}
               deliveryLoopProject={primaryProject}
               linearTeamKey={autopilotSnapshots[primaryProjectKey ?? ""]?.policy.intake.linearTeam}
@@ -3589,6 +3604,12 @@ function FactoryWorkspace(props: {
               federationPolicyBusy={federationPolicyBusy}
               onSetPeerAutopilotMode={handleSetPeerAutopilotMode}
               onSetRefineryHost={handleSetRefineryHost}
+              deliveryLoopSnapshot={
+                deliveryLoopState.snapshotsByProject[effectiveAutopilotProject.key]?.projectKey === effectiveAutopilotProject.key
+                  ? deliveryLoopState.snapshotsByProject[effectiveAutopilotProject.key]
+                  : undefined
+              }
+              onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommandResult : undefined}
               onSelectProject={(nextKey) => {
                 setAutopilotSelectedKey(nextKey);
                 setAutopilotSavedLabel(undefined);

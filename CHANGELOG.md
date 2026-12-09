@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.14 - 2026-12-08
+
+- Settings and MCP - Search for pages, cards, and individual settings. Add MCP servers from an inline card, connect multiple accounts to the same server URL, and use GitHub Enterprise hosts with GitHub MCP.
+- Federation - Pair with short codes, QR codes, or deep links. Short-code pairing uses CPace v2, and setup can verify that the peer is reachable through the selected route, including Cloudflare Access.
+- Factory - Work with remote-only projects, control Semi-auto on peers, and continue linked work after multiple PRs merge. Keep PR cards scoped to opted-in repositories and explicitly linked or imported work.
+- Managed Reviews - Discover available review options and configure whether to approve automatically.
+- Reliability - Preserve Windows tool images in live and reopened transcripts, keep Federation summaries consistent during refreshes, and require an existing Codex home when using saved sign-in.
+
 ## v1.6.13 - 2026-12-08
 
 - Factory - Run pre-PR threads, managed reviews, and workflow steps across Federation peers. Improve the layout of Factory controls and keep project scope consistent when reading Factory data.

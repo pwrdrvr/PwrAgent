@@ -5,6 +5,13 @@ import type {
   FactoryAutopilotProjectSnapshot,
   FactoryLocalProjectPolicy,
 } from "@pwragent/shared/factory-autopilot";
+import {
+  DEFAULT_FACTORY_STAGE_WIP_CAPS,
+  type FactoryDeliveryLoopCommand,
+  type FactoryDeliveryLoopSnapshot,
+  type FactoryDeliveryLoopStageWipCaps,
+  type FactoryPlacementPolicy,
+} from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type {
   FactoryFederationRepositoryPolicySummary,
@@ -37,6 +44,11 @@ import { useSettingsDraft } from "../settings/useSettingsDraft";
 import { rememberFactoryPolicyHandoff } from "./factory-handoffs";
 import { factoryTaskStarter } from "./factory-start-task";
 import { FactoryWorkflowLibraryView, FactoryWorkflowSection } from "./FactoryWorkflowEditor";
+import {
+  PlacementIsolationSection,
+  toPlacementHostUiOptions,
+  type PlacementHostUiOption,
+} from "./FactoryPlacementControls";
 import { formatFactoryError } from "./prepare-for-merge";
 
 const TIER1_PROVIDER_OPTIONS: readonly SelectOption<FactoryReviewTier1ProviderPreference>[] = [
@@ -268,6 +280,8 @@ export function FactoryLocalAutopilotPanel(props: {
   federationPolicyBusy?: boolean;
   onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<void> | void;
   onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
+  deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
+  onDeliveryLoopCommand?: (command: FactoryDeliveryLoopCommand) => Promise<unknown> | void;
 }) {
   const {
     projects,
@@ -288,6 +302,8 @@ export function FactoryLocalAutopilotPanel(props: {
     federationPolicyBusy,
     onSetPeerAutopilotMode,
     onSetRefineryHost,
+    deliveryLoopSnapshot,
+    onDeliveryLoopCommand,
   } = props;
   const projectSelectId = useId();
   const reviewPolicySelectId = useId();
@@ -392,9 +408,101 @@ export function FactoryLocalAutopilotPanel(props: {
     && (isRemoteOnly || peerPolicyHosts.length > 0 || (federationPolicySummary.hosts.length > 1)),
   );
 
-  const applyPatch = (patch: FactoryLocalProjectPolicy) => {
-    void onUpdateLocalPolicy(selectedProject.key, patch);
-  };
+  const placementUiHosts = useMemo<PlacementHostUiOption[]>(() => {
+    if (deliveryLoopSnapshot?.placementHosts && deliveryLoopSnapshot.placementHosts.length > 0) {
+      return toPlacementHostUiOptions(deliveryLoopSnapshot.placementHosts);
+    }
+    if (federationPolicySummary?.hosts && federationPolicySummary.hosts.length > 0) {
+      return federationPolicySummary.hosts.map((host) => {
+        const isContained = Boolean(host.isContainedOutpost || (host.isOutpost && host.effectiveRole === "contained"));
+        const online = host.isLocal || host.status === "connected";
+        return {
+          instanceId: host.instanceId,
+          label: host.instanceLabel,
+          kind: isContained ? "outpost" : host.isLocal ? "local" : "peer",
+          state: online ? "online" : "offline",
+          slotsFree: online ? 2 : 0,
+          slotsTotal: 2,
+        };
+      });
+    }
+    return [];
+  }, [deliveryLoopSnapshot?.placementHosts, federationPolicySummary?.hosts]);
+
+  const effectivePlacementPolicy = useMemo<FactoryPlacementPolicy>(() => {
+    const fromLoop = deliveryLoopSnapshot?.config.placement;
+    const fromPolicy = snapshot?.policy.placement;
+    const repoEnforced = snapshot?.policy.repoPlacement?.requireOutpostForExternalPrs === true;
+    const hasLoopPin = fromLoop !== undefined && ("executionTarget" in fromLoop || "pinnedInstanceId" in fromLoop);
+    const pinnedInstanceId = hasLoopPin ? fromLoop.pinnedInstanceId : fromPolicy?.pinnedInstanceId;
+    const pinnedHostLabel = hasLoopPin ? fromLoop.pinnedHostLabel : fromPolicy?.pinnedHostLabel;
+    return {
+      executionTarget: fromLoop?.executionTarget ?? fromPolicy?.executionTarget ?? "any",
+      ...(pinnedInstanceId ? { pinnedInstanceId } : {}),
+      ...(pinnedHostLabel ? { pinnedHostLabel } : {}),
+      requireOutpostForExternalPrs: repoEnforced || Boolean(
+        fromLoop?.requireOutpostForExternalPrs ?? fromPolicy?.requireOutpostForExternalPrs,
+      ),
+    };
+  }, [deliveryLoopSnapshot?.config.placement, snapshot?.policy.placement, snapshot?.policy.repoPlacement]);
+
+  const placementRequirementSource: "profile" | "repo" =
+    snapshot?.policy.repoPlacement?.requireOutpostForExternalPrs === true
+      ? "repo"
+      : "profile";
+
+  const waitingOutpostStats = useMemo(() => {
+    let waitingCount = 0;
+    let waitingExternalCount = 0;
+    for (const item of deliveryLoopSnapshot?.issues ?? []) {
+      if (
+        item.placementBlockedReason === "external_pr_requires_contained_outpost"
+        || item.placementBlockedReason === "no_contained_outpost_available"
+      ) {
+        waitingCount += 1;
+        if (item.placementBlockedReason === "external_pr_requires_contained_outpost" || item.isExternalContributor) {
+          waitingExternalCount += 1;
+        }
+      }
+    }
+    return { waitingCount, waitingExternalCount };
+  }, [deliveryLoopSnapshot?.issues]);
+
+  const effectiveStageCaps = useMemo<FactoryDeliveryLoopStageWipCaps>(() => {
+    const source = deliveryLoopSnapshot?.config.caps.stageWip
+      ?? snapshot?.policy.autopilot.maxConcurrentByState;
+    return {
+      implement: source?.implement ?? DEFAULT_FACTORY_STAGE_WIP_CAPS.implement,
+      fix: source?.fix ?? DEFAULT_FACTORY_STAGE_WIP_CAPS.fix,
+      review: source?.review ?? DEFAULT_FACTORY_STAGE_WIP_CAPS.review,
+      preflight: source?.preflight ?? DEFAULT_FACTORY_STAGE_WIP_CAPS.preflight,
+      reservedReviewSlots: source?.reservedReviewSlots ?? DEFAULT_FACTORY_STAGE_WIP_CAPS.reservedReviewSlots,
+      ...(source?.maxTotalConcurrent !== undefined
+        ? { maxTotalConcurrent: source.maxTotalConcurrent }
+        : DEFAULT_FACTORY_STAGE_WIP_CAPS.maxTotalConcurrent !== undefined
+          ? { maxTotalConcurrent: DEFAULT_FACTORY_STAGE_WIP_CAPS.maxTotalConcurrent }
+          : {}),
+    };
+  }, [deliveryLoopSnapshot?.config.caps.stageWip, snapshot?.policy.autopilot.maxConcurrentByState]);
+
+  const stageCapCeilings = useMemo(() => ({
+    implement: Math.max(8, effectiveStageCaps.implement),
+    fix: Math.max(8, effectiveStageCaps.fix),
+    review: Math.max(8, effectiveStageCaps.review),
+    preflight: Math.max(4, effectiveStageCaps.preflight),
+    reservedReviewSlots: Math.max(effectiveStageCaps.reservedReviewSlots, Math.min(4, effectiveStageCaps.review)),
+    total: Math.max(
+      16,
+      effectiveStageCaps.maxTotalConcurrent ?? 0,
+      effectiveStageCaps.implement
+        + effectiveStageCaps.fix
+        + effectiveStageCaps.review
+        + effectiveStageCaps.preflight,
+    ),
+  }), [effectiveStageCaps]);
+
+  const applyPatch = (patch: FactoryLocalProjectPolicy): Promise<void> | void =>
+    onUpdateLocalPolicy(selectedProject.key, patch);
 
   if (libraryOpen && workflowLibrary && onSaveWorkflowLibrary) {
     return (
@@ -627,6 +735,54 @@ export function FactoryLocalAutopilotPanel(props: {
           onChange={(nextBackend) => applyPatch({ preferredBackend: nextBackend })}
         />
       </div>
+
+      {!isRemoteOnly ? (
+        <PlacementIsolationSection
+          policy={effectivePlacementPolicy}
+          hosts={placementUiHosts}
+          requirementSource={placementRequirementSource}
+          waitingCount={waitingOutpostStats.waitingCount}
+          waitingExternalCount={waitingOutpostStats.waitingExternalCount}
+          caps={effectiveStageCaps}
+          ceilings={stageCapCeilings}
+          disabled={Boolean(busy)}
+          onUpdatePlacement={(nextPlacement) => {
+            const runLoopUpdate = () => {
+              if (onDeliveryLoopCommand && deliveryLoopSnapshot?.projectKey === selectedProject.key) {
+                void onDeliveryLoopCommand({
+                  action: "set_placement_policy",
+                  projectKey: selectedProject.key,
+                  placement: nextPlacement,
+                });
+              }
+            };
+            const patchResult = applyPatch({ placement: nextPlacement });
+            if (patchResult && typeof patchResult.then === "function") {
+              void patchResult.then(runLoopUpdate, runLoopUpdate);
+            } else {
+              runLoopUpdate();
+            }
+          }}
+          onUpdateStageCaps={(nextCaps) => {
+            const runLoopUpdate = () => {
+              if (onDeliveryLoopCommand && deliveryLoopSnapshot?.projectKey === selectedProject.key) {
+                void onDeliveryLoopCommand({
+                  action: "update_caps",
+                  projectKey: selectedProject.key,
+                  caps: { stageWip: nextCaps },
+                });
+              }
+            };
+            const patchResult = applyPatch({ stageWipCaps: nextCaps });
+            if (patchResult && typeof patchResult.then === "function") {
+              void patchResult.then(runLoopUpdate, runLoopUpdate);
+            } else {
+              runLoopUpdate();
+            }
+          }}
+          onShowWaiting={onOpenBacklog}
+        />
+      ) : null}
 
       {effectiveMode !== "off" && snapshot ? (
         <div className="factory-ap-field">

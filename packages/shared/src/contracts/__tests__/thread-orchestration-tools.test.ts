@@ -5,6 +5,12 @@ import {
   DEFAULT_MOVE_THREAD_WORKSPACE_STRATEGY,
   PWRAGENT_THREAD_ORCHESTRATION_ERROR_CODES,
   PWRAGENT_THREAD_ORCHESTRATION_OPERATION_NAMES,
+  START_REVIEW_AFTER_ACTIONS,
+  START_REVIEW_REQUEST_AGENT_TOOL_POLICY,
+  START_REVIEW_RUN_MODES,
+  START_REVIEW_TARGET_AGENT_TOOL_POLICY,
+  START_REVIEW_TARGET_TYPES,
+  START_REVIEW_TOOL_ARG_KEYS,
   type AttachThreadDirectoryResult,
   type AttachThreadDirectoryToolArgs,
   type DetachThreadDirectoryResult,
@@ -13,8 +19,13 @@ import {
   type HandoffTaskToolArgs,
   type MoveThreadWorkspaceResult,
   type MoveThreadWorkspaceToolArgs,
+  type StartReviewRequestAgentToolFieldPolicy,
+  type StartReviewToolArgs,
+  type StartReviewToolResult,
   type ThreadHandoffOrigin,
 } from "../thread-orchestration-tools";
+import type { StartReviewRequest } from "../agent";
+import type { AppServerReviewTarget } from "../normalized-app-server";
 
 describe("thread orchestration tool contracts", () => {
   it("defines the handoff task operation", () => {
@@ -262,5 +273,80 @@ describe("thread orchestration tool contracts", () => {
 
     expect(JSON.parse(JSON.stringify(result))).toEqual(result);
     expect(result.status).toBe("queued");
+  });
+
+  it("classifies every StartReviewRequest field and AppServerReviewTarget variant exhaustively for start_review", () => {
+    expect(START_REVIEW_RUN_MODES).toEqual([
+      "codex-sub-agent",
+      "pwragent-sub-agent",
+      "claude-code-review",
+    ]);
+    expect(START_REVIEW_AFTER_ACTIONS).toEqual(["auto-fix", "wait"]);
+    expect(START_REVIEW_TOOL_ARG_KEYS).toEqual([
+      "target",
+      "runMode",
+      "afterReview",
+      "cwd",
+      "reviewBackend",
+      "model",
+      "reasoningEffort",
+      "serviceTier",
+      "fastMode",
+    ]);
+    expect(START_REVIEW_TARGET_TYPES).toEqual([
+      "uncommittedChanges",
+      "baseBranch",
+      "pullRequest",
+      "pullRequests",
+      "commit",
+      "custom",
+      "branch",
+      "path",
+    ]);
+
+    const _policyCheck: Record<keyof StartReviewRequest, StartReviewRequestAgentToolFieldPolicy> =
+      START_REVIEW_REQUEST_AGENT_TOOL_POLICY;
+    const _targetPolicyCheck: Record<AppServerReviewTarget["type"], "supported"> =
+      START_REVIEW_TARGET_AGENT_TOOL_POLICY;
+    expect(Object.keys(_policyCheck).length).toBeGreaterThan(0);
+    expect(Object.keys(_targetPolicyCheck).length).toBe(8);
+
+    // Negative compile-time proof: adding an unclassified field to StartReviewRequest fails typecheck.
+    // @ts-expect-error hypothetical extra field is missing from StartReviewRequest policy
+    const _missingField: Record<keyof StartReviewRequest | "hypotheticalFutureField", StartReviewRequestAgentToolFieldPolicy> =
+      START_REVIEW_REQUEST_AGENT_TOOL_POLICY;
+    void _missingField;
+
+    const args = {
+      target: { type: "baseBranch", branch: "main" },
+      runMode: "pwragent-sub-agent",
+      afterReview: "auto-fix",
+      cwd: "/repo/app",
+      reviewBackend: "codex",
+      model: "gpt-6.2-astra",
+      reasoningEffort: "high",
+      serviceTier: "fast",
+      fastMode: true,
+    } satisfies StartReviewToolArgs;
+
+    const result: StartReviewToolResult = {
+      backend: "codex",
+      threadId: "thread-1",
+      pendingReviewId: "pending-review:1",
+      status: "scheduled",
+      target: args.target,
+      runMode: args.runMode,
+      afterReview: args.afterReview,
+      reviewBackend: args.reviewBackend,
+      model: args.model,
+      reasoningEffort: args.reasoningEffort,
+      serviceTier: args.serviceTier,
+      fastMode: args.fastMode,
+      cwd: args.cwd,
+      invokingTurnId: "turn-1",
+      createdAt: 1_773_000_000_000,
+      message: "Review scheduled.",
+    };
+    expect(JSON.parse(JSON.stringify(result))).toEqual(result);
   });
 });

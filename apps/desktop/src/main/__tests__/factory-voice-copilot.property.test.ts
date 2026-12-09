@@ -1394,14 +1394,15 @@ describe("Factory Voice scaling probes (linear O(n) work)", () => {
 it("advertises the same setup fields the first-use validators accept", () => {
   const tools = buildPwrAgentFactoryToolDefinitions(undefined);
   const schemaFor = (name: string) => tools.find((tool) => tool.name === name)?.inputSchema;
-  const [assign, enroll] = configureFactoryProjectWorkflowSchema.options;
+  const [assign, enroll, setItemPlacement] = configureFactoryProjectWorkflowSchema.options;
   // Codex requires one top-level object. Each action's specific fields are
   // optional in discovery and validated together on dispatch.
   const configure = setupRead.extend({
     ...assign.partial().shape,
     ...enroll.partial().shape,
+    ...setItemPlacement.partial().shape,
     ...setupRead.shape,
-    action: z.enum([assign.shape.action.value, enroll.shape.action.value]),
+    action: z.enum([assign.shape.action.value, enroll.shape.action.value, setItemPlacement.shape.action.value]),
   });
   expect(schemaFor("read_factory_project_setup")).toEqual(z.toJSONSchema(setupRead));
   expect(schemaFor("configure_factory_project_workflow")).toEqual(z.toJSONSchema(configure));

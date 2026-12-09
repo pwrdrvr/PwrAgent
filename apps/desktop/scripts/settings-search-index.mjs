@@ -43,6 +43,8 @@ export const SETTINGS_SEARCH_INDEX_PATH = path.join(
 );
 
 const SCREEN_FILE = "features/settings/SettingsScreen.tsx";
+/** Declares the `SettingsSection` union, which the screen and palette share. */
+const SECTIONS_FILE = "features/settings/settings-nav.ts";
 const SECTION_BODY = "SettingsSectionBody";
 const SCAN_DIRS = [
   { dir: "features/settings", skip: new Set(["__tests__", "guided-setup"]) },
@@ -246,17 +248,17 @@ export function buildSettingsSearchIndex() {
     }
   }
 
-  // The section ids, from SettingsScreen's `SettingsSection` union.
-  const screen = files.find((file) => file.rel === SCREEN_FILE)?.source;
+  // The section ids, from the `SettingsSection` union.
+  const sections = files.find((file) => file.rel === SECTIONS_FILE)?.source;
   const sectionIds = [];
-  screen?.forEachChild((node) => {
+  sections?.forEachChild((node) => {
     if (ts.isTypeAliasDeclaration(node) && node.name.text === "SettingsSection" && ts.isUnionTypeNode(node.type)) {
       for (const member of node.type.types) {
         if (ts.isLiteralTypeNode(member) && ts.isStringLiteral(member.literal)) sectionIds.push(member.literal.text);
       }
     }
   });
-  if (sectionIds.length === 0) problems.push(`No SettingsSection union found in ${SCREEN_FILE}.`);
+  if (sectionIds.length === 0) problems.push(`No SettingsSection union found in ${SECTIONS_FILE}.`);
   const resolve = (tag, fromRel) => {
     const candidates = componentsByName.get(tag) ?? [];
     return candidates.find((candidate) => candidate.rel === fromRel)

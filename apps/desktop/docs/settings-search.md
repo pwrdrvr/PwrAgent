@@ -16,6 +16,41 @@ which takes its timers as an argument; `settings-reveal.dst.property.test.ts`
 drives it on a virtual clock against an oracle of these promises, under any
 order of results, loads and time.
 
+## In the jump palette
+
+⌘K lists Settings matches for a typed query as their own group, last: after
+the threads (this instance's and other instances'), and after the projects.
+A setting therefore never takes ↵ from a thread the query also finds. The
+palette searches the same corpus with the same scoring
+(`buildSettingsSearchCorpus` in `settings-search-corpus.ts`), so a result that
+waits on a state shows the same reason, but it lists only the results the
+query names: every word in the label, keywords or page path
+(`settingsSearchNamesItem`). A description is long prose, so a common word
+finds some setting there almost every time, and that match would take plain ↵
+from the search of message content. It shows the first five and a "Show all N
+Settings matches" row, which opens Settings searching for the query, where the
+description matches are too. Nothing is listed for an empty query or one
+narrowed with `@project`, and the group waits for the thread search to answer,
+as trailing projects do, so it never becomes the row ↵ opens before a thread
+could. While nothing else is listed it also waits for other instances to
+answer; once any row leads, a slow peer delays nothing.
+`jump-palette-rows.property.test.ts` states these rules.
+
+Choosing a result opens Settings at its route with a `SettingsOpenRequest`
+(`useSettingsRouteRequests`), and `SettingsScreen` issues the reveal once the
+route opens, behind the same unsaved-changes prompt as any route change. Each
+request has a new id, so choosing the same result twice reveals it twice. The
+newest request wins: ⌘K opens over the prompt, so a result on the page already
+showing drops a prompt still open for an earlier one, and answering it can no
+longer carry the operator to a page they have moved past
+(`settings-open-request.property.test.tsx` models this against the prompt).
+
+The sections, categories and nav pages both surfaces need live in
+`settings-nav.ts`, which imports no pane. The corpus module holds the
+generated index (about 100 kB), so the palette imports it lazily on first open
+and the index stays out of the window's first chunk; Settings shares the same
+chunk.
+
 ## Where the index comes from
 
 Nobody keeps a list of settings. `scripts/settings-search-index.mjs` reads the
@@ -82,7 +117,7 @@ runtime.
 - `searchKeywords={["dark mode", "light mode"]}`: words that find the setting
   besides its label, its card and page, and its `sub` and `help` text.
 - `searchRequires="linear-connection"`: something that has to exist before
-  the setting shows. `settingsSearchRequirements` in `SettingsScreen.tsx`
+  the setting shows. `settingsSearchRequirements` in `settings-search-corpus.ts`
   decides whether it holds and where to fix it. While it does not, the result
   says so ("Connect Linear first") and opens that place instead. A
   `searchRequires` on a card applies to every setting in it. Add a new

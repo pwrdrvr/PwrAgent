@@ -394,7 +394,7 @@ export class RbacPolicyService {
       ...policy,
       enforced,
       attachments:
-        synthesizedAttachments && policy.attachments.length === 0
+        enforced && synthesizedAttachments && policy.attachments.length === 0
           ? synthesizedAttachments.map((attachment) => ({
               subject: attachment.subject,
               roleIds: [...attachment.roleIds],

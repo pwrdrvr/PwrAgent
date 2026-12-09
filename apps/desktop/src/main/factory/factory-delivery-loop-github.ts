@@ -35,6 +35,12 @@ const DELIVERY_LOOP_PR_FIELDS = `
   title
   state
   isDraft
+  isCrossRepository
+  author {
+    __typename
+    login
+  }
+  authorAssociation
   headRefName
   headRefOid
   mergeable
@@ -395,6 +401,13 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
     }
   }
 
+  const prAuthor = asRecord(node.author);
+  const prAuthorLogin = nonEmptyString(prAuthor?.login);
+  const prAuthorAssociation = node.authorAssociation !== undefined
+    ? parseAuthorAssociation(node.authorAssociation)
+    : undefined;
+  const isCrossRepository = node.isCrossRepository === true;
+
   return {
     nodeId: nonEmptyString(node.id),
     pr: {
@@ -414,6 +427,9 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
       reviews,
       reviewThreads,
       ...(externalTeamsPending.length > 0 ? { externalTeamsPending } : {}),
+      ...(prAuthorLogin ? { authorLogin: prAuthorLogin } : {}),
+      ...(prAuthorAssociation ? { authorAssociation: prAuthorAssociation } : {}),
+      ...(isCrossRepository ? { isCrossRepository: true } : {}),
     },
   };
 }
@@ -752,6 +768,28 @@ function applyOperatorReplyAssistantWatermark(
   };
 }
 
+function preservedPlacementAndLeaseFields(
+  prev: FactoryDeliveryLoopIssueInput | undefined,
+  liveTask: FactoryDeliveryLoopLiveTask | undefined,
+): Partial<FactoryDeliveryLoopIssueInput> {
+  if (!prev) return {};
+  const taskRunning = liveTask?.status === "running";
+  return {
+    ...(prev.authorLogin ? { authorLogin: prev.authorLogin } : {}),
+    ...(prev.authorAssociation ? { authorAssociation: prev.authorAssociation } : {}),
+    ...(prev.isExternalContributor !== undefined ? { isExternalContributor: prev.isExternalContributor } : {}),
+    ...(prev.placementOverride ? { placementOverride: prev.placementOverride } : {}),
+    // Always preserve prev.executionLease across hydration even when the task is no longer running
+    // so factory-delivery-loop-runtime can clear heartbeats and release CPU checkouts before dropping it.
+    // Keep canonical key order (`executionLease` before `leaseGeneration`) matching applyPlannedActionToIssue
+    // so idle JSON diffing makes zero spurious SQLite commits.
+    ...(prev.executionLease ? { executionLease: prev.executionLease } : {}),
+    ...(prev.leaseGeneration !== undefined ? { leaseGeneration: prev.leaseGeneration } : {}),
+    ...(!taskRunning && prev.placementBlockedReason ? { placementBlockedReason: prev.placementBlockedReason } : {}),
+    ...(!taskRunning && prev.placementBlockedDetail ? { placementBlockedDetail: prev.placementBlockedDetail } : {}),
+  };
+}
+
 export function mergeHydratedDeliveryLoopIssues(input: {
   linearIssues: readonly HydratedLinearIssue[];
   linearFullSync?: boolean;
@@ -912,6 +950,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
+      ...preservedPlacementAndLeaseFields(prev, reconciled.liveTask),
     });
   }
 
@@ -1012,6 +1051,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
+      ...preservedPlacementAndLeaseFields(prev, reconciled.liveTask),
     });
   }
 
@@ -1136,6 +1176,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
       ...(nextOperatorReplyAt !== undefined ? { operatorReplyAt: nextOperatorReplyAt } : {}),
       ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
+      ...preservedPlacementAndLeaseFields(effectivePrev, redMainRecurred ? undefined : reconciled.liveTask),
     });
   }
 
@@ -1189,13 +1230,14 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       merged.push(prev);
       continue;
     }
-    const { liveTask: _prevLiveTask, pr: _prevPr, ...restPrev } = prev;
+    const { liveTask: _prevLiveTask, pr: _prevPr, executionLease: _prevLease, ...restPrev } = prev;
     merged.push({
       ...restPrev,
       updatedAt: Math.max(prev.updatedAt, input.now),
       preflightStatus: reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
+      ...(prev.executionLease ? { executionLease: prev.executionLease } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
       ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
       ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),

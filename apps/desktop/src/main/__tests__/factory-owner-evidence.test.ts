@@ -12,6 +12,7 @@ import { appServerService, resetAppServerServiceForTests } from "../app-server/d
 import { runGitCommand } from "../app-server/git-executable";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
 import * as navigationIndex from "../app-server/navigation-directory-index";
+import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import * as gitExecutable from "../app-server/git-executable";
 import { resolveReviewProvenance } from "../app-server/review-provenance";
 import { collectFactoryProject, FactoryForgeCache, hasVisualProof } from "../factory/factory-evidence-collector";
@@ -100,6 +101,40 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.mocked(createThreadReviewStorage).mockReset();
   resetDesktopOverlayStoreForTests();
+});
+
+it.each(["checking", "degraded"] as const)("lists explicitly tracked projects when the navigation inventory is %s", async (state) => {
+  const fixture = createTempStateDb("factory-startup-projects-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  try {
+    const directory = path.join(fixture.tempDir, "registered");
+    const registeredKey = `directory:${directory}`;
+    const configuredKey = `directory:${path.join(fixture.tempDir, "configured")}`;
+    await store.upsertDirectoryLaunchpad({
+      directoryKey: registeredKey, directoryKind: "directory", directoryLabel: "Registered",
+      directoryPath: directory, registeredAt: 1, backend: "codex", executionMode: "default",
+      workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
+    });
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue({
+      read: () => ({ tracking: { [registeredKey]: true, [configuredKey]: true } }),
+    } as never);
+    const readPage = vi.spyOn(getDesktopNavigationQueryStore(), "readPage").mockResolvedValue({
+      protocol: 2, queryKey: "query", generation: "generation", ownerEpoch: "owner", countsRevision: "revision",
+      counts: { total: 0, active: 0, unread: 0, review: 0 }, coverage: { state },
+      entries: [], complete: true,
+    });
+    const projects = await appServerService.listFactoryProjects(true);
+    expect(readPage).toHaveBeenCalledOnce();
+    // Profile registrations and explicit tracking do not depend on provider startup.
+    expect(projects.map(({ key, tracked }) => ({ key, tracked })).sort((a, b) => a.key.localeCompare(b.key)))
+      .toEqual([{ key: configuredKey, tracked: true }, { key: registeredKey, tracked: true }]);
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
 });
 
 it("lists a cold GitHub sidebar directory and tracks it with one operator command", async () => {

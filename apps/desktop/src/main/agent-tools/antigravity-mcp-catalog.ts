@@ -33,7 +33,7 @@ export const ACP_MCP_CONNECTION_INSTRUCTIONS =
 export const ACP_MCP_TOOL_DISCOVERY: readonly AgentMcpTool[] = [
   {
     name: PWRAGENT_TOOL_SEARCH,
-    description: "Find PwrAgent tools by action or exact name, including to-dos, Federation, thread management, and pull requests. Returns input schemas for call_pwragent_tool. For external connections such as Linear, use search_mcp_tools.",
+    description: "Find PwrAgent tools by action or exact name, including code reviews, to-dos, Federation, thread management, and pull requests. Returns input schemas for call_pwragent_tool. For external connections such as Linear, use search_mcp_tools.",
     inputSchema: PWRAGENT_TOOL_SEARCH_INPUT_SCHEMA,
     annotations: { readOnlyHint: true },
   },

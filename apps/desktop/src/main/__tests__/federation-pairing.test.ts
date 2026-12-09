@@ -1,6 +1,5 @@
 import {
   createSign,
-  diffieHellman,
   generateKeyPairSync,
   randomBytes,
 } from "node:crypto";
@@ -10,17 +9,30 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import { CloudflareAccessJwtVerifier } from "@pwragent/federation/cloudflare-access-jwt";
 import {
+  buildCpaceGeneratorString,
+  calculateCpace255Generator,
+  cpace255ScalarMultVfy,
+  deriveCpace255Isk,
+  elligator2Curve25519,
+  lvCat,
+  prependLen,
+  sampleCpace255Scalar,
+} from "@pwragent/federation/cpace-x25519";
+import {
   FEDERATION_INVITE_VERSION,
   type FederationInstanceId,
 } from "@pwragent/shared/contracts/federation";
-import { FEDERATION_PAIRING_CODE_ALPHABET } from "@pwragent/shared/federation-pairing";
+import {
+  FEDERATION_PAIRING_CODE_ALPHABET,
+  FEDERATION_PAIRING_PROTOCOL_VERSION,
+} from "@pwragent/shared/federation-pairing";
 import {
   createFederationEnrollmentInvite,
   encodeFederationInvite,
   type FederationInvitePayload,
 } from "@pwragent/federation/federation-enrollment";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
-import { generateNoiseStaticKeyPair, importNoisePublicKey, rawPublicKey } from "@pwragent/federation/federation-noise";
+import { generateNoiseStaticKeyPair } from "@pwragent/federation/federation-noise";
 import {
   buildPairingTranscript,
   classifyPairingHelloResponse,
@@ -32,6 +44,9 @@ import {
   generatePairingCode,
   PAIRING_CLOSED_HEADER,
   PAIRING_CLOSED_HEADER_VALUE,
+  PAIRING_CPACE_AD_CLIENT,
+  PAIRING_CPACE_AD_HOST,
+  PAIRING_CPACE_CI,
   probePairingHello,
   runFederationPairingHandshake,
   type PairingFetch,
@@ -43,7 +58,62 @@ import {
   matchPairingHttpRoute,
 } from "@pwragent/federation/federation-transport";
 
-const FAST_TEST_KDF = { N: 1024, r: 8, p: 1 };
+const LOW_ORDER_CURVE25519_POINTS = [
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+  "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+] as const;
+
+const P_25519 = (1n << 255n) - 19n;
+const A_25519 = 486662n;
+
+function modPowBigInt(base: bigint, exp: bigint, mod: bigint): bigint {
+  let result = 1n;
+  let b = ((base % mod) + mod) % mod;
+  let e = exp;
+  while (e > 0n) {
+    if ((e & 1n) === 1n) {
+      result = (result * b) % mod;
+    }
+    b = (b * b) % mod;
+    e >>= 1n;
+  }
+  return result;
+}
+
+function elligator2BigIntOracle(uBytes: Buffer): Buffer {
+  const copy = Buffer.from(uBytes);
+  copy[31] = copy[31]! & 0x7f;
+  let r = 0n;
+  for (let i = 31; i >= 0; i -= 1) {
+    r = (r << 8n) | BigInt(copy[i]!);
+  }
+  r %= P_25519;
+  const denom = (1n + 2n * ((r * r) % P_25519)) % P_25519;
+  const invDenom = modPowBigInt(denom, P_25519 - 2n, P_25519);
+  const v = (P_25519 - ((A_25519 * invDenom) % P_25519)) % P_25519;
+  const v2 = (v * v) % P_25519;
+  const rhs = (((v2 * v) % P_25519) + ((A_25519 * v2) % P_25519) + v) % P_25519;
+  const eps = modPowBigInt(rhs, (P_25519 - 1n) >> 1n, P_25519);
+  const inv2 = (P_25519 + 1n) >> 1n;
+  const oneMinusEps = (1n - eps + P_25519) % P_25519;
+  const x =
+    (((eps * v) % P_25519)
+      - (((oneMinusEps * A_25519) % P_25519) * inv2) % P_25519
+      + P_25519)
+    % P_25519;
+  const out = Buffer.alloc(32);
+  let rem = x;
+  for (let i = 0; i < 32; i += 1) {
+    out[i] = Number(rem & 0xffn);
+    rem >>= 8n;
+  }
+  return out;
+}
 
 function createMemoryFederationStore(): FederationStore {
   const peers = new Map<string, Parameters<FederationStore["upsertPeer"]>[0]["peer"]>();
@@ -123,48 +193,72 @@ function makeSampleInvite(
   };
 }
 
+async function prepareClientClaim(params: {
+  startBody: Record<string, unknown>;
+  code: string;
+}) {
+  const sessionId = String(params.startBody.sessionId);
+  const sidBytes = Buffer.from(sessionId, "base64url");
+  const hostPublic = Buffer.from(String(params.startBody.hostPublic), "base64url");
+  const generator = calculateCpace255Generator({
+    prs: Buffer.from(params.code, "utf8"),
+    ci: PAIRING_CPACE_CI,
+    sid: sidBytes,
+  });
+  const clientScalar = sampleCpace255Scalar();
+  const clientPublic = cpace255ScalarMultVfy(clientScalar, generator)!;
+  const sharedPoint = cpace255ScalarMultVfy(clientScalar, hostPublic)!;
+  const isk = deriveCpace255Isk({
+    sid: sidBytes,
+    k: sharedPoint,
+    ya: hostPublic,
+    ada: PAIRING_CPACE_AD_HOST,
+    yb: clientPublic,
+    adb: PAIRING_CPACE_AD_CLIENT,
+  });
+  const { macKey, aesKey } = await derivePairingKeys({ isk, sid: sidBytes });
+  const transcript = buildPairingTranscript({
+    version: FEDERATION_PAIRING_PROTOCOL_VERSION,
+    hostPublic,
+    clientPublic,
+    sessionId,
+  });
+  const claimMac = computePairingMac(macKey, "claim", transcript);
+  return { sessionId, clientPublic, claimMac, macKey, aesKey, transcript };
+}
+
 async function performValidClaimOnCoordinator(
   coordinator: FederationPairingSessions,
   code: string,
   remoteAddress = "100.64.0.12",
 ) {
-  const clientPair = generateKeyPairSync("x25519");
-  const clientEph = rawPublicKey(clientPair.publicKey);
   const startRes = coordinator.handleStart({
-    body: { v: 1, clientEphemeral: clientEph.toString("base64url") },
+    body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
     remoteAddress,
   });
   if (startRes.status !== 200 || !startRes.body) {
     return { startRes, claimRes: undefined };
   }
-  const hostEph = Buffer.from(String(startRes.body.hostEphemeral), "base64url");
-  const salt = Buffer.from(String(startRes.body.salt), "base64url");
-  const sessionId = String(startRes.body.sessionId);
-  const kdf = startRes.body.kdf as { N: number; r: number; p: number };
-  const sharedSecret = diffieHellman({
-    privateKey: clientPair.privateKey,
-    publicKey: importNoisePublicKey(hostEph),
+  const prepared = await prepareClientClaim({
+    startBody: startRes.body,
+    code,
   });
-  const { macKey, aesKey } = await derivePairingKeys({
-    sharedSecret,
-    normalizedCode: code,
-    salt,
-    sessionId,
-    kdf,
-  });
-  const transcript = buildPairingTranscript({
-    version: 1,
-    clientEphemeral: clientEph,
-    hostEphemeral: hostEph,
-    salt,
-    sessionId,
-  });
-  const claimMac = computePairingMac(macKey, "claim", transcript);
   const claimRes = await coordinator.handleClaim({
-    body: { v: 1, sessionId, mac: claimMac.toString("base64url") },
+    body: {
+      v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+      sessionId: prepared.sessionId,
+      clientPublic: prepared.clientPublic.toString("base64url"),
+      mac: prepared.claimMac.toString("base64url"),
+    },
     remoteAddress,
   });
-  return { startRes, claimRes, macKey, aesKey, transcript };
+  return {
+    startRes,
+    claimRes,
+    macKey: prepared.macKey,
+    aesKey: prepared.aesKey,
+    transcript: prepared.transcript,
+  };
 }
 
 describe("federation short-code pairing crypto, state machine, DST, and two-instance E2E", () => {
@@ -201,39 +295,147 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     expect(chiSquare).toBeLessThan(80);
   });
 
-  it("crypto oracle: fixed vector derives deterministic MAC/ciphertext and rejects any tamper", async () => {
-    const sharedSecret = Buffer.from(
+  it("CPace255 RFC/draft test vectors (draft-irtf-cfrg-cpace-21 Appendix B.1.1-B.1.5 and B.1.10 low-order/non-canonical points)", () => {
+    // Appendix B.1.1: generator_string and calculate_generator
+    const prs = Buffer.from("Password", "utf8");
+    const ci = Buffer.from("0b415f696e69746961746f720b425f726573706f6e646572", "hex");
+    const sid = Buffer.from("7e4b4791d6a8ef019b936c79fb7f2c57", "hex");
+    const expectedGenStr =
+      "0843506163653235350850617373776f72646d"
+      + "00".repeat(109)
+      + "180b415f696e69746961746f720b425f726573706f6e646572107e4b4791d6a8ef019b936c79fb7f2c57";
+    expect(buildCpaceGeneratorString({ prs, ci, sid }).toString("hex")).toBe(expectedGenStr);
+
+    const g = calculateCpace255Generator({ prs, ci, sid });
+    expect(g.toString("hex")).toBe(
+      "d04bf6d41f6a289632a2e929fa29bebd51092512a7829fdde7d314b62f05a73f",
+    );
+
+    // Appendix B.1.2, B.1.3, B.1.4: Ya, Yb, and shared point K
+    const ya = Buffer.from(
+      "21b4f4bd9e64ed355c3eb676a28ebedaf6d8f17bdc365995b319097153044080",
+      "hex",
+    );
+    const yb = Buffer.from(
+      "848b0779ff415f0af4ea14df9dd1d3c29ac41d836c7808896c4eba19c51ac40a",
+      "hex",
+    );
+    const Ya = cpace255ScalarMultVfy(ya, g);
+    const Yb = cpace255ScalarMultVfy(yb, g);
+    expect(Ya?.toString("hex")).toBe(
+      "1d13c89278cdadd826f6d8d7f887701430f8380ddc17611cdd6dc989ce0c9f32",
+    );
+    expect(Yb?.toString("hex")).toBe(
+      "248cccf6d5cdc3646f0ad593f9e6cef4e69d4945f8372e623512ecea32185623",
+    );
+
+    const kFromA = cpace255ScalarMultVfy(ya, Yb!);
+    const kFromB = cpace255ScalarMultVfy(yb, Ya!);
+    const expectedK =
+      "5b067effbdc0b2a0e1d907b21ebb25cfedb96a852179a847c37e43ee71322c6b";
+    expect(kFromA?.toString("hex")).toBe(expectedK);
+    expect(kFromB?.toString("hex")).toBe(expectedK);
+
+    // Appendix B.1.5: ISK calculation (initiator/responder)
+    const isk = deriveCpace255Isk({
+      sid,
+      k: kFromA!,
+      ya: Ya!,
+      ada: Buffer.from("ADa", "ascii"),
+      yb: Yb!,
+      adb: Buffer.from("ADb", "ascii"),
+    });
+    expect(isk.toString("hex")).toBe(
+      "6e19b875f7a561d6b3ca3dbb9ef42ac55de3e717881018204b8922b4d5e53bb2aa82c300bea7b65d2b671da71922ddf6472301b79bc270adfa8bf413285f2263",
+    );
+
+    // Appendix B.1.10: low-order points must abort (null), and non-canonical
+    // bit-255 u-coordinates must match q6, q8, q9, qa, qb exactly.
+    const s = Buffer.from(
+      "af46e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449aff",
+      "hex",
+    );
+    for (const lowOrderHex of LOW_ORDER_CURVE25519_POINTS) {
+      expect(cpace255ScalarMultVfy(s, Buffer.from(lowOrderHex, "hex"))).toBeNull();
+    }
+    const nonCanonicalVectors: ReadonlyArray<[string, string]> = [
+      [
+        "daffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "d8e2c776bbacd510d09fd9278b7edcd25fc5ae9adfba3b6e040e8d3b71b21806",
+      ],
+      [
+        "dbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "c85c655ebe8be44ba9c0ffde69f2fe10194458d137f09bbff725ce58803cdb38",
+      ],
+      [
+        "d9ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "db64dafa9b8fdd136914e61461935fe92aa372cb056314e1231bc4ec12417456",
+      ],
+      [
+        "cdeb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
+        "e062dcd5376d58297be2618c7498f55baa07d7e03184e8aada20bca28888bf7a",
+      ],
+      [
+        "4c9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7",
+        "993c6ad11c4c29da9a56f7691fd0ff8d732e49de6250b6c2e80003ff4629a175",
+      ],
+    ];
+    for (const [uHex, expectedQ] of nonCanonicalVectors) {
+      expect(cpace255ScalarMultVfy(s, Buffer.from(uHex, "hex"))?.toString("hex")).toBe(
+        expectedQ,
+      );
+    }
+  });
+
+  it("constant-time Elligator 2 matches exact GF(2^255 - 19) BigInt oracle across boundary and random 32-byte inputs", () => {
+    const boundaryInputs = [
+      Buffer.alloc(32, 0x00),
+      Buffer.from("01" + "00".repeat(31), "hex"),
+      Buffer.from("ec" + "ff".repeat(30) + "7f", "hex"), // p - 1
+      Buffer.from("ed" + "ff".repeat(30) + "7f", "hex"), // p
+      Buffer.from("ff".repeat(31) + "7f", "hex"), // 2^255 - 1
+      Buffer.alloc(32, 0xff), // bit 255 set
+    ];
+    for (const input of boundaryInputs) {
+      expect(elligator2Curve25519(input).equals(elligator2BigIntOracle(input))).toBe(true);
+    }
+
+    fc.assert(
+      fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), (bytes) => {
+        const buf = Buffer.from(bytes);
+        expect(elligator2Curve25519(buf).equals(elligator2BigIntOracle(buf))).toBe(true);
+      }),
+      { numRuns: 100 },
+    );
+  });
+
+  it("crypto oracle: fixed CPace v2 vector derives deterministic MAC/ciphertext and rejects any tamper", async () => {
+    const sid = Buffer.alloc(16, 0x33);
+    const sessionId = sid.toString("base64url");
+    const hostPublic = Buffer.alloc(32, 0x22);
+    const clientPublic = Buffer.alloc(32, 0x11);
+    const nonce = Buffer.alloc(12, 0x44);
+    const sharedPoint = Buffer.from(
       "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
       "hex",
     );
-    const clientEphemeral = Buffer.alloc(32, 0x11);
-    const hostEphemeral = Buffer.alloc(32, 0x22);
-    const salt = Buffer.alloc(16, 0x33);
-    const nonce = Buffer.alloc(12, 0x44);
-    const sessionId = "fixed-session-id-v1";
-    const normalizedCode = "K7M9P4X2";
+    const isk = deriveCpace255Isk({
+      sid,
+      k: sharedPoint,
+      ya: hostPublic,
+      ada: PAIRING_CPACE_AD_HOST,
+      yb: clientPublic,
+      adb: PAIRING_CPACE_AD_CLIENT,
+    });
 
     const transcript = buildPairingTranscript({
-      version: 1,
-      clientEphemeral,
-      hostEphemeral,
-      salt,
+      version: FEDERATION_PAIRING_PROTOCOL_VERSION,
+      hostPublic,
+      clientPublic,
       sessionId,
     });
-    const keysA = await derivePairingKeys({
-      sharedSecret,
-      normalizedCode,
-      salt,
-      sessionId,
-      kdf: FAST_TEST_KDF,
-    });
-    const keysB = await derivePairingKeys({
-      sharedSecret,
-      normalizedCode,
-      salt,
-      sessionId,
-      kdf: FAST_TEST_KDF,
-    });
+    const keysA = await derivePairingKeys({ isk, sid });
+    const keysB = await derivePairingKeys({ isk, sid });
     expect(keysA.macKey.equals(keysB.macKey)).toBe(true);
     expect(keysA.aesKey.equals(keysB.aesKey)).toBe(true);
 
@@ -282,14 +484,14 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     ).toThrow();
   });
 
-  it("classifies pairing hello responses across open, closed, version mismatch, and wrong server", () => {
+  it("classifies pairing hello responses across open (v2), closed, v1/future version mismatch, and wrong server", () => {
     expect(
       classifyPairingHelloResponse({
         status: 200,
         headers: {},
-        bodyText: JSON.stringify({ v: 1, open: true }),
+        bodyText: JSON.stringify({ v: 2, open: true }),
       }),
-    ).toEqual({ kind: "open", version: 1 });
+    ).toEqual({ kind: "open", version: 2 });
 
     expect(
       classifyPairingHelloResponse({
@@ -303,9 +505,17 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
       classifyPairingHelloResponse({
         status: 200,
         headers: {},
-        bodyText: JSON.stringify({ v: 2, open: true }),
+        bodyText: JSON.stringify({ v: 1, open: true }),
       }),
-    ).toEqual({ kind: "version", reportedVersion: 2 });
+    ).toEqual({ kind: "version", reportedVersion: 1 });
+
+    expect(
+      classifyPairingHelloResponse({
+        status: 200,
+        headers: {},
+        bodyText: JSON.stringify({ v: 3, open: true }),
+      }),
+    ).toEqual({ kind: "version", reportedVersion: 3 });
 
     expect(
       classifyPairingHelloResponse({
@@ -366,7 +576,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
       const hello = r.coordinator.handleHello();
       if (m.state === "open") {
         expect(hello.status).toBe(200);
-        expect(hello.body).toEqual({ v: 1, open: true });
+        expect(hello.body).toEqual({ v: FEDERATION_PAIRING_PROTOCOL_VERSION, open: true });
       } else {
         expect(hello.status).toBe(404);
         expect(hello.headers?.[PAIRING_CLOSED_HEADER]).toBe(
@@ -532,7 +742,6 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
         const clock = { now: 1_700_000_000_000 };
         const coordinator = new FederationPairingSessions({
           now: () => clock.now,
-          kdf: FAST_TEST_KDF,
         });
         try {
           const model: ModelState = {
@@ -563,9 +772,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
         fc.scheduler(),
         fc.array(fc.boolean(), { minLength: 2, maxLength: 4 }),
         async (scheduler, isRightFlags) => {
-          const coordinator = new FederationPairingSessions({
-            kdf: FAST_TEST_KDF,
-          });
+          const coordinator = new FederationPairingSessions();
           try {
             const started = coordinator.start({
               invite: makeSampleInvite(),
@@ -577,39 +784,22 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
             // Prepare valid start handshakes upfront (max 4 concurrent).
             const prepared = await Promise.all(
               isRightFlags.map(async (isRight, idx) => {
-                const clientPair = generateKeyPairSync("x25519");
-                const clientEph = rawPublicKey(clientPair.publicKey);
                 const startRes = coordinator.handleStart({
-                  body: { v: 1, clientEphemeral: clientEph.toString("base64url") },
+                  body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
                   remoteAddress: `100.64.9.${idx + 1}`,
                 });
                 expect(startRes.status).toBe(200);
-                const body = startRes.body!;
-                const hostEph = Buffer.from(String(body.hostEphemeral), "base64url");
-                const salt = Buffer.from(String(body.salt), "base64url");
-                const sessionId = String(body.sessionId);
-                const sharedSecret = diffieHellman({
-                  privateKey: clientPair.privateKey,
-                  publicKey: importNoisePublicKey(hostEph),
+                const claim = await prepareClientClaim({
+                  startBody: startRes.body!,
+                  code: isRight ? code : wrongCode,
                 });
-                const { macKey } = await derivePairingKeys({
-                  sharedSecret,
-                  normalizedCode: isRight ? code : wrongCode,
-                  salt,
-                  sessionId,
-                  kdf: FAST_TEST_KDF,
-                });
-                const transcript = buildPairingTranscript({
-                  version: 1,
-                  clientEphemeral: clientEph,
-                  hostEphemeral: hostEph,
-                  salt,
-                  sessionId,
-                });
-                const mac = computePairingMac(macKey, "claim", transcript).toString(
-                  "base64url",
-                );
-                return { sessionId, mac, isRight, ip: `100.64.9.${idx + 1}` };
+                return {
+                  sessionId: claim.sessionId,
+                  clientPublic: claim.clientPublic.toString("base64url"),
+                  mac: claim.claimMac.toString("base64url"),
+                  isRight,
+                  ip: `100.64.9.${idx + 1}`,
+                };
               }),
             );
 
@@ -619,7 +809,12 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
               void scheduler
                 .schedule(
                   coordinator.handleClaim({
-                    body: { v: 1, sessionId: item.sessionId, mac: item.mac },
+                    body: {
+                      v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+                      sessionId: item.sessionId,
+                      clientPublic: item.clientPublic,
+                      mac: item.mac,
+                    },
                     remoteAddress: item.ip,
                   }),
                 )
@@ -649,26 +844,24 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
   });
 
   it("enforces rate limits (10 /start per IP per minute, max 4 pending handshakes) without spending attempts", () => {
-    const coordinator = new FederationPairingSessions({ kdf: FAST_TEST_KDF });
+    const coordinator = new FederationPairingSessions();
     try {
       coordinator.start({
         invite: makeSampleInvite(),
         permissionRole: "contained",
       });
-      const clientPair = generateKeyPairSync("x25519");
-      const pub = rawPublicKey(clientPair.publicKey).toString("base64url");
 
       // First 4 fill the pending handshake cap.
       for (let i = 0; i < 4; i += 1) {
         const res = coordinator.handleStart({
-          body: { v: 1, clientEphemeral: pub },
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
           remoteAddress: "100.64.5.1",
         });
         expect(res.status).toBe(200);
       }
       // 5th hits pending handshake limit (429), attemptsLeft untouched.
       const fifth = coordinator.handleStart({
-        body: { v: 1, clientEphemeral: pub },
+        body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
         remoteAddress: "100.64.5.2",
       });
       expect(fifth.status).toBe(429);
@@ -688,9 +881,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     const clientInstanceId =
       "pwr_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" as FederationInstanceId;
 
-    const pairingSessions = new FederationPairingSessions({
-      kdf: FAST_TEST_KDF,
-    });
+    const pairingSessions = new FederationPairingSessions();
     const events: string[] = [];
     pairingSessions.subscribe((evt) => events.push(evt.kind));
 
@@ -748,7 +939,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     // 3. Verify all 3 path aliases answer open hello, and Cloudflare headers are refused with 404.
     for (const path of ["/pwragent-pair", "/pwragent-federation/pair", "/pair"]) {
       const openHello = await probePairingHello({ baseUrl: `${httpBase}${path}` });
-      expect(openHello).toEqual({ kind: "open", version: 1 });
+      expect(openHello).toEqual({ kind: "open", version: 2 });
     }
     const cfRes = await fetch(`${httpBase}/pwragent-pair`, {
       headers: { "cf-ray": "abc123", "cf-connecting-ip": "1.2.3.4" },
@@ -759,7 +950,6 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     const wrongResult = await runFederationPairingHandshake({
       baseUrl: `${httpBase}/pwragent-federation/pair`,
       code: session.session.code === "22222222" ? "3333-3333" : "2222-2222",
-      minKdfN: FAST_TEST_KDF.N,
     });
     expect(wrongResult).toEqual({
       ok: false,
@@ -771,7 +961,6 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     const claimed = await runFederationPairingHandshake({
       baseUrl: `${httpBase}/pwragent-federation/pair`,
       code: session.session.formattedCode.toLowerCase(),
-      minKdfN: FAST_TEST_KDF.N,
     });
     expect(claimed.ok).toBe(true);
     if (!claimed.ok) return;
@@ -857,53 +1046,13 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     const events: string[] = [];
     const sessions = new FederationPairingSessions({
       now: () => clock,
-      kdf: FAST_TEST_KDF,
       onEvent: (event) => events.push(event.kind),
     });
 
     const claimCurrent = async (code: string) => {
-      const clientPair = generateKeyPairSync("x25519");
-      const clientPub = rawPublicKey(clientPair.publicKey);
-      const startRes = sessions.handleStart({
-        body: { v: 1, clientEphemeral: clientPub.toString("base64url") },
-        remoteAddress: "100.64.0.2",
-      });
-      expect(startRes.status).toBe(200);
-      const startBody = startRes.body as {
-        sessionId: string;
-        hostEphemeral: string;
-        salt: string;
-        kdf: { N: number; r: number; p: number };
-      };
-      const hostPub = Buffer.from(startBody.hostEphemeral, "base64url");
-      const salt = Buffer.from(startBody.salt, "base64url");
-      const sharedSecret = diffieHellman({
-        privateKey: clientPair.privateKey,
-        publicKey: importNoisePublicKey(hostPub),
-      });
-      const { macKey } = await derivePairingKeys({
-        sharedSecret,
-        normalizedCode: code,
-        salt,
-        sessionId: startBody.sessionId,
-        kdf: startBody.kdf,
-      });
-      const transcript = buildPairingTranscript({
-        version: 1,
-        clientEphemeral: clientPub,
-        hostEphemeral: hostPub,
-        salt,
-        sessionId: startBody.sessionId,
-      });
-      const claimRes = await sessions.handleClaim({
-        body: {
-          v: 1,
-          sessionId: startBody.sessionId,
-          mac: computePairingMac(macKey, "claim", transcript).toString("base64url"),
-        },
-        remoteAddress: "100.64.0.2",
-      });
-      expect(claimRes.status).toBe(200);
+      const res = await performValidClaimOnCoordinator(sessions, code, "100.64.0.2");
+      expect(res.startRes.status).toBe(200);
+      expect(res.claimRes?.status).toBe(200);
     };
 
     // 1. Cancel while claimed returns enrollmentId for revocation.
@@ -951,33 +1100,114 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     sessions.dispose();
   });
 
-  it("rejects boundary scrypt KDF params (128*N*r == 96 MiB but OpenSSL allocation > 96 MiB) and classifies HTTP 429 as rate-limited", async () => {
-    const hostPair = generateKeyPairSync("x25519");
-    const hostPub = rawPublicKey(hostPair.publicKey).toString("base64url");
-    const salt = randomBytes(16).toString("base64url");
+  it("aborts on low-order Curve25519 points (both client and host), rejects v1 downgrade, rejects short sid, and classifies HTTP 429 as rate-limited", async () => {
+    const validSid = randomBytes(16).toString("base64url");
 
-    // Boundary KDF params that previously passed `128 * N * r <= 96 MiB`
-    // (`N=65536, r=12, p=1`) yet exceeded OpenSSL's `128 * r * (N + p + 2)`.
-    const boundaryFetch = async () =>
+    // 1. Client aborts before sending /claim when a malicious host returns any low-order point.
+    for (const lowOrderHex of LOW_ORDER_CURVE25519_POINTS) {
+      let claimAttempted = false;
+      const lowOrderFetch: PairingFetch = async (url) => {
+        if (url.endsWith("/claim")) {
+          claimAttempted = true;
+        }
+        return new Response(
+          JSON.stringify({
+            v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+            sessionId: validSid,
+            hostPublic: Buffer.from(lowOrderHex, "hex").toString("base64url"),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      };
+      const res = await runFederationPairingHandshake({
+        baseUrl: "http://127.0.0.1:47830/pwragent-pair",
+        code: "K7M9-P4X2",
+        fetchImpl: lowOrderFetch,
+      });
+      expect(res).toEqual({ ok: false, errorCode: "wrong-server" });
+      expect(claimAttempted).toBe(false);
+    }
+
+    // 2. Host rejects every low-order clientPublic in /claim with 400 invalid-key without burning attempts.
+    const coordinator = new FederationPairingSessions();
+    try {
+      coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      for (const lowOrderHex of LOW_ORDER_CURVE25519_POINTS) {
+        const startRes = coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: `100.64.11.${LOW_ORDER_CURVE25519_POINTS.indexOf(lowOrderHex) + 1}`,
+        });
+        expect(startRes.status).toBe(200);
+        const claimRes = await coordinator.handleClaim({
+          body: {
+            v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+            sessionId: String(startRes.body!.sessionId),
+            clientPublic: Buffer.from(lowOrderHex, "hex").toString("base64url"),
+            mac: randomBytes(32).toString("base64url"),
+          },
+          remoteAddress: "100.64.11.1",
+        });
+        expect(claimRes.status).toBe(400);
+        expect(claimRes.body).toEqual({ error: "invalid-key" });
+      }
+      expect(coordinator.getSnapshot().session?.attemptsLeft).toBe(5);
+
+      // 3. v1 client /start and /claim are rejected with 400 unsupported-version (no downgrade to v1).
+      const v1Start = coordinator.handleStart({
+        body: { v: 1, clientEphemeral: randomBytes(32).toString("base64url") },
+        remoteAddress: "100.64.12.1",
+      });
+      expect(v1Start).toEqual({
+        status: 400,
+        body: { error: "unsupported-version", v: 2 },
+      });
+      const v1Claim = await coordinator.handleClaim({
+        body: { v: 1, sessionId: validSid, mac: randomBytes(32).toString("base64url") },
+        remoteAddress: "100.64.12.1",
+      });
+      expect(v1Claim).toEqual({
+        status: 400,
+        body: { error: "unsupported-version", v: 2 },
+      });
+    } finally {
+      coordinator.dispose();
+    }
+
+    // 4. Client rejects a v1 host with errorCode: "version" and rejects weak (< 16 byte) sid.
+    const v1HostFetch: PairingFetch = async () =>
+      new Response(
+        JSON.stringify({ v: 1, sessionId: validSid, hostEphemeral: randomBytes(32).toString("base64url") }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    expect(
+      await runFederationPairingHandshake({
+        baseUrl: "http://127.0.0.1:47830/pwragent-pair",
+        code: "K7M9-P4X2",
+        fetchImpl: v1HostFetch,
+      }),
+    ).toEqual({ ok: false, errorCode: "version" });
+
+    const shortSidFetch: PairingFetch = async () =>
       new Response(
         JSON.stringify({
-          v: 1,
-          sessionId: "hs-boundary",
-          hostEphemeral: hostPub,
-          salt,
-          kdf: { N: 65536, r: 12, p: 1 },
+          v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+          sessionId: randomBytes(8).toString("base64url"),
+          hostPublic: randomBytes(32).toString("base64url"),
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
+    expect(
+      await runFederationPairingHandshake({
+        baseUrl: "http://127.0.0.1:47830/pwragent-pair",
+        code: "K7M9-P4X2",
+        fetchImpl: shortSidFetch,
+      }),
+    ).toEqual({ ok: false, errorCode: "wrong-server" });
 
-    const boundaryResult = await runFederationPairingHandshake({
-      baseUrl: "http://127.0.0.1:47830/pwragent-pair",
-      code: "K7M9-P4X2",
-      fetchImpl: boundaryFetch,
-    });
-    expect(boundaryResult).toEqual({ ok: false, errorCode: "wrong-server" });
-
-    // HTTP 429 from /start maps to rate-limited, never wrong-server.
+    // 5. HTTP 429 from /start maps to rate-limited, never wrong-server.
     const rateLimitedFetch = async () =>
       new Response(JSON.stringify({ error: "rate-limited" }), {
         status: 429,
@@ -992,13 +1222,94 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     expect(rateLimitedResult).toEqual({ ok: false, errorCode: "rate-limited" });
   });
 
+  it("active host impersonator committing to a wrong code cannot match client claimMac or forge hostMac", async () => {
+    const realCode = "K7M9P4X2";
+    const attackerGuess = "22222222";
+    const sidBytes = randomBytes(16);
+    const sessionId = sidBytes.toString("base64url");
+
+    // Attacker commits to `attackerGuess` in /start before seeing client's /claim.
+    const attackerGen = calculateCpace255Generator({
+      prs: Buffer.from(attackerGuess, "utf8"),
+      ci: PAIRING_CPACE_CI,
+      sid: sidBytes,
+    });
+    const attackerScalar = sampleCpace255Scalar();
+    const attackerHostPub = cpace255ScalarMultVfy(attackerScalar, attackerGen)!;
+
+    let observedMacMismatch = false;
+    const impersonatorFetch: PairingFetch = async (url, init) => {
+      if (url.endsWith("/start")) {
+        return new Response(
+          JSON.stringify({
+            v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+            sessionId,
+            hostPublic: attackerHostPub.toString("base64url"),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const claimBody = JSON.parse(String(init?.body)) as {
+        clientPublic: string;
+        mac: string;
+      };
+      const clientPublic = Buffer.from(claimBody.clientPublic, "base64url");
+      const kAttacker = cpace255ScalarMultVfy(attackerScalar, clientPublic)!;
+      const iskAttacker = deriveCpace255Isk({
+        sid: sidBytes,
+        k: kAttacker,
+        ya: attackerHostPub,
+        ada: PAIRING_CPACE_AD_HOST,
+        yb: clientPublic,
+        adb: PAIRING_CPACE_AD_CLIENT,
+      });
+      const { macKey, aesKey } = await derivePairingKeys({
+        isk: iskAttacker,
+        sid: sidBytes,
+      });
+      const transcript = buildPairingTranscript({
+        version: FEDERATION_PAIRING_PROTOCOL_VERSION,
+        hostPublic: attackerHostPub,
+        clientPublic,
+        sessionId,
+      });
+      const expectedClaimMac = computePairingMac(macKey, "claim", transcript);
+      observedMacMismatch = expectedClaimMac.toString("base64url") !== claimBody.mac;
+
+      // Even if the impersonator tries to return a forged 200 response encrypted
+      // under their wrong-guess key, the client rejects hostMac as wrong-server.
+      const forgedHostMac = computePairingMac(macKey, "host", transcript);
+      const forgedCipher = encryptPairingPayload({
+        aesKey,
+        transcript,
+        payloadJson: JSON.stringify(makeSampleInvite()),
+      });
+      return new Response(
+        JSON.stringify({
+          hostMac: forgedHostMac.toString("base64url"),
+          nonce: forgedCipher.nonce.toString("base64url"),
+          ciphertext: forgedCipher.ciphertext.toString("base64url"),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const result = await runFederationPairingHandshake({
+      baseUrl: "http://127.0.0.1:47830/pwragent-pair",
+      code: realCode,
+      fetchImpl: impersonatorFetch,
+    });
+    expect(observedMacMismatch).toBe(true);
+    expect(result).toEqual({ ok: false, errorCode: "wrong-server" });
+  });
+
   it("returns HTTP 413 body-too-large cleanly instead of dropping the socket on oversized pairing POST", async () => {
     const gatewayStore = createMemoryFederationStore();
     const gatewayIdentity = generateFederationIdentityKeyPair();
     const gatewayNoise = generateNoiseStaticKeyPair();
     const gatewayInstanceId =
       "pwr_33333333-3333-4333-8333-333333333333" as FederationInstanceId;
-    const pairingSessions = new FederationPairingSessions({ kdf: FAST_TEST_KDF });
+    const pairingSessions = new FederationPairingSessions();
     closers.push(async () => pairingSessions.dispose());
 
     const server = new FederationGatewayWebSocketServer({
@@ -1021,8 +1332,8 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     });
 
     const oversizedBody = JSON.stringify({
-      v: 1,
-      clientEphemeral: "A".repeat(4096),
+      v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+      padding: "A".repeat(4096),
     });
     const res = await fetch(`http://127.0.0.1:${port}/pwragent-pair/start`, {
       method: "POST",
@@ -1039,7 +1350,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     const gatewayNoise = generateNoiseStaticKeyPair();
     const gatewayInstanceId =
       "pwr_44444444-4444-4444-8444-444444444444" as FederationInstanceId;
-    const pairingSessions = new FederationPairingSessions({ kdf: FAST_TEST_KDF });
+    const pairingSessions = new FederationPairingSessions();
     closers.push(async () => pairingSessions.dispose());
 
     // Generate a real RSA keypair to act as the Cloudflare Access team JWKS signer.
@@ -1191,13 +1502,12 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
         },
       });
     const hello = await probePairingHello({ baseUrl, fetchImpl: cfFetch });
-    expect(hello).toEqual({ kind: "open", version: 1 });
+    expect(hello).toEqual({ kind: "open", version: 2 });
 
     const handshake = await runFederationPairingHandshake({
       baseUrl,
       code: open.session.formattedCode,
       fetchImpl: cfFetch,
-      minKdfN: FAST_TEST_KDF.N,
     });
     expect(handshake.ok).toBe(true);
     expect(pairingSessions.getSnapshot().session?.claimedBy?.remoteAddress).toBe("203.0.113.42");
@@ -1308,5 +1618,212 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
       headers: { Authorization: "Bearer expired" },
     });
     expect(startAuthFail).toEqual({ ok: false, errorCode: "auth-required" });
+  });
+
+  it("matches draft-irtf-cfrg-cpace-21 Appendix A.1.2/A.1.4 prepend_len, lv_cat, and zero-padding boundary", () => {
+    expect(prependLen(Buffer.alloc(0)).toString("hex")).toBe("00");
+    expect(prependLen(Buffer.from("1234", "ascii")).toString("hex")).toBe("0431323334");
+    const seq127 = Buffer.from(Array.from({ length: 127 }, (_, i) => i));
+    const enc127 = prependLen(seq127);
+    expect(enc127.length).toBe(128);
+    expect(enc127[0]).toBe(0x7f);
+    expect(enc127.subarray(1).equals(seq127)).toBe(true);
+
+    const seq128 = Buffer.from(Array.from({ length: 128 }, (_, i) => i));
+    const enc128 = prependLen(seq128);
+    expect(enc128.length).toBe(130);
+    expect(enc128[0]).toBe(0x80);
+    expect(enc128[1]).toBe(0x01);
+    expect(enc128.subarray(2).equals(seq128)).toBe(true);
+
+    expect(
+      lvCat(
+        Buffer.from("1234", "ascii"),
+        Buffer.from("5", "ascii"),
+        Buffer.alloc(0),
+        Buffer.from("678", "ascii"),
+      ).toString("hex"),
+    ).toBe("043132333401350003363738");
+
+    // Long PRS (> blockSizeBytes - dsiEncoded.length - 1) produces zero-length zpad (0x00).
+    const longPrs = Buffer.alloc(120, 0x41);
+    const genStr = buildCpaceGeneratorString({
+      prs: longPrs,
+      ci: Buffer.from("ci", "ascii"),
+      sid: Buffer.from("sid", "ascii"),
+    });
+    expect(genStr.equals(
+      lvCat(
+        Buffer.from("CPace255", "ascii"),
+        longPrs,
+        Buffer.alloc(0),
+        Buffer.from("ci", "ascii"),
+        Buffer.from("sid", "ascii"),
+      ),
+    )).toBe(true);
+  });
+
+  it("scaling audit: bounds startsByIp table to <= 256 active keys in O(1) per request and skips allocation when closed", () => {
+    const clock = { now: 1_700_000_000_000 };
+    const coordinator = new FederationPairingSessions({
+      now: () => clock.now,
+    });
+    const internal = coordinator as unknown as {
+      startsByIp: Map<string, number[]>;
+      pendingHandshakes: Map<string, unknown>;
+    };
+    try {
+      // Closed session: 500 distinct IPs must not allocate any rate-limit state.
+      for (let i = 0; i < 500; i += 1) {
+        const res = coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: `2001:db8::${i.toString(16)}`,
+        });
+        expect(res.status).toBe(410);
+      }
+      expect(internal.startsByIp.size).toBe(0);
+
+      // Open session: burst of 1,000 distinct IPs in a single 60s window must keep
+      // startsByIp strictly bounded to <= 256 entries (no unbounded growth or O(N^2) scan).
+      coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      for (let i = 0; i < 1_000; i += 1) {
+        coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: `2001:db8:1::${i.toString(16)}`,
+        });
+      }
+      expect(internal.startsByIp.size).toBeLessThanOrEqual(256);
+    } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("DST backward clock jump: NTP step-back does not pin rate-limit timestamps in the future", () => {
+    const clock = { now: 1_700_000_120_000 };
+    const coordinator = new FederationPairingSessions({
+      now: () => clock.now,
+    });
+    try {
+      coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      // Send 10 malformed/version-mismatched /start requests from the same IP to fill its 10/min quota.
+      for (let i = 0; i < 10; i += 1) {
+        const res = coordinator.handleStart({
+          body: { v: 1 },
+          remoteAddress: "100.64.8.1",
+        });
+        expect(res.status).toBe(400);
+      }
+      // 11th request at same timestamp is rate-limited.
+      expect(
+        coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: "100.64.8.1",
+        }).status,
+      ).toBe(429);
+
+      // Simulate backward clock jump of 2 minutes (e.g. NTP step-back).
+      clock.now -= 120_000;
+      const afterStepBack = coordinator.handleStart({
+        body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+        remoteAddress: "100.64.8.1",
+      });
+      expect(afterStepBack.status).toBe(200);
+    } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("DST async seam: dispose() before or during in-flight handleClaim aborts invite release and closes post-dispose routes", async () => {
+    for (const yieldBeforeDispose of [false, true]) {
+      const coordinator = new FederationPairingSessions();
+      const started = coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      const startRes = coordinator.handleStart({
+        body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+        remoteAddress: "100.64.7.1",
+      });
+      expect(startRes.status).toBe(200);
+      const prepared = await prepareClientClaim({
+        startBody: startRes.body!,
+        code: started.session.code,
+      });
+
+      const claimPromise = coordinator.handleClaim({
+        body: {
+          v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+          sessionId: prepared.sessionId,
+          clientPublic: prepared.clientPublic.toString("base64url"),
+          mac: prepared.claimMac.toString("base64url"),
+        },
+        remoteAddress: "100.64.7.1",
+      });
+      if (yieldBeforeDispose) {
+        // Yield a microtask so evaluateClaimSerialized advances past
+        // deletePendingHandshake and suspends inside async HKDF.
+        await Promise.resolve();
+      }
+      coordinator.dispose();
+
+      const claimRes = await claimPromise;
+      expect(claimRes).toEqual({ status: 410, body: { error: "closed" } });
+      expect(coordinator.handleHello().status).toBe(404);
+      expect(
+        coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: "100.64.7.2",
+        }).status,
+      ).toBe(410);
+      expect(() =>
+        coordinator.start({
+          invite: makeSampleInvite(),
+          permissionRole: "contained",
+        }),
+      ).toThrow(/disposed/i);
+    }
+  });
+
+  it("boundary parity: non-PwrAgent 200 JSON responses on /start classify as wrong-server (not version) and reject arrays", async () => {
+    const nonPwrAgentBodies = ["{}", '{"ok":true}', "[]", '{"v":"2"}', "null"];
+    for (const body of nonPwrAgentBodies) {
+      const fetchImpl: PairingFetch = async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      const res = await runFederationPairingHandshake({
+        baseUrl: "http://100.64.0.1:47830/pwragent-pair",
+        code: "K7M4-R9T2",
+        fetchImpl,
+      });
+      expect(res).toEqual({ ok: false, errorCode: "wrong-server" });
+    }
+
+    // Server-side /start and /claim reject arrays and missing-v payloads as invalid-request (not unsupported-version).
+    const coordinator = new FederationPairingSessions();
+    try {
+      coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      expect(
+        coordinator.handleStart({ body: [], remoteAddress: "100.64.6.1" }),
+      ).toEqual({ status: 400, body: { error: "invalid-request" } });
+      expect(
+        coordinator.handleStart({ body: {}, remoteAddress: "100.64.6.2" }),
+      ).toEqual({ status: 400, body: { error: "invalid-request" } });
+      expect(
+        await coordinator.handleClaim({ body: [], remoteAddress: "100.64.6.3" }),
+      ).toEqual({ status: 400, body: { error: "invalid-request" } });
+    } finally {
+      coordinator.dispose();
+    }
   });
 });

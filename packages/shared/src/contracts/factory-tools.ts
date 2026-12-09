@@ -1,3 +1,4 @@
+import type { FactoryExecutionTarget } from "../factory-placement";
 import type { FactoryWorkflowStep } from "../factory-workflow";
 import type {
   AppServerBackendKind,
@@ -118,7 +119,15 @@ export type ScheduleFactoryMergeAfterReadyToolArgs = {
 
 export type ConfigureFactoryProjectWorkflowArgs =
   | { projectKey: string; action: "assign_workflow"; workflowId: string; steps?: FactoryWorkflowStep[] }
-  | { projectKey: string; action: "enroll_dry_run"; linearTeamKey?: string; linearProjectId?: string };
+  | { projectKey: string; action: "enroll_dry_run"; linearTeamKey?: string; linearProjectId?: string }
+  | {
+    projectKey: string;
+    action: "set_item_placement";
+    issueId: string;
+    executionTarget: FactoryExecutionTarget | null;
+    pinnedInstanceId?: string;
+    pinnedHostLabel?: string;
+  };
 
 export type PwrAgentFactoryToolArgsByOperation = {
   read_factory_project_setup: { projectKey: string };

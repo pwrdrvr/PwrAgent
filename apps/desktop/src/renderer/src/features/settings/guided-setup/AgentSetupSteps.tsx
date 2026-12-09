@@ -17,6 +17,7 @@ import {
   acpSetupStatus,
   claudeSetupStatus,
   codexSetupStatus,
+  hasSavedCodexSignIn,
 } from "../harness-setup-status";
 import { ManagedRuntimeProgressStrip } from "../ManagedRuntimeProgress";
 import { SettingsSwitch } from "../SettingsSwitch";
@@ -966,12 +967,11 @@ function CodexSignIn(props: {
 }) {
   const authProfile = activeCodexAuthProfile(props.settings.snapshot);
   const profileName = authProfile?.name ?? "";
-  // The snapshot's auth-file flag is what Settings already knows. A real
-  // check runs `codex login status`, so it waits for the operator.
-  const initial: RowLoginState =
-    authProfile?.hasAuthFile && !authProfile.authenticationRequired
-      ? { kind: "ok", email: authProfile.accountEmail }
-      : { kind: "idle" };
+  // Use the same saved sign-in evidence as Review. A live check runs
+  // `codex login status` after the operator requests it.
+  const initial: RowLoginState = hasSavedCodexSignIn(authProfile)
+    ? { kind: "ok", email: authProfile?.accountEmail }
+    : { kind: "idle" };
   const login = useCodexProfileLogin(props.desktopApi, profileName, initial);
   // The review reads the settings snapshot and backend summary; re-read both
   // once this sign-in lands so the review and model picker see the account.
