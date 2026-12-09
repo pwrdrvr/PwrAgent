@@ -808,9 +808,9 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
       ).toBe(empty);
       expect(resolveThreadEmpty).not.toHaveBeenCalled();
 
-      // Two distinct (instanceId, backend, threadId) tuples that would collide under `:` join:
-      // ("peer", "acp:antigravity", "t1") vs ("peer:acp", "antigravity" -> here using threadId with colons):
-      // ("peer:a", "codex", "b:t1") vs ("peer", "codex", "a:b:t1") — or same instance with colon in threadId.
+      // Two distinct (instanceId, backend, threadId) tuples that produce the exact
+      // same colon-joined key ("peer:codex:a:codex:b") under the legacy `:` format:
+      // ("peer:codex:a", "codex", "b") and ("peer", "codex", "a:codex:b").
       const response: AppServerReadThreadResponse = {
         backend: "codex",
         threadId: "dest",
@@ -826,12 +826,26 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
                 kind: "agent",
                 sourceThread: {
                   backend: "codex",
-                  instanceId: "peer:a",
-                  threadId: "t1",
+                  instanceId: "peer:codex:a",
+                  threadId: "b",
                   messageId: "src-msg-1",
                   turnId: "src-turn-1",
                   rootTurnId: "src-root-1",
                   title: "Fallback A",
+                },
+              },
+            },
+            {
+              type: "message",
+              id: "e1b",
+              role: "user",
+              text: "from colon threadId colliding under legacy colon join",
+              origin: {
+                kind: "agent",
+                sourceThread: {
+                  backend: "codex",
+                  instanceId: "peer",
+                  threadId: "a:codex:b",
                 },
               },
             },
@@ -904,8 +918,8 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
                 kind: "agent",
                 sourceThread: {
                   backend: "codex",
-                  instanceId: "peer:a",
-                  threadId: "t1",
+                  instanceId: "peer:codex:a",
+                  threadId: "b",
                   messageId: "src-msg-copy",
                 },
               },
@@ -916,10 +930,16 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
       };
 
       const resolveThread = vi.fn(async (ref) => {
-        if (ref.instanceId === "peer:a" && ref.backend === "codex" && ref.threadId === "t1") {
+        if (ref.instanceId === "peer:codex:a" && ref.backend === "codex" && ref.threadId === "b") {
           return {
-            instanceId: "peer:a",
-            thread: { id: "t1", source: "codex", title: "Fallback from peer", titleSource: "fallback", linkedDirectories: [] } as AppServerThreadSummary,
+            instanceId: "peer:codex:a",
+            thread: { id: "b", source: "codex", title: "Fallback from peer", titleSource: "fallback", linkedDirectories: [] } as AppServerThreadSummary,
+          };
+        }
+        if (ref.instanceId === "peer" && ref.backend === "codex" && ref.threadId === "a:codex:b") {
+          return {
+            instanceId: "peer",
+            thread: { id: "a:codex:b", source: "codex", title: "Distinct Colliding Thread", titleSource: "explicit", linkedDirectories: [] } as AppServerThreadSummary,
           };
         }
         if (ref.instanceId === "peer" && ref.backend === "acp:antigravity" && ref.threadId === "a:t1") {
@@ -943,19 +963,25 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
         response,
         resolveThread,
         resolveInstance: (id) =>
-          id === "peer:a"
+          id === "peer:codex:a"
             ? { label: "Peer A", celestialIcon: "moon" }
             : id === "peer"
               ? { label: "Peer ACP" }
               : undefined,
       });
 
-      expect(resolveThread).toHaveBeenCalledTimes(4);
+      expect(resolveThread).toHaveBeenCalledTimes(5);
       expect(resolveThread).toHaveBeenCalledWith({
         backend: "codex",
         discoverAcrossInstances: false,
-        instanceId: "peer:a",
-        threadId: "t1",
+        instanceId: "peer:codex:a",
+        threadId: "b",
+      });
+      expect(resolveThread).toHaveBeenCalledWith({
+        backend: "codex",
+        discoverAcrossInstances: false,
+        instanceId: "peer",
+        threadId: "a:codex:b",
       });
       expect(resolveThread).toHaveBeenCalledWith({
         backend: "codex",
@@ -964,21 +990,29 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
         threadId: "legacy-t",
       });
       const entry0 = hydrated.replay.entries[0]!;
-      const entry1 = hydrated.replay.entries[1]!;
-      const entry2 = hydrated.replay.entries[2]!;
-      const entry3 = hydrated.replay.entries[3]!;
-      const entry4 = hydrated.replay.entries[4]!;
-      const entry5 = hydrated.replay.entries[5]!;
+      const entryColliding = hydrated.replay.entries[1]!;
+      const entry1 = hydrated.replay.entries[2]!;
+      const entry2 = hydrated.replay.entries[3]!;
+      const entry3 = hydrated.replay.entries[4]!;
+      const entry4 = hydrated.replay.entries[5]!;
+      const entry5 = hydrated.replay.entries[6]!;
       expect(entry0.type === "message" && entry0.origin?.sourceThread).toEqual({
         backend: "codex",
-        instanceId: "peer:a",
+        instanceId: "peer:codex:a",
         instanceLabel: "Peer A",
         celestialIcon: "moon",
-        threadId: "t1",
+        threadId: "b",
         title: "Fallback A", // fallback title preserved when resolved.titleSource === "fallback"
         messageId: "src-msg-1",
         turnId: "src-turn-1",
         rootTurnId: "src-root-1",
+      });
+      expect(entryColliding.type === "message" && entryColliding.origin?.sourceThread).toEqual({
+        backend: "codex",
+        instanceId: "peer",
+        instanceLabel: "Peer ACP",
+        threadId: "a:codex:b",
+        title: "Distinct Colliding Thread",
       });
       expect(entry1.type === "message" && entry1.origin?.sourceThread).toEqual({
         backend: "acp:antigravity",

@@ -7,7 +7,7 @@ import {
   isLegacyPwrSnapMediaUrl,
   isPwrSnapResourceUri,
   isSafeRasterImageDataUrl,
-  MAX_TRANSCRIPT_IMAGE_BYTES,
+  MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS,
   MCP_RESOURCE_IMAGE_MIME_TYPES,
   normalizeLiveFallbackDynamicToolImageUrl,
   normalizeRenderableDynamicToolImageUrl,
@@ -310,8 +310,10 @@ describe("transcript-image-sources exhaustive matrix", () => {
   });
 
   describe("buildValidatedBase64ImageDataUrl and isSafeRasterImageDataUrl", () => {
-    it("enforces raster MIME allowlist, base64 grammar, and byte budget", () => {
-      const maxChars = Math.ceil(MAX_TRANSCRIPT_IMAGE_BYTES / 3) * 4;
+    it("enforces raster MIME allowlist, base64 grammar, and 16 MiB MCP base64 budget", () => {
+      const maxChars = MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS;
+      const exactBudgetBase64 = "A".repeat(maxChars);
+      const overBudgetBase64 = "A".repeat(maxChars + 4);
       let builtAllowed = 0;
       let builtDenied = 0;
 
@@ -321,6 +323,11 @@ describe("transcript-image-sources exhaustive matrix", () => {
         expect(isSafeRasterImageDataUrl(built!)).toBe(true);
         builtAllowed += 1;
       }
+
+      // Exact ceiling is accepted by both buildValidatedBase64ImageDataUrl and isSafeRasterImageDataUrl.
+      const builtAtLimit = buildValidatedBase64ImageDataUrl("image/png", exactBudgetBase64);
+      expect(builtAtLimit).toBe(`data:image/png;base64,${exactBudgetBase64}`);
+      expect(isSafeRasterImageDataUrl(builtAtLimit!)).toBe(true);
 
       const rejectedBuildCases: Array<[string | undefined, string | undefined]> = [
         [undefined, VALID_BASE64],
@@ -334,7 +341,7 @@ describe("transcript-image-sources exhaustive matrix", () => {
         ["image/png", "A"], // length % 4 === 1
         ["image/png", "AB=C"], // misplaced padding
         ["image/png", "not!valid@base64"],
-        ["image/png", "A".repeat(maxChars + 4)],
+        ["image/png", overBudgetBase64],
       ];
 
       for (const [mime, data] of rejectedBuildCases) {
@@ -342,7 +349,7 @@ describe("transcript-image-sources exhaustive matrix", () => {
         builtDenied += 1;
       }
 
-      expect(isSafeRasterImageDataUrl(`data:image/png;base64,${"A".repeat(maxChars + 4)}`)).toBe(false);
+      expect(isSafeRasterImageDataUrl(`data:image/png;base64,${overBudgetBase64}`)).toBe(false);
       expect(isSafeRasterImageDataUrl("data:image/png;base64,A")).toBe(false);
       expect(isSafeRasterImageDataUrl(`data:image/png;base64, ${VALID_BASE64}`)).toBe(false);
       expect(isSafeRasterImageDataUrl(`data:image/svg+xml;base64,${VALID_BASE64}`)).toBe(false);
