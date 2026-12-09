@@ -1,5 +1,5 @@
 diff --git a/src/cache/cache.mjs b/src/cache/cache.mjs
-index 502d18a797c96874e9c6e53926c0b6b634226a5e..148b4c25054e8e0afcf3320e73708681586065df 100644
+index 502d18a797c96874e9c6e53926c0b6b634226a5e..eceaaf9730b7110e7eeb94787e7971f6dbf9becf 100644
 --- a/src/cache/cache.mjs
 +++ b/src/cache/cache.mjs
 @@ -1,6 +1,7 @@
@@ -118,7 +118,7 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..148b4c25054e8e0afcf3320e73708681
  export default class Cache {
  	/** @type {(IRevisionData | null)=} */
  	#revisionData;
-@@ -68,9 +155,18 @@ export default class Cache {
+@@ -68,9 +155,19 @@ export default class Cache {
  	 * @param {IStrictCruiseOptions} pCruiseOptions
  	 * @param {ICruiseResult} pCachedCruiseResult
  	 * @param {IRevisionData=} pRevisionData
@@ -135,15 +135,24 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..148b4c25054e8e0afcf3320e73708681
 +		pResolveOptions,
 +	) {
 +		clearHashesCache();
++		const lIsContentStrategy = pCruiseOptions.cache?.strategy === "content";
  		this.#revisionData =
  			pRevisionData ??
  			(await this.#cacheStrategy.getRevisionData(
-@@ -84,9 +180,29 @@ export default class Cache {
+@@ -79,14 +176,36 @@ export default class Cache {
+ 				pCruiseOptions,
+ 				{
+ 					extensions: new Set(
+-						scannableExtensions.concat(pCruiseOptions.extraExtensionsToScan),
++						scannableExtensions.concat(
++							lIsContentStrategy ? [".json"] : [],
++							pCruiseOptions.extraExtensionsToScan,
++						),
+ 					),
  				},
  			));
  		this.#revisionData.cacheFormatVersion = CACHE_FORMAT_VERSION;
 +
-+		const lIsContentStrategy = pCruiseOptions.cache?.strategy === "content";
 +		let lContentDigestsCompatible = true;
 +		if (lIsContentStrategy) {
 +			this.#revisionData.ruleSetDigest = computeRuleSetDigest(pCruiseOptions);
@@ -168,7 +177,7 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..148b4c25054e8e0afcf3320e73708681
  			this.#cacheStrategy.revisionDataEqual(
  				pCachedCruiseResult.revisionData,
  				this.#revisionData,
-@@ -98,6 +214,79 @@ export default class Cache {
+@@ -98,6 +217,79 @@ export default class Cache {
  		);
  	}
  
@@ -248,6 +257,87 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..148b4c25054e8e0afcf3320e73708681
  	/**
  	 * @param {string} pCacheFolder
  	 * @returns {Promise<ICruiseResult>}
+diff --git a/src/cache/content-strategy.mjs b/src/cache/content-strategy.mjs
+index 6253f1b75854d5e94d79ee508216c1d1e96816ac..9208a3b2d649b8fb335c2e5b6647b26119fc0a67 100644
+--- a/src/cache/content-strategy.mjs
++++ b/src/cache/content-strategy.mjs
+@@ -74,6 +74,7 @@ export default class ContentStrategy {
+ 					extensions: lOptions.extensions,
+ 					includeOnly: pCruiseOptions.includeOnly,
+ 					exclude: pCruiseOptions.exclude,
++					cacheFolder: pCruiseOptions.cache?.folder,
+ 				})
+ 			).filter(isInterestingChangeType(lOptions.interestingChangeTypes)),
+ 		};
+diff --git a/src/cache/find-content-changes.mjs b/src/cache/find-content-changes.mjs
+index 73e8209a6e0318cc641669c5a2e2359788bc38b9..4c8a449de742aed964a5a316837e7070435b86a6 100644
+--- a/src/cache/find-content-changes.mjs
++++ b/src/cache/find-content-changes.mjs
+@@ -1,5 +1,6 @@
+ /* eslint-disable no-inline-comments */
+ // @ts-check
++import { relative, resolve } from "node:path";
+ import { join } from "node:path/posix";
+ import {
+ 	getFileHashSync,
+@@ -10,6 +11,27 @@ import {
+ } from "./helpers.mjs";
+ import { bus } from "#utl/bus.mjs";
+ import findAllFiles from "#utl/find-all-files.mjs";
++import pathToPosix from "#utl/path-to-posix.mjs";
++
++/**
++ * @param {string} pBaseDirectory
++ * @param {string=} pCacheFolder
++ * @returns {((pFilePath: string) => boolean) | null}
++ */
++function createCacheFolderFilter(pBaseDirectory, pCacheFolder) {
++	if (!pCacheFolder) {
++		return null;
++	}
++	const lRelCache = pathToPosix(
++		relative(resolve(pBaseDirectory), resolve(pBaseDirectory, pCacheFolder)),
++	).replace(/\/+$/, "");
++	if (!lRelCache || lRelCache === "." || lRelCache.startsWith("..")) {
++		return null;
++	}
++	const lPrefix = `${lRelCache}/`;
++	return (pFilePath) =>
++		pFilePath !== lRelCache && !pFilePath.startsWith(lPrefix);
++}
+ 
+ /**
+  * @import { IModule, IRevisionChange } from "../../types/dependency-cruiser.mjs"
+@@ -76,6 +98,7 @@ function diffCachedModuleAgainstFileSet(
+  * @param {string} pOptions.baseDir
+  * @param {IStrictExcludeType} pOptions.exclude
+  * @param {IStrictIncludeOnlyType=} pOptions.includeOnly
++ * @param {string=} pOptions.cacheFolder
+  * @returns {IRevisionChange[]}
+  */
+ export default function findContentChanges(
+@@ -84,10 +107,20 @@ export default function findContentChanges(
+ 	pOptions,
+ ) {
+ 	bus.debug("cache: content: get revision data");
++	const lBaseExcludeFilter = excludeFilter(pOptions.exclude);
++	const lCacheFolderFilter = createCacheFolderFilter(
++		pOptions.baseDir,
++		pOptions.cacheFolder,
++	);
++	const lExcludeFilterFn = lCacheFolderFilter
++		? (pFilePath, pIndex, pArray) =>
++				lCacheFolderFilter(pFilePath) &&
++				lBaseExcludeFilter(pFilePath, pIndex, pArray)
++		: lBaseExcludeFilter;
+ 	const lFileSet = new Set(
+ 		findAllFiles(pDirectory, {
+ 			baseDir: pOptions.baseDir,
+-			excludeFilterFn: excludeFilter(pOptions.exclude),
++			excludeFilterFn: lExcludeFilterFn,
+ 			includeOnlyFilterFn: includeOnlyFilter(pOptions.includeOnly),
+ 		}).filter(hasInterestingExtension(pOptions.extensions)),
+ 	);
 diff --git a/src/cache/helpers.mjs b/src/cache/helpers.mjs
 index 4061bba0c90af2b3cfb2f32b96caae84b31079b3..28c090236589e335df4a4445a12253bc55f73bba 100644
 --- a/src/cache/helpers.mjs
@@ -268,10 +358,10 @@ index 4061bba0c90af2b3cfb2f32b96caae84b31079b3..28c090236589e335df4a4445a12253bc
   * @returns {string}
 diff --git a/src/cache/incremental-extraction.mjs b/src/cache/incremental-extraction.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..547af660780029ac2144878442987df1b962b9dc
+index 0000000000000000000000000000000000000000..a166f4cf865c85aa8891348fa4b89bd02ad92a3d
 --- /dev/null
 +++ b/src/cache/incremental-extraction.mjs
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,666 @@
 +// @ts-check
 +import { createHash } from "node:crypto";
 +import { existsSync, readdirSync, statSync } from "node:fs";
@@ -696,6 +786,31 @@ index 0000000000000000000000000000000000000000..547af660780029ac2144878442987df1
 +/**
 + * @param {string} pSource
 + * @param {IDependency} pDependency
++ * @param {Set<string>} pStems
++ * @param {string[]} pExtensions
++ * @returns {boolean}
++ */
++function hasMatchingRelativeSpecifierStem(
++	pSource,
++	pDependency,
++	pStems,
++	pExtensions,
++) {
++	if (pStems.size === 0 || !pDependency.module?.startsWith(".")) {
++		return false;
++	}
++	const lTrimmedModule = stripTrailingSlashes(
++		stripQueryString(pDependency.module),
++	);
++	const lCandidate = posixJoin(posixDirname(pSource), lTrimmedModule);
++	return stemKeysForPath(lCandidate, pExtensions).some((pKey) =>
++		pStems.has(pKey),
++	);
++}
++
++/**
++ * @param {string} pSource
++ * @param {IDependency} pDependency
 + * @param {Set<string>} pAddedStems
 + * @param {string[]} pExtensions
 + * @returns {boolean}
@@ -705,12 +820,11 @@ index 0000000000000000000000000000000000000000..547af660780029ac2144878442987df1
 +		return false;
 +	}
 +	if (pDependency.module.startsWith(".")) {
-+		const lTrimmedModule = stripTrailingSlashes(
-+			stripQueryString(pDependency.module),
-+		);
-+		const lCandidate = posixJoin(posixDirname(pSource), lTrimmedModule);
-+		return stemKeysForPath(lCandidate, pExtensions).some((pKey) =>
-+			pAddedStems.has(pKey),
++		return hasMatchingRelativeSpecifierStem(
++			pSource,
++			pDependency,
++			pAddedStems,
++			pExtensions,
 +		);
 +	}
 +	return true;
@@ -748,9 +862,15 @@ index 0000000000000000000000000000000000000000..547af660780029ac2144878442987df1
 +				pDeletedFiles.has(lDependency.resolved) ||
 +				!pFileExists(lDependency.resolved) ||
 +				(pAffectedStems.size > 0 &&
-+					stemKeysForPath(lDependency.resolved, pExtensions).some((pKey) =>
++					(stemKeysForPath(lDependency.resolved, pExtensions).some((pKey) =>
 +						pAffectedStems.has(pKey),
-+					))
++					) ||
++						hasMatchingRelativeSpecifierStem(
++							pSource,
++							lDependency,
++							pAffectedStems,
++							pExtensions,
++						)))
 +			) {
 +				return true;
 +			}

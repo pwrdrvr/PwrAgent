@@ -534,11 +534,15 @@ describe("depcruise incremental content cache parity", () => {
         "import { ext } from '../../../../external/late-lib';\nexport const o = ext;\n",
     });
     const cacheFolder = join(root, ".depcruise-cache");
-    const extraOptions = { extraExtensionsToScan: [".json"] };
 
-    // Seed cache with all four unresolved imports
-    const seeded = await runCruise(root, { cacheFolder, extraOptions });
+    // Seed cache under default repo options (no extraExtensionsToScan)
+    const seeded = await runCruise(root, { cacheFolder });
     expect(seeded.stats.usedIncremental).toBe(false);
+
+    // Unchanged run must serve directly from full cache (cache.json inside workspace must not self-invalidate)
+    const warmHit = await runCruise(root, { cacheFolder });
+    expect(warmHit.stats.usedIncremental).toBe(false);
+    expect(warmHit.stats.reusedCount).toBe(0);
 
     // 1. Add trailing-slash target `./sub/index.ts`
     writeSource(
@@ -546,10 +550,10 @@ describe("depcruise incremental content cache parity", () => {
       "apps/desktop/src/renderer/sub/index.ts",
       "export const s = 1;\n",
     );
-    const incTrailing = await runCruise(root, { cacheFolder, extraOptions });
+    const incTrailing = await runCruise(root, { cacheFolder });
     expect(incTrailing.stats.usedIncremental).toBe(true);
     expect(incTrailing.stats.reusedCount).toBeGreaterThan(0);
-    const coldTrailing = await runCruise(root, { extraOptions });
+    const coldTrailing = await runCruise(root);
     expect(dependencySignature(incTrailing.result)).toEqual(dependencySignature(coldTrailing.result));
 
     // 2. Add workspace/tsconfig path-alias target `packages/shared/src/late.ts`
@@ -558,22 +562,22 @@ describe("depcruise incremental content cache parity", () => {
       "packages/shared/src/late.ts",
       "import { secret } from '../../../apps/desktop/src/main/secret';\nexport const x = secret;\n",
     );
-    const incAlias = await runCruise(root, { cacheFolder, extraOptions });
+    const incAlias = await runCruise(root, { cacheFolder });
     expect(incAlias.stats.usedIncremental).toBe(true);
     expect(incAlias.stats.reusedCount).toBeGreaterThan(0);
-    const coldAlias = await runCruise(root, { extraOptions });
+    const coldAlias = await runCruise(root);
     expect(dependencySignature(incAlias.result)).toEqual(dependencySignature(coldAlias.result));
     expect(violationSignature(incAlias.result)).toEqual(violationSignature(coldAlias.result));
     expect(violationSignature(incAlias.result)).toContain(
       "desktop-ui-has-no-native-git-access|apps/desktop/src/renderer/aliased.ts|apps/desktop/src/main/secret.ts",
     );
 
-    // 3. Add `.json` file `apps/desktop/src/renderer/data.json` (tracked via extraExtensionsToScan)
+    // 3. Add non-scannable `.json` file `apps/desktop/src/renderer/data.json` under default repo config
     writeSource(root, "apps/desktop/src/renderer/data.json", JSON.stringify({ ok: true }));
-    const incJson = await runCruise(root, { cacheFolder, extraOptions });
+    const incJson = await runCruise(root, { cacheFolder });
     expect(incJson.stats.usedIncremental).toBe(true);
     expect(incJson.stats.reusedCount).toBeGreaterThan(0);
-    const coldJson = await runCruise(root, { extraOptions });
+    const coldJson = await runCruise(root);
     expect(dependencySignature(incJson.result)).toEqual(dependencySignature(coldJson.result));
 
     // 4. Add out-of-root target `external/late-lib.ts` (outside cruised `packages/` and `apps/desktop/src/`)
@@ -582,14 +586,52 @@ describe("depcruise incremental content cache parity", () => {
       "external/late-lib.ts",
       "import { secret } from '../apps/desktop/src/main/secret';\nexport const ext = secret;\n",
     );
-    const incOutOfRoot = await runCruise(root, { cacheFolder, extraOptions });
+    const incOutOfRoot = await runCruise(root, { cacheFolder });
     expect(incOutOfRoot.stats.usedIncremental).toBe(true);
     expect(incOutOfRoot.stats.reusedCount).toBeGreaterThan(0);
-    const coldOutOfRoot = await runCruise(root, { extraOptions });
+    const coldOutOfRoot = await runCruise(root);
     expect(dependencySignature(incOutOfRoot.result)).toEqual(dependencySignature(coldOutOfRoot.result));
     expect(violationSignature(incOutOfRoot.result)).toEqual(violationSignature(coldOutOfRoot.result));
     expect(violationSignature(incOutOfRoot.result)).toContain(
       "desktop-ui-has-no-native-git-access|apps/desktop/src/renderer/out-of-root-user.ts|apps/desktop/src/main/secret.ts",
+    );
+  });
+
+  it("invalidates unchanged importers when an added file shadows a directory resolved via non-index package.json main", async () => {
+    const root = createWorkspace({
+      "package.json": JSON.stringify({ name: "fixture", private: true }),
+      "tsconfig.base.json": JSON.stringify({
+        compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "bundler" },
+      }),
+      "packages/shared/src/untouched.ts": "export const untouched = 1;\n",
+      "apps/desktop/src/main/secret.ts": "export const secret = 42;\n",
+      "apps/desktop/src/renderer/custom-dir/package.json":
+        JSON.stringify({ name: "custom-dir", main: "./entry.ts" }),
+      "apps/desktop/src/renderer/custom-dir/entry.ts":
+        "export const helper = 2;\n",
+      "apps/desktop/src/renderer/custom-dir-user.ts":
+        "import { helper } from './custom-dir';\nexport const h = helper;\n",
+    });
+    const cacheFolder = join(root, ".depcruise-cache");
+
+    const seeded = await runCruise(root, { cacheFolder });
+    expect(seeded.stats.usedIncremental).toBe(false);
+    expect(violationSignature(seeded.result)).toEqual([]);
+
+    // Adding `custom-dir.ts` shadows `./custom-dir` (which previously resolved to `custom-dir/entry.ts`)
+    writeSource(
+      root,
+      "apps/desktop/src/renderer/custom-dir.ts",
+      "import { secret } from '../main/secret';\nexport const helper = secret;\n",
+    );
+    const incShadow = await runCruise(root, { cacheFolder });
+    expect(incShadow.stats.usedIncremental).toBe(true);
+    expect(incShadow.stats.reusedCount).toBeGreaterThan(0);
+    const coldShadow = await runCruise(root);
+    expect(dependencySignature(incShadow.result)).toEqual(dependencySignature(coldShadow.result));
+    expect(violationSignature(incShadow.result)).toEqual(violationSignature(coldShadow.result));
+    expect(violationSignature(incShadow.result)).toContain(
+      "desktop-ui-has-no-native-git-access|apps/desktop/src/renderer/custom-dir-user.ts|apps/desktop/src/main/secret.ts",
     );
   });
 
@@ -697,16 +739,19 @@ describe("depcruise incremental content cache parity", () => {
   it("handles PR #1137 edge cases: symlinked config files, non-serializable transpileOptions, active vs ignored license rules, and query-suffixed unresolved imports", async () => {
     const root = createWorkspace({
       "package.json": JSON.stringify({ name: "fixture", private: true }),
-      "shared-tsconfig.json": JSON.stringify({
+      "tsconfig.base.json": JSON.stringify({
         compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "bundler" },
       }),
+      "shared-pkg.json": JSON.stringify({ name: "@fixture/shared", main: "./src/a.ts" }),
       "packages/shared/src/a.ts": "export const a = 1;\n",
       "apps/desktop/src/renderer/query-user.ts": "import raw from './later-raw?raw';\nexport const q = raw;\n",
     });
-    symlinkSync(join(root, "shared-tsconfig.json"), join(root, "tsconfig.base.json"));
+    // Symlink a nested package.json NOT passed via explicit tsConfig or transpileOptions,
+    // so only collectResolutionFiles()'s symlink branch can discover and hash it.
+    symlinkSync(join(root, "shared-pkg.json"), join(root, "packages/shared/package.json"));
     const cacheFolder = join(root, ".depcruise-cache");
 
-    // 1. Seed cache with symlinked tsconfig
+    // 1. Seed cache with symlinked nested package.json
     const seeded = await runCruise(root, { cacheFolder });
     expect(seeded.stats.usedIncremental).toBe(false);
     const digestBefore = readCache(cacheFolder).revisionData.resolutionDigest;
@@ -715,15 +760,8 @@ describe("depcruise incremental content cache parity", () => {
     // Mutate symlink target -> resolutionDigest must change and force full extraction
     writeSource(
       root,
-      "shared-tsconfig.json",
-      JSON.stringify({
-        compilerOptions: {
-          target: "ES2022",
-          module: "ESNext",
-          moduleResolution: "bundler",
-          baseUrl: ".",
-        },
-      }),
+      "shared-pkg.json",
+      JSON.stringify({ name: "@fixture/shared", main: "./src/a.ts", exports: { ".": "./src/a.ts" } }),
     );
     const afterSymlinkEdit = await runCruise(root, { cacheFolder });
     expect(afterSymlinkEdit.stats.usedIncremental).toBe(false);

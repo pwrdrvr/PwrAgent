@@ -203,7 +203,7 @@ patchedDependencies:
   '@electron/asar@3.4.1': 832c534c00593f13ae821ffa133ff244413c5317940f92dd3848e8b510f60186
   '@sigstore/core@4.0.1': 114fda379171cf845319631cc801b3ee84fc2b10b7a95e19bd05bc626f050947
   '@tufjs/models@5.0.0': cda0010163043e933ba6f86a04f2852496a944bf384d5bae3cea219e226ff6dc
-  dependency-cruiser@18.9.1: 1896bbfd190144b7ee906f6211ca69074f2a83d674a52da2fa85b52f375372eb
+  dependency-cruiser@18.9.1: a75e5e1eb3d3b263b40fa9af4f5e238baa6a2a4cffd59d5ff69b8a781e0dd4a6
   dir-compare@4.2.0: c710b5253a5a38b5f100c39da679af788635c08dafbb94f46079142420c372c6
   glob@7.2.3: a3adbd52146b551c396de60757d254b6a90c1f4dec601cb652096ca65ca0a617
   khroma@2.1.0: 2d947e3babbdfcfad137cbccca33429445e6e185c1c94a32039fe95af34623c7
@@ -223,7 +223,7 @@ importers:
         version: 24.19.2
       dependency-cruiser:
         specifier: ^18.9.1
-        version: 18.9.1(patch_hash=1896bbfd190144b7ee906f6211ca69074f2a83d674a52da2fa85b52f375372eb)
+        version: 18.9.1(patch_hash=a75e5e1eb3d3b263b40fa9af4f5e238baa6a2a4cffd59d5ff69b8a781e0dd4a6)
       esbuild:
         specifier: 0.28.1
         version: 0.28.1
@@ -8926,7 +8926,7 @@ snapshots:
 
   depd@2.0.0: {}
 
-  dependency-cruiser@18.9.1(patch_hash=1896bbfd190144b7ee906f6211ca69074f2a83d674a52da2fa85b52f375372eb):
+  dependency-cruiser@18.9.1(patch_hash=a75e5e1eb3d3b263b40fa9af4f5e238baa6a2a4cffd59d5ff69b8a781e0dd4a6):
     dependencies:
       acorn: 8.19.0
       acorn-jsx: 5.3.2(acorn@8.19.0)
