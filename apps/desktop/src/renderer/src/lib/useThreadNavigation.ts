@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/contracts/thread-snooze";
 import { useSnoozeWakeClock } from "../features/navigation/snooze-wake-clock";
 import {
+  archiveCleanupCoveredByUndo,
   archiveCleanupJobKey,
   assignArchiveCleanupSlots,
   formatArchiveCleanupNotice,
@@ -3475,6 +3476,9 @@ export function useThreadNavigation(
    * each running job in the row it keeps. A bulk archive's own view draws it
    * in place of that notice. */
   archiveCleanupProgress?: { progress: ArchiveCleanupProgress; slots: ArchiveCleanupSlots };
+  /** The threads the visible Undo card announces as archived. A lone cleanup
+   * of one of them shows no progress card while that card names it. */
+  setArchiveUndoShownKeys: (keys: readonly string[]) => void;
   archiveCleanupSummaryNotice?: AppNoticeToastNotice;
   dismissArchiveCleanupSummaryNotice: () => void;
   dismissArchiveCleanupProgressNotice: () => void;
@@ -4065,21 +4069,46 @@ export function useThreadNavigation(
   const archiveBatchReporters = useRef(new Map<string, ArchiveBatchReporter>());
   // Progress keeps its rows across updates: a job stays in its slot until it
   // ends, so a card that runs for minutes never reshuffles or resizes.
+  // `ownerKeys` names each running job by its thread identity key, in the
+  // order of `progress.active`.
   const [archiveCleanupProgress, setArchiveCleanupProgress] = useState<{
     progress: ArchiveCleanupProgress;
     slots: ArchiveCleanupSlots;
+    ownerKeys: readonly string[];
   }>();
+  const [archiveUndoShownKeys, setArchiveUndoShownKeysState] = useState<ReadonlySet<string>>(() => new Set());
+  const setArchiveUndoShownKeys = useCallback((keys: readonly string[]) => {
+    setArchiveUndoShownKeysState((current) =>
+      current.size === new Set(keys).size && keys.every((key) => current.has(key)) ? current : new Set(keys));
+  }, []);
+  // Threads this window is archiving whose archive has not returned yet. The
+  // owner reports cleanup progress as soon as it queues the job, but the
+  // caller offers the Undo card only after the archive (and its refresh)
+  // returns; until then the coming card stands for the cleanup.
+  const [archivesAwaitingUndo, setArchivesAwaitingUndo] = useState<ReadonlySet<string>>(() => new Set());
   // One choice for the session: a later batch opens the way the last was left.
   const [archiveCleanupProgressMinimized, setArchiveCleanupProgressMinimized] = useState(false);
   const toggleArchiveCleanupProgressMinimized = useCallback(() => {
     setArchiveCleanupProgressMinimized((minimized) => !minimized);
   }, []);
-  const archiveCleanupProgressNotice = useMemo(() => archiveCleanupProgress
-    && formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
+  const archiveCleanupProgressNotice = useMemo(() => {
+    if (!archiveCleanupProgress) return undefined;
+    const undoKeys = archivesAwaitingUndo.size
+      ? new Set([...archiveUndoShownKeys, ...archivesAwaitingUndo])
+      : archiveUndoShownKeys;
+    if (archiveCleanupCoveredByUndo(archiveCleanupProgress.progress, archiveCleanupProgress.ownerKeys, undoKeys)) return undefined;
+    return formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
       slots: archiveCleanupProgress.slots,
       minimized: archiveCleanupProgressMinimized,
       onToggleMinimized: toggleArchiveCleanupProgressMinimized,
-    }), [archiveCleanupProgress, archiveCleanupProgressMinimized, toggleArchiveCleanupProgressMinimized]);
+    });
+  }, [
+    archiveCleanupProgress,
+    archiveCleanupProgressMinimized,
+    archiveUndoShownKeys,
+    archivesAwaitingUndo,
+    toggleArchiveCleanupProgressMinimized,
+  ]);
   const [archiveCleanupSummaryNotice, setArchiveCleanupSummaryNotice] = useState<AppNoticeToastNotice>();
   const [backgroundCleanupReport] = useState(() => new BackgroundArchiveCleanupReport());
   const backgroundCleanupReportTimer = useRef<number | undefined>(undefined);
@@ -5721,13 +5750,15 @@ export function useThreadNavigation(
           setArchiveCleanupProgress(undefined);
           return;
         }
+        // The owner publishes progress as "codex" for every backend; the job
+        // carries the archived thread's own.
+        const jobKey = (job: ArchiveCleanupProgress["active"][number]) =>
+          agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
         // The owner names each thread from its cache; this window's archive
         // context and loaded rows cover a thread the owner had not cached.
         const active = progress.active.map((job) => {
           if (job.threadTitle) return job;
-          // The owner publishes progress as "codex" for every backend; the
-          // job carries the archived thread's own.
-          const key = agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
+          const key = jobKey(job);
           const threadTitle = archiveCleanupContexts.current.get(key)?.threadLink?.title
             ?? stateRef.current.rows?.threadRows.get(key)?.title;
           // An error context titles an untitled thread with its id.
@@ -5737,6 +5768,7 @@ export function useThreadNavigation(
           progress: { ...progress, active },
           slots: assignArchiveCleanupSlots(current?.progress.batchId === progress.batchId ? current.slots : [],
             active.map(archiveCleanupJobKey)),
+          ownerKeys: active.map(jobKey),
         }));
         return;
       }
@@ -10295,6 +10327,7 @@ export function useThreadNavigation(
       const refreshOptions = { owners: [...refreshOwners.values()] };
       let archiveTarget: NavigationArchiveMember | undefined;
       const failures: Array<{ target: NavigationArchiveMember; error: unknown }> = [];
+      const awaitingUndoKeys: string[] = [];
       try {
         const archiveMember = async (target: NavigationArchiveMember): Promise<void> => {
           const federationTarget = target.federationTarget ?? target.federation?.ref.target
@@ -10302,6 +10335,8 @@ export function useThreadNavigation(
           const cleanupContextKey = federationTarget?.scope === "remote"
             ? federatedThreadIdentityKey({ backend: target.source, threadId: target.id, target: federationTarget })
             : buildThreadIdentityKey(target.source, target.id);
+          awaitingUndoKeys.push(cleanupContextKey);
+          setArchivesAwaitingUndo((current) => new Set(current).add(cleanupContextKey));
           const context = threadActionErrorContext(target, federationTarget);
           archiveCleanupContexts.current.set(cleanupContextKey, context);
           if (reporter) {
@@ -10432,6 +10467,15 @@ export function useThreadNavigation(
             ...(archiveTarget ? threadActionErrorContext(archiveTarget, archiveTarget.federationTarget ?? archiveTarget.federation?.ref.target ?? readRendererFederationTarget()) : {}) });
         }
         await refreshAfterArchive(archivedKeys.has(threadKey) ? undefined : threadKey, undefined, !archivedKeys.has(threadKey), refreshOptions);
+      } finally {
+        // The caller offers the Undo card right after this returns.
+        if (awaitingUndoKeys.length) {
+          setArchivesAwaitingUndo((current) => {
+            const next = new Set(current);
+            for (const key of awaitingUndoKeys) next.delete(key);
+            return next;
+          });
+        }
       }
       return archived;
     },
@@ -12267,6 +12311,7 @@ export function useThreadNavigation(
     archivedThreadKeys,
     archiveThreadNotice,
     dismissArchiveThreadNotice,
+    setArchiveUndoShownKeys,
     archiveCleanupProgressNotice,
     archiveCleanupProgress,
     archiveCleanupSummaryNotice,

@@ -33,6 +33,8 @@ type UndoResult = {
 export type ThreadUndoAction = {
   title: string;
   message?: string;
+  /** Identity keys of the threads this card announces as archived. */
+  archivedThreadKeys?: readonly string[];
   run: () => Promise<UndoResult | void>;
 };
 
@@ -45,6 +47,8 @@ export function useThreadActionUndo(
   api: DesktopApi | undefined,
   show: (notice: AppNoticeToastNotice) => void,
   dismiss: (id: string) => void,
+  /** Told the archived threads the card shows whenever its action changes. */
+  onShownArchivedThreadKeys?: (keys: readonly string[]) => void,
 ): (action: ThreadUndoAction) => void {
   const history = useRef<Entry[]>([]);
   const running = useRef(false);
@@ -60,6 +64,7 @@ export function useThreadActionUndo(
     toast.current = next;
     const index = next.shownId === undefined ? -1 : next.ids.indexOf(next.shownId);
     const entry = history.current.find((item) => item.id === next.shownId);
+    onShownArchivedThreadKeys?.(entry?.archivedThreadKeys ?? []);
     if (!entry) {
       if (previous.shownId !== undefined) dismiss(previous.shownId);
       return;
@@ -90,7 +95,7 @@ export function useThreadActionUndo(
         },
       } : {}),
     });
-  }, [dismiss, show]);
+  }, [dismiss, onShownArchivedThreadKeys, show]);
   const undo = useCallback(async (entry?: Entry): Promise<boolean> => {
     const action = entry ?? history.current.at(-1);
     if (!action || running.current || !history.current.includes(action)) return false;
