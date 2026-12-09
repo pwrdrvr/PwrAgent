@@ -7,9 +7,9 @@ import {
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
-  hashReferenceAnchorKey,
   hashReferenceThreadIdentity,
-  HASH_ANCHOR_COLD_QUERY_LENGTH,
+  isHashReferenceQueryCold,
+  retireHashReferenceQuery,
 } from "../hash-references";
 
 function pullRequest(
@@ -73,37 +73,39 @@ describe("findHashReferenceTrigger", () => {
   });
 });
 
-describe("hashReferenceAnchorKey", () => {
-  it("stays put as the query grows to the right", () => {
-    // The whole point: `#validate` retiring must keep the anchor retired
-    // while the operator types the rest of the sentence after it. A key
-    // that moved with the query would retire nothing.
-    const key = hashReferenceAnchorKey("validate");
-    expect(hashReferenceAnchorKey("validate acp sdk")).toBe(key);
-    expect(hashReferenceAnchorKey("validate acp sdk asdg asd asdg")).toBe(key);
+describe("cold hash reference queries", () => {
+  it("re-arms when backspacing out of the query that matched nothing", () => {
+    // Operator repro: `#factory p` lists the thread, `#factory px` matches
+    // nothing, and backspacing to `#factory p` must list it again.
+    const cold = retireHashReferenceQuery(new Set(), "factory px");
+    expect(isHashReferenceQueryCold(cold, "factory p")).toBe(false);
+    expect(isHashReferenceQueryCold(cold, "factory ")).toBe(false);
+    expect(isHashReferenceQueryCold(cold, "factory py")).toBe(false);
   });
 
-  it("ignores case so retyping the same run does not re-arm a cold anchor", () => {
-    expect(hashReferenceAnchorKey("VaLiDaTe acp")).toBe(
-      hashReferenceAnchorKey("validate acp"),
-    );
+  it("stays cold as the query grows to the right", () => {
+    // `#validate` retiring must keep the anchor retired while the operator
+    // types the rest of the sentence after it.
+    const cold = retireHashReferenceQuery(new Set(), "validate");
+    expect(isHashReferenceQueryCold(cold, "validate")).toBe(true);
+    expect(isHashReferenceQueryCold(cold, "validate acp sdk asdg asd asdg")).toBe(true);
   });
 
-  it("separates anchors that differ inside the leading run", () => {
-    expect(hashReferenceAnchorKey("validate acp")).not.toBe(
-      hashReferenceAnchorKey("validxte acp"),
-    );
+  it("ignores case and surrounding whitespace", () => {
+    const cold = retireHashReferenceQuery(new Set(), "VaLiDaTe acp ");
+    expect(isHashReferenceQueryCold(cold, "validate acp")).toBe(true);
+    expect(isHashReferenceQueryCold(cold, " VALIDATE ACP sdk")).toBe(true);
   });
 
-  it("cannot key a query short enough to still be live", () => {
-    // A caret parked immediately right of the `#` yields an empty query,
-    // and retirement only ever fires at or past the threshold — so the
-    // re-arm gesture can never land on an already-cold key.
-    expect(hashReferenceAnchorKey("")).toBe("");
-    expect("".length).toBeLessThan(HASH_ANCHOR_COLD_QUERY_LENGTH);
-    expect(hashReferenceAnchorKey("short").length).toBeLessThan(
-      HASH_ANCHOR_COLD_QUERY_LENGTH,
-    );
+  it("does not grow for a query an earlier retirement already covers", () => {
+    const cold = retireHashReferenceQuery(new Set(), "validate");
+    expect(retireHashReferenceQuery(cold, "validate acp")).toBe(cold);
+  });
+
+  it("keeps a bare `#` live", () => {
+    const cold = retireHashReferenceQuery(new Set(), "validate");
+    expect(isHashReferenceQueryCold(cold, "")).toBe(false);
+    expect(isHashReferenceQueryCold(new Set(), "validate")).toBe(false);
   });
 });
 
