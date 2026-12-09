@@ -96,10 +96,11 @@ export function useFactoryActionReceipts() {
     return receipt;
   }, [commitStore, pruneRetryHandlers]);
 
-  const ack = useCallback((id: string, ownerLabel: string, at = Date.now()) => {
+  const ack = useCallback((id: string, ownerLabel: string, at = Date.now(), message?: string) => {
     const { state: nextState, changed } = applyFactoryReceiptTransition(storeRef.current, id, {
       type: "ack",
       ownerLabel,
+      ...(message !== undefined ? { message } : {}),
       at,
     });
     if (changed) commitStore(nextState);

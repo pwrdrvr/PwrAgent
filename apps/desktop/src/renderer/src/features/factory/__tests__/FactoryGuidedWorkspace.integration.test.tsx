@@ -288,12 +288,14 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       await Promise.resolve();
     });
 
-    // Attempt 1 failed: receipt card shows failure reason and Retry action.
+    // Attempt 1 failed: receipt pane shows failure reason, Attempt 1 history, and Retry action.
     const receiptPane = await screen.findByTestId("factory-receipt-pane");
     expect(receiptPane).toHaveTextContent(/Host timed out after 30s/);
+    expect(screen.getByTestId("factory-attempts")).toHaveTextContent("Attempt 1");
     expect(advanceFactoryLocalStep).toHaveBeenCalledTimes(1);
 
-    // Clicking Retry actually re-executes advanceFactoryLocalStep and materializes even when result has neither prUrl nor action.
+    // Clicking Retry actually re-executes advanceFactoryLocalStep, materializes with the canonical
+    // queue row ID, and transitions selection cleanly back to the local item (§6.2).
     await act(async () => {
       fireEvent.click(within(receiptPane).getByRole("button", { name: "Retry" }));
       await Promise.resolve();
@@ -301,11 +303,10 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
 
     expect(advanceFactoryLocalStep).toHaveBeenCalledTimes(2);
     await waitFor(() => {
-      expect(screen.getByTestId("factory-receipt-pane")).toHaveAttribute("data-state", "materialized");
+      expect(screen.getByTestId("factory-receipt-card")).toHaveAttribute("data-state", "materialized");
     });
-    expect(screen.getByTestId("factory-receipt-pane")).toHaveTextContent("Replaces attempt 1");
-    expect(screen.getByTestId("factory-attempts")).toHaveTextContent("Attempt 1");
-    expect(screen.getByTestId("factory-attempts")).toHaveTextContent("Attempt 2");
+    expect(screen.getByTestId("factory-receipt-card")).toHaveTextContent("Replaces attempt 1");
+    expect(await screen.findByTestId("factory-local-drawer")).toHaveTextContent("Add streaming checksum validation");
 
     // Also verify useFactoryActionReceipts enforces receiptAckTimeoutMs on un-acked `requested` receipts.
     window.sessionStorage.clear();

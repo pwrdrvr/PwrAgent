@@ -205,8 +205,9 @@ export function FactoryReadHealthStatus(props: FactoryReadHealthStatusProps) {
       <button
         ref={triggerRef}
         type="button"
-        className="factory-read-health__trigger"
+        className="factory-read-health__trigger tooltip-target"
         data-testid="factory-read-health-trigger"
+        data-tooltip={statusText}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={`${statusText}. Show read health`}

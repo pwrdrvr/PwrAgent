@@ -28,7 +28,7 @@ import {
   type FactorySetupReceipt,
   type FactorySetupStepId,
 } from "@pwragent/shared/factory-guided-setup";
-import type { FactoryQueueItem } from "./factory-queue-model";
+import { factoryLocalQueueItemId, type FactoryQueueItem } from "./factory-queue-model";
 import type { FactoryProjectFleetEntry } from "./useFactoryFleetReads";
 import {
   readFactorySetupLocalState,
@@ -425,14 +425,15 @@ export function useFactoryGuidedWorkspace(
           online: !item.peer!.status || item.peer!.status === "connected",
         }
         : localHost;
+      const canonicalLocalId = factoryLocalQueueItemId(item);
       workers.push({
-        id: `local:${item.projectKey}:${item.threadId}`,
+        id: canonicalLocalId,
         itemTitle: item.title,
         itemRef: `Pre-PR · ${item.branch || "local"}`,
         step: item.disposition.nextStep?.step.label ?? "Running",
         host,
         lastProgressAt: item.lastActivityAt || now,
-        subjectItemId: `local:${item.projectKey}:${item.threadId}`,
+        subjectItemId: canonicalLocalId,
       });
     }
 

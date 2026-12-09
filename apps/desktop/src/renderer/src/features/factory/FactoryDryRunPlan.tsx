@@ -302,17 +302,30 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
 // Go live confirmation dialog (§4.4, §11 — uses useModalDialog, safe initial focus)
 // ---------------------------------------------------------------------------
 
+export interface FactoryGoLiveConfirmTarget {
+  projectKey: string;
+  projectLabel?: string;
+  planProjectKey: string;
+}
+
 export interface FactoryGoLiveConfirmProps {
   plan: FactoryDryRunPlanModel;
+  projectKey?: string;
+  projectLabel?: string;
   gates?: readonly FactoryLandingGate[];
   ownerLabel: string;
   busy?: boolean;
-  onConfirm: (dispatchedRows: readonly FactoryDryRunPlanRow[]) => void;
+  onConfirm: (
+    dispatchedRows: readonly FactoryDryRunPlanRow[],
+    target: FactoryGoLiveConfirmTarget,
+  ) => void;
   onClose: () => void;
 }
 
 export function FactoryGoLiveConfirm(props: FactoryGoLiveConfirmProps) {
-  const { plan, gates, ownerLabel, busy = false, onConfirm, onClose } = props;
+  const { plan, projectKey, projectLabel, gates, ownerLabel, busy = false, onConfirm, onClose } = props;
+  const effectiveProjectKey = projectKey ?? plan.projectKey;
+  const projectKeyMismatch = Boolean(projectKey && plan.projectKey && projectKey !== plan.projectKey);
   const titleId = useId();
   const safeCancelRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useModalDialog<HTMLDivElement>({
@@ -368,9 +381,10 @@ export function FactoryGoLiveConfirm(props: FactoryGoLiveConfirmProps) {
         aria-modal="true"
         aria-labelledby={titleId}
         data-testid="factory-go-live-dialog"
+        data-project-key={effectiveProjectKey}
       >
         <header className="factory-golive__head">
-          <h2 id={titleId}>Switch the loop to Live?</h2>
+          <h2 id={titleId}>{projectLabel ? `Switch ${projectLabel} to Live?` : "Switch the loop to Live?"}</h2>
           <button
             type="button"
             className="button button--ghost factory-icon-btn"
@@ -383,8 +397,14 @@ export function FactoryGoLiveConfirm(props: FactoryGoLiveConfirmProps) {
         </header>
 
         <p className="factory-golive__lede">
-          On the next tick, Factory starts these on {effectiveOwnerLabel}. Each stops at Human Review.
+          On the next tick, Factory starts these{projectLabel ? ` for ${projectLabel}` : ""} on {effectiveOwnerLabel}. Each stops at Human Review.
         </p>
+
+        {projectKeyMismatch ? (
+          <p className="factory-golive__changed" role="alert">
+            Preview target does not match the selected repository. Close and re-run dry-run before going live.
+          </p>
+        ) : null}
 
         {planChangedNote ? (
           <p className="factory-golive__changed" role="status">
@@ -434,9 +454,16 @@ export function FactoryGoLiveConfirm(props: FactoryGoLiveConfirmProps) {
           <button
             type="button"
             className="button button--primary factory-btn--icon"
-            disabled={busy}
+            disabled={busy || projectKeyMismatch}
             data-testid="factory-go-live-confirm"
-            onClick={() => onConfirm(dispatchRows)}
+            onClick={() => {
+              if (projectKeyMismatch) return;
+              onConfirm(dispatchRows, {
+                projectKey: effectiveProjectKey,
+                projectLabel,
+                planProjectKey: plan.projectKey,
+              });
+            }}
           >
             <PlayIcon size={12} />
             Go live · start {dispatchRows.length}

@@ -54,46 +54,56 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
       await page.goto("/factory-guided-setup.html?scene=read-failure&theme=dark");
       await expect(page.getByTestId("factory-viewbar")).toBeVisible();
 
-      // Measure toolbar vertical & horizontal stability while toggling read-health ok <-> partial.
-      const before = await page.evaluate(() => {
+      // Measure toolbar vertical & horizontal stability while toggling read-health partial <-> ok <-> partial.
+      const measureToolbar = () => page.evaluate(() => {
         const bar = document.querySelector<HTMLElement>('[data-testid="factory-viewbar"]')!;
+        const left = bar.querySelector<HTMLElement>(".factory-viewbar__left")!;
+        const right = bar.querySelector<HTMLElement>(".factory-viewbar__right")!;
         const fleet = document.querySelector<HTMLElement>('[data-testid="factory-fleet-health"]')!;
         const tabs = document.querySelector<HTMLElement>(".factory-segmented")!;
+        const refresh = document.querySelector<HTMLElement>(".factory-refresh-btn")!;
+        const barRect = bar.getBoundingClientRect();
+        const rightRect = right.getBoundingClientRect();
+        const fleetRect = fleet.getBoundingClientRect();
+        const tabsRect = tabs.getBoundingClientRect();
+        const refreshRect = refresh.getBoundingClientRect();
+        const leftOverlapsRight = [...left.querySelectorAll<HTMLElement>("button")].some((btn) => {
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          const horizOverlap = r.right > rightRect.left + 0.5 && r.left < rightRect.right - 0.5;
+          const vertOverlap = r.bottom > rightRect.top + 0.5 && r.top < rightRect.bottom - 0.5;
+          return horizOverlap && vertOverlap;
+        });
         return {
-          barHeight: bar.getBoundingClientRect().height,
-          tabsLeft: tabs.getBoundingClientRect().left,
-          fleetTop: fleet.getBoundingClientRect().top,
+          barHeight: barRect.height,
+          tabsLeft: tabsRect.left,
+          fleetLeft: fleetRect.left,
+          fleetRight: fleetRect.right,
+          fleetTop: fleetRect.top,
+          refreshLeft: refreshRect.left,
+          leftOverlapsRight,
         };
       });
+
+      const before = await measureToolbar();
+      expect(before.leftOverlapsRight, `left toolbar buttons overlap right health strip at ${vp.label}`).toBe(false);
 
       await page.getByTestId("toggle-read-health").click();
-      const mid = await page.evaluate(() => {
-        const bar = document.querySelector<HTMLElement>('[data-testid="factory-viewbar"]')!;
-        const fleet = document.querySelector<HTMLElement>('[data-testid="factory-fleet-health"]')!;
-        const tabs = document.querySelector<HTMLElement>(".factory-segmented")!;
-        return {
-          barHeight: bar.getBoundingClientRect().height,
-          tabsLeft: tabs.getBoundingClientRect().left,
-          fleetTop: fleet.getBoundingClientRect().top,
-        };
-      });
+      const mid = await measureToolbar();
 
       await page.getByTestId("toggle-read-health").click();
-      const after = await page.evaluate(() => {
-        const bar = document.querySelector<HTMLElement>('[data-testid="factory-viewbar"]')!;
-        const fleet = document.querySelector<HTMLElement>('[data-testid="factory-fleet-health"]')!;
-        const tabs = document.querySelector<HTMLElement>(".factory-segmented")!;
-        return {
-          barHeight: bar.getBoundingClientRect().height,
-          tabsLeft: tabs.getBoundingClientRect().left,
-          fleetTop: fleet.getBoundingClientRect().top,
-        };
-      });
+      const after = await measureToolbar();
 
-      expect(mid.barHeight, `viewbar height shift at ${vp.label}`).toBeCloseTo(before.barHeight, 1);
-      expect(after.barHeight, `viewbar height return at ${vp.label}`).toBeCloseTo(before.barHeight, 1);
-      expect(mid.tabsLeft, `center tabs x shift at ${vp.label}`).toBeCloseTo(before.tabsLeft, 1);
-      expect(after.fleetTop, `fleet strip y shift at ${vp.label}`).toBeCloseTo(before.fleetTop, 1);
+      expect(Math.abs(mid.barHeight - before.barHeight), `viewbar height shift at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.barHeight - before.barHeight), `viewbar height return at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.tabsLeft - before.tabsLeft), `center tabs x shift at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.tabsLeft - before.tabsLeft), `center tabs x return at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.fleetLeft - before.fleetLeft), `fleet control x shift (partial->ok) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.fleetRight - before.fleetRight), `fleet control right shift (partial->ok) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.fleetTop - before.fleetTop), `fleet control y shift (partial->ok) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.fleetLeft - before.fleetLeft), `fleet control x shift (ok->partial) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(after.fleetTop - before.fleetTop), `fleet control y shift (ok->partial) at ${vp.label}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(mid.refreshLeft - before.refreshLeft), `refresh button x shift at ${vp.label}`).toBeLessThanOrEqual(1);
 
       // Open Fleet health popover and verify viewport bounds, Escape dismissal + focus restoration, and outside pointerdown dismissal.
       const fleetTrigger = page.getByTestId("factory-fleet-health");
