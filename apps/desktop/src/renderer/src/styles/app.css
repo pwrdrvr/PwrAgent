@@ -37670,8 +37670,9 @@ a.transcript-message__messaging-origin:focus-visible {
    margin cancels the one gap the strut opens and must equal the gap each chip
    actually computes, which is the shared `.chip`/`.pr-chip` 6px for all five
    (`.chip--instance`'s own 4px loses to `.chip`, declared later at equal
-   specificity). renderer-layout/inline-chips.spec.ts measures both: the
-   label on the sentence baseline, and the first item still at the padding.
+   specificity). The one exception is a stacked PR chip's 5px, overridden
+   below. renderer-layout/inline-chips.spec.ts measures both: the label on the
+   sentence baseline, and the first item still at the padding.
 
    The thread chip sits in `.thread-chip-group` beside its pop-out, so the
    group takes the chip's baseline and is the box that aligns. */
@@ -37695,6 +37696,19 @@ a.transcript-message__messaging-origin:focus-visible {
 )::before {
   content: "\200b" / "";
   margin-inline-end: -6px;
+}
+
+/* The PR chip squeezes its line-height to 11px but gives `.pr-chip__label` a
+   natural one (see that rule). The strut has to share the label's line box,
+   or the two round their half-leading differently and the label lands 0.5px
+   off the strut's baseline at every text size. */
+.thread-markdown .pr-chip::before {
+  line-height: normal;
+}
+
+/* `.pr-chip--stacked` runs a 5px gap; the strut cancels that instead. */
+.thread-markdown .pr-chip--stacked::before {
+  margin-inline-end: -5px;
 }
 
 .thread-header__summary > :where(:not(:first-child)) {

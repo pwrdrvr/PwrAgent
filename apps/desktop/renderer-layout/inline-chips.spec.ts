@@ -25,12 +25,17 @@ const TEXT_SIZES = { xs: "12px", md: "14px", xl: "16px" } as const;
 async function open(page: Page, textSize: keyof typeof TEXT_SIZES) {
   await page.goto("/inline-chips.html");
   await page.waitForFunction(() => Boolean(window.inlineChips));
+  // Prose and chip labels are Geist Sans; the PR chip is `--font-mono` at
+  // 500 11px. A face that arrives mid-measurement moves the baselines.
   await page.evaluate(async () => {
-    await Promise.all(['400 14px "Geist Sans"', '500 12px "Geist Sans"', '500 11px "Geist Sans"']
+    await Promise.all(['400 14px "Geist Sans"', '500 12px "Geist Sans"', '500 11px "Geist Mono"']
       .map((font) => document.fonts.load(font)));
-    await document.fonts.ready;
   });
-  await page.evaluate((textSize) => window.inlineChips.render({ theme: "dark", textSize }), textSize);
+  await page.evaluate(async (textSize) => {
+    window.inlineChips.render({ theme: "dark", textSize });
+    // Anything the render itself requested settles before measuring.
+    await document.fonts.ready;
+  }, textSize);
 }
 
 for (const textSize of Object.keys(TEXT_SIZES) as Array<keyof typeof TEXT_SIZES>) {
