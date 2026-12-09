@@ -87,10 +87,10 @@ describe.skipIf(process.platform === "win32")("desktop client against the standa
     }
   }, 20000);
 
-  // An Outpost is a federation member like a desktop: its execution modes ask
-  // for approval, and an operator on any viewer answers.
+  // An Outpost configured to ask forwards approval requests to paired viewers.
   it("asks a viewer to approve an Outpost escalation, and the turn continues once approved", async () => {
-    const outpost = await startOutpostDaemon({ capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "pending_request_control"] });
+    const outpost = await startOutpostDaemon({ capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "pending_request_control"],
+      env: { PWRAGENT_OUTPOST_APPROVALS: "ask" } });
     const { client, rpc, workspace } = outpost;
     try {
       const { threadId } = await client.startThread({ backend: "codex", cwd: workspace, executionMode: "auto" });

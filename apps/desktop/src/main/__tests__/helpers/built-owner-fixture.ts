@@ -73,8 +73,9 @@ export async function buildOwnerFixture(
     builder.onLoad({ filter: /headless[\\/]index\.ts$/ }, args => {
       let source = fs.readFileSync(args.path, "utf8");
       if (kind === "desktop") {
-        source = replaceOnce(args.path, source, 'import { createHeadlessOwnerHostServices } from "./owner-host-services";',
-          'import { createDesktopOwnerHostServices } from "../shell/owner-host-services";');
+        source = replaceOnce(args.path, source, 'import { createHeadlessOwnerHostServices, initializeOutpostPolicyDefaults, readOutpostRuntimePolicy } from "./owner-host-services";',
+          'import { initializeOutpostPolicyDefaults, readOutpostRuntimePolicy } from "./owner-host-services";\n'
+          + 'import { createDesktopOwnerHostServices } from "../shell/owner-host-services";');
         source = replaceOnce(args.path, source, 'createHeadlessOwnerHostServices({ runtime, profileDirectory, onQuit: () => signal("owner-request"), runtimePolicy })', "({ ...createDesktopOwnerHostServices(), runtimePolicy })");
       }
       return { contents: source + "\n" + extraExports, loader: "ts" };
