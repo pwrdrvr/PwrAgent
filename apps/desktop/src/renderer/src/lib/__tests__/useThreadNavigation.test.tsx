@@ -6037,9 +6037,7 @@ describe("useThreadNavigation", () => {
     const inventory = Promise.withResolvers<void>();
     const getNavigationQueryPage = vi.fn<NonNullable<DesktopApi["getNavigationQueryPage"]>>(async (request) => {
       if (request.federationTarget?.scope === "remote") await inventory.promise;
-      return navigationQueryFixture(request, {
-        backend: "all", fetchedAt: 1, unchanged: false, inboxThreadKeys: [], threads: [], directories: [], launchpadDefaults: defaults,
-      });
+      return navigationQueryFixture(request, {});
     });
     const ensureDirectoryLaunchpad = vi.fn<NonNullable<DesktopApi["ensureDirectoryLaunchpad"]>>(async (request) => ({
       launchpad: {
