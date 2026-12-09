@@ -223,7 +223,7 @@ export function FactoryReadHealthStatus(props: FactoryReadHealthStatusProps) {
         className="button button--ghost factory-icon-btn factory-refresh-btn tooltip-target"
         data-busy={busy ? "true" : "false"}
         data-tooltip={`Retry ${aggregate.failedCount} failed ${aggregate.failedCount === 1 ? "read" : "reads"}`}
-        aria-label={`Retry ${aggregate.failedCount} failed ${aggregate.failedCount === 1 ? "read" : "reads"}`}
+        aria-label="Refresh pull requests"
         disabled={busy || !online}
         onClick={onRefreshAll}
       >

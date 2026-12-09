@@ -2200,8 +2200,8 @@
 }
 
 @media (max-width: 480px) {
-  .factory-setup-pill__word,
-  .factory-mode-pill__word {
+  /* Below 480px the titlebar holds Brand + Autopilot pill cleanly; Setup stays in the rail checklist/strip. */
+  .factory-setup-pill {
     display: none;
   }
 

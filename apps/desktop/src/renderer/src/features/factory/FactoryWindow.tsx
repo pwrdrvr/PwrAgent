@@ -462,8 +462,7 @@ export function FactoryWindow() {
               onClick={() => openPolicyOverlay()}
             >
               <span className="factory-mode-dot" aria-hidden="true" />
-              <span className="factory-mode-pill__word">Autopilot ·</span>{" "}
-              {MODE_LABELS[mode]}
+              Autopilot · {MODE_LABELS[mode]}
             </button>
           </div>
         ) : null}

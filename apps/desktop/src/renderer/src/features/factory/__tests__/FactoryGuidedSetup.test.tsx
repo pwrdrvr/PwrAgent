@@ -520,11 +520,13 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
     fireEvent.click(within(popover).getByRole("button", { name: /Show in Stuck/i }));
     expect(onShowInStuck).toHaveBeenCalledTimes(1);
 
-    // ReadHealthStatus never displays "Updated" when a source failed, and keeps stable [aria-live] + testid.
+    // ReadHealthStatus never displays "Updated" when a source failed, keeps stable [aria-live] + testid,
+    // and keeps the Refresh icon button's accessible name stable ("Refresh pull requests").
     const readStatus = screen.getByTestId("factory-refresh-status");
     expect(readStatus).not.toHaveTextContent(/Updated/);
     expect(readStatus).toHaveTextContent("1 read failed");
     expect(readStatus.querySelector('[aria-live="polite"]')).not.toBeNull();
+    expect(within(readStatus).getByRole("button", { name: "Refresh pull requests" })).toBeVisible();
 
     const readTrigger = screen.getByTestId("factory-read-health-trigger");
     expect(checkPopoverDismissalContract({

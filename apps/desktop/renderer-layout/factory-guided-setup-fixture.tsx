@@ -466,8 +466,7 @@ function GuidedSetupSceneApp() {
           <FactorySetupPill progress={progress} projectName={isRemote ? "atlas-core" : "atlas"} onOpen={() => undefined} />
           <button type="button" className="factory-mode-pill" data-mode="semi_auto">
             <span className="factory-mode-dot" aria-hidden="true" />
-            <span className="factory-mode-pill__word">Autopilot ·</span>{" "}
-            Semi-auto
+            Autopilot · Semi-auto
           </button>
         </div>
       </header>

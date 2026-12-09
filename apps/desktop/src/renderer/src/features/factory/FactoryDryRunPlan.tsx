@@ -154,7 +154,8 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
 
   return (
     <section
-      className={`factory-plan factory-plan--${variant}`}
+      className="factory-plan"
+      data-variant={variant}
       aria-labelledby={headingId}
       data-testid="factory-dry-run-plan"
     >
