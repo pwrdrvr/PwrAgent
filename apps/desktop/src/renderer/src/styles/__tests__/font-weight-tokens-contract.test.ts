@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { appCss as css, firstCssRuleBody as ruleBody } from "./css-rule-body";
 
 /**
- * Locks how the interface weight (Settings → General → Fonts) reaches text.
+ * Locks how the interface weight (Settings → General → Appearance) reaches text.
  *
  * Bold first lifted only the inherited weight, and about two hundred rules —
  * menu items, options, labels, popover summaries — name their own regular or

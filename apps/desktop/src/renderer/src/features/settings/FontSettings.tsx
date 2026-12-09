@@ -12,7 +12,6 @@ import type {
 import {
   SegmentedControl,
   SettingsField,
-  SettingsSection,
 } from "./SettingsLayout";
 
 /* One notch scale serves every text-size axis (sidebar titles, transcript
@@ -30,7 +29,7 @@ const TEXT_SIZE_OPTIONS: Array<{
 
 /* One field per text-size axis — a shared control so a radiogroup fix
    (keyboard handling, aria, styling) lands once for every axis. */
-export function TextSizeField(props: {
+function TextSizeField(props: {
   label: string;
   sub: string;
   value: TextSizePreference;
@@ -143,12 +142,13 @@ function installedFontsHelp(installed: InstalledFonts): string | undefined {
 }
 
 /**
- * Settings → General → Fonts: a family, weight and menu text size for the
- * interface, and a family, size and weight for the editor, from the fonts
- * installed on this machine. Every change applies to the open windows on the click; the
- * controller persists only the field that moved.
+ * The Fonts group of Settings → General → Appearance: a family and weight
+ * for the interface and for the editor, from the fonts installed on this
+ * machine. Their sizes are in the Text size group beside it. Every change
+ * applies to the open windows on the click; the controller persists only the
+ * field that moved.
  */
-export function FontSettings(props: { appearanceController: AppearanceController }) {
+export function FontFields(props: { appearanceController: AppearanceController }) {
   const controller = props.appearanceController;
   const fonts = controller.appearance.fonts;
   const installed = useInstalledFonts();
@@ -180,86 +180,119 @@ export function FontSettings(props: { appearanceController: AppearanceController
   );
 
   return (
-    <SettingsSection eyebrow="General" title="Fonts">
-      <div className="settings-fields">
-        <SettingsField
-          label="Interface font"
-          sub="Menus, the sidebar, Settings and transcript text. Code, paths and the terminal keep the monospace font. Sidebar and transcript text sizes are under Appearance."
-          help={listHelp}
-          control={
-            <Select
-              aria-label="Interface font"
-              className={FONT_PICKER_CLASS}
-              options={interfaceOptions}
-              value={fonts.interfaceFamily}
-              onChange={(value) => {
-                controller.setFonts({ interfaceFamily: value });
-              }}
-            />
-          }
-        />
-        <SettingsField
-          label="Interface weight"
-          sub="Bold draws regular interface text heavier. Titles and labels keep their own weight, so they still stand out."
-          control={
-            // No pending tracker: the window redraws on the click.
-            <SegmentedControl
-              label="Interface weight"
-              options={WEIGHT_OPTIONS}
-              value={fonts.interfaceWeight}
-              onChange={(value) => {
-                controller.setFonts({ interfaceWeight: value });
-              }}
-            />
-          }
-        />
-        <TextSizeField
-          label="Interface text size"
-          sub="Menus, select lists, context menus and popovers. M is the tuned default; each notch moves their text one pixel. View → Zoom In scales the whole window."
-          value={fonts.interfaceTextSize}
-          onChange={(value) => {
-            controller.setFonts({ interfaceTextSize: value });
-          }}
-        />
-        <SettingsField
-          label="Editor font"
-          sub="The reply box and the Star Map's compact composer, where you write to a thread."
-          help={listHelp}
-          control={
-            <Select
-              aria-label="Editor font"
-              className={FONT_PICKER_CLASS}
-              options={editorOptions}
-              value={fonts.editorFamily}
-              onChange={(value) => {
-                controller.setFonts({ editorFamily: value });
-              }}
-            />
-          }
-        />
-        <TextSizeField
-          label="Editor text size"
-          sub="M is the tuned default; each notch moves the text one pixel. The compact composer stays two pixels smaller."
-          value={fonts.editorTextSize}
-          onChange={(value) => {
-            controller.setFonts({ editorTextSize: value });
-          }}
-        />
-        <SettingsField
-          label="Editor weight"
-          sub="Bold draws the text you type heavier. Bold markdown still reads heavier than its line."
-          control={
-            <SegmentedControl
-              label="Editor weight"
-              options={WEIGHT_OPTIONS}
-              value={fonts.editorWeight}
-              onChange={(value) => {
-                controller.setFonts({ editorWeight: value });
-              }}
-            />
-          }
-        />
-      </div>
+    <>
+      <SettingsField
+        label="Interface font"
+        searchKeywords={["typeface", "font family"]}
+        sub="Menus, the sidebar, Settings and transcript text. Code, paths and the terminal keep the monospace font."
+        help={listHelp}
+        control={
+          <Select
+            aria-label="Interface font"
+            className={FONT_PICKER_CLASS}
+            options={interfaceOptions}
+            value={fonts.interfaceFamily}
+            onChange={(value) => {
+              controller.setFonts({ interfaceFamily: value });
+            }}
+          />
+        }
+      />
+      <SettingsField
+        label="Interface weight"
+        searchKeywords={["bold"]}
+        sub="Bold draws regular interface text heavier. Titles and labels keep their own weight, so they still stand out."
+        control={
+          // No pending tracker: the window redraws on the click.
+          <SegmentedControl
+            label="Interface weight"
+            options={WEIGHT_OPTIONS}
+            value={fonts.interfaceWeight}
+            onChange={(value) => {
+              controller.setFonts({ interfaceWeight: value });
+            }}
+          />
+        }
+      />
+      <SettingsField
+        label="Editor font"
+        searchKeywords={["typeface", "font family", "composer"]}
+        sub="The reply box and the Star Map's compact composer, where you write to a thread."
+        help={listHelp}
+        control={
+          <Select
+            aria-label="Editor font"
+            className={FONT_PICKER_CLASS}
+            options={editorOptions}
+            value={fonts.editorFamily}
+            onChange={(value) => {
+              controller.setFonts({ editorFamily: value });
+            }}
+          />
+        }
+      />
+      <SettingsField
+        label="Editor weight"
+        searchKeywords={["bold", "composer"]}
+        sub="Bold draws the text you type heavier. Bold markdown still reads heavier than its line."
+        control={
+          <SegmentedControl
+            label="Editor weight"
+            options={WEIGHT_OPTIONS}
+            value={fonts.editorWeight}
+            onChange={(value) => {
+              controller.setFonts({ editorWeight: value });
+            }}
+          />
+        }
+      />
+    </>
+  );
+}
+
+/**
+ * The Text size group of Settings → General → Appearance: every text-size
+ * axis side by side, each scaling only its own surface, and a sample of the
+ * editor under its own size.
+ */
+export function TextSizeFields(props: { appearanceController: AppearanceController }) {
+  const controller = props.appearanceController;
+  const appearance = controller.appearance;
+  const fonts = appearance.fonts;
+  return (
+    <>
+      <TextSizeField
+        label="Sidebar text size"
+        sub="Scales the thread and directory titles in the left sidebar. M is the tuned default; each notch moves the titles one pixel."
+        value={appearance.sidebarTextSize}
+        onChange={(value) => {
+          controller.setSidebarTextSize(value);
+        }}
+      />
+      <TextSizeField
+        label="Transcript text size"
+        sub="Scales body text in the thread transcript — messages, plans, reviews, and prompts. M is the tuned default; each notch moves the text one pixel."
+        value={appearance.transcriptTextSize}
+        onChange={(value) => {
+          controller.setTranscriptTextSize(value);
+        }}
+      />
+      <TextSizeField
+        label="Menu text size"
+        sub="Menus, select lists, context menus and popovers. M is the tuned default; each notch moves their text one pixel."
+        value={fonts.interfaceTextSize}
+        onChange={(value) => {
+          controller.setFonts({ interfaceTextSize: value });
+        }}
+      />
+      <TextSizeField
+        label="Editor text size"
+        sub="The reply box. M is the tuned default; each notch moves the text one pixel. The compact composer stays two pixels smaller."
+        value={fonts.editorTextSize}
+        onChange={(value) => {
+          controller.setFonts({ editorTextSize: value });
+        }}
+      />
       {/* The editor is not on screen in Settings, so this sample reads the
           same tokens the composer does and shows each choice as it lands. */}
       <figure className="font-preview">
@@ -269,6 +302,6 @@ export function FontSettings(props: { appearanceController: AppearanceController
           once <code>pnpm test</code> passes.
         </p>
       </figure>
-    </SettingsSection>
+    </>
   );
 }

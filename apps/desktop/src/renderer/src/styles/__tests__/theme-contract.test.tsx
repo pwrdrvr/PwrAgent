@@ -904,7 +904,7 @@ describe("Tangerine Terminal theme contract", () => {
       // `.composer-tiptap-input` as a CSS string and drawn by the last
       // paragraph's ::after. Content, not theme.
       "composer-inline-hint",
-      // The operator's installed fonts (Settings → General → Fonts), set
+      // The operator's installed fonts (Settings → General → Appearance), set
       // inline on <html> as quoted CSS strings by the pre-paint bootstrap
       // and `applyFontAttributes`, and read only under the
       // `data-interface-font` / `data-editor-font` markers. Content, not
@@ -1727,7 +1727,7 @@ describe("Tangerine Terminal theme contract", () => {
     const pickerReactionRule = extractRuleBody(css, ".reaction-picker__option");
 
     // The picker is a popover, so it follows the interface text size
-    // (Settings → General → Fonts) while the row chip follows the sidebar's.
+    // (Settings → General → Appearance) while the row chip follows the sidebar's.
     // The offset is 0px on the bare :root, so at the default both draw the
     // emoji at 16px.
     expect(threadReactionRule).toContain("font-size: 16px;");

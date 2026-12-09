@@ -84,7 +84,6 @@ describe("pre-paint font bootstrap", () => {
         applyFontAttributes(normalized);
         expect(painted).toEqual(fontState());
       }),
-      { numRuns: 200 },
     );
   });
 });

@@ -6,7 +6,7 @@ import { firstCssRuleBody } from "./css-rule-body";
 import { parseStyleRules } from "./css-style-rules";
 
 /**
- * Locks the interface text size (Settings → General → Fonts) onto every
+ * Locks the interface text size (Settings → General → Appearance) onto every
  * menu, select list, context menu and popover.
  *
  * Menu text is not one size: an eyebrow is 10px, an item 12–13px, a picker

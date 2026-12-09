@@ -25,6 +25,7 @@ import {
   SegmentedControl,
   SegmentedField,
   SettingsField,
+  SettingsGroupLabel,
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
@@ -32,7 +33,7 @@ import {
 } from "./SettingsLayout";
 import { DensityPicker } from "./DensityPicker";
 import { AlertNumberField } from "./PricingSettings";
-import { FontSettings, TextSizeField } from "./FontSettings";
+import { FontFields, TextSizeFields } from "./FontSettings";
 import { sourceBadge } from "./settings-fields";
 
 const CONTEXT_MOON_OPTIONS: Array<{
@@ -451,22 +452,6 @@ export function GeneralSettings(props: {
                 />
               }
             />
-            <TextSizeField
-              label="Sidebar text size"
-              sub="Scales the thread and directory titles in the left sidebar. M is the tuned default; each notch moves the titles one pixel."
-              value={appearance.sidebarTextSize}
-              onChange={(value) => {
-                props.appearanceController?.setSidebarTextSize(value);
-              }}
-            />
-            <TextSizeField
-              label="Transcript text size"
-              sub="Scales body text in the thread transcript — messages, plans, reviews, and prompts. M is the tuned default; each notch moves the text one pixel."
-              value={appearance.transcriptTextSize}
-              onChange={(value) => {
-                props.appearanceController?.setTranscriptTextSize(value);
-              }}
-            />
             <SegmentedField
               label="Context moon"
               sub="How the moon beside the composer tracks the context window. Wax to full lights the share of the window in use. Lunar cycle runs a whole month across the window, so the moon wanes as the window runs out."
@@ -479,12 +464,14 @@ export function GeneralSettings(props: {
                 return props.onContextMoonChange(value);
               }}
             />
+            <SettingsGroupLabel>Fonts</SettingsGroupLabel>
+            <FontFields appearanceController={props.appearanceController} />
+            {/* Every text-size axis in one place: each scales only its own
+                surface, so they read best side by side. */}
+            <SettingsGroupLabel>Text size</SettingsGroupLabel>
+            <TextSizeFields appearanceController={props.appearanceController} />
           </div>
         </SettingsSection>
-      ) : null}
-
-      {props.appearanceController ? (
-        <FontSettings appearanceController={props.appearanceController} />
       ) : null}
 
       <SettingsSection

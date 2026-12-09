@@ -609,7 +609,7 @@ The renderer bundles Geist Sans and Geist Mono from `@fontsource/geist-sans` and
 
 ### Operator fonts
 
-Settings → General → Fonts lets the operator pick an installed family, a
+Settings → General → Appearance lets the operator pick an installed family, a
 weight and a menu text size for the interface, and a family, size and weight
 for the editor (the reply box and the compact composer). PwrAgent ships no
 extra fonts for this: the lists come from `queryLocalFonts()`

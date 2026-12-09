@@ -360,7 +360,7 @@
   --control-text-size: 12px;
   /* The editor's type: the markdown editors a prompt is written in (the
      reply composer, the Star Map's compact composer). Each is a user axis
-     (Settings → General → Fonts), set through `<html data-editor-*>` like
+     (Settings → General → Appearance), set through `<html data-editor-*>` like
      the text sizes above; see the FONTS section for the overrides. The
      family follows the interface stack until the operator picks one, and
      14px / regular is the composer as it was tuned. */
@@ -368,8 +368,8 @@
   --editor-text-size: 14px;
   --editor-font-weight: 400;
 
-  /* Interface text size — the menu axis (Settings → General → Fonts →
-     Interface text size): menus, select lists, context menus and
+  /* Menu text size — the interface axis (Settings → General → Appearance →
+     Menu text size): menus, select lists, context menus and
      popovers. Their sizes differ by role (a 10px eyebrow, a 13px item, a
      14px picker row), so each keeps its tuned size and adds the offset:
      `calc(12px + var(--menu-text-offset))`. "md" is 0px, which draws every
@@ -384,7 +384,7 @@
   --menu-row-offset: 0px;
 
   /* The two body weights a rule names outright. They are tokens, not
-     numbers, because the interface weight (Settings → General → Fonts)
+     numbers, because the interface weight (Settings → General → Appearance)
      has to reach every rule that holds its own regular or medium text —
      menu items, options, labels — not only text that inherits. Weights
      above them (600 and up) are hierarchy and stay literal. */
@@ -2075,7 +2075,7 @@
 
    FONTS — the operator's installed fonts
 
-   Settings → General → Fonts picks a family and a weight for the
+   Settings → General → Appearance picks a family and a weight for the
    interface and for the editor from the fonts installed on this machine.
    PwrAgent ships none for it: the bundled Geist stays as the fallback
    behind a picked family, for any glyph that family lacks.
@@ -21460,7 +21460,7 @@ button.stack-display__thread,
   height: 12px;
 }
 
-/* Settings → General → Fonts: the editor sample. The editor is not on
+/* Settings → General → Appearance: the editor sample. The editor is not on
    screen in Settings, so the sample reads the composer's own tokens and
    draws exactly what the reply box would. It sits on the field grid, the
    caption in the label column and the sample under the controls. */
@@ -55335,7 +55335,7 @@ button.details-row {
    `.pr-chip.composer-pr-chip` doubles the qualifier to (0,3,0) so these beat
    the shared mention rule on specificity rather than on source order.
 
-   The em height follows the editor text size (Settings → General → Fonts),
+   The em height follows the editor text size (Settings → General → Appearance),
    but the label and the draft bar do not, so the smaller notches would
    shrink the pill out from under them: 1.45em is 17.4px at XS and 18.85px
    at S, and 19px is the shortest pill that holds the 2px bar (see

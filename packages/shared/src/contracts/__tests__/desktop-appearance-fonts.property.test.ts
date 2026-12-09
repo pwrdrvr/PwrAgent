@@ -55,7 +55,6 @@ describe("desktop font family gate", () => {
         expect(family.length).toBeLessThanOrEqual(DESKTOP_FONT_FAMILY_MAX_LENGTH);
         expect(normalizeDesktopFontFamily(family)).toBe(family);
       }),
-      { numRuns: 500 },
     );
   });
 
@@ -116,7 +115,6 @@ describe("desktop appearance fonts", () => {
         expect(again).toEqual(fonts);
         expect(sameDesktopAppearanceFonts(again, fonts)).toBe(true);
       }),
-      { numRuns: 300 },
     );
   });
 

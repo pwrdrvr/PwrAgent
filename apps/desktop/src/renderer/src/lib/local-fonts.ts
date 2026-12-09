@@ -3,7 +3,7 @@ import { normalizeDesktopFontFamily } from "@pwragent/shared/contracts/settings"
 /**
  * The font families installed on this machine, from the Local Font Access
  * API. PwrAgent ships no fonts for the operator to choose from: Settings →
- * General → Fonts offers these.
+ * General → Appearance offers these.
  *
  * `queryLocalFonts()` took 1.5s with 600 faces installed, so it runs at
  * most once per window and every picker shares the one answer. The main

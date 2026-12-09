@@ -52,11 +52,20 @@ function installFonts(families: string[]) {
 }
 
 // local-fonts caches one answer per window, so each test loads it fresh.
+// Renders the Appearance card's Fonts and Text size groups together.
 async function loadFontSettings() {
-  return (await import("../FontSettings")).FontSettings;
+  const { FontFields, TextSizeFields } = await import("../FontSettings");
+  return function FontSettings(props: { appearanceController: AppearanceController }) {
+    return (
+      <div className="settings-fields">
+        <FontFields appearanceController={props.appearanceController} />
+        <TextSizeFields appearanceController={props.appearanceController} />
+      </div>
+    );
+  };
 }
 
-describe("FontSettings", () => {
+describe("Appearance fonts and text sizes", () => {
   it("offers the installed fonts and sets only the field that moved", async () => {
     installFonts(["Menlo", "Fira Sans", "Menlo"]);
     const FontSettings = await loadFontSettings();
@@ -86,12 +95,42 @@ describe("FontSettings", () => {
     expect(appearance.setFonts).toHaveBeenLastCalledWith({ editorWeight: "bold" });
   });
 
-  it("shows the saved interface text size and sets only that field", async () => {
+  it("groups every text size together, each setting only its own axis", async () => {
+    const FontSettings = await loadFontSettings();
+    const appearance = controller();
+    render(<FontSettings appearanceController={appearance} />);
+
+    const sizes = screen
+      .getAllByRole("radiogroup")
+      .map((group) => group.getAttribute("aria-label"))
+      .filter((label) => label?.endsWith("text size"));
+    expect(sizes).toEqual([
+      "Sidebar text size",
+      "Transcript text size",
+      "Menu text size",
+      "Editor text size",
+    ]);
+
+    const pick = (name: string, notch: string) => {
+      fireEvent.click(
+        within(screen.getByRole("radiogroup", { name })).getByRole("radio", { name: notch }),
+      );
+    };
+    pick("Sidebar text size", "L");
+    expect(appearance.setSidebarTextSize).toHaveBeenLastCalledWith("lg");
+    pick("Transcript text size", "XS");
+    expect(appearance.setTranscriptTextSize).toHaveBeenLastCalledWith("xs");
+    pick("Editor text size", "XL");
+    expect(appearance.setFonts).toHaveBeenLastCalledWith({ editorTextSize: "xl" });
+    expect(appearance.setFonts).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the saved menu text size and sets only that field", async () => {
     const FontSettings = await loadFontSettings();
     const appearance = controller({ interfaceTextSize: "lg" });
     render(<FontSettings appearanceController={appearance} />);
 
-    const size = screen.getByRole("radiogroup", { name: "Interface text size" });
+    const size = screen.getByRole("radiogroup", { name: "Menu text size" });
     expect(
       within(size).getByRole("radio", { name: "L" }).getAttribute("aria-checked"),
     ).toBe("true");

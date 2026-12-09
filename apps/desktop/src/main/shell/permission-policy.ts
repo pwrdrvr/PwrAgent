@@ -28,7 +28,7 @@ export interface MediaPermissionRules {
  * serial, USB, or the file system access API.
  *
  * `local-fonts` lets the renderer list the fonts installed on this machine
- * with `queryLocalFonts()` (`lib/local-fonts.ts`), which Settings → Fonts
+ * with `queryLocalFonts()` (`lib/local-fonts.ts`), which Settings → Appearance
  * offers. Chromium rejects the call outright when the check says no.
  */
 const APP_FRAME_PERMISSIONS: ReadonlySet<string> = new Set([

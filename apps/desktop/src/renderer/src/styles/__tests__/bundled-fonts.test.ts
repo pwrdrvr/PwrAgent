@@ -49,7 +49,7 @@ const registered = imports.map((spec) => {
 
 const FONT_TOKENS = ["--font-sans", "--font-mono"] as const;
 
-/** The operator's installed font (Settings → General → Fonts) may lead the
+/** The operator's installed font (Settings → General → Appearance) may lead the
  *  sans stack. It is their pick, not a bundled family, so the lead check
  *  reads the stack after it: the bundle still comes first among PwrAgent's
  *  own families, and supplies any glyph the pick lacks. */

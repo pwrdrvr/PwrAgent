@@ -775,6 +775,11 @@ export function SettingsSectionGroup(props: {
   );
 }
 
+/** Uppercase labeled divider that groups related fields within a section. */
+export function SettingsGroupLabel(props: { children: ReactNode }) {
+  return <div className="settings-group-label">{props.children}</div>;
+}
+
 /**
  * A settings row, in one of two layouts.
  *
