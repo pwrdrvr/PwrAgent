@@ -18089,6 +18089,14 @@ button.stack-display__thread,
   padding: 20px 24px 24px;
 }
 
+/* One reading column, centred, rather than rows stretched across a wide
+   window: a switch 1,100px from the label it sets is hard to pair with it.
+   880px leaves the label-column rows a 600px control column. */
+.settings-content > * {
+  max-width: 880px;
+  margin-inline: auto;
+}
+
 /* ==============================================}
 
    SETTINGS PANES — design alignment (PwrAgent v2)
@@ -19306,7 +19314,8 @@ button.stack-display__thread,
 }
 
 /* Field row — 220px label column, label + sub-line stack on left,
-   control + help stack on right. */
+   control + help stack on right. For controls that fill their column
+   (inputs, selects, paths); compact controls use `--trailing` below. */
 .settings-field {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
@@ -19374,7 +19383,6 @@ button.stack-display__thread,
 
 .settings-field__sub {
   display: block;
-  max-width: 28ch;
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 400;
@@ -19399,6 +19407,12 @@ button.stack-display__thread,
   min-width: 0;
 }
 
+/* A lone button keeps its own width. The column's default `stretch` drew
+   it as a bar across the whole control column. */
+.settings-field__control > :is(.button, .settings-button) {
+  align-self: flex-start;
+}
+
 .settings-field__help {
   display: block;
   margin-top: 2px;
@@ -19406,6 +19420,56 @@ button.stack-display__thread,
   font-size: 11.5px;
   font-weight: 400;
   line-height: 1.45;
+}
+
+/* Trailing row: a compact control (switch, segmented group) pinned to the
+   row's end, with the label and description filling the row in front of it.
+   Flex rather than grid so a control too wide to sit beside 18rem of label
+   wraps under it with no breakpoint, tracking the card's width rather than
+   the window's; a lone wrapped item starts at the left, under the label.
+   The description keeps a reading measure instead of the label column's
+   220px strip. Help, actions and errors take their own line underneath. */
+.settings-field.settings-field--trailing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+}
+
+.settings-field--trailing > .settings-field__label {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.settings-field--trailing .settings-field__sub,
+.settings-field--trailing > .settings-field__details {
+  max-width: 70ch;
+}
+
+.settings-field--trailing > .settings-field__control {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* The indicator lands before a trailing control, so the control keeps its
+   place at the row's end while a write is out. */
+.settings-field--trailing .settings-control-row {
+  flex-direction: row-reverse;
+}
+
+.settings-field--trailing > .settings-field__details {
+  display: flex;
+  flex: 1 0 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.settings-field--trailing > .settings-field__details > .settings-field__help {
+  margin-top: 0;
 }
 
 /* Settings -> Federation -> Capabilities -> Incoming files folder.
@@ -21767,22 +21831,27 @@ button.stack-display__thread,
   opacity: 0.55;
 }
 
-/* Switch — track + thumb + word, replaces native checkbox. */
+/* Switch — a bare track and thumb, no box around it. The button is the
+   track plus a 2px band above and below, so the hit target is 24px tall
+   (WCAG 2.2 target size) while the track draws at 20px. A hand-rolled
+   switch that still prints a word beside its track (the status popovers)
+   gets it at the gap. */
 .settings-switch {
   display: inline-flex;
+  flex: 0 0 auto;
   /* Opt out of `.settings-field__control`'s default `align-items: stretch`
-     (column flex) so the pill stays its natural width instead of spanning
-     the control column edge-to-edge — matches `.settings-segmented`. */
+     (column flex) so the switch stays its natural width — matches
+     `.settings-segmented`. */
   align-self: flex-start;
   align-items: center;
   gap: 8px;
-  height: 28px;
-  padding: 0 10px 0 6px;
+  min-height: 24px;
+  padding: 0;
   appearance: none;
   cursor: pointer;
-  border: 1px solid var(--border-subtle);
+  border: 0;
   border-radius: 8px;
-  background: var(--bg-panel);
+  background: transparent;
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 500;
@@ -21790,15 +21859,13 @@ button.stack-display__thread,
   -webkit-app-region: no-drag;
 }
 
-/* A neutral lift, per UI-THEME's "hover is a neutral wash": a bordered
-   control raises its border to `--border-strong`, and accent stays with
-   focus. This was grouped with `:focus-visible` until #4261 inserted the
-   enterprise host-list divider between the two selectors, which left the
-   switch's hover painting the divider's `--border-subtle` top border, the
-   colour it already had. A switch that cannot be pressed does not answer
-   the pointer, and a focused one keeps its focus border. */
-.settings-switch:hover:not(:disabled):not(.is-locked):not(:focus-visible) {
-  border-color: var(--border-strong);
+/* A neutral lift, per UI-THEME's "hover is a neutral wash": the off track's
+   edge steps up from muted to secondary text. An on track keeps its accent
+   edge; without `:not(.is-on)` this rule's higher specificity would ring the
+   accent fill in grey. A switch that cannot be pressed does not answer the
+   pointer. */
+.settings-switch:hover:not(:disabled):not(.is-locked):not(.is-on) .settings-switch__track {
+  border-color: var(--text-secondary);
 }
 
 .settings-enterprise-host-list .settings-field {
@@ -21829,12 +21896,8 @@ button.stack-display__thread,
 }
 
 .settings-switch:focus-visible {
-  border-color: var(--accent-border);
-}
-
-.settings-switch:focus-visible {
   outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 
 .settings-switch:disabled {
@@ -21851,20 +21914,23 @@ button.stack-display__thread,
 .settings-switch__track {
   position: relative;
   flex: 0 0 auto;
-  width: 26px;
-  height: 14px;
-  border: 1px solid var(--border-strong);
+  box-sizing: border-box;
+  width: 36px;
+  height: 20px;
+  /* The off track's edge is what marks the control's extent (WCAG 1.4.11),
+     so it is muted text, not a hairline. */
+  border: 1.5px solid var(--text-muted);
   border-radius: 999px;
-  background: var(--bg-panel-elevated);
+  background: var(--bg-input);
   transition: background 160ms ease, border-color 160ms ease;
 }
 
 .settings-switch__thumb {
   position: absolute;
-  top: 1px;
-  left: 1px;
-  width: 10px;
-  height: 10px;
+  top: 1.5px;
+  left: 1.5px;
+  width: 14px;
+  height: 14px;
   border-radius: 999px;
   background: var(--text-secondary);
   transition: left 160ms ease, background 160ms ease;
@@ -21874,14 +21940,24 @@ button.stack-display__thread,
   color: var(--accent-bright);
 }
 
+/* The edge is `--accent`, not the fill: a theme whose fill is a bright button
+   colour (Catppuccin Latte's) would otherwise leave the on track at 2.6:1
+   against the panel. */
 .settings-switch.is-on .settings-switch__track {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
+  border-color: var(--accent);
+  background: var(--accent-fill);
 }
 
 .settings-switch.is-on .settings-switch__thumb {
-  left: 13px;
-  background: var(--accent);
+  left: 17.5px;
+  background: var(--accent-on);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-switch__track,
+  .settings-switch__thumb {
+    transition: none;
+  }
 }
 
 .settings-secret {

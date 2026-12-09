@@ -683,6 +683,7 @@ function ProviderEditor(props: {
         onRefresh={props.onRefresh}
       />
       <SettingsField
+        layout="trailing"
         label="Runs locally"
         sub="Records this provider's usage at no cost, as for a server on this machine, and hides the rate columns."
         control={

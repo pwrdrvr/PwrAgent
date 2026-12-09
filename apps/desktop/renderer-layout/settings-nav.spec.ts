@@ -331,7 +331,11 @@ for (const height of [900, 640]) {
     await expect(page.getByRole("button", { name: /Quit confirmation/ })).toHaveAttribute("aria-expanded", "false");
     await field.fill("confirm quit");
     await field.press("Enter");
-    expect(await revealedFocus(page, /^Confirm quit when threads or terminals are active/))
+    // The switch takes focus as soon as the card stops being inert, while the
+    // card is still opening (120 ms) and before the reveal's settle scroll
+    // (OPEN_SETTLE_MS). A switch centred in a tall row sits below the
+    // half-open clip for part of that, so measure the state it settles in.
+    await expect.poll(() => revealedFocus(page, /^Confirm quit when threads or terminals are active/))
       .toEqual({ inert: false, inPane: true, onTop: true, revealed: true });
   });
 

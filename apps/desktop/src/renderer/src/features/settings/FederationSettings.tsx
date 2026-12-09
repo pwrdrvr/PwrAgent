@@ -1236,6 +1236,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Protocol compression"
             sub="Use Brotli for larger messages when both peers allow it. Small messages stay uncompressed. Saving reconnects federation sessions."
             control={
@@ -1248,6 +1249,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Contain this instance"
             sub="A contained instance sends no requests to other instances, so you cannot open or start work on peers from here. Its agents get only the read-only PwrAgent tools, and Codex Auto threads ask you to approve instead of the automatic reviewer."
             source={gatewayContains ? "gateway contains this instance" : undefined}
@@ -1941,6 +1943,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="trailing"
               label="mTLS"
               sub="Cloudflare edge certificate gate."
               control={
@@ -1978,6 +1981,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="trailing"
               label="Access service auth"
               sub="Cloudflare Access service-token gate."
               control={
@@ -2013,6 +2017,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="trailing"
               label="Access sign-in"
               sub="Cloudflare Access sign-in (Managed OAuth). Sign in from the Connect this client steps above."
               control={

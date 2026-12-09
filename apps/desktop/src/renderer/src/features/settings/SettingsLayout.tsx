@@ -776,11 +776,21 @@ export function SettingsSectionGroup(props: {
 }
 
 /**
- * 220-px label column field row. Replaces the legacy `SettingsRow` for
- * settings panes. Label + sub-line stack on left; control + help stack
- * on right.
+ * A settings row, in one of two layouts.
+ *
+ * - Label column (the default): a 220px label column, with the control and
+ *   its help stacked to its right. For controls that take the row's width:
+ *   inputs, selects, path rows, composite editors.
+ * - `layout="trailing"`: label and description fill the row and the control
+ *   sits at its end, with help, actions and errors on a line underneath. For
+ *   compact controls (a switch, a segmented group) that would otherwise float
+ *   at the start of an empty column while their description wraps into a
+ *   220px strip. A control too wide to sit beside the label wraps under it.
  */
 export function SettingsField(props: {
+  /** `"trailing"` pins a compact control to the end of the row. Leave unset
+   *  for a control that fills its column. */
+  layout?: "trailing";
   /** Visible label adjacent to the control. Narrowed to `string` so
    *  the accessibility contract is explicit — empty/null/array would
    *  render a malformed label. */
@@ -830,8 +840,28 @@ export function SettingsField(props: {
     </div>
   );
 
+  const details = (
+    <>
+      {props.actions}
+      {props.help ? (
+        <span className="settings-field__help">{props.help}</span>
+      ) : null}
+      {props.error ? (
+        <p className="settings-row__error" role="alert">
+          {props.error}
+        </p>
+      ) : null}
+    </>
+  );
+  const trailing = props.layout === "trailing";
+  const hasDetails = Boolean(props.actions || props.help || props.error);
+
   return (
-    <div ref={fieldRef} className="settings-field" id={props.fieldId}>
+    <div
+      ref={fieldRef}
+      className={`settings-field${trailing ? " settings-field--trailing" : ""}`}
+      id={props.fieldId}
+    >
       <div className="settings-field__label">
         <span id={props.labelId}>{props.label}</span>
         {props.sub ? (
@@ -845,16 +875,11 @@ export function SettingsField(props: {
         <InSettingsFieldProvider value={true}>
           {control}
         </InSettingsFieldProvider>
-        {props.actions}
-        {props.help ? (
-          <span className="settings-field__help">{props.help}</span>
-        ) : null}
-        {props.error ? (
-          <p className="settings-row__error" role="alert">
-            {props.error}
-          </p>
-        ) : null}
+        {trailing ? null : details}
       </div>
+      {trailing && hasDetails ? (
+        <div className="settings-field__details">{details}</div>
+      ) : null}
     </div>
   );
 }
@@ -976,6 +1001,7 @@ export function ToggleField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}
@@ -1164,6 +1190,7 @@ export function SegmentedField<TValue extends string | number>(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}

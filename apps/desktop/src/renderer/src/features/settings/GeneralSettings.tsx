@@ -198,6 +198,7 @@ function TextSizeField(props: {
 }) {
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       control={
@@ -351,6 +352,7 @@ export function GeneralSettings(props: {
         <SettingsSection eyebrow="General" title="Appearance">
           <div className="settings-fields">
             <SettingsField
+              layout="trailing"
               label="Theme"
               searchKeywords={["dark mode", "light mode", "appearance"]}
               sub="System follows your OS appearance and flips live when you change it."
