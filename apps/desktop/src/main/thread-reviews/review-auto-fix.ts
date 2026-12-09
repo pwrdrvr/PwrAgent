@@ -16,7 +16,7 @@ import { autoFixReviewFindingsPrompt, orderReviewItems } from "../../shared/revi
 export type ReviewAutoFixThread = { backend: AppServerBackendKind; threadId: string };
 
 /** One review start on a thread, armed or not. */
-type Start = { autoFix: boolean; turnId?: string; landed?: boolean };
+type Start = { autoFix: boolean; turnId?: string; landedTurnId?: string; landed?: boolean };
 
 /** One review start: accepted with the backend's turn id, or refused. */
 export type ReviewAutoFixStart = {
@@ -88,10 +88,14 @@ export class ReviewAutoFixArming {
   starting(thread: ReviewAutoFixThread, afterReview: ReviewAfterAction | undefined): ReviewAutoFixStart {
     const key = threadKey(thread);
     const start: Start = { autoFix: afterReview === "auto-fix" };
+    let settled = false;
     this.replace(key, [...(this.starts.get(key) ?? []), start]);
     return {
       accepted: (turnId) => this.tracking(thread, () => {
+        if (settled) return;
+        settled = true;
         const current = this.starts.get(key) ?? [];
+        if (!current.includes(start)) return;
         const ended = this.endedWhilePending.get(key);
         if (ended?.delete(turnId)) {
           // The turn already ended before the start response arrived; drop it
@@ -109,6 +113,8 @@ export class ReviewAutoFixArming {
         this.replace(key, [...inFlight, start]);
       }),
       refused: () => this.tracking(thread, () => {
+        if (settled) return;
+        settled = true;
         this.replace(key, (this.starts.get(key) ?? []).filter((entry) => entry !== start));
       }),
     };
@@ -132,11 +138,17 @@ export class ReviewAutoFixArming {
         return false;
       }
       const starts = this.starts.get(key) ?? [];
-      const start = (turnId === undefined ? undefined : starts.find((entry) => entry.turnId === turnId))
-        ?? (relatedTurnId === undefined ? undefined : starts.find((entry) => entry.turnId === relatedTurnId))
+      const matchesTurn = (entry: Start, id: string): boolean =>
+        entry.turnId === id || entry.landedTurnId === id;
+      const start = (turnId === undefined ? undefined : starts.find((entry) => matchesTurn(entry, turnId)))
+        ?? (relatedTurnId === undefined ? undefined : starts.find((entry) => matchesTurn(entry, relatedTurnId)))
         ?? starts.find((entry) => entry.turnId === undefined && !entry.landed);
       if (!start || start.landed) return false;
       start.landed = true;
+      if (start.turnId === undefined) {
+        const landedId = relatedTurnId ?? turnId;
+        if (landedId !== undefined) start.landedTurnId = landedId;
+      }
       return start.autoFix;
     });
   }
@@ -201,18 +213,23 @@ export function nextReviewAutoFixRun(
   event: ReviewAutoFixRunEvent,
 ): ReviewAutoFixRun | undefined {
   const queuedSince = current?.phase === "queued" ? current.at : event.at;
-  if (event.kind === "sendFailed") return { phase: "failed", at: event.at, reason: event.reason };
+  const activeOrDone = current?.phase === "running" || current?.phase === "finished";
+  if (event.kind === "sendFailed") {
+    return activeOrDone ? current : { phase: "failed", at: event.at, reason: event.reason };
+  }
   if (event.kind === "reviewUpdated") return current?.phase === "failed" ? undefined : current;
   if (event.kind === "stackHold") {
+    if (activeOrDone) return current;
     if (event.reason) return { phase: "queued", at: queuedSince, hold: event.reason };
     return current?.phase === "queued" ? { phase: "queued", at: current.at } : current;
   }
   switch (event.status) {
     case "queued":
     case "held":
+      if (activeOrDone) return current;
       return current?.phase === "queued" ? current : { phase: "queued", at: event.at };
     case "started":
-      return { phase: "running", at: event.at };
+      return current?.phase === "finished" ? current : { phase: "running", at: event.at };
     case "failed":
     case "blocked":
       return { phase: "failed", at: event.at, reason: event.errorMessage ?? "The turn could not start." };
@@ -412,6 +429,11 @@ function removePending<Key>(index: Map<Key, Set<PendingAutoFix>>, key: Key, pend
   if (!existing.size) index.delete(key);
 }
 
+/** Recent ended turns remembered per thread so out-of-order review landings release handoff cleanly. */
+const ENDED_TURNS_PER_THREAD = 32;
+/** Recently submitted review ids remembered so duplicate landings/wakes never double-dispatch. */
+const SUBMITTED_REVIEWS_CAP = 256;
+
 /**
  * Sends Auto-fix turns for landed armed reviews, honoring stack holds without
  * dropping wakeups or losing review-to-fix precedence over queued messages.
@@ -421,6 +443,8 @@ export class ReviewAutoFixDispatcher {
   private readonly byThread = new Map<string, Set<PendingAutoFix>>();
   private readonly byRepository = new Map<string | undefined, ForgeWakeScope>();
   private readonly byRepairThread = new Map<string, Set<PendingAutoFix>>();
+  private readonly endedTurnsByThread = new Map<string, Set<string>>();
+  private readonly submittedReviewIds = new Set<string>();
   private readonly now: () => number;
   private forgeWakeSequence = 0;
   private disposed = false;
@@ -430,11 +454,25 @@ export class ReviewAutoFixDispatcher {
   }
 
   onReviewLanded(id: string, thread: ReviewAutoFixThread, reviewTurnId: string | undefined): void {
+    if (this.disposed) return;
     void this.dispatch(id, { thread, reviewTurnId });
   }
 
   onTurnEnded(thread: ReviewAutoFixThread, endedTurnIds: ReadonlySet<string>): void {
-    for (const { handoff } of this.byThread.get(threadKey(thread)) ?? []) {
+    if (this.disposed) return;
+    const key = threadKey(thread);
+    if (endedTurnIds.size > 0) {
+      const remembered = this.endedTurnsByThread.get(key) ?? new Set<string>();
+      for (const turnId of endedTurnIds) {
+        remembered.delete(turnId);
+        remembered.add(turnId);
+      }
+      while (remembered.size > ENDED_TURNS_PER_THREAD) {
+        remembered.delete(remembered.values().next().value!);
+      }
+      this.endedTurnsByThread.set(key, remembered);
+    }
+    for (const { handoff } of this.byThread.get(key) ?? []) {
       if (handoff && (!handoff.reviewTurnId || endedTurnIds.has(handoff.reviewTurnId))) {
         handoff.reviewTurnEnded = true;
       }
@@ -443,6 +481,7 @@ export class ReviewAutoFixDispatcher {
   }
 
   onThreadAvailable(thread: ReviewAutoFixThread): void {
+    if (this.disposed) return;
     const key = buildThreadIdentityKey(thread.backend, thread.threadId);
     const own = this.byThread.get(threadKey(thread));
     this.wakePending(own ?? []);
@@ -454,10 +493,12 @@ export class ReviewAutoFixDispatcher {
   }
 
   wake(thread?: ReviewAutoFixThread): void {
+    if (this.disposed) return;
     this.wakePending(thread ? this.byThread.get(threadKey(thread)) ?? [] : this.pending.values());
   }
 
   wakeForStackOperation(thread: ReviewAutoFixThread): void {
+    if (this.disposed) return;
     const key = buildThreadIdentityKey(thread.backend, thread.threadId);
     this.wakePending([...this.pending.values()].filter((pending) => pending.checking
       || pending.journalHeld || pending.stackUnavailable || pending.operationThreads?.has(key)
@@ -465,6 +506,7 @@ export class ReviewAutoFixDispatcher {
   }
 
   wakeForPullRequest(prKey: unknown, aliases: readonly string[] = []): void {
+    if (this.disposed) return;
     const repository = repositoryOf(prKey);
     if (!repository) {
       this.wake();
@@ -486,12 +528,15 @@ export class ReviewAutoFixDispatcher {
   }
 
   private wakePending(reviews: Iterable<PendingAutoFix>): void {
+    if (this.disposed) return;
     for (const pending of [...reviews]) {
       if (this.isCurrent(pending)) void this.dispatch(pending.id);
     }
   }
 
   onThreadArchived(thread: ReviewAutoFixThread): void {
+    if (this.disposed) return;
+    this.endedTurnsByThread.delete(threadKey(thread));
     for (const pending of [...this.byThread.get(threadKey(thread)) ?? []]) {
       if (this.isCurrent(pending)) this.cancelReview(pending);
     }
@@ -499,7 +544,17 @@ export class ReviewAutoFixDispatcher {
 
   dispose(): void {
     this.disposed = true;
-    for (const pending of this.pending.values()) this.forget(pending);
+    this.endedTurnsByThread.clear();
+    this.submittedReviewIds.clear();
+    for (const pending of [...this.pending.values()]) this.forget(pending);
+  }
+
+  private rememberSubmitted(id: string): void {
+    this.submittedReviewIds.delete(id);
+    this.submittedReviewIds.add(id);
+    while (this.submittedReviewIds.size > SUBMITTED_REVIEWS_CAP) {
+      this.submittedReviewIds.delete(this.submittedReviewIds.values().next().value!);
+    }
   }
 
   private isCurrent(pending: PendingAutoFix): boolean {
@@ -530,7 +585,9 @@ export class ReviewAutoFixDispatcher {
   }
 
   private forget(pending: PendingAutoFix): void {
-    pending.cancelStackRetry?.();
+    const cancelRetry = pending.cancelStackRetry;
+    pending.cancelStackRetry = undefined;
+    cancelRetry?.();
     this.pending.delete(pending.id);
     removePending(this.byThread, threadKey(pending.thread), pending);
     for (const scope of pending.forgeScopes) {
@@ -543,6 +600,7 @@ export class ReviewAutoFixDispatcher {
 
   private cancelReview(pending: PendingAutoFix): void {
     this.forget(pending);
+    if (this.disposed) return;
     this.deps.recordRun(pending.thread, pending.id, { kind: "queue", status: "cancelled", at: this.now() });
   }
 
@@ -557,18 +615,24 @@ export class ReviewAutoFixDispatcher {
     thread: ReviewAutoFixThread,
     reviewTurnId: string | undefined,
   ): void {
-    if (!this.deps.readStackHold || !this.deps.suspendDispatch) return;
-    for (const other of this.byThread.get(threadKey(thread)) ?? []) {
+    if (this.disposed || !this.deps.readStackHold || !this.deps.suspendDispatch) return;
+    const key = threadKey(thread);
+    for (const other of [...this.byThread.get(key) ?? []]) {
       this.releaseHandoffSuspension(other);
     }
-    if (!this.isCurrent(pending)) return;
+    if (this.disposed || !this.isCurrent(pending)) return;
     const release = this.deps.suspendDispatch(thread);
-    if (this.isCurrent(pending)) pending.handoff = { reviewTurnId, reviewTurnEnded: false, release };
-    else release();
+    if (!this.disposed && this.isCurrent(pending)) {
+      const reviewTurnEnded = reviewTurnId !== undefined
+        && (this.endedTurnsByThread.get(key)?.has(reviewTurnId) ?? false);
+      pending.handoff = { reviewTurnId, reviewTurnEnded, release };
+    } else {
+      release();
+    }
   }
 
   async dispatch(id: string, landed?: { thread: ReviewAutoFixThread; reviewTurnId?: string }): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.submittedReviewIds.has(id)) return;
     const existing = this.pending.get(id);
     if (existing?.checking) {
       existing.recheck = true;
@@ -607,7 +671,7 @@ export class ReviewAutoFixDispatcher {
       this.deps.onSendFailed?.(review, reason);
       this.deps.recordRun(review, id, { kind: "sendFailed", reason, at: this.now() });
     } finally {
-      if (pending && this.isCurrent(pending)) {
+      if (!this.disposed && pending && this.isCurrent(pending)) {
         pending.checking = false;
         pending.recheck = false;
         for (const scope of pending.forgeScopes) scope.idle.add(pending);
@@ -615,7 +679,7 @@ export class ReviewAutoFixDispatcher {
           const retry = this.deps.scheduleStackRetry ?? scheduleStackRetry;
           const held = pending;
           held.cancelStackRetry = retry(() => {
-            if (this.isCurrent(held)) void this.dispatch(held.id);
+            if (!this.disposed && this.isCurrent(held)) void this.dispatch(held.id);
           });
         }
       }
@@ -698,6 +762,7 @@ export class ReviewAutoFixDispatcher {
       this.releaseHandoffSuspension(pending);
       return;
     }
+    pending.hold = undefined;
     const request: ReviewAutoFixTurnRequest = {
       backend: current.backend,
       threadId: current.threadId,
@@ -712,22 +777,25 @@ export class ReviewAutoFixDispatcher {
       const result = await this.deps.submitTurnIfIdle({
         ...request,
         canAdmit: async () => {
-          if (!this.isCurrent(pending)) return false;
+          if (this.disposed || !this.isCurrent(pending)) return false;
           const observation = this.observeStackHold(pending);
           admissionHold = await this.deps.readStackHold?.(current, observation);
           observation.finish(admissionHold);
-          return this.isCurrent(pending) && !admissionHold;
+          return !this.disposed && this.isCurrent(pending) && !admissionHold;
         },
         ...(pending.handoff ? { reviewAutoFixHandoff: true } : {}),
       });
-      if (!this.isCurrent(pending)) return;
+      if (this.disposed || !this.isCurrent(pending)) return;
       if (result.status === "busy") {
         this.recordBusy(pending, admissionHold, forgeSnapshot);
         return;
       }
+      this.rememberSubmitted(id);
       this.deps.recordRun(current, id, { kind: "stackHold", at: this.now() });
     } else {
       await this.deps.submitTurn(request);
+      if (this.disposed || !this.isCurrent(pending)) return;
+      this.rememberSubmitted(id);
     }
     if (this.isCurrent(pending)) this.forget(pending);
   }
