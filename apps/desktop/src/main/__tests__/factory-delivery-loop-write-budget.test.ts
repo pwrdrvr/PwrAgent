@@ -541,3 +541,83 @@ it("batches structured disposition settlement in 1 commit and makes zero commits
     writes,
   });
 });
+
+it("makes zero idle SQLite commits on active-turn lease heartbeats, dry-run lease reclaim, and repeated fail-closed Outpost waits", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-leases-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    localInstanceId: "mac-local",
+    leaseTtlMs: 60_000,
+    leaseGraceMs: 15_000,
+    checkLeaseReality: async () => ({ kind: "thread_active" }),
+    ports: {
+      dispatchTask: async ({ issue }) => {
+        if (issue.isExternalContributor) {
+          return {
+            placed: false,
+            blockReason: "external_pr_requires_contained_outpost",
+            blockDetail: "Waiting for Contained Outpost.",
+          };
+        }
+        return {
+          placed: true,
+          taskId: `pwragent://thread/run-${issue.id}?backend=codex&instanceId=outpost-1`,
+          hostInstanceId: "outpost-1",
+          hostLabel: "outpost-arm-01",
+          isContainedOutpost: true,
+          refineryEpoch: 1,
+        };
+      },
+      transitionIssueState: async () => undefined,
+    },
+    now: () => clock,
+  });
+
+  const projectKey = "directory:/example/placement-budget";
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  await runtime.command({
+    action: "set_placement_policy",
+    projectKey,
+    placement: { executionTarget: "any", requireOutpostForExternalPrs: true },
+  });
+  store.saveIssuesBatch(projectKey, [
+    makeIssue({ id: "iss-run", key: "PWR-101", state: "todo" }),
+    makeIssue({ id: "iss-ext", key: "PWR-102", state: "todo", isExternalContributor: true }),
+  ]);
+
+  // First live tick acquires lease on iss-run and records initial fail-closed block on iss-ext (outside idle measurement).
+  await runtime.evaluateTick({ projectKey });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // 10 subsequent live ticks advancing clock (active-turn in-memory heartbeats + repeated fail-closed waits)
+    // AND dry-run lease reclaim sweeps MUST produce ZERO SQLite commits!
+    for (let i = 0; i < 10; i += 1) {
+      clock += 30_000;
+      await runtime.evaluateTick({ projectKey });
+      const dry = await runtime.command({ action: "reclaim_leases", projectKey, dryRun: true });
+      expect(dry.lastReclaim?.dryRun).toBe(true);
+    }
+  });
+
+  expect(writes.commits).toBe(0);
+  expect(writes.statements).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-leases-and-fail-closed-idle",
+    note: "Zero SQLite commits across 10 live ticks with in-memory active-turn lease heartbeats, dry-run lease reclaim checks, and repeated fail-closed Contained Outpost waits.",
+    writes,
+  });
+});

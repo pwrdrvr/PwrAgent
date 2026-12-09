@@ -10,6 +10,10 @@ import { loadLocalNavigationQueryIndex } from "./navigation-query-source";
 
 const MAX_DIRECTORY_INDEX_BYTES = 8 * 1024 * 1024;
 
+export class IncompleteNavigationDirectoryInventoryError extends Error {
+  constructor() { super("Directory inventory has no complete matching owner generation."); }
+}
+
 /** Complete compact directory metadata, optionally scoped to one owner directory. */
 export async function readLocalNavigationDirectoryIndex(projectKey?: string): Promise<NavigationDirectoryRow[]> {
   const pool = getDesktopNavigationQueryPool();
@@ -39,12 +43,13 @@ export async function readLocalNavigationDirectoryIndex(projectKey?: string): Pr
               return index;
             } });
           } });
-          if (page.protocol !== 2 || page.unchanged || page.coverage.state !== "complete"
+          if (page.protocol !== 2 || page.unchanged
             || page.complete === Boolean(page.nextCursor)
             || (previous && (previous.generation !== page.generation || previous.ownerEpoch !== page.ownerEpoch
               || previous.queryKey !== page.queryKey || previous.countsRevision !== page.countsRevision))) {
             throw new Error("Directory inventory has no complete matching owner generation.");
           }
+          if (page.coverage.state !== "complete") throw new IncompleteNavigationDirectoryInventoryError();
           bytes += Buffer.byteLength(JSON.stringify(page));
           if (bytes > MAX_DIRECTORY_INDEX_BYTES) throw new Error("Directory inventory exceeds its metadata budget.");
           for (const directory of page.directories ?? []) directories.set(directory.key, directory);

@@ -2357,6 +2357,91 @@ export class DesktopFederationRuntime {
     }
   }
 
+  /** Local host hardware/containment metadata for Factory multi-host placement. */
+  localPlacementHostInfo(): {
+    instanceId: string;
+    machineId?: string;
+    isOutpost: boolean;
+    effectiveRole: FederationPeerRole;
+    isContainedOutpost: boolean;
+    isAlwaysOn: boolean;
+    isInteractive: boolean;
+    cpuCount?: number;
+    platform?: string;
+  } {
+    const host = this.localHostInfo;
+    const isOutpost = host?.outpost?.kind === "outpost";
+    const effectiveRole: FederationPeerRole = localMemberRole();
+    const isContainedOutpost = isOutpost && effectiveRole === "contained";
+    const isAlwaysOn = isOutpost || !process.versions.electron;
+    const isInteractive = !isAlwaysOn && Boolean(process.versions.electron);
+    return {
+      instanceId: this.knownLocalInstanceId() ?? "local",
+      ...(host?.machineId ? { machineId: host.machineId } : {}),
+      isOutpost,
+      effectiveRole,
+      isContainedOutpost,
+      isAlwaysOn,
+      isInteractive,
+      ...(host?.cpuCount !== undefined ? { cpuCount: host.cpuCount } : {}),
+      ...(host?.platform ? { platform: host.platform } : {}),
+    };
+  }
+
+  /**
+   * Non-revoked Federation peers with hardware, Outpost, and containment
+   * metadata for Factory multi-host placement (including Contained Outposts,
+   * which a full Refinery host may dispatch untrusted workloads onto).
+   */
+  listFactoryPlacementPeers(): Array<{
+    instanceId: string;
+    label: string;
+    status: FederationPeerSummary["status"];
+    capabilities: FederationCapability[];
+    machineId?: string;
+    isOutpost: boolean;
+    effectiveRole: FederationPeerRole;
+    isContainedOutpost: boolean;
+    isAlwaysOn: boolean;
+    isInteractive: boolean;
+    cpuCount?: number;
+    platform?: string;
+  }> {
+    try {
+      const peers = this.visiblePeers().filter((peer) => peer.status !== "revoked");
+      const defaults = new Set(peers.filter((peer) => peer.profileName === "default").map((peer) => peer.label));
+      return peers.map((peer) => {
+        const shortLabel = this.shortNames.shortLabelFor(peer.id, peer.label);
+        const formatted = formatFederationPeerTargetLabels({ ...peer, shortLabel }, (label) => defaults.has(label));
+        const host = peer.host;
+        const isOutpost = host?.outpost?.kind === "outpost";
+        const effectiveRole: FederationPeerRole =
+          this.assignedRoles.get(peer.id) === "contained" || peer.permissionRole === "contained"
+            ? "contained"
+            : "full";
+        const isContainedOutpost = isOutpost && effectiveRole === "contained";
+        const isAlwaysOn = isOutpost;
+        const isInteractive = !isOutpost && (host?.platform === "darwin" || host?.platform === "win32");
+        return {
+          instanceId: peer.id,
+          label: formatted.shortLabel ?? formatted.label,
+          status: peer.status,
+          capabilities: [...peer.capabilities],
+          ...(host?.machineId ? { machineId: host.machineId } : {}),
+          isOutpost,
+          effectiveRole,
+          isContainedOutpost,
+          isAlwaysOn,
+          isInteractive,
+          ...(host?.cpuCount !== undefined ? { cpuCount: host.cpuCount } : {}),
+          ...(host?.platform ? { platform: host.platform } : {}),
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
   assertRemoteNavigationQueryProtocol(
     target: FederationRemoteTarget,
   ): void {

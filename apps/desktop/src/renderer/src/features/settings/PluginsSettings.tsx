@@ -136,6 +136,7 @@ import { describeFormSecret, secretStoreState } from "./secret-field-state";
 import { sourceBadge } from "./settings-fields";
 import { shortenCodexHome } from "./shorten-codex-home";
 import { getHomeDir } from "../../lib/tildify-path";
+import { PLUGINS_CODEX_MCP_SECTION_ID, PLUGINS_MCP_GATEWAY_SECTION_ID } from "./settings-nav";
 
 
 type ActionNotice = {
@@ -302,12 +303,7 @@ function withKeyedMessage(
   return rest;
 }
 
-/**
- * The pane's two sections, by the ids the Settings nav deep-links to. Shared
- * so the nav child and the section it scrolls to cannot drift apart.
- */
-export const PLUGINS_MCP_GATEWAY_SECTION_ID = "managed-mcp-connections";
-export const PLUGINS_CODEX_MCP_SECTION_ID = "mcp-servers";
+export { PLUGINS_CODEX_MCP_SECTION_ID, PLUGINS_MCP_GATEWAY_SECTION_ID };
 
 const LOGIN_STARTUP_WAIT_MS = 5_000;
 const OAUTH_LOGIN_WAIT_MS = 120_000;

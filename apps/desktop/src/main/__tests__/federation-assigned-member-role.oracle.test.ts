@@ -51,6 +51,7 @@ type RuntimeInternals = {
   declareMemberRole(peerId: string, capabilities: readonly string[]): void;
   installEgressPolicy(connection: FederationClientWebSocketClient): void;
   setPeerRole(peerId: string, role: FederationPeerRole): Promise<unknown>;
+  listFactoryPlacementPeers(): Array<{ instanceId: string; effectiveRole: FederationPeerRole }>;
 };
 
 /** A runtime with its real router and handlers, and no listener or lease. */
@@ -136,6 +137,9 @@ it("keeps a member's containment equal to what its gateway enforces, over a real
   await gateway.setPeerRole(MEMBER, "contained");
   await until(agrees, "the pushed containment");
   expect(localMemberRole()).toBe("contained");
+  // Placement discovery reflects containment on both gateway (`permissionRole`) and member (`assignedRoles`).
+  expect(gateway.listFactoryPlacementPeers().find((p) => p.instanceId === MEMBER)?.effectiveRole).toBe("contained");
+  expect(member.listFactoryPlacementPeers().find((p) => p.instanceId === GATEWAY)?.effectiveRole).toBe("contained");
   // The member now refuses its own requests to operate other instances.
   expect(() => client.sendEnvelope({ id: "listing", kind: "request", method: FEDERATION_BACKEND_METHODS.listThreads,
     params: {}, protocolVersion: 1, sourceInstanceId: MEMBER, targetInstanceId: GATEWAY, createdAt: Date.now() }))

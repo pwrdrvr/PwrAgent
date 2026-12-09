@@ -156,6 +156,8 @@ import { useLayoutChordHotkeys } from "./features/chrome/useLayoutChordHotkeys";
 import { pluginsConnectionRoute } from "./features/settings/plugins-route";
 import type { SettingsSection } from "./features/settings/SettingsScreen";
 import { useFederationPairingDeepLink } from "./features/settings/guided-setup/useFederationPairingDeepLink";
+import { useSettingsRouteRequests } from "./features/settings/useSettingsRouteRequests";
+import type { JumpPaletteSettingsSource } from "./features/navigation/useJumpPaletteSettings";
 import { encodeEnvironmentsRoute } from "./features/settings/environments-route";
 import { encodeForgeRulesRoute } from "./features/settings/forge-rules-route";
 import { checkForManagedCodexUpdates, refreshManagedCodexModelCatalog } from "./features/settings/managed-codex-actions";
@@ -595,7 +597,14 @@ function DesktopAppShell(props: {
   const {
     mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
+    settingsOpenRequest, openSettingsTarget, openSettingsSearch,
   } = useMainView();
+  const settingsSnapshot = props.settings.snapshot;
+  const jumpPaletteSettings = useMemo((): JumpPaletteSettingsSource => ({
+    snapshot: settingsSnapshot,
+    onOpen: openSettingsTarget,
+    onSearch: openSettingsSearch,
+  }), [openSettingsSearch, openSettingsTarget, settingsSnapshot]);
   // In-thread find bar (⌘F). `manualFindOpen` is the ⌘F toggle; `findRequest`
   // is a deep-link from a search result (seeded query + its target thread).
   // The bar is open when either applies (see `threadFindOpen` below).
@@ -4770,6 +4779,7 @@ function DesktopAppShell(props: {
               threadSearchState.requestSearch(query);
               setMainView("search");
             }}
+            jumpPaletteSettings={jumpPaletteSettings}
             onOpenLaunchpad={async (directory, preferredBackend) => {
               setMainView("thread");
               await navigation.openDirectoryLaunchpad(directory, preferredBackend);
@@ -5106,6 +5116,7 @@ function DesktopAppShell(props: {
                   desktopApi={desktopApi}
                   initialSection={settingsInitialSection}
                   initialSubsection={settingsInitialSubsection}
+                  openRequest={settingsOpenRequest}
                   pendingGuidedSetup={settingsDeepLink.pendingGuidedSetup}
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
@@ -5968,21 +5979,15 @@ function useMainView() {
     }
     return () => restoreFocusIfDropped(layerOpenerRef.current, layer);
   }, [layerView]);
-  // Initial section for SettingsScreen — non-undefined when navigation
-  // came from a deep-link to a specific section. Resets when the user
-  // switches mainView. The Messaging Activity surface is its own
-  // dedicated BrowserWindow, NOT a settings section, so it never
-  // appears through this slot.
-  const [settingsInitialSection, setSettingsInitialSection] = useState<
-    SettingsSection | undefined
-  >(undefined);
-  // Sub-screen within `settingsInitialSection` (a provider registry id under
-  // "models", a platform kind under "messaging"). Always written together with
-  // the section through `openSettingsSection` so a deep link can never carry a
-  // previous link's sub-screen into a different section.
-  const [settingsInitialSubsection, setSettingsInitialSubsection] = useState<
-    string | undefined
-  >(undefined);
+  const showSettings = useCallback(() => setMainView("settings"), [setMainView]);
+  const {
+    initialSection: settingsInitialSection,
+    initialSubsection: settingsInitialSubsection,
+    openRequest: settingsOpenRequest,
+    openSettingsSection,
+    openSettingsTarget,
+    openSettingsSearch,
+  } = useSettingsRouteRequests(showSettings);
   // Profiles → New Profile… asks Settings → Profiles to open its create form.
   // A one-shot flag rather than a route: ProfilesSettings clears it once the
   // form is open, so a second click opens it again and a later visit to the
@@ -5999,16 +6004,9 @@ function useMainView() {
       setProfileCreateRequested(false);
     }
   }, [mainView]);
-  const openSettingsSection = useCallback(
-    (section: SettingsSection | undefined, subsection?: string) => {
-      setSettingsInitialSection(section);
-      setSettingsInitialSubsection(section ? subsection : undefined);
-      setMainView("settings");
-    },
-    [setMainView],
-  );
   return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
+    settingsOpenRequest, openSettingsTarget, openSettingsSearch,
   };
 }
 

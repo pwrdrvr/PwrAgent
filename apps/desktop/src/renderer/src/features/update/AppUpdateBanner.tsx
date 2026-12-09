@@ -292,7 +292,7 @@ export function AppUpdateBanner(props: {
   return (
     <>
       {progress ? (
-        <aside
+        <div
           className="app-update-banner app-update-banner--progress"
           role="status"
           aria-live="polite"
@@ -367,10 +367,10 @@ export function AppUpdateBanner(props: {
               </div>
             </div>
           )}
-        </aside>
+        </div>
       ) : null}
       {offered ? (
-        <aside className="app-update-banner" role="status" aria-live="polite">
+        <div className="app-update-banner" role="status" aria-live="polite">
           <div className="app-update-banner__content">
             <p className="app-update-banner__eyebrow">
               {switchingBack ? "Switch ready" : "Update ready"}
@@ -423,7 +423,7 @@ export function AppUpdateBanner(props: {
               </button>
             </div>
           </div>
-        </aside>
+        </div>
       ) : null}
     </>
   );

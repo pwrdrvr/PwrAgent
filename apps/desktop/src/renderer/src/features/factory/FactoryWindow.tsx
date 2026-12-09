@@ -4212,6 +4212,7 @@ function FactoryWorkspace(props: {
                 handleRefresh();
                 showToast("Reconnecting peer…");
               }}
+              onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommandResult : undefined}
               onSelectProject={(nextKey) => {
                 setAutopilotSelectedKey(nextKey);
                 setAutopilotSavedLabel(undefined);

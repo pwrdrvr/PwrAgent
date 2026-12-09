@@ -14,19 +14,13 @@ import {
   SettingsSectionStack,
   ToggleField,
 } from "./SettingsLayout";
+import {
+  OPENAI_DECISIONS_FOCUS,
+  openAIDecisionsEnabled,
+  openAIDecisionsKeyState,
+} from "./provider-kinds";
 
-export const OPENAI_DECISIONS_FOCUS = "openai-decisions";
-
-const UNSET_SECRET: DesktopSettingsSecretState = { configured: false, source: "unset", writable: false };
-
-export function openAIDecisionsKeyState(snapshot: DesktopSettingsSnapshot): DesktopSettingsSecretState {
-  return snapshot.models.openaiDecisions?.apiKey ?? UNSET_SECRET;
-}
-
-/** Whether agents may run decisions on OpenAI. On unless turned off. */
-export function openAIDecisionsEnabled(snapshot: DesktopSettingsSnapshot): boolean {
-  return snapshot.models.openaiDecisions?.enabled !== false;
-}
+export { OPENAI_DECISIONS_FOCUS, openAIDecisionsEnabled, openAIDecisionsKeyState };
 
 /** Where the key comes from: an env override is not a saved key. */
 export function openAIDecisionsKeyLabel(state: DesktopSettingsSecretState): string {

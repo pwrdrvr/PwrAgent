@@ -1,4 +1,8 @@
-import type { FederationCapability, FederationConnectionState } from "./contracts/federation";
+import type {
+  FederationCapability,
+  FederationConnectionState,
+  FederationPeerRole,
+} from "./contracts/federation";
 import type { FactoryAutopilotMode } from "./factory-autopilot";
 
 export const FACTORY_FEDERATION_V2_CAPABILITY = "factory_federation_v2" satisfies FederationCapability;
@@ -93,6 +97,10 @@ export interface FactoryPeerPoliciesResponse {
   instanceLabel: string;
   refineryEligible: boolean;
   isAlwaysOn?: boolean;
+  machineId?: string;
+  isOutpost?: boolean;
+  effectiveRole?: FederationPeerRole;
+  isContainedOutpost?: boolean;
   policies: FactoryPeerProjectPolicyStatus[];
 }
 
@@ -128,6 +136,10 @@ export interface FactoryFederationHostPolicyEntry {
   canTogglePolicy: boolean;
   refineryEligible: boolean;
   isAlwaysOn?: boolean;
+  machineId?: string;
+  isOutpost?: boolean;
+  effectiveRole?: FederationPeerRole;
+  isContainedOutpost?: boolean;
   hasCheckout: boolean;
   ownerProjectKey?: string;
   effectiveMode?: FactoryAutopilotMode;

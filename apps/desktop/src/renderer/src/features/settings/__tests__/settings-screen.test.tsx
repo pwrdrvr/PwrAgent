@@ -12554,6 +12554,44 @@ describe("SettingsScreen unsaved changes", () => {
     expect(settings.writeConfig).not.toHaveBeenCalled();
   });
 
+  it("drops the question about leaving when a newer request stays on the page", async () => {
+    // The ⌘K palette opens over the prompt. A first result on another page
+    // asked about the Federation edits; a second, on Federation itself,
+    // leaves nothing behind. Answering the prompt afterwards must not carry
+    // the operator to the first result's page.
+    const settings = createSettingsState();
+    const view = (props: Partial<Parameters<typeof SettingsScreen>[0]>) => (
+      <SettingsScreen settings={settings} onClose={() => undefined} {...props} />
+    );
+    const { rerender } = render(view({}));
+    await openFederation();
+
+    rerender(view({
+      initialSection: "general",
+      openRequest: {
+        id: 1,
+        reveal: {
+          kind: "field",
+          label: "Confirm quit when threads or terminals are active",
+          sectionSlug: "quit-confirmation",
+        },
+      },
+    }));
+    await screen.findByRole("alertdialog", { name: "Save changes to Federation?" });
+
+    rerender(view({
+      initialSection: "federation",
+      openRequest: {
+        id: 2,
+        reveal: { kind: "field", label: "Instance name", sectionSlug: "configuration" },
+      },
+    }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    const field = screen.getByLabelText("Instance name");
+    expect(field).toHaveValue("Studio Mac");
+    await waitFor(() => expect(field).toHaveFocus());
+  });
+
   it("saves on the way out, and stays put when the save fails", async () => {
     const writeConfig = vi.fn(async () => false);
     const settings = { ...createSettingsState(), writeConfig };

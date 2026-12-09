@@ -25,6 +25,7 @@ import type {
   FactoryDeliveryLoopState,
   FactoryDeliveryLoopSubtaskProposal,
   FactoryDeliveryLoopTrackerAvailability,
+  FactoryPlacementBlockReason,
   FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { DeliveryLoopIntakeTriageResult } from "./factory-intake-triage";
@@ -651,14 +652,24 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     prompt: string;
     issue: FactoryDeliveryLoopIssueInput;
     action: FactoryDeliveryLoopPlannedAction;
+    policy?: FactoryPolicy;
     /** Existing owning thread reference to continue for worktree-backed fix/continuation turns. */
     existingThreadId?: string;
     /** Existing isolated worktree path bound to `existingThreadId`, when known. */
     existingWorktreePath?: string;
   }) => Promise<{
-    threadId: string;
+    placed?: boolean;
+    blockReason?: FactoryPlacementBlockReason;
+    blockDetail?: string;
+    threadId?: string;
     worktreePath?: string;
     hostLabel?: string;
+    hostInstanceId?: string;
+    machineId?: string;
+    ownerProjectKey?: string;
+    isContainedOutpost?: boolean;
+    cpuCheckoutRequestId?: string;
+    refineryEpoch?: number;
     reusedOwningThread?: boolean;
   }>;
   interruptThread?: (input: {
@@ -1105,12 +1116,17 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       && fetchWarningsCount === 0,
     );
 
+    const observedActiveTaskIds = [...taskStatuses.entries()]
+      .filter(([, observed]) => observed.status === "running")
+      .map(([taskId]) => taskId);
+
     return {
       issues: dagHydrated.issues,
       warnings,
       fullLinearSync,
       githubFullSync,
       readyFrontIds: dagHydrated.readyFrontIds,
+      ...(observedActiveTaskIds.length > 0 ? { observedActiveTaskIds } : {}),
       ...(canDeferCommit
         ? {
           commitDagSync: () => {
@@ -1300,12 +1316,30 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         prompt,
         issue,
         action,
+        ...(policy ? { policy } : {}),
         ...(existingThreadId ? { existingThreadId } : {}),
         ...(existingWorktreePath ? { existingWorktreePath } : {}),
       });
+      if (result.placed === false) {
+        return {
+          placed: false,
+          ...(result.blockReason ? { blockReason: result.blockReason } : {}),
+          ...(result.blockDetail ? { blockDetail: result.blockDetail } : {}),
+        };
+      }
+      if (!result.threadId) {
+        throw new Error(`Factory delivery loop dispatch for ${issue.key} returned neither a threadId nor a placement block.`);
+      }
       return {
+        placed: true,
         taskId: result.threadId,
         ...(result.hostLabel ? { hostLabel: result.hostLabel } : {}),
+        ...(result.hostInstanceId ? { hostInstanceId: result.hostInstanceId } : {}),
+        ...(result.machineId ? { machineId: result.machineId } : {}),
+        ...(result.ownerProjectKey ? { ownerProjectKey: result.ownerProjectKey } : {}),
+        ...(result.isContainedOutpost !== undefined ? { isContainedOutpost: result.isContainedOutpost } : {}),
+        ...(result.cpuCheckoutRequestId ? { cpuCheckoutRequestId: result.cpuCheckoutRequestId } : {}),
+        ...(result.refineryEpoch !== undefined ? { refineryEpoch: result.refineryEpoch } : {}),
         ...(isWorktreeAction ? { owningThreadId: result.threadId } : {}),
         ...(isWorktreeAction && (result.worktreePath ?? existingWorktreePath)
           ? { owningWorktreePath: result.worktreePath ?? existingWorktreePath }

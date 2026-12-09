@@ -570,7 +570,7 @@ import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-
 import { isThreadPendingWakeInvalidation } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { rankInboxThreadKeys } from "@pwragent/shared/inbox";
-import { readLocalNavigationDirectoryIndex } from "./navigation-directory-index";
+import { IncompleteNavigationDirectoryInventoryError, readLocalNavigationDirectoryIndex } from "./navigation-directory-index";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { readWorktreeImage } from "../app-server/worktree-image-reader";
 import {
@@ -6691,9 +6691,13 @@ class DesktopAppServerService {
     const config = getExistingDesktopConfigStore();
     const factoryConfig = config?.read("factory");
     const tracking = factoryConfig?.tracking;
-    const sidebarRows = [
-      ...(config ? await readLocalNavigationDirectoryIndex() : this.lastDirectoriesByKey.values()),
-    ];
+    const sidebarRows = config
+      ? await readLocalNavigationDirectoryIndex().catch((error: unknown) => {
+        if (!(error instanceof IncompleteNavigationDirectoryInventoryError)) throw error;
+        // Startup coverage limits sidebar discovery, while profile projects remain authoritative.
+        return [];
+      })
+      : [...this.lastDirectoriesByKey.values()];
     const sidebarByKey = new Map(sidebarRows.map((row) => [row.key, row]));
     const linkedPrCountsByRepo = new Map<string, number>();
     for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
@@ -7321,6 +7325,10 @@ class DesktopAppServerService {
     request: FactoryPeerPoliciesRequest,
   ): Promise<FactoryPeerPoliciesResponse> {
     const { instanceId, instanceLabel, isAlwaysOn, contained } = this.localFactoryIdentity();
+    const localPlacement = getExistingDesktopFederationRuntime()?.localPlacementHostInfo?.();
+    const isOutpost = localPlacement?.isOutpost ?? false;
+    const effectiveRole = contained ? "contained" : (localPlacement?.effectiveRole ?? "full");
+    const isContainedOutpost = isOutpost && effectiveRole === "contained";
     let githubEnabled = true;
     try {
       githubEnabled = getDesktopSettingsService().isForgeEnabled("github");
@@ -7329,7 +7337,17 @@ class DesktopAppServerService {
     }
     const refineryEligible = githubEnabled && !contained;
     if (request.repositoryKeys.length === 0) {
-      return { instanceId, instanceLabel, refineryEligible, isAlwaysOn, policies: [] };
+      return {
+        instanceId,
+        instanceLabel,
+        refineryEligible,
+        isAlwaysOn,
+        ...(localPlacement?.machineId ? { machineId: localPlacement.machineId } : {}),
+        isOutpost,
+        effectiveRole,
+        isContainedOutpost,
+        policies: [],
+      };
     }
     const localProjects = await this.listLocalFactoryProjects(true).catch(
       () => [] as FactoryProjectOption[],
@@ -7365,6 +7383,10 @@ class DesktopAppServerService {
       instanceLabel,
       refineryEligible,
       isAlwaysOn,
+      ...(localPlacement?.machineId ? { machineId: localPlacement.machineId } : {}),
+      isOutpost,
+      effectiveRole,
+      isContainedOutpost,
       policies,
     };
   }
@@ -7502,6 +7524,12 @@ class DesktopAppServerService {
         status: "connected" as const,
         capabilities: peer.capabilities,
       }));
+    const placementPeersById = new Map(
+      (federation && typeof federation.listFactoryPlacementPeers === "function"
+        ? federation.listFactoryPlacementPeers()
+        : []).map((peer) => [peer.instanceId, peer]),
+    );
+    const localPlacement = federation?.localPlacementHostInfo?.();
     const connectedById = new Map(connectedPeers.map((peer) => [peer.target.instanceId, peer]));
 
     const peerResponses = federation
@@ -7583,6 +7611,13 @@ class DesktopAppServerService {
           canTogglePolicy: Boolean(localPolicy),
           refineryEligible: localPoliciesResponse.refineryEligible && Boolean(localPolicy),
           isAlwaysOn: localIdentity.isAlwaysOn,
+          ...(localPlacement?.machineId ? { machineId: localPlacement.machineId } : {}),
+          isOutpost: localPlacement?.isOutpost ?? false,
+          effectiveRole: localIdentity.contained ? "contained" : (localPlacement?.effectiveRole ?? "full"),
+          isContainedOutpost: Boolean(
+            (localPlacement?.isOutpost ?? false)
+            && (localIdentity.contained || localPlacement?.effectiveRole === "contained"),
+          ),
           hasCheckout: Boolean(localPolicy),
           ...(localPolicy ? {
             ownerProjectKey: localPolicy.ownerProjectKey,
@@ -7622,6 +7657,19 @@ class DesktopAppServerService {
         const hasCheckout = fetched && "response" in fetched && fetched.response
           ? Boolean(fetchedPolicy)
           : Boolean(cached?.repoKeys.has(repoKey));
+        const placementPeer = placementPeersById.get(peer.instanceId);
+        const fetchedResponse = fetched && "response" in fetched ? fetched.response : undefined;
+        const peerMachineId = placementPeer?.machineId ?? fetchedResponse?.machineId;
+        const peerIsOutpost = Boolean(placementPeer?.isOutpost || fetchedResponse?.isOutpost);
+        // Containment is strictly fail-closed: if either local gateway permission
+        // role or the peer's own reported role is contained, effectiveRole is contained.
+        const peerEffectiveRole = (
+          placementPeer?.effectiveRole === "contained"
+          || fetchedResponse?.effectiveRole === "contained"
+        )
+          ? "contained"
+          : "full";
+        const peerIsContainedOutpost = peerIsOutpost && peerEffectiveRole === "contained";
 
         hosts.push({
           instanceId: peer.instanceId,
@@ -7637,14 +7685,14 @@ class DesktopAppServerService {
             && !fetchedPolicy?.repoPolicyFound,
           ),
           refineryEligible: Boolean(
-            (fetched && "response" in fetched && fetched.response
-              ? fetched.response.refineryEligible
-              : cached?.refineryEligible ?? true)
+            (fetchedResponse ? fetchedResponse.refineryEligible : cached?.refineryEligible ?? true)
             && hasCheckout,
           ),
-          isAlwaysOn: fetched && "response" in fetched && fetched.response
-            ? fetched.response.isAlwaysOn
-            : cached?.isAlwaysOn,
+          isAlwaysOn: fetchedResponse ? fetchedResponse.isAlwaysOn : (placementPeer?.isAlwaysOn ?? cached?.isAlwaysOn),
+          ...(peerMachineId ? { machineId: peerMachineId } : {}),
+          isOutpost: peerIsOutpost,
+          effectiveRole: peerEffectiveRole,
+          isContainedOutpost: peerIsContainedOutpost,
           hasCheckout,
           ...(fetchedPolicy ? {
             ownerProjectKey: fetchedPolicy.ownerProjectKey,

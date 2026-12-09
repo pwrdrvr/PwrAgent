@@ -8,6 +8,7 @@ import {
   searchSettings,
   settingsSearchHaystack,
   settingsSearchLabelParts,
+  settingsSearchNamesItem,
   settingsSearchTokens,
   type SettingsSearchIndexEntry,
   type SettingsSearchItem,
@@ -117,6 +118,29 @@ describe("searchSettings", () => {
       const capped = searchSettings(items, query, limit);
       expect(capped.results).toEqual(all.results.slice(0, limit));
       expect(capped.total).toBe(all.total);
+    }));
+  });
+});
+
+describe("settingsSearchNamesItem", () => {
+  // What the ⌘K palette lists: matches the query names, never ones found
+  // only in a description, which would otherwise take ↵ from the search of
+  // message content on almost any common word.
+  it("holds exactly when every token is in the label, keywords or path", () => {
+    fc.assert(fc.property(itemArbitrary, queryArbitrary, (item, query) => {
+      const tokens = settingsSearchTokens(query);
+      const named = normalizeSettingsSearchText([item.label, ...(item.keywords ?? []), ...item.path].join(" "));
+      expect(settingsSearchNamesItem(item, tokens))
+        .toBe(tokens.length > 0 && tokens.every((token) => named.includes(token)));
+    }));
+  });
+
+  it("names only items search also finds, and never one found only in its description", () => {
+    fc.assert(fc.property(itemArbitrary, queryArbitrary, (item, query) => {
+      const tokens = settingsSearchTokens(query);
+      if (settingsSearchNamesItem(item, tokens)) expect(oracleMatches(item, query)).toBe(true);
+      const withoutDescription = { ...item, description: undefined };
+      if (!oracleMatches(withoutDescription, query)) expect(settingsSearchNamesItem(item, tokens)).toBe(false);
     }));
   });
 });

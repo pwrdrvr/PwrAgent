@@ -19,11 +19,17 @@ import {
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
 import { createGithubFactoryTracker } from "./factory/factory-tracker-github";
 import { createLocalFactoryTracker } from "./factory/factory-tracker-local";
-import { createFactoryWorkItemDagStorage } from "./storage/factory-admission-storage";
+import {
+  createFactoryDeliveryLoopStorage,
+  createFactoryWorkItemDagStorage,
+} from "./storage/factory-admission-storage";
+import { createFactoryFederationPlacementService } from "./factory/factory-federation-placement";
 import {
   createCachedOperatorReplyChecker,
   createFactoryDeliveryLoopOwnerWiring,
   dispatchOrReuseDeliveryLoopThread,
+  isMissingOrArchivedThreadError,
+  observeOperatorReplyOnThread,
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
 } from "./factory/factory-delivery-loop-wiring";
@@ -2193,34 +2199,77 @@ wireOwnerRendererEvents();
       return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
         || owner?.machineId;
     };
-    const deliveryLoopTriager = createDeliveryLoopIntakeTriager({
-      askJev: createSystemOneJevTriageClient(async () => {
-        if (isDecisionProviderEnabled(settings, "local")) {
-          const localTarget = await readSystemOneTarget(settings, "local");
-          if (localTarget) return localTarget;
-        }
-        if (isDecisionProviderEnabled(settings, "jev")) {
-          const jevTarget = await readSystemOneTarget(settings, "jev");
-          if (jevTarget) return jevTarget;
-        }
-        return undefined;
-      }),
-    });
-    const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
-      trackers: {
-        local: localTracker,
-        github: githubTracker,
-        linear: linearTracker,
+    const readKnownLocalInstanceId = (): string | undefined => (
+      typeof federationRuntime.knownLocalInstanceId === "function"
+        ? federationRuntime.knownLocalInstanceId()
+        : typeof federationRuntime.localFederationInstanceId === "function"
+          ? federationRuntime.localFederationInstanceId()
+          : undefined
+    );
+    const deliveryLoopStore = createFactoryDeliveryLoopStorage();
+    const deliveryLoopPlacement = createFactoryFederationPlacementService({
+      localIdentity: () => {
+        const fedCfg = config.read("federation");
+        const instanceLabel = fedCfg.instanceLabel?.trim() || resolveDeliveryLoopHostLabel() || "This machine";
+        const localPlacement = typeof federationRuntime.localPlacementHostInfo === "function"
+          ? federationRuntime.localPlacementHostInfo()
+          : {
+            instanceId: readKnownLocalInstanceId() ?? "local",
+            isOutpost: false,
+            effectiveRole: "full" as const,
+            isContainedOutpost: false,
+            isAlwaysOn: false,
+            isInteractive: true,
+          };
+        return {
+          ...localPlacement,
+          instanceLabel,
+        };
       },
-      githubClient,
-      dagStore: factoryWorkItemDag,
-      triageIssue: async ({ issue, existingIssues, specNeededThreshold }) =>
-        await deliveryLoopTriager.triageIssue({
-          issue,
-          existingIssues,
-          specNeededThreshold,
+      resolveRepositoryKey: async (projectKey) => {
+        const repo = await resolveGithubRepository(projectKey);
+        if (!repo) return undefined;
+        return `${repo.host}/${repo.owner}/${repo.repo}`.toLowerCase();
+      },
+      evaluateRefineryAuthority: async (projectKey) =>
+        await service.evaluateLocalFactoryRefineryAuthority(projectKey, {
+          leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
         }),
-      dispatchThread: async ({
+      readDeliveryLoopConfig: (projectKey) => deliveryLoopStore.readConfig(projectKey),
+      listPersistedIssues: (projectKey) => deliveryLoopStore.listIssues(projectKey),
+      listPlacementPeers: () => (
+        typeof federationRuntime.listFactoryPlacementPeers === "function"
+          ? federationRuntime.listFactoryPlacementPeers()
+          : []
+      ),
+      discoverPeerProject: async (instanceId, repositoryKey) => {
+        const backend = federationRuntime.remoteBackend({ scope: "remote", instanceId });
+        if (!backend.listFactoryPeerProjects) return undefined;
+        const response = await backend.listFactoryPeerProjects({ includeUntracked: true });
+        const normalizedTarget = repositoryKey.toLowerCase();
+        const matched = response.projects.filter(
+          (project) => (project.repositoryKey ?? "").toLowerCase() === normalizedTarget,
+        );
+        if (matched.length === 0) return undefined;
+        const preferred = matched.find((project) => project.tracked) ?? matched[0]!;
+        return { ownerProjectKey: preferred.ownerProjectKey };
+      },
+      probePeerLoadStatus: async (instanceId) => {
+        const backend = federationRuntime.remoteBackend({ scope: "remote", instanceId });
+        if (!backend.getLoadStatus) return undefined;
+        const load = await backend.getLoadStatus();
+        return {
+          loadAvg1m: load.loadAvg1,
+          cpuCount: load.cpuCount,
+        };
+      },
+      ...(resourceCheckouts ? {
+        factoryCpu: {
+          resource: (machineId) => resourceCheckouts.factoryCpuResource(machineId),
+          perform: (request) => resourceCheckouts.factoryCpu(request),
+        },
+      } : {}),
+      dispatchLocal: async ({
         projectKey,
         projectDir,
         workMode,
@@ -2297,22 +2346,86 @@ wireOwnerRendererEvents();
           };
         },
       }),
-      interruptThread: async ({ threadId: taskRef }) => {
-        const ref = parseThreadUrl(taskRef);
-        const backend = ref?.backend ?? "codex";
-        const threadId = ref?.threadId ?? taskRef;
-        const activeTurnId = registry.context.turnState.activeTurnIdForThread({ backend, threadId });
-        if (!activeTurnId) return;
-        await registry.interruptTurn({ backend, threadId, turnId: activeTurnId });
+      dispatchRemote: async ({
+        localProjectKey,
+        instanceId,
+        hostLabel,
+        ownerProjectKey,
+        workMode,
+        prompt,
+        issue,
+        existingThreadId,
+        existingWorktreePath,
+      }) => {
+        const remote = federationRuntime.remoteBackend({ scope: "remote", instanceId });
+        if (workMode === "worktree" && existingThreadId) {
+          const parsed = parseThreadUrl(existingThreadId);
+          const remoteBackendKind = parsed?.backend ?? "codex";
+          const rawThreadId = parsed?.threadId ?? existingThreadId;
+          try {
+            const read = await remote.readThread({
+              backend: remoteBackendKind,
+              threadId: rawThreadId,
+              countsAsActivity: false,
+            });
+            const status = read.threadStatus ?? read.replay.threadStatus ?? "unknown";
+            if (status === "active" || read.pendingRequest) {
+              throw new Error(
+                `Owning remote thread '${existingThreadId}' already has an active turn; skipping duplicate dispatch and worktree creation.`,
+              );
+            }
+            await remote.startTurn({
+              backend: remoteBackendKind,
+              threadId: rawThreadId,
+              input: [{ type: "text", text: prompt }],
+              messageOrigin: { kind: "automation" },
+            });
+            return {
+              threadId: existingThreadId,
+              ...(existingWorktreePath ? { worktreePath: existingWorktreePath } : {}),
+              hostLabel,
+              reusedOwningThread: true,
+            };
+          } catch (error) {
+            if (!isMissingOrArchivedThreadError(error)) {
+              throw error;
+            }
+          }
+        }
+        const remoteCwd = projectDirFromKey(ownerProjectKey);
+        if (!remoteCwd) {
+          throw new Error(`Remote peer '${hostLabel}' returned an invalid ownerProjectKey '${ownerProjectKey}'.`);
+        }
+        const backendKind = await dispatchBackend(localProjectKey);
+        const started = await remote.startThread({
+          backend: backendKind,
+          cwd: remoteCwd,
+          directoryKey: ownerProjectKey,
+          workMode,
+          ...(workMode === "worktree"
+            ? {
+              requiredWorkMode: "worktree" as const,
+              ...(issue.branchName ? { branchName: issue.branchName } : {}),
+            }
+            : {}),
+        });
+        await remote.startTurn({
+          backend: backendKind,
+          threadId: started.threadId,
+          input: [{ type: "text", text: prompt }],
+          messageOrigin: { kind: "automation" },
+        });
+        return {
+          threadId: buildThreadUrl({
+            backend: backendKind,
+            threadId: started.threadId,
+            instanceId,
+          }),
+          hostLabel,
+          reusedOwningThread: false,
+        };
       },
-      cleanupThreadWorktree: async ({ threadId: taskRef }) => {
-        const ref = parseThreadUrl(taskRef);
-        const backend = ref?.backend ?? "codex";
-        const threadId = ref?.threadId ?? taskRef;
-        // Archive cleans up only non-primary managed worktrees after snapshotting.
-        await registry.archiveThread({ backend, threadId });
-      },
-      readTaskStatus: async (taskId, options) => {
+      readLocalTaskStatus: async (taskId, readOpts) => {
         const ref = parseThreadUrl(taskId);
         const backend = ref?.backend ?? "codex";
         const threadId = ref?.threadId ?? taskId;
@@ -2327,21 +2440,125 @@ wireOwnerRendererEvents();
           countsAsActivity: false,
           preserveAutomaticArchive: true,
         });
-        return observeThreadAsDeliveryLoopTaskStatus(taskId, response, options);
+        return observeThreadAsDeliveryLoopTaskStatus(taskId, response, readOpts);
       },
-      checkOperatorReply: createCachedOperatorReplyChecker({
-        getCachedThreadSummary: (ref) => registry.getCachedThreadSummary(ref),
-        readThread: async ({ backend, threadId }) => await registry.readThread({
+      readRemoteTaskStatus: async (instanceId, taskId, readOpts) => {
+        const ref = parseThreadUrl(taskId);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskId;
+        const remote = federationRuntime.remoteBackend({ scope: "remote", instanceId });
+        const response = await remote.readThread({
           backend,
           threadId,
           countsAsActivity: false,
-          preserveAutomaticArchive: true,
-        }),
+        });
+        return observeThreadAsDeliveryLoopTaskStatus(taskId, response, readOpts);
+      },
+      interruptLocalThread: async ({ threadId: taskRef }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        const activeTurnId = registry.context.turnState.activeTurnIdForThread({ backend, threadId });
+        if (!activeTurnId) return;
+        await registry.interruptTurn({ backend, threadId, turnId: activeTurnId });
+      },
+      interruptRemoteThread: async ({ instanceId, threadId: taskRef }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        const remote = federationRuntime.remoteBackend({ scope: "remote", instanceId });
+        const active = await remote.resolveActiveTurn({ backend, threadId });
+        if (!active.turnId) return;
+        await remote.interruptTurn({ backend, threadId, turnId: active.turnId });
+      },
+      cleanupLocalWorktree: async ({ threadId: taskRef }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        // Archive cleans up only non-primary managed worktrees after snapshotting.
+        await registry.archiveThread({ backend, threadId });
+      },
+      cleanupRemoteWorktree: async ({ instanceId, threadId: taskRef }) => {
+        const ref = parseThreadUrl(taskRef);
+        const backend = ref?.backend ?? "codex";
+        const threadId = ref?.threadId ?? taskRef;
+        const remote = federationRuntime.remoteBackend({ scope: "remote", instanceId });
+        await remote.archiveThread({ backend, threadId });
+      },
+    });
+    const deliveryLoopTriager = createDeliveryLoopIntakeTriager({
+      askJev: createSystemOneJevTriageClient(async () => {
+        if (isDecisionProviderEnabled(settings, "local")) {
+          const localTarget = await readSystemOneTarget(settings, "local");
+          if (localTarget) return localTarget;
+        }
+        if (isDecisionProviderEnabled(settings, "jev")) {
+          const jevTarget = await readSystemOneTarget(settings, "jev");
+          if (jevTarget) return jevTarget;
+        }
+        return undefined;
       }),
     });
+    const localOperatorReplyChecker = createCachedOperatorReplyChecker({
+      getCachedThreadSummary: (ref) => registry.getCachedThreadSummary(ref),
+      readThread: async ({ backend, threadId }) => await registry.readThread({
+        backend,
+        threadId,
+        countsAsActivity: false,
+        preserveAutomaticArchive: true,
+      }),
+    });
+    const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
+      trackers: {
+        local: localTracker,
+        github: githubTracker,
+        linear: linearTracker,
+      },
+      githubClient,
+      dagStore: factoryWorkItemDag,
+      triageIssue: async ({ issue, existingIssues, specNeededThreshold }) =>
+        await deliveryLoopTriager.triageIssue({
+          issue,
+          existingIssues,
+          specNeededThreshold,
+        }),
+      dispatchThread: deliveryLoopPlacement.dispatchThread,
+      interruptThread: deliveryLoopPlacement.interruptThread,
+      cleanupThreadWorktree: deliveryLoopPlacement.cleanupThreadWorktree,
+      readTaskStatus: deliveryLoopPlacement.readTaskStatus,
+      checkOperatorReply: async (checkInput) => {
+        const parsed = parseThreadUrl(checkInput.threadId);
+        const localId = readKnownLocalInstanceId();
+        if (parsed?.instanceId && parsed.instanceId !== localId) {
+          const remote = federationRuntime.remoteBackend({ scope: "remote", instanceId: parsed.instanceId });
+          const response = await remote.readThread({
+            backend: parsed.backend ?? "codex",
+            threadId: parsed.threadId,
+            countsAsActivity: false,
+          });
+          return observeOperatorReplyOnThread(
+            response,
+            checkInput.sinceMs,
+            checkInput.blockedAssistantMessageId
+              ? { blockedAssistantMessageId: checkInput.blockedAssistantMessageId }
+              : undefined,
+          );
+        }
+        return await localOperatorReplyChecker(checkInput);
+      },
+    });
     const runtime = createFactoryDeliveryLoopRuntime({
+      store: deliveryLoopStore,
       dagStore: factoryWorkItemDag,
       leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),
+      localInstanceId: readKnownLocalInstanceId() ?? "local",
+      evaluateRefineryAuthority: async (projectKey) =>
+        await service.evaluateLocalFactoryRefineryAuthority(projectKey, {
+          leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+        }),
+      checkLeaseReality: deliveryLoopPlacement.checkLeaseReality,
+      releaseCpuCheckout: deliveryLoopPlacement.releaseCpuCheckout,
+      listPlacementHosts: deliveryLoopPlacement.listPlacementHosts,
       readRepoPolicy: factoryAutopilot
         ? async (projectKey) => await factoryAutopilot.readPolicy(projectKey)
         : undefined,
