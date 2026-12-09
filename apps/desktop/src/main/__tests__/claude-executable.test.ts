@@ -160,8 +160,16 @@ describe("Claude executable discovery", () => {
     expect(claudeEnvironment(input)).toEqual({
       PATH: "/bin", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
       CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+      CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
     });
     expect(input.ANTHROPIC_API_KEY).toBe("key");
+  });
+
+  it("starts every Bash call in the thread's directory unless the operator said otherwise", () => {
+    // A `cd` that carries between calls leaves the model guessing where the
+    // shell is, so it prefixes every command with an absolute `cd`.
+    expect(claudeEnvironment({}).CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR).toBe("1");
+    expect(claudeEnvironment({ CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "0" }).CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR).toBe("0");
   });
 
   it("asks Claude Code for a gateway's model list unless the operator said otherwise", () => {

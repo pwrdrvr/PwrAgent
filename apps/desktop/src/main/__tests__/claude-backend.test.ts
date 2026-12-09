@@ -2099,6 +2099,7 @@ describe("Claude SDK backend", () => {
       env: {
         PATH: "/fixture", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
         CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+        CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
       },
       context: { authMethod: "unknown" },
     });

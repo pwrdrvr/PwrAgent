@@ -18,10 +18,19 @@ the CLI owns sign-in, and opts in to CLI behavior that PwrAgent renders:
 | `CLAUDE_CODE_ARTIFACT=1` | Turns on artifacts (see below). |
 | `CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0` | A publish does not open the browser. |
 | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` | A gateway's `GET /v1/models` reaches the model picker (see below). |
+| `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` | Every Bash call starts in the thread's directory (see below). |
 | `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` | On turns that select a standard (200k) model or inherit `Standard` as the Default context window. Never set during model discovery. |
 
 Each is set only when the operator's environment has not set it, so an
 operator's `0` wins.
+
+Without `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`, a `cd` inside the working
+directories carries into later Bash calls, and the model is never told where
+the shell is. Once it has moved, it guards every later command with an
+absolute `cd <thread directory>; …`. The transcript row then shows that `cd`
+instead of the command. With the variable set, Claude Code's Bash tool
+description says "Every call starts in the start folder: a `cd` does not
+carry over", and the shell does start there.
 
 Turns also pass `--thinking-display summarized` (`extraArgs`). Claude Opus
 4.7 and later default thinking display to `omitted`, so thinking blocks
