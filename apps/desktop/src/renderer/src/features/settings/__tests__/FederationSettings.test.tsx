@@ -8,7 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { chooseSelectOption } from "../../../test/select";
+import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 import { useState } from "react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1170,7 +1170,7 @@ describe("FederationSettings", () => {
     expect(screen.getByRole("button", { name: "Rename short name for Mac-Mini-M4" })).toBeInTheDocument();
   });
 
-  it("drives the celestial icon pickers: override, reset to auto, pending lock, invalid guard", async () => {
+  it("drives the celestial icon pickers: override, reset to auto, pending lock", async () => {
     const health: FederationHealthStatus = {
       enabled: true,
       role: "gateway",
@@ -1212,10 +1212,22 @@ describe("FederationSettings", () => {
       />,
     );
 
-    const peerPicker = await screen.findByLabelText(
-      "Celestial icon for Studio Mac",
-    );
-    fireEvent.change(peerPicker, { target: { value: "black-hole" } });
+    const peerPicker = await screen.findByRole("combobox", {
+      name: "Celestial icon for Studio Mac",
+    });
+    // The field carries a visible label, not just the accessible name.
+    expect(
+      peerPicker.closest(".settings-field")?.querySelector(".settings-field__label"),
+    ).toHaveTextContent("Celestial icon");
+    expect(selectOptionLabels(peerPicker)).toEqual([
+      "Auto",
+      "Sun",
+      "Moon",
+      "Ringed planet",
+      "Steep-ring planet",
+      "Black hole",
+    ]);
+    chooseSelectOption(peerPicker, "Black hole");
     expect(setCelestialIcon).toHaveBeenCalledWith({
       instanceId: "client_one",
       icon: "black-hole",
@@ -1228,28 +1240,114 @@ describe("FederationSettings", () => {
     await waitFor(() => expect(peerPicker).not.toBeDisabled());
 
     // The Auto option is selectable and clears the override (null icon).
-    const localPicker = screen.getByLabelText("Instance icon");
-    expect(
-      within(localPicker).getByRole("option", { name: "Auto" }),
-    ).not.toBeDisabled();
-    fireEvent.change(localPicker, { target: { value: "" } });
+    const localPicker = screen.getByRole("combobox", { name: "Instance icon" });
+    chooseSelectOption(localPicker, "Auto");
     expect(setCelestialIcon).toHaveBeenLastCalledWith({
       instanceId: "gateway_one",
       icon: null,
     });
+    expect(localPicker).toBeDisabled();
     await act(async () => {
       resolveSet({ assignments: [] });
     });
     await waitFor(() => expect(localPicker).not.toBeDisabled());
+  });
 
-    // A non-empty value that is not a known icon id never reaches the API.
-    const callsBefore = setCelestialIcon.mock.calls.length;
-    Object.defineProperty(peerPicker, "value", {
-      configurable: true,
-      get: () => "comet",
+  it("disables the celestial icon pickers when the preload cannot set an icon", async () => {
+    const health: FederationHealthStatus = {
+      enabled: true,
+      role: "gateway",
+      status: "listening",
+      instanceId: "gateway_one",
+      peers: [
+        {
+          id: "client_one",
+          label: "Studio Mac",
+          role: "client",
+          status: "connected",
+          capabilities: ["thread_navigation"],
+        },
+      ],
+    };
+    render(
+      <FederationSettings
+        desktopApi={{ readFederationHealth: vi.fn(async () => ({ health })) }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={settingsSnapshot()}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+    const peerPicker = await screen.findByRole("combobox", {
+      name: "Celestial icon for Studio Mac",
     });
-    fireEvent.change(peerPicker);
-    expect(setCelestialIcon.mock.calls.length).toBe(callsBefore);
+    expect(peerPicker).toBeDisabled();
+    expect(peerPicker).toHaveTextContent("Auto");
+    expect(screen.getByRole("combobox", { name: "Instance icon" })).toBeDisabled();
+  });
+
+  it("reports each receiver permission a peer sends, and unknown for each it omits", async () => {
+    // Every combination of the two optional file-pull fields, once with the
+    // file_pull capability advertised and once without: support for the
+    // protocol never stands in for the peer's own permission.
+    const states = [true, false, undefined] as const;
+    const peers: FederationHealthStatus["peers"] = [];
+    for (const filePull of states) {
+      for (const filePullOutsideThreadDirectories of states) {
+        for (const advertised of [true, false]) {
+          peers.push({
+            id: `peer_${peers.length}`,
+            label: `Peer ${peers.length}`,
+            role: "client",
+            status: "connected",
+            capabilities: advertised
+              ? ["thread_navigation", "file_pull"]
+              : ["thread_navigation"],
+            receiverPermissions: {
+              remoteShells: peers.length % 2 === 0,
+              filePush: peers.length % 3 === 0,
+              ...(filePull === undefined ? {} : { filePull }),
+              ...(filePullOutsideThreadDirectories === undefined
+                ? {}
+                : { filePullOutsideThreadDirectories }),
+            },
+          });
+        }
+      }
+    }
+    const health: FederationHealthStatus = {
+      enabled: true,
+      role: "gateway",
+      status: "listening",
+      peers,
+    };
+    render(
+      <FederationSettings
+        desktopApi={{ readFederationHealth: vi.fn(async () => ({ health })) }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={settingsSnapshot()}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+    const word = (allowed: boolean | undefined) =>
+      allowed === undefined ? "unknown" : allowed ? "allowed" : "blocked";
+    const lines = await screen.findAllByText(/^Remote shells:/);
+    expect(lines).toHaveLength(peers.length);
+    for (const [index, peer] of peers.entries()) {
+      const permissions = peer.receiverPermissions!;
+      expect(lines[index]!.textContent, peer.label).toBe(
+        `Remote shells: ${word(permissions.remoteShells)}`
+          + ` · Port forwarding: ${word(permissions.portForwarding)}`
+          + ` · Incoming files: ${word(permissions.filePush)}`
+          + ` · File pull: ${word(permissions.filePull)}`
+          + ` · File pull outside thread directories: ${word(permissions.filePullOutsideThreadDirectories)}`,
+      );
+    }
   });
 
   it("refreshes stale connection health while settings remains open", async () => {
@@ -2581,8 +2679,8 @@ describe("FederationSettings per-peer pending state", () => {
       start: (label: string) => chooseSelectOption(actions.role.control(label), "Full"),
     },
     icon: {
-      control: (label: string) => screen.getByLabelText(`Celestial icon for ${label}`),
-      start: (label: string) => fireEvent.change(actions.icon.control(label), { target: { value: "moon" } }),
+      control: (label: string) => screen.getByRole("combobox", { name: `Celestial icon for ${label}` }),
+      start: (label: string) => chooseSelectOption(actions.icon.control(label), "Moon"),
     },
   };
 

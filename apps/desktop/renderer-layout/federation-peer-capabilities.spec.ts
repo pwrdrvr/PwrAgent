@@ -187,3 +187,72 @@ test("Older and negotiation-only peers keep their behavior", async ({ page }) =>
   await expect(bare.getByText("Capabilities: no remote actions advertised")).toBeVisible();
   await expect(bare.getByRole("button", { name: /^Capabilities/ })).toHaveCount(0);
 });
+
+const RECEIVER_PERMISSIONS = {
+  // Reports every field this build knows.
+  "Juniper build runner": "Remote shells: allowed · Port forwarding: blocked · Incoming files: allowed"
+    + " · File pull: allowed · File pull outside thread directories: blocked",
+  // Older software omits port forwarding and both file-pull fields.
+  "Alder field laptop": "Remote shells: blocked · Port forwarding: unknown · Incoming files: allowed"
+    + " · File pull: unknown · File pull outside thread directories: unknown",
+} as const;
+
+for (const theme of ["light", "dark"] as const) {
+  test(`A peer's celestial icon is a labeled Select and its permissions name file pull in ${theme} theme`, async ({ page }) => {
+    await mount(page, theme);
+    const panel = page.locator(".federation-peers");
+    // The shared Select, never a browser-default control.
+    await expect(panel.locator("select")).toHaveCount(0);
+
+    for (const width of WIDTHS) {
+      await page.setViewportSize({ width, height: 1080 });
+      await settle(page);
+
+      for (const [label, line] of Object.entries(RECEIVER_PERMISSIONS)) {
+        const card = peerCard(page, label);
+        await expect(card.getByText(/^Remote shells:/), `${width}px ${theme} ${label}`).toHaveText(line);
+
+        const picker = card.getByRole("combobox", { name: `Celestial icon for ${label}` });
+        await expect(picker).toBeEnabled();
+        // A `has` locator resolves inside each candidate, so it starts from the page.
+        const field = card.locator(".settings-field")
+          .filter({ has: page.getByRole("combobox", { name: `Celestial icon for ${label}` }) });
+        const fieldLabel = field.locator(".settings-field__label").getByText("Celestial icon", { exact: true });
+        await expect(fieldLabel).toBeVisible();
+        // The visible label sits above or beside the control, inside the card.
+        const [cardRect, labelRect, pickerRect] = await Promise.all(
+          [card.boundingBox(), fieldLabel.boundingBox(), picker.boundingBox()]);
+        if (!cardRect || !labelRect || !pickerRect) throw new Error(`${label}: field is not rendered`);
+        expect(labelRect.y, `${width}px ${theme} ${label}: label below its control`).toBeLessThanOrEqual(pickerRect.y);
+        expect(pickerRect.x + pickerRect.width, `${width}px ${theme} ${label}: control leaves the card`)
+          .toBeLessThanOrEqual(cardRect.x + cardRect.width + 0.5);
+      }
+
+      // The chosen icon's full name fits its trigger.
+      const juniperPicker = page.getByRole("combobox", { name: "Celestial icon for Juniper build runner" });
+      await expect(juniperPicker).toHaveText("Ringed planet");
+      const value = juniperPicker.locator(".select-trigger__value");
+      expect(await value.evaluate(element => element.scrollWidth <= element.clientWidth),
+        `${width}px ${theme}: the icon name truncates`).toBe(true);
+
+      const geometry = await page.evaluate(() => window.tailscaleAuditFixture!.checkInvariants(".federation-peers"));
+      expect(geometry.violations, `${width}px ${theme}`).toEqual([]);
+
+      await juniperPicker.click();
+      const listbox = page.getByRole("listbox");
+      await expect(listbox.getByRole("option")).toHaveText(
+        ["Auto", "Sun", "Moon", "Ringed planet", "Steep-ring planet", "Black hole"]);
+      await expect(listbox.getByRole("option", { name: "Ringed planet" })).toHaveAttribute("aria-selected", "true");
+      const listRect = await listbox.boundingBox();
+      if (!listRect) throw new Error("Listbox is not rendered");
+      expect(listRect.x).toBeGreaterThanOrEqual(0);
+      expect(listRect.x + listRect.width, `${width}px ${theme}: list leaves the window`).toBeLessThanOrEqual(width);
+      if (AXE_WIDTHS.has(width)) {
+        expect((await runAxeAudit(page, ".federation-peers")).violations, `${width}px ${theme}`).toEqual([]);
+      }
+      await page.keyboard.press("Escape");
+      await expect(listbox).toHaveCount(0);
+      await expect(juniperPicker).toBeFocused();
+    }
+  });
+}

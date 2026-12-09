@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Select } from "../../components/Select";
+import { Select, type SelectOption } from "../../components/Select";
 import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationPeerCapabilities } from "./FederationPeerCapabilities";
@@ -37,7 +37,7 @@ import type {
   FederationTransferStats,
   ReadFederationPinImpactResponse,
 } from "@pwragent/shared/contracts/federation";
-import { CELESTIAL_ICON_IDS, isCelestialIconId } from "@pwragent/shared/contracts/celestial";
+import { CELESTIAL_ICON_IDS } from "@pwragent/shared/contracts/celestial";
 import {
   federationAssignedRoleMismatch,
   formatFederationPeerDisplayLabel,
@@ -358,10 +358,12 @@ export function FederationSettings(props: FederationSettingsProps) {
   const gatewayContains =
     effectiveHealth.memberContainment?.gatewayAssignedRole === "contained";
 
-  const changeCelestialIcon = (instanceId: string, value: string) => {
+  const changeCelestialIcon = (
+    instanceId: string,
+    value: "" | CelestialIconId,
+  ) => {
     // The empty value is the Auto option: it clears an operator override
-    // back to auto-assignment. Anything else must be a known icon id.
-    if (value !== "" && !isCelestialIconId(value)) return;
+    // back to auto-assignment.
     if (!props.desktopApi?.setCelestialIcon) return;
     setActionError(undefined);
     settingIcon.start(instanceId);
@@ -1056,38 +1058,21 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Instance icon"
             sub="This machine's celestial mark on the Star Map and thread viewers. Applies immediately and syncs across the federation."
             control={
-              <span className="federation-celestial-picker">
-                {effectiveHealth.localCelestialIcon ? (
-                  <CelestialIcon
-                    icon={effectiveHealth.localCelestialIcon}
-                    size={16}
-                  />
-                ) : null}
-                <select
-                  className="settings-select"
-                  aria-label="Instance icon"
-                  value={effectiveHealth.localCelestialIcon ?? ""}
-                  disabled={
-                    !effectiveHealth.instanceId
-                    || !props.desktopApi?.setCelestialIcon
-                    || settingIcon.has(effectiveHealth.instanceId)
-                  }
-                  onChange={(event) => {
-                    if (!effectiveHealth.instanceId) return;
-                    changeCelestialIcon(
-                      effectiveHealth.instanceId,
-                      event.target.value,
-                    );
-                  }}
-                >
-                  <option value="">Auto</option>
-                  {CELESTIAL_ICON_IDS.map((icon) => (
-                    <option key={icon} value={icon}>
-                      {celestialIconLabel(icon)}
-                    </option>
-                  ))}
-                </select>
-              </span>
+              <Select
+                className="settings-input select-trigger federation-celestial-picker"
+                aria-label="Instance icon"
+                value={effectiveHealth.localCelestialIcon ?? ""}
+                options={CELESTIAL_ICON_OPTIONS}
+                disabled={
+                  !effectiveHealth.instanceId
+                  || !props.desktopApi?.setCelestialIcon
+                  || settingIcon.has(effectiveHealth.instanceId)
+                }
+                onChange={(value) => {
+                  if (!effectiveHealth.instanceId) return;
+                  changeCelestialIcon(effectiveHealth.instanceId, value);
+                }}
+              />
             }
           />
           {effectiveHealth.instanceId ? (
@@ -1702,9 +1687,12 @@ export function FederationSettings(props: FederationSettingsProps) {
                   ) : <span>Peer access: {peer.permissionRole === "contained" ? "Contained" : "Full"}</span>}
                   {peer.receiverPermissions && (
                     <span>
-                      Remote shells: {peer.receiverPermissions.remoteShells ? "allowed" : "blocked"}
-                      {" · "}Port forwarding: {peer.receiverPermissions.portForwarding === undefined ? "unknown" : peer.receiverPermissions.portForwarding ? "allowed" : "blocked"}
-                      {" · "}Incoming files: {peer.receiverPermissions.filePush ? "allowed" : "blocked"}
+                      Remote shells: {receiverPermissionState(peer.receiverPermissions.remoteShells)}
+                      {" · "}Port forwarding: {receiverPermissionState(peer.receiverPermissions.portForwarding)}
+                      {" · "}Incoming files: {receiverPermissionState(peer.receiverPermissions.filePush)}
+                      {" · "}File pull: {receiverPermissionState(peer.receiverPermissions.filePull)}
+                      {" · "}File pull outside thread directories:{" "}
+                      {receiverPermissionState(peer.receiverPermissions.filePullOutsideThreadDirectories)}
                     </span>
                   )}
                   {(isOutpost || policy) && peer.status !== "revoked" ? <OutpostHostPolicy label={peer.label}
@@ -1754,30 +1742,24 @@ export function FederationSettings(props: FederationSettingsProps) {
                   {peer.unavailableReason ? (
                     <span>{peer.unavailableReason}</span>
                   ) : null}
-                  <span className="federation-celestial-picker">
-                    {peer.celestialIcon ? (
-                      <CelestialIcon icon={peer.celestialIcon} size={16} />
-                    ) : null}
-                    <select
-                      className="settings-select"
-                      aria-label={`Celestial icon for ${peer.label}`}
-                      value={peer.celestialIcon ?? ""}
-                      disabled={
-                        !props.desktopApi?.setCelestialIcon
-                        || settingIcon.has(peer.id)
-                      }
-                      onChange={(event) =>
-                        changeCelestialIcon(peer.id, event.target.value)
-                      }
-                    >
-                      <option value="">Auto</option>
-                      {CELESTIAL_ICON_IDS.map((icon) => (
-                        <option key={icon} value={icon}>
-                          {celestialIconLabel(icon)}
-                        </option>
-                      ))}
-                    </select>
-                  </span>
+                  <SettingsField
+                    layout="trailing"
+                    label="Celestial icon"
+                    sub="This peer's mark on the Star Map and thread viewers."
+                    control={
+                      <Select
+                        className="settings-input select-trigger federation-celestial-picker"
+                        aria-label={`Celestial icon for ${peer.label}`}
+                        value={peer.celestialIcon ?? ""}
+                        options={CELESTIAL_ICON_OPTIONS}
+                        disabled={
+                          !props.desktopApi?.setCelestialIcon
+                          || settingIcon.has(peer.id)
+                        }
+                        onChange={(value) => changeCelestialIcon(peer.id, value)}
+                      />
+                    }
+                  />
                   {/* The short-name map covers live instances with a real
                       label only, so a rename here could never apply. */}
                   {peer.status !== "revoked" && !peer.revokedAt && peer.label !== peer.id ? (
@@ -2350,6 +2332,26 @@ function endpointStateLabel(state: FederationEndpointStatus["state"]): string {
       return "Idle";
   }
 }
+
+/**
+ * A peer's receiver permission as its line reads it. Older peers omit the
+ * newer fields, and an omitted field is unknown: it is never inferred from
+ * the capabilities the peer advertises.
+ */
+function receiverPermissionState(allowed: boolean | undefined): string {
+  if (allowed === undefined) return "unknown";
+  return allowed ? "allowed" : "blocked";
+}
+
+/** Auto clears an operator override back to auto-assignment. */
+const CELESTIAL_ICON_OPTIONS: readonly SelectOption<"" | CelestialIconId>[] = [
+  { value: "", label: "Auto" },
+  ...CELESTIAL_ICON_IDS.map((icon) => ({
+    value: icon,
+    label: celestialIconLabel(icon),
+    leading: <CelestialIcon icon={icon} size={16} />,
+  })),
+];
 
 function celestialIconLabel(icon: CelestialIconId): string {
   switch (icon) {

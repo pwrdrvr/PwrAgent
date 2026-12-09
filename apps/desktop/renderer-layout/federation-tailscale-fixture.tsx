@@ -441,7 +441,9 @@ window.tailscaleAuditFixture = {
             { id: "pwr_example_outpost", label: "Juniper build runner", role: "client", status: "connected",
               capabilities: [...FEDERATION_CAPABILITIES], canRevoke: true, permissionRole: "full", protocolVersion: 1,
               lastConnectedAt: Date.now() - 90_000,
-              receiverPermissions: { remoteShells: true, portForwarding: false, filePush: true },
+              celestialIcon: "ringed-planet",
+              receiverPermissions: { remoteShells: true, portForwarding: false, filePush: true, filePull: true,
+                filePullOutsideThreadDirectories: false },
               transfer: { bytesSent: 48_213, bytesReceived: 1_204_331, envelopesSent: 212, envelopesReceived: 640,
                 since: Date.now() - 90_000, lastActivityAt: Date.now() - 5_000 },
               host: { outpost: {
@@ -450,6 +452,10 @@ window.tailscaleAuditFixture = {
             // An older peer: a short list, no receiver permissions, no remote window.
             { id: "pwr_example_legacy", label: "Cedar archive runner", role: "client", status: "connected",
               capabilities: ["thread_navigation", "thread_detail"], canRevoke: true, permissionRole: "contained" },
+            // Older software reports receiver permissions without port forwarding or file pull.
+            { id: "pwr_example_older", label: "Alder field laptop", role: "client", status: "connected",
+              capabilities: ["thread_navigation", "thread_detail", "remote_window"], canRevoke: true, permissionRole: "full",
+              receiverPermissions: { remoteShells: false, filePush: true } },
             // Negotiation-only capabilities grant no remote action.
             { id: "pwr_example_bare", label: "Birch relay", role: "client", status: "disconnected",
               capabilities: ["transport_brotli"], canRevoke: true },
@@ -478,6 +484,7 @@ window.tailscaleAuditFixture = {
     const desktopApi = {
       readFederationHealth: async () => ({ health }),
       setFederationPeerRole: async () => ({}),
+      setCelestialIcon: async () => ({ assignments: [] }),
       openFederationWindow: async () => ({}),
       revokeFederationPeer: async () => ({}),
       readOutpostHostPolicy: async ({ instanceId }: { instanceId: string }) => {
