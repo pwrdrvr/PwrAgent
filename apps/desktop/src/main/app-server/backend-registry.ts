@@ -15536,8 +15536,6 @@ export class DesktopBackendRegistry {
       // status/turn events have a newer sequence and remain authoritative.
       this.context.turnState.restoreObservation(params.threadId, observation.sequence, observation.previous);
     }
-    const observedStatus = this.context.turnState.statusObservation(params.threadId)?.status;
-    if (reserved && observedStatus) this.seedBackendCodexThreadStatus(params.threadId, observedStatus);
     this.threadTitles.forgetPendingInput(params);
   }
 
@@ -18666,20 +18664,16 @@ export class DesktopBackendRegistry {
     return this.context.turnState.reserveStatusSequence();
   }
 
-  private seedBackendCodexThreadStatus(
-    threadId: string,
-    status: AppServerThreadStatus | undefined,
-  ): void {
-    this.context.turnState.seedStatus(threadId, status);
-  }
-
   private reconcileCodexThreadListStatus(
     thread: AppServerThreadSummary,
+    sequence: number,
   ): AppServerThreadSummary {
     const observation = this.context.turnState.statusObservation(thread.id);
     if (!observation) {
-      this.seedBackendCodexThreadStatus(thread.id, thread.threadStatus);
-      return thread;
+      const status = this.context.turnState.seedStatus(thread.id, thread.threadStatus, sequence);
+      if (status === thread.threadStatus) return thread;
+      const reconciledStatus = status !== "active" && this.threadHasActiveTurn(thread.id) ? "active" : status;
+      return reconciledStatus === thread.threadStatus ? thread : { ...thread, threadStatus: reconciledStatus };
     }
     const observedStatus = observation.status;
 
@@ -18695,7 +18689,6 @@ export class DesktopBackendRegistry {
     if (thread.threadStatus === reconciledStatus) {
       if (
         reconciledStatus === observedStatus
-        && this.context.turnState.statusObservation(thread.id) === observation
         // Keep a locally owned turn's observation until its terminal event.
         // A later, older discovery row must not erase accepted activity after
         // one provider row acknowledges the start. Check ownership only for
@@ -18705,7 +18698,7 @@ export class DesktopBackendRegistry {
           || this.getActiveTurnForThread({ backend: "codex", threadId: thread.id })
         ))
       ) {
-        this.context.turnState.acknowledgeObservation(thread.id, observation);
+        this.context.turnState.acknowledgeObservation(thread.id, observation, sequence);
       }
       return thread;
     }
@@ -22332,6 +22325,7 @@ export class DesktopBackendRegistry {
     ownerId?: string;
   }, onProviderListed?: () => void): Promise<AppServerThreadSummary[]> {
     const observationSequence = this.reserveThreadInfoObservation();
+    const statusSequence = this.reserveCodexThreadStatusObservationSequence();
     const observedFilterThreadIds =
       this.observedCodexThreadIdsMatchingFilter(params.filter);
     let incomplete = false;
@@ -22559,7 +22553,7 @@ export class DesktopBackendRegistry {
     });
 
     const statusReconciledThreads = enrichedThreads
-      .map((thread) => this.reconcileCodexThreadListStatus(thread))
+      .map((thread) => this.reconcileCodexThreadListStatus(thread, statusSequence))
       .map((thread) => this.withObservedThreadName(
         thread,
         providerListedThreadIds.has(thread.id) ? observationSequence : undefined,

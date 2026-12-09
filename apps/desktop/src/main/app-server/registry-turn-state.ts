@@ -65,10 +65,10 @@ export class RegistryTurnState {
     return this.activities.get(threadId) ?? this.emptyActivity;
   }
 
-  private transition(threadId: string, event: CodexThreadActivityEvent): void {
+  private transition(threadId: string, event: CodexThreadActivityEvent): CodexThreadActivity {
     const previous = this.codex(threadId);
     const next = transition(previous, event);
-    if (previous === next) return;
+    if (previous === next) return next;
     this.commitCodexActivity(threadId, next);
     // Commit before invoking synchronous quit/restart listeners. No side map
     // of Codex registration keys is maintained.
@@ -82,12 +82,14 @@ export class RegistryTurnState {
     if (previous.reservation && !next.reservation) {
       for (const listener of this.reservationReleaseListeners) listener(threadId);
     }
+    return next;
   }
 
   private commitCodexActivity(threadId: string, next: CodexThreadActivity): void {
     // Like the old collections, an unobserved idle listing row owns no memory.
     // Keep high-water marks and request/history evidence when they do exist.
-    const forget = next.phase === "idle" && next.statusWatermark === 0 && next.lifecycleStatusWatermark === 0 && !next.observation
+    const forget = next.phase === "idle" && next.statusWatermark === 0 && next.lifecycleStatusWatermark === 0
+      && next.listingStatusWatermark === 0 && !next.observation
       && next.turns.length === 0 && next.operations.length === 0 && next.deliveries.length === 0
       && next.origins.length === 0 && next.admissions.length === 0 && next.reviewStarts.length === 0
       && next.liveReviews.length === 0 && next.reviewChildren.length === 0;
@@ -403,12 +405,12 @@ export class RegistryTurnState {
   ): void {
     this.transition(threadId, { type: "observe", observation: { status, sequence }, order: ++this.order, source });
   }
-  seedStatus(threadId: string, status?: AppServerThreadStatus): void {
-    if (!status || (status !== "active" && !this.activities.has(threadId))) return;
-    this.transition(threadId, { type: "seed", status, order: ++this.order });
+  seedStatus(threadId: string, status?: AppServerThreadStatus, sequence = this.reserveStatusSequence()): AppServerThreadStatus | undefined {
+    if (!status || (status !== "active" && !this.activities.has(threadId))) return status;
+    return this.transition(threadId, { type: "seed", status, sequence, order: ++this.order }).providerStatus;
   }
-  acknowledgeObservation(threadId: string, observation: CodexStatusObservation): void {
-    this.transition(threadId, { type: "acknowledgeObservation", observation });
+  acknowledgeObservation(threadId: string, observation: CodexStatusObservation, sequence: number): void {
+    this.transition(threadId, { type: "acknowledgeObservation", observation, sequence });
   }
   restoreObservation(threadId: string, sequence: number, previous?: CodexStatusObservation): void {
     this.transition(threadId, { type: "restoreObservation", sequence, previous, order: ++this.order });
