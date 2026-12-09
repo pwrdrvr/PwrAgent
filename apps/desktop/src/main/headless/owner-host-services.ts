@@ -39,7 +39,7 @@ export function readOutpostRuntimePolicy(profileDirectory: string, env = process
   const source = readConfigSource(file);
   const requiredValuePaths = Object.entries(POLICY_ENV_OVERRIDES).flatMap(([field, keys]) =>
     keys.some(key => env[key] !== undefined) ? [] : [field]);
-  const tables = parseTomlTables(source, file, { requiredValuePaths });
+  const tables = parseTomlTables(source, file, { requiredValuePaths, canonicalTablePaths: ["outpost", "outpost.agent_network"] });
   const unattended = existsSync(unattendedApprovalDefaultPath(profileDirectory))
     || !existsSync(path.join(profileDirectory, "state", "state.db"));
   return createOutpostRuntimePolicy(env, tables, unattended ? "never" : "ask");

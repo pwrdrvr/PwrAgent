@@ -93,7 +93,7 @@ export function FederationSettings(props: FederationSettingsProps) {
   const [tailscaleStatus, setTailscaleStatus] = useState<FederationTailscaleStatus>();
   const [advertisedEndpointsPreview, setAdvertisedEndpointsPreview] =
     useState<string[]>();
-  const [tailscaleRefreshNonce, setTailscaleRefreshNonce] = useState(0);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [inviteRole, setInviteRole] = useState<"full" | "contained">("contained");
   const [generatedInvite, setGeneratedInvite] = useState("");
   const [generatedInviteExpiresAt, setGeneratedInviteExpiresAt] = useState<number>();
@@ -713,7 +713,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
             onClick={() => {
               void loadHealth();
-              setTailscaleRefreshNonce((value) => value + 1);
+              setRefreshNonce((value) => value + 1);
             }}
           >
             {loading ? "Refreshing..." : "Refresh"}
@@ -1329,7 +1329,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         cloudflareEndpoint={federation.cloudflareEndpoint.value}
         advertisedEndpoints={federation.advertisedEndpoints.value}
         saving={props.saving}
-        refreshNonce={tailscaleRefreshNonce}
+        refreshNonce={refreshNonce}
         onWriteConfig={props.onWriteConfig}
         onSettingsChanged={props.onSettingsChanged}
         onOpenInvites={props.onOpenInvites}
@@ -1653,7 +1653,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               const supported = peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY);
               return <OutpostHostPolicyRead key={peer.id} instanceId={peer.id} connected={connected} supported={supported}
                 connectedAt={peer.lastConnectedAt} role={peer.permissionRole} viewerRole={effectiveHealth.memberContainment?.effectiveRole}
-                read={props.desktopApi?.readOutpostHostPolicy}>
+                refreshNonce={refreshNonce} read={props.desktopApi?.readOutpostHostPolicy}>
                 {({ policy, pending, authorized, reportedAt }) => <div>
                 <dt>{formatFederationPeerDisplayLabel(peer)}</dt>
                 <dd className="federation-peer-summary">

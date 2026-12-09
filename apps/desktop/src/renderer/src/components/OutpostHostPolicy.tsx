@@ -17,8 +17,9 @@ export function useOutpostHostPolicy(props: {
   connectedAt?: number;
   role?: FederationPeerRole;
   viewerRole?: FederationPeerRole;
+  refreshNonce?: number;
 }) {
-  const { read, instanceId, connected, supported, connectedAt, role, viewerRole } = props;
+  const { read, instanceId, connected, supported, connectedAt, role, viewerRole, refreshNonce } = props;
   const authorized = viewerRole !== "contained";
   const canRead = Boolean(read && supported && connected && authorized);
   const requestKey = `${instanceId}:${connectedAt ?? ""}:${role ?? ""}:${viewerRole ?? ""}`;
@@ -31,7 +32,7 @@ export function useOutpostHostPolicy(props: {
       () => { if (active) setResult({ policy: null, requestKey, reportedAt: Date.now() }); },
     );
     return () => { active = false; };
-  }, [read, canRead, instanceId, requestKey]);
+  }, [read, canRead, instanceId, requestKey, refreshNonce]);
 
   const current = supported && authorized && result?.requestKey === requestKey ? result : undefined;
   return { policy: current?.policy ?? null, reportedAt: current?.reportedAt, authorized, pending: canRead && !current };

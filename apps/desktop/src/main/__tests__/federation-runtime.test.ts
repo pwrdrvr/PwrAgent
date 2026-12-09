@@ -261,6 +261,7 @@ type RuntimeHarness = {
     id: FederationInstanceId;
     label?: string;
     role?: "gateway" | "client" | "dual";
+    permissionRole?: FederationPeerSummary["permissionRole"];
     status: string;
     capabilities?: FederationCapability[];
   }>;
@@ -1919,23 +1920,30 @@ describe("DesktopFederationRuntime", () => {
     expect(runtime.visiblePeers().map((peer) => peer.id)).toEqual(peers.map((peer) => peer.id));
   });
 
-  it("publishes one health refresh when connected Outpost sessions change in a gateway directory", () => {
+  it("publishes one complete health refresh when connected Outpost sessions or roles change in a gateway directory", () => {
     const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     runtime.localInstanceId = "client_one";
     runtime.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
-    const published: string[] = [];
-    runtime.setAgentEventPublisher(event => published.push(event.notification.method));
-    const directory = (lastConnectedAt: number): FederationProtocolEnvelope => ({
+    const snapshots: Array<Array<FederationPeerSummary["permissionRole"]>> = [];
+    runtime.setAgentEventPublisher(event => {
+      if (event.notification.method === "federation/health/changed") {
+        snapshots.push(runtime.visiblePeers().map(peer => peer.permissionRole));
+      }
+    });
+    const directory = (lastConnectedAt: number, permissionRole: "full" | "contained"): FederationProtocolEnvelope => ({
       id: `directory-${lastConnectedAt}`, kind: "notification", method: "federation.peerDirectoryPage",
       protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "gateway_one", targetInstanceId: "client_one", createdAt: lastConnectedAt,
       params: replacementPages(["outpost-one", "outpost-two"].map(id => ({ id, label: id, role: "client", status: "connected",
-        capabilities: ["outpost_host_policy_v1"], lastConnectedAt } satisfies FederationPeerSummary)))[0],
+        capabilities: ["outpost_host_policy_v1"], lastConnectedAt, permissionRole } satisfies FederationPeerSummary)))[0],
     });
-    runtime.applyPeerDirectory(directory(100));
-    expect(published.filter(method => method === "federation/health/changed")).toHaveLength(0);
-    runtime.applyPeerDirectory(directory(200));
-    runtime.applyPeerDirectory(directory(200));
-    expect(published.filter(method => method === "federation/health/changed")).toHaveLength(1);
+    runtime.applyPeerDirectory(directory(100, "full"));
+    expect(snapshots).toEqual([]);
+    for (const [connectedAt, role] of [[200, "full"], [200, "contained"], [200, "full"]] as const) {
+      const count = snapshots.length;
+      runtime.applyPeerDirectory(directory(connectedAt, role));
+      runtime.applyPeerDirectory(directory(connectedAt, role));
+      expect(snapshots.slice(count)).toEqual([[role, role]]);
+    }
   });
 
   it("publishes peer status changes after installing the full directory", () => {

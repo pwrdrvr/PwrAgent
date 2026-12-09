@@ -2,6 +2,17 @@ import { expect, test } from "@playwright/test";
 import { runAxeAudit } from "./axe-audit";
 import type { TailscaleFixtureConfig } from "./federation-tailscale-fixture";
 
+test("Refresh retries an unavailable Outpost policy on the same connection", async ({ page }) => {
+  await page.goto("/federation-tailscale.html");
+  await page.waitForFunction(() => Boolean(window.tailscaleAuditFixture));
+  const config: TailscaleFixtureConfig = { theme: "light", scenario: "outpost-policy", failFirstPolicyRead: true };
+  await page.evaluate(config => window.tailscaleAuditFixture!.mount(config), config);
+  const policy = page.getByRole("group", { name: "Host policy for Juniper build runner" });
+  await expect(policy).toContainText("Host policy is unavailable.");
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(policy.getByText("Auto on")).toBeVisible();
+});
+
 for (const theme of ["light", "dark"] as const) {
   test(`Outpost policy reflows and remains readable in ${theme} theme`, async ({ page }) => {
     await page.goto("/federation-tailscale.html");

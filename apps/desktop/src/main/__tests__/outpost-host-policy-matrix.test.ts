@@ -149,11 +149,32 @@ it("requires valid TOML for every effective setting and lets container overrides
   const dir = mkdtempSync(path.join(os.tmpdir(), "pwr160-toml-"));
   try {
     const file = path.join(dir, "config.toml");
-    writeFileSync(file, '[outpost]\napprovals = never\n[ outpost.agent_network ]\nauto = on\n');
+    writeFileSync(file, '["outpost"]\napprovals = never\n[ outpost . "agent_network" ]\nauto = on\n');
     expect(() => readOutpostRuntimePolicy(dir, {})).toThrow(/outpost.approvals/);
     expect(() => readOutpostRuntimePolicy(dir, { PWRAGENT_OUTPOST_APPROVALS: "ask" })).toThrow(/outpost.agent_network.auto/);
     expect(readOutpostRuntimePolicy(dir, { PWRAGENT_OUTPOST_APPROVALS: "ask", PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO: "off" }))
       .toMatchObject({ approvals: "ask", agentNetworkByMode: { auto: false } });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("enforces the same policy for equivalent TOML table paths", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pwr160-quoted-toml-"));
+  try {
+    const file = path.join(dir, "config.toml");
+    const outpostKeys = ['"outpost"', "'outpost'", '"\\u006futpost"', "outpost"];
+    const networkKeys = ["agent_network", '"agent_network"', "'agent_network'", '"agent_\\U0000006Eetwork"'];
+    for (const outpost of outpostKeys) {
+      for (const network of networkKeys) {
+        writeFileSync(file, `[ ${outpost} ] # Host policy\nexecution_modes = ["default"]\n[${outpost} . ${network}]\ndefault = "on"\n`);
+        const policy = readOutpostRuntimePolicy(dir, {});
+        expect(projectOutpostHostPolicy(policy, () => policy.memberRole), `${outpost} . ${network}`)
+          .toMatchObject({ executionModes: ["default"], agentNetworkByMode: { default: true, auto: false } });
+      }
+    }
+    writeFileSync(file, '["outpost.agent_network"]\ndefault = "on"\n');
+    expect(readOutpostRuntimePolicy(dir, {}).agentNetworkByMode?.default).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

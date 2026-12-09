@@ -116,8 +116,23 @@ type SourceModel = {
 const KEY_LINE = /^(\s*)([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*/;
 const SECTION_HEADER = /^\s*\[\s*([^[\]]+?)\s*\]\s*(#.*)?$/;
 const ARRAY_OF_TABLES_HEADER = /^\s*\[\[\s*([^[\]]+?)\s*\]\]\s*(#.*)?$/;
+const BARE_KEY = /^[A-Za-z0-9_-]+$/;
 const INTEGER_LITERAL = /^-?\d+$/;
 const FLOAT_LITERAL = /^-?(?:\d+\.\d+(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)$/;
+
+function canonicalTableName(name: string, canonicalPaths: readonly string[]): string {
+  const keys: string[] = [];
+  for (const part of splitTopLevel(name, ".")) {
+    const keyText = part.trim();
+    const quoted = scanQuotedString(keyText, 0);
+    const key = quoted?.endIndex === keyText.length - 1 ? quoted.value : keyText;
+    // A dot inside a quoted key is part of that key, so it cannot match a dotted path.
+    if (!BARE_KEY.test(key)) return name;
+    keys.push(key);
+  }
+  const canonical = keys.join(".");
+  return canonicalPaths.includes(canonical) ? canonical : name;
+}
 
 /**
  * Parse a TOML source into a flat `tables[sectionName][key] = value` map.
@@ -128,6 +143,8 @@ const FLOAT_LITERAL = /^-?(?:\d+\.\d+(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)$/;
  * normalization layer treats missing keys as defaults, so an exotic value
  * in an unknown section can't kill a config read. Callers can require selected
  * value paths to parse, so malformed known settings never become defaults.
+ * Selected table paths can also opt in to canonical bare names for equivalent
+ * headers with quoted keys or whitespace around dots.
  *
  * Duplicate section headers: first occurrence wins. Subsequent occurrences
  * log a warning and their keys are ignored.
@@ -140,7 +157,11 @@ const FLOAT_LITERAL = /^-?(?:\d+\.\d+(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)$/;
 export function parseTomlTables(
   source: string,
   filePath: string,
-  options: { requiredValuePaths?: readonly string[]; retainUnsupportedValuePaths?: readonly string[] } = {},
+  options: {
+    requiredValuePaths?: readonly string[];
+    retainUnsupportedValuePaths?: readonly string[];
+    canonicalTablePaths?: readonly string[];
+  } = {},
 ): TomlTables {
   const lines = source.split(/\r?\n/);
   const tables: TomlTables = {};
@@ -161,7 +182,9 @@ export function parseTomlTables(
     const arrayHeader = ARRAY_OF_TABLES_HEADER.exec(line);
     const sectionMatch = arrayHeader ?? SECTION_HEADER.exec(line);
     if (sectionMatch) {
-      const name = sectionMatch[1].trim();
+      const header = sectionMatch[1].trim();
+      const name = !arrayHeader && options.canonicalTablePaths
+        ? canonicalTableName(header, options.canonicalTablePaths) : header;
       if (!name) {
         throw new Error(`Invalid TOML table on line ${i + 1} in ${filePath}`);
       }
@@ -1053,7 +1076,15 @@ function scanQuotedString(
       else if (escape === "n") value += "\n";
       else if (escape === "t") value += "\t";
       else if (escape === "r") value += "\r";
-      else return undefined;
+      else if (escape === "u" || escape === "U") {
+        const width = escape === "u" ? 4 : 8;
+        const digits = text.slice(i + 2, i + 2 + width);
+        if (digits.length !== width || !/^[0-9a-f]+$/i.test(digits)) return undefined;
+        const codePoint = Number.parseInt(digits, 16);
+        if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return undefined;
+        value += String.fromCodePoint(codePoint);
+        i += width;
+      } else return undefined;
       i += 2;
       continue;
     }

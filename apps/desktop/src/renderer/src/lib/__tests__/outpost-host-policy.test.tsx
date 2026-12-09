@@ -35,3 +35,16 @@ it("replaces online policy after a new owner session, even without an observed d
   await waitFor(() => expect(hook.result.current.policy).toEqual(after));
   expect(read).toHaveBeenCalledTimes(2);
 });
+
+it("displays newly reported owner facts after a gateway role change on the same connection", async () => {
+  const promoted = { ...before, federationRole: "full", effectiveRole: "full" } satisfies OutpostHostPolicyFacts;
+  const restricted = { ...promoted, effectiveRole: "contained" } satisfies OutpostHostPolicyFacts;
+  const read = vi.fn().mockResolvedValueOnce({ policy: promoted }).mockResolvedValueOnce({ policy: restricted });
+  const hook = renderHook(({ role }: { role: FederationPeerRole }) => useOutpostHostPolicy({
+    instanceId: "pwr_outpost", supported: true, connected: true, connectedAt: 100, role, viewerRole: "full", read,
+  }), { initialProps: { role: "full" } });
+  await waitFor(() => expect(hook.result.current.policy).toEqual(promoted));
+  hook.rerender({ role: "contained" });
+  await waitFor(() => expect(hook.result.current.policy).toEqual(restricted));
+  expect(read).toHaveBeenCalledTimes(2);
+});

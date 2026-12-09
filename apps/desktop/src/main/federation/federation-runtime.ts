@@ -6892,7 +6892,7 @@ export class DesktopFederationRuntime {
       }));
     }
     const previousPeers = new Map(this.remotePeerDirectory);
-    let policySessionChanged = false;
+    let policyReadInvalidated = false;
     this.connectedDefaultLabels = undefined;
     this.remotePeerDirectory.clear();
     for (const peer of peers) {
@@ -6907,9 +6907,10 @@ export class DesktopFederationRuntime {
         if (peer.status === "connected") {
           if (previous?.status !== "connected") {
             this.ptyService?.notifyPeerConnected(peer.id);
-          } else if (peer.lastConnectedAt !== undefined && peer.lastConnectedAt !== previous.lastConnectedAt
-            && peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)) {
-            policySessionChanged = true;
+          } else if (peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)
+            && (peer.permissionRole !== previous.permissionRole
+              || (peer.lastConnectedAt !== undefined && peer.lastConnectedAt !== previous.lastConnectedAt))) {
+            policyReadInvalidated = true;
           }
         } else if (previous?.status === "connected") {
           this.ptyService?.notifyPeerDisconnected(peer.id);
@@ -6942,7 +6943,7 @@ export class DesktopFederationRuntime {
     if (labelsChanged) {
       this.publishPeerLabelsChanged();
     }
-    if (policySessionChanged) this.publishHealthChanged();
+    if (policyReadInvalidated) this.publishHealthChanged();
     // A dual hub's clients reach the root gateway's view this way. Same
     // guard as the connect path: unit harnesses install directories
     // without app state.
