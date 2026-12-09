@@ -676,6 +676,7 @@ import type {
   DeleteDesktopPwrAgentProfileRequest,
   DeleteDesktopPwrAgentProfileResponse,
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -2635,6 +2636,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
       sidebarTextSize: DesktopTextSize;
       transcriptTextSize: DesktopTextSize;
       calmMotion: boolean;
+      fonts: DesktopAppearanceFonts;
     }) => void,
   ) => () => void;
   onSettingsRuntimeChanged?: (

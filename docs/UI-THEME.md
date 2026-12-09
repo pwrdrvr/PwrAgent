@@ -607,6 +607,37 @@ Use a restrained desktop typography system:
 
 The renderer bundles Geist Sans and Geist Mono from `@fontsource/geist-sans` and `@fontsource/geist-mono` (`styles/fonts.css`), the same packages PwrGit and PwrSnap ship. The package registers the sans as `Geist Sans`, not upstream's `Geist`, and a face loads only when a rule names it exactly, so each stack leads with the registered name. `styles/__tests__/bundled-fonts.test.ts` holds that lead. Every monospace rule reads `--font-mono`; do not hard-code a mono stack.
 
+### Operator fonts
+
+Settings → General → Fonts lets the operator pick an installed family and a
+weight for the interface, and a family, size and weight for the editor (the
+reply box and the compact composer). PwrAgent ships no extra fonts for this:
+the lists come from `queryLocalFonts()` (`lib/local-fonts.ts`), read once per
+window. The choices live in `[general.appearance]` as `interface_font`,
+`interface_font_weight`, `editor_font`, `editor_font_weight` and
+`editor_text_size`, and reach `<html>` on the first paint through the same
+bootstrap as the theme:
+
+- A family is set inline as a quoted CSS string, `--interface-font-family`
+  or `--editor-font-family`, with a `data-interface-font` /
+  `data-editor-font` marker. Only under the marker does `--font-sans` (or
+  `--font-editor`) lead with it, and the default stack follows it, so an
+  uninstalled family falls through to Geist Sans.
+- The interface font replaces `--font-sans` only. `--font-mono` never
+  takes it, so code, paths and the terminal keep their monospace.
+- A family reaches CSS only through `normalizeDesktopFontFamily`
+  (`@pwragent/shared`), which refuses quotes, backslashes, rule punctuation,
+  control characters and macOS's private `.` faces.
+- Bold lifts regular and medium interface text to 600. Name those two
+  weights as `var(--font-weight-regular)` and `var(--font-weight-medium)`,
+  never `400` or `500`: bold moves the tokens, so a literal is text the
+  setting cannot reach. `font-weight-tokens-contract.test.ts` fails on one.
+  Weights of 600 and up are hierarchy and stay literal, so titles still
+  stand out. Inside the editor, `--font-weight-regular` follows the editor
+  weight instead.
+- Read `--font-editor`, `--editor-text-size` and `--editor-font-weight` in
+  any new surface the operator writes into.
+
 To prove which font drew a node, use CDP `CSS.getPlatformFontsForNode`. `document.fonts.check()` answers true for a family no face in the set matches.
 
 Rules:

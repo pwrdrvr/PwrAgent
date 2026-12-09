@@ -358,6 +358,23 @@
      it the default for the rest, such as dialog actions, instead of the
      browser's 16px. Not user-adjustable. */
   --control-text-size: 12px;
+  /* The editor's type: the markdown editors a prompt is written in (the
+     reply composer, the Star Map's compact composer). Each is a user axis
+     (Settings → General → Fonts), set through `<html data-editor-*>` like
+     the text sizes above; see the FONTS section for the overrides. The
+     family follows the interface stack until the operator picks one, and
+     14px / regular is the composer as it was tuned. */
+  --font-editor: var(--font-sans);
+  --editor-text-size: 14px;
+  --editor-font-weight: 400;
+
+  /* The two body weights a rule names outright. They are tokens, not
+     numbers, because the interface weight (Settings → General → Fonts)
+     has to reach every rule that holds its own regular or medium text —
+     menu items, options, labels — not only text that inherits. Weights
+     above them (600 and up) are hierarchy and stay literal. */
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
   /* Theme picker swatches (GeneralSettings): each color theme's canvas,
      sidebar, accent, and primary text, readable while any other theme
      renders. The contract test holds each to its theme block. */
@@ -1892,7 +1909,7 @@
   overflow: hidden;
   max-width: 100%;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1926,7 +1943,7 @@
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -1997,6 +2014,67 @@
 
 :root[data-transcript-text="xl"] {
   --transcript-text-size: 16px;
+}
+
+/* Editor text-size notches — same contract again: "md" (14px) lives on the
+   bare :root. Headings and code inside the editor are sized in em, so they
+   keep their proportion to the text at every notch. */
+:root[data-editor-text="xs"] {
+  --editor-text-size: 12px;
+}
+
+:root[data-editor-text="sm"] {
+  --editor-text-size: 13px;
+}
+
+:root[data-editor-text="lg"] {
+  --editor-text-size: 15px;
+}
+
+:root[data-editor-text="xl"] {
+  --editor-text-size: 16px;
+}
+
+/* =============================================================}
+
+   FONTS — the operator's installed fonts
+
+   Settings → General → Fonts picks a family and a weight for the
+   interface and for the editor from the fonts installed on this machine.
+   PwrAgent ships none for it: the bundled Geist stays as the fallback
+   behind a picked family, for any glyph that family lacks.
+
+   A picked family arrives as a quoted CSS string in an inline custom
+   property on <html> (`--interface-font-family`, `--editor-font-family`),
+   with `data-interface-font` / `data-editor-font` marking that one is
+   set. The family name passes `normalizeDesktopFontFamily` first, which
+   refuses anything that could end the string. With no attribute the bare
+   :root stacks hold, so a profile that never picked a font renders exactly
+   as before. `--font-mono` is never touched: code, paths and the terminal
+   keep their cell metrics.
+
+   Bold lifts regular and medium interface text to 600: the inherited
+   weight, and every rule that names `--font-weight-regular` or
+   `--font-weight-medium`. Titles and labels at 650 and up keep their own
+   weight, so the hierarchy above body text survives, and `strong`
+   (bolder) still reads heavier than its line. The editor has its own
+   weight, so a regular rule inside it follows that instead. */
+:root[data-interface-font] {
+  --font-sans: var(--interface-font-family), "Geist Sans", "Geist", "SF Pro Text", "Inter", system-ui, sans-serif;
+}
+
+:root[data-interface-weight="bold"] {
+  --font-weight-regular: 600;
+  --font-weight-medium: 600;
+  font-weight: 600;
+}
+
+:root[data-editor-font] {
+  --font-editor: var(--editor-font-family), var(--font-sans);
+}
+
+:root[data-editor-weight="bold"] {
+  --editor-font-weight: 600;
 }
 
 /* Thin, themed scrollbars on every scroll container — sidebar,
@@ -2645,7 +2723,7 @@ textarea,
   background: transparent;
   color: var(--text-secondary);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: -0.005em;
   padding: 5px 9px;
   border-radius: 6px;
@@ -2907,7 +2985,7 @@ textarea,
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 15px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   outline: none;
 }
 
@@ -3112,7 +3190,7 @@ textarea,
 /* The row into Settings search reads as a way on, not one more result. */
 .jump-palette__row-title--quiet {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* The sidebar row's time column, in its type. It never shrinks, so the title
@@ -3125,7 +3203,7 @@ textarea,
   color: var(--text-muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: right;
   white-space: nowrap;
 }
@@ -3219,7 +3297,7 @@ textarea,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .jump-palette__foot > * {
@@ -3904,7 +3982,7 @@ textarea,
 .messaging-status-popover__summary {
   margin-top: 4px;
   color: var(--text-muted);
-  font: 500 11px/1.3 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 11px/1.3 var(--font-sans, sans-serif);
 }
 
 .messaging-status-popover__head-actions {
@@ -3979,7 +4057,7 @@ textarea,
 .messaging-status-popover__row-sub {
   margin-top: 2px;
   color: var(--text-muted);
-  font: 500 11px/1.35 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 11px/1.35 var(--font-sans, sans-serif);
   /* The subline can be an account URL (a Feishu tenant), which has no space
      to wrap at; without this it ran out of the popover. */
   overflow-wrap: anywhere;
@@ -3991,7 +4069,7 @@ textarea,
   gap: 2px;
   margin-top: 6px;
   color: var(--text-secondary);
-  font: 500 11px/1.35 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 11px/1.35 var(--font-sans, sans-serif);
   overflow-wrap: anywhere;
 }
 
@@ -4233,7 +4311,7 @@ textarea,
   gap: 6px;
   min-width: 0;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   color: var(--text-muted);
 }
 
@@ -4568,7 +4646,7 @@ textarea,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 
@@ -4748,7 +4826,7 @@ textarea,
 .log-window__line--context .log-window__line-text,
 .log-window__line--context .log-window__part {
   color: var(--text-muted);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .log-window__line--active-match {
@@ -5003,7 +5081,7 @@ textarea,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .log-window__selection-divider {
@@ -6273,7 +6351,7 @@ textarea,
   min-height: 16px;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.25;
 }
 
@@ -6524,7 +6602,7 @@ textarea,
   scrollbar-width: thin;
   padding: 2px 0 16px;
   border-right: 1px solid var(--border-subtle);
-  font: 500 calc(var(--sidebar-title-size) - 1px) / 1.25 var(--font-sans);
+  font: var(--font-weight-medium) calc(var(--sidebar-title-size) - 1px) / 1.25 var(--font-sans);
 }
 
 .project-index__list {
@@ -6830,7 +6908,7 @@ textarea,
   box-shadow:
     0 0 0 1px var(--surface-border-faint),
     0 18px 44px var(--shadow-tint-strong);
-  font: 500 calc(var(--sidebar-title-size) - 1px) / 1.25 var(--font-sans);
+  font: var(--font-weight-medium) calc(var(--sidebar-title-size) - 1px) / 1.25 var(--font-sans);
   pointer-events: none;
 }
 
@@ -8069,7 +8147,7 @@ a.button {
 .stack-display__title {
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
 }
 
@@ -9415,7 +9493,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -9639,7 +9717,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 9px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   /* Like the status indicator: hoverable through the header's pointer
      transparency. The row's card says "command running" in its header. */
@@ -9734,7 +9812,7 @@ button.stack-display__thread,
 .transcript-message__time {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-message__time {
@@ -9854,7 +9932,7 @@ button.stack-display__thread,
   background: var(--accent-soft);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -10281,7 +10359,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   -webkit-user-select: none;
   user-select: none;
@@ -10860,7 +10938,7 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -10945,7 +11023,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
 }
@@ -10963,7 +11041,7 @@ button.stack-display__thread,
   grid-column: 2;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* A merge is never one click. The question opens above the merge row, so
@@ -11224,7 +11302,7 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -11241,7 +11319,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-secondary);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -11603,7 +11681,7 @@ button.stack-display__thread,
   white-space: nowrap;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .sidebar-thread-card__settle-note--snoozed {
@@ -11638,7 +11716,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
   cursor: pointer;
@@ -11721,7 +11799,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
 }
@@ -11746,7 +11824,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   white-space: nowrap;
 }
 
@@ -11819,7 +11897,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -13401,7 +13479,7 @@ button.stack-display__thread,
 
 .directory-row__thread-divider-wake {
   color: currentColor;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -13704,7 +13782,7 @@ button.stack-display__thread,
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -13878,7 +13956,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 16px;
   text-align: left;
 }
@@ -13917,7 +13995,7 @@ button.stack-display__thread,
 .thread-context-menu__item-detail {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 14px;
 }
 
@@ -13955,7 +14033,7 @@ button.stack-display__thread,
   padding-left: 20px;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
@@ -13980,7 +14058,7 @@ button.stack-display__thread,
   padding-left: 20px;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   font-variant-numeric: tabular-nums;
 }
 
@@ -14052,7 +14130,7 @@ button.stack-display__thread,
   padding-left: 20px;
   color: var(--text-muted);
   font-size: 14px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .thread-context-menu button:hover:not(:disabled) .thread-context-menu__cascade-chevron,
@@ -14126,7 +14204,7 @@ button.stack-display__thread,
 .thread-context-menu .thread-context-menu__machine {
   min-height: 28px;
   gap: 8px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* A machine row that names the branch a new worktree there starts from. */
@@ -14146,7 +14224,7 @@ button.stack-display__thread,
    ellipsizes; the row's tooltip carries the whole name. Regular weight, so
    it never reads heavier than the machine name above it. */
 .thread-context-menu__machine-label .thread-context-menu__item-detail {
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -14332,7 +14410,7 @@ button.stack-display__thread,
   background: var(--bg-panel);
   color: var(--text-primary);
   font: inherit;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
   resize: vertical;
 }
@@ -14401,7 +14479,7 @@ button.stack-display__thread,
   padding: 0 4px 0 10px;
   overflow: hidden;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -14690,7 +14768,7 @@ button.stack-display__thread,
 .project-checkouts-dialog__suggested h3 span {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -15555,7 +15633,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 17px;
   white-space: nowrap;
 }
@@ -16248,7 +16326,7 @@ button.stack-display__thread,
   min-height: 24px;
   padding: 0 9px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -16312,7 +16390,7 @@ button.stack-display__thread,
   min-width: 0;
   overflow: hidden;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -16404,7 +16482,7 @@ button.stack-display__thread,
   min-height: 24px;
   padding: 0 9px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -17297,7 +17375,7 @@ button.stack-display__thread,
   gap: 6px;
   min-width: 0;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   color: var(--text-muted);
 }
 
@@ -17330,7 +17408,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-titlebar__crumb:hover,
@@ -17641,7 +17719,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-search__input::placeholder {
@@ -17739,7 +17817,7 @@ button.stack-display__thread,
 
 .settings-search-results__label {
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   overflow-wrap: anywhere;
 }
@@ -17877,7 +17955,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
 }
 
@@ -17976,7 +18054,7 @@ button.stack-display__thread,
   font-size: 12px;
   /* One face with its parent row's: heavier than the row it hangs from,
      a child reads as the more important of the two. */
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
 }
 
@@ -18185,7 +18263,7 @@ button.stack-display__thread,
   max-width: 70ch;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.5;
 }
 
@@ -18443,7 +18521,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   white-space: nowrap;
 }
@@ -18936,7 +19014,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
@@ -19122,7 +19200,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
 }
 
@@ -19298,7 +19376,7 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
 }
 
@@ -19416,7 +19494,7 @@ button.stack-display__thread,
   display: block;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -19449,7 +19527,7 @@ button.stack-display__thread,
   margin-top: 2px;
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -19782,7 +19860,7 @@ button.stack-display__thread,
   margin: 0;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -20097,7 +20175,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-update-channel__restart-version {
@@ -20286,13 +20364,13 @@ button.stack-display__thread,
 .settings-release-slot__version.is-empty {
   color: var(--text-muted);
   font-family: inherit;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-release-slot__sub {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.35;
 }
 
@@ -20356,7 +20434,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: inherit;
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   transition: color 120ms ease;
 }
@@ -20377,7 +20455,7 @@ button.stack-display__thread,
   margin: 6px 0 0;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -20572,7 +20650,7 @@ button.stack-display__thread,
   margin-top: 3px;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   letter-spacing: 0;
   line-height: 1.4;
 }
@@ -20754,7 +20832,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   line-height: 1.35;
   text-overflow: ellipsis;
@@ -20845,7 +20923,7 @@ button.stack-display__thread,
 .messaging-route-editor__surface small {
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.35;
 }
 
@@ -21115,7 +21193,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-select--chip:hover:not(:disabled) {
@@ -21232,7 +21310,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 13px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.35;
 }
 
@@ -21344,6 +21422,46 @@ button.stack-display__thread,
   display: block;
   width: 7px;
   height: 12px;
+}
+
+/* Settings → General → Fonts: the editor sample. The editor is not on
+   screen in Settings, so the sample reads the composer's own tokens and
+   draws exactly what the reply box would. It sits on the field grid, the
+   caption in the label column and the sample under the controls. */
+.font-preview {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  align-items: start;
+  gap: 6px 24px;
+  margin: 0;
+  padding: 14px 18px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.font-preview__caption {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.font-preview__sample {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  --font-weight-regular: var(--editor-font-weight);
+  font-family: var(--font-editor);
+  font-size: var(--editor-text-size);
+  font-weight: var(--editor-font-weight);
+  line-height: 1.6;
+}
+
+.font-preview__sample code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
 }
 
 .settings-input--invalid {
@@ -21697,7 +21815,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -21905,7 +22023,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   -webkit-app-region: no-drag;
 }
@@ -22041,7 +22159,7 @@ button.stack-display__thread,
   min-height: 18px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -22648,7 +22766,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.4;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -22825,7 +22943,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -22837,7 +22955,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -22879,7 +22997,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -23010,7 +23128,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -23126,7 +23244,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   text-overflow: ellipsis;
 }
 
@@ -23138,7 +23256,7 @@ button.stack-display__thread,
   color: var(--accent-bright);
   font-family: var(--font-sans);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 17px;
 }
 
@@ -23202,7 +23320,7 @@ button.stack-display__thread,
 
 .codex-provider-imports__skipped strong {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-pathrow__action {
@@ -23430,7 +23548,7 @@ button.stack-display__thread,
   flex: 0 0 auto;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
@@ -23443,7 +23561,7 @@ button.stack-display__thread,
   margin-left: auto;
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
 }
 
@@ -24139,7 +24257,7 @@ button.stack-display__thread,
 .settings-mcp-local__label small {
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.4;
 }
 
@@ -24535,7 +24653,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-secondary);
   font-size: 15px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
 }
 
@@ -24574,7 +24692,7 @@ button.stack-display__thread,
   margin: 0;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -25334,7 +25452,7 @@ button.stack-display__thread,
   min-height: 18px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-mcp-local__ref > span,
@@ -25377,7 +25495,7 @@ button.stack-display__thread,
   gap: 6px;
   color: var(--status-warning-text);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-mcp-local__flag--err {
@@ -25424,7 +25542,7 @@ button.stack-display__thread,
 .settings-mcp-disclosure__meta {
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .settings-mcp-oauth {
@@ -25539,7 +25657,7 @@ button.stack-display__thread,
   gap: 8px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-mcp-signin__actions {
@@ -26315,7 +26433,7 @@ button.stack-display__thread,
 
 .settings-keyboard__cap.is-muted {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* The × that removes one chord: quiet until its row is hovered or it has
@@ -26769,7 +26887,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .settings-archive-group .settings-card__chip {
@@ -27755,7 +27873,7 @@ button.stack-display__thread,
 .settings-comp-opt__sub {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -27789,7 +27907,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   word-break: break-word;
 }
@@ -27979,7 +28097,7 @@ button.stack-display__thread,
   align-items: center;
   gap: 4px;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -27998,7 +28116,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   line-height: 18px;
   text-transform: none;
@@ -28015,7 +28133,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
 }
 
@@ -28024,7 +28142,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-sans);
   font-size: 11.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 16px;
 }
 
@@ -28624,7 +28742,7 @@ button.stack-display__thread,
   display: block;
   overflow: hidden;
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-size: 11px;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -29707,7 +29825,7 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font-family: inherit;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
@@ -29944,7 +30062,7 @@ button.stack-display__thread,
 
 .star-map-project__count {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-size: 11px;
 }
 
@@ -31248,7 +31366,9 @@ button.stack-display__thread,
      give way, and the operator has the full thread view for a long draft. */
   max-height: 108px;
   border-radius: 6px;
-  font-size: 12px;
+  /* 12px at the default notch: the card keeps its 2px step below the full
+     composer at every editor text size. */
+  font-size: calc(var(--editor-text-size) - 2px);
   line-height: 1.5;
 }
 
@@ -31422,7 +31542,7 @@ button.stack-display__thread,
   background: var(--bg-input);
   color: var(--text-secondary);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -31683,7 +31803,7 @@ button.stack-display__thread,
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -32191,7 +32311,7 @@ button.stack-display__thread,
 .tailscale-setup__disclosure-meta {
   margin-left: auto;
   color: var(--text-muted);
-  font: 400 11px var(--font-mono);
+  font: var(--font-weight-regular) 11px var(--font-mono);
 }
 @media (prefers-reduced-motion: reduce) {
   .tailscale-setup__chevron {
@@ -32843,7 +32963,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .button--primary:hover:not([disabled]) .pwrsuite-tile__size {
@@ -33037,7 +33157,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -33214,7 +33334,7 @@ button.stack-display__thread,
   flex: 1 1 auto;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-header__eyebrow {
@@ -33729,7 +33849,7 @@ button.stack-display__thread,
   margin-left: auto;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .missing-worktree-card__path {
@@ -34712,7 +34832,7 @@ button.stack-display__thread,
 /* "· 3-step plan": what Show more opens on a start-thread card. */
 .thread-todo-card__more-detail {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-todo-card__more:focus-visible {
@@ -34791,7 +34911,7 @@ button.stack-display__thread,
   gap: 5px;
   padding: 0 9px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -34882,7 +35002,7 @@ button.stack-display__thread,
 .thread-todo-card__project--button.is-empty {
   border-style: dashed;
   border-color: var(--border-strong);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-todo-card__project--button:hover:not(:disabled),
@@ -34995,7 +35115,7 @@ button.stack-display__thread,
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
@@ -35299,7 +35419,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-primary);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 17px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -35561,7 +35681,7 @@ button.stack-display__thread,
   background: var(--bg-panel);
   color: var(--text-secondary);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 16px;
 }
 
@@ -35891,7 +36011,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -36085,7 +36205,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -36175,7 +36295,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 .stale-todos-tray__item-title {
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   color: var(--text-primary);
 }
 
@@ -37136,7 +37256,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 /* A thread delivery previews the message it sent: quoted text, not a title. */
 .transcript-monitor-result__toggle--quote {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-monitor-result__toggle--quote:hover {
@@ -37346,7 +37466,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   background: transparent;
   font: inherit;
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   /* The toggle is a <button>, whose UA default centers a summary long
      enough to wrap. Wrapped lines start at the text column instead. */
@@ -37641,14 +37761,14 @@ a.transcript-message__messaging-origin:focus-visible {
 
 .transcript-message--assistant > .transcript-message__header .transcript-message__role {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-transform: none;
   color: var(--text-muted);
 }
 
 .transcript-message--user > .transcript-message__header .transcript-message__role,
 .transcript-message--user-media-only:not(.transcript-message--user-media-only-injected) > .transcript-message__header .transcript-message__role {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-transform: none;
   color: var(--text-muted);
 }
@@ -38396,7 +38516,7 @@ ul.transcript-message__list > li::marker {
   padding-block: 7px;
   padding-inline: 12px;
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   list-style-position: inside;
   border-radius: 6px;
   user-select: none;
@@ -38646,7 +38766,7 @@ ul.transcript-message__list > li::marker {
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -39802,7 +39922,7 @@ ul.transcript-message__list > li::marker {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.5;
   tab-size: 2;
 }
@@ -41172,7 +41292,7 @@ ul.transcript-message__list > li::marker {
   display: block;
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* How much of the unfiltered cost went away, as one bar. */
@@ -41218,7 +41338,7 @@ ul.transcript-message__list > li::marker {
 
 .incident-explorer__savings-split-caption b {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .incident-explorer__savings-compare {
@@ -41475,7 +41595,7 @@ ul.transcript-message__list > li::marker {
    would read as a measurement this version failed to take. */
 .incident-explorer__savings-facts span[data-zero="true"] b {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .incident-explorer__savings-figures {
@@ -41517,7 +41637,7 @@ ul.transcript-message__list > li::marker {
   display: block;
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .incident-explorer__savings-note {
@@ -42493,7 +42613,7 @@ ul.transcript-message__list > li::marker {
 .incident-explorer__fact b {
   color: var(--text-muted);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -42633,7 +42753,7 @@ ul.transcript-message__list > li::marker {
   margin-bottom: 3px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .incident-explorer__empty {
@@ -43504,7 +43624,7 @@ ul.transcript-message__list > li::marker {
 }
 
 .mcp-inventory-panel__line-count {
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .mcp-inventory-panel__line-value {
@@ -43997,7 +44117,7 @@ ul.transcript-message__list > li::marker {
    of the commit. */
 .edit-commit-badge__ignored {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-transform: none;
   letter-spacing: 0;
 }
@@ -44405,7 +44525,7 @@ ul.transcript-message__list > li::marker {
 
 .agent-command-run__directory {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* The dot alone carries the warning hue. `--status-warning` is a fill
@@ -44827,7 +44947,7 @@ div.composer-error-row__toggle {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -45388,7 +45508,7 @@ div.composer-error-row__toggle {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   text-decoration: none;
 }
@@ -45722,7 +45842,7 @@ div.composer-error-row__toggle {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-list__agent-commands-link:hover {
@@ -45860,7 +45980,7 @@ div.composer-error-row__toggle {
   margin: 0;
   color: var(--status-warning-text);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.4;
 }
 
@@ -45931,7 +46051,7 @@ div.composer-error-row__toggle {
   cursor: pointer;
   font: inherit;
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.35;
   text-align: left;
 }
@@ -45963,7 +46083,7 @@ div.composer-error-row__toggle {
   min-width: 0;
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-request__facts dd {
@@ -46000,7 +46120,7 @@ div.composer-error-row__toggle {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -46259,7 +46379,7 @@ div.composer-error-row__toggle {
   max-width: 100%;
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.25;
   overflow-wrap: anywhere;
   opacity: 0.9;
@@ -46435,7 +46555,7 @@ div.composer-error-row__toggle {
 
 .transcript-mcp--risk .transcript-mcp__subtitle {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* One grid for every row, so labels share the longest label's width and a
@@ -46461,7 +46581,7 @@ div.composer-error-row__toggle {
   overflow-wrap: anywhere;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* No display name: the raw parameter key, verbatim. */
@@ -46536,7 +46656,7 @@ div.composer-error-row__toggle {
   min-width: 0;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-mcp__text-views {
@@ -47211,7 +47331,7 @@ div.composer-error-row__toggle {
 .transcript-activity__label {
   min-width: 0;
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
@@ -47219,7 +47339,7 @@ div.composer-error-row__toggle {
 
 .transcript-activity__verb {
   color: var(--text-muted);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .transcript-activity__path {
@@ -47234,7 +47354,7 @@ div.composer-error-row__toggle {
 
 .transcript-activity__path-name {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-activity__suffix {
@@ -47309,7 +47429,7 @@ div.composer-error-row__toggle {
   gap: 8px;
   color: var(--text-secondary);
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -47579,7 +47699,7 @@ div.composer-error-row__toggle {
 
 .transcript-command__file-path .transcript-path-elide__name {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-command__omitted {
@@ -48183,7 +48303,7 @@ div.composer-error-row__toggle {
   background: transparent;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   cursor: pointer;
   transition:
@@ -48702,7 +48822,7 @@ div.composer-error-row__toggle {
   box-shadow: 0 12px 28px var(--shadow-tint-soft);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
   pointer-events: none;
   text-align: left;
@@ -48796,7 +48916,7 @@ div.composer-error-row__toggle {
   box-shadow: 0 12px 28px var(--shadow-tint-soft);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
   pointer-events: none;
   text-align: left;
@@ -49570,7 +49690,7 @@ div.composer-error-row__toggle {
   margin: 0;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.4;
 }
 
@@ -49726,7 +49846,7 @@ div.composer-error-row__toggle {
   border-radius: 6px;
   background: var(--bg-panel-elevated);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .automation-preview__item.is-match {
@@ -49753,7 +49873,7 @@ div.composer-error-row__toggle {
   color: var(--text-muted);
   font-family: var(--font-mono, monospace);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -49765,7 +49885,7 @@ div.composer-error-row__toggle {
 .automation-preview__source {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -49776,7 +49896,7 @@ div.composer-error-row__toggle {
 .automation-preview__time {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   white-space: nowrap;
 }
 
@@ -50100,7 +50220,7 @@ div.composer-error-row__toggle {
   overflow: hidden;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -50148,7 +50268,7 @@ div.composer-error-row__toggle {
   background: var(--bg-panel-elevated);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -51309,7 +51429,7 @@ div.composer-error-row__toggle {
   overflow: hidden;
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -51329,7 +51449,7 @@ div.composer-error-row__toggle {
   color: var(--text-muted);
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-family-pricing__fold-label {
@@ -51518,7 +51638,7 @@ div.composer-error-row__toggle {
   overflow-wrap: anywhere;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .provider-status__host-switch {
@@ -51866,7 +51986,7 @@ div.composer-error-row__toggle {
   background: var(--bg-panel-elevated);
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   white-space: nowrap;
 }
@@ -52277,7 +52397,7 @@ div.composer-error-row__toggle {
 /* The PR number beside a group label reads as data, not a label. */
 .waiting-for-panel__eyebrow-aside {
   font-family: var(--font-mono);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -52441,7 +52561,7 @@ div.composer-error-row__toggle {
   margin: 0;
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .waiting-for-panel__error {
@@ -52489,7 +52609,7 @@ div.composer-error-row__toggle {
 .waiting-for-panel__hold-title {
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   overflow-wrap: anywhere;
 }
 
@@ -52842,7 +52962,7 @@ div.composer-error-row__toggle {
 /* The turn's percentage, after the money: it is why a saving can be gray. */
 .pricing-token-miser__verdict-percent {
   color: var(--text-muted);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   white-space: nowrap;
 }
 
@@ -52992,7 +53112,7 @@ button.pricing-token-miser__folded:focus-visible {
 
 .token-miser-summary-card__split-caption b {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* The rail's action is the section action, stretched: the card has a full
@@ -53382,7 +53502,7 @@ button.pricing-token-miser__folded:focus-visible {
 
 .usage-pace-card__foot b {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .context-panel__section-action:hover {
@@ -54663,7 +54783,7 @@ button.details-row {
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   cursor: pointer;
   opacity: 0;
@@ -54864,8 +54984,11 @@ button.details-row {
      The floor MUST NOT exceed that natural one-line height. The text
      inside the editor is top-aligned, so any surplus from a taller
      floor lands entirely below the caret line and reads as lopsided
-     padding (56px produced 12px above the text and ~19.6px below). */
-  min-height: 48px;
+     padding (56px produced 12px above the text and ~19.6px below).
+     So the floor follows the editor text size (Settings → General →
+     Fonts): one line, rounded down, plus the padding and border. 48px at
+     the 14px default. */
+  min-height: calc(round(down, var(--editor-text-size) * 1.6, 1px) + 26px);
   /* 280px is the design cap, but it is 44% of the pane at the app's own
      640px minimum window height — tall enough that a full draft could
      still push the send controls past the clipped bottom edge even with
@@ -54878,7 +55001,10 @@ button.details-row {
   border-radius: 8px;
   background: var(--bg-input);
   color: var(--text-primary);
-  font-size: 14px;
+  --font-weight-regular: var(--editor-font-weight);
+  font-family: var(--font-editor);
+  font-size: var(--editor-text-size);
+  font-weight: var(--editor-font-weight);
   line-height: 1.6;
 }
 
@@ -54902,9 +55028,9 @@ button.details-row {
   /* Tracks the wrapper's floor minus its 1px border on each side, so
      the editor fills the wrapper at the empty state without ever
      exceeding one line's natural height (22.4px + 24px padding
-     ≈ 46.4px) — surplus here would show up as extra space under the
-     text, never above it. */
-  min-height: 46px;
+     ≈ 46.4px at the 14px default) — surplus here would show up as extra
+     space under the text, never above it. */
+  min-height: calc(round(down, var(--editor-text-size) * 1.6, 1px) + 24px);
   padding: 12px;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -55171,10 +55297,25 @@ button.details-row {
    label is centered by `align-items`, so its own size does not.
 
    `.pr-chip.composer-pr-chip` doubles the qualifier to (0,3,0) so these beat
-   the shared mention rule on specificity rather than on source order. */
+   the shared mention rule on specificity rather than on source order.
+
+   The em height follows the editor text size (Settings → General → Fonts),
+   but the label and the draft bar do not, so the smaller notches would
+   shrink the pill out from under them: 1.45em is 17.4px at XS and 18.85px
+   at S, and 19px is the shortest pill that holds the 2px bar (see
+   `.pr-chip__draft-bar`). The floor fits inside the line box at every notch
+   (19.2px at XS), so it never pushes a line apart. */
 .composer-tiptap-input__editor .pr-chip.composer-pr-chip {
+  min-height: 19px;
   gap: 6px;
   padding: 0 8px;
+}
+
+/* The card composer's floor, for the same reason: its 1px bar needs 14px of
+   pill, and 1.35em of its XS text (10px) is 13.5px. 14px still fits its 15px
+   line box. */
+.compact-composer .composer-tiptap-input__editor .pr-chip.composer-pr-chip {
+  min-height: 14px;
 }
 
 /* Restates the strut's cancel against the `gap` above, which is the one this
@@ -55613,7 +55754,7 @@ button.details-row {
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   vertical-align: baseline;
 }
@@ -56484,7 +56625,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -56523,7 +56664,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -57958,7 +58099,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -58053,7 +58194,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -58142,7 +58283,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .launchpad-empty-hero__button--primary {
@@ -58220,7 +58361,7 @@ button.composer__subthread-source-parent:hover {
 .second-thread-worktree-cta__title {
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .second-thread-worktree-cta__detail {
@@ -58247,7 +58388,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -58331,7 +58472,7 @@ button.composer__subthread-source-parent:hover {
   border-right: 1px solid var(--border-subtle);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer-run__run > svg {
@@ -58564,7 +58705,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer-dropdown__button:hover,
@@ -58721,7 +58862,7 @@ button.composer__subthread-source-parent:hover {
   min-width: 0;
   margin-left: auto;
   overflow: hidden;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0.02em;
   text-overflow: ellipsis;
   text-transform: none;
@@ -58973,7 +59114,7 @@ button.composer__subthread-source-parent:hover {
   /* Shrinks beside the switch, so a long label wraps instead of pushing the
      switch past the row's edge. */
   min-width: 0;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* "· this thread" beside a menu item whose per-thread override is set, so an
@@ -58981,7 +59122,7 @@ button.composer__subthread-source-parent:hover {
 .composer-thread-options__note {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .composer-thread-options__note--dependency {
@@ -59269,7 +59410,7 @@ button.composer__subthread-source-parent:hover {
 .branch-picker--dialog .composer-dropdown__button {
   min-height: 34px;
   border-radius: 6px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .branch-picker--dialog .composer-dropdown__label {
@@ -59356,7 +59497,7 @@ button.composer__subthread-source-parent:hover {
 
 .branch-picker__eyebrow span {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -59582,7 +59723,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-primary);
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
   max-width: 240px;
 }
@@ -59676,7 +59817,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .project-picker__row-path,
@@ -59775,7 +59916,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* Diagonal strike across the folder glyph → "no directory". currentColor
@@ -60309,7 +60450,7 @@ button.composer__subthread-source-parent:hover {
   top: calc(100% + 4px);
   right: 0;
   width: auto;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .workspace-handoff-dialog__strategy-list {
@@ -60447,7 +60588,7 @@ button.composer__subthread-source-parent:hover {
   background: transparent;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
 }
@@ -61008,7 +61149,7 @@ button.composer__subthread-source-parent:hover {
 .thread-handoff-dialog__hint {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.4;
 }
 
@@ -61077,7 +61218,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-primary);
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .select-trigger.thread-handoff-dialog__select:focus-visible {
@@ -61102,7 +61243,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-secondary);
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
 }
@@ -61139,7 +61280,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -61159,7 +61300,7 @@ button.composer__subthread-source-parent:hover {
 .thread-handoff-dialog__instructions {
   resize: vertical;
   font-size: 13px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .thread-handoff-dialog__running {
@@ -61292,7 +61433,7 @@ button.composer__subthread-source-parent:hover {
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   white-space: nowrap;
 }
 
@@ -61526,7 +61667,7 @@ button.composer__subthread-source-parent:hover {
   overflow-wrap: anywhere;
   color: inherit;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.25;
 }
 
@@ -61670,7 +61811,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -62062,7 +62203,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-secondary);
   font: inherit;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   cursor: pointer;
 }
@@ -62185,7 +62326,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .model-settings__effort-default.is-on {
@@ -62323,7 +62464,7 @@ button.stepped-bar__tick:focus-visible {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .model-settings__speed-option svg {
@@ -62397,12 +62538,12 @@ button.stepped-bar__tick:focus-visible {
 
 .model-settings__reset-detail {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .model-settings__label-value--muted {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .model-settings__quick-summary {
@@ -62571,7 +62712,7 @@ button.stepped-bar__tick:focus-visible {
   padding: 0 7px 0 8px;
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
   white-space: nowrap;
 }
@@ -62733,7 +62874,7 @@ button.stepped-bar__tick:focus-visible {
   cursor: pointer;
   font: inherit;
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .access-picker__allow {
@@ -62939,7 +63080,7 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .composer__slash-tab-count {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 
@@ -63057,7 +63198,7 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .composer__hash-picker-label {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer__hash-picker-toggle {
@@ -63078,7 +63219,7 @@ button.stepped-bar__tick:focus-visible {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   cursor: pointer;
 }
@@ -63187,7 +63328,7 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete--directories .composer__autocomplete-title {
   overflow: hidden;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -63325,7 +63466,7 @@ button.stepped-bar__tick:focus-visible {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 0.9em;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -63363,7 +63504,7 @@ button.stepped-bar__tick:focus-visible {
   border-color: transparent;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-transform: none;
 }
 
@@ -63476,7 +63617,7 @@ button.stepped-bar__tick:focus-visible {
   margin-left: auto;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -63614,7 +63755,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__autocomplete-option--action .composer__autocomplete-title {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* Hovered, an action reads at full strength, like every other option's
@@ -63863,7 +64004,7 @@ button.stepped-bar__tick:focus-visible {
   margin: 0;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -63920,7 +64061,7 @@ select.composer__review-input {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   background: var(--bg-input);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .review-pr-picker__group-label {
@@ -63990,7 +64131,7 @@ select.composer__review-input {
   overflow: hidden;
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -64188,7 +64329,7 @@ select.composer__review-input {
 .composer__review-mode-text small {
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.35;
 }
 
@@ -64205,7 +64346,7 @@ select.composer__review-input {
 .composer__review-effort-label {
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer__review-effort-levels {
@@ -64226,7 +64367,7 @@ select.composer__review-input {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer__review-effort-levels button:last-child {
@@ -64253,7 +64394,7 @@ select.composer__review-input {
   margin: 0;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -64338,7 +64479,7 @@ select.composer__review-input {
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
@@ -64823,7 +64964,7 @@ select.composer__review-input {
   color: var(--accent-bright);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -65056,7 +65197,7 @@ select.composer__review-input {
   padding-left: 16px;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
@@ -65806,7 +65947,7 @@ select.composer__review-input {
   gap: 6px;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   white-space: nowrap;
 }
@@ -66093,13 +66234,13 @@ select.composer__review-input {
   max-width: 64ch;
   margin: 0;
   color: var(--text-secondary);
-  font: 400 14px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 14px/1.55 var(--font-sans, sans-serif);
 }
 .get-started__fine {
   max-width: 72ch;
   margin: 0;
   color: var(--text-muted);
-  font: 400 11.5px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 11.5px/1.45 var(--font-sans, sans-serif);
 }
 .get-started code {
   font-family: var(--font-mono);
@@ -66154,7 +66295,7 @@ select.composer__review-input {
 }
 .get-started__agent-detail {
   color: var(--text-secondary);
-  font: 400 12px/1.35 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.35 var(--font-sans, sans-serif);
   overflow-wrap: anywhere;
 }
 .get-started__row-actions {
@@ -66230,7 +66371,7 @@ select.composer__review-input {
 .get-started__agent-note {
   margin: 0;
   color: var(--text-secondary);
-  font: 400 12px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.45 var(--font-sans, sans-serif);
 }
 .get-started__agent-link {
   align-self: flex-start;
@@ -66321,13 +66462,13 @@ select.composer__review-input {
 .get-started__project-path {
   overflow: hidden;
   color: var(--text-muted);
-  font: 400 11.5px/1.35 var(--font-mono);
+  font: var(--font-weight-regular) 11.5px/1.35 var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .get-started__project-meta {
   color: var(--text-secondary);
-  font: 400 12px/1.3 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.3 var(--font-sans, sans-serif);
   text-align: right;
   white-space: nowrap;
 }
@@ -66335,12 +66476,12 @@ select.composer__review-input {
 .get-started__notice {
   margin: 0;
   color: var(--status-warning-text);
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
 }
 .get-started__error {
   margin: 0;
   color: var(--danger-text);
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
 }
 .get-started__choices {
   display: grid;
@@ -66372,7 +66513,7 @@ select.composer__review-input {
   font: 600 13px/1.3 var(--font-sans, sans-serif);
 }
 .get-started__choice-detail {
-  font: 400 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans, sans-serif);
 }
 .get-started__footer {
   display: flex;
@@ -66383,7 +66524,7 @@ select.composer__review-input {
 }
 .get-started__hint {
   color: var(--text-muted);
-  font: 500 12px/1.2 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.2 var(--font-sans, sans-serif);
 }
 .get-started__btn {
   display: inline-flex;
@@ -66464,7 +66605,7 @@ select.composer__review-input {
 .get-started__dismiss-prose {
   margin: 0;
   color: var(--text-secondary);
-  font: 400 13px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.55 var(--font-sans, sans-serif);
 }
 .get-started__dismiss-actions {
   display: flex;
@@ -66566,7 +66707,7 @@ select.composer__review-input {
   margin: 0;
 }
 .onboarding-wizard__dismiss-modal-prose {
-  font: 400 13px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   margin: 0;
 }
@@ -66711,7 +66852,7 @@ select.composer__review-input {
   text-align: center;
 }
 .onboarding-wizard__sub {
-  font: 400 14px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 14px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   margin: 0;
   max-width: 720px;
@@ -66732,7 +66873,7 @@ select.composer__review-input {
   background: var(--bg-panel);
 }
 .onboarding-wizard__hint {
-  font: 500 12px/1 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1 var(--font-sans, sans-serif);
   color: var(--text-muted);
 }
 
@@ -66841,7 +66982,7 @@ select.composer__review-input {
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   padding: 12px 14px;
-  font: 400 13px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__bootstrap-confirm-points li strong {
@@ -66857,7 +66998,7 @@ select.composer__review-input {
   margin-top: 6px;
 }
 .onboarding-wizard__bootstrap-confirm-hint {
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-muted);
   text-align: center;
   margin: 4px 0 0 0;
@@ -66938,7 +67079,7 @@ select.composer__review-input {
   margin-bottom: 4px;
 }
 .onboarding-wizard__welcome-row-sub {
-  font: 400 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 
@@ -67009,12 +67150,12 @@ select.composer__review-input {
   overflow: hidden;
 }
 .onboarding-wizard__choice-desc {
-  font: 400 13px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   margin: 0;
 }
 .onboarding-wizard__choice-hint {
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-muted);
   border-top: 1px dashed var(--border-subtle);
   padding-top: 10px;
@@ -67149,7 +67290,7 @@ select.composer__review-input {
 .density-picker__desc {
   margin: 0;
   color: var(--text-secondary);
-  font: 400 13px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.5 var(--font-sans, sans-serif);
 }
 
 .density-picker__hint {
@@ -67157,7 +67298,7 @@ select.composer__review-input {
   padding-top: 10px;
   border-top: 1px dashed var(--border-subtle);
   color: var(--text-muted);
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
 }
 
 /* Codex profile diagrams */
@@ -67252,7 +67393,7 @@ select.composer__review-input {
   color: var(--text-primary);
 }
 .onboarding-wizard__codex-meta {
-  font: 500 9px/1.2 var(--font-mono);
+  font: var(--font-weight-medium) 9px/1.2 var(--font-mono);
   color: var(--text-muted);
   margin-top: 2px;
 }
@@ -67267,7 +67408,7 @@ select.composer__review-input {
   font-size: 13px;
 }
 .onboarding-wizard__codex-link--dashed {
-  font: 500 11px/1 var(--font-mono);
+  font: var(--font-weight-medium) 11px/1 var(--font-mono);
   color: var(--text-muted);
   letter-spacing: 0.05em;
   opacity: 0.7;
@@ -67379,7 +67520,7 @@ select.composer__review-input {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   border-radius: 8px;
-  font: 400 13px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.55 var(--font-sans, sans-serif);
   color: var(--text-primary);
 }
 .onboarding-wizard__safety-multi-notice strong {
@@ -67406,7 +67547,7 @@ select.composer__review-input {
 .onboarding-wizard__safety-list li {
   position: relative;
   padding-left: 22px;
-  font: 400 14px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 14px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__safety-list li::before {
@@ -67506,14 +67647,14 @@ select.composer__review-input {
   transform: rotate(45deg);
 }
 .onboarding-wizard__safety-ack-text {
-  font: 500 13px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 13px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__safety-ack-text strong {
   color: var(--text-primary);
 }
 .onboarding-wizard__safety-fork-hint {
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-muted);
   width: 100%;
   text-align: center;
@@ -67601,11 +67742,11 @@ select.composer__review-input {
   padding: 3px 5px;
 }
 .onboarding-wizard__provider-notes {
-  font: 400 12px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.45 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__provider-meta {
-  font: 500 12px/1 var(--font-mono);
+  font: var(--font-weight-medium) 12px/1 var(--font-mono);
   color: var(--text-muted);
 }
 .onboarding-wizard__provider-risk {
@@ -67731,7 +67872,7 @@ select.composer__review-input {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 9px 12px;
-  font: 500 13px/1 var(--font-mono);
+  font: var(--font-weight-medium) 13px/1 var(--font-mono);
   color: var(--text-primary);
   width: 100%;
 }
@@ -67798,13 +67939,13 @@ select.composer__review-input {
   flex-shrink: 0;
 }
 .onboarding-wizard__profile-row-detail {
-  font: 400 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-muted);
   padding-left: 42px;
 }
 .onboarding-wizard__profile-row-detail--ok {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 .onboarding-wizard__profile-row-detail--error {
   color: var(--status-error);
@@ -67817,7 +67958,7 @@ select.composer__review-input {
   background: transparent;
   border: none;
   color: var(--text-muted);
-  font: 400 11px/1.2 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 11px/1.2 var(--font-sans, sans-serif);
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
@@ -67880,7 +68021,7 @@ select.composer__review-input {
   border-radius: 8px;
   background: var(--warning-surface, var(--bg-panel-elevated));
   color: var(--text-secondary);
-  font: 500 12px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.45 var(--font-sans, sans-serif);
 }
 .onboarding-wizard__advanced {
   background: var(--bg-panel-elevated);
@@ -67939,7 +68080,7 @@ select.composer__review-input {
   border-color: var(--border-strong);
 }
 .onboarding-wizard__field-sub {
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__field-error {
@@ -67957,7 +68098,7 @@ select.composer__review-input {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 9px 11px;
-  font: 500 12px/1.2 var(--font-mono);
+  font: var(--font-weight-medium) 12px/1.2 var(--font-mono);
   color: var(--text-primary);
   min-width: 0;
 }
@@ -67972,7 +68113,7 @@ select.composer__review-input {
   background: var(--bg-panel-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   display: flex;
   align-items: center;
@@ -68057,7 +68198,7 @@ select.composer__review-input {
   padding: 8px 14px;
 }
 .onboarding-wizard__segmented-meta {
-  font: 500 10px/1 var(--font-mono);
+  font: var(--font-weight-medium) 10px/1 var(--font-mono);
   color: var(--text-muted);
   text-transform: lowercase;
 }
@@ -68121,7 +68262,7 @@ select.composer__review-input {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   color: var(--text-primary);
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
 }
 .onboarding-wizard__pairing-warning strong {
   color: var(--text-primary);
@@ -68134,7 +68275,7 @@ select.composer__review-input {
 .onboarding-wizard__pairing-warning-list {
   margin: 0 0 4px 0;
   padding-left: 20px;
-  font: 400 12px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   display: flex;
   flex-direction: column;
@@ -68163,7 +68304,7 @@ select.composer__review-input {
 }
 .onboarding-wizard__pairing-approve-text {
   flex: 1;
-  font: 500 13px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 13px/1.4 var(--font-sans, sans-serif);
   color: var(--text-primary);
 }
 .onboarding-wizard__pairing-approve-text strong {
@@ -68298,7 +68439,7 @@ select.composer__review-input {
   margin: 0 0 4px;
 }
 .onboarding-wizard__prereq-sub {
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__prereq-status {
@@ -68325,7 +68466,7 @@ select.composer__review-input {
   gap: 8px;
 }
 .onboarding-wizard__prereq-detail code {
-  font: 500 12px/1.4 var(--font-mono);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-mono);
   color: var(--text-secondary);
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
@@ -68334,14 +68475,14 @@ select.composer__review-input {
   word-break: break-all;
 }
 .onboarding-wizard__prereq-paths summary {
-  font: 500 12px/1.3 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.3 var(--font-sans, sans-serif);
   color: var(--text-muted);
   cursor: pointer;
   list-style: revert;
 }
 .onboarding-wizard__prereq-paths p {
   margin: 8px 0 0;
-  font: 400 11px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 11px/1.5 var(--font-sans, sans-serif);
   color: var(--text-muted);
 }
 .onboarding-wizard__prereq-paths ul {
@@ -68357,7 +68498,7 @@ select.composer__review-input {
   justify-content: space-between;
   gap: 12px;
   align-items: center;
-  font: 500 11px/1.3 var(--font-mono);
+  font: var(--font-weight-medium) 11px/1.3 var(--font-mono);
 }
 .onboarding-wizard__prereq-paths-reason {
   color: var(--text-muted);
@@ -68368,7 +68509,7 @@ select.composer__review-input {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   padding: 10px 12px;
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__prereq-install ul {
@@ -68380,7 +68521,7 @@ select.composer__review-input {
   gap: 4px;
 }
 .onboarding-wizard__prereq-install code {
-  font: 500 11px/1.3 var(--font-mono);
+  font: var(--font-weight-medium) 11px/1.3 var(--font-mono);
   color: var(--text-primary);
   background: var(--bg-app);
   border: 1px solid var(--border-strong);
@@ -68395,7 +68536,7 @@ select.composer__review-input {
 /* Non-affiliation line under a surface that shows a vendor's name or mark. */
 .onboarding-wizard__trademark-note {
   margin: 0;
-  font: 400 11px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 11px/1.45 var(--font-sans, sans-serif);
   color: var(--text-muted);
 }
 .onboarding-wizard__choices + .onboarding-wizard__trademark-note {
@@ -68425,10 +68566,10 @@ select.composer__review-input {
 }
 .onboarding-wizard__prereq-error {
   color: var(--danger-text);
-  font: 500 11px/1.35 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 11px/1.35 var(--font-sans, sans-serif);
 }
 .onboarding-wizard__prereq-link {
-  font: 400 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-muted);
 }
 .onboarding-wizard__prereq-link code {
@@ -68470,12 +68611,12 @@ select.composer__review-input {
   margin-bottom: 4px;
 }
 .rbac-callout__body {
-  font: 400 12.5px/1.5 var(--font-sans);
+  font: var(--font-weight-regular) 12.5px/1.5 var(--font-sans);
   color: var(--text-secondary);
   text-wrap: pretty;
 }
 .rbac-callout__body code {
-  font: 500 11.5px/1 var(--font-mono);
+  font: var(--font-weight-medium) 11.5px/1 var(--font-mono);
   color: var(--accent-bright);
   background: color-mix(in srgb, var(--text-primary) 4%, transparent);
   padding: 1px 5px;
@@ -68495,7 +68636,7 @@ select.composer__review-input {
   margin-bottom: 3px;
 }
 .rbac-banner__body {
-  font: 400 12px/1.5 var(--font-sans);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans);
   color: var(--text-secondary);
 }
 
@@ -68547,7 +68688,7 @@ select.composer__review-input {
   display: inline-flex;
   align-items: center;
   gap: 12px;
-  font: 500 11px/1 var(--font-sans);
+  font: var(--font-weight-medium) 11px/1 var(--font-sans);
   color: var(--text-muted);
 }
 .rbac-legend__sw { display: inline-flex; align-items: center; gap: 5px; }
@@ -68642,7 +68783,7 @@ select.composer__review-input {
   flex: 1;
 }
 .rbac-col__count {
-  font: 500 10px/1 var(--font-mono);
+  font: var(--font-weight-medium) 10px/1 var(--font-mono);
   color: var(--text-muted);
   padding: 3px 7px;
   border-radius: 999px;
@@ -68761,7 +68902,7 @@ select.composer__review-input {
   overflow-wrap: break-word;
 }
 .rbac-node__sub {
-  font: 500 11px/1.3 var(--font-mono);
+  font: var(--font-weight-medium) 11px/1.3 var(--font-mono);
   color: var(--text-muted);
   margin-top: 2px;
   /* Wrap and clamp to three lines, with the full text on the element's
@@ -68886,7 +69027,7 @@ select.composer__review-input {
   text-transform: uppercase;
 }
 .rbac-reject__sub {
-  font: 500 11px/1.4 var(--font-sans);
+  font: var(--font-weight-medium) 11px/1.4 var(--font-sans);
   color: var(--text-secondary);
   margin-top: 2px;
 }
@@ -68918,7 +69059,7 @@ select.composer__review-input {
   margin-bottom: 6px;
 }
 .rbac-tip__lede {
-  font: 500 11px/1.4 var(--font-sans);
+  font: var(--font-weight-medium) 11px/1.4 var(--font-sans);
   color: var(--text-muted);
   margin-bottom: 8px;
 }
@@ -68928,12 +69069,12 @@ select.composer__review-input {
 }
 .rbac-tip__row {
   display: flex; align-items: center; gap: 8px;
-  font: 500 11.5px/1.2 var(--font-mono);
+  font: var(--font-weight-medium) 11.5px/1.2 var(--font-mono);
   color: var(--text-secondary);
 }
 .rbac-tip__row .rbac-tip__via {
   margin-left: auto;
-  font: 500 10px/1 var(--font-sans);
+  font: var(--font-weight-medium) 10px/1 var(--font-sans);
   color: var(--text-muted);
 }
 .rbac-tip__more {
@@ -68946,7 +69087,7 @@ select.composer__review-input {
 
 .rbac-empty {
   padding: 20px 12px;
-  font: 400 11.5px/1.5 var(--font-sans);
+  font: var(--font-weight-regular) 11.5px/1.5 var(--font-sans);
   color: var(--text-muted);
   text-align: center;
 }
@@ -68967,7 +69108,7 @@ select.composer__review-input {
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   color: var(--text-primary);
-  font: 400 12.5px/1.3 var(--font-sans);
+  font: var(--font-weight-regular) 12.5px/1.3 var(--font-sans);
 }
 .rbac-editor__perms {
   display: grid;
@@ -68976,7 +69117,7 @@ select.composer__review-input {
 }
 .rbac-perm-check {
   display: flex; align-items: center; gap: 7px;
-  font: 400 12px/1.4 var(--font-sans);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans);
   color: var(--text-secondary);
 }
 .rbac-perm-check.is-danger .rbac-perm-check__label { color: var(--danger-text); }
@@ -68986,7 +69127,7 @@ select.composer__review-input {
   border-radius: 8px;
   border: 1px solid var(--danger-border);
   background: var(--danger-soft);
-  font: 400 11.5px/1.5 var(--font-sans);
+  font: var(--font-weight-regular) 11.5px/1.5 var(--font-sans);
   color: var(--text-secondary);
 }
 .rbac-editor__ack code { font-size: 11px; color: var(--text-primary); }
@@ -69235,7 +69376,7 @@ select.composer__review-input {
 .federation-status-control__body .federation-connections { margin: 0; font-size: 12px; }
 .federation-status-control__menu-anchor { position: relative; }
 .federation-status-control__menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 2; display: flex; flex-direction: column; width: 260px; padding: 5px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-panel-elevated); box-shadow: var(--shadow-popover); }
-.federation-status-control__menu-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary); font: 500 12px/1.3 var(--font-sans, sans-serif); text-align: left; cursor: pointer; }
+.federation-status-control__menu-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary); font: var(--font-weight-medium) 12px/1.3 var(--font-sans, sans-serif); text-align: left; cursor: pointer; }
 .federation-status-control__menu-item:hover:not(:disabled), .federation-status-control__menu-item:focus-visible { background: var(--surface-overlay-hover); }
 /* The focused item is the one Enter takes; the ring keeps it apart from the hovered one. */
 .federation-status-control__menu-item:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
@@ -69267,7 +69408,7 @@ select.composer__review-input {
 .federation-sky__body:hover, .federation-sky__body:focus-visible { z-index: 1; border-color: var(--border-strong); background: var(--bg-panel-hover); color: var(--text-primary); box-shadow: 0 3px 8px var(--shadow-tint-faint); }
 .federation-sky__body--online:hover, .federation-sky__body--online:focus-visible { border-color: var(--accent); }
 .federation-sky__body:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-.federation-sky__body--more { padding: 0 8px; font-weight: 500; }
+.federation-sky__body--more { padding: 0 8px; font-weight: var(--font-weight-medium); }
 /* Only the host gives way: the profile is the one thing that tells two
    profiles on a machine apart, and the tag and dot are a few px. */
 .federation-sky__host { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -69291,13 +69432,13 @@ select.composer__review-input {
 .federation-traffic:disabled { cursor: default; }
 .federation-traffic__head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .federation-traffic__title { font-size: 12px; font-weight: 600; }
-.federation-traffic__nums { display: flex; gap: 10px; color: var(--text-secondary); font: 500 10.5px/1.2 var(--font-mono); font-variant-numeric: tabular-nums; }
+.federation-traffic__nums { display: flex; gap: 10px; color: var(--text-secondary); font: var(--font-weight-medium) 10.5px/1.2 var(--font-mono); font-variant-numeric: tabular-nums; }
 .federation-traffic__sent { color: var(--accent-bright); }
 .federation-traffic__bars { display: block; width: 100%; height: 44px; }
 .federation-traffic__axis { stroke: var(--border-strong); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .federation-traffic__up { fill: var(--accent); }
 .federation-traffic__down { fill: var(--text-muted); }
-.federation-traffic__axis-labels { display: flex; justify-content: space-between; color: var(--text-muted); font: 500 9.5px/1.2 var(--font-mono); }
+.federation-traffic__axis-labels { display: flex; justify-content: space-between; color: var(--text-muted); font: var(--font-weight-medium) 9.5px/1.2 var(--font-mono); }
 .federation-traffic:hover:not(:disabled) .federation-traffic__axis-labels > span:nth-child(2) { color: var(--accent-bright); }
 /* This report owns its scroll area; the shared Activity chrome stays outside it. */
 .federation-activity-content { display: block; overflow: auto; }
@@ -69313,7 +69454,7 @@ select.composer__review-input {
 .federation-activity__head > [role="status"] { flex-basis: 100%; font-size: 12px; }
 .federation-activity__peers { margin-bottom: 10px; }
 .federation-chip[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-soft); }
-.federation-chip--all { padding: 0 9px; font-weight: 500; }
+.federation-chip--all { padding: 0 9px; font-weight: var(--font-weight-medium); }
 .federation-activity__controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .federation-activity__controls .usage-segmented button { cursor: pointer; }
 .federation-activity__controls .usage-segmented button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
@@ -69333,7 +69474,7 @@ select.composer__review-input {
 .federation-activity__selection { fill: var(--text-secondary); opacity: 0.15; pointer-events: none; }
 .federation-activity__chart-detail { min-height: 20px; margin-top: 6px; font-size: 12px; color: var(--text-secondary); }
 .federation-activity__chart-detail [role="tooltip"] strong { margin-right: 12px; }
-.federation-activity__chart figcaption .federation-activity__muted { font-weight: 400; }
+.federation-activity__chart figcaption .federation-activity__muted { font-weight: var(--font-weight-regular); }
 .federation-activity__axis { stroke: var(--border-strong); }
 .federation-activity__minute { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 14px 0 0; }
 .federation-activity__minute > div { padding: 6px 10px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--bg-panel); }
@@ -69533,7 +69674,7 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
      like `__row-path` — get list typography wherever the panel is mounted. */
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* No fixed cap: `placePanel` measures what the viewport actually allows and
@@ -69607,7 +69748,7 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
 .messaging-surface-picker__context {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* A zero basis lays it out from what the name and ID leave over, so it is
@@ -69669,7 +69810,7 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
 .usage-workspace :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 .usage-workspace p { line-height: 1.5; }
 .usage-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-.usage-subtle { color: var(--text-muted); font-weight: 400; }
+.usage-subtle { color: var(--text-muted); font-weight: var(--font-weight-regular); }
 .usage-eyebrow { color: var(--text-muted); font-size: 10px; font-weight: 650; letter-spacing: 0.09em; text-transform: uppercase; }
 .usage-link { padding: 0; border: 0; background: transparent; color: var(--accent); font-size: 10px; }
 .usage-link:hover { text-decoration: underline; }
@@ -69839,7 +69980,7 @@ button.usage-overview__table-row:is(.is-dimmed, .is-excluded) :is(.usage-overvie
 .usage-band__accounts { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .usage-account { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .usage-account__name { align-self: flex-start; display: flex; gap: 8px; align-items: baseline; padding: 2px 6px; margin-left: -6px; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); font-size: 11px; font-weight: 600; }
-.usage-account__name span { color: var(--text-muted); font-weight: 400; text-transform: none; }
+.usage-account__name span { color: var(--text-muted); font-weight: var(--font-weight-regular); text-transform: none; }
 .usage-account__name:hover { background: var(--bg-panel-hover); }
 .usage-account.is-focused .usage-account__name { color: var(--text-primary); box-shadow: inset 2px 0 var(--accent); }
 .usage-account__limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 24px; }
@@ -70146,7 +70287,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   min-height: 26px;
   padding: 0 10px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* Text-weight action: sits inline beside a button or under a row without
@@ -70160,7 +70301,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .pr-activity__link:hover {
@@ -70300,7 +70441,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .pr-activity__filter b {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .pr-activity__filter-clear {
@@ -70597,7 +70738,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0.12em;
   text-transform: uppercase;
 }
@@ -70675,7 +70816,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   color: var(--text-secondary);
-  font: 500 11px var(--font-mono);
+  font: var(--font-weight-medium) 11px var(--font-mono);
 }
 .thread-terminal-panel__row[aria-selected="true"] .thread-terminal-panel__tile {
   border-color: var(--accent-border);
@@ -70862,7 +71003,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .terminal-menu__item.is-danger { color: var(--danger-text); }
 .terminal-menu__item kbd {
   color: var(--text-subtle);
-  font: 500 10.5px var(--font-mono);
+  font: var(--font-weight-medium) 10.5px var(--font-mono);
 }
 .terminal-menu__separator {
   height: 1px;
@@ -70996,7 +71137,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   background: var(--bg-panel-elevated);
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
@@ -71139,7 +71280,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .review-status__reason {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .review-status__state[data-status="dismissed"],
@@ -71207,7 +71348,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   gap: 5px;
   padding: 0 9px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -71670,7 +71811,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -71899,7 +72040,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   margin-right: auto;
   color: var(--accent-bright);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 17px;
 }
 
@@ -72042,7 +72183,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   padding: 0 11px;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -72077,7 +72218,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
   font: inherit;
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -72389,7 +72530,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-muted);
   font-family: inherit;
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .thread-maintenance__summary.is-failed {
@@ -72506,7 +72647,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .thread-maintenance__row-title.is-path {
   font-family: var(--font-mono);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   overflow-wrap: anywhere;
 }
 
@@ -72515,7 +72656,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-maintenance__row-meta {
@@ -72526,7 +72667,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 
 .thread-maintenance__lead-text {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-maintenance__lead-text.is-ok {
@@ -72563,7 +72704,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
   font: inherit;
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -73694,7 +73835,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   font: inherit;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .agent-memory-editor .agent-memory-editor__text {
@@ -73869,7 +74010,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-guardian-review__meta {
   color: var(--status-warning-text);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 
@@ -73922,7 +74063,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-guardian-review__approved {
   color: var(--success-text);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-guardian-review__error {
@@ -73968,7 +74109,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-muted);
   font: inherit;
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   text-align: start;
   cursor: pointer;
@@ -74003,7 +74144,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .transcript-reasoning__label {
   flex: none;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-reasoning__preview {
@@ -74013,7 +74154,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   white-space: nowrap;
   color: var(--text-subtle);
   font-size: calc(var(--transcript-text-size) - 1.5px);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* The live box and the expanded body share one inset panel. The live box
@@ -74141,7 +74282,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   background: var(--bg-panel);
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-image-generation__path {
@@ -74400,7 +74541,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .details-artifacts__list {

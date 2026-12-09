@@ -169,6 +169,7 @@ const RENDERER_DOM_TS_TESTS = [
   "apps/desktop/src/renderer/src/lib/__tests__/diagram-image.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/keyboard-accel.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/load-image-blob.test.ts",
+  "apps/desktop/src/renderer/src/lib/__tests__/local-fonts.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/mermaid-runtime.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/nerd-font-fallback.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/tildify-path.test.ts",

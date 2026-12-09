@@ -512,6 +512,131 @@ export type DesktopTextSize = (typeof DESKTOP_TEXT_SIZES)[number];
 export const DESKTOP_TEXT_SIZE_DEFAULT: DesktopTextSize = "md";
 
 /**
+ * The weight a font role's regular text draws at. "bold" lifts that text to
+ * 600; text that already carries a heavier weight (titles, labels) keeps it,
+ * so the hierarchy above body text survives. A list rather than a boolean so
+ * another weight can join without a config shape change.
+ */
+export const DESKTOP_FONT_WEIGHTS = ["regular", "bold"] as const;
+export type DesktopFontWeight = (typeof DESKTOP_FONT_WEIGHTS)[number];
+export const DESKTOP_FONT_WEIGHT_DEFAULT: DesktopFontWeight = "regular";
+
+/**
+ * The operator's font choices for the app's two type roles, from fonts
+ * installed on their machine. PwrAgent ships no font for this: a family is
+ * a name `queryLocalFonts()` lists, and an empty one keeps the bundled
+ * default.
+ *
+ * - Interface: menus, the sidebar, Settings and transcript prose, every
+ *   surface that reads `--font-sans`. Code, paths and the terminal keep
+ *   `--font-mono`. Sizes come from the per-surface text-size axes.
+ * - Editor: the markdown editors a prompt is written in. An empty family
+ *   follows the interface font.
+ *
+ * Persisted flat in `[general.appearance]` as `interface_font`,
+ * `interface_font_weight`, `editor_font`, `editor_font_weight` and
+ * `editor_text_size`; a default value is never written.
+ */
+export type DesktopAppearanceFonts = {
+  interfaceFamily: string;
+  interfaceWeight: DesktopFontWeight;
+  editorFamily: string;
+  editorWeight: DesktopFontWeight;
+  /** Same notches as the other text-size axes; "md" is the editor's 14px. */
+  editorTextSize: DesktopTextSize;
+};
+
+export const DESKTOP_APPEARANCE_FONTS_DEFAULT: Readonly<DesktopAppearanceFonts> = {
+  interfaceFamily: "",
+  interfaceWeight: DESKTOP_FONT_WEIGHT_DEFAULT,
+  editorFamily: "",
+  editorWeight: DESKTOP_FONT_WEIGHT_DEFAULT,
+  editorTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
+};
+
+/** Longer than any family name an OS ships; a longer value is not a font. */
+export const DESKTOP_FONT_FAMILY_MAX_LENGTH = 128;
+
+/** Characters that would let a family name end its CSS string or rule. */
+const DESKTOP_FONT_FAMILY_RESERVED = "\"'\\;{}<>";
+
+/**
+ * The family name, trimmed, when it is one CSS can quote as-is and Chromium
+ * can match; otherwise `""`, which keeps the bundled default.
+ *
+ * The family travels from a hand-editable TOML file into a CSS custom
+ * property and, before first paint, an inline script, so this is the one
+ * gate: no quote, backslash, rule punctuation or control character gets
+ * through, and the CSS string is then just the name in double quotes.
+ * macOS lists its private system faces with a leading dot (`.SF NS`);
+ * Chromium will not match those by name, so they are refused too.
+ */
+export function normalizeDesktopFontFamily(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const family = value.trim();
+  if (
+    family.length === 0
+    || family.length > DESKTOP_FONT_FAMILY_MAX_LENGTH
+    || family.startsWith(".")
+  ) {
+    return "";
+  }
+  for (const char of family) {
+    const code = char.codePointAt(0) ?? 0;
+    if (
+      code < 0x20
+      || (code >= 0x7f && code <= 0x9f)
+      || code === 0x2028
+      || code === 0x2029
+      || DESKTOP_FONT_FAMILY_RESERVED.includes(char)
+    ) {
+      return "";
+    }
+  }
+  return family;
+}
+
+/**
+ * Fill every font field from an untrusted value (a bridged bootstrap
+ * argument, an IPC payload), keeping only what each field accepts.
+ */
+export function normalizeDesktopAppearanceFonts(
+  value: unknown,
+): DesktopAppearanceFonts {
+  const raw = (
+    value && typeof value === "object" ? value : {}
+  ) as Partial<Record<keyof DesktopAppearanceFonts, unknown>>;
+  const weight = (candidate: unknown): DesktopFontWeight =>
+    typeof candidate === "string" && isDesktopFontWeight(candidate)
+      ? candidate
+      : DESKTOP_FONT_WEIGHT_DEFAULT;
+  return {
+    interfaceFamily: normalizeDesktopFontFamily(raw.interfaceFamily),
+    interfaceWeight: weight(raw.interfaceWeight),
+    editorFamily: normalizeDesktopFontFamily(raw.editorFamily),
+    editorWeight: weight(raw.editorWeight),
+    editorTextSize:
+      typeof raw.editorTextSize === "string"
+      && isDesktopTextSize(raw.editorTextSize)
+        ? raw.editorTextSize
+        : DESKTOP_TEXT_SIZE_DEFAULT,
+  };
+}
+
+export function sameDesktopAppearanceFonts(
+  left: DesktopAppearanceFonts,
+  right: DesktopAppearanceFonts,
+): boolean {
+  return (
+    left.interfaceFamily === right.interfaceFamily
+    && left.interfaceWeight === right.interfaceWeight
+    && left.editorFamily === right.editorFamily
+    && left.editorWeight === right.editorWeight
+    && left.editorTextSize === right.editorTextSize
+  );
+}
+
+/**
  * How the composer's context-window moon tracks usage. "wax" fills from a
  * new moon at 0% to a full moon at 100%. "lunar-cycle" runs one whole
  * lunar month across the window: full at 50%, then waning toward a new
@@ -1021,6 +1146,11 @@ export type DesktopAppearanceSnapshot = {
   /** `general.appearance.context_moon`. The settings service always fills
    *  it; a snapshot without it reads as `DESKTOP_CONTEXT_MOON_STYLE_DEFAULT`. */
   contextMoon?: DesktopSettingsValue<DesktopContextMoonStyle>;
+  /** Installed-font choices for the interface and the editor. The settings
+   *  service always fills it; a snapshot without it reads as
+   *  `DESKTOP_APPEARANCE_FONTS_DEFAULT`. The source is "config" when any
+   *  font key is set. */
+  fonts?: DesktopSettingsValue<DesktopAppearanceFonts>;
 };
 
 export type DesktopMarkdownRenderingPreferences = {
@@ -2141,6 +2271,9 @@ export type DesktopSettingsConfigPatch = {
       sidebarTextSize?: DesktopTextSize;
       transcriptTextSize?: DesktopTextSize;
       contextMoon?: DesktopContextMoonStyle;
+      /** Only the fields named are written, so one window's change cannot
+       *  revert a field another window changed since it read. */
+      fonts?: Partial<DesktopAppearanceFonts>;
     };
     markdown?: {
       incrementalRendering?: boolean;
@@ -2522,6 +2655,7 @@ export type DesktopConfigBootstrapSnapshot = {
     sidebarTextSize: DesktopTextSize;
     transcriptTextSize: DesktopTextSize;
     calmMotion: boolean;
+    fonts: DesktopAppearanceFonts;
   };
   onboarding: {
     completed: boolean;
@@ -3388,6 +3522,10 @@ export function isDesktopAppearanceDensity(
 
 export function isDesktopTextSize(value: string): value is DesktopTextSize {
   return DESKTOP_TEXT_SIZES.includes(value as DesktopTextSize);
+}
+
+export function isDesktopFontWeight(value: string): value is DesktopFontWeight {
+  return DESKTOP_FONT_WEIGHTS.includes(value as DesktopFontWeight);
 }
 
 export function isDesktopContextMoonStyle(

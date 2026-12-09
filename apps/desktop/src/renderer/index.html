@@ -97,6 +97,27 @@
           }
           applyTextSize(bridged.sidebarTextSize, "data-sidebar-text");
           applyTextSize(bridged.transcriptTextSize, "data-transcript-text");
+          // Fonts: an installed family the operator picked, set before the
+          // first layout so no line reflows when React arrives. The preload
+          // already passed each family through the shared gate, which
+          // refuses quotes and backslashes; the check here only keeps a
+          // malformed bridge from writing an unterminated CSS string.
+          var fonts = bridged.fonts || {};
+          function applyFontFamily(family, attribute, property) {
+            if (typeof family === "string" && family && !/["\\]/.test(family)) {
+              document.documentElement.style.setProperty(property, '"' + family + '"');
+              document.documentElement.setAttribute(attribute, "");
+            }
+          }
+          applyFontFamily(fonts.interfaceFamily, "data-interface-font", "--interface-font-family");
+          applyFontFamily(fonts.editorFamily, "data-editor-font", "--editor-font-family");
+          if (fonts.interfaceWeight === "bold") {
+            document.documentElement.setAttribute("data-interface-weight", "bold");
+          }
+          if (fonts.editorWeight === "bold") {
+            document.documentElement.setAttribute("data-editor-weight", "bold");
+          }
+          applyTextSize(fonts.editorTextSize, "data-editor-text");
           // Calm motion: looping status animations settle after two runs.
           // Full motion is the default, carried by the attribute's absence.
           if (bridged.calmMotion === true) {

@@ -438,7 +438,7 @@
   color: var(--accent);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0.13em;
   text-transform: uppercase;
   white-space: nowrap;

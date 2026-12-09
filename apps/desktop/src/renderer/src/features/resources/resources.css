@@ -61,7 +61,7 @@
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .resources-nav__count.is-zero {
@@ -283,7 +283,7 @@
 
 .resources-group__detail {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -384,7 +384,7 @@
 .resources-row__holder-title {
   overflow: hidden;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -462,7 +462,7 @@
   border-radius: 4px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -650,7 +650,7 @@
 .resources-section__aside {
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -952,13 +952,13 @@
   gap: 4px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .resources-field small {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .resources-field small.resources-field__problem {

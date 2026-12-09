@@ -135,6 +135,7 @@ import type {
   DesktopSettingsConfigPatch,
   DesktopAgentNotificationPolicy,
   DesktopSpendAlertPolicy,
+  DesktopAppearanceFonts,
   DesktopTextSize,
   DesktopToolOutputAlertPolicy,
   DesktopUpdateChannel,
@@ -161,6 +162,9 @@ import {
   isDesktopAppearanceTheme,
   isDesktopTextSize,
   isDesktopContextMoonStyle,
+  isDesktopFontWeight,
+  normalizeDesktopFontFamily,
+  DESKTOP_FONT_WEIGHT_DEFAULT,
   isDesktopCodexProfileModel,
   isDesktopFederationMode,
   isDesktopHotCpuProfileStartDelayMs,
@@ -271,6 +275,8 @@ export type DesktopSettingsConfig = {
       sidebarTextSize?: DesktopTextSize;
       transcriptTextSize?: DesktopTextSize;
       contextMoon?: DesktopContextMoonStyle;
+      /** Only the font keys present and valid in the file. */
+      fonts?: Partial<DesktopAppearanceFonts>;
     };
     markdown?: {
       incrementalRendering?: boolean;
@@ -1512,6 +1518,55 @@ export function desktopSettingsPatchToEdits(
         patch.general.appearance.transcriptTextSize,
       );
     }
+  }
+
+  const fontsPatch = patch.general?.appearance?.fonts;
+  if (fontsPatch) {
+    // Each key is written only when it differs from its default, so a
+    // profile that never picked a font carries no font keys. A family that
+    // fails the shared gate is written as the default (deleted), never
+    // stored as typed.
+    const writeFontKey = (
+      key: string,
+      value: string | undefined,
+      defaultValue: string,
+    ): void => {
+      if (value === undefined) return;
+      if (value === defaultValue) {
+        edits.push({ op: "delete", path: ["general", "appearance", key] });
+      } else {
+        set(["general", "appearance", key], value);
+      }
+    };
+    writeFontKey(
+      "interface_font",
+      fontsPatch.interfaceFamily === undefined
+        ? undefined
+        : normalizeDesktopFontFamily(fontsPatch.interfaceFamily),
+      "",
+    );
+    writeFontKey(
+      "interface_font_weight",
+      fontsPatch.interfaceWeight,
+      DESKTOP_FONT_WEIGHT_DEFAULT,
+    );
+    writeFontKey(
+      "editor_font",
+      fontsPatch.editorFamily === undefined
+        ? undefined
+        : normalizeDesktopFontFamily(fontsPatch.editorFamily),
+      "",
+    );
+    writeFontKey(
+      "editor_font_weight",
+      fontsPatch.editorWeight,
+      DESKTOP_FONT_WEIGHT_DEFAULT,
+    );
+    writeFontKey(
+      "editor_text_size",
+      fontsPatch.editorTextSize,
+      DESKTOP_TEXT_SIZE_DEFAULT,
+    );
   }
 
   if (patch.general?.appearance?.contextMoon !== undefined) {
@@ -2948,6 +3003,7 @@ function normalizeDesktopConfig(
           generalAppearance?.transcript_text_size,
         ),
         contextMoon: readContextMoonStyle(generalAppearance?.context_moon),
+        fonts: readAppearanceFonts(generalAppearance),
       },
       // The current key wins; a profile last saved by an older build still
       // holds its choice under [experimental].
@@ -4127,6 +4183,30 @@ function readTextSize(
   return typeof value === "string" && isDesktopTextSize(value)
     ? value
     : undefined;
+}
+
+/** Each font key on its own: one malformed key keeps its default and
+ *  leaves the others as written. */
+function readAppearanceFonts(
+  table: Record<string, TomlScalar> | undefined,
+): Partial<DesktopAppearanceFonts> | undefined {
+  if (!table) return undefined;
+  const fonts: Partial<DesktopAppearanceFonts> = {};
+  const interfaceFamily = normalizeDesktopFontFamily(table.interface_font);
+  if (interfaceFamily) fonts.interfaceFamily = interfaceFamily;
+  const editorFamily = normalizeDesktopFontFamily(table.editor_font);
+  if (editorFamily) fonts.editorFamily = editorFamily;
+  const interfaceWeight = table.interface_font_weight;
+  if (typeof interfaceWeight === "string" && isDesktopFontWeight(interfaceWeight)) {
+    fonts.interfaceWeight = interfaceWeight;
+  }
+  const editorWeight = table.editor_font_weight;
+  if (typeof editorWeight === "string" && isDesktopFontWeight(editorWeight)) {
+    fonts.editorWeight = editorWeight;
+  }
+  const editorTextSize = readTextSize(table.editor_text_size);
+  if (editorTextSize) fonts.editorTextSize = editorTextSize;
+  return Object.keys(fonts).length > 0 ? fonts : undefined;
 }
 
 function readContextMoonStyle(

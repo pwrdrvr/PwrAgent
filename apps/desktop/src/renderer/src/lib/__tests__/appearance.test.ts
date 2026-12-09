@@ -1,6 +1,8 @@
+import { DESKTOP_APPEARANCE_FONTS_DEFAULT } from "@pwragent/shared/contracts/settings";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   applyAppearanceAttributes,
+  applyFontAttributes,
   readBridgedAppearance,
   resolveColorTheme,
 } from "../appearance";
@@ -16,9 +18,15 @@ afterEach(() => {
     "data-sidebar-text",
     "data-transcript-text",
     "data-motion",
+    "data-interface-font",
+    "data-interface-weight",
+    "data-editor-font",
+    "data-editor-weight",
+    "data-editor-text",
   ]) {
     root.removeAttribute(attribute);
   }
+  root.removeAttribute("style");
   delete (window as BridgedWindow).__pwragentAppearance;
 });
 
@@ -104,6 +112,51 @@ describe("applyAppearanceAttributes motion", () => {
   });
 });
 
+describe("applyFontAttributes", () => {
+  it("names each chosen family as a quoted CSS string and marks it on <html>", () => {
+    const root = document.documentElement;
+
+    applyFontAttributes({
+      interfaceFamily: "Fira Sans",
+      interfaceWeight: "bold",
+      editorFamily: "JetBrains Mono",
+      editorWeight: "bold",
+      editorTextSize: "lg",
+    });
+    expect(root.style.getPropertyValue("--interface-font-family")).toBe('"Fira Sans"');
+    expect(root.style.getPropertyValue("--editor-font-family")).toBe('"JetBrains Mono"');
+    expect(root.hasAttribute("data-interface-font")).toBe(true);
+    expect(root.hasAttribute("data-editor-font")).toBe(true);
+    expect(root.dataset.interfaceWeight).toBe("bold");
+    expect(root.dataset.editorWeight).toBe("bold");
+    expect(root.dataset.editorText).toBe("lg");
+
+    // The defaults are bare :root: every marker and property comes off.
+    applyFontAttributes(DESKTOP_APPEARANCE_FONTS_DEFAULT);
+    expect(root.style.getPropertyValue("--interface-font-family")).toBe("");
+    expect(root.style.getPropertyValue("--editor-font-family")).toBe("");
+    for (const attribute of [
+      "data-interface-font",
+      "data-interface-weight",
+      "data-editor-font",
+      "data-editor-weight",
+      "data-editor-text",
+    ]) {
+      expect(root.hasAttribute(attribute), attribute).toBe(false);
+    }
+  });
+
+  it("draws the default for a family CSS cannot quote safely", () => {
+    const root = document.documentElement;
+    applyFontAttributes({
+      ...DESKTOP_APPEARANCE_FONTS_DEFAULT,
+      interfaceFamily: 'Evil"; } body { display: none',
+    });
+    expect(root.style.getPropertyValue("--interface-font-family")).toBe("");
+    expect(root.hasAttribute("data-interface-font")).toBe(false);
+  });
+});
+
 describe("readBridgedAppearance", () => {
   it("reads bridged themes and falls back to Tangerine on anything else", () => {
     (window as BridgedWindow).__pwragentAppearance = {
@@ -124,6 +177,28 @@ describe("readBridgedAppearance", () => {
       darkTheme: "tangerine-dark",
       lightTheme: "tangerine-light",
     });
+  });
+
+  it("reads the bridged fonts through the shared gate", () => {
+    (window as BridgedWindow).__pwragentAppearance = {
+      fonts: {
+        interfaceFamily: "Inter",
+        interfaceWeight: "heavy",
+        editorFamily: ".SF NS",
+        editorWeight: "bold",
+        editorTextSize: "xl",
+      },
+    };
+    expect(readBridgedAppearance().fonts).toEqual({
+      interfaceFamily: "Inter",
+      interfaceWeight: "regular",
+      editorFamily: "",
+      editorWeight: "bold",
+      editorTextSize: "xl",
+    });
+
+    delete (window as BridgedWindow).__pwragentAppearance;
+    expect(readBridgedAppearance().fonts).toEqual(DESKTOP_APPEARANCE_FONTS_DEFAULT);
   });
 
   it("reads calm motion only from a literal true", () => {

@@ -49,10 +49,14 @@ const registered = imports.map((spec) => {
 
 const FONT_TOKENS = ["--font-sans", "--font-mono"] as const;
 
-/** EVERY stack a token is declared with, first family first, not just the
- *  dark `:root` one. A theme block that redeclares a token with a wrong lead
- *  is this same bug in a theme a single-block check would never see. */
-function stacks(token: string): string[][] {
+/** The operator's installed font (Settings → General → Fonts) may lead the
+ *  sans stack. It is their pick, not a bundled family, so the lead check
+ *  reads the stack after it: the bundle still comes first among PwrAgent's
+ *  own families, and supplies any glyph the pick lacks. */
+const OPERATOR_LEAD = "var(--interface-font-family)";
+
+/** Every declaration of a token, split into families, operator lead kept. */
+function declarations(token: string): string[][] {
   const declared = [
     ...appCss.matchAll(new RegExp(`${token}\\s*:\\s*([^;]+);`, "g")),
   ];
@@ -60,6 +64,15 @@ function stacks(token: string): string[][] {
     throw new Error(`${token} is not declared in app.css`);
   }
   return declared.map((m) => m[1]!.split(",").map(unquote));
+}
+
+/** EVERY stack a token is declared with, first family first, not just the
+ *  dark `:root` one. A theme block that redeclares a token with a wrong lead
+ *  is this same bug in a theme a single-block check would never see. */
+function stacks(token: string): string[][] {
+  return declarations(token).map((families) =>
+    families[0] === OPERATOR_LEAD ? families.slice(1) : families,
+  );
 }
 
 const STACKS = new Map(FONT_TOKENS.map((token) => [token, stacks(token)]));
@@ -97,6 +110,24 @@ describe("bundled fonts", () => {
       `no font token leads with "${family}" in every block that declares it; `
         + `stacks are ${JSON.stringify(Object.fromEntries(STACKS))}`,
     ).toHaveLength(1);
+  });
+
+  it("puts the operator's interface font ahead of the whole default sans stack", () => {
+    // The override restates the stack after the pick. If the two drifted, a
+    // picked font would also change which fallbacks draw its missing glyphs.
+    const declared = declarations("--font-sans");
+    const picked = declared.filter((families) => families[0] === OPERATOR_LEAD);
+    const defaults = declared.filter((families) => families[0] !== OPERATOR_LEAD);
+    expect(picked).toHaveLength(1);
+    expect(defaults.length).toBeGreaterThan(0);
+    for (const stack of defaults) {
+      expect(picked[0]!.slice(1)).toEqual(stack);
+    }
+    // The mono stack never takes the operator's font: code, paths and the
+    // terminal keep their cell metrics.
+    for (const stack of declarations("--font-mono")) {
+      expect(stack[0]).not.toBe(OPERATOR_LEAD);
+    }
   });
 
   it("routes every monospace rule through --font-mono", () => {

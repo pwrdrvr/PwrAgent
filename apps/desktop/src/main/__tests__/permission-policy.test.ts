@@ -1,4 +1,5 @@
 import { pathToFileURL } from "node:url";
+import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RendererEntry } from "../shell/renderer-entry-url";
 
@@ -211,6 +212,53 @@ describe("permission request handler", () => {
   it("follows the dev server origin in development", () => {
     expect(request("clipboard-sanitized-write", { isMainFrame: true, requestingUrl: "http://localhost:5173/" }, DEV_ENTRY)).toBe(true);
     expect(request("clipboard-sanitized-write", APP_MAIN_FRAME, DEV_ENTRY)).toBe(false);
+  });
+});
+
+/*
+ * The rule behind Settings → Fonts: the app's own top-level renderer
+ * document may list installed fonts with `queryLocalFonts()`, and nothing
+ * else may. Electron asks the check handler first, and Chromium rejects the
+ * call outright when the check says no, so the check and the request must
+ * agree. Before `local-fonts` was granted, the policy denied it to every
+ * frame, and a font lookup quietly found nothing in the shipped app.
+ */
+describe("local font access", () => {
+  const entries: RendererEntry[] = [ENTRY, DEV_ENTRY];
+  const appUrlFor = (entry: RendererEntry, hash: string) =>
+    entry.kind === "file"
+      ? `${pathToFileURL(entry.value).href}${hash}`
+      : `${entry.value}/${hash}`;
+  const frameArb = fc.record({
+    entryIndex: fc.integer({ min: 0, max: entries.length - 1 }),
+    isMainFrame: fc.boolean(),
+    document: fc.oneof(
+      fc.constantFrom("#settings", "#star-map", "", "#logs").map((hash) => ({ kind: "app" as const, hash })),
+      fc.constantFrom(
+        "about:srcdoc",
+        "about:blank",
+        "null",
+        "data:text/html,x",
+        "https://example.com/",
+        "file:///tmp/preview.html",
+        "http://localhost:5174/",
+      ).map((url) => ({ kind: "foreign" as const, url })),
+    ),
+  });
+
+  it("is granted to exactly the app's own main-frame document, by check and request alike", () => {
+    fc.assert(
+      fc.property(frameArb, ({ entryIndex, isMainFrame, document }) => {
+        const entry = entries[entryIndex]!;
+        const requestingUrl = document.kind === "app"
+          ? appUrlFor(entry, document.hash)
+          : document.url;
+        const expected = isMainFrame && document.kind === "app";
+        expect(check("local-fonts", { isMainFrame, requestingUrl }, { entry })).toBe(expected);
+        expect(request("local-fonts", { isMainFrame, requestingUrl }, entry)).toBe(expected);
+      }),
+      { numRuns: 300 },
+    );
   });
 });
 

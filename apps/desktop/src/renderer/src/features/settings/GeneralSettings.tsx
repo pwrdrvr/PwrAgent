@@ -19,7 +19,6 @@ import type {
   AppearanceController,
   DarkThemePreference,
   LightThemePreference,
-  TextSizePreference,
   ThemePreference,
 } from "../../lib/useAppearance";
 import {
@@ -33,6 +32,7 @@ import {
 } from "./SettingsLayout";
 import { DensityPicker } from "./DensityPicker";
 import { AlertNumberField } from "./PricingSettings";
+import { FontSettings, TextSizeField } from "./FontSettings";
 import { sourceBadge } from "./settings-fields";
 
 const CONTEXT_MOON_OPTIONS: Array<{
@@ -174,47 +174,6 @@ function themeFieldSub(
 }
 
 const THEME_PICKER_CLASS = "settings-select settings-select--chip";
-
-/* One notch scale serves both text-size axes (sidebar titles,
-   transcript body). */
-const TEXT_SIZE_OPTIONS: Array<{
-  label: string;
-  value: TextSizePreference;
-}> = [
-  { label: "XS", value: "xs" },
-  { label: "S", value: "sm" },
-  { label: "M", value: "md" },
-  { label: "L", value: "lg" },
-  { label: "XL", value: "xl" },
-];
-
-/* One field per text-size axis — a shared control so a radiogroup fix
-   (keyboard handling, aria, styling) lands once for every axis. */
-function TextSizeField(props: {
-  label: string;
-  sub: string;
-  value: TextSizePreference;
-  onChange: (value: TextSizePreference) => void;
-}) {
-  return (
-    <SettingsField
-      layout="trailing"
-      label={props.label}
-      sub={props.sub}
-      control={
-        // No pending tracker: the appearance controller applies the axis
-        // optimistically, so the sidebar or transcript resizes on the click
-        // and the persist is fire-and-forget behind it.
-        <SegmentedControl
-          label={props.label}
-          options={TEXT_SIZE_OPTIONS}
-          value={props.value}
-          onChange={props.onChange}
-        />
-      }
-    />
-  );
-}
 
 const PASTED_IMAGE_PATCH_OPTIONS: Array<{
   description: string;
@@ -522,6 +481,10 @@ export function GeneralSettings(props: {
             />
           </div>
         </SettingsSection>
+      ) : null}
+
+      {props.appearanceController ? (
+        <FontSettings appearanceController={props.appearanceController} />
       ) : null}
 
       <SettingsSection

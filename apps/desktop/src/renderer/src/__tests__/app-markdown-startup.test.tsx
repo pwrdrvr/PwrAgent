@@ -1,5 +1,8 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { DESKTOP_LOGS_VIEWER_DEFAULTS } from "@pwragent/shared/contracts/settings";
+import {
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
+  DESKTOP_LOGS_VIEWER_DEFAULTS,
+} from "@pwragent/shared/contracts/settings";
 import type {
   DesktopMarkdownRenderingPreferences,
   DesktopSettingsSnapshot,
@@ -50,6 +53,7 @@ async function startApp(markdown?: DesktopMarkdownRenderingPreferences) {
           sidebarTextSize: "md",
           transcriptTextSize: "md",
           calmMotion: false,
+          fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
         },
         onboarding: { completed: true, completedSource: "migrated" },
         logs: DESKTOP_LOGS_VIEWER_DEFAULTS,

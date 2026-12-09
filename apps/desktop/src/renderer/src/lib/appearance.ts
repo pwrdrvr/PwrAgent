@@ -21,6 +21,7 @@
 
 import type {
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopColorTheme,
   DesktopDarkTheme,
   DesktopLightTheme,
@@ -29,6 +30,7 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import {
   DESKTOP_APPEARANCE_DENSITY_DEFAULT,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_DARK_THEME_DEFAULT,
   DESKTOP_LIGHT_THEME_DEFAULT,
   DESKTOP_APPEARANCE_THEME_DEFAULT,
@@ -37,6 +39,8 @@ import {
   isDesktopDarkTheme,
   isDesktopLightTheme,
   isDesktopTextSize,
+  normalizeDesktopAppearanceFonts,
+  normalizeDesktopFontFamily,
 } from "@pwragent/shared/contracts/settings";
 
 export type ThemePreference = DesktopAppearanceTheme;
@@ -44,6 +48,7 @@ export type DarkThemePreference = DesktopDarkTheme;
 export type LightThemePreference = DesktopLightTheme;
 export type DensityPreference = DesktopAppearanceDensity;
 export type TextSizePreference = DesktopTextSize;
+export type FontsPreference = DesktopAppearanceFonts;
 export type ResolvedTheme = "dark" | "light";
 
 export type AppearancePreference = {
@@ -55,6 +60,8 @@ export type AppearancePreference = {
   transcriptTextSize: TextSizePreference;
   /** Looping status animations settle after two runs. */
   calmMotion: boolean;
+  /** Installed fonts for the interface and the editor. */
+  fonts: FontsPreference;
 };
 
 export const DEFAULT_APPEARANCE: AppearancePreference = {
@@ -65,6 +72,7 @@ export const DEFAULT_APPEARANCE: AppearancePreference = {
   sidebarTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
   transcriptTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
   calmMotion: false,
+  fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
 };
 
 /** Resolve `"system"` to either `"dark"` or `"light"` by querying the
@@ -150,6 +158,82 @@ export function applyAppearanceAttributes(
   }
 }
 
+/**
+ * The CSS string for an installed family: the name in double quotes, or
+ * `""` when it is empty or fails the shared gate. The gate refuses quotes,
+ * backslashes and control characters, so no escaping is needed.
+ */
+export function cssFontFamilyString(family: string): string {
+  const normalized = normalizeDesktopFontFamily(family);
+  return normalized ? `"${normalized}"` : "";
+}
+
+function applyFontFamily(
+  root: HTMLElement,
+  family: string,
+  attribute: string,
+  property: string,
+): void {
+  const css = cssFontFamilyString(family);
+  if (css) {
+    root.style.setProperty(property, css);
+    root.setAttribute(attribute, "");
+  } else {
+    root.style.removeProperty(property);
+    root.removeAttribute(attribute);
+  }
+}
+
+function applyOptionalAttribute(
+  root: HTMLElement,
+  attribute: string,
+  value: string | undefined,
+): void {
+  if (value === undefined) {
+    root.removeAttribute(attribute);
+  } else {
+    root.setAttribute(attribute, value);
+  }
+}
+
+/** Apply the font choices to `<html>`, the same way the pre-paint bootstrap
+ *  in index.html does: a picked family is an inline custom property plus a
+ *  marker attribute, and each default is the attribute's absence. The FONTS
+ *  section of app.css reads them. */
+export function applyFontAttributes(fonts: FontsPreference): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  applyFontFamily(
+    root,
+    fonts.interfaceFamily,
+    "data-interface-font",
+    "--interface-font-family",
+  );
+  applyFontFamily(
+    root,
+    fonts.editorFamily,
+    "data-editor-font",
+    "--editor-font-family",
+  );
+  applyOptionalAttribute(
+    root,
+    "data-interface-weight",
+    fonts.interfaceWeight === "bold" ? "bold" : undefined,
+  );
+  applyOptionalAttribute(
+    root,
+    "data-editor-weight",
+    fonts.editorWeight === "bold" ? "bold" : undefined,
+  );
+  applyOptionalAttribute(
+    root,
+    "data-editor-text",
+    fonts.editorTextSize === DESKTOP_TEXT_SIZE_DEFAULT
+      ? undefined
+      : fonts.editorTextSize,
+  );
+}
+
 /** Whether `applyAppearanceAttributes` (or the pre-paint bootstrap) has
  *  turned Calm motion on for this window. */
 export function isCalmMotion(): boolean {
@@ -176,6 +260,7 @@ export function readBridgedAppearance(): AppearancePreference {
     sidebarTextSize: normalizeTextSize(bridged?.sidebarTextSize),
     transcriptTextSize: normalizeTextSize(bridged?.transcriptTextSize),
     calmMotion: bridged?.calmMotion === true,
+    fonts: normalizeDesktopAppearanceFonts(bridged?.fonts),
   };
 }
 

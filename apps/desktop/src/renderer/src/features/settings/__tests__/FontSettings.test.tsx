@@ -1,0 +1,131 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { DESKTOP_APPEARANCE_FONTS_DEFAULT } from "@pwragent/shared/contracts/settings";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AppearanceController } from "../../../lib/useAppearance";
+import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
+
+afterEach(() => {
+  cleanup();
+  Reflect.deleteProperty(window, "queryLocalFonts");
+  vi.resetModules();
+});
+
+function controller(
+  fonts: Partial<AppearanceController["appearance"]["fonts"]> = {},
+): AppearanceController {
+  return {
+    appearance: {
+      theme: "dark",
+      darkTheme: "tangerine-dark",
+      lightTheme: "tangerine-light",
+      density: "mission-control",
+      sidebarTextSize: "md",
+      transcriptTextSize: "md",
+      calmMotion: false,
+      fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT, ...fonts },
+      resolvedTheme: "dark",
+    },
+    setTheme: vi.fn(),
+    setDarkTheme: vi.fn(),
+    setLightTheme: vi.fn(),
+    setDensity: vi.fn(),
+    setSidebarTextSize: vi.fn(),
+    setTranscriptTextSize: vi.fn(),
+    setCalmMotion: vi.fn(),
+    setFonts: vi.fn(),
+    setAppearance: vi.fn(),
+  };
+}
+
+function installFonts(families: string[]) {
+  Object.defineProperty(window, "queryLocalFonts", {
+    configurable: true,
+    value: vi.fn(async () => families.map((family) => ({ family }))),
+  });
+}
+
+// local-fonts caches one answer per window, so each test loads it fresh.
+async function loadFontSettings() {
+  return (await import("../FontSettings")).FontSettings;
+}
+
+describe("FontSettings", () => {
+  it("offers the installed fonts and sets only the field that moved", async () => {
+    installFonts(["Menlo", "Fira Sans", "Menlo"]);
+    const FontSettings = await loadFontSettings();
+    const appearance = controller();
+    render(<FontSettings appearanceController={appearance} />);
+
+    const interfaceFont = screen.getByRole("combobox", { name: "Interface font" });
+    await waitFor(() => {
+      expect(selectOptionLabels(interfaceFont)).toEqual([
+        "Geist Sans",
+        "Fira Sans",
+        "Menlo",
+      ]);
+    });
+    chooseSelectOption(interfaceFont, /Fira Sans/);
+    expect(appearance.setFonts).toHaveBeenLastCalledWith({ interfaceFamily: "Fira Sans" });
+
+    const editorFont = screen.getByRole("combobox", { name: "Editor font" });
+    expect(selectOptionLabels(editorFont)[0]).toBe("Same as interface");
+    chooseSelectOption(editorFont, /Menlo/);
+    expect(appearance.setFonts).toHaveBeenLastCalledWith({ editorFamily: "Menlo" });
+
+    fireEvent.click(
+      within(screen.getByRole("radiogroup", { name: "Editor weight" }))
+        .getByRole("radio", { name: "Bold" }),
+    );
+    expect(appearance.setFonts).toHaveBeenLastCalledWith({ editorWeight: "bold" });
+  });
+
+  it("keeps naming a saved font that is no longer installed", async () => {
+    installFonts(["Menlo"]);
+    const FontSettings = await loadFontSettings();
+    render(
+      <FontSettings appearanceController={controller({ editorFamily: "Comic Code" })} />,
+    );
+
+    const editorFont = screen.getByRole("combobox", { name: "Editor font" });
+    await waitFor(() => {
+      expect(selectOptionLabels(editorFont)).toEqual([
+        "Same as interface",
+        "Comic Code",
+        "Menlo",
+      ]);
+    });
+    expect(editorFont.textContent).toContain("Comic Code");
+  });
+
+  it("says why only the default is offered when fonts cannot be listed", async () => {
+    const FontSettings = await loadFontSettings();
+    render(<FontSettings appearanceController={controller()} />);
+
+    expect(
+      screen.getAllByText(
+        "This computer's fonts could not be listed, so only the default is offered.",
+      ),
+    ).not.toHaveLength(0);
+    expect(
+      selectOptionLabels(screen.getByRole("combobox", { name: "Interface font" })),
+    ).toEqual(["Geist Sans"]);
+  });
+
+  it("captions the editor preview", async () => {
+    const FontSettings = await loadFontSettings();
+    render(<FontSettings appearanceController={controller()} />);
+    // jsdom names no figure from its caption, so find it through the caption.
+    const preview = screen.getByText("Editor preview").closest("figure");
+    expect(preview?.className).toBe("font-preview");
+    expect(preview?.querySelector(".font-preview__sample")?.textContent).toContain(
+      "open a pull request",
+    );
+  });
+});

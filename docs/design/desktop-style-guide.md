@@ -70,6 +70,8 @@ The renderer bundles both faces (`styles/fonts.css`), and the tokens in `styles/
 
 Read the stacks through `var(--font-sans)` and `var(--font-mono)`. See [UI-THEME.md](../UI-THEME.md) for why the sans is named `Geist Sans`.
 
+The operator can replace the sans with any installed family, and pick a separate editor family, under Settings → General → Fonts. Design against the default stack, and never hard-code a family: a rule that names one ignores that choice. Writing surfaces read `var(--font-editor)`. See [UI-THEME.md](../UI-THEME.md#operator-fonts).
+
 ### Type Scale
 
 Use a restrained desktop scale:
@@ -78,8 +80,11 @@ Use a restrained desktop scale:
 - Section title: `24px / 650`
 - Thread row primary text: `13px / 600` (user-adjustable ±2px via Settings → General → Appearance → Sidebar text size; directory labels ride 1px below the thread title)
 - Body text: `14px / 400` (transcript body is user-adjustable ±2px via Settings → General → Appearance → Transcript text size; read `--transcript-text-size` in new transcript surfaces instead of hardcoding 14px)
+- Editor text: `14px / 400` (user-adjustable ±2px and to 600 via Settings → General → Fonts; read `--editor-text-size` and `--editor-font-weight`, and derive heights from the size rather than fixing them)
 - Secondary metadata: `12px / 500`
 - Labels / caps / tiny status: `11px / 600`
+
+Write the 400 and 500 weights as `var(--font-weight-regular)` and `var(--font-weight-medium)`. The operator's Bold interface weight moves those tokens; see [UI-THEME.md](../UI-THEME.md#operator-fonts).
 
 Rules:
 

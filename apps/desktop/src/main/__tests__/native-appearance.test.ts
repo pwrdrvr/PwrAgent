@@ -19,6 +19,13 @@ const appearanceMocks = vi.hoisted(() => ({
     sidebarTextSize: "md" as const,
     theme: "system" as "system" | "dark" | "light",
     transcriptTextSize: "md" as const,
+    fonts: {
+      interfaceFamily: "",
+      interfaceWeight: "regular" as const,
+      editorFamily: "",
+      editorWeight: "regular" as const,
+      editorTextSize: "md" as const,
+    },
   },
 }));
 

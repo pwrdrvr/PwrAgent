@@ -67,6 +67,17 @@ const MENTION = ".composer-tiptap-input__editor .composer-tiptap-input__mention"
 const COMPACT_MENTION = `.compact-composer ${MENTION}`;
 const COMPOSER = ".composer-tiptap-input";
 const COMPACT_COMPOSER = `.compact-composer ${COMPOSER}`;
+const COMPOSER_PR = ".composer-tiptap-input__editor .pr-chip.composer-pr-chip";
+const COMPACT_COMPOSER_PR = `.compact-composer ${COMPOSER_PR}`;
+
+/**
+ * Every editor text size the stylesheet offers: the `:root` default and each
+ * `data-editor-text` notch (Settings → General → Fonts). The composers size
+ * their pills off it, so each one is a pill height of its own.
+ */
+const EDITOR_TEXT_SIZES = [
+  ...css.matchAll(/--editor-text-size:\s*(?<size>[0-9.]+)px;/g),
+].map((match) => Number(match.groups?.size));
 
 /**
  * The label's line box: 11px `--font-mono` at `line-height: normal`. Measured
@@ -119,20 +130,50 @@ function draftLift(): number {
   );
 }
 
-/** Height of a composer mention chip in px: its `em` times the line box's
- *  own font-size. Both composers size the chip off the paragraph, so the
- *  product is the only form that survives retuning either one. */
-function emHeight(chipRule: string, composerRule: string, name: string): number {
+/** A composer's font-size at one editor text size: the size itself, or a
+ *  fixed px step below it. */
+function composerFontSize(
+  composerRule: string,
+  name: string,
+  editorTextSize: number
+): number {
+  const declared = declaration(ruleBody(composerRule), "font-size");
+  if (declared === "var(--editor-text-size)") {
+    return editorTextSize;
+  }
+  const step = declared?.match(
+    /^calc\(var\(--editor-text-size\) - (?<number>[0-9]*\.?[0-9]+)px\)$/
+  );
+  if (!step?.groups?.number) {
+    throw new Error(`Expected ${name} font-size off the editor size, got ${declared}`);
+  }
+  return editorTextSize - Number(step.groups.number);
+}
+
+/** Height of a composer PR pill in px: its `em` times the line box's own
+ *  font-size, raised to the pill's `min-height` floor. Both composers size
+ *  the chip off the paragraph, so the product is the only form that survives
+ *  retuning either one. `floorRules` is the cascade, most specific first. */
+function emHeight(
+  chipRule: string,
+  floorRules: readonly string[],
+  composerRule: string,
+  name: string,
+  editorTextSize: number
+): number {
   const declared = declaration(ruleBody(chipRule), "height");
   const match = declared?.match(/^(?<number>[0-9]*\.?[0-9]+)em$/);
   if (!match?.groups?.number) {
     throw new Error(`Expected ${name} chip height in em, got ${declared}`);
   }
-  const fontSize = px(
-    declaration(ruleBody(composerRule), "font-size"),
-    `${name} font-size`
-  );
-  return Number(match.groups.number) * fontSize;
+  const height = Number(match.groups.number)
+    * composerFontSize(composerRule, name, editorTextSize);
+  const floor = floorRules
+    .map((rule) => declaration(ruleBody(rule), "min-height"))
+    .find((value) => value !== undefined);
+  return floor === undefined
+    ? height
+    : Math.max(height, px(floor, `${name} min-height`));
 }
 
 describe("PR chip draft bar contract", () => {
@@ -217,8 +258,10 @@ describe("PR chip draft bar contract", () => {
     // Every context that resizes the pill. The two composers derive theirs
     // from the paragraph they interrupt, so read both halves rather than
     // restating the product — retuning either composer's font-size has to
-    // reach this check. `bar` defaults to the shared rule; only a context
-    // with its own override names one.
+    // reach this check, and so does every editor text size the operator can
+    // pick. `bar` defaults to the shared rule; only a context with its own
+    // override names one.
+    expect(EDITOR_TEXT_SIZES.length, "editor text sizes").toBeGreaterThan(1);
     const pills: Array<{ bar?: typeof sharedBar; height: number; name: string }> = [
       {
         name: "base pill",
@@ -252,15 +295,23 @@ describe("PR chip draft bar contract", () => {
           "palette row pill"
         ),
       },
-      {
-        name: "composer",
-        height: emHeight(MENTION, COMPOSER, "composer"),
-      },
-      {
-        bar: compactBar,
-        name: "card composer",
-        height: emHeight(COMPACT_MENTION, COMPACT_COMPOSER, "card composer"),
-      },
+      ...EDITOR_TEXT_SIZES.flatMap((size) => [
+        {
+          name: `composer at ${size}px`,
+          height: emHeight(MENTION, [COMPOSER_PR], COMPOSER, "composer", size),
+        },
+        {
+          bar: compactBar,
+          name: `card composer at ${size}px`,
+          height: emHeight(
+            COMPACT_MENTION,
+            [COMPACT_COMPOSER_PR, COMPOSER_PR],
+            COMPACT_COMPOSER,
+            "card composer",
+            size
+          ),
+        },
+      ]),
     ];
 
     for (const pill of pills) {
