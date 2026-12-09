@@ -166,6 +166,51 @@ describe("factory-delivery-loop-linear adapter", () => {
     expect(projects).toEqual({ projects: [{ id: "p-1", name: "Aster" }, { id: "p-2", name: "Billing" }] });
   });
 
+  it("keeps concurrent Linear sessions alive across separate clients sharing a broker", async () => {
+    const grants = new Map<string, { revoked: boolean }>();
+    let openedCount = 0;
+    let announceBothOpened!: () => void;
+    const bothOpened = new Promise<void>((resolve) => { announceBothOpened = resolve; });
+    let announceClose!: () => void;
+    const firstClose = new Promise<void>((resolve) => { announceClose = resolve; });
+    const sharedProvider = {
+      listConnections: async () => [makeLinearConnection({ id: "linear" })],
+      openSession: async ({ connectionId, scopeKey }: { connectionId: string; scopeKey: string }) => {
+        const key = `${connectionId}:${scopeKey}`;
+        const grant = grants.get(key) ?? { revoked: false };
+        grants.set(key, grant);
+        openedCount += 1;
+        if (openedCount === 2) announceBothOpened();
+        return {
+          listToolNames: async () => ["list_teams", "list_projects"],
+          callTool: async (name: string) => {
+            await (name === "list_projects" ? firstClose : bothOpened);
+            if (grant.revoked) throw new Error("MCP bridge grant was revoked.");
+            return name === "list_teams"
+              ? mcpJson({ teams: [{ key: "AST", name: "Aster" }] })
+              : mcpJson({ projects: [{ id: "p-1", name: "Aster" }] });
+          },
+          close: () => {
+            grant.revoked = true;
+            grants.delete(key);
+            announceClose();
+          },
+        };
+      },
+    };
+    const firstClient = createFactoryDeliveryLoopLinearClient(sharedProvider);
+    const secondClient = createFactoryDeliveryLoopLinearClient(sharedProvider);
+    const signal = new AbortController().signal;
+
+    const [teams, projects] = await Promise.all([
+      firstClient.readScopeOptions!(undefined, signal),
+      secondClient.readScopeOptions!("AST", signal),
+    ]);
+
+    expect(teams).toEqual({ teams: [{ key: "AST", name: "Aster" }] });
+    expect(projects).toEqual({ projects: [{ id: "p-1", name: "Aster" }] });
+  });
+
   it("maps Linear states, parses blockedBy relations, selects ready connections, and closes MCP sessions", async () => {
     expect(mapLinearStateToDeliveryLoopState("In Progress")).toBe("in_progress");
     expect(mapLinearStateToDeliveryLoopState("Ready for Owner Review")).toBe("ready_for_owner_review");

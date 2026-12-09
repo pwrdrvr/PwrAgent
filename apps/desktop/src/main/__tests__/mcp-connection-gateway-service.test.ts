@@ -1914,4 +1914,67 @@ describe("McpConnectionGatewayService", () => {
     await expect(service.listConnectionTools({ connectionId: plainConn.id })).rejects.toThrow();
     expect(secretReadCalls).toBe(0);
   });
+
+  it("isolates concurrent openPwrAgentToolSession grants even when callers share a scopeKey", async () => {
+    const registry = temporaryRegistry();
+    const service = new McpConnectionGatewayService({
+      sandboxer: sandboxerStub(),
+      settings: createSettings(),
+      registry,
+      leaseManager: null,
+    });
+    services.push(service);
+    const conn = await service.createConnection({
+      displayName: "Cleanup",
+      serverUrl: "https://cleanup.example/mcp",
+      authMode: "none",
+    });
+    const scopeKey = JSON.stringify(["pwragent-cleanup", "codex", "thread-1"]);
+    const signal = new AbortController().signal;
+
+    const internals = service as unknown as {
+      grants: Map<string, { connectionId: string; threadId?: string }>;
+      threadRegistrations: Map<string, { token: string }>;
+      dispatchBrokerOperation: (operation: string, params: Record<string, unknown>) => Promise<unknown>;
+    };
+
+    const first = await service.openPwrAgentToolSession({ connectionId: conn.id, scopeKey, signal });
+    const second = await service.openPwrAgentToolSession({ connectionId: conn.id, scopeKey, signal });
+
+    // Both sessions must hold independent grants with the requested scopeKey
+    // preserved on grant.threadId, and neither should deduplicate in threadRegistrations.
+    expect(internals.grants.size).toBe(2);
+    for (const grant of internals.grants.values()) {
+      expect(grant.threadId).toBe(scopeKey);
+    }
+    expect(internals.threadRegistrations.has(`${conn.id}:${scopeKey}`)).toBe(false);
+
+    // Closing the first session revokes only its own grant; the second stays live.
+    await first.close();
+    expect(internals.grants.size).toBe(1);
+    await second.close();
+    expect(internals.grants.size).toBe(0);
+
+    // Same isolation over the owner-broker RPC used by non-owner instances sharing a profile.
+    const brokerFirst = await internals.dispatchBrokerOperation("broker/register", {
+      connectionId: conn.id,
+      threadId: scopeKey,
+      isolated: true,
+    }) as { token: string };
+    const brokerSecond = await internals.dispatchBrokerOperation("broker/register", {
+      connectionId: conn.id,
+      threadId: scopeKey,
+      isolated: true,
+    }) as { token: string };
+    expect(brokerFirst.token).not.toBe(brokerSecond.token);
+    expect(internals.grants.get(brokerFirst.token)?.threadId).toBe(scopeKey);
+    expect(internals.grants.get(brokerSecond.token)?.threadId).toBe(scopeKey);
+
+    await internals.dispatchBrokerOperation("broker/revoke", { token: brokerFirst.token });
+    expect(internals.grants.has(brokerFirst.token)).toBe(false);
+    expect(internals.grants.has(brokerSecond.token)).toBe(true);
+
+    await internals.dispatchBrokerOperation("broker/revoke", { token: brokerSecond.token });
+    expect(internals.grants.has(brokerSecond.token)).toBe(false);
+  });
 });

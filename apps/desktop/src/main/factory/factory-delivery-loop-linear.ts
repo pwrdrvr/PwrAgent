@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   mapLinearPriorityToNormalized,
@@ -794,11 +795,6 @@ export function createFactoryDeliveryLoopLinearClient(
   options: { now?: () => number } = {},
 ): FactoryDeliveryLoopLinearClient {
   const now = options.now ?? Date.now;
-  // The MCP gateway shares one bridge grant among sessions with the same
-  // scope key, and closing any of them revokes it. Sessions here overlap (a
-  // loop sync beside the scope picker's team and project reads), so each one
-  // gets its own key and closes only itself.
-  let sessionCount = 0;
   const statusCache = new Map<string, { fetchedAt: number; statuses: LinearWorkflowStatus[] }>();
   const scopeOptionsCache = new Map<string, { expiresAt: number; result: Promise<FactoryLinearScopeOptions> }>();
   const relationCache = new Map<string, {
@@ -1266,9 +1262,11 @@ export function createFactoryDeliveryLoopLinearClient(
     for (const connectionId of connectionIds) {
       let session: SandboxerCleanupTransport | undefined;
       try {
+        // Give each session a UUID so concurrent calls within or across
+        // instances sharing a profile's MCP broker close only themselves.
         session = await provider.openSession({
           connectionId,
-          scopeKey: JSON.stringify([LINEAR_SCOPE_NAME, String(sessionCount += 1)]),
+          scopeKey: JSON.stringify([LINEAR_SCOPE_NAME, randomUUID()]),
           signal,
         });
         const toolNames = await session.listToolNames();

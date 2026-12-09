@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
@@ -158,6 +159,245 @@ describe("fetchLinearPastedImages", () => {
     expect(linear.callTool).toHaveBeenCalledWith("extract_images", {
       markdown: `![ahttps://evilb](${FILE})`,
     });
+  });
+
+  it("drops empty image blocks from extract_images", async () => {
+    const linear = session({
+      content: [{ type: "image", data: "", mimeType: "image/png" }],
+    });
+
+    await expect(fetchLinearPastedImages(pasted(FILE), options({ linear }))).resolves.toEqual({
+      status: "failed",
+      message: "Linear returned no images.",
+    });
+  });
+
+  it("cancels unread response bodies when rejecting oversized or error direct fetches", async () => {
+    const cancelOversized = vi.fn(async () => undefined);
+    const oversizedBody = new ReadableStream<Uint8Array>({
+      cancel: cancelOversized,
+    });
+    const optsOversized = options({}, []);
+    optsOversized.fetch = vi.fn(async () => new Response(oversizedBody, {
+      status: 200,
+      headers: { "content-length": String(26 * 1024 * 1024) },
+    }));
+
+    await expect(fetchLinearPastedImages(pasted(signed(FILE, 240)), optsOversized))
+      .resolves.toEqual({ status: "unavailable" });
+    expect(cancelOversized).toHaveBeenCalledOnce();
+
+    const cancelDenied = vi.fn(async () => undefined);
+    const deniedBody = new ReadableStream<Uint8Array>({
+      cancel: cancelDenied,
+    });
+    const optsDenied = options({}, []);
+    optsDenied.fetch = vi.fn(async () => new Response(deniedBody, { status: 403 }));
+
+    await expect(fetchLinearPastedImages(pasted(signed(FILE, 240)), optsDenied))
+      .resolves.toEqual({ status: "unavailable" });
+    expect(cancelDenied).toHaveBeenCalledOnce();
+  });
+
+  it("reports the timeout error instead of a generic empty response when direct fetch outlasts the budget", async () => {
+    const linear = session({ content: [{ type: "image", data: PNG, mimeType: "image/png" }] });
+    const opts: LinearPastedImagesOptions = {
+      ...options({ linear }),
+      timeoutMs: 15,
+      fetch: vi.fn((_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(init.signal?.reason ?? new Error("aborted"));
+        }, { once: true });
+      })),
+    };
+
+    const response = await fetchLinearPastedImages(pasted(signed(FILE, 240)), opts);
+    expect(response.status).toBe("failed");
+    if (response.status === "failed") {
+      expect(response.message).not.toBe("Linear returned no images.");
+      expect(response.message).toMatch(/timed out|abort/i);
+    }
+    expect(linear.callTool).not.toHaveBeenCalled();
+  });
+
+  it("keeps concurrent Linear paste sessions alive when another one closes", async () => {
+    // The MCP gateway keys a bridge grant by connection and scope key: a second
+    // session on the same key reuses the grant, and any one close revokes it
+    // and stops the upstream server for every session that shares it.
+    const grants = new Map<string, { revoked: boolean }>();
+    let openedCount = 0;
+    let announceBothOpened!: () => void;
+    const bothOpened = new Promise<void>((resolve) => { announceBothOpened = resolve; });
+    let announceClose!: () => void;
+    const firstClose = new Promise<void>((resolve) => { announceClose = resolve; });
+
+    const opts: LinearPastedImagesOptions = {
+      connectionIds: ["linear"],
+      fetch: vi.fn(async () => {
+        throw new Error("unexpected direct fetch");
+      }),
+      now: () => NOW,
+      openSession: async ({ connectionId, scopeKey }) => {
+        const key = `${connectionId}:${scopeKey}`;
+        const grant = grants.get(key) ?? { revoked: false };
+        grants.set(key, grant);
+        openedCount += 1;
+        if (openedCount === 2) announceBothOpened();
+        return {
+          callTool: async (_name, args) => {
+            const markdown = String(args.markdown ?? "");
+            const isSecond = markdown.includes(`${FILE}-b`);
+            // Wait until both sessions are open so the first close overlaps the second fetch.
+            await (isSecond ? firstClose : bothOpened);
+            if (grant.revoked) throw new Error("MCP bridge grant was revoked.");
+            return {
+              content: [{ type: "image", data: PNG, mimeType: "image/png" }],
+            };
+          },
+          close: () => {
+            grant.revoked = true;
+            grants.delete(key);
+            announceClose();
+          },
+        };
+      },
+    };
+
+    const [first, second] = await Promise.all([
+      fetchLinearPastedImages(pasted(signed(`${FILE}-a`, -60), "a.png"), opts),
+      fetchLinearPastedImages(pasted(signed(`${FILE}-b`, -60), "b.png"), opts),
+    ]);
+
+    expect(first).toEqual({
+      status: "fetched",
+      failed: 0,
+      images: [{ name: "a.png", mimeType: "image/png", dataBase64: PNG }],
+    });
+    expect(second).toEqual({
+      status: "fetched",
+      failed: 0,
+      images: [{ name: "b.png", mimeType: "image/png", dataBase64: PNG }],
+    });
+  });
+
+  it("keeps concurrent Linear paste sessions alive across separate instances sharing a broker", async () => {
+    // Two PwrAgent instances sharing a profile register bridges with one owner
+    // broker keyed by `${connectionId}:${scopeKey}`. Fresh module loads model
+    // two separate processes whose first Linear pastes overlap on the broker.
+    vi.resetModules();
+    const firstInstance = await import("../mcp-connections/linear-pasted-images");
+    vi.resetModules();
+    const secondInstance = await import("../mcp-connections/linear-pasted-images");
+
+    const grants = new Map<string, { revoked: boolean }>();
+    let openedCount = 0;
+    let announceBothOpened!: () => void;
+    const bothOpened = new Promise<void>((resolve) => { announceBothOpened = resolve; });
+    let announceClose!: () => void;
+    const firstClose = new Promise<void>((resolve) => { announceClose = resolve; });
+
+    const opts: LinearPastedImagesOptions = {
+      connectionIds: ["linear"],
+      fetch: vi.fn(async () => {
+        throw new Error("unexpected direct fetch");
+      }),
+      now: () => NOW,
+      openSession: async ({ connectionId, scopeKey }) => {
+        const key = `${connectionId}:${scopeKey}`;
+        const grant = grants.get(key) ?? { revoked: false };
+        grants.set(key, grant);
+        openedCount += 1;
+        if (openedCount === 2) announceBothOpened();
+        return {
+          callTool: async (_name, args) => {
+            const markdown = String(args.markdown ?? "");
+            const isSecond = markdown.includes(`${FILE}-b`);
+            await (isSecond ? firstClose : bothOpened);
+            if (grant.revoked) throw new Error("MCP bridge grant was revoked.");
+            return {
+              content: [{ type: "image", data: PNG, mimeType: "image/png" }],
+            };
+          },
+          close: () => {
+            grant.revoked = true;
+            grants.delete(key);
+            announceClose();
+          },
+        };
+      },
+    };
+
+    const [first, second] = await Promise.all([
+      firstInstance.fetchLinearPastedImages(pasted(signed(`${FILE}-a`, -60), "a.png"), opts),
+      secondInstance.fetchLinearPastedImages(pasted(signed(`${FILE}-b`, -60), "b.png"), opts),
+    ]);
+
+    expect(first).toEqual({
+      status: "fetched",
+      failed: 0,
+      images: [{ name: "a.png", mimeType: "image/png", dataBase64: PNG }],
+    });
+    expect(second).toEqual({
+      status: "fetched",
+      failed: 0,
+      images: [{ name: "b.png", mimeType: "image/png", dataBase64: PNG }],
+    });
+  });
+
+  it("isolates bridge grants across arbitrary interleavings of concurrent paste fetches", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 2, max: 5 }),
+        fc.scheduler(),
+        async (pasteCount, s) => {
+          const grants = new Map<string, { revoked: boolean }>();
+          const opts: LinearPastedImagesOptions = {
+            connectionIds: ["linear"],
+            fetch: async () => {
+              throw new Error("unexpected direct fetch");
+            },
+            now: () => NOW,
+            openSession: async ({ connectionId, scopeKey }) => {
+              await s.schedule(Promise.resolve(), `open:${connectionId}:${scopeKey}`);
+              const key = `${connectionId}:${scopeKey}`;
+              const grant = grants.get(key) ?? { revoked: false };
+              grants.set(key, grant);
+              return {
+                callTool: async () => {
+                  await s.schedule(Promise.resolve(), `call:${key}`);
+                  if (grant.revoked) throw new Error("MCP bridge grant was revoked.");
+                  return {
+                    content: [{ type: "image", data: PNG, mimeType: "image/png" }],
+                  };
+                },
+                close: async () => {
+                  await s.schedule(Promise.resolve(), `close:${key}`);
+                  grant.revoked = true;
+                  grants.delete(key);
+                },
+              };
+            },
+          };
+
+          const fetches = Array.from({ length: pasteCount }, (_, index) =>
+            fetchLinearPastedImages(
+              pasted(signed(`${FILE}-${index}`, -60), `shot-${index}.png`),
+              opts,
+            ),
+          );
+          const responses = await s.waitFor(Promise.all(fetches));
+
+          for (const [index, response] of responses.entries()) {
+            expect(response).toEqual({
+              status: "fetched",
+              failed: 0,
+              images: [{ name: `shot-${index}.png`, mimeType: "image/png", dataBase64: PNG }],
+            });
+          }
+        },
+      ),
+      { numRuns: 30 },
+    );
   });
 });
 

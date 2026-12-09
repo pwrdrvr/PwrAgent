@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { findLinearPastedImages, type LinearPastedImage } from "@pwragent/shared/linear-paste";
 import {
@@ -22,6 +23,7 @@ import type { SandboxerCleanupTransport } from "./sandboxer-pr-cleanup";
  */
 
 const EXTRACT_IMAGES_TOOL = "extract_images";
+const LINEAR_SCOPE_NAME = "pwragent-linear-paste";
 const IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 /** Matches the composer's own ceiling on a pasted image before it resizes. */
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -86,6 +88,11 @@ export async function fetchLinearPastedImages(
     };
   }
   if (options.connectionIds.length === 0) return { status: "unavailable" };
+  if (!failure && signal.aborted) {
+    failure = signal.reason instanceof Error
+      ? signal.reason.message
+      : "Linear image fetch timed out.";
+  }
   return { status: "failed", message: failure ?? "Linear returned no images." };
 }
 
@@ -108,9 +115,15 @@ async function fetchSignedImage(
     redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(DIRECT_FETCH_TIMEOUT_MS)]),
   });
-  if (!response.ok || !response.body) return undefined;
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
   const declared = Number(response.headers.get("content-length") ?? "0");
-  if (declared > MAX_IMAGE_BYTES) return undefined;
+  if (declared > MAX_IMAGE_BYTES) {
+    await response.body.cancel().catch(() => undefined);
+    return undefined;
+  }
   const bytes = await readCapped(response.body, MAX_IMAGE_BYTES);
   if (!bytes) return undefined;
   // Trust the bytes, not the header.
@@ -201,9 +214,13 @@ async function fetchThroughConnections(
   for (const connectionId of connectionIds) {
     let session: Awaited<ReturnType<LinearPastedImagesOptions["openSession"]>> | undefined;
     try {
+      // The MCP gateway (and shared owner broker across instances on the same
+      // profile) keys bridge grants by connection and scope key, and closing
+      // any session revokes the shared grant. Give each paste session a UUID
+      // so concurrent pastes within or across processes close only themselves.
       session = await options.openSession({
         connectionId,
-        scopeKey: JSON.stringify(["pwragent-linear-paste"]),
+        scopeKey: JSON.stringify([LINEAR_SCOPE_NAME, randomUUID()]),
         signal,
       });
       const result = await session.callTool(EXTRACT_IMAGES_TOOL, {
@@ -259,6 +276,7 @@ function readImages(
     pendingName = undefined;
     if (
       IMAGE_MIME_TYPES.has(mimeType)
+      && block.data.length > 0
       // Base64 carries 3 bytes in every 4 characters.
       && (block.data.length * 3) / 4 <= MAX_IMAGE_BYTES
     ) {
