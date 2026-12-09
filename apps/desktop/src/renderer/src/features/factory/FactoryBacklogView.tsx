@@ -802,14 +802,23 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     void onDeliveryLoopCommand({ action: "set_mode", projectKey: activeLoopSnapshot.projectKey, mode });
   };
 
-  const handleRunDryRun = () => {
+  const handleRunDryRun = async () => {
     if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy) return;
     setActionError("");
-    void onDeliveryLoopCommand({
-      action: "evaluate_tick",
-      projectKey: activeLoopSnapshot.projectKey,
-      dryRunOverride: true,
-    });
+    try {
+      const outcome = await onDeliveryLoopCommand({
+        action: "evaluate_tick",
+        projectKey: activeLoopSnapshot.projectKey,
+        dryRunOverride: true,
+      });
+      if (outcome === false) {
+        setActionError("Could not run delivery-loop dry run.");
+      } else if (outcome && typeof outcome === "object" && !outcome.ok) {
+        setActionError(outcome.error || "Could not run delivery-loop dry run.");
+      }
+    } catch (cause) {
+      setActionError(formatFactoryError(cause, "Could not run delivery-loop dry run."));
+    }
   };
 
   const handleToggleTracker = (kind: FactoryTrackerKind) => {
@@ -848,8 +857,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     const nextTeam = nextTeamRaw.trim().toUpperCase();
     if (!nextTeam || nextTeam === activeTeamKey) return;
     if (onChangeLinearTeam) {
-      if (scopedLoopSnapshots.length > 1 && activeLoopSnapshot?.projectKey) {
-        onChangeLinearTeam(nextTeam, activeLoopSnapshot.projectKey);
+      const projectKey = activeLoopSnapshot?.projectKey;
+      const needsExplicitProjectKey = Boolean(
+        projectKey && (scopedLoopSnapshots.length > 1 || projectKey !== deliveryLoopProject?.key),
+      );
+      if (needsExplicitProjectKey && projectKey) {
+        onChangeLinearTeam(nextTeam, projectKey);
       } else {
         onChangeLinearTeam(nextTeam);
       }
@@ -1104,7 +1117,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                         className="button button--secondary factory-btn--sm"
                         data-testid="factory-backlog-run-dry-run"
                         disabled={deliveryLoopBusy}
-                        onClick={handleRunDryRun}
+                        onClick={() => void handleRunDryRun()}
                       >
                         {deliveryLoopBusy ? "Planning…" : "Run dry-run"}
                       </button>

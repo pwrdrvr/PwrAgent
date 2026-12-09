@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
@@ -97,6 +97,7 @@ import {
   buildNextChunkActionReceipt,
   buildOpenPrActionReceipt,
   INITIAL_PREPR_READ_STATE,
+  receiptMatchesBoardSelection,
   reduceFactoryPrePrReadState,
   resolveAcceptedActionReceipt,
   resolveFactoryPrePrHostLabels,
@@ -967,7 +968,11 @@ function FactoryWorkspace(props: {
   // Uses stale-while-revalidate + monotonic request sequencing so a failed refresh never silently wipes rows.
   useEffect(() => {
     const readLocals = api?.readFactoryLocalItems;
-    if (!readLocals || props.projects.length === 0) return undefined;
+    if (!readLocals || props.projects.length === 0) {
+      prePrRequestSeqRef.current += 1;
+      setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, { type: "reset" }));
+      return undefined;
+    }
     let active = true;
     const load = () => {
       const seq = ++prePrRequestSeqRef.current;
@@ -1707,11 +1712,21 @@ function FactoryWorkspace(props: {
 
   useEffect(() => {
     if (!acceptedActionReceipt || !acceptedReceiptResolution) return;
+    if (homeView === "board") {
+      if (
+        acceptedReceiptResolution.status === "materialized_in_rail"
+        || acceptedReceiptResolution.status === "materialized_in_board"
+      ) {
+        setBoardSelectedRowKey(acceptedReceiptResolution.targetItemId);
+        setAcceptedActionReceipt(undefined);
+      }
+      return;
+    }
     if (acceptedReceiptResolution.status === "materialized_in_rail") {
       setSelectedQueueId(acceptedReceiptResolution.targetItemId);
       setAcceptedActionReceipt(undefined);
     }
-  }, [acceptedActionReceipt, acceptedReceiptResolution]);
+  }, [acceptedActionReceipt, acceptedReceiptResolution, homeView]);
 
   const receiptHoldsQueueDrawer = Boolean(
     acceptedActionReceipt
@@ -1724,6 +1739,11 @@ function FactoryWorkspace(props: {
     ),
   );
 
+  const receiptHoldsBoardDrawer = Boolean(
+    acceptedActionReceipt
+    && receiptMatchesBoardSelection(acceptedActionReceipt, boardSelectedRowKey),
+  );
+
   // Keep selectedQueueId pointing at a valid rail item (defaults to first visible rail item)
   // unless an accepted-action receipt is actively retaining focus across projection lag.
   const activeQueueItem = receiptHoldsQueueDrawer
@@ -1732,7 +1752,7 @@ function FactoryWorkspace(props: {
 
   const boardSelectedPrRef = useRef<{ projectKey: string; prNumber: number } | undefined>(undefined);
   const activeBoardItem = useMemo(() => {
-    if (!boardSelectedRowKey) return undefined;
+    if (receiptHoldsBoardDrawer || !boardSelectedRowKey) return undefined;
     const exact = itemById.get(boardSelectedRowKey) ?? itemByRowKey.get(boardSelectedRowKey);
     if (exact) {
       if (exact.row.pr) {
@@ -1747,7 +1767,7 @@ function FactoryWorkspace(props: {
       );
     }
     return undefined;
-  }, [boardSelectedRowKey, itemById, itemByRowKey, scopedQueueItems]);
+  }, [boardSelectedRowKey, itemById, itemByRowKey, receiptHoldsBoardDrawer, scopedQueueItems]);
   const activeDrawerItem = homeView === "queue" ? activeQueueItem : homeView === "board" ? activeBoardItem : undefined;
 
   // Bind titlebar & Autopilot default project to the currently selected PR's project (never silently locked to first repo).
@@ -2466,6 +2486,7 @@ function FactoryWorkspace(props: {
 
   const closeBoardDrawer = useCallback(() => {
     boardSelectedPrRef.current = undefined;
+    setAcceptedActionReceipt(undefined);
     setBoardSelectedRowKey(undefined);
     setFeedbackOpen(false);
   }, []);
@@ -2526,7 +2547,7 @@ function FactoryWorkspace(props: {
     isArmedMerge: Boolean(
       activeDrawerItem && effectiveQueueRuntimeEntry(activeDrawerItem, mergedRuntimeById[activeDrawerItem.id], snoozeClockNow)?.phase === "armed",
     ),
-    boardDrawerOpen: Boolean(homeView === "board" && activeBoardItem),
+    boardDrawerOpen: Boolean(homeView === "board" && (activeBoardItem || receiptHoldsBoardDrawer)),
     onStep: stepQueue,
     onSetHomeView: handleSelectHomeView,
     onToggleBoardSubView: () => handleSelectBoardViewMode(boardViewMode === "kanban" ? "timeline" : "kanban"),
@@ -2578,7 +2599,7 @@ function FactoryWorkspace(props: {
   });
 
   // Dismiss Board drawer on Escape via useDismissableLayer when open.
-  const boardDrawerOpen = homeView === "board" && Boolean(activeBoardItem) && props.overlay === null;
+  const boardDrawerOpen = homeView === "board" && Boolean(activeBoardItem || receiptHoldsBoardDrawer) && props.overlay === null;
   useDismissableLayer({
     open: boardDrawerOpen,
     onDismiss: closeBoardDrawer,
@@ -3379,10 +3400,9 @@ function FactoryWorkspace(props: {
                   })()}
                 </section>
 
-                {activeBoardItem ? (
-                  renderDrawer(activeBoardItem, true)
-                ) : acceptedActionReceipt && boardSelectedRowKey === acceptedActionReceipt.sourceItemId ? (
+                {receiptHoldsBoardDrawer && acceptedActionReceipt ? (
                   <FactoryAcceptedActionReceiptView
+                    drawerRef={drawerRef}
                     receipt={acceptedActionReceipt}
                     resolution={acceptedReceiptResolution}
                     onOpenThread={(ref) => void props.openThread(ref)}
@@ -3398,6 +3418,8 @@ function FactoryWorkspace(props: {
                       closeBoardDrawer();
                     }}
                   />
+                ) : activeBoardItem ? (
+                  renderDrawer(activeBoardItem, true)
                 ) : null}
               </div>
             </div>
@@ -3687,6 +3709,7 @@ function moveBoardFocus(event: KeyboardEvent<HTMLElement>, viewMode: FactoryView
 }
 
 function FactoryAcceptedActionReceiptView(props: {
+  drawerRef?: RefObject<HTMLElement | null>;
   receipt: FactoryAcceptedActionReceipt;
   resolution?: FactoryAcceptedActionResolution;
   onOpenThread: (threadRef: string) => void;
@@ -3694,7 +3717,7 @@ function FactoryAcceptedActionReceiptView(props: {
   onRefresh: () => void;
   onDismiss: () => void;
 }) {
-  const { receipt, resolution, onOpenThread, onViewInBoard, onRefresh, onDismiss } = props;
+  const { drawerRef, receipt, resolution, onOpenThread, onViewInBoard, onRefresh, onDismiss } = props;
   const isOpenPr = receipt.kind === "open_pr";
   const heading = isOpenPr && receipt.prNumber !== undefined
     ? `PR #${receipt.prNumber} · ${receipt.sourceTitle}`
@@ -3709,6 +3732,7 @@ function FactoryAcceptedActionReceiptView(props: {
 
   return (
     <section
+      ref={drawerRef}
       className="factory-drawer"
       aria-label={isOpenPr ? "Pull request opened" : "Next chunk started"}
       data-testid="factory-accepted-action-receipt"

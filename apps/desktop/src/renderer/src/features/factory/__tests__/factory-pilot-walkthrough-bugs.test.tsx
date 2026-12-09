@@ -15,10 +15,12 @@ import type {
 } from "@pwragent/shared/factory-projection";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import { FactoryBacklogView } from "../FactoryBacklogView";
+import { useFactoryDeliveryLoops } from "../FactoryDeliveryLoopPanel";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { FactoryLocalDrawer } from "../FactoryLocalDrawer";
 import { FactoryLocalAutopilotPanel } from "../FactoryPolicyPanel";
 import { FactoryProofStrip } from "../FactoryProofStrip";
+import { FactoryTimelineView } from "../FactoryTimelineView";
 import { FactoryWindow } from "../FactoryWindow";
 import { localItemToFactoryRow } from "../factory-board";
 import { buildFactoryQueueItem } from "../factory-queue-model";
@@ -731,5 +733,300 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
     );
     expect(screen.queryByText(/Linear intake and WIP now live in/i)).toBeNull();
     expect(screen.getByText(/GitHub Issues/i)).toBeVisible();
+  });
+});
+
+describe("PR #5268 review findings regressions", () => {
+  it("Finding 1 [P1]: re-fetches in-flight delivery-loop snapshots whose prior effect run cleaned up before resolving", async () => {
+    let resolveFirstDocs!: (snap: FactoryDeliveryLoopSnapshot) => void;
+    let docsCalls = 0;
+    const pwrSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: true,
+      githubConnected: true,
+      liveExecutionAvailable: true,
+      config: defaultFactoryDeliveryLoopConfig(pwrAgntProject.key, { linearTeamKey: "PWR" }),
+      issues: [],
+    };
+    const docsSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: docsProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      liveExecutionAvailable: true,
+      config: defaultFactoryDeliveryLoopConfig(docsProject.key),
+      issues: [],
+    };
+
+    const command = vi.fn((cmd: FactoryDeliveryLoopCommand) => {
+      if (cmd.projectKey === docsProject.key) {
+        docsCalls += 1;
+        if (docsCalls === 1) {
+          return new Promise<FactoryDeliveryLoopSnapshot>((resolve) => {
+            resolveFirstDocs = resolve;
+          });
+        }
+        return Promise.resolve(docsSnap);
+      }
+      return Promise.resolve(pwrSnap);
+    });
+
+    function Harness(props: { teamByProject: Record<string, string | undefined> }) {
+      const state = useFactoryDeliveryLoops({
+        command,
+        projectKeys: [pwrAgntProject.key, docsProject.key],
+        linearTeamByProject: props.teamByProject,
+        refreshNonce: 0,
+        refreshOnSync: true,
+      });
+      return (
+        <div data-testid="loaded-keys">
+          {state.snapshots.map((s) => s.projectKey).join(",")}
+        </div>
+      );
+    }
+
+    const view = render(<Harness teamByProject={{}} />);
+    // Wait until first batch dispatches both snapshots; docsProject is still in flight.
+    await waitFor(() => {
+      expect(docsCalls).toBe(1);
+    });
+
+    // Mutate teamSignature for pwrAgntProject while docsProject's first IPC is still in flight.
+    view.rerender(<Harness teamByProject={{ [pwrAgntProject.key]: "PWR" }} />);
+
+    // Now let the superseded first docsProject request resolve (discarded by session check).
+    await act(async () => {
+      resolveFirstDocs(docsSnap);
+    });
+
+    // docsProject must NOT be stranded; the second effect run must re-fetch and commit it.
+    await waitFor(() => {
+      expect(screen.getByTestId("loaded-keys")).toHaveTextContent(docsProject.key);
+    });
+  });
+
+  it("Finding 2 [P1]: renders accepted-action receipt in Board drawer with data-drawer=true and updates selection on materialization", async () => {
+    const openPrLocal = makeLocalItem({
+      key: "thread:codex:thread-board-pr",
+      threadId: "thread-board-pr",
+      threadRef: "pwragent://thread/codex/thread-board-pr",
+      title: "Board local open PR flow",
+    });
+    let activeLocals: FactoryLocalItem[] = [openPrLocal];
+    let activePrs: FactoryPullRequestProjection[] = [];
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject]),
+      readFactoryProject: vi.fn(async () => makeProjection(pwrAgntProject, activePrs)),
+      readFactoryLocalItems: vi.fn(async () => activeLocals),
+      advanceFactoryLocalStep: vi.fn(async () => {
+        activeLocals = [];
+        return {
+          ok: true as const,
+          action: "open_pr",
+          prNumber: 5301,
+          prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/5301",
+        };
+      }),
+      factoryAutopilot: vi.fn(async () => makeAutopilotSnapshot(pwrAgntProject)),
+      openFactoryThread: vi.fn(async () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    // Switch to Board -> Kanban and click the pre-PR card.
+    const boardTab = await screen.findByRole("tab", { name: /^Board/i });
+    await act(async () => {
+      fireEvent.click(boardTab);
+    });
+    const cardBtn = await screen.findByRole("button", { name: /Board local open PR flow/i });
+    await act(async () => {
+      fireEvent.click(cardBtn);
+    });
+
+    const drawer = await screen.findByTestId("factory-local-drawer");
+    await act(async () => {
+      fireEvent.click(within(drawer).getByRole("button", { name: /^Open PR$/i }));
+    });
+
+    // Receipt must appear in the Board drawer AND keep data-drawer="true" on the Board workspace.
+    const receipt = await screen.findByTestId("factory-accepted-action-receipt");
+    expect(receipt).toHaveTextContent(/#5301/);
+    const workspace = receipt.closest(".factory-board-v3__workspace") as HTMLElement;
+    expect(workspace).toHaveAttribute("data-drawer", "true");
+
+    // Once PR #5301 materializes on refresh, Board drawer transitions to PR #5301 instead of closing.
+    activePrs = [makePr({ number: 5301, title: "Board local open PR flow" })];
+    await act(async () => {
+      fireEvent.click(within(receipt).getByRole("button", { name: /^Refresh$/i }));
+    });
+    const prDrawer = await screen.findByTestId("factory-decision-drawer");
+    expect(within(prDrawer).getByText("#5301")).toBeVisible();
+  });
+
+  it("Finding 3 [P2]: displays Workflow Library save errors while inside the library subview in Policy overlay", async () => {
+    const saveError = "Workflow preset validation failed on disk.";
+    render(
+      <FactoryLocalAutopilotPanel
+        projects={[pwrAgntProject]}
+        selectedProject={pwrAgntProject}
+        snapshot={makeAutopilotSnapshot(pwrAgntProject)}
+        error={saveError}
+        workflowLibrary={{ workflows: [], snippets: [], assignments: {} }}
+        onSaveWorkflowLibrary={vi.fn(async () => undefined)}
+        onSelectProject={() => undefined}
+        onUpdateLocalPolicy={() => undefined}
+        onOpenBacklog={() => undefined}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Library$/i }));
+    });
+
+    const wrap = screen.getByTestId("factory-workflow-library-wrap");
+    const alerts = within(wrap).getAllByRole("alert").filter((el) => el.textContent?.includes(saveError));
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toBeVisible();
+  });
+
+  it("Finding 4 [P2]: surfaces error feedback in Backlog when Run dry-run fails", async () => {
+    const dryRunSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
+        enrolled: true,
+        mode: "dry_run",
+      },
+      issues: [],
+    };
+    const onCommand = vi.fn(async () => ({
+      ok: false as const,
+      error: "GitHub rate limit exceeded during dry-run evaluation.",
+    }));
+
+    render(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopSnapshot={dryRunSnap}
+        deliveryLoopProject={pwrAgntProject}
+        onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("factory-backlog-run-dry-run"));
+    });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/GitHub rate limit exceeded during dry-run evaluation/i);
+  });
+
+  it("Finding 5 [P2]: resets prePrReadState when the last tracked project is untracked", async () => {
+    const readLocals = vi.fn(async () => {
+      throw new Error("Transient pre-PR failure before untrack");
+    });
+    const listProjects = vi.fn()
+      .mockResolvedValueOnce([pwrAgntProject])
+      .mockResolvedValue([{ ...pwrAgntProject, tracked: false }]);
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: listProjects,
+      readFactoryProject: vi.fn(async () => makeProjection(pwrAgntProject, [])),
+      readFactoryLocalItems: readLocals,
+      factoryAutopilot: vi.fn(async (req: { action: string }) => {
+        if (req.action === "set_project_tracking") return { ok: true };
+        return makeAutopilotSnapshot(pwrAgntProject);
+      }),
+      openFactoryThread: vi.fn(async () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    // Initial pre-PR read fails and surfaces the warning.
+    await screen.findByTestId("factory-prepr-read-error");
+
+    // Open scope popover and untrack the last project.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("factory-scope"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("factory-scope-untrack"));
+    });
+
+    // With 0 tracked projects, the stale pre-PR warning must clear completely.
+    await waitFor(() => {
+      expect(screen.queryByTestId("factory-prepr-read-error")).toBeNull();
+    });
+    expect(screen.getByTestId("factory-refresh-status").textContent).not.toMatch(/Pre-PR/i);
+  });
+
+  it("Finding 6 [P2]: passes explicit projectKey to onChangeLinearTeam when primary snapshot is missing", async () => {
+    const docsSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: docsProject.key,
+      linearConnected: true,
+      githubConnected: false,
+      availableTrackers: { local: true, github: false, linear: true },
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(docsProject.key, { linearTeamKey: "DOC" }),
+        enrolled: true,
+        mode: "live",
+      },
+      issues: [],
+    };
+    const onChangeLinearTeam = vi.fn();
+
+    render(
+      <FactoryBacklogView
+        scope="all"
+        projects={[pwrAgntProject, docsProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopSnapshots={[docsSnap]}
+        deliveryLoopProject={pwrAgntProject}
+        onChangeLinearTeam={onChangeLinearTeam}
+        onDeliveryLoopCommand={vi.fn(async () => ({ ok: true as const, snapshot: docsSnap }))}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    const teamInput = screen.getByLabelText("Linear team");
+    await act(async () => {
+      fireEvent.change(teamInput, { target: { value: "DOCS2" } });
+      fireEvent.keyDown(teamInput, { key: "Enter" });
+    });
+
+    expect(onChangeLinearTeam).toHaveBeenCalledWith("DOCS2", docsProject.key);
+  });
+
+  it("Finding 7 [P3]: Timeline left-axis summary labels federated pre-PR rows with their owning host instead of 'local'", () => {
+    const peerItem = makeLocalItem({
+      key: "thread:peer-lab:codex:timeline-1",
+      projectKey: harborRemoteProject.key,
+      projectLabel: harborRemoteProject.label,
+      title: "Sync peer telemetry",
+      peer: { instanceId: "peer-lab", instanceLabel: "Lab Outpost" },
+    });
+
+    render(
+      <FactoryTimelineView
+        rows={[localItemToFactoryRow(peerItem)]}
+        observedAt={NOW}
+        onSelect={() => undefined}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    const axisLeft = screen.getByTestId("factory-timeline-axis-left");
+    expect(axisLeft.textContent).toMatch(/Lab Outpost/);
+    expect(axisLeft.textContent?.toLowerCase()).not.toContain("local");
   });
 });

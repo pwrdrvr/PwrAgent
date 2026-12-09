@@ -398,15 +398,18 @@ export function FactoryLocalAutopilotPanel(props: {
 
   if (libraryOpen && workflowLibrary && onSaveWorkflowLibrary) {
     return (
-      <FactoryWorkflowLibraryView
-        project={selectedProject}
-        projects={projects}
-        library={workflowLibrary}
-        skills={projectSkills}
-        configuredHarnesses={configuredHarnesses}
-        onSaveLibrary={onSaveWorkflowLibrary}
-        onBack={() => setLibraryOpen(false)}
-      />
+      <div className="factory-ap-local" data-testid="factory-workflow-library-wrap">
+        {error ? <p className="factory-banner factory-ap-error" role="alert">{error}</p> : null}
+        <FactoryWorkflowLibraryView
+          project={selectedProject}
+          projects={projects}
+          library={workflowLibrary}
+          skills={projectSkills}
+          configuredHarnesses={configuredHarnesses}
+          onSaveLibrary={onSaveWorkflowLibrary}
+          onBack={() => setLibraryOpen(false)}
+        />
+      </div>
     );
   }
 

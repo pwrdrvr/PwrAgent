@@ -400,13 +400,12 @@ export function useFactoryDeliveryLoops(options: {
     const session = ++sessionRef.current;
     let active = true;
     let cursor = 0;
-    const dispatchedKeys = new Set<string>();
+    const committedKeys = new Set<string>();
     const concurrency = Math.min(DELIVERY_LOOP_IPC_CONCURRENCY, pending.length);
 
     const worker = async () => {
       while (active && cursor < pending.length) {
         const entry = pending[cursor++]!;
-        dispatchedKeys.add(entry.projectKey);
         try {
           const result = await command({
             action: "snapshot",
@@ -415,6 +414,7 @@ export function useFactoryDeliveryLoops(options: {
             ...(refreshOnSync ? { refresh: true } : {}),
           });
           if (!active || sessionRef.current !== session) return;
+          committedKeys.add(entry.projectKey);
           setSnapshotsByProject((prev) => ({ ...prev, [entry.projectKey]: result }));
           setError(undefined);
         } catch {
@@ -430,7 +430,7 @@ export function useFactoryDeliveryLoops(options: {
       active = false;
       for (const entry of pending) {
         if (
-          !dispatchedKeys.has(entry.projectKey)
+          !committedKeys.has(entry.projectKey)
           && fetchedSignatureByKeyRef.current.get(entry.projectKey) === entry.signature
         ) {
           fetchedSignatureByKeyRef.current.delete(entry.projectKey);

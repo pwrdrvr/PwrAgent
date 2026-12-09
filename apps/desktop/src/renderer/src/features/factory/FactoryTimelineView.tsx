@@ -393,13 +393,29 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
         <div className="factory-timeline__left" ref={leftRailRef}>
           <div className="factory-timeline__axis-left" data-testid="factory-timeline-axis-left">
             <span className="factory-timeline__axis-left-label">
-              {projection.prCount > 0 && projection.localCount > 0
-                ? `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"} · ${projection.localCount} local`
-                : projection.localCount > 0
-                  ? `${projection.localCount} local ${projection.localCount === 1 ? "thread" : "threads"}`
-                  : projection.prCount > 0
-                    ? `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"}`
-                    : "Timeline"}
+              {(() => {
+                const timelineLocalItems = projection.groups
+                  .filter((group) => group.key === "local")
+                  .flatMap((group) => group.rows.map((item) => item.row.localItem))
+                  .filter((local): local is NonNullable<typeof local> => Boolean(local));
+                const axisPrePrLabels = resolveFactoryPrePrHostLabels(timelineLocalItems);
+                if (projection.prCount > 0 && projection.localCount > 0) {
+                  return `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"} · ${projection.localCount} ${axisPrePrLabels.boardCountSuffix}`;
+                }
+                if (projection.localCount > 0) {
+                  if (axisPrePrLabels.boardCountSuffix === "local") {
+                    return `${projection.localCount} local ${projection.localCount === 1 ? "thread" : "threads"}`;
+                  }
+                  const suffix = axisPrePrLabels.boardCountSuffix.startsWith("on ")
+                    ? ` ${axisPrePrLabels.boardCountSuffix}`
+                    : "";
+                  return `${projection.localCount} pre-PR ${projection.localCount === 1 ? "thread" : "threads"}${suffix}`;
+                }
+                if (projection.prCount > 0) {
+                  return `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"}`;
+                }
+                return "Timeline";
+              })()}
             </span>
           </div>
 

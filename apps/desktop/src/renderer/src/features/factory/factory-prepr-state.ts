@@ -197,6 +197,7 @@ export interface FactoryAcceptedActionReceipt {
   projectKey: string;
   projectLabel: string;
   sourceItemId: string;
+  sourceRowKey: string;
   sourceTitle: string;
   branch?: string;
   threadRef: string;
@@ -234,6 +235,7 @@ export function buildOpenPrActionReceipt(params: {
     projectKey: localItem.projectKey,
     projectLabel: localItem.projectLabel,
     sourceItemId: `${localItem.projectKey}::${localItem.key}`,
+    sourceRowKey: localItem.key,
     sourceTitle: localItem.title,
     ...(localItem.branch ? { branch: localItem.branch } : {}),
     threadRef: localItem.threadRef,
@@ -259,6 +261,7 @@ export function buildNextChunkActionReceipt(params: {
     projectKey: localItem.projectKey,
     projectLabel: localItem.projectLabel,
     sourceItemId: `${localItem.projectKey}::${localItem.key}`,
+    sourceRowKey: localItem.key,
     sourceTitle: localItem.title,
     ...(localItem.branch ? { branch: localItem.branch } : {}),
     threadRef: localItem.threadRef,
@@ -268,6 +271,14 @@ export function buildNextChunkActionReceipt(params: {
     ...(params.waveCount !== undefined ? { waveCount: params.waveCount } : {}),
     ...(params.turnId ? { turnId: params.turnId } : {}),
   };
+}
+
+export function receiptMatchesBoardSelection(
+  receipt: Pick<FactoryAcceptedActionReceipt, "sourceItemId" | "sourceRowKey">,
+  boardSelectedRowKey: string | undefined,
+): boolean {
+  if (!boardSelectedRowKey) return false;
+  return boardSelectedRowKey === receipt.sourceItemId || boardSelectedRowKey === receipt.sourceRowKey;
 }
 
 export interface FactoryReceiptMatchCandidate {
