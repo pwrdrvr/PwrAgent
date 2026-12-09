@@ -71,10 +71,39 @@ it("names a non-Codex job from the window's archive context", async () => {
     await result.current.archiveThread({ ...result.current.threads.find((thread) => thread.id === "b")!,
       source: "claude", title: "Repair build caching" });
   });
-  act(() => f.emit(progressEvent({ batchId: "claude-batch", queued: 0, completed: 0, total: 1,
+  act(() => f.emit(progressEvent({ batchId: "claude-batch", queued: 1, completed: 0, total: 2,
     active: [{ backend: "claude", threadId: "b", worktreePath: "/contrived/worktrees/mwzx9hhf/PwrAgnt" }] })));
   const rows = rowsOf(result.current);
   expect(rows?.filter(Boolean).map((row) => [row!.name, row!.checkout])).toEqual([["Repair build caching", "mwzx9hhf/PwrAgnt"]]);
+});
+
+// Caught: archiving one thread from the list showed its Undo card and a
+// "Cleaning up archived worktrees · 0 of 1" card naming the same thread. The
+// card is for batches; a lone cleanup this window started is the Undo card's.
+// Oracle over every small batch shape: shown unless the batch is exactly one
+// job, running, for a thread this window archived.
+it("leaves a lone cleanup this window started to the archive's own card", async () => {
+  const f = await mount();
+  const { result } = f.hook;
+  await act(async () => {
+    await result.current.archiveThread(result.current.threads.find((thread) => thread.id === "a")!);
+  });
+  const shapes = [[], ["a"], ["b"], ["a", "b"]];
+  let batch = 0;
+  for (const active of shapes) {
+    for (const queued of [0, 1]) {
+      for (const completed of [0, 1]) {
+        const total = active.length + queued + completed;
+        const batchId = `lone-${batch++}`;
+        act(() => f.emit(progressEvent({ batchId, queued, completed, total,
+          active: active.map((job) => ({ backend: "codex", threadId: job, worktreePath: `/contrived/worktrees/${job}/PwrAgnt` })) })));
+        const expected = active.length + queued > 0 && !(total === 1 && active[0] === "a");
+        const label = JSON.stringify({ active, queued, completed });
+        expect({ label, shown: result.current.archiveCleanupProgressNotice?.id })
+          .toEqual({ label, shown: expected ? `archive-cleanup:${batchId}` : undefined });
+      }
+    }
+  }
 });
 
 type Command =

@@ -5721,13 +5721,23 @@ export function useThreadNavigation(
           setArchiveCleanupProgress(undefined);
           return;
         }
+        // The owner publishes progress as "codex" for every backend; the job
+        // carries the archived thread's own.
+        const jobKey = (job: ArchiveCleanupProgress["active"][number]) =>
+          agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
+        // A lone cleanup for a thread this window archived already has that
+        // archive's Undo card naming it; a second card would repeat it. A
+        // failure still reports through the archive notice.
+        const [onlyJob] = progress.active;
+        if (progress.total === 1 && onlyJob && archiveCleanupContexts.current.has(jobKey(onlyJob))) {
+          setArchiveCleanupProgress(undefined);
+          return;
+        }
         // The owner names each thread from its cache; this window's archive
         // context and loaded rows cover a thread the owner had not cached.
         const active = progress.active.map((job) => {
           if (job.threadTitle) return job;
-          // The owner publishes progress as "codex" for every backend; the
-          // job carries the archived thread's own.
-          const key = agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
+          const key = jobKey(job);
           const threadTitle = archiveCleanupContexts.current.get(key)?.threadLink?.title
             ?? stateRef.current.rows?.threadRows.get(key)?.title;
           // An error context titles an untitled thread with its id.
