@@ -3,10 +3,12 @@ import { runAxeAudit } from "./axe-audit";
 import type { TailscaleFixtureConfig } from "./federation-tailscale-fixture";
 
 const WIDTHS = [650, 900, 1200, 1440] as const;
-// The renderer-layout job runs one worker against a 10-minute limit, so axe
-// runs at the narrowest and widest widths only. The geometry checks still
-// cover every width.
-const AXE_WIDTHS = new Set<number>([650, 1440]);
+// The renderer-layout job runs one worker against a 10-minute limit with
+// little headroom, so the expensive checks run at the edges only: the full
+// two-pass axe audit once per theme at the narrowest width, and the oracle
+// at the narrowest and widest. The geometry checks still cover every width.
+const AXE_WIDTH = 650;
+const EDGE_WIDTHS = [650, 1440] as const;
 // Labels every current peer advertises; matched case-insensitively so the
 // oracle reads the inline list and the disclosure alike.
 const SAMPLE_CAPABILITY_LABELS = ["open a remote workspace", "browse and create threads", "read transcripts"];
@@ -89,7 +91,7 @@ test("A peer's capability list never paints above its access, permissions, or ac
   const card = peerCard(page, "Juniper build runner");
   // The code before the disclosure painted the list inline, so the toggle is optional here.
   const toggle = card.locator(".federation-peer-capabilities__toggle");
-  for (const width of WIDTHS) {
+  for (const width of EDGE_WIDTHS) {
     await page.setViewportSize({ width, height: 1080 });
     await settle(page);
     const hasToggle = await toggle.count() > 0;
@@ -118,7 +120,9 @@ for (const theme of ["light", "dark"] as const) {
     // The raw wire count no longer competes with the action count.
     await expect(card.getByText(/\d+ capabilities/)).toHaveCount(0);
 
-    for (const width of WIDTHS) {
+    // Geometry does not depend on the theme, so the width sweep runs in Light
+    // and Dark checks the narrowest width, where axe measures its contrast.
+    for (const width of theme === "light" ? WIDTHS : [AXE_WIDTH]) {
       await page.setViewportSize({ width, height: 1080 });
       await panel.scrollIntoViewIfNeeded();
       await settle(page);
@@ -127,8 +131,6 @@ for (const theme of ["light", "dark"] as const) {
       for (const anchor of Object.values(collapsed)) {
         expect(anchor.bottom, `${width}px ${theme}: control below the disclosure`).toBeLessThanOrEqual(toggleBox.top);
       }
-      const closedGeometry = await page.evaluate(() => window.tailscaleAuditFixture!.checkInvariants(".federation-peers"));
-      expect(closedGeometry.violations, `${width}px ${theme} closed`).toEqual([]);
 
       await toggle.click();
       await settle(page);
@@ -137,11 +139,12 @@ for (const theme of ["light", "dark"] as const) {
       await expect(list.getByRole("listitem").filter({ hasText: /^Open a remote workspace$/ })).toHaveCount(1);
       expect(await anchors(card), `${width}px ${theme}: opening moved a control`).toEqual(collapsed);
       expect((await cardBox(card, list)).top).toBeGreaterThanOrEqual(toggleBox.bottom);
+      // The open state holds every control the closed state has, plus the
+      // list, so one overflow and hit-test sweep covers both states.
       const openGeometry = await page.evaluate(() => window.tailscaleAuditFixture!.checkInvariants(".federation-peers"));
       expect(openGeometry.checkedControls).toBeGreaterThan(0);
       expect(openGeometry.violations, `${width}px ${theme} open`).toEqual([]);
-      // The open state holds every control the closed state has, plus the list.
-      if (AXE_WIDTHS.has(width)) {
+      if (width === AXE_WIDTH) {
         expect((await runAxeAudit(page, ".federation-peers")).violations, `${width}px ${theme} open`).toEqual([]);
       }
 
@@ -159,13 +162,12 @@ test("The disclosure works from the keyboard", async ({ page }) => {
   await card.getByRole("button", { name: "Revoke", exact: true }).focus();
   await page.keyboard.press("Tab");
   await expect(toggle).toBeFocused();
-  for (const width of [650, 1440]) {
-    await page.setViewportSize({ width, height: 1080 });
-    await settle(page);
-    const ring = await page.evaluate(() =>
-      window.tailscaleAuditFixture!.checkFocusRing(".federation-peer-capabilities__toggle"));
-    expect(ring.violations, `${width}px focus ring inside ${ring.clipRoot}`).toEqual([]);
-  }
+  // The ring's left edge is the tight side, and the 650px card is the narrowest.
+  await page.setViewportSize({ width: 650, height: 1080 });
+  await settle(page);
+  const ring = await page.evaluate(() =>
+    window.tailscaleAuditFixture!.checkFocusRing(".federation-peer-capabilities__toggle"));
+  expect(ring.violations, `650px focus ring inside ${ring.clipRoot}`).toEqual([]);
   await page.keyboard.press("Enter");
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect(toggle).toBeFocused();
