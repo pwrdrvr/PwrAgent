@@ -20,10 +20,12 @@ import {
   disposeLocalThread,
   formatWorkflowBadgeChecklist,
   isFactoryLocalThread,
+  factoryOpenPrAuthority,
   resolveEffectiveProjectWorkflow,
   resolveStepPromptText,
   resolveWorkflowPromptSkills,
   type FactoryLocalGitSummary,
+  type FactoryLocalLandingMethod,
   type FactoryLocalItem,
   type FactoryLocalReviewState,
   type FactoryProjectSkillCatalogEntry,
@@ -211,6 +213,9 @@ export interface FactoryLocalItemsPorts {
   readContinuationRecord?: (backend: AppServerBackendKind, threadId: string) => FactoryThreadContinuationRecord | undefined;
   listOpenThreadTodos?: (identity: { backend: AppServerBackendKind; threadId: string }) => readonly ThreadTodo[];
   readRepoWorkflow?: (projectKey: string) => { name?: string; steps: FactoryWorkflowStep[] } | undefined;
+  localBaseRef?: (projectKey: string) => string | undefined;
+  isLocalOnly?: (projectKey: string) => boolean;
+  readLandingWarning?: (projectKey: string, baseRef: string) => Promise<string | undefined>;
   projectLabel: (projectKey: string) => string;
   repositoryKey?: (projectKey: string) => string | undefined;
   hasOpenPullRequest?: (identity: { backend: AppServerBackendKind; threadId: string }, thread: NavigationThreadSummary) => boolean;
@@ -424,9 +429,10 @@ export async function settleFactoryWorkflowRun(
     projectKey,
     library,
     ports.readRepoWorkflow?.(projectKey),
+    ports.isLocalOnly?.(projectKey),
   );
   const gitState = thread.gitWorkingState;
-  const headOid = await readCheckoutHeadOid(primaryDir.path, ports);
+  const headOid = await readCheckoutHeadOid(primaryDir.worktreePath ?? primaryDir.path, ports);
   const gitSummary: FactoryLocalGitSummary = {
     dirtyFiles: gitState?.dirtyFiles ?? 0,
     dirtyAdditions: gitState?.dirtyAdditions ?? 0,
@@ -493,6 +499,8 @@ function summarizeThreadReview(
     open: 0,
     rounds,
     ...(headOid ? { headOid } : {}),
+    ...(latest.context?.headCommit ? { reviewedHeadOid: latest.context.headCommit } : {}),
+    ...(latest.context?.baseCommit ? { baseOid: latest.context.baseCommit } : {}),
     reviewId: latest.id,
   };
 }
@@ -582,7 +590,7 @@ export async function collectFactoryLocalItems(
         agentRunning,
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
-        hasPendingContinuation: Boolean(prelimContinuation),
+        hasPendingContinuation: Boolean(prelimContinuation || (!isRemote && ports.isLocalOnly?.(projectKey ?? ""))),
         gitWorkingState: thread.gitWorkingState,
       },
       trackedSet,
@@ -598,7 +606,7 @@ export async function collectFactoryLocalItems(
     ...new Set(
       eligibleThreads
         .filter((entry) => !entry.isRemote && Boolean(entry.primaryDir.path))
-        .map((entry) => entry.primaryDir.path),
+        .map((entry) => entry.primaryDir.worktreePath ?? entry.primaryDir.path),
     ),
   ];
   if (localPathsToRead.length > 0) {
@@ -635,14 +643,16 @@ export async function collectFactoryLocalItems(
       projectKey,
       library,
       ports.readRepoWorkflow?.(projectKey),
+      !isRemote && ports.isLocalOnly?.(projectKey),
     );
     const autopilotMode = ports.readProjectAutopilotMode(projectKey);
     const gitState = thread.gitWorkingState;
     const branch = primaryDir.gitBranch?.trim() || undefined;
     const detached = !branch || branch === "HEAD";
-    const baseBranch = gitState?.baseBranch?.trim() || "main";
+    const localBase = effectiveWorkflow.prMode === "local" ? ports.localBaseRef?.(projectKey) : undefined;
+    const baseBranch = localBase?.slice("refs/heads/".length) || gitState?.baseBranch?.trim() || "main";
     const headOid = !isRemote
-      ? headOidByPath.get(primaryDir.path)
+      ? headOidByPath.get(primaryDir.worktreePath ?? primaryDir.path)
       : (gitState?.baseTipCommit && gitState.baseAheadCommitCount === 0
         ? gitState.baseTipCommit
         : review.headOid);
@@ -657,6 +667,31 @@ export async function collectFactoryLocalItems(
       ...(gitState?.baseBehindCommitCount !== undefined ? { baseBehindCommitCount: gitState.baseBehindCommitCount } : {}),
       ...(gitState?.isBehindBase !== undefined ? { isBehindBase: gitState.isBehindBase } : {}),
     };
+    if (localBase && headOid) {
+      const git = ports.git ?? defaultThreadGitRunner;
+      const cwd = primaryDir.worktreePath ?? primaryDir.path;
+      const [baseOid, status] = await Promise.all([
+        git(cwd, ["rev-parse", "--verify", localBase]).then((output) => output.trim(), () => ""),
+        git(cwd, ["status", "--porcelain", "--untracked-files=all"]).catch(() => undefined),
+      ]);
+      if (status !== undefined) {
+        const rows = status.split(/\r?\n/).filter(Boolean);
+        gitSummary.untrackedFiles = rows.filter((row) => row.startsWith("??")).length;
+        gitSummary.dirtyFiles = rows.length - gitSummary.untrackedFiles;
+      }
+      if (baseOid) {
+        const counts = (await git(cwd, ["rev-list", "--left-right", "--count", `${baseOid}...${headOid}`]).catch(() => "")).trim();
+        if (/^\d+\s+\d+$/.test(counts)) {
+          const [behind, ahead] = counts.split(/\s+/).map(Number);
+          Object.assign(gitSummary, { baseTipCommit: baseOid, baseAheadCommitCount: ahead, baseBehindCommitCount: behind, isBehindBase: Boolean(behind) });
+        }
+      }
+    }
+    if (effectiveWorkflow.prMode === "local" && !agentRunning
+      && gitSummary.dirtyFiles + gitSummary.untrackedFiles + (gitSummary.baseAheadCommitCount ?? 0) === 0) continue;
+    const landed = effectiveWorkflow.steps.find((step) => step.kind === "land_local");
+    if (landed && headOid && gitSummary.dirtyFiles + gitSummary.untrackedFiles === 0
+      && run?.done.some((entry) => entry.stepId === landed.id && entry.headOid === headOid)) continue;
 
     // Pure in-memory reconciliation on read (0 SQLite writes; event-driven settlement persists).
     if (run?.running && !agentRunning && review.status !== "running") {
@@ -707,6 +742,13 @@ export async function collectFactoryLocalItems(
       effectiveWorkflow.steps,
       run,
     );
+    const nextLanding = localBase && plan.find((entry) => entry.step.kind === "land_local" && entry.status === "current");
+    const localLandingWarning = localBase && nextLanding ? await ports.readLandingWarning?.(projectKey, localBase) : undefined;
+    if (localLandingWarning && nextLanding) {
+      nextLanding.status = "blocked";
+      nextLanding.blockedReason = localLandingWarning;
+      nextLanding.subLabel = "Checkout dirty";
+    }
     const disposition = disposeLocalThread({
       plan,
       autopilotMode,
@@ -764,6 +806,7 @@ export async function collectFactoryLocalItems(
       workflowId: effectiveWorkflow.workflowId,
       workflowName: effectiveWorkflow.workflowName,
       prMode: effectiveWorkflow.prMode,
+      ...(localLandingWarning ? { localLandingWarning } : {}),
       plan,
       disposition,
       badges,
@@ -796,10 +839,12 @@ export interface FactoryOpenLocalPrResult {
 }
 
 export interface FactoryOpenLocalPrPorts {
+  authorize?: () => Promise<void>;
   git?: ThreadGitRunner;
   resolveWorktree: (backend: AppServerBackendKind, threadId: string) => Promise<{
     cwd: string;
     origin: GitHubRepoRef;
+    remoteName?: string;
     title: string;
     baseBranch: string;
     badges: FactoryLocalItem["badges"];
@@ -837,6 +882,7 @@ export async function openFactoryLocalPullRequest(
   const git = ports.git ?? defaultThreadGitRunner;
   const resolved = await ports.resolveWorktree(request.backend, request.threadId);
   const { cwd, origin, baseBranch } = resolved;
+  const remote = resolved.remoteName ?? "origin";
 
   const statusOut = (await git(cwd, ["status", "--porcelain"])).trim();
   if (statusOut.length > 0) {
@@ -852,16 +898,22 @@ export async function openFactoryLocalPullRequest(
     await git(cwd, ["switch", "-c", targetBranch], { timeoutMs: 30_000 });
     branch = targetBranch;
   }
+  if (branch === baseBranch) throw new Error("Open a pull request from a branch other than the base branch.");
 
-  await git(cwd, ["fetch", "origin", baseBranch], { timeoutMs: 60_000 }).catch(() => "");
-  const behindRaw = (await git(cwd, ["rev-list", "--count", `HEAD..origin/${baseBranch}`]).catch(() => "0")).trim();
+  await git(cwd, ["fetch", "--", remote, baseBranch], { timeoutMs: 60_000 }).catch(() => "");
+  const behindRaw = (await git(cwd, ["rev-list", "--count", `HEAD..refs/remotes/${remote}/${baseBranch}`]).catch(() => "0")).trim();
   const behindCount = Number.parseInt(behindRaw, 10) || 0;
   if (behindCount > 0 && resolved.rebaseRequired && !request.ignoreBehindBase) {
-    throw new Error(`Branch is ${behindCount} commit${behindCount === 1 ? "" : "s"} behind origin/${baseBranch}. Rebase first or use Open PR now.`);
+    throw new Error(`Branch is ${behindCount} commit${behindCount === 1 ? "" : "s"} behind ${remote}/${baseBranch}. Rebase first or use Open PR now.`);
   }
 
   const headOid = (await git(cwd, ["rev-parse", "HEAD"])).trim();
-  await git(cwd, ["push", "--set-upstream", "origin", `HEAD:refs/heads/${branch}`], { timeoutMs: 120_000 });
+  await ports.authorize?.();
+  if (ports.authorize) {
+    await git(cwd, ["push", "--", remote, `${headOid}:refs/heads/${branch}`], { timeoutMs: 120_000 });
+  } else {
+    await git(cwd, ["push", "--set-upstream", "--", remote, `HEAD:refs/heads/${branch}`], { timeoutMs: 120_000 });
+  }
 
   const checklist = formatWorkflowBadgeChecklist(resolved.badges, headOid);
   const baseBody = request.body?.trim() || `Opened from PwrAgent Factory (${branch}).`;
@@ -869,6 +921,7 @@ export async function openFactoryLocalPullRequest(
   const prTitle = (request.title?.trim() || resolved.title || branch).slice(0, 250);
   const draft = request.draft === true;
 
+  await ports.authorize?.();
   const created = await ports.requestGithub(
     { host: origin.host, owner: origin.owner, repo: origin.repo, provider: "github" },
     {
@@ -930,6 +983,7 @@ export interface FactoryAdvanceLocalStepRequest {
   commitMessage?: string;
   branchName?: string;
   draft?: boolean;
+  landing?: { method: FactoryLocalLandingMethod; headOid: string; baseOid: string };
 }
 
 export interface FactoryAdvanceLocalStepResult {
@@ -952,6 +1006,9 @@ export interface FactoryAdvanceLocalStepPorts {
   startManagedReview: (params: { backend: AppServerBackendKind; threadId: string; baseBranch: string }) => Promise<void>;
   declineOpenReviewFindings: (params: { backend: AppServerBackendKind; threadId: string; reviewId?: string; reason: string }) => Promise<void>;
   openLocalPullRequest: (request: FactoryOpenLocalPrRequest) => Promise<FactoryOpenLocalPrResult>;
+  verifyLocal?: (item: FactoryLocalItem) => Promise<{ headOid: string; baseOid: string }>;
+  rebaseLocal?: (item: FactoryLocalItem) => Promise<void>;
+  landLocal?: (item: FactoryLocalItem, landing: NonNullable<FactoryAdvanceLocalStepRequest["landing"]>) => Promise<string>;
   now?: () => number;
 }
 
@@ -1036,6 +1093,7 @@ export async function advanceFactoryLocalStep(
   }
 
   if (request.override === "open_pr_now") {
+    if (item.prMode === "local") throw new Error("This project uses local delivery.");
     const pr = await ports.openLocalPullRequest({
       projectKey: request.projectKey,
       backend: request.backend,
@@ -1050,6 +1108,9 @@ export async function advanceFactoryLocalStep(
   const targetStep = item.plan.find((entry) => entry.step.id === request.stepId);
   if (!targetStep) {
     throw new Error("Workflow step no longer exists for this thread.");
+  }
+  if (item.prMode === "local" && (request.override === "skip" || request.override === "continue_without_fixing")) {
+    throw new Error("Local delivery requires verification and independent review at the current head.");
   }
 
   if (request.override === "continue_gate") {
@@ -1123,6 +1184,38 @@ export async function advanceFactoryLocalStep(
   }
 
   const step = targetStep.step;
+  if (step.kind === "verify" || step.kind === "land_local") {
+    if (!item.headOid || !item.git.baseTipCommit || item.agentRunning || item.review.status === "running") {
+      throw new Error("Wait for an idle worktree and a valid local base.");
+    }
+    let proof: { headOid: string; baseOid: string };
+    let commit: string | undefined;
+    if (step.kind === "verify" && ports.verifyLocal) {
+      try {
+        proof = await ports.verifyLocal(item);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "Verification failed.";
+        ports.saveWorkflowRun(appendLog({ ...baseRun, failed: { stepId: step.id, headOid: item.headOid, reason, at: now } },
+          { stepId: step.id, stepLabel: step.label, event: "failed", detail: reason }));
+        throw error;
+      }
+    } else if (step.kind === "land_local" && ports.landLocal && request.landing) {
+      const { method, headOid, baseOid } = request.landing;
+      if ((method !== "squash" && method !== "fast_forward") || headOid !== item.headOid || baseOid !== item.git.baseTipCommit
+        || targetStep.status !== "current" || item.disposition.nextStep?.step.id !== step.id) {
+        throw new Error("Local landing clearance changed. Refresh and verify the current head and base.");
+      }
+      proof = { headOid, baseOid };
+      commit = await ports.landLocal(item, request.landing);
+    } else {
+      throw new Error("This local delivery action is unavailable.");
+    }
+    ports.saveWorkflowRun(appendLog({
+      ...baseRun, running: undefined, failed: undefined,
+      done: [...baseRun.done.filter((entry) => entry.stepId !== step.id), { stepId: step.id, ...proof, at: now }],
+    }, { stepId: step.id, stepLabel: step.label, event: "passed", headOid: proof.headOid, detail: commit }));
+    return { ok: true, action: commit ? "landed_locally" : "verified_locally", ...(commit ? { commit } : {}) };
+  }
   if (step.kind === "commit") {
     const suggestedBranch = item.detached ? ` Create a branch named \`${slugifyBranchName(item.title)}\` first.` : "";
     const prompt = `Commit your current work with a clear conventional commit message.${suggestedBranch} Do not push or open a pull request yet.`;
@@ -1200,7 +1293,13 @@ export async function advanceFactoryLocalStep(
   }
 
   if (step.kind === "rebase") {
-    const prompt = `Fetch origin and rebase this branch locally onto \`origin/${item.baseBranch}\`. Resolve any merge conflicts and verify tests still pass, without pushing yet.`;
+    if (item.prMode === "local" && ports.rebaseLocal && !item.git.rebaseInProgress && !item.git.conflictedFiles?.length) {
+      await ports.rebaseLocal(item);
+      return { ok: true, action: "rebased_locally" };
+    }
+    const prompt = item.prMode === "local"
+      ? `Rebase this worktree onto the local branch \`refs/heads/${item.baseBranch}\` using local Git. Resolve any merge conflicts. Leave the worktree clean and do not fetch or push.`
+      : `Fetch origin and rebase this branch locally onto \`origin/${item.baseBranch}\`. Resolve any merge conflicts and verify tests still pass, without pushing yet.`;
     const submitted = await ports.submitThreadReply({ backend: request.backend, threadId: request.threadId, prompt });
     ports.saveWorkflowRun(
       appendLog(
@@ -1216,7 +1315,7 @@ export async function advanceFactoryLocalStep(
     projectKey: request.projectKey,
     backend: request.backend,
     threadId: request.threadId,
-    draft: request.draft ?? step.draft,
+    draft: request.draft ?? (factoryOpenPrAuthority(step) === "auto_draft" || step.draft === true),
     branchName: request.branchName,
   });
   return { ok: true, action: "opened_pr", prNumber: pr.prNumber, prUrl: pr.prUrl };

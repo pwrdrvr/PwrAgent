@@ -29,8 +29,38 @@ const A11Y_EXTRA_RULES = [
 
 const PR_SHOT_DIR = resolve(import.meta.dirname, "../../../.local/pr-screenshots");
 const CAPTURE_SHOTS = process.env.CAPTURE_GUIDED_SETUP_SHOTS === "1";
+const CAPTURE_PW377 = process.env.CAPTURE_PW377;
 
 test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layout", () => {
+  test("PWR-377 authority and local delivery fit and remain keyboard accessible", async ({ page }) => {
+    for (const theme of ["light", "dark"]) {
+      for (const scene of ["setup-open-pr", "setup-local-delivery"]) {
+        await page.setViewportSize({ width: 1200, height: 1000 });
+        await page.goto(`/factory-guided-setup.html?scene=${scene}&theme=${theme}`);
+        const panel = page.getByTestId(scene === "setup-open-pr" ? "factory-setup-step-authority" : "factory-setup-step-workflow");
+        await expect(panel).toBeVisible();
+        if (CAPTURE_PW377) {
+          await mkdir(PR_SHOT_DIR, { recursive: true });
+          await panel.screenshot({ path: resolve(PR_SHOT_DIR, `pwr377-${CAPTURE_PW377}-${scene}-${theme}.png`) });
+        }
+        if (CAPTURE_PW377 === "before") continue;
+        await page.setViewportSize({ width: 650, height: 1080 });
+        if (scene === "setup-open-pr") {
+          const group = panel.getByRole("radiogroup", { name: "Open PR authority" });
+          const ask = group.getByRole("radio", { name: "Asks you first" });
+          await expect(ask).toBeVisible();
+          await ask.press("ArrowRight");
+          await expect(group.getByRole("radio", { name: "Auto (Draft PR)" })).toBeFocused();
+          await expect(group.getByRole("radio", { name: "Auto (Draft PR)" })).toHaveAttribute("aria-checked", "true");
+        } else {
+          await expect(panel.getByText("Independent local review")).toBeVisible();
+          await expect(panel.getByText("pnpm test")).toBeVisible();
+        }
+        expect(await page.evaluate(() => window.guidedSetupInvariants!.checkGeometry("pwr377"))).toEqual([]);
+      }
+    }
+  });
+
   test("geometric, hit-test, and zero-overflow invariants hold across 1440/900/440px for every scene", async ({ page }) => {
     for (const vp of VIEWPORTS) {
       await page.setViewportSize({ width: vp.width, height: vp.height });

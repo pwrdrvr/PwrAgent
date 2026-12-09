@@ -50,6 +50,7 @@ export interface UseFactoryGuidedWorkspaceInput {
   readHealthBySource: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
   attemptsByItem: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
   prTiming?: "early" | "late";
+  openPrAuthority?: import("@pwragent/shared/factory-workflow").FactoryOpenPrAuthority;
   trackingError?: string;
 }
 
@@ -85,8 +86,10 @@ export function useFactoryGuidedWorkspace(
     readHealthBySource,
     attemptsByItem,
     prTiming = "early",
+    openPrAuthority,
     trackingError,
   } = input;
+  const localOnly = Boolean(primaryProject?.isGitRepository && !primaryProject.origin);
 
   const [setupStateByProject, setSetupStateByProject] = useState<
     Record<string, FactoryProjectSetupLocalState>
@@ -143,7 +146,7 @@ export function useFactoryGuidedWorkspace(
     const enabledTrackers = deliveryLoopSnapshot?.config.enabledTrackers ?? ["local", "github"];
     const linearConnected = Boolean(deliveryLoopSnapshot?.linearConnected);
     const redMainOn = deliveryLoopSnapshot?.config.redMainEnabled !== false;
-    return [
+    const options: FactorySetupIntakeOption[] = [
       {
         id: "local",
         kind: "todo",
@@ -181,7 +184,8 @@ export function useFactoryGuidedWorkspace(
         enabled: linearConnected && enabledTrackers.includes("linear"),
       },
     ];
-  }, [deliveryLoopSnapshot, primaryProject?.origin]);
+    return options.filter((source) => !localOnly || source.kind === "todo" || source.kind === "linear");
+  }, [deliveryLoopSnapshot, localOnly, primaryProject?.origin]);
 
   const setupPlan = useMemo<FactoryDryRunPlan | undefined>(() => {
     if (!primaryProject) return undefined;
@@ -219,6 +223,7 @@ export function useFactoryGuidedWorkspace(
       localHost,
       remoteOwner,
       autopilotMode: autopilotSnapshot?.policy.autopilot.mode ?? "off",
+      openPrAuthority,
       deliveryLoop: deliveryLoopSnapshot
         ? {
           enrolled: deliveryLoopSnapshot.config.enrolled,
@@ -230,7 +235,7 @@ export function useFactoryGuidedWorkspace(
       federationPolicy,
       now: Date.now(),
     });
-  }, [autopilotSnapshot?.policy.autopilot.mode, deliveryLoopSnapshot, federationPolicy, localHost, primaryProject, remoteOwner]);
+  }, [autopilotSnapshot?.policy.autopilot.mode, deliveryLoopSnapshot, federationPolicy, localHost, openPrAuthority, primaryProject, remoteOwner]);
 
   const setupProgress = useMemo<FactorySetupProgress | undefined>(() => {
     if (!primaryProject) return undefined;
@@ -239,7 +244,7 @@ export function useFactoryGuidedWorkspace(
       ? `${primaryProject.origin.owner}/${primaryProject.origin.repository}`
       : primaryProject.label;
     const firstReadError = trackingError ?? fleetEntry?.error;
-    const firstReadSucceeded = Boolean(fleetEntry?.inventory);
+    const firstReadSucceeded = localOnly || Boolean(fleetEntry?.inventory);
     const enabledCount = setupIntakeSources.filter((s) => s.connected && s.enabled).length;
     const workflowConfigured = Boolean(
       localState?.workflowSavedAt
@@ -249,7 +254,7 @@ export function useFactoryGuidedWorkspace(
     const dispatchCount = setupPlan?.rows.filter((r) => r.decision === "dispatch").length ?? 0;
     const mode = autopilotSnapshot?.policy.autopilot.mode ?? "off";
     const modeLabel = mode === "semi_auto" ? "Semi-auto" : mode === "observe" ? "Observe" : mode === "enforce" ? "Enforce" : "Off";
-    const timingLabel = prTiming === "late" ? "PR Late" : "PR Early";
+    const timingLabel = localOnly ? "Local delivery" : prTiming === "late" ? "PR Late" : "PR Early";
 
     return deriveFactorySetupProgress({
       projectKey: primaryProject.key,
@@ -278,6 +283,7 @@ export function useFactoryGuidedWorkspace(
     deliveryLoopSnapshot?.config.enrolled,
     fleetEntry?.error,
     fleetEntry?.inventory,
+    localOnly,
     prTiming,
     primaryProject,
     setupIntakeSources,
@@ -312,7 +318,7 @@ export function useFactoryGuidedWorkspace(
     const err = trackingError ?? fleetEntry?.error;
     const status: FactorySetupReceipt["status"] = err
       ? "failed"
-      : fleetEntry?.inventory
+      : localOnly || fleetEntry?.inventory
         ? "ok"
         : "reading";
     const openPrs = fleetEntry?.inventory?.pullRequests.length ?? 0;
@@ -329,10 +335,12 @@ export function useFactoryGuidedWorkspace(
       status,
       firstReadAt: fleetEntry?.inventory?.authority.observedAt ?? Date.now(),
       checkoutPath: primaryProject.path || repoSlug,
-      branch: "main",
+      branch: localOnly ? autopilotSnapshot?.policy.source.ref.replace(/^refs\/heads\//, "") || "main" : "main",
       owner: actingOwner,
       remote: Boolean(primaryProject.remoteOnly),
+      localOnly,
       policySource: isRepoPolicy ? "factory-md" : "defaults",
+      ...(localOnly ? { policySummaryText: "Local delivery, independent review, landing by you." } : {}),
       intake: setupIntakeSources.map((src) => ({
         id: src.id,
         label: src.label,
@@ -362,9 +370,11 @@ export function useFactoryGuidedWorkspace(
   }, [
     actingOwner,
     autopilotSnapshot?.policy.source.found,
+    autopilotSnapshot?.policy.source.ref,
     autopilotSnapshot?.repoPolicyFound,
     fleetEntry?.error,
     fleetEntry?.inventory,
+    localOnly,
     localItems,
     primaryProject,
     queueItems,

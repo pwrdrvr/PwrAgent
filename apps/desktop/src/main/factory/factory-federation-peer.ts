@@ -192,6 +192,9 @@ export function validateFactoryRemoteAdvanceStepRequest(
   if (record.draft !== undefined && typeof record.draft !== "boolean") {
     throw new Error("draft must be a boolean.");
   }
+  if (record.landing !== undefined) {
+    throw new Error("Confirm local landing from the machine that owns the checkout.");
+  }
   return {
     projectKey,
     backend: record.backend,

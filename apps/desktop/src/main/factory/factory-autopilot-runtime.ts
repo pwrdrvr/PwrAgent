@@ -54,6 +54,7 @@ import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-brea
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
 import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
 import { readFactoryOrigin } from "./factory-branch-evidence";
+import { localDeliveryGit, readFactoryLocalBaseRef } from "./factory-local-delivery";
 import type { FactoryLinkedThreadRef } from "./factory-linked-threads";
 import { registeredFactoryProject } from "./factory-local-authority";
 import { parseFactoryProjectPolicy } from "../settings/factory-project-policy";
@@ -210,7 +211,13 @@ export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: Fact
 }
 
 export interface DefaultBranchPolicyReader {
-  readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy>;
+  readDefaultBranchPolicy(projectDir: string, localBaseRef?: string): Promise<ParsedFactoryPolicy>;
+}
+
+async function resolveFactoryPolicyRef(projectDir: string, ref: string) {
+  if (!ref.startsWith("refs/heads/")) return undefined;
+  const oid = await git(projectDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
+  return oid && isGitObjectId(oid) ? { ref, oid: oid.toLowerCase() } : undefined;
 }
 
 /**
@@ -223,8 +230,8 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
   const cache = new Map<string, { oid: string; ref: string; result: ParsedFactoryPolicy }>();
   const inFlight = new Map<string, Promise<ParsedFactoryPolicy>>();
 
-  async function readUncoalesced(projectDir: string): Promise<ParsedFactoryPolicy> {
-    const resolved = await resolveDefaultBranchTip(projectDir);
+  async function readUncoalesced(projectDir: string, localBaseRef?: string): Promise<ParsedFactoryPolicy> {
+    const resolved = localBaseRef ? await resolveFactoryPolicyRef(projectDir, localBaseRef) : await resolveDefaultBranchTip(projectDir);
     if (!resolved) {
       return {
         policy: defaultFactoryPolicy({
@@ -339,13 +346,14 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
   }
 
   return {
-    readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy> {
-      const pending = inFlight.get(projectDir);
+    readDefaultBranchPolicy(projectDir: string, localBaseRef?: string): Promise<ParsedFactoryPolicy> {
+      const key = localBaseRef ? `${projectDir}\0${localBaseRef}` : projectDir;
+      const pending = inFlight.get(key);
       if (pending) return pending;
-      const promise = readUncoalesced(projectDir).finally(() => {
-        if (inFlight.get(projectDir) === promise) inFlight.delete(projectDir);
+      const promise = readUncoalesced(projectDir, localBaseRef).finally(() => {
+        if (inFlight.get(key) === promise) inFlight.delete(key);
       });
-      inFlight.set(projectDir, promise);
+      inFlight.set(key, promise);
       return promise;
     },
   };
@@ -387,6 +395,9 @@ async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: strin
       return { ref: candidate, oid: entry.commitOid };
     }
   }
+  const localRef = await readFactoryLocalBaseRef(localDeliveryGit, projectDir).catch(() => undefined);
+  const oid = localRef && await git(projectDir, ["rev-parse", "--verify", `${localRef}^{commit}`]);
+  if (localRef && oid && isGitObjectId(oid)) return { ref: localRef, oid: oid.toLowerCase() };
   return undefined;
 }
 

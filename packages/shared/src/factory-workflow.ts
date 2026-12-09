@@ -10,14 +10,34 @@ export const FACTORY_WORKFLOW_STEP_KINDS = [
   "prompt",
   "rebase",
   "open_pr",
+  "verify",
+  "land_local",
 ] as const;
 export type FactoryWorkflowStepKind = (typeof FACTORY_WORKFLOW_STEP_KINDS)[number];
 
-export const FACTORY_WORKFLOW_GATES = ["auto", "pause", "ask"] as const;
+export const FACTORY_OPEN_PR_AUTHORITIES = ["ask", "auto_draft", "auto_ready"] as const;
+export type FactoryOpenPrAuthority = (typeof FACTORY_OPEN_PR_AUTHORITIES)[number];
+export const FACTORY_OPEN_PR_AUTHORITY_LABELS = {
+  ask: "Asks you first",
+  auto_draft: "Auto (Draft PR)",
+  auto_ready: "Auto (Ready PR)",
+} satisfies Record<FactoryOpenPrAuthority, string>;
+
+export const FACTORY_WORKFLOW_GATES = ["auto", "pause", ...FACTORY_OPEN_PR_AUTHORITIES] as const;
 export type FactoryWorkflowGate = (typeof FACTORY_WORKFLOW_GATES)[number];
 
 export type FactoryWorkflowPromptWhen = "always" | "logic";
-export type FactoryPrMode = "early" | "late";
+export type FactoryPrMode = "early" | "late" | "local";
+
+export function factoryOpenPrAuthority(step?: Pick<FactoryWorkflowStep, "gate" | "draft">): FactoryOpenPrAuthority {
+  if (step?.gate === "auto_draft" || step?.gate === "auto_ready") return step.gate;
+  if (step?.gate === "auto") return step.draft ? "auto_draft" : "auto_ready";
+  return "ask";
+}
+
+export function withFactoryOpenPrAuthority(step: FactoryWorkflowStep, authority: FactoryOpenPrAuthority): FactoryWorkflowStep {
+  return { ...step, gate: authority === "ask" ? "ask" : "auto", draft: authority === "auto_draft" };
+}
 
 export const MAX_FACTORY_WORKFLOW_NAME_LENGTH = 80;
 export const MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH = 40;
@@ -75,6 +95,7 @@ export interface FactoryPromptSnippet {
 
 export interface FactoryProjectWorkflowAssignment {
   workflowId: string;
+  openPrAuthority?: FactoryOpenPrAuthority;
   override?: {
     basedOnRevision: number;
     steps: FactoryWorkflowStep[];
@@ -87,9 +108,17 @@ export interface FactoryWorkflowLibrarySnapshot {
   assignments: Record<string, FactoryProjectWorkflowAssignment>;
 }
 
+export function withProjectOpenPrAuthority(
+  library: FactoryWorkflowLibrarySnapshot, projectKey: string, openPrAuthority: FactoryOpenPrAuthority,
+): FactoryWorkflowLibrarySnapshot {
+  const assignment = library.assignments[projectKey] ?? { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID };
+  return { ...library, assignments: { ...library.assignments, [projectKey]: { ...assignment, openPrAuthority } } };
+}
+
 export interface FactoryWorkflowCompletedStep {
   stepId: string;
   headOid: string;
+  baseOid?: string;
   patchIds?: string[];
   badge?: string;
   at: number;
@@ -174,6 +203,8 @@ export interface FactoryLocalDisposition {
 
 export interface FactoryLocalReviewState {
   status: "none" | "running" | "open" | "clean";
+  baseOid?: string;
+  reviewedHeadOid?: string;
   open: number;
   rounds: number;
   headOid?: string;
@@ -193,6 +224,7 @@ export interface FactoryLocalGitSummary {
   rebaseInProgress?: boolean;
   conflictedFiles?: string[];
   changedFiles?: string[];
+  baseTipCommit?: string;
 }
 
 export const FACTORY_FEDERATION_CAPABILITY = "factory_federation_v1" satisfies FederationCapability;
@@ -229,6 +261,7 @@ export interface FactoryLocalItem {
   workflowId: string;
   workflowName: string;
   prMode: FactoryPrMode;
+  localLandingWarning?: string;
   plan: FactoryPlannedStep[];
   disposition: FactoryLocalDisposition;
   badges: FactoryLocalBadge[];
@@ -282,6 +315,8 @@ export type FactoryAdvanceLocalStepOverrideKind =
   | "release_hold"
   | "commit_only";
 
+export type FactoryLocalLandingMethod = "squash" | "fast_forward";
+
 export interface FactoryReadLocalItemsRequest {
   projectKeys: string[];
 }
@@ -305,6 +340,7 @@ export interface FactoryAdvanceLocalStepRequestPayload {
   commitMessage?: string;
   branchName?: string;
   draft?: boolean;
+  landing?: { method: FactoryLocalLandingMethod; headOid: string; baseOid: string };
   /** Owning Federation peer when advancing a remote pre-PR thread. */
   instanceId?: string;
   /** Owning peer's local `directory:...` project key when advancing remotely. */
@@ -349,6 +385,7 @@ export interface FactoryListProjectSkillsRequestPayload {
 
 export const BUILTIN_PR_EARLY_WORKFLOW_ID = "pr-early";
 export const BUILTIN_PR_LATE_WORKFLOW_ID = "pr-late";
+export const BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID = "local-delivery";
 
 export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
   {
@@ -419,6 +456,14 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
   },
 ];
 
+const LOCAL_DELIVERY_STEPS: FactoryWorkflowStep[] = [
+  { id: "commit", kind: "commit", label: "Commit", gate: "auto" },
+  { id: "verify", kind: "verify", label: "Verify", gate: "auto" },
+  { id: "review", kind: "review", label: "/review", gate: "auto" },
+  { id: "rebase", kind: "rebase", label: "Rebase", gate: "auto" },
+  { id: "land_local", kind: "land_local", label: "Land locally", gate: "ask" },
+];
+
 export function cloneFactoryWorkflowStep(step: FactoryWorkflowStep): FactoryWorkflowStep {
   return { ...step };
 }
@@ -431,7 +476,7 @@ export function cloneFactoryWorkflow(workflow: FactoryWorkflow): FactoryWorkflow
 }
 
 export function isStepEnabled(step: FactoryWorkflowStep): boolean {
-  if (step.kind === "commit" || step.kind === "open_pr") return true;
+  if (step.kind === "commit" || step.kind === "open_pr" || step.kind === "land_local" || step.kind === "verify") return true;
   return step.enabled !== false;
 }
 
@@ -445,6 +490,7 @@ export function normalizeWorkflowSteps(steps: readonly FactoryWorkflowStep[]): F
   const normalized: FactoryWorkflowStep[] = [];
   let commitStep: FactoryWorkflowStep | undefined;
   let openPrFound = false;
+  const local = steps.some((step) => step.kind === "land_local");
 
   for (const raw of steps) {
     const id = raw.id.trim();
@@ -458,16 +504,16 @@ export function normalizeWorkflowSteps(steps: readonly FactoryWorkflowStep[]): F
       label,
       ...(badge ? { badge } : { badge: undefined }),
       enabled: raw.kind === "commit" || raw.kind === "open_pr" ? true : raw.enabled !== false,
-      gate: raw.kind === "open_pr"
-        ? (raw.gate === "auto" ? "auto" : "ask")
-        : (raw.gate === "pause" ? "pause" : "auto"),
+      ...(raw.kind === "open_pr" && raw.gate !== "ask" && raw.gate !== "pause"
+        ? withFactoryOpenPrAuthority({ ...raw, id, label, badge, enabled: true }, factoryOpenPrAuthority(raw))
+        : { gate: raw.kind === "open_pr" || raw.kind === "land_local" ? "ask" : raw.gate === "pause" ? "pause" : "auto" }),
     };
     if (step.kind === "commit") {
       if (!commitStep) commitStep = step;
       continue;
     }
     if (step.kind === "open_pr") {
-      if (openPrFound) continue;
+      if (openPrFound || local) continue;
       openPrFound = true;
     }
     normalized.push(step);
@@ -481,7 +527,7 @@ export function normalizeWorkflowSteps(steps: readonly FactoryWorkflowStep[]): F
     enabled: true,
     autoCommitIdleMin: null,
   };
-  if (!openPrFound) {
+  if (!openPrFound && !local) {
     normalized.push({
       id: "open_pr",
       kind: "open_pr",
@@ -501,6 +547,8 @@ export function defaultStepLabel(kind: FactoryWorkflowStepKind): string {
     case "prompt": return "Custom prompt";
     case "rebase": return "Rebase";
     case "open_pr": return "Open PR";
+    case "verify": return "Verify";
+    case "land_local": return "Land locally";
   }
 }
 
@@ -509,6 +557,7 @@ export function defaultStepLabel(kind: FactoryWorkflowStepKind): string {
  * `review`, `prompt`, or `rebase` step sits before `open_pr`; otherwise `"early"`.
  */
 export function factoryPrModeOf(steps: readonly FactoryWorkflowStep[]): FactoryPrMode {
+  if (steps.some((step) => step.kind === "land_local")) return "local";
   for (const step of steps) {
     if (step.kind === "open_pr") return "early";
     if (step.kind === "commit") continue;
@@ -540,6 +589,10 @@ export function allFactoryWorkflows(customWorkflows: readonly FactoryWorkflow[] 
   for (const builtin of BUILTIN_FACTORY_WORKFLOWS) {
     byId.set(builtin.id, cloneFactoryWorkflow(builtin));
   }
+  byId.set(BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID, {
+    id: BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID, name: "Local delivery", builtin: true, revision: 1,
+    steps: LOCAL_DELIVERY_STEPS.map(cloneFactoryWorkflowStep),
+  });
   for (const custom of customWorkflows) {
     if (!custom.id || byId.has(custom.id)) continue;
     byId.set(custom.id, {
@@ -565,9 +618,33 @@ export function resolveEffectiveProjectWorkflow(
   projectKey: string,
   library: FactoryWorkflowLibrarySnapshot,
   repoWorkflow?: { name?: string; steps: FactoryWorkflowStep[] },
+  localOnly = false,
 ): ResolvedProjectWorkflow {
+  const workflows = allFactoryWorkflows(library.workflows);
+  const assignment = library.assignments[projectKey];
+  const fallback = localOnly ? BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID : BUILTIN_PR_EARLY_WORKFLOW_ID;
+  const base = workflows.find((candidate) => candidate.id === (assignment?.workflowId ?? fallback))
+    ?? workflows.find((candidate) => candidate.id === fallback)!;
+  const profileSteps = assignment?.override?.steps.length ? assignment.override.steps : base.steps;
+  const ceiling = assignment?.openPrAuthority ?? factoryOpenPrAuthority(profileSteps.find((step) => step.kind === "open_pr"));
+  const byDeliveryMode = (input: FactoryWorkflowStep[]) => {
+    if (localOnly) {
+      const requiredIds = new Set(LOCAL_DELIVERY_STEPS.map((step) => step.id));
+      const prompts = input.filter((step) => step.kind === "prompt" && !requiredIds.has(step.id.trim()));
+      const requiredSteps = LOCAL_DELIVERY_STEPS.map((required) => ({
+        ...required, ...input.find((step) => step.kind === required.kind), id: required.id, enabled: true,
+      }));
+      return normalizeWorkflowSteps([requiredSteps[0]!, ...prompts, ...requiredSteps.slice(1)]);
+    }
+    return normalizeWorkflowSteps(input.filter((step) => step.kind !== "land_local" && step.kind !== "verify"));
+  };
   if (repoWorkflow && repoWorkflow.steps.length > 0) {
-    const steps = normalizeWorkflowSteps(repoWorkflow.steps);
+    const steps = byDeliveryMode(repoWorkflow.steps).map((step) => {
+      if (step.kind !== "open_pr") return step;
+      const requested = factoryOpenPrAuthority(step);
+      const rank = FACTORY_OPEN_PR_AUTHORITIES.indexOf(requested);
+      return rank > FACTORY_OPEN_PR_AUTHORITIES.indexOf(ceiling) ? withFactoryOpenPrAuthority(step, ceiling) : step;
+    });
     return {
       workflowId: "repo",
       workflowName: repoWorkflow.name?.trim() || "Repo workflow",
@@ -577,14 +654,11 @@ export function resolveEffectiveProjectWorkflow(
       libraryChangedSinceOverride: false,
     };
   }
-  const workflows = allFactoryWorkflows(library.workflows);
-  const assignment = library.assignments[projectKey];
-  const assignedId = assignment?.workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID;
-  const base = workflows.find((candidate) => candidate.id === assignedId)
-    ?? workflows.find((candidate) => candidate.id === BUILTIN_PR_EARLY_WORKFLOW_ID)!;
+  const steps = byDeliveryMode(profileSteps).map((step) => step.kind === "open_pr" && assignment?.openPrAuthority
+    ? withFactoryOpenPrAuthority(step, assignment.openPrAuthority)
+    : step);
 
   if (assignment?.override && assignment.override.steps.length > 0) {
-    const steps = normalizeWorkflowSteps(assignment.override.steps);
     return {
       workflowId: base.id,
       workflowName: base.name,
@@ -595,7 +669,6 @@ export function resolveEffectiveProjectWorkflow(
       baseWorkflow: base,
     };
   }
-  const steps = normalizeWorkflowSteps(base.steps);
   return {
     workflowId: base.id,
     workflowName: base.name,
@@ -753,6 +826,8 @@ export function deriveLocalPrePrPlan(
   const head = normalizedOid(thread.headOid);
   const ahead = (thread.git.baseAheadCommitCount ?? 0) > 0 || (thread.git.unpushedCommits ?? 0) > 0;
   const behind = thread.git.baseBehindCommitCount ?? (thread.git.isBehindBase ? 1 : 0);
+  const local = factoryPrModeOf(allSteps) === "local";
+  const base = normalizedOid(thread.git.baseTipCommit);
   const changedFiles = thread.changedFiles ?? thread.git.changedFiles;
 
   const plan: FactoryPlannedStep[] = [];
@@ -811,7 +886,10 @@ export function deriveLocalPrePrPlan(
           && clean
           && Boolean(head && reviewHead && reviewHead === head);
         const maxRounds = Math.max(1, Math.min(3, step.fixRounds ?? DEFAULT_FACTORY_REVIEW_FIX_ROUNDS));
-        if (doneAtCurrentHead || reviewCleanAtHead) {
+        const localReviewClean = thread.review.status === "clean" && clean && Boolean(head && base)
+          && normalizedOid(thread.review.reviewedHeadOid) === head
+          && (behind > 0 || normalizedOid(thread.review.baseOid) === base);
+        if (local ? localReviewClean : doneAtCurrentHead || reviewCleanAtHead) {
           status = "done";
           subLabel = "0 open";
         } else if (thread.review.status === "running" || run?.running?.stepId === step.id) {
@@ -834,6 +912,31 @@ export function deriveLocalPrePrPlan(
         } else {
           status = "current";
           subLabel = doneRecord ? "Re-run · new work" : "Not run";
+        }
+        break;
+      }
+      case "verify": {
+        if (doneAtCurrentHead && base && base === normalizedOid(doneRecord?.baseOid)) {
+          status = "done";
+          subLabel = "Passed at current head and base";
+        } else if (run?.running?.stepId === step.id) {
+          status = "running";
+          subLabel = "Verifying";
+        } else if (run?.failed?.stepId === step.id && normalizedOid(run.failed.headOid) === head) {
+          status = "blocked";
+          blockedReason = run.failed.reason;
+          subLabel = "Verify failed";
+        } else {
+          subLabel = doneRecord ? "Verification is stale" : "Not run";
+        }
+        break;
+      }
+      case "land_local": {
+        if (doneAtCurrentHead) {
+          status = "done";
+          subLabel = "Landed locally";
+        } else {
+          subLabel = "Ready to land locally";
         }
         break;
       }
@@ -1065,6 +1168,8 @@ function runningPillForStep(step: FactoryWorkflowStep): string {
     case "prompt": return step.label;
     case "rebase": return "Rebasing";
     case "open_pr": return "Opening PR";
+    case "verify": return "Verifying";
+    case "land_local": return "Landing locally";
   }
 }
 
@@ -1075,6 +1180,8 @@ function decisionPillForStep(step: FactoryWorkflowStep): string {
     case "prompt": return step.label;
     case "rebase": return "Rebase";
     case "open_pr": return "Open PR";
+    case "verify": return "Verify";
+    case "land_local": return "Land locally";
   }
 }
 
@@ -1216,7 +1323,9 @@ export function disposeLocalThread(params: {
         canAuto = now - idleSinceAt >= idleMin * 60_000;
       }
     } else if (step.kind === "open_pr") {
-      canAuto = step.gate === "auto";
+      canAuto = factoryOpenPrAuthority(step) !== "ask";
+    } else if (step.kind === "land_local") {
+      canAuto = false;
     } else {
       canAuto = true;
     }

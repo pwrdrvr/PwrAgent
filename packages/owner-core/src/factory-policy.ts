@@ -641,7 +641,7 @@ function parseWorkflowSteps(rawValue: YamlValue | undefined): FactoryWorkflowSte
       kind,
       label,
       ...(badge ? { badge } : {}),
-      gate: kind === "open_pr" ? (rawGate === "auto" ? "auto" : "ask") : (rawGate === "pause" ? "pause" : "auto"),
+      gate: kind === "open_pr" ? (rawGate ?? "ask") : (kind === "land_local" ? "ask" : rawGate === "pause" ? "pause" : "auto"),
       enabled: typeof table.enabled === "boolean" ? table.enabled : true,
       ...(table.when === "logic" || table.when === "always" ? { when: table.when } : {}),
       ...(typeof table.text === "string" ? { text: table.text.slice(0, MAX_FACTORY_PROMPT_TEXT_LENGTH) } : {}),

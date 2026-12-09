@@ -367,6 +367,8 @@ function GuidedSetupSceneApp() {
   const [readFailed, setReadFailed] = useState(scene === "read-failure");
   const [retried, setRetried] = useState(scene === "receipt-retried");
   const isRemote = scene === "setup-remote";
+  const localDelivery = scene === "setup-local-delivery";
+  const authority = scene === "setup-open-pr";
   const snap = makeDryRunSnapshot();
   const plan = deriveFactoryDryRunPlan({
     projectKey: sampleProject.key,
@@ -635,16 +637,23 @@ function GuidedSetupSceneApp() {
                     </div>
                   ) : (
                     <FactorySetupStepPane
-                      stepId="track"
-                      projectName={isRemote ? "atlas-core" : "atlas"}
-                      repoSlug={isRemote ? "acme/atlas-core" : "acme/atlas"}
+                      stepId={authority ? "authority" : localDelivery ? "workflow" : "track"}
+                      projectName={localDelivery ? "Dormer" : isRemote ? "atlas-core" : "atlas"}
+                      repoSlug={localDelivery ? "Dormer" : isRemote ? "acme/atlas-core" : "acme/atlas"}
                       ownerLabel={isRemote ? REMOTE_HOST.label : LOCAL_HOST.label}
                       receipt={receipt}
                       plan={plan}
                       prTiming="early"
                       intakeSources={intakeOptions}
                       gates={gates}
-                      autopilotMode="off"
+                      autopilotMode={authority ? "semi_auto" : "off"}
+                      localOnly={localDelivery}
+                      localBaseBranch="main"
+                      verifyCommands={["pnpm lint", "pnpm test"]}
+                      openPrAuthority="ask"
+                      openPrCeiling="ask"
+                      openPrRequest="auto_ready"
+                      resolveOpenPrAuthority={(value) => value}
                       loopLive={false}
                       wipCap={2}
                       inFlightCount={0}

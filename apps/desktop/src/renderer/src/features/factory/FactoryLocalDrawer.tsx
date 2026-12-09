@@ -4,6 +4,8 @@ import {
   inspectOpenPrNowOverride,
   resolveStepPromptText,
   type FactoryAdvanceLocalStepOverrideKind,
+  type FactoryAdvanceLocalStepRequestPayload,
+  type FactoryLocalLandingMethod,
   type FactoryLocalItem,
   type FactoryProjectSkill,
   type FactoryPromptSnippet,
@@ -38,6 +40,7 @@ export function FactoryLocalDrawer(props: {
     commitMessage?: string;
     branchName?: string;
     draft?: boolean;
+    landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
   }) => Promise<void> | void;
   onControlContinuation?: (params: {
     action: FactoryContinuationControlAction;
@@ -70,9 +73,15 @@ export function FactoryLocalDrawer(props: {
   const [commitDialogOpen, setCommitDialogOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState("");
   const [confirmOpenPrNow, setConfirmOpenPrNow] = useState(false);
+  const [landingMethod, setLandingMethod] = useState<FactoryLocalLandingMethod>("squash");
 
   const nextStep = item.disposition.nextStep;
   const pausedAfter = item.disposition.pausedAfter;
+  const localOnly = item.prMode === "local";
+  const verify = item.plan.find((entry) => entry.step.kind === "verify");
+  const isLanding = nextStep?.step.kind === "land_local" && !pausedAfter && !item.agentRunning;
+  const landingHead = item.headOid;
+  const landingBase = item.git.baseTipCommit;
   const activeStepIndex = nextStep ? item.plan.findIndex((entry) => entry.step.id === nextStep.step.id) : -1;
   const totalDirty = item.git.dirtyFiles + item.git.untrackedFiles;
   const ahead = item.git.baseAheadCommitCount ?? item.git.unpushedCommits;
@@ -180,6 +189,15 @@ export function FactoryLocalDrawer(props: {
         return {
           label: nextStep.step.draft ? "Open draft PR" : "Open PR",
           onClick: () => onAdvanceStep({ stepId: nextStep.step.id, draft: nextStep.step.draft }),
+        };
+      case "verify":
+        return { label: verify?.status === "blocked" ? "Retry Verify" : "Run Verify", onClick: () => onAdvanceStep({ stepId: nextStep.step.id }) };
+      case "land_local":
+        return {
+          label: landingMethod === "squash" ? `Squash merge into ${item.baseBranch}` : `Fast-forward ${item.baseBranch}`,
+          onClick: () => landingHead && landingBase ? onAdvanceStep({
+            stepId: nextStep.step.id, landing: { method: landingMethod, headOid: landingHead, baseOid: landingBase },
+          }) : undefined,
         };
     }
   })();
@@ -405,26 +423,26 @@ export function FactoryLocalDrawer(props: {
             ))}
           </ol>
           <div className="factory-prepr-stepper__foot">
-            {item.prMode === "late"
+            {localOnly ? `Local delivery · ${item.baseBranch}` : item.prMode === "late"
               ? "Nothing is pushed until Open PR. CI, GitHub review and merging then follow the normal PR flow."
               : "CI and review run on GitHub after the PR opens."}
           </div>
         </section>
 
         <section className="factory-local-proof" data-testid="factory-local-proof" aria-label={ownerCopy.proofAriaLabel}>
-          <div className="factory-proof-tile" data-tone={workingTreeTile.tone}>
-            <div className="factory-proof-tile__k">Working tree</div>
-            <div className="factory-proof-tile__v">{workingTreeTile.value}</div>
-            <div className="factory-proof-tile__s">{workingTreeTile.sub}</div>
+          <div className="factory-proof-tile" data-tone={localOnly ? verify?.status === "done" ? "ok" : "warn" : workingTreeTile.tone}>
+            <div className="factory-proof-tile__k">{localOnly ? "Verify" : "Working tree"}</div>
+            <div className="factory-proof-tile__v">{localOnly ? verify?.status === "done" ? "Passed" : verify?.subLabel ?? "Pending" : workingTreeTile.value}</div>
+            <div className="factory-proof-tile__s">{localOnly ? "Repository verify commands" : workingTreeTile.sub}</div>
           </div>
           <div className="factory-proof-tile" data-tone={branchTile.tone}>
             <div className="factory-proof-tile__k">Branch vs {item.baseBranch}</div>
             <div className="factory-proof-tile__v">{branchTile.value}</div>
-            <div className="factory-proof-tile__s">{branchTile.sub}</div>
+            <div className="factory-proof-tile__s">{localOnly ? workingTreeTile.sub : branchTile.sub}</div>
           </div>
-          {item.prMode === "late" ? (
+          {item.prMode !== "early" ? (
             <div className="factory-proof-tile" data-tone={reviewTile.tone}>
-              <div className="factory-proof-tile__k">{ownerCopy.reviewTileTitle}</div>
+              <div className="factory-proof-tile__k">{localOnly ? "Local review" : ownerCopy.reviewTileTitle}</div>
               <div className="factory-proof-tile__v">{reviewTile.value}</div>
               <div className="factory-proof-tile__s">{reviewTile.sub}</div>
             </div>
@@ -438,7 +456,7 @@ export function FactoryLocalDrawer(props: {
           </div>
         </section>
         <p className="factory-local-proof__note">
-          {item.prMode === "late"
+          {localOnly ? "Landing updates the local branch on this machine." : item.prMode === "late"
             ? "No CI yet. CI starts when the PR opens; PR late keeps pushes off GitHub until then."
             : "No PR yet. CI starts when you open the PR."}
         </p>
@@ -450,11 +468,34 @@ export function FactoryLocalDrawer(props: {
               <FactoryPromptInlinePreview text={resolvedNextPrompt.text} skills={skills} />
             </div>
           ) : null}
+          {isLanding && <div className="factory-field">
+            <span className="factory-field__label">Land by</span>
+            <div className="factory-segmented factory-landing-method" role="radiogroup" aria-label="Local landing method"
+              onKeyDown={(event) => {
+                if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+                event.preventDefault();
+                const next = landingMethod === "squash" ? "fast_forward" : "squash";
+                setLandingMethod(next);
+                event.currentTarget.querySelectorAll("button")[next === "squash" ? 0 : 1]?.focus();
+              }}>
+              {(["squash", "fast_forward"] as const).map((method) => (
+                <button key={method} type="button" role="radio" aria-checked={landingMethod === method}
+                  tabIndex={landingMethod === method ? 0 : -1} onClick={() => setLandingMethod(method)}>
+                  {method === "squash" ? "Squash merge" : "Fast-forward"}
+                </button>
+              ))}
+            </div>
+            <p className="factory-field__help factory-mono">
+              {landingMethod === "squash" ? item.title : `Land ${ahead} ${ahead === 1 ? "commit" : "commits"} as written`}
+              {landingHead && landingBase ? ` · ${landingHead.slice(0, 7)} onto ${landingBase.slice(0, 7)}` : ""}
+            </p>
+            {item.localLandingWarning && <p className="factory-field__help" role="status">{item.localLandingWarning}</p>}
+          </div>}
           <div className="factory-decision-card__actions">
             <button
               type="button"
               className="button button--primary"
-              disabled={busy}
+              disabled={busy || (isLanding && (!landingHead || !landingBase || totalDirty > 0 || nextStep.status !== "current"))}
               onClick={primaryAction.onClick}
             >
               {primaryAction.label}
@@ -471,7 +512,7 @@ export function FactoryLocalDrawer(props: {
               </button>
             ) : null}
 
-            {nextStep?.step.kind === "prompt" && !item.agentRunning ? (
+            {!localOnly && nextStep?.step.kind === "prompt" && !item.agentRunning ? (
               <button
                 type="button"
                 className="button button--secondary"
@@ -482,7 +523,7 @@ export function FactoryLocalDrawer(props: {
               </button>
             ) : null}
 
-            {nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
+            {!localOnly && nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
               <button
                 type="button"
                 className="button button--secondary"
@@ -671,7 +712,7 @@ export function FactoryLocalDrawer(props: {
               <li>Branch: <code>{branchLabel}</code> targeting <code>{item.baseBranch}</code></li>
               <li>Working tree: {workingTreeTile.value}</li>
               <li>Commits: ↑{ahead} ahead · ↓{behind} behind {item.baseBranch}</li>
-              <li>Workflow: {item.workflowName} ({item.prMode === "late" ? "PR late" : "PR early"})</li>
+              <li>Workflow: {item.workflowName} ({localOnly ? "Local delivery" : item.prMode === "late" ? "PR late" : "PR early"})</li>
             </ul>
           </div>
         ) : (

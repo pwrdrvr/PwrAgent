@@ -129,7 +129,7 @@ describe("partitionFactoryScopeProjects", () => {
     expect(untrackedRepositories[0]!.project.path).toBe("/Users/dev/Documents/Projects/pwrdrvr/PwrAgnt");
   });
 
-  it("lists a repository without a GitHub origin once under Can't track", () => {
+  it("offers the primary checkout of a local Git repository once", () => {
     const gitlab = (checkoutPath: string, linkedWorktree: boolean): FactoryProjectOption => ({
       key: `directory:${checkoutPath}`,
       label: "infra",
@@ -139,11 +139,12 @@ describe("partitionFactoryScopeProjects", () => {
       repositoryKey: "gitlab.com/northwind/infra",
       ...(linkedWorktree ? { linkedWorktree: true as const } : {}),
     });
-    const { untrackable } = partitionFactoryScopeProjects([
+    const { untrackable, untrackedRepositories } = partitionFactoryScopeProjects([
       gitlab("/Users/dev/wt/x1/infra", true),
       gitlab("/Users/dev/src/northwind/infra", false),
     ]);
-    expect(untrackable.map((project) => project.path)).toEqual(["/Users/dev/src/northwind/infra"]);
+    expect(untrackable).toEqual([]);
+    expect(untrackedRepositories.map(({ project }) => project.path)).toEqual(["/Users/dev/src/northwind/infra"]);
   });
 
   it("does not offer other checkouts of a tracked repository", () => {
