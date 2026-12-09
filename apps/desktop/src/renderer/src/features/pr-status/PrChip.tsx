@@ -428,6 +428,8 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
           tooltipController.show(event.currentTarget, latestCardRef.current);
           return;
         }
+        // A layer dismissed meanwhile (the PR list, by Escape) drops it.
+        if (cardActions) sidebarPrCardBridge.delaying(bridgeCardRef.current);
         tooltipController.showAfterDelay(
           event.currentTarget,
           () => {

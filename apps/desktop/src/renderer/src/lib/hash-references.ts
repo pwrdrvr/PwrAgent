@@ -61,21 +61,50 @@ const REFERENCE_CLOSERS: Readonly<Record<string, string>> = {
 export const HASH_ANCHOR_COLD_QUERY_LENGTH = 8;
 
 /**
- * Identity for a `#` anchor that has gone cold.
- *
- * This is the query's leading run, deliberately NOT the `#`'s offset in
- * the document. An offset shifts the moment the operator edits anything
+ * A cold `#` is remembered by the whole query that matched nothing, as the
+ * search sees it (trimmed, lowercased), deliberately NOT by the `#`'s offset
+ * in the document. An offset shifts the moment the operator edits anything
  * earlier in the line, which would silently re-arm a retired anchor
- * mid-sentence — the exact symptom being fixed. The leading run is
- * stable both as the query grows to the right and as text before the
- * `#` changes.
- *
- * Two anchors sharing a leading run collapse to one entry. That is
- * harmless: by the monotonicity above, if the run matched nothing for
- * one of them it matches nothing for the other.
+ * mid-sentence. The query is stable as text before the `#` changes.
  */
-export function hashReferenceAnchorKey(query: string): string {
-  return query.slice(0, HASH_ANCHOR_COLD_QUERY_LENGTH).toLowerCase();
+function hashReferenceColdKey(query: string): string {
+  return query.trim().toLowerCase();
+}
+
+/**
+ * True when `query` extends a query that already matched nothing. By the
+ * monotonicity above it can only match nothing too, so the picker stays
+ * closed and the search stays quiet while the operator types on. A query
+ * that does not extend one — backspacing out of a typo, say — is live
+ * again: `#factory px` matching nothing says nothing about `#factory p`.
+ * A key of any shorter leading run would claim it did.
+ */
+export function isHashReferenceQueryCold(
+  coldQueries: ReadonlySet<string>,
+  query: string,
+): boolean {
+  const key = hashReferenceColdKey(query);
+  for (const cold of coldQueries) {
+    if (key.startsWith(cold)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Remember that `query` matched nothing; see `isHashReferenceQueryCold`.
+ * A whitespace-only query is never remembered: its key is empty, every
+ * query extends it, and it would retire every `#` left in the draft.
+ */
+export function retireHashReferenceQuery(
+  coldQueries: ReadonlySet<string>,
+  query: string,
+): ReadonlySet<string> {
+  const key = hashReferenceColdKey(query);
+  return !key || isHashReferenceQueryCold(coldQueries, query)
+    ? coldQueries
+    : new Set(coldQueries).add(key);
 }
 
 /** Collapse a free-text thread title onto one line. */

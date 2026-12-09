@@ -437,13 +437,13 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
       />,
     );
 
-    const plan = screen.getByTestId("factory-backlog-dry-run-plan");
-    expect(within(plan).getByText("PWR-425")).toBeVisible();
-    expect(within(plan).getByText("Would dispatch implement")).toBeVisible();
-    expect(within(plan).getByText("Ready in Todo within WIP cap")).toBeVisible();
+    const plan = screen.getByTestId("factory-dry-run-plan");
+    expect(plan).toHaveTextContent(/1\s*would dispatch/i);
+    expect(within(plan).getByText(/PWR-425/)).toBeVisible();
+    expect(within(plan).getByText(/Would dispatch/i)).toBeVisible();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("factory-backlog-run-dry-run"));
+      fireEvent.click(within(plan).getByRole("button", { name: /Re-run/i }));
     });
     expect(onCommand).toHaveBeenCalledWith({
       action: "evaluate_tick",
@@ -589,7 +589,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
     });
 
     // Must show the accepted-action receipt, NOT jump to Unrelated ready PR (#5080)!
-    const openPrReceipt = await screen.findByTestId("factory-accepted-action-receipt");
+    const openPrReceipt = await screen.findByTestId("factory-receipt-pane");
     expect(openPrReceipt).toHaveTextContent(/#5290/);
     expect(within(openPrReceipt).getByRole("button", { name: /Open thread/i })).toBeVisible();
     expect(screen.queryByRole("heading", { name: /Unrelated ready PR/i })).toBeNull();
@@ -603,8 +603,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
       fireEvent.click(contBtn);
     });
 
-    const contReceipt = await screen.findByTestId("factory-accepted-action-receipt");
-    expect(contReceipt).toHaveTextContent(/Ship the remaining import recovery chunks/);
+    const contReceipt = await screen.findByTestId("factory-receipt-pane");
     expect(contReceipt).toHaveTextContent(/#5281/);
     await act(async () => {
       fireEvent.click(within(contReceipt).getByRole("button", { name: /Open thread/i }));
@@ -1232,7 +1231,7 @@ describe("Factory audit findings (DST, MBT, scaling, and parity)", () => {
 
     const openBtn = await screen.findByRole("button", { name: /^Open PR$/i });
     await act(async () => { fireEvent.click(openBtn); });
-    await screen.findByTestId("factory-accepted-action-receipt");
+    await screen.findByTestId("factory-receipt-pane");
 
     // Switch scope to docs.pwragent.ai (Repo B) — Repo A's receipt must NOT hijack Docs's Queue drawer!
     await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
@@ -1243,7 +1242,7 @@ describe("Factory audit findings (DST, MBT, scaling, and parity)", () => {
     });
 
     await waitFor(() => {
-      expect(screen.queryByTestId("factory-accepted-action-receipt")).toBeNull();
+      expect(screen.queryByTestId("factory-receipt-pane")).toBeNull();
     });
     expect(within(screen.getByRole("complementary")).getByText(/Repo B ready PR/)).toBeInTheDocument();
   });

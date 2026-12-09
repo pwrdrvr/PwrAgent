@@ -12,6 +12,12 @@ import {
   type FactoryDeliveryLoopStageWipCaps,
   type FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
+import {
+  deriveFactoryAuthoritySummary,
+  deriveFactoryLandingGates,
+  resolveFactoryRefineryDescriptor,
+  type FactoryHostRef,
+} from "@pwragent/shared/factory-guided-setup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type {
   FactoryFederationRepositoryPolicySummary,
@@ -44,6 +50,7 @@ import { useSettingsDraft } from "../settings/useSettingsDraft";
 import { rememberFactoryPolicyHandoff } from "./factory-handoffs";
 import { factoryTaskStarter } from "./factory-start-task";
 import { FactoryWorkflowLibraryView, FactoryWorkflowSection } from "./FactoryWorkflowEditor";
+import { FactoryAuthoritySummary, FactoryGateSummary } from "./FactoryAuthoritySummary";
 import {
   PlacementIsolationSection,
   toPlacementHostUiOptions,
@@ -270,17 +277,18 @@ export function FactoryLocalAutopilotPanel(props: {
   localMachineLabel?: string;
   backendOptions?: readonly SelectOption<string>[];
   onSelectProject: (projectKey: string) => void;
-  onUpdateLocalPolicy: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<void> | void;
+  onUpdateLocalPolicy: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<unknown> | void;
   onOpenBacklog: () => void;
   workflowLibrary?: FactoryWorkflowLibrarySnapshot;
-  onSaveWorkflowLibrary?: (next: FactoryWorkflowLibrarySnapshot) => Promise<void> | void;
+  onSaveWorkflowLibrary?: (next: FactoryWorkflowLibrarySnapshot) => Promise<unknown> | void;
   projectSkills?: readonly FactoryProjectSkill[];
   configuredHarnesses?: readonly string[];
   federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
   federationPolicyBusy?: boolean;
-  onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<void> | void;
-  onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
   deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
+  onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<unknown> | void;
+  onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
+  onReconnectPeer?: (hostId: string) => void;
   onDeliveryLoopCommand?: (command: FactoryDeliveryLoopCommand) => Promise<unknown> | void;
 }) {
   const {
@@ -300,9 +308,10 @@ export function FactoryLocalAutopilotPanel(props: {
     configuredHarnesses = [],
     federationPolicySummary,
     federationPolicyBusy,
+    deliveryLoopSnapshot,
     onSetPeerAutopilotMode,
     onSetRefineryHost,
-    deliveryLoopSnapshot,
+    onReconnectPeer,
     onDeliveryLoopCommand,
   } = props;
   const projectSelectId = useId();
@@ -311,6 +320,8 @@ export function FactoryLocalAutopilotPanel(props: {
   const refinerySelectId = useId();
   const [showLedger, setShowLedger] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [activeNavSection, setActiveNavSection] = useState("mode");
+  const modeDisabledReasonId = useId();
 
   const projectOptions = useMemo<SelectOption<string>[]>(
     () => projects.map((project) => ({ value: project.key, label: project.label })),
@@ -408,6 +419,92 @@ export function FactoryLocalAutopilotPanel(props: {
     && (isRemoteOnly || peerPolicyHosts.length > 0 || (federationPolicySummary.hosts.length > 1)),
   );
 
+  const localHostRef = useMemo<FactoryHostRef>(() => ({
+    hostId: "local",
+    label: localMachineLabel || "This Mac",
+    local: true,
+    online: true,
+  }), [localMachineLabel]);
+
+  const remoteOwnerRef = useMemo<FactoryHostRef | undefined>(() => {
+    if (!isRemoteOnly) return undefined;
+    const remoteHost = federationPolicySummary?.hosts.find((h) => !h.isLocal && h.hasCheckout)
+      ?? federationPolicySummary?.hosts.find((h) => !h.isLocal);
+    if (remoteHost) {
+      return {
+        hostId: remoteHost.instanceId,
+        label: remoteHost.instanceLabel,
+        local: false,
+        online: remoteHost.status === "connected",
+      };
+    }
+    const projectPeer = selectedProject.peers?.[0];
+    return {
+      hostId: projectPeer?.instanceId ?? "remote",
+      label: projectPeer?.instanceLabel ?? "Remote peer",
+      local: false,
+      online: Boolean(projectPeer),
+    };
+  }, [federationPolicySummary?.hosts, isRemoteOnly, selectedProject.peers]);
+
+  const authoritySummary = useMemo(() => deriveFactoryAuthoritySummary({
+    projectKey: selectedProject.key,
+    localHost: localHostRef,
+    remoteOwner: remoteOwnerRef,
+    autopilotMode: rawMode ?? "off",
+    deliveryLoop: deliveryLoopSnapshot && deliveryLoopSnapshot.projectKey === selectedProject.key
+      ? {
+        enrolled: deliveryLoopSnapshot.config.enrolled,
+        live: deliveryLoopSnapshot.config.mode === "live",
+        wipCap: deliveryLoopSnapshot.config.caps.perTick.implement,
+        lastEvaluatedAt: deliveryLoopSnapshot.lastTick?.evaluatedAt,
+      }
+      : undefined,
+    federationPolicy: federationPolicySummary,
+    now: Date.now(),
+  }), [deliveryLoopSnapshot, federationPolicySummary, localHostRef, rawMode, remoteOwnerRef, selectedProject.key]);
+
+  const landingGates = useMemo(() => {
+    const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicySummary, remoteOwnerRef ?? localHostRef);
+    const managedReviewEnabled = (snapshot?.policy.review.maxRounds ?? 3) > 0;
+    const requiredApprovals = allowGithubApproved ? 1 : 0;
+    return deriveFactoryLandingGates({
+      requiredCheckCount: deliveryLoopSnapshot?.config.requiredChecks.length || undefined,
+      managedReviewEnabled,
+      requiredHumanApprovals: requiredApprovals,
+      policySource: isRepoOverride ? "factory-md" : "defaults",
+      refinery: {
+        enabled: refineryDesc.enabled,
+        hostLabel: refineryDesc.hostLabel,
+        online: refineryDesc.healthy,
+      },
+    });
+  }, [allowGithubApproved, deliveryLoopSnapshot?.config.requiredChecks.length, federationPolicySummary, isRepoOverride, localHostRef, remoteOwnerRef, snapshot?.policy.review.maxRounds]);
+
+  const handleAuthorityAction = (actionId: string) => {
+    if (actionId === "review_plan") {
+      onOpenBacklog();
+    } else if (actionId === "reconnect_owner" && remoteOwnerRef) {
+      onReconnectPeer?.(remoteOwnerRef.hostId);
+    } else if (actionId === "move_refinery_local" && federationPolicySummary && onSetRefineryHost) {
+      const localEntry = federationPolicySummary.hosts.find((h) => h.isLocal);
+      if (localEntry) {
+        void onSetRefineryHost({
+          repositoryKey: federationPolicySummary.repositoryKey,
+          mode: "pinned",
+          hostInstanceId: localEntry.instanceId,
+          hostLabel: localEntry.instanceLabel,
+        });
+      }
+    }
+  };
+
+  const scrollToSection = (sectionId: string) => {
+    setActiveNavSection(sectionId);
+    const target = document.getElementById(`factory-ap-sec-${sectionId}`);
+    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
   const placementUiHosts = useMemo<PlacementHostUiOption[]>(() => {
     if (deliveryLoopSnapshot?.placementHosts && deliveryLoopSnapshot.placementHosts.length > 0) {
       return toPlacementHostUiOptions(deliveryLoopSnapshot.placementHosts);
@@ -501,7 +598,7 @@ export function FactoryLocalAutopilotPanel(props: {
     ),
   }), [effectiveStageCaps]);
 
-  const applyPatch = (patch: FactoryLocalProjectPolicy): Promise<void> | void =>
+  const applyPatch = (patch: FactoryLocalProjectPolicy): Promise<unknown> | void =>
     onUpdateLocalPolicy(selectedProject.key, patch);
 
   if (libraryOpen && workflowLibrary && onSaveWorkflowLibrary) {
@@ -514,7 +611,9 @@ export function FactoryLocalAutopilotPanel(props: {
           library={workflowLibrary}
           skills={projectSkills}
           configuredHarnesses={configuredHarnesses}
-          onSaveLibrary={onSaveWorkflowLibrary}
+          onSaveLibrary={async (next) => {
+            await onSaveWorkflowLibrary(next);
+          }}
           onBack={() => setLibraryOpen(false)}
         />
       </div>
@@ -524,6 +623,34 @@ export function FactoryLocalAutopilotPanel(props: {
   return (
     <div className="factory-ap-local" data-testid="factory-local-autopilot">
       {error ? <p className="factory-banner factory-ap-error" role="alert">{error}</p> : null}
+
+      <FactoryAuthoritySummary
+        summary={authoritySummary}
+        onAction={(actionId) => handleAuthorityAction(actionId)}
+      />
+
+      <FactoryGateSummary gates={landingGates} />
+
+      <nav className="factory-ap-sectionnav" aria-label="Autopilot sections">
+        {([
+          ["mode", "Mode"],
+          ["workflow", "Workflow"],
+          ["review", "Review"],
+          ["intake", "Intake"],
+          ["backend", "Backend"],
+          ...(showFederationControls ? [["peers", "Peers"], ["refinery", "Refinery"]] as const : []),
+          ["ledger", "Ledger"],
+        ] as const).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            aria-current={activeNavSection === id ? "true" : undefined}
+            onClick={() => scrollToSection(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
 
       <div className="factory-ap-field">
         <div className="factory-ap-field__head">
@@ -551,17 +678,13 @@ export function FactoryLocalAutopilotPanel(props: {
         </div>
       </div>
 
-      {isRemoteOnly ? (
-        <p className="factory-ap-override-note" role="status" data-testid="factory-remote-only-policy-note">
-          Remote-only repository — no local checkout on this machine. Toggle Semi-auto per connected peer and assign its Singleton Refinery below.
-        </p>
-      ) : null}
-
-      <FactoryPrImportControl
-        value={snapshot?.prImport ?? "linked"}
-        disabled={Boolean(busy) || !snapshot}
-        onChange={(prImport) => applyPatch({ prImport })}
-      />
+      <div id="factory-ap-sec-intake">
+        <FactoryPrImportControl
+          value={snapshot?.prImport ?? "linked"}
+          disabled={Boolean(busy) || !snapshot}
+          onChange={(prImport) => applyPatch({ prImport })}
+        />
+      </div>
 
       {isRepoOverride ? (
         <p className="factory-ap-override-note" role="status">
@@ -571,12 +694,14 @@ export function FactoryLocalAutopilotPanel(props: {
         </p>
       ) : null}
 
-      <div className="factory-ap-field">
+      <div id="factory-ap-sec-mode" className="factory-ap-field">
         <span className="factory-ap-field__label">Mode</span>
         <div
           className="factory-segmented factory-segmented--wide"
           role="radiogroup"
           aria-label="Autopilot mode"
+          aria-disabled={isRemoteOnly ? "true" : undefined}
+          aria-describedby={isRemoteOnly ? modeDisabledReasonId : undefined}
         >
           {([
             ["off", "Off"],
@@ -595,10 +720,12 @@ export function FactoryLocalAutopilotPanel(props: {
             </button>
           ))}
         </div>
-        <div className="factory-ap-help">
-          {rawMode === "enforce"
-            ? "Enforce mode is active via .pwragent/FACTORY.md."
-            : AUTOPILOT_MODE_HELP[effectiveMode]}
+        <div id={modeDisabledReasonId} className="factory-ap-help">
+          {isRemoteOnly
+            ? `Disabled while owned by ${remoteOwnerRef?.label ?? "a remote peer"}. ${remoteOwnerRef?.online ? "Configure peer policy below." : "Changes apply on its next heartbeat."}`
+            : rawMode === "enforce"
+              ? "Enforce mode is active via .pwragent/FACTORY.md."
+              : AUTOPILOT_MODE_HELP[effectiveMode]}
         </div>
       </div>
 
@@ -624,20 +751,24 @@ export function FactoryLocalAutopilotPanel(props: {
       ) : null}
 
       {workflowLibrary && onSaveWorkflowLibrary ? (
-        <FactoryWorkflowSection
-          project={selectedProject}
-          projects={projects}
-          library={workflowLibrary}
-          repoWorkflow={snapshot?.policy.workflow}
-          skills={projectSkills}
-          configuredHarnesses={configuredHarnesses}
-          disabled={Boolean(busy)}
-          onSaveLibrary={onSaveWorkflowLibrary}
-          onOpenLibrary={() => setLibraryOpen(true)}
-        />
+        <div id="factory-ap-sec-workflow">
+          <FactoryWorkflowSection
+            project={selectedProject}
+            projects={projects}
+            library={workflowLibrary}
+            repoWorkflow={snapshot?.policy.workflow}
+            skills={projectSkills}
+            configuredHarnesses={configuredHarnesses}
+            disabled={Boolean(busy)}
+            onSaveLibrary={async (next) => {
+              await onSaveWorkflowLibrary(next);
+            }}
+            onOpenLibrary={() => setLibraryOpen(true)}
+          />
+        </div>
       ) : null}
 
-      <div className="factory-ap-field">
+      <div id="factory-ap-sec-review" className="factory-ap-field">
         <label htmlFor={reviewPolicySelectId}>Review policy</label>
         <Select
           id={reviewPolicySelectId}
@@ -724,7 +855,7 @@ export function FactoryLocalAutopilotPanel(props: {
         </div>
       </div>
 
-      <div className="factory-ap-field">
+      <div id="factory-ap-sec-backend" className="factory-ap-field">
         <label htmlFor={backendSelectId}>Backend</label>
         <Select
           id={backendSelectId}
@@ -796,7 +927,7 @@ export function FactoryLocalAutopilotPanel(props: {
       {showFederationControls && federationPolicySummary ? (
         <>
           {peerPolicyHosts.length > 0 ? (
-            <div className="factory-ap-field" data-testid="factory-peer-semi-auto-section">
+            <div id="factory-ap-sec-peers" className="factory-ap-field" data-testid="factory-peer-semi-auto-section">
               <div className="factory-ap-field__head">
                 <span className="factory-ap-field__label">Connected peers · Semi-auto</span>
               </div>
@@ -874,7 +1005,7 @@ export function FactoryLocalAutopilotPanel(props: {
             </div>
           ) : null}
 
-          <div className="factory-ap-field" data-testid="factory-refinery-section">
+          <div id="factory-ap-sec-refinery" className="factory-ap-field" data-testid="factory-refinery-section">
             <div className="factory-ap-field__head">
               <label htmlFor={refinerySelectId}>Singleton Refinery host</label>
               <span
@@ -941,7 +1072,7 @@ export function FactoryLocalAutopilotPanel(props: {
       </div>
 
       {snapshot ? (
-        <div className="factory-ap-ledger-wrap">
+        <div id="factory-ap-sec-ledger" className="factory-ap-ledger-wrap">
           <button
             type="button"
             className="button button--ghost factory-btn--sm"

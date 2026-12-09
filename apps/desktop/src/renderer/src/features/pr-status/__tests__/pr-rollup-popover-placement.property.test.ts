@@ -2,7 +2,9 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   placeRollupPopover,
+  placeRollupPopoverBeside,
   POPOVER_GAP,
+  POPOVER_MAX_HEIGHT,
   VIEWPORT_MARGIN,
 } from "../pr-rollup-popover-placement";
 
@@ -71,6 +73,81 @@ describe("placeRollupPopover", () => {
         const below = s.chip.bottom + POPOVER_GAP;
         if (below + wanted <= s.viewport.height - VIEWPORT_MARGIN) {
           expect(placeRollupPopover(s).top).toBe(below);
+        }
+      }),
+    );
+  });
+});
+
+/*
+ * In the sidebar the list opens where the sidebar's cards do:
+ *
+ *   It covers none of the sidebar region (so no row, and not its chip), it
+ *   stays inside the window below any title bar, it is level with its chip
+ *   whenever the list fits there, and it gives up (for the chip-anchored
+ *   placement) only when neither side of the region has room.
+ */
+const besideScene = fc
+  .record({
+    viewportWidth: fc.integer({ min: 360, max: 2400 }),
+    viewportHeight: fc.integer({ min: 160, max: 1400 }),
+    titleBar: fc.constantFrom(0, 32),
+    regionLeft: fc.integer({ min: 0, max: 400 }),
+    regionWidth: fc.integer({ min: 120, max: 900 }),
+    chipY: fc.double({ min: 0, max: 1, noNaN: true }),
+    contentHeight: fc.integer({ min: 40, max: 900 }),
+  })
+  .map((s) => {
+    const top = s.titleBar + Math.round(s.chipY * (s.viewportHeight - s.titleBar - 20));
+    return {
+      region: { left: s.regionLeft, right: s.regionLeft + s.regionWidth },
+      chip: { top },
+      width: 340,
+      contentHeight: s.contentHeight,
+      gap: 10,
+      viewport: { top: s.titleBar, width: s.viewportWidth, height: s.viewportHeight },
+    };
+  });
+
+describe("placeRollupPopoverBeside", () => {
+  it("keeps the left-side fallback inside the window", () => {
+    // Found by the property below: a region reaching past the window's right
+    // edge passed the left side's left-edge check and ran off the right.
+    expect(placeRollupPopoverBeside({
+      region: { left: 363, right: 483 },
+      chip: { top: 0 },
+      width: 340,
+      contentHeight: 40,
+      gap: 10,
+      viewport: { top: 0, width: 360, height: 160 },
+    })).toBeUndefined();
+  });
+
+  it("clears the sidebar, stays inside the window, and sits level with its chip when it fits", () => {
+    fc.assert(
+      fc.property(besideScene, (s) => {
+        const placed = placeRollupPopoverBeside(s);
+        const fits = (left: number): boolean =>
+          left >= VIEWPORT_MARGIN && left + s.width <= s.viewport.width - VIEWPORT_MARGIN;
+        const fitsRight = fits(s.region.right + s.gap);
+        const fitsLeft = fits(s.region.left - s.gap - s.width);
+        if (!placed) {
+          expect(fitsRight || fitsLeft).toBe(false);
+          return;
+        }
+        const { top, left, maxHeight } = placed;
+        const height = Math.min(s.contentHeight, maxHeight);
+        expect(left + s.width <= s.region.left || left >= s.region.right).toBe(true);
+        // Right of the sidebar whenever it fits there, as the other cards open.
+        if (fitsRight) expect(left).toBe(s.region.right + s.gap);
+        expect(left).toBeGreaterThanOrEqual(VIEWPORT_MARGIN);
+        expect(left + s.width).toBeLessThanOrEqual(s.viewport.width - VIEWPORT_MARGIN);
+        expect(top).toBeGreaterThanOrEqual(s.viewport.top + VIEWPORT_MARGIN);
+        expect(top + height).toBeLessThanOrEqual(s.viewport.height - VIEWPORT_MARGIN);
+        expect(maxHeight).toBeLessThanOrEqual(POPOVER_MAX_HEIGHT);
+        if (s.chip.top >= s.viewport.top + VIEWPORT_MARGIN
+          && s.chip.top + height <= s.viewport.height - VIEWPORT_MARGIN) {
+          expect(top).toBe(s.chip.top);
         }
       }),
     );

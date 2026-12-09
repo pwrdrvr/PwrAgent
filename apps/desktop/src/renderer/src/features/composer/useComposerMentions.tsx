@@ -28,8 +28,9 @@ import {
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
-  hashReferenceAnchorKey,
   hashReferenceOptionKey,
+  isHashReferenceQueryCold,
+  retireHashReferenceQuery,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
 import {
@@ -295,7 +296,7 @@ export function useComposerMentions(params: {
     : findHashReferenceTrigger(draft, selectionStart);
   const hashTrigger =
     rawHashTrigger
-    && !coldHashAnchors.has(hashReferenceAnchorKey(rawHashTrigger.query))
+    && !isHashReferenceQueryCold(coldHashAnchors, rawHashTrigger.query)
       ? rawHashTrigger
       : undefined;
 
@@ -531,9 +532,8 @@ export function useComposerMentions(params: {
     ) {
       return;
     }
-    const key = hashReferenceAnchorKey(rawHashQuery);
     setColdHashAnchors((current) =>
-      current.has(key) ? current : new Set(current).add(key),
+      retireHashReferenceQuery(current, rawHashQuery),
     );
   }, [hashOptions.length, localSearchSettled, rawHashQuery, remoteSearchSettled]);
 

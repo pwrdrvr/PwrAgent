@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
 import type { FaultInjectionKind, WorkbenchConfig } from "./ui-invariants-workbench-fixture";
 
 const VIEWPORT_MATRIX: ReadonlyArray<{
@@ -868,11 +869,13 @@ test.describe("Sidebar & SelectedThreadDock geometric, dock, menu, and a11y inva
   });
 
   test("Sidebar axe-core WCAG 2.2 AA audit in dark & light themes and dock/menu mutation kill-power", async ({ page }) => {
-    await page.setViewportSize({ width: 1200, height: 520 });
     await page.goto("/ui-invariants-workbench.html");
     await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
 
     for (const theme of ["dark", "light"] as const) {
+      // Fit every sidebar row in the viewport. Sticky headers and the dock
+      // can temporarily cover targets that scroll clear at shorter heights.
+      await page.setViewportSize({ width: 1200, height: 1600 });
       for (const lens of SIDEBAR_LENSES) {
         await test.step(`axe-core (${theme}, ${lens})`, async () => {
           await page.evaluate(
@@ -888,20 +891,27 @@ test.describe("Sidebar & SelectedThreadDock geometric, dock, menu, and a11y inva
               selectedThreadId: "workbench-thread-24",
             },
           );
-          if (lens === "directories") {
-            await page.evaluate(() => window.uiInvariantsWorkbench!.scrollSidebar("top"));
-          }
-          const axe = await new AxeBuilder({ page })
-            .include(".sidebar")
-            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-            .options({ rules: Object.fromEntries(A11Y_EXTRA_RULES.map((id) => [id, { enabled: true }])) })
-            .analyze();
+          const scroll = await page.evaluate(() => window.uiInvariantsWorkbench!.scrollSidebar("top"));
+          expect(scroll, "sidebar rows fit without scrolling during the audit").toMatchObject({
+            ok: true,
+            maxScroll: 0,
+          });
+          const axe = await runAxeAudit(page, ".sidebar");
           expect(
             axe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
             `Sidebar axe violations (${theme}, ${lens})`,
           ).toEqual([]);
         });
       }
+
+      // The dock appears once the selected row scrolls out of the short viewport.
+      await test.step(`SelectedThreadDock axe-core (${theme})`, async () => {
+        await page.setViewportSize({ width: 1200, height: 520 });
+        await page.evaluate(() => window.uiInvariantsWorkbench!.scrollSidebar("top"));
+        await expect(page.getByTestId("selected-thread-dock")).toBeVisible();
+        const dockAxe = await runAxeAudit(page, ".selected-thread-dock");
+        expect(dockAxe.violations.map((violation) => violation.id)).toEqual([]);
+      });
     }
 
     // Mutation 1 (#5177): zeroing bottom dock lift causes bottom-stuck dividers to sit behind SelectedThreadDock.

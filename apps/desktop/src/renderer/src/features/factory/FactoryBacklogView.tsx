@@ -18,7 +18,21 @@ import {
   type FactoryItemPlacementOverride,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
+import {
+  deriveFactoryAuthoritySummary,
+  deriveFactoryDryRunPlan,
+  deriveFactoryLandingGates,
+  resolveFactoryRefineryDescriptor,
+  type FactoryDryRunPlanRow,
+  type FactoryHostRef,
+  type FactoryItemAttempt,
+  type FactoryReadSourceStatus,
+} from "@pwragent/shared/factory-guided-setup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import { FactoryAuthoritySummary } from "./FactoryAuthoritySummary";
+import { FactoryDryRunPlan, FactoryGoLiveConfirm, FactoryPlanChip } from "./FactoryDryRunPlan";
 import {
   CheckIcon,
   GitHubIcon,
@@ -37,10 +51,7 @@ import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-to
 import { StaleTodosTray } from "../thread-todos/StaleTodosTray";
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 
-import {
-  FactoryDeliveryLoopPlanTable,
-  type FactoryDeliveryLoopCommandOutcome,
-} from "./FactoryDeliveryLoopPanel";
+import type { FactoryDeliveryLoopCommandOutcome } from "./FactoryDeliveryLoopPanel";
 import {
   computeProjectDeliveryLoopMeta,
   formatDeliveryLoopClockTime,
@@ -255,6 +266,15 @@ export interface FactoryBacklogViewProps {
   onTodosRefresh?: () => void;
   /** Optional loaded thread staleness context map (zero I/O, zero SQLite writes). */
   threadStalenessByKey?: ReadonlyMap<string, ThreadTodoStalenessThreadContext>;
+  /** Optional policy, federation, attempt, and read-health context for Who acts + Dry-run plan. */
+  autopilotSnapshot?: FactoryAutopilotProjectSnapshot;
+  federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
+  attemptsByItem?: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
+  readHealthBySource?: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
+  onGoLive?: (params: {
+    dispatchedRows: readonly FactoryDryRunPlanRow[];
+    linearTeamKey?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 function formatPipelineStage(issue: FactoryDeliveryLoopIssueInput): string {
@@ -391,6 +411,11 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     onOpenThread,
     onTodosRefresh,
     threadStalenessByKey,
+    autopilotSnapshot,
+    federationPolicySummary,
+    attemptsByItem,
+    readHealthBySource,
+    onGoLive,
   } = props;
 
   const [filter, setFilter] = useState<BacklogSourceFilter>("all");
@@ -401,6 +426,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [reclaimExpanded, setReclaimExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
+  const [goLiveSubmitting, setGoLiveSubmitting] = useState(false);
   const [staleBusy, setStaleBusy] = useState(false);
   const [staleError, setStaleError] = useState<string>();
   const { keepActiveIds, markKeepActive } = useStaleTodoKeepActiveIds();
@@ -554,6 +580,83 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const pipelineIssues = activeLoopMeta?.pipelineIssues ?? [];
   const loopLive = Boolean(activeLoopMeta?.live);
   const liveAvailable = Boolean(activeLoopMeta?.liveAvailable);
+  const [goLiveDialogOpen, setGoLiveDialogOpen] = useState(false);
+
+  const localHostRef = useMemo<FactoryHostRef>(() => ({
+    hostId: localInstanceId || "local",
+    label: localMachineLabel || "This Mac",
+    local: true,
+    online: true,
+  }), [localInstanceId, localMachineLabel]);
+
+  const dryRunPlanByProject = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof deriveFactoryDryRunPlan>>();
+    for (const snap of scopedLoopSnapshots) {
+      const meta = loopMetaByProject.get(snap.projectKey);
+      map.set(
+        snap.projectKey,
+        deriveFactoryDryRunPlan({
+          projectKey: snap.projectKey,
+          snapshot: snap,
+          ownerLabel: localHostRef.label,
+          wipCap: meta?.wipCap ?? 2,
+          attemptsByItemKey: attemptsByItem,
+          readHealthBySource,
+          now: snap.lastTick?.evaluatedAt ?? Date.now(),
+        }),
+      );
+    }
+    return map;
+  }, [attemptsByItem, localHostRef.label, loopMetaByProject, readHealthBySource, scopedLoopSnapshots]);
+
+  const dryRunPlan = activeLoopSnapshot ? dryRunPlanByProject.get(activeLoopSnapshot.projectKey) : undefined;
+
+  const planRowByProjectAndKey = useMemo(() => {
+    const map = new Map<string, FactoryDryRunPlanRow>();
+    for (const [projectKey, plan] of dryRunPlanByProject.entries()) {
+      for (const r of plan.rows) map.set(`${projectKey}:${r.key}`, r);
+    }
+    return map;
+  }, [dryRunPlanByProject]);
+
+  const loopAuthoritySummary = useMemo(() => {
+    if (!activeLoopSnapshot) return undefined;
+    const summary = deriveFactoryAuthoritySummary({
+      projectKey: activeLoopSnapshot.projectKey,
+      localHost: localHostRef,
+      autopilotMode: autopilotSnapshot?.policy.autopilot.mode ?? "off",
+      deliveryLoop: {
+        enrolled: loopEnrolled,
+        live: loopLive,
+        wipCap,
+        lastEvaluatedAt: activeLoopSnapshot.lastTick?.evaluatedAt,
+      },
+      federationPolicy: federationPolicySummary,
+      now: Date.now(),
+    });
+    // Compact Backlog view shows Autopilot, Delivery loop, and Landing ("Who acts").
+    return {
+      ...summary,
+      rows: summary.rows.filter((r) => r.id === "mode" || r.id === "loop" || r.id === "land" || r.id === "owner"),
+    };
+  }, [activeLoopSnapshot, autopilotSnapshot?.policy.autopilot.mode, federationPolicySummary, localHostRef, loopEnrolled, loopLive, wipCap]);
+
+  const loopLandingGates = useMemo(() => {
+    if (!activeLoopSnapshot) return undefined;
+    const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicySummary, localHostRef);
+    const isRepo = Boolean(autopilotSnapshot?.repoPolicyFound || autopilotSnapshot?.policy.source.found);
+    return deriveFactoryLandingGates({
+      requiredCheckCount: activeLoopSnapshot.config.requiredChecks.length || undefined,
+      managedReviewEnabled: (autopilotSnapshot?.policy.review.maxRounds ?? 3) > 0,
+      requiredHumanApprovals: autopilotSnapshot?.policy.riskRouting?.allowGithubApprovedReady !== false ? 1 : 0,
+      policySource: isRepo ? "factory-md" : "defaults",
+      refinery: {
+        enabled: refineryDesc.enabled,
+        hostLabel: refineryDesc.hostLabel,
+        online: refineryDesc.healthy,
+      },
+    });
+  }, [activeLoopSnapshot, autopilotSnapshot, federationPolicySummary, localHostRef]);
   const trackerAvailability = useMemo(
     () => (activeLoopSnapshot ? resolveTrackerAvailability(activeLoopSnapshot) : undefined),
     [activeLoopSnapshot],
@@ -989,6 +1092,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
   return (
     <div className="factory-backlog factory-backlog--v31" data-testid="factory-backlog">
+      {loopAuthoritySummary ? (
+        <FactoryAuthoritySummary
+          summary={loopAuthoritySummary}
+          compact
+          headingLevel={2}
+          title="Who acts"
+        />
+      ) : null}
       {activeLoopSnapshot ? (
         <section className="factory-loop-card" aria-label="Delivery loop" data-testid="factory-delivery-loop">
           <div className="factory-loop-card__head">
@@ -1089,6 +1200,32 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               hostCount={onlineHostCount}
               containedCount={onlineContainedCount}
             />
+          ) : null}
+
+          {dryRunPlan && loopEnrolled && !loopLive && Boolean(activeLoopSnapshot.lastTick) ? (
+            <>
+              {activeLoopSnapshot.lastTick && activeLoopSnapshot.lastTick.controls.errors.length > 0 ? (
+                <p className="factory-loop-dry-run__warn" role="status">
+                  {activeLoopSnapshot.lastTick.controls.errors[0]}
+                </p>
+              ) : null}
+              <FactoryDryRunPlan
+                plan={dryRunPlan}
+                gates={loopLandingGates}
+                variant="backlog"
+                live={loopLive}
+                busy={deliveryLoopBusy}
+                onRerun={onDeliveryLoopCommand
+                  ? () => void handleRunDryRun()
+                  : undefined}
+                onGoLive={liveAvailable && onDeliveryLoopCommand
+                  ? () => setGoLiveDialogOpen(true)
+                  : undefined}
+                onPauseLoop={onDeliveryLoopCommand
+                  ? () => handleSetMode("dry_run")
+                  : undefined}
+              />
+            </>
           ) : null}
 
           <div className="factory-loop-card__sources">
@@ -1278,7 +1415,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 </p>
               ) : null}
 
-              {!loopLive ? (
+              {!loopLive && (!dryRunPlan || !activeLoopSnapshot.lastTick) ? (
                 <div className="factory-loop-dry-run" data-testid="factory-backlog-dry-run-plan">
                   <div className="factory-loop-dry-run__head">
                     <div className="factory-loop-dry-run__title">
@@ -1301,20 +1438,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       </button>
                     ) : null}
                   </div>
-                  {activeLoopSnapshot.lastTick && activeLoopSnapshot.lastTick.controls.errors.length > 0 ? (
-                    <p className="factory-loop-dry-run__warn" role="status">
-                      {activeLoopSnapshot.lastTick.controls.errors[0]}
-                    </p>
-                  ) : null}
-                  {activeLoopSnapshot.lastTick && activeLoopSnapshot.lastTick.actions.length > 0 ? (
-                    <FactoryDeliveryLoopPlanTable actions={activeLoopSnapshot.lastTick.actions} dryRun={true} />
-                  ) : (
-                    <p className="factory-loop-card__empty">
-                      {activeLoopSnapshot.lastTick
-                        ? "Dry run · plans each tick from these sources and dispatches nothing. Last dry run planned 0 actions."
-                        : "Dry run · plans each tick from these sources and dispatches nothing. Click Run dry-run to preview."}
-                    </p>
-                  )}
+                  <p className="factory-loop-card__empty">
+                    Dry run · plans each tick from these sources and dispatches nothing. Click Run dry-run to preview.
+                  </p>
                 </div>
               ) : null}
             </>
@@ -1420,12 +1546,16 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
             );
             const rowMeta = row.projectKey ? loopMetaByProject.get(row.projectKey) : activeLoopMeta;
+            const rowLoopEnrolled = Boolean(rowMeta?.enrolled);
             const rowLoopLive = Boolean(rowMeta?.live);
             const rowWipFull = Boolean(rowMeta?.wipFull);
             const rowPlanned = row.issue ? rowMeta?.plannedByIssueId.get(row.issue.id) : undefined;
             const nextInLoop = rowLoopLive && !dispatched && rowWipFull && Boolean(row.issue) && row.ready;
+            const planRow = row.issue && row.projectKey
+              ? planRowByProjectAndKey.get(`${row.projectKey}:${row.issue.id}`)
+              : undefined;
             const loopRowNote = row.issue && !dispatched
-              ? (rowMeta?.enrolled && !rowLoopLive && rowPlanned
+              ? (rowLoopEnrolled && !rowLoopLive && rowPlanned
                 ? `Dry run: ${rowPlanned.dryRunLabel}`
                 : rowMeta?.dispatchNote)
               : undefined;
@@ -1476,7 +1606,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       <span className="factory-brow__wip-note">
                         Loop picks this up when a WIP slot opens
                       </span>
-                    ) : loopRowNote && !dispatchBlockedByIsolation ? (
+                    ) : rowLoopEnrolled && !rowLoopLive && planRow && !dispatched && !dispatchBlockedByIsolation ? (
+                      <FactoryPlanChip row={planRow} />
+                    ) : rowLoopEnrolled && loopRowNote && !dispatchBlockedByIsolation ? (
                       <span className="factory-brow__wip-note">{loopRowNote}</span>
                     ) : null}
                   </div>
@@ -1524,7 +1656,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       <CheckIcon size={13} />
                       Dispatched · in Board
                     </span>
-                  ) : loopRowNote && !dispatchBlockedByIsolation ? null : row.todo && !row.todo.action ? (
+                  ) : row.issue && !rowLoopEnrolled && !dispatchBlockedByIsolation ? (
+                    <span className="factory-brow__loop-note">Enroll the loop to dispatch</span>
+                  ) : row.issue && !rowLoopLive && !dispatchBlockedByIsolation ? null : row.todo && !row.todo.action ? (
                     desktopApi?.resolveThreadTodo ? (
                       <button
                         type="button"
@@ -1631,6 +1765,74 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       ) : null}
 
       {fullAccessGate.fullAccessRiskDialog}
+      {goLiveDialogOpen && dryRunPlan ? (
+        <FactoryGoLiveConfirm
+          plan={dryRunPlan}
+          gates={loopLandingGates}
+          ownerLabel={localHostRef.label}
+          busy={Boolean(deliveryLoopBusy || goLiveSubmitting)}
+          onClose={() => {
+            if (!goLiveSubmitting) setGoLiveDialogOpen(false);
+          }}
+          onConfirm={(dispatchedRows) => {
+            if (goLiveSubmitting) return;
+            setGoLiveSubmitting(true);
+            setActionError("");
+            void (async () => {
+              try {
+                if (onGoLive) {
+                  const res = await onGoLive({ dispatchedRows, linearTeamKey: activeTeamKey });
+                  setGoLiveDialogOpen(false);
+                  if (!res.ok) {
+                    setActionError(res.error || "Could not switch delivery loop to Live.");
+                  }
+                  return;
+                }
+                if (!onDeliveryLoopCommand || !activeLoopSnapshot) {
+                  setGoLiveDialogOpen(false);
+                  return;
+                }
+                if (!loopEnrolled) {
+                  const enrollOutcome = await onDeliveryLoopCommand({
+                    action: "enroll",
+                    projectKey: activeLoopSnapshot.projectKey,
+                    ...(activeTeamKey ? { linearTeamKey: activeTeamKey } : {}),
+                  });
+                  const enrollFailed = enrollOutcome === false
+                    || (typeof enrollOutcome === "object" && enrollOutcome !== null && "ok" in enrollOutcome && !enrollOutcome.ok);
+                  if (enrollFailed) {
+                    const errText = typeof enrollOutcome === "object" && enrollOutcome !== null && "error" in enrollOutcome && typeof enrollOutcome.error === "string"
+                      ? enrollOutcome.error
+                      : "Could not enroll the delivery loop.";
+                    setActionError(errText);
+                    setGoLiveDialogOpen(false);
+                    return;
+                  }
+                }
+                const liveOutcome = await onDeliveryLoopCommand({
+                  action: "set_mode",
+                  projectKey: activeLoopSnapshot.projectKey,
+                  mode: "live",
+                });
+                const liveFailed = liveOutcome === false
+                  || (typeof liveOutcome === "object" && liveOutcome !== null && "ok" in liveOutcome && !liveOutcome.ok);
+                if (liveFailed) {
+                  const errText = typeof liveOutcome === "object" && liveOutcome !== null && "error" in liveOutcome && typeof liveOutcome.error === "string"
+                    ? liveOutcome.error
+                    : "Could not switch delivery loop to Live.";
+                  setActionError(errText);
+                }
+                setGoLiveDialogOpen(false);
+              } catch (cause) {
+                setActionError(cause instanceof Error ? cause.message : "Could not switch delivery loop to Live.");
+                setGoLiveDialogOpen(false);
+              } finally {
+                setGoLiveSubmitting(false);
+              }
+            })();
+          }}
+        />
+      ) : null}
     </div>
   );
 }

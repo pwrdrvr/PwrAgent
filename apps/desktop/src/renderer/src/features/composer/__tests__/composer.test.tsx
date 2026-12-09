@@ -6568,10 +6568,10 @@ describe("Composer", () => {
   });
 
   it("re-arms a cold `#` anchor once the query is short again", async () => {
-    // The escape hatch. A retired anchor is keyed by the query's leading
-    // run, so deleting back past that run yields a different (shorter)
-    // key that was never retired — the same reason parking the caret
-    // right of the `#` re-arms it.
+    // The escape hatch. A retired anchor stays cold only while the query
+    // extends the one that matched nothing, so deleting back past it
+    // re-arms the anchor — the same reason parking the caret right of the
+    // `#` re-arms it.
     const currentThread: NavigationThreadSummary = {
       id: "thread-current",
       title: "Current thread",
@@ -6601,7 +6601,7 @@ describe("Composer", () => {
 
     const textbox = screen.getByRole("textbox", { name: "Reply" });
     // Mistyped past the threshold — the apostrophe means this matches
-    // nothing, so the anchor goes cold on key "bobs bes".
+    // nothing, so the anchor goes cold.
     fireEvent.change(textbox, { target: { value: "Ask #Bobs Best Thrxxx" } });
     await waitFor(() => {
       expect(
@@ -6617,6 +6617,56 @@ describe("Composer", () => {
     expect(
       within(listbox).getByRole("option", { name: /#Bob's Best Thread 3000/ }),
     ).toBeInTheDocument();
+  });
+
+  it("re-arms a `#` anchor after backspacing out of a typo", async () => {
+    // Operator repro: `#Factory p` listed the thread, `#Factory px` matched
+    // nothing, and backspacing to `#Factory p` must list it again. The
+    // typo shares its first eight characters with the live query.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    const findOption = async () => within(
+      await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+    ).getByRole("option", { name: /#Factory pilot live walkthrough/ });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    expect(await findOption()).toBeInTheDocument();
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory px" } });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("listbox", { name: "Threads and pull requests" }),
+      ).not.toBeInTheDocument();
+    });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    expect(await findOption()).toBeInTheDocument();
   });
 
   it("keeps a long multi-word `#` query armed while it still matches", async () => {
