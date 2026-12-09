@@ -160,6 +160,8 @@ describe("every secret input states its stored value the same way", () => {
           );
         });
         const article = (await screen.findByText("Native app", { exact: true })).closest("article")!;
+        // A working row keeps Edit in its drawer.
+        fireEvent.click(article.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
         await act(async () => {
           fireEvent.click(within(article).getByRole("button", { name: "Edit" }));
         });
@@ -315,6 +317,8 @@ describe("a local IPC connection's session bearer token", () => {
       );
     });
     const article = (await screen.findByText("Native app", { exact: true })).closest("article")!;
+    // A working row keeps Edit in its drawer.
+    fireEvent.click(article.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
     await act(async () => {
       fireEvent.click(within(article).getByRole("button", { name: "Edit" }));
     });

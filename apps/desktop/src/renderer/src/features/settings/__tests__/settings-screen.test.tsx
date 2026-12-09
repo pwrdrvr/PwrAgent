@@ -11596,6 +11596,9 @@ describe("SettingsScreen", () => {
       ),
     ).toBeInTheDocument();
     // Nothing to sign in to, and nothing to disconnect from.
+    // Edit waits in the drawer of a working row; open it so the absences
+    // below cover the drawer too.
+    fireEvent.click(row.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
     expect(within(row).queryByRole("button", { name: /Authorize/ })).not.toBeInTheDocument();
     expect(within(row).queryByRole("button", { name: "Disconnect" })).not.toBeInTheDocument();
     expect(within(row).getByRole("switch", { name: "Offer Project files to threads" })).toBeInTheDocument();

@@ -23964,11 +23964,13 @@ button.stack-display__thread,
  * left unbounded it ran the full width of the pane and the row read as a
  * paragraph rather than a status.
  */
+/* What the row says about itself (offered, parked, needs a sign-in): the
+   line an operator reads, so secondary rather than muted. */
 .settings-mcp-row__state {
-  max-width: 64ch;
+  max-width: 72ch;
   margin: 4px 0 0;
-  color: var(--text-muted);
-  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-size: 12px;
   line-height: 1.45;
 }
 
@@ -24645,59 +24647,140 @@ button.stack-display__thread,
 }
 
 /*
- * The two per-connection switches, each named for the question it answers.
+ * A connection's policy, in its drawer: one setting per row, its name and a
+ * line saying what it changes on the left, its control on the right edge.
  *
- * They sat in a narrow column beside the actions with a one-word label, which
- * was room for one switch. Two there read as a pair of the same thing. Here
- * each gets its name and a line saying what it changes, and they share one
- * edge on every row because every row starts them at the same indent.
+ * It used to sit open on every row, switch first, in 280px columns, which
+ * made eight servers eight screens tall and left the right of each row empty.
+ * The DOM keeps the switch first (each row has one control, so focus order
+ * is unchanged); the grid draws it at the end.
  */
 .settings-mcp-row__policy {
   display: flex;
-  flex-wrap: wrap;
-  gap: 10px 28px;
-  margin: 8px 0 2px 26px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
+  flex: 1 1 100%;
+  flex-direction: column;
+  min-width: 0;
+  margin-bottom: 4px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .settings-mcp-row__policy-item {
-  display: flex;
-  flex: 0 1 280px;
-  align-items: flex-start;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 24px;
   min-width: 0;
+  padding: 10px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-mcp-row__policy-item:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+
+.settings-mcp-row__policy-item > .settings-switch {
+  order: 2;
+  align-self: center;
 }
 
 .settings-mcp-row__policy-text {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 
 .settings-mcp-row__policy-label {
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
 }
 
+/* Secondary, not muted: this line is what the setting does, the one thing
+   in the row worth reading. */
 .settings-mcp-row__policy-hint {
-  color: var(--text-muted);
-  font-size: 11px;
-  line-height: 1.4;
+  max-width: 72ch;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
-/* Tool approval is a field, not a switch: its label sits above the chip and
-   its line under it, and it takes a row of its own so the two switches above
-   keep their pairing. */
+/* Tool approval and Boat limits are fields, not switches: the label sits
+   above the control and the line under it, across the drawer. */
 .settings-mcp-row__policy-item--choice {
-  flex-basis: 100%;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .settings-mcp-row__policy-item--choice .settings-mcp-row__policy-text {
   align-items: flex-start;
   gap: 5px;
+}
+
+/* A working row's sign-in, Disconnect, Edit and Remove, at the foot of its
+   drawer rather than on every row. */
+.settings-mcp-row__manage {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* A managed row's header wraps: the name keeps room to be read and clicked,
+   and its chips, actions and Offer move to a line of their own, still at the
+   row's end, when they do not fit beside it. Without the wrap a row with a
+   lapsed sign-in squeezed its name to 0px at a 960px window. */
+.settings-mcp-row--managed .settings-mcp-row__main {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.settings-mcp-row--managed .settings-mcp-row__toggle {
+  flex: 1 1 240px;
+}
+
+/* In a narrow header the tool count yields before the name: both ellipsize,
+   and flex shrinks them by width, so the long name lost most. */
+.settings-mcp-row--managed .settings-mcp-row__meta {
+  flex-shrink: 1000;
+}
+
+.settings-mcp-row__controls {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+.settings-mcp-row__controls > .settings-mcp-row__actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* Offer, the policy switch flipped most, stays on the row itself. */
+.settings-mcp-row__offer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  margin-left: 6px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.settings-mcp-row__offer-label {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .settings-mcp-row__remove {

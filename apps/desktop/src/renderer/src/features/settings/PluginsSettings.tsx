@@ -51,7 +51,6 @@ import {
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useModalDialog } from "../../lib/useModalDialog";
 import {
-  SettingsField,
   SettingsPanelHead,
   SettingsPendingIndicator,
   SettingsSection,
@@ -111,6 +110,7 @@ import { GitHubIcon } from "../../icons";
 import pwrGitIcon from "../../assets/pwrgit/pwrgit-app-icon.png";
 import pwrSnapIcon from "../../assets/pwrsnap/pwrsnap-app-icon.png";
 import sandboxerMark from "../../assets/sandboxer/sandboxer-mark.svg";
+import { McpGatewayStatus } from "./McpGatewayStatus";
 import { McpProjectToolApprovals } from "./McpProjectToolApprovals";
 import {
   GithubCompactRow,
@@ -130,7 +130,11 @@ import {
   writeCachedGithubEnterpriseHosts,
 } from "./github-enterprise-discovery-cache";
 import { SettingsSwitch } from "./SettingsSwitch";
-import { REVEAL_HIGHLIGHT_MS, scrollUnderPinnedHeader } from "./settings-reveal";
+import {
+  REVEAL_HIGHLIGHT_MS,
+  scrollUnderPinnedHeader,
+  useSettingsRevealNames,
+} from "./settings-reveal";
 import { FormSecretInput } from "./FormSecretInput";
 import { describeFormSecret, secretStoreState } from "./secret-field-state";
 import { sourceBadge } from "./settings-fields";
@@ -2439,7 +2443,7 @@ export function PluginsSettings(props: {
       <SettingsPanelHead
         eyebrow="Plugins & MCPs"
         title="MCP connections"
-        help="PwrAgent-managed connections are held here and shared with every Codex and ACP thread you choose. Codex-managed servers are configured inside Codex itself; PwrAgent only reports those."
+        help="Add a server once, then choose which threads can use it. PwrAgent holds the sign-in, so tokens never land in an agent's config."
         action={
           <>
           <button
@@ -2463,27 +2467,18 @@ export function PluginsSettings(props: {
         eyebrow="PwrAgent gateway"
         title="PwrAgent-managed connections"
         sectionId={PLUGINS_MCP_GATEWAY_SECTION_ID}
-        description="PwrAgent keeps OAuth credentials encrypted in this profile, refreshes them centrally, and gives selected threads a local proxy instead of copying tokens into each agent process."
+        description="Servers PwrAgent signs in to and shares with the Codex and ACP threads you choose."
         chip={readinessChip}
         chipKind={readiness.ready === 0 && readiness.total > 0 ? "warn" : "default"}
       >
-        <div className="settings-fields">
-          <SettingsField
-            label="Managed MCP gateway"
-            sub="Off means no thread can reach a managed connection, whatever each thread has selected. Credentials stay stored, so turning the gateway back on restores every selection."
-            source={sourceBadge(gatewaySetting)}
-            control={
-              <SettingsSwitch
-                checked={gatewayEnabled}
-                disabled={props.saving}
-                label="Managed MCP gateway"
-                onChange={(next) => {
-                  void props.onMcpGatewayEnabledChange(next);
-                }}
-              />
-            }
-          />
-        </div>
+        <McpGatewayStatus
+          enabled={gatewayEnabled}
+          saving={props.saving}
+          source={sourceBadge(gatewaySetting)}
+          onChange={(next) => {
+            void props.onMcpGatewayEnabledChange(next);
+          }}
+        />
         <div ref={connectionListRef} className="settings-mcp-manage">
           {connectionNotice ? (
             <div
@@ -3662,6 +3657,25 @@ function ManagedMcpConnectionRow(props: {
     gatewayEnabled: props.gatewayEnabled,
     ...(localStatus ? { localAvailability: localStatus.availability } : {}),
   });
+  // Search can name a switch that lives in the closed drawer. Open the row so
+  // the switch mounts and reveals itself. Sandboxer's and Boat's switches sit
+  // in the policy block, which a connection without credentials withholds,
+  // so their names open the drawer only when the block will be there.
+  const drawerSearchLabels = [
+    ...(props.onLinearPasteImagesChange ? ["Attach images in text pasted from Linear"] : []),
+    ...(setup.offersAvailabilitySwitch && props.onAvailabilityChange
+      ? [
+        ...(props.onSandboxerCleanupOnPrCloseChange ? ["Clean up Sandboxer sandboxes when PRs close"] : []),
+        ...(connection.kind === "boat"
+          ? ["Keep my credentials out of Boat sandboxes", "Clean up Boat sandboxes when PRs close"]
+          : []),
+      ]
+      : []),
+  ];
+  const searchOpensDrawer = useSettingsRevealNames(drawerSearchLabels);
+  useEffect(() => {
+    if (searchOpensDrawer) setExpanded(true);
+  }, [searchOpensDrawer]);
   const listable = setup.state === "ready" || (setup.state === "parked" && connection.configured
     && connection.state !== "disconnected" && connection.state !== "reauthorization_required");
   const { inventory: fetchedInventory, test: testConnection, testResult } = useManagedConnectionTools({
@@ -3749,6 +3763,99 @@ function ManagedMcpConnectionRow(props: {
         </span>
       </span>
     </div>
+  ) : null;
+  /*
+   * A row that works shows only Test connection and Offer. Its sign-in,
+   * Disconnect, Edit and Remove wait in the drawer: five buttons on every
+   * healthy row made the list read as a control panel. A row that needs one
+   * of them (no credentials, a lapsed sign-in, a command that will not
+   * start, a server whose tool list failed) keeps them on the row, where the
+   * remedy is the next step.
+   */
+  const manageOnRow = !connection.configured
+    || couldNotStart
+    || health === "failed"
+    // `connecting` covers a background token refresh: a working row must not
+    // gain and lose four buttons while one runs.
+    || !(setup.state === "ready"
+      || setup.state === "parked"
+      || setup.state === "gateway_off"
+      || setup.state === "connecting");
+  const authorizeButton = stdio || ipc || github || boat || connection.authMode === "none" ? null : (
+    <button
+      className="button button--secondary"
+      disabled={props.disabled}
+      title={
+        connection.configured
+          ? `Sign in to ${connection.displayName} again and replace the credentials PwrAgent holds. Use this when it stops working or you want a different account.`
+          : `Sign in to ${connection.displayName} in your browser. PwrAgent stores the credentials encrypted in this profile.`
+      }
+      type="button"
+      onClick={props.onAuthorize}
+    >
+      {props.busy
+        ? "Working..."
+        : connection.configured ? "Reauthorize" : sandboxer ? "Connect Sandboxer" : "Authorize"}
+    </button>
+  );
+  /*
+   * Disconnect and Remove differ only in whether the row survives, and
+   * nothing on screen said so -- two destructive-looking buttons side
+   * by side with no way to tell which one you wanted.
+   */
+  const disconnectButton = connection.configured
+    && (ipc || (connection.authMode !== "local_cli"
+      && connection.authMode !== "none")) ? (
+    <button
+      className="button button--ghost"
+      disabled={props.disabled}
+      title={ipc ? `Clear the saved IPC session token for ${connection.displayName}, close its sessions and stop offering it to threads. The server app owns revocation of its approval.`
+        : `Discard the credentials PwrAgent holds for ${connection.displayName} and close its open sessions. The connection stays in this list, so you can authorize it again without retyping its URL.`}
+      type="button"
+      onClick={props.onDisconnect}
+    >
+      Disconnect
+    </button>
+  ) : null;
+  const editAndRemoveButtons = connection.kind === "remote" || stdio || github ? (
+    <>
+      {/*
+        * A connection's URL is not a write-once field. `create`
+        * persists before authorization is attempted, so without Edit a
+        * single mistyped character left a dead row whose only exit was
+        * Remove and retype.
+        */}
+      <button
+        // A command that will not start is fixed here, so the
+        // way out is drawn as the next step, not a quiet option.
+        className={`button ${couldNotStart || !connection.configured
+          ? "button--secondary"
+          : "button--ghost"}`}
+        disabled={props.disabled}
+        title={github
+          ? `Rename ${connection.displayName}, or change its account, server, toolsets or skills. Threads using it reconnect with the change.`
+          : stdio
+          ? `Rename ${connection.displayName}, or change its command, arguments, folder or environment. Threads running it restart with the change.`
+          : `Rename ${connection.displayName} or point it at a different URL. A changed URL discards the stored credentials, because they were issued by the old server.`}
+        type="button"
+        onClick={props.onEdit}
+      >
+        Edit
+      </button>
+      <button
+        className="button button--ghost settings-mcp-row__remove"
+        disabled={props.disabled}
+        title={github
+          ? `Delete ${connection.displayName} from PwrAgent entirely -- the row and any stored token. Your GitHub CLI sign-in is not touched.`
+          : stdio
+          ? `Delete ${connection.displayName} from PwrAgent entirely -- the row, its command, and its stored secrets. Threads running it stop it.`
+          : `Delete ${connection.displayName} from PwrAgent entirely -- the row, its URL, and its credentials. Threads that selected it lose access to it.`}
+        type="button"
+        onClick={props.onRemove}
+      >
+        Remove
+      </button>
+    </>
   ) : null;
   // Setup happens in a terminal, so the operator comes back to this window
   // when it is done. Checking again then saves a trip to Refresh status. Only
@@ -3853,176 +3960,131 @@ function ManagedMcpConnectionRow(props: {
                   : toolsMeta}
           </span>
         </button>
-        <div className="settings-mcp-row__chips">
-          {AVAILABILITY_CHIP_STATES.has(setup.state)
-            || Boolean(githubSetupProblem)
-            || (sandboxer && sandboxerCannotStart(connection)) ? (
-            <span className={`settings-pathrow__chip${chipToneClass(setup.tone)}`}>
-              {setup.headline}
-            </span>
-          ) : null}
-          {couldNotStart ? (
-            <span className={`settings-pathrow__chip${chipToneClass("err")}`}>
-              Could not start
-            </span>
-          ) : runningIn > 0 ? (
-            <span
-              className={`settings-pathrow__chip${chipToneClass("ok")}`}
-              title={`${connection.displayName} has ${runningIn} live thread ${runningIn === 1 ? "session" : "sessions"} on this computer. Native MCP and tool search use separate sessions. Settings tests are excluded; a particular thread may still need reconnecting.`}
-            >
-              Running · {runningIn === 1 ? "1 session" : `${runningIn} sessions`}
-            </span>
-          ) : null}
-          {showAuthChip ? (
-            <span
-              className={`settings-pathrow__chip${chipToneClass(auth.tone)}`}
-              title={auth.description}
-            >
-              {auth.label}
-            </span>
-          ) : null}
-        </div>
-        <div className="settings-mcp-row__actions">
-          {/* Nothing to test until the CLI is signed in to a usable account. */}
-          {sandboxer && !listable ? null : (
-            <button
-              className="button button--secondary"
-              disabled={disabled || !listable || inventory?.status === "loading" || inventory?.status === "unavailable"}
-              title={listable
-                ? ipc ? `Open and close an MCP session to test ${connection.displayName}. This can consume a one-use ticket; approve a fresh ticket before connecting a thread.`
-                  : `Verify ${connection.displayName} by connecting and reading its available tools.`
-                : setup.detail}
-              type="button"
-              onClick={testConnection}
-            >
-              {testResult?.status === "testing" ? "Testing..." : "Test connection"}
-            </button>
-          )}
-          {/*
-            * The wait stands where the Authorize the operator clicked was,
-            * with its way out beside it. It used to be a disabled "Working..."
-            * here and a Stop waiting at the top of the card, which on a long
-            * list was a screen away from the row it stopped.
-            */}
-          {props.authorizing && !localSandboxer ? (
-            <SignInWait
-              name={connection.displayName}
-              title={`Stop waiting for ${connection.displayName}. The sign-in page already open in your browser stops working; start again for a fresh one.`}
-              onCancel={props.onCancelAuthorization}
-            />
-          ) : (
-            <>
-              {localSandboxer ? (
-                <>
-                  {!connection.configured && connectHosted ? (
-                    <button className="button button--secondary" disabled={disabled} type="button" onClick={connectHosted}>
-                      Connect Sandboxer
+        {/*
+          * Chips, actions and Offer move to their own line together when the
+          * row is too narrow for them beside the name. Kept in one row they
+          * squeezed the name (the row's disclosure) to nothing.
+          */}
+        <div className="settings-mcp-row__controls">
+          <div className="settings-mcp-row__chips">
+            {AVAILABILITY_CHIP_STATES.has(setup.state)
+              || Boolean(githubSetupProblem)
+              || (sandboxer && sandboxerCannotStart(connection)) ? (
+              <span className={`settings-pathrow__chip${chipToneClass(setup.tone)}`}>
+                {setup.headline}
+              </span>
+            ) : null}
+            {couldNotStart ? (
+              <span className={`settings-pathrow__chip${chipToneClass("err")}`}>
+                Could not start
+              </span>
+            ) : runningIn > 0 ? (
+              <span
+                className={`settings-pathrow__chip${chipToneClass("ok")}`}
+                title={`${connection.displayName} has ${runningIn} live thread ${runningIn === 1 ? "session" : "sessions"} on this computer. Native MCP and tool search use separate sessions. Settings tests are excluded; a particular thread may still need reconnecting.`}
+              >
+                Running · {runningIn === 1 ? "1 session" : `${runningIn} sessions`}
+              </span>
+            ) : null}
+            {showAuthChip ? (
+              <span
+                className={`settings-pathrow__chip${chipToneClass(auth.tone)}`}
+                title={auth.description}
+              >
+                {auth.label}
+              </span>
+            ) : null}
+          </div>
+          <div className="settings-mcp-row__actions">
+            {/* Nothing to test until the CLI is signed in to a usable account. */}
+            {sandboxer && !listable ? null : (
+              <button
+                className="button button--secondary"
+                disabled={disabled || !listable || inventory?.status === "loading" || inventory?.status === "unavailable"}
+                title={listable
+                  ? ipc ? `Open and close an MCP session to test ${connection.displayName}. This can consume a one-use ticket; approve a fresh ticket before connecting a thread.`
+                    : `Verify ${connection.displayName} by connecting and reading its available tools.`
+                  : setup.detail}
+                type="button"
+                onClick={testConnection}
+              >
+                {testResult?.status === "testing" ? "Testing..." : "Test connection"}
+              </button>
+            )}
+            {/*
+              * The wait stands where the Authorize the operator clicked was,
+              * with its way out beside it. It used to be a disabled "Working..."
+              * here and a Stop waiting at the top of the card, which on a long
+              * list was a screen away from the row it stopped.
+              */}
+            {props.authorizing && !localSandboxer ? (
+              <SignInWait
+                name={connection.displayName}
+                title={`Stop waiting for ${connection.displayName}. The sign-in page already open in your browser stops working; start again for a fresh one.`}
+                onCancel={props.onCancelAuthorization}
+              />
+            ) : (
+              <>
+                {localSandboxer ? (
+                  <>
+                    {!connection.configured && connectHosted ? (
+                      <button className="button button--secondary" disabled={disabled} type="button" onClick={connectHosted}>
+                        Connect Sandboxer
+                      </button>
+                    ) : null}
+                    <SandboxerSetupAction
+                      connection={connection}
+                      desktopApi={props.desktopApi}
+                      disabled={disabled}
+                      onNotice={props.onNotice}
+                    />
+                    <button
+                      className="button button--secondary"
+                      disabled={disabled}
+                      type="button"
+                      onClick={props.onAuthorize}
+                    >
+                      {props.authorizing ? "Checking status..." : "Refresh status"}
                     </button>
-                  ) : null}
-                  <SandboxerSetupAction
-                    connection={connection}
+                  </>
+                ) : app ? (
+                  <LocalConnectionActions
+                    app={app}
+                    busy={props.busy}
+                    configured={connection.configured}
                     desktopApi={props.desktopApi}
-                    disabled={disabled}
+                    disabled={props.disabled}
+                    status={localStatus}
+                    onChanged={refreshStatus}
                     onNotice={props.onNotice}
                   />
-                  <button
-                    className="button button--secondary"
-                    disabled={disabled}
-                    type="button"
-                    onClick={props.onAuthorize}
-                  >
-                    {props.authorizing ? "Checking status..." : "Refresh status"}
-                  </button>
-                </>
-              ) : app ? (
-                <LocalConnectionActions
-                  app={app}
-                  busy={props.busy}
-                  configured={connection.configured}
-                  desktopApi={props.desktopApi}
-                  disabled={props.disabled}
-                  status={localStatus}
-                  onChanged={refreshStatus}
-                  onNotice={props.onNotice}
-                />
-              ) : stdio || ipc || github || boat || connection.authMode === "none" ? null : (
-                <button
-                  className="button button--secondary"
-                  disabled={props.disabled}
-                  title={
-                    connection.configured
-                      ? `Sign in to ${connection.displayName} again and replace the credentials PwrAgent holds. Use this when it stops working or you want a different account.`
-                      : `Sign in to ${connection.displayName} in your browser. PwrAgent stores the credentials encrypted in this profile.`
-                  }
-                  type="button"
-                  onClick={props.onAuthorize}
-                >
-                  {props.busy
-                    ? "Working..."
-                    : connection.configured ? "Reauthorize" : sandboxer ? "Connect Sandboxer" : "Authorize"}
-                </button>
-              )}
-              {/*
-                * Disconnect and Remove differ only in whether the row survives, and
-                * nothing on screen said so -- two destructive-looking buttons side
-                * by side with no way to tell which one you wanted.
-                */}
-              {connection.configured
-                && (ipc || (connection.authMode !== "local_cli"
-                  && connection.authMode !== "none")) ? (
-                <button
-                  className="button button--ghost"
-                  disabled={props.disabled}
-                  title={ipc ? `Clear the saved IPC session token for ${connection.displayName}, close its sessions and stop offering it to threads. The server app owns revocation of its approval.`
-                    : `Discard the credentials PwrAgent holds for ${connection.displayName} and close its open sessions. The connection stays in this list, so you can authorize it again without retyping its URL.`}
-                  type="button"
-                  onClick={props.onDisconnect}
-                >
-                  Disconnect
-                </button>
-              ) : null}
-              {connection.kind === "remote" || stdio || github ? (
-                <>
-                  {/*
-                    * A connection's URL is not a write-once field. `create`
-                    * persists before authorization is attempted, so without Edit a
-                    * single mistyped character left a dead row whose only exit was
-                    * Remove and retype.
-                    */}
-                  <button
-                    // A command that will not start is fixed here, so the
-                    // way out is drawn as the next step, not a quiet option.
-                    className={`button ${couldNotStart || !connection.configured
-                      ? "button--secondary"
-                      : "button--ghost"}`}
-                    disabled={props.disabled}
-                    title={github
-                      ? `Rename ${connection.displayName}, or change its account, server, toolsets or skills. Threads using it reconnect with the change.`
-                      : stdio
-                      ? `Rename ${connection.displayName}, or change its command, arguments, folder or environment. Threads running it restart with the change.`
-                      : `Rename ${connection.displayName} or point it at a different URL. A changed URL discards the stored credentials, because they were issued by the old server.`}
-                    type="button"
-                    onClick={props.onEdit}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    className="button button--ghost settings-mcp-row__remove"
-                    disabled={props.disabled}
-                    title={github
-                      ? `Delete ${connection.displayName} from PwrAgent entirely -- the row and any stored token. Your GitHub CLI sign-in is not touched.`
-                      : stdio
-                      ? `Delete ${connection.displayName} from PwrAgent entirely -- the row, its command, and its stored secrets. Threads running it stop it.`
-                      : `Delete ${connection.displayName} from PwrAgent entirely -- the row, its URL, and its credentials. Threads that selected it lose access to it.`}
-                    type="button"
-                    onClick={props.onRemove}
-                  >
-                    Remove
-                  </button>
-                </>
-              ) : null}
-            </>
-          )}
+                ) : manageOnRow ? authorizeButton : null}
+                {manageOnRow ? disconnectButton : null}
+                {manageOnRow ? editAndRemoveButtons : null}
+              </>
+            )}
+          </div>
+          {/*
+            * The one policy switch an operator flips often, so it stays on the
+            * row while the rest waits in the drawer. Withheld until PwrAgent
+            * holds credentials, like the rest of the policy.
+            */}
+          {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
+            <div className="settings-mcp-row__offer">
+              <span aria-hidden="true" className="settings-mcp-row__offer-label">
+                Offer to threads
+              </span>
+              <SettingsSwitch
+                checked={connection.enabled}
+                // The gateway strip above already states the reason every
+                // connection is off, and the row's own state line repeats it, so
+                // this reads as a consequence rather than a dead control.
+                disabled={disabled || !props.gatewayEnabled}
+                label={`Offer ${connection.displayName} to threads`}
+                onChange={props.onAvailabilityChange}
+              />
+            </div>
+          ) : null}
         </div>
       </div>
       {props.authorizing && !localSandboxer ? (
@@ -4184,6 +4246,124 @@ function ManagedMcpConnectionRow(props: {
       </div>
       {expanded ? (
         <div className="settings-mcp-row__drawer" id={drawerId}>
+          {/*
+            * The rest of the connection's policy, opened with the row. Offer
+            * stays on the row itself; Select for new threads follows it, since
+            * a connection no thread may use cannot be pre-selected on one.
+            * Eight servers with every control showing made a list eight
+            * screens tall.
+            *
+            * Withheld until PwrAgent holds credentials -- a switch claiming a
+            * connection is on while it cannot serve a single tool was the defect
+            * `resolveMcpConnectionSetup` exists to prevent.
+            */}
+          {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
+            <div className="settings-mcp-row__policy">
+              {props.onSelectForNewThreadsChange ? (
+                <div className="settings-mcp-row__policy-item">
+                  <SettingsSwitch
+                    // Shown as what a new thread will actually get. A parked
+                    // connection keeps the stored preference -- offering it again
+                    // brings the default back -- but it is not seeded, so an `On`
+                    // here would be a promise the next thread breaks.
+                    checked={selectedForNewThreads}
+                    disabled={
+                      disabled
+                      || !props.gatewayEnabled
+                      || !connection.enabled
+                    }
+                    label={`Select ${connection.displayName} for new threads`}
+                    onChange={props.onSelectForNewThreadsChange}
+                  />
+                  <span className="settings-mcp-row__policy-text">
+                    <span className="settings-mcp-row__policy-label">
+                      Select for new threads
+                    </span>
+                    <span className="settings-mcp-row__policy-hint">
+                      {!connection.enabled
+                        ? "Offer it to threads first."
+                        : seedable
+                          ? "New threads start with it selected. Existing threads keep theirs."
+                          : "New threads skip it until it is signed in again."}
+                    </span>
+                  </span>
+                </div>
+              ) : null}
+              {sandboxer && props.onSandboxerCleanupOnPrCloseChange ? (
+                <div className="settings-mcp-row__policy-item">
+                  <SettingsSwitch
+                    // Absent reads as on: an older owner answers without it.
+                    checked={connection.sandboxerCleanupOnPrClose !== false}
+                    disabled={disabled}
+                    label="Clean up Sandboxer sandboxes when PRs close"
+                    searchRequires="sandboxer-connection"
+                    onChange={props.onSandboxerCleanupOnPrCloseChange}
+                  />
+                  <span className="settings-mcp-row__policy-text">
+                    <span className="settings-mcp-row__policy-label">
+                      Clean up when PRs close
+                    </span>
+                    <span className="settings-mcp-row__policy-hint">
+                      Delete each sandbox a thread created once all of its PRs
+                      merge or close. Without a delete tool, PwrAgent stops it.
+                    </span>
+                  </span>
+                </div>
+              ) : null}
+              {linearPasteImagesItem}
+              {boat ? (
+                <BoatPolicyControls
+                  connection={connection}
+                  desktopApi={props.desktopApi}
+                  disabled={disabled}
+                  onChanged={props.onChanged}
+                  onNotice={props.onNotice}
+                />
+              ) : null}
+              {/*
+                * A choice of three, not a switch: each mode is a different
+                * question about every tool, and its line under the field says
+                * which. Not tied to Offer: the mode can be set before the
+                * connection is offered, and nothing reads it until it is.
+                */}
+              {props.onToolApprovalChange ? (
+                <div className="settings-mcp-row__policy-item settings-mcp-row__policy-item--choice">
+                  <span className="settings-mcp-row__policy-text">
+                    <span className="settings-mcp-row__policy-label" id={toolApprovalLabelId}>
+                      Tool approval
+                    </span>
+                    <Select
+                      aria-describedby={toolApprovalHintId}
+                      aria-labelledby={toolApprovalLabelId}
+                      className="settings-select settings-select--chip"
+                      disabled={disabled || !props.gatewayEnabled}
+                      options={TOOL_APPROVAL_OPTIONS}
+                      value={toolApproval}
+                      onChange={props.onToolApprovalChange}
+                    />
+                    <span className="settings-mcp-row__policy-hint" id={toolApprovalHintId}>
+                      {(sandboxer || boat) && toolApproval === "approve"
+                        ? `Selecting ${connection.displayName} in a conversation allows its sandbox tools, including commands and file writes. Creating or resuming starts billing.`
+                        : TOOL_APPROVAL_OPTIONS.find((option) => option.value === toolApproval)?.description}
+                      {" "}Full Access threads never ask.
+                    </span>
+                    {props.onProjectToolApprovalChange ? (
+                      <McpProjectToolApprovals
+                        connectionName={connection.displayName}
+                        desktopApi={props.desktopApi}
+                        disabled={disabled || !props.gatewayEnabled}
+                        entries={connection.projectToolApprovals ?? []}
+                        options={TOOL_APPROVAL_OPTIONS}
+                        onChange={props.onProjectToolApprovalChange}
+                      />
+                    ) : null}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : linearPasteImagesItem ? (
+            <div className="settings-mcp-row__policy">{linearPasteImagesItem}</div>
+          ) : null}
           {inventory?.status === "loaded" ? (
             <McpInventoryLine
               className="settings-mcp-row__tools"
@@ -4209,6 +4389,14 @@ function ManagedMcpConnectionRow(props: {
               onNotice={props.onNotice}
             />
           ) : null}
+          {!manageOnRow && !props.authorizing
+            && ((!localSandboxer && !app && authorizeButton) || disconnectButton || editAndRemoveButtons) ? (
+            <div className="settings-mcp-row__manage">
+              {!localSandboxer && !app ? authorizeButton : null}
+              {disconnectButton}
+              {editAndRemoveButtons}
+            </div>
+          ) : null}
         </div>
       ) : null}
       {sandboxer && props.desktopApi?.setSandboxerTransport ? (
@@ -4226,144 +4414,6 @@ function ManagedMcpConnectionRow(props: {
             onChange={(value) => void changeSandboxerTransport(value as SandboxerTransport)}
           />
         </label>
-      ) : null}
-      {/*
-        * The two switches answer different questions, and side by side with
-        * one-word labels they read as a pair of the same thing. Offer decides
-        * whether a thread may use the connection at all; the second decides
-        * whether a thread that does not exist yet starts with it chosen. Each
-        * says so under its name, and the second follows the first: a
-        * connection no thread may use cannot be pre-selected on one.
-        *
-        * Withheld until PwrAgent holds credentials -- a switch claiming a
-        * connection is on while it cannot serve a single tool was the defect
-        * `resolveMcpConnectionSetup` exists to prevent.
-        */}
-      {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
-        <div className="settings-mcp-row__policy">
-          <div className="settings-mcp-row__policy-item">
-            <SettingsSwitch
-              checked={connection.enabled}
-              // The gateway switch above already states the reason every
-              // connection is off, and the row's own state line repeats it, so
-              // this reads as a consequence rather than a dead control.
-              disabled={disabled || !props.gatewayEnabled}
-              label={`Offer ${connection.displayName} to threads`}
-              onChange={props.onAvailabilityChange}
-            />
-            <span className="settings-mcp-row__policy-text">
-              <span className="settings-mcp-row__policy-label">
-                Offer to threads
-              </span>
-              <span className="settings-mcp-row__policy-hint">
-                Any thread can choose it under MCP access.
-              </span>
-            </span>
-          </div>
-          {props.onSelectForNewThreadsChange ? (
-            <div className="settings-mcp-row__policy-item">
-              <SettingsSwitch
-                // Shown as what a new thread will actually get. A parked
-                // connection keeps the stored preference -- offering it again
-                // brings the default back -- but it is not seeded, so an `On`
-                // here would be a promise the next thread breaks.
-                checked={selectedForNewThreads}
-                disabled={
-                  disabled
-                  || !props.gatewayEnabled
-                  || !connection.enabled
-                }
-                label={`Select ${connection.displayName} for new threads`}
-                onChange={props.onSelectForNewThreadsChange}
-              />
-              <span className="settings-mcp-row__policy-text">
-                <span className="settings-mcp-row__policy-label">
-                  Select for new threads
-                </span>
-                <span className="settings-mcp-row__policy-hint">
-                  {!connection.enabled
-                    ? "Offer it to threads first."
-                    : seedable
-                      ? "New threads start with it selected. Existing threads keep theirs."
-                      : "New threads skip it until it is signed in again."}
-                </span>
-              </span>
-            </div>
-          ) : null}
-          {sandboxer && props.onSandboxerCleanupOnPrCloseChange ? (
-            <div className="settings-mcp-row__policy-item">
-              <SettingsSwitch
-                // Absent reads as on: an older owner answers without it.
-                checked={connection.sandboxerCleanupOnPrClose !== false}
-                disabled={disabled}
-                label="Clean up Sandboxer sandboxes when PRs close"
-                searchRequires="sandboxer-connection"
-                onChange={props.onSandboxerCleanupOnPrCloseChange}
-              />
-              <span className="settings-mcp-row__policy-text">
-                <span className="settings-mcp-row__policy-label">
-                  Clean up when PRs close
-                </span>
-                <span className="settings-mcp-row__policy-hint">
-                  Delete each sandbox a thread created once all of its PRs
-                  merge or close. Without a delete tool, PwrAgent stops it.
-                </span>
-              </span>
-            </div>
-          ) : null}
-          {linearPasteImagesItem}
-          {boat ? (
-            <BoatPolicyControls
-              connection={connection}
-              desktopApi={props.desktopApi}
-              disabled={disabled}
-              onChanged={props.onChanged}
-              onNotice={props.onNotice}
-            />
-          ) : null}
-          {/*
-            * A choice of three, not a switch: each mode is a different
-            * question about every tool, and its line under the field says
-            * which. Not tied to Offer: the mode can be set before the
-            * connection is offered, and nothing reads it until it is.
-            */}
-          {props.onToolApprovalChange ? (
-            <div className="settings-mcp-row__policy-item settings-mcp-row__policy-item--choice">
-              <span className="settings-mcp-row__policy-text">
-                <span className="settings-mcp-row__policy-label" id={toolApprovalLabelId}>
-                  Tool approval
-                </span>
-                <Select
-                  aria-describedby={toolApprovalHintId}
-                  aria-labelledby={toolApprovalLabelId}
-                  className="settings-select settings-select--chip"
-                  disabled={disabled || !props.gatewayEnabled}
-                  options={TOOL_APPROVAL_OPTIONS}
-                  value={toolApproval}
-                  onChange={props.onToolApprovalChange}
-                />
-                <span className="settings-mcp-row__policy-hint" id={toolApprovalHintId}>
-                  {(sandboxer || boat) && toolApproval === "approve"
-                    ? `Selecting ${connection.displayName} in a conversation allows its sandbox tools, including commands and file writes. Creating or resuming starts billing.`
-                    : TOOL_APPROVAL_OPTIONS.find((option) => option.value === toolApproval)?.description}
-                  {" "}Full Access threads never ask.
-                </span>
-                {props.onProjectToolApprovalChange ? (
-                  <McpProjectToolApprovals
-                    connectionName={connection.displayName}
-                    desktopApi={props.desktopApi}
-                    disabled={disabled || !props.gatewayEnabled}
-                    entries={connection.projectToolApprovals ?? []}
-                    options={TOOL_APPROVAL_OPTIONS}
-                    onChange={props.onProjectToolApprovalChange}
-                  />
-                ) : null}
-              </span>
-            </div>
-          ) : null}
-        </div>
-      ) : linearPasteImagesItem ? (
-        <div className="settings-mcp-row__policy">{linearPasteImagesItem}</div>
       ) : null}
     </article>
   );

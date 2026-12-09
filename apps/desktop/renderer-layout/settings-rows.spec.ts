@@ -22,9 +22,9 @@ const PANES = [
 // The window widths that matter: the main window's minimum, and a wide one.
 const WINDOW_WIDTHS = [960, 1440] as const;
 
-// Settings → Plugins & MCPs → PwrAgent gateway is being redesigned on its own
-// branch; its master switch joins the trailing rows there.
-const EXEMPT_LABELS = new Set(["Managed MCP gateway"]);
+// No exemptions: the PwrAgent gateway's master switch moved out of a field row
+// into its status strip (McpGatewayStatus), with the switch at the strip's end.
+const EXEMPT_LABELS = new Set<string>();
 
 type CompactRow = {
   pane: string;
