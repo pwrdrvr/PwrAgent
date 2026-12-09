@@ -93,14 +93,16 @@ test.describe("Factory detail pane spacing", () => {
         await expectDetailPaneLaws(page, `${vp.label} ${theme} queue local drawer`, "factory-local-drawer");
 
         // The guided setup step pane (production wraps it in the same drawer).
-        // Below 480px the Setup pill hides and setup lives in the rail strip.
+        // Below 480px the Setup pill hides and setup opens from the rail strip.
+        await openFactory(page, theme);
         if (vp.width > 480) {
-          await openFactory(page, theme);
           await page.getByTestId("factory-setup-pill").click();
-          await expect(page.getByRole("region", { name: "Factory setup" })).toBeVisible();
-          await settle(page);
-          await expectDetailPaneLaws(page, `${vp.label} ${theme} setup step pane`, "Factory setup", 0);
+        } else {
+          await page.getByTestId("factory-setup-collapsed").getByRole("button", { name: "Review" }).click();
         }
+        await expect(page.getByRole("region", { name: "Factory setup" })).toBeVisible();
+        await settle(page);
+        await expectDetailPaneLaws(page, `${vp.label} ${theme} setup step pane`, "Factory setup", 0);
 
         // The same drawers opened from the Board.
         await openFactory(page, theme);
