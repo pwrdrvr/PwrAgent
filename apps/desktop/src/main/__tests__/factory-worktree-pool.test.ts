@@ -9,12 +9,16 @@ import { factoryPoolPathLookup } from "../factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName, readFactoryPoolRepository } from "../factory/factory-worktree-pool-git";
 import { StateDb } from "../state/state-db";
 
-it.each([
-  [" PWR-379! ", "factory/pwr-379"],
-  ["…!/", "factory/item"],
-  ["整理", "factory/item"],
-])("generates a pool branch for issue key %s", (issueKey, branch) => {
-  expect(factoryPoolBranchName(issueKey)).toBe(branch);
+it("keeps the standard pool branch name for valid issue slugs", () => {
+  expect(factoryPoolBranchName(" PWR-379! ", "local-1")).toBe("factory/pwr-379");
+  expect(factoryPoolBranchName("ITEM", "local-2")).toBe("factory/item");
+});
+
+it.each(["…!/", "整理"])("gives an empty slug from %s a stable, issue-specific pool branch", (issueKey) => {
+  const branch = factoryPoolBranchName(issueKey, "local/…/1");
+  expect(branch).toMatch(/^factory\/item_[0-9a-f]{64}$/);
+  expect(factoryPoolBranchName(issueKey, "local/…/1")).toBe(branch);
+  expect(factoryPoolBranchName(issueKey, "local/…/2")).not.toBe(branch);
 });
 
 async function makeFixture() {

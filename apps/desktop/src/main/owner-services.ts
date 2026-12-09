@@ -2385,7 +2385,7 @@ wireOwnerRendererEvents();
             const previous = existingThreadId ?? pool.boundLease(projectKey, issue.id)?.threadId;
             if (previous) await pool.finishThread(projectKey, previous);
             factoryCheckout = await pool.claim({
-              projectKey, issueId: issue.id, branch: branchName ?? factoryPoolBranchName(issue.key), backend,
+              projectKey, issueId: issue.id, branch: branchName ?? factoryPoolBranchName(issue.key, issue.id), backend,
             });
           }
           const started = await registry.startThread({

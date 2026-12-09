@@ -149,7 +149,9 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
                 ref={cancelButton}
                 onClick={cancelPurge}>Cancel</button>
               <button type="button" className="button button--danger factory-btn--sm" disabled={disabled}
-                onClick={() => {
+                onClick={(event) => {
+                  // Move focus before the pending request disables the focused button.
+                  if (event.currentTarget === document.activeElement) cancelButton.current?.focus();
                   void run(onPurge, "Could not purge worktrees.").then((purged) => {
                     if (purged) setConfirming(false);
                   });
