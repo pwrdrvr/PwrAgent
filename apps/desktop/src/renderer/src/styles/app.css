@@ -6540,8 +6540,8 @@ textarea,
    screen, the accent for where the operator is: the selected project while
    it is on screen, else the project at the top of the list
    (`projectIndexLocation`). Only the selection tints, and the accent rail
-   never sits on another project while the selection shows, so the two never
-   read as two selections. Each item's
+   never sits on another project while the selected project is on screen in
+   the list, so there the two never read as two selections. Each item's
    rail runs its full height, so the on-screen run joins into one solid bar,
    as in PwrGit's repo index. An inset rail broke it into dashes, one per
    project, which read as unrelated marks. */
