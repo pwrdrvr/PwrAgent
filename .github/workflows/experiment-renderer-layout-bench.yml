@@ -112,20 +112,14 @@ jobs:
 
           if [ "$ORDER" = "baseline-first" ]; then
             run_variant "baseline-w1" 1
-            run_variant "baseline-w4" 4
             apply_candidate
             node --test apps/desktop/renderer-layout/web-server-collision.test.mjs
-            run_variant "candidate-w2" 2
             run_variant "candidate-w3" 3
-            run_variant "candidate-w4" 4
           else
             apply_candidate
             node --test apps/desktop/renderer-layout/web-server-collision.test.mjs
-            run_variant "candidate-w4" 4
             run_variant "candidate-w3" 3
-            run_variant "candidate-w2" 2
             reverse_candidate
-            run_variant "baseline-w4" 4
             run_variant "baseline-w1" 1
           fi
 
@@ -134,10 +128,7 @@ jobs:
           node .github/experiments/renderer-layout-bench/analyze.mjs \
             "$RUNNER_TEMP/bench" \
             "$RUNNER_TEMP/bench/baseline-w1.json" \
-            "$RUNNER_TEMP/bench/baseline-w4.json" \
-            "$RUNNER_TEMP/bench/candidate-w2.json" \
-            "$RUNNER_TEMP/bench/candidate-w3.json" \
-            "$RUNNER_TEMP/bench/candidate-w4.json"
+            "$RUNNER_TEMP/bench/candidate-w3.json"
 
       - name: Upload benchmark artifacts
         if: always()

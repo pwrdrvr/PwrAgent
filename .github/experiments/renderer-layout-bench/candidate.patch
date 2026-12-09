@@ -378,15 +378,19 @@ index 208e28095..e2637b50c 100644
              impact: violation.impact,
              nodes: violation.nodes.map((node) => ({
 diff --git a/apps/desktop/renderer-layout/playwright.config.ts b/apps/desktop/renderer-layout/playwright.config.ts
-index 08c489a72..5e4211bd0 100644
+index 08c489a72..41afc7f15 100644
 --- a/apps/desktop/renderer-layout/playwright.config.ts
 +++ b/apps/desktop/renderer-layout/playwright.config.ts
-@@ -1,12 +1,13 @@
+@@ -1,12 +1,17 @@
 +import { availableParallelism } from "node:os";
  import { defineConfig } from "@playwright/test";
  
 -const viteCommand = "pnpm exec vite --config vite.config.ts --host 127.0.0.1 --port 5591";
-+const workers = process.env.CI ? 4 : Math.max(1, Math.min(4, availableParallelism()));
++// Leave one core for Vite preview and Playwright coordination on 4-vCPU CI
++// runners; cap local runs at 4 workers to match the default local CPU budget.
++const workers = process.env.CI
++  ? Math.max(1, availableParallelism() - 1)
++  : Math.max(1, Math.min(4, availableParallelism()));
  
  export default defineConfig({
    testDir: ".",
@@ -397,7 +401,7 @@ index 08c489a72..5e4211bd0 100644
    projects: [{
      name: "chromium",
      use: {
-@@ -17,8 +18,9 @@ export default defineConfig({
+@@ -17,8 +22,9 @@ export default defineConfig({
      },
    }],
    webServer: {
