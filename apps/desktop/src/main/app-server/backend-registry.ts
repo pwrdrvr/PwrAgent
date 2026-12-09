@@ -19084,7 +19084,7 @@ export class DesktopBackendRegistry {
     },
     origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
     options: { resumeQueue?: boolean } = {},
-  ): Promise<Array<SetThreadLockResponse & { changed: boolean }>> {
+  ): Promise<Array<SetThreadLockResponse & { changed: boolean; error?: string }>> {
     if (!request.threads.length) return [];
     const byBackend = new Map<AppServerBackendKind, string[]>();
     for (const thread of request.threads) {
@@ -19127,43 +19127,55 @@ export class DesktopBackendRegistry {
     });
 
     const toWrite = planned.filter((entry) => entry.changed);
+    const errorsByKey = new Map<string, string>();
+    const committed: typeof toWrite = [];
+
     if (toWrite.length > 0) {
-      if (this.overlayStore.setThreadsLock) {
-        // Threads with an active Codex goal must still go through withGoalGate;
-        // ordinary threads batch into a single SQLite commit.
-        const activeGoalThreads = new Set(this.threadGoals.activeThreads());
-        const gated: typeof toWrite = [];
-        const batched: typeof toWrite = [];
-        for (const entry of toWrite) {
-          if (entry.lock && entry.identity.backend === "codex" && activeGoalThreads.has(entry.identity.threadId)) {
-            gated.push(entry);
-          } else {
-            batched.push(entry);
-          }
-        }
-        if (batched.length > 0) {
-          this.overlayStore.setThreadsLock(batched.map((entry) => ({
+      const codexLockIds = toWrite
+        .filter((entry) => entry.lock && entry.identity.backend === "codex")
+        .map((entry) => entry.identity.threadId);
+
+      const commitAdmitted = async (admittedCodexIds: ReadonlySet<string>) => {
+        const eligible = toWrite.filter((entry) =>
+          !(entry.lock && entry.identity.backend === "codex")
+          || admittedCodexIds.has(entry.identity.threadId),
+        );
+        if (!eligible.length) return;
+        if (this.overlayStore.setThreadsLock) {
+          const outcomes = this.overlayStore.setThreadsLock(eligible.map((entry) => ({
             ...entry.identity,
             lock: entry.lock,
           })));
-        }
-        for (const entry of gated) {
-          await this.withGoalGate(entry.identity, "lock", () =>
-            this.overlayStore.setThreadLock({ ...entry.identity, lock: entry.lock }),
-          );
-        }
-      } else {
-        for (const entry of toWrite) {
-          if (entry.lock) {
-            await this.withGoalGate(entry.identity, "lock", () =>
-              this.overlayStore.setThreadLock({ ...entry.identity, lock: entry.lock }),
-            );
-          } else {
-            await this.overlayStore.setThreadLock({ ...entry.identity, lock: undefined });
+          for (let i = 0; i < eligible.length; i += 1) {
+            if (outcomes[i]?.changed !== false) committed.push(eligible[i]!);
+          }
+        } else {
+          for (const entry of eligible) {
+            try {
+              await this.overlayStore.setThreadLock({ ...entry.identity, lock: entry.lock });
+              committed.push(entry);
+            } catch (error) {
+              errorsByKey.set(
+                buildThreadIdentityKey(entry.identity.backend, entry.identity.threadId),
+                error instanceof Error ? error.message : String(error),
+              );
+            }
           }
         }
+      };
+
+      if (codexLockIds.length > 0) {
+        const { errorsByThreadId } = await this.threadGoals.withBatchLockGates(codexLockIds, commitAdmitted);
+        for (const [threadId, error] of errorsByThreadId) {
+          errorsByKey.set(buildThreadIdentityKey("codex", threadId), error.message);
+        }
+      } else {
+        await commitAdmitted(new Set());
       }
-      for (const entry of toWrite) {
+
+      // Always publish events and side effects for every lock already committed
+      // to SQLite, even when another thread failed goal-gate preparation.
+      for (const entry of committed) {
         await this.emit({
           backend: entry.identity.backend,
           notification: {
@@ -19184,11 +19196,27 @@ export class DesktopBackendRegistry {
       }
     }
 
-    return planned.map((entry) => ({
-      ...entry.identity,
-      ...(entry.lock ? { lock: entry.lock } : entry.current ? { previousLock: entry.current } : {}),
-      changed: entry.changed,
-    }));
+    const committedKeys = new Set(
+      committed.map((entry) => buildThreadIdentityKey(entry.identity.backend, entry.identity.threadId)),
+    );
+    return planned.map((entry) => {
+      const key = buildThreadIdentityKey(entry.identity.backend, entry.identity.threadId);
+      const error = errorsByKey.get(key);
+      if (error) {
+        return {
+          ...entry.identity,
+          ...(entry.current ? { lock: entry.current } : {}),
+          changed: false,
+          error,
+        };
+      }
+      const didChange = committedKeys.has(key);
+      return {
+        ...entry.identity,
+        ...(entry.lock ? { lock: entry.lock } : entry.current ? { previousLock: entry.current } : {}),
+        changed: didChange,
+      };
+    });
   }
 
   /** Stores a lock as given, or clears it, and publishes the change. */

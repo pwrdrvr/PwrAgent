@@ -253,6 +253,7 @@ describe("federated thread mutation service", () => {
       expect(backend.archiveThread).toHaveBeenCalledWith({
         backend: "codex",
         threadId: "remote-thread",
+        acceptsRefusal: true,
       });
     });
 
@@ -281,7 +282,30 @@ describe("federated thread mutation service", () => {
       expect(backend.archiveThread).toHaveBeenCalledWith({
         backend: "codex",
         threadId: "remote-thread",
+        acceptsRefusal: true,
         backgroundCleanup: true,
+      });
+    });
+
+    it("maps a peer busy refusal on remote archive to forbidden with framing", async () => {
+      const { backend, handler } = peerOwning("idle");
+      backend.archiveThread.mockResolvedValueOnce({
+        backend: "codex",
+        threadId: "remote-thread",
+        archivedAt: 0,
+        cleanup: [],
+        refusal: "queued",
+      } as never);
+
+      await expect(handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        archive: true,
+        backgroundCleanup: true,
+        dryRun: false,
+      })).rejects.toMatchObject({
+        code: "forbidden",
+        message: expect.stringContaining("Thread codex:remote-thread on Owner Mac was not archived:"),
       });
     });
 

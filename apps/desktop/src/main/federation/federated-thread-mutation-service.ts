@@ -168,6 +168,7 @@ export function createFederatedThreadMutationHandler(
       const archived = await match.backend.archiveThread({
         backend: request.backend,
         threadId: request.threadId,
+        acceptsRefusal: true,
         ...(request.backgroundCleanup ? { backgroundCleanup: true } : {}),
       });
       if (archived?.refusal) {

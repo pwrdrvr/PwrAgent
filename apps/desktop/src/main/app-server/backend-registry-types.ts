@@ -1373,6 +1373,7 @@ export type AgentThreadActions = {
     settledAt?: number;
     refusal?: SetThreadSettledResponse["refusal"];
     changed: boolean;
+    error?: string;
   }>>;
   /** Batched local pin/unpin in one SQLite commit. */
   setThreadsPin?: (request: {
@@ -1383,11 +1384,12 @@ export type AgentThreadActions = {
     threadId: string;
     pinnedRank?: string;
     changed: boolean;
+    error?: string;
   }>>;
   /** Batched local seen/unread watermark update in one SQLite commit. */
   markThreadsSeen?: (request: {
     threads: readonly { backend: AppServerBackendKind; threadId: string; seenAt?: number; seenUpdatedAt?: number }[];
-  }) => Promise<Array<MarkThreadSeenResponse & { changed: boolean }>>;
+  }) => Promise<Array<MarkThreadSeenResponse & { changed: boolean; error?: string }>>;
 };
 
 /** The app-level Thread maintenance service, injected so the registry never

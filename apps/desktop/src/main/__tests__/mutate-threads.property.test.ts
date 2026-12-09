@@ -16,8 +16,10 @@ import {
   type BulkThreadMutationResult,
 } from "@pwragent/shared/contracts/thread-tools";
 import { ARCHIVE_CLEANUP_PAUSE_MS } from "../app-server/archive-cleanup-queue";
+import { withIsolatedThreadsLifecycleMutations } from "../app-server/batch-thread-lifecycle-mutation";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { PwrAgentFederatedThreadInspectionError } from "../agent-tools/pwragent-thread-agent-tools";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { CountingBackendClient, codexThread } from "./fixtures/thread-read-harness";
 import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
@@ -419,10 +421,13 @@ describe("mutate_threads bulk tool", () => {
     expect(archiveThread).not.toHaveBeenCalled();
 
     // Mixed local (including owner-relative local instanceId), failing local,
-    // explicit remote, and implicit remote blocked by RBAC.
+    // explicit remote, already-archived remote skip, and implicit remote blocked by RBAC.
     const federatedHandler = vi.fn(async (req) => {
       if (req.threadId === "remote-already") {
-        throw Object.assign(new Error("Thread codex:remote-already on Peer is already archived."), { code: "invalid_arguments" });
+        throw new PwrAgentFederatedThreadInspectionError(
+          "invalid_arguments",
+          "Thread codex:remote-already on Peer Mac is already archived.",
+        );
       }
       return { instanceId: "pwr_remote", instanceLabel: "Peer Mac", cleanupPending: true };
     });
@@ -442,6 +447,7 @@ describe("mutate_threads bulk tool", () => {
           { backend: "codex", threadId: "local-ok", instanceId: "pwr_local" },
           { backend: "codex", threadId: "local-boom" },
           { backend: "codex", threadId: "remote-ok", instanceId: "pwr_remote" },
+          { backend: "codex", threadId: "remote-already", instanceId: "pwr_remote" },
           { backend: "codex", threadId: "remote-implicit" },
         ],
         archive: true,
@@ -450,9 +456,9 @@ describe("mutate_threads bulk tool", () => {
     expect(mixed.ok).toBe(true);
     if (!mixed.ok || !("bulkMutation" in mixed.data)) throw new Error("Expected bulkMutation");
     expect(mixed.data.bulkMutation.summary).toEqual({
-      total: 4,
+      total: 5,
       applied: 2,
-      skipped: 0,
+      skipped: 1,
       failed: 2,
       cleanupPending: 2,
     });
@@ -460,10 +466,11 @@ describe("mutate_threads bulk tool", () => {
       { threadId: "local-ok", status: "applied", cleanupPending: true },
       { threadId: "local-boom", status: "failed", reason: "provider disk error" },
       { threadId: "remote-ok", instanceId: "pwr_remote", status: "applied", cleanupPending: true },
+      { threadId: "remote-already", instanceId: "pwr_remote", status: "skipped", code: "already_in_state" },
       { threadId: "remote-implicit", status: "failed", code: "forbidden", reason: expect.stringContaining("federation.remote_control") },
     ]);
     // Owner-relative pwr_local resolved locally without hitting federation.
-    expect(federatedHandler).toHaveBeenCalledTimes(1);
+    expect(federatedHandler).toHaveBeenCalledTimes(2);
     expect(federatedHandler).toHaveBeenCalledWith(expect.objectContaining({
       backend: "codex",
       threadId: "remote-ok",
@@ -765,5 +772,196 @@ describe("mutate_threads bulk tool", () => {
       failed: 0,
       cleanupPending: 0,
     });
+  });
+
+  it("pauses unobserved Codex goals in setThreadsLock and preserves committed events when one goal pause fails", async () => {
+    const activeThreads = [
+      makeThreadSummary("caller-thread"),
+      makeThreadSummary("goal-unobserved"),
+      makeThreadSummary("goal-pause-fails"),
+      makeThreadSummary("goal-idle"),
+    ];
+    const { store } = createInMemoryOverlayStore();
+    const pausedCalls: string[] = [];
+    const readGoal = vi.fn(async ({ threadId }: { threadId: string }) => {
+      if (threadId === "goal-unobserved" || threadId === "goal-pause-fails") {
+        return {
+          threadId,
+          objective: "Keep working",
+          status: "active" as const,
+          tokenBudget: 100_000,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: 1,
+          updatedAt: 2,
+        };
+      }
+      return null;
+    });
+    const setGoal = vi.fn(async ({ threadId, status }: { threadId: string; status: string }) => {
+      if (threadId === "goal-pause-fails") {
+        throw new Error("provider refused goal pause");
+      }
+      pausedCalls.push(`${threadId}:${status}`);
+      return {
+        threadId,
+        objective: "Keep working",
+        status: "paused" as const,
+        tokenBudget: 100_000,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: 1,
+        updatedAt: 3,
+      };
+    });
+    const codexClient = Object.assign(new MockBackendClient({ threads: activeThreads }), {
+      readThreadGoal: readGoal,
+      setThreadGoal: setGoal,
+    });
+    const claudeStore = new ClaudeSessionStore("/contrived/claude");
+    vi.spyOn(claudeStore, "list").mockResolvedValue([]);
+    const registry = createDesktopBackendRegistry({
+      codexClient: codexClient as never,
+      overlayStore: store as never,
+      claudeBackendOptions: { store: claudeStore },
+    });
+    openRegistries.push(registry);
+
+    const lockEvents: string[] = [];
+    const autoFixLockCalls: Array<{ threadId: string; locked: boolean }> = [];
+    registry.setThreadPrAutoDispatchHandler({
+      lockChanged: async ({ threadId, locked }: { threadId: string; locked: boolean }) => {
+        autoFixLockCalls.push({ threadId, locked });
+      },
+    } as never);
+    registry.onEvent((event) => {
+      if (event.notification.method === "thread/lock/updated") {
+        lockEvents.push((event.notification.params as { threadId: string }).threadId);
+      }
+    });
+
+    const response = await registryModules(registry).threadInspectionTools.handleThreadInspectionRequest({
+      operation: "mutate_threads",
+      context: { backend: "codex", threadId: "caller-thread" },
+      args: {
+        targets: [
+          { backend: "codex", threadId: "goal-unobserved" },
+          { backend: "codex", threadId: "goal-pause-fails" },
+          { backend: "codex", threadId: "goal-idle" },
+        ],
+        locked: true,
+        lockNote: "Parked",
+      },
+    });
+    expect(response.ok).toBe(true);
+    if (!response.ok || !("bulkMutation" in response.data)) throw new Error("Expected bulkMutation");
+    expect(response.data.bulkMutation.summary).toEqual({
+      total: 3,
+      applied: 2,
+      skipped: 0,
+      failed: 1,
+      cleanupPending: 0,
+    });
+    expect(response.data.bulkMutation.results).toMatchObject([
+      { threadId: "goal-unobserved", status: "applied" },
+      { threadId: "goal-pause-fails", status: "failed", reason: "provider refused goal pause" },
+      { threadId: "goal-idle", status: "applied" },
+    ]);
+    expect(pausedCalls).toEqual(["goal-unobserved:paused"]);
+    expect(lockEvents.sort()).toEqual(["goal-idle", "goal-unobserved"]);
+    expect(autoFixLockCalls.map((c) => c.threadId).sort()).toEqual(["goal-idle", "goal-unobserved"]);
+    // All admitted locks committed in a single setThreadsLock batch call.
+    expect(store.setThreadsLock).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates a single reserved thread in withIsolatedThreadsLifecycleMutations and skips unchanged unread targets", async () => {
+    const admittedWork = vi.fn(async (admitted: ReadonlySet<string>) => [...admitted].sort());
+    const fakeRegistry = {
+      withThreadLifecycleMutation: async <T>(
+        identity: { backend: AppServerBackendKind; threadId: string },
+        work: () => Promise<T>,
+      ): Promise<T> => {
+        if (identity.threadId === "reserved-1") {
+          throw new Error("Workspace is reserved by an archive cleanup in progress.");
+        }
+        return await work();
+      },
+    };
+    const isolated = await withIsolatedThreadsLifecycleMutations(
+      fakeRegistry,
+      [
+        { backend: "codex", threadId: "ok-1" },
+        { backend: "codex", threadId: "reserved-1" },
+        { backend: "codex", threadId: "ok-2" },
+      ],
+      admittedWork,
+    );
+    expect(isolated.result).toEqual(["codex:ok-1", "codex:ok-2"]);
+    expect(isolated.errorsByKey.get("codex:reserved-1")?.message).toContain("reserved");
+    expect(admittedWork).toHaveBeenCalledTimes(1);
+
+    // Also verify mutate_threads maps markThreadsSeen changed=false to skipped
+    // (already_in_state) and per-target error to failed without aborting others.
+    const activeThreads = [
+      makeThreadSummary("caller-thread"),
+      makeThreadSummary("already-read", { updatedAt: 5_000 }),
+      makeThreadSummary("fresh-unread", { updatedAt: 5_000 }),
+      makeThreadSummary("reserved-thread", { updatedAt: 5_000 }),
+    ];
+    const { store } = createInMemoryOverlayStore();
+    const codexClient = new CountingBackendClient(activeThreads);
+    const claudeStore = new ClaudeSessionStore("/contrived/claude");
+    vi.spyOn(claudeStore, "list").mockResolvedValue([]);
+    const registry = createDesktopBackendRegistry({
+      codexClient: codexClient as never,
+      overlayStore: store as never,
+      claudeBackendOptions: { store: claudeStore },
+    });
+    openRegistries.push(registry);
+    registry.setAgentThreadActions({
+      archiveThread: vi.fn(),
+      setThreadPin: vi.fn(),
+      markThreadSeen: vi.fn(),
+      markThreadsSeen: vi.fn(async ({ threads }: { threads: readonly { backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }[] }) =>
+        threads.map((t) => {
+          if (t.threadId === "reserved-thread") {
+            return { backend: t.backend, threadId: t.threadId, seenAt: 1, changed: false, error: "Workspace is reserved." };
+          }
+          return {
+            backend: t.backend,
+            threadId: t.threadId,
+            seenAt: 1,
+            seenUpdatedAt: t.seenUpdatedAt,
+            changed: t.threadId === "fresh-unread",
+          };
+        })),
+    });
+
+    const unreadRes = await registryModules(registry).threadInspectionTools.handleThreadInspectionRequest({
+      operation: "mutate_threads",
+      context: { backend: "codex", threadId: "caller-thread" },
+      args: {
+        targets: [
+          { backend: "codex", threadId: "already-read" },
+          { backend: "codex", threadId: "fresh-unread" },
+          { backend: "codex", threadId: "reserved-thread" },
+        ],
+        unread: false,
+      },
+    });
+    expect(unreadRes.ok).toBe(true);
+    if (!unreadRes.ok || !("bulkMutation" in unreadRes.data)) throw new Error("Expected bulkMutation");
+    expect(unreadRes.data.bulkMutation.summary).toEqual({
+      total: 3,
+      applied: 1,
+      skipped: 1,
+      failed: 1,
+      cleanupPending: 0,
+    });
+    expect(unreadRes.data.bulkMutation.results).toMatchObject([
+      { threadId: "already-read", status: "skipped", code: "already_in_state" },
+      { threadId: "fresh-unread", status: "applied" },
+      { threadId: "reserved-thread", status: "failed", reason: "Workspace is reserved." },
+    ]);
   });
 });

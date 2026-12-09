@@ -2153,7 +2153,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   /**
    * Updates seen watermarks for multiple threads in one SQLite commit. Supports
    * both marking read and explicit marking unread (moving the watermark back).
-   * Makes zero commits when every target is already up to date.
+   * Makes zero commits when every target is already up to date, and recomputes
+   * write necessity against the fresh row inside the IMMEDIATE transaction.
    */
   markThreadsSeen(threads: readonly {
     backend: ThreadOverlayState["backend"];
@@ -2163,21 +2164,32 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }[]): Array<MarkThreadSeenResponse & { changed: boolean }> {
     if (!threads.length) return [];
     const defaultSeenAt = Date.now();
-    const planned = threads.map((thread) => {
-      const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
-      const current = this.getThread(threadKey);
-      const seenAt = thread.seenAt ?? defaultSeenAt;
-      const lastSeenUpdatedAt = thread.seenUpdatedAt ?? current?.lastSeenUpdatedAt;
-      const needsWrite = !current
+    const seenNeedsWrite = (
+      current: ThreadOverlayState | undefined,
+      seenAt: number,
+      seenUpdatedAt: number | undefined,
+    ): boolean => {
+      const lastSeenUpdatedAt = seenUpdatedAt ?? current?.lastSeenUpdatedAt;
+      return !current
         || current.lastSeenUpdatedAt !== lastSeenUpdatedAt
         || !isStampFresh(current.lastSeenAt, seenAt)
         || (current.snoozedUntil !== undefined
           && seenAt >= current.snoozedUntil
           && (current.lastSeenAt ?? 0) < current.snoozedUntil);
-      return { thread, seenAt, needsWrite };
+    };
+    const prechecked = threads.map((thread) => {
+      const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
+      const current = this.getThread(threadKey);
+      const seenAt = thread.seenAt ?? defaultSeenAt;
+      return {
+        thread,
+        threadKey,
+        seenAt,
+        needsWrite: seenNeedsWrite(current, seenAt, thread.seenUpdatedAt),
+      };
     });
-    if (!planned.some((entry) => entry.needsWrite)) {
-      return planned.map(({ thread, seenAt }) => ({
+    if (!prechecked.some((entry) => entry.needsWrite)) {
+      return prechecked.map(({ thread, seenAt }) => ({
         backend: thread.backend,
         threadId: thread.threadId,
         seenAt,
@@ -2185,8 +2197,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         changed: false,
       }));
     }
-    return this.stateDb.raw.transaction(() => planned.map(({ thread, seenAt, needsWrite }) => {
-      if (!needsWrite) {
+    return this.stateDb.raw.transaction(() => prechecked.map(({ thread, threadKey, seenAt }) => {
+      const current = this.getThread(threadKey);
+      if (!seenNeedsWrite(current, seenAt, thread.seenUpdatedAt)) {
         return {
           backend: thread.backend,
           threadId: thread.threadId,
@@ -6318,7 +6331,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   /**
    * Sets or clears locks for multiple threads in one SQLite commit. Unchanged
-   * rows are left untouched, so an all-no-op batch makes zero commits.
+   * rows are left untouched, so an all-no-op batch makes zero commits, and
+   * equality is always re-checked against the fresh row inside the IMMEDIATE
+   * transaction.
    */
   setThreadsLock(entries: readonly {
     backend: ThreadOverlayState["backend"];
@@ -6326,7 +6341,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     lock: ThreadLock | undefined;
   }[]): Array<{ state: ThreadOverlayState; changed: boolean }> {
     if (!entries.length) return [];
-    const planned = entries.map((entry) => {
+    const isLockUnchanged = (
+      currentLock: ThreadLock | undefined,
+      nextLock: ThreadLock | undefined,
+    ): boolean => (!nextLock && !currentLock)
+      || (Boolean(nextLock && currentLock)
+        && currentLock?.note === nextLock?.note
+        && currentLock?.lockedAt === nextLock?.lockedAt
+        && currentLock?.source === nextLock?.source
+        && currentLock?.sourceInstanceId === nextLock?.sourceInstanceId
+        && currentLock?.continuation?.handoffId === nextLock?.continuation?.handoffId);
+    const prechecked = entries.map((entry) => {
       const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
       const current = this.getThread(threadKey) ?? {
         backend: entry.backend,
@@ -6334,26 +6359,19 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         executionMode: "default" as const,
         extraLinkedDirectories: [],
       };
-      const unchanged = (!entry.lock && !current.lock)
-        || (Boolean(entry.lock && current.lock)
-          && current.lock?.note === entry.lock?.note
-          && current.lock?.lockedAt === entry.lock?.lockedAt
-          && current.lock?.source === entry.lock?.source
-          && current.lock?.sourceInstanceId === entry.lock?.sourceInstanceId
-          && current.lock?.continuation?.handoffId === entry.lock?.continuation?.handoffId);
-      return { entry, threadKey, current, unchanged };
+      return { entry, threadKey, current, unchanged: isLockUnchanged(current.lock, entry.lock) };
     });
-    if (planned.every((item) => item.unchanged)) {
-      return planned.map(({ current }) => ({ state: current, changed: false }));
+    if (prechecked.every((item) => item.unchanged)) {
+      return prechecked.map(({ current }) => ({ state: current, changed: false }));
     }
-    return this.stateDb.raw.transaction(() => planned.map(({ entry, threadKey, unchanged }) => {
+    return this.stateDb.raw.transaction(() => prechecked.map(({ entry, threadKey }) => {
       const current = this.getThread(threadKey) ?? {
         backend: entry.backend,
         threadId: entry.threadId,
         executionMode: "default" as const,
         extraLinkedDirectories: [],
       };
-      if (unchanged || (!entry.lock && !current.lock)) {
+      if (isLockUnchanged(current.lock, entry.lock)) {
         return { state: current, changed: false };
       }
       const { lock: _previousLock, ...rest } = current;
@@ -6789,29 +6807,35 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (!planned.some((item) => item.needsWrite)) {
       return planned.map(({ current }) => ({ state: current, changed: false }));
     }
-    return this.stateDb.raw.transaction(() => planned.map(({ thread, threadKey }) => {
-      const current = this.getThread(threadKey) ?? {
-        backend: thread.backend,
-        threadId: thread.threadId,
-        executionMode: "default" as const,
-        extraLinkedDirectories: [],
-      };
-      const needsWrite = params.pinned ? !current.pinnedRank : Boolean(current.pinnedRank);
-      if (!needsWrite) {
-        return { state: current, changed: false };
-      }
-      const pinnedRank = params.pinned
-        ? buildPrependPinRank(this.readThreadPinRanks())
-        : undefined;
-      const nextState = withPlacementRevision(current, {
-        ...current,
-        pinnedRank: pinnedRank || undefined,
-        // A pin and Settle never hold together: pinning un-settles.
-        settledAt: pinnedRank ? undefined : current.settledAt,
+    return this.stateDb.raw.transaction(() => {
+      // Read existing pin ranks once under the IMMEDIATE write lock and append
+      // each newly allocated rank in memory to avoid O(N) full-table scans.
+      const pinRanks = params.pinned ? this.readThreadPinRanks() : [];
+      return planned.map(({ thread, threadKey }) => {
+        const current = this.getThread(threadKey) ?? {
+          backend: thread.backend,
+          threadId: thread.threadId,
+          executionMode: "default" as const,
+          extraLinkedDirectories: [],
+        };
+        const needsWrite = params.pinned ? !current.pinnedRank : Boolean(current.pinnedRank);
+        if (!needsWrite) {
+          return { state: current, changed: false };
+        }
+        const pinnedRank = params.pinned
+          ? buildPrependPinRank(pinRanks)
+          : undefined;
+        if (pinnedRank) pinRanks.push(pinnedRank);
+        const nextState = withPlacementRevision(current, {
+          ...current,
+          pinnedRank: pinnedRank || undefined,
+          // A pin and Settle never hold together: pinning un-settles.
+          settledAt: pinnedRank ? undefined : current.settledAt,
+        });
+        this.putThread(threadKey, nextState);
+        return { state: nextState, changed: true };
       });
-      this.putThread(threadKey, nextState);
-      return { state: nextState, changed: true };
-    })).immediate();
+    }).immediate();
   }
 
   /**

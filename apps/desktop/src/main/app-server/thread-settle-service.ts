@@ -15,6 +15,7 @@ import {
   getDesktopBackendRegistry,
   getExistingDesktopBackendRegistry,
 } from "./backend-registry";
+import { withIsolatedThreadsLifecycleMutations } from "./batch-thread-lifecycle-mutation";
 import { loadLocalNavigationQueryIndex } from "./navigation-query-source";
 import { capturePlacementUndo } from "./thread-placement-undo";
 import { releaseSettledThreads } from "./settled-thread-release";
@@ -92,6 +93,7 @@ export type BulkSetLocalThreadsSettledEntry = {
   settledAt?: number;
   refusal?: SetThreadSettledResponse["refusal"];
   changed: boolean;
+  error?: string;
 };
 
 /**
@@ -146,50 +148,56 @@ export async function setLocalThreadsSettled(request: {
 
   let changed: ReturnType<ReturnType<typeof getDesktopOverlayStore>["setThreadsSettled"]> = [];
   if (candidates.length > 0) {
-    const write = async () => {
-      const ready: Array<{ backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }> = [];
-      for (const candidate of candidates) {
-        if (request.settled) {
-          const tray = traysByKey.get(candidate.key) ?? [];
-          const refusal = registry.threadSettleBusy(candidate)
-            ?? (tray.some((thread) => registry.threadSettleBusy({ backend: thread.source, threadId: thread.id }))
-              ? "subthread-working"
-              : undefined);
-          if (refusal) {
-            results.set(candidate.key, {
-              backend: candidate.backend,
-              threadId: candidate.threadId,
-              refusal,
-              changed: false,
-            });
-            continue;
+    const existing = getExistingDesktopBackendRegistry();
+    const { result, errorsByKey } = await withIsolatedThreadsLifecycleMutations(
+      existing,
+      candidates.map((candidate) => ({ backend: candidate.backend, threadId: candidate.threadId })),
+      async (admittedKeys) => {
+        const ready: Array<{ backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }> = [];
+        for (const candidate of candidates) {
+          if (!admittedKeys.has(candidate.key)) continue;
+          if (request.settled) {
+            const tray = traysByKey.get(candidate.key) ?? [];
+            const refusal = registry.threadSettleBusy(candidate)
+              ?? (tray.some((thread) => registry.threadSettleBusy({ backend: thread.source, threadId: thread.id }))
+                ? "subthread-working"
+                : undefined);
+            if (refusal) {
+              results.set(candidate.key, {
+                backend: candidate.backend,
+                threadId: candidate.threadId,
+                refusal,
+                changed: false,
+              });
+              continue;
+            }
           }
+          ready.push({
+            backend: candidate.backend,
+            threadId: candidate.threadId,
+            ...(candidate.seenUpdatedAt !== undefined ? { seenUpdatedAt: candidate.seenUpdatedAt } : {}),
+          });
         }
-        ready.push({
+        if (!ready.length) return [];
+        return getDesktopOverlayStore().setThreadsSettled({
+          threads: ready,
+          settled: request.settled,
+          at: Date.now(),
+          captureUndo: true,
+        });
+      },
+    );
+    changed = result;
+    for (const [key, error] of errorsByKey) {
+      const candidate = candidates.find((entry) => entry.key === key);
+      if (candidate) {
+        results.set(key, {
           backend: candidate.backend,
           threadId: candidate.threadId,
-          ...(candidate.seenUpdatedAt !== undefined ? { seenUpdatedAt: candidate.seenUpdatedAt } : {}),
+          changed: false,
+          error: error.message,
         });
       }
-      if (!ready.length) return [];
-      return getDesktopOverlayStore().setThreadsSettled({
-        threads: ready,
-        settled: request.settled,
-        at: Date.now(),
-        captureUndo: true,
-      });
-    };
-    const existing = getExistingDesktopBackendRegistry();
-    if (existing) {
-      const ordered = [...new Map(candidates.map((candidate) => [candidate.key, candidate])).entries()]
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([, candidate]) => ({ backend: candidate.backend, threadId: candidate.threadId }));
-      const runWithMutations = async (index: number): Promise<typeof changed> => index >= ordered.length
-        ? await write()
-        : await existing.withThreadLifecycleMutation(ordered[index]!, async () => await runWithMutations(index + 1));
-      changed = await runWithMutations(0);
-    } else {
-      changed = await write();
     }
   }
 

@@ -299,6 +299,57 @@ export class ThreadGoalControl {
     });
   }
 
+  /**
+   * Acquires per-thread goal locks in deterministic order, refreshes any
+   * unobserved thread goals, pauses active goals, and cancels pending goal
+   * activations around one shared commit callback. A failure while preparing or
+   * pausing one thread is isolated to that thread so unrelated threads still
+   * commit together.
+   */
+  async withBatchLockGates<T>(
+    threadIds: readonly string[],
+    commit: (admittedThreadIds: ReadonlySet<string>) => Promise<T>,
+  ): Promise<{ result: T; errorsByThreadId: Map<string, Error> }> {
+    const ordered = [...new Set(threadIds)].sort((left, right) => left.localeCompare(right));
+    const admitted = new Set<string>();
+    const errorsByThreadId = new Map<string, Error>();
+    const step = async (index: number): Promise<T> => {
+      if (index >= ordered.length) {
+        return await commit(admitted);
+      }
+      const threadId = ordered[index]!;
+      let enteredCommit = false;
+      try {
+        return await this.locks.run(threadId, async () => {
+          const control = this.get(threadId);
+          if (control.goal === undefined) await this.refresh(threadId, control);
+          if (control.goal?.status === "active") {
+            control.goal = await this.ports.set(threadId, "paused");
+            control.pausedForMessage = false;
+            await this.publish(threadId, control);
+          } else if (control.activation || control.pausedForMessage) {
+            if (control.activation) {
+              this.ports.cancel(control.activation.entryId);
+              control.activation = undefined;
+              control.holdingReplacement = false;
+            }
+            control.pausedForMessage = false;
+            await this.publish(threadId, control);
+          }
+          admitted.add(threadId);
+          enteredCommit = true;
+          return await step(index + 1);
+        });
+      } catch (error) {
+        if (enteredCommit) throw error;
+        errorsByThreadId.set(threadId, error instanceof Error ? error : new Error(String(error)));
+        return await step(index + 1);
+      }
+    };
+    const result = await step(0);
+    return { result, errorsByThreadId };
+  }
+
   async startAdmitted<T>(threadId: string, entryId: string | undefined, submit: () => Promise<T>): Promise<T> {
     if (!isGoalActivationEntry(entryId)) {
       const result = await submit();

@@ -188,7 +188,7 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
     },
     origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
     options?: { resumeQueue?: boolean },
-  ): Promise<Array<SetThreadLockResponse & { changed: boolean }>>;
+  ): Promise<Array<SetThreadLockResponse & { changed: boolean; error?: string }>>;
   withArchiveCleanupBatch?<T>(work: () => Promise<T>): Promise<T>;
   writeThreadLock(
     identity: { backend: AppServerBackendKind; threadId: string },
@@ -2556,6 +2556,16 @@ export class ThreadInspectionTools {
               for (let i = 0; i < activeTargets.length; i += 1) {
                 const target = activeTargets[i]!;
                 const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
                 if (outcome?.refusal) {
                   results[target.index] = {
                     backend: target.backend,
@@ -2637,6 +2647,16 @@ export class ThreadInspectionTools {
               for (let i = 0; i < activeTargets.length; i += 1) {
                 const target = activeTargets[i]!;
                 const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
                 if (outcome && !outcome.changed && changes.length === 1) {
                   results[target.index] = {
                     backend: target.backend,
@@ -2691,14 +2711,40 @@ export class ThreadInspectionTools {
           const nextActive: ResolvedLocalTarget[] = [];
           if (host.agentThreadActions?.markThreadsSeen) {
             try {
-              await host.agentThreadActions.markThreadsSeen({
+              const outcomes = await host.agentThreadActions.markThreadsSeen({
                 threads: activeTargets.map((target) => ({
                   backend: target.backend,
                   threadId: target.threadId,
                   ...threadSeenWatermark(target.summary?.updatedAt, unread),
                 })),
               });
-              nextActive.push(...activeTargets);
+              for (let i = 0; i < activeTargets.length; i += 1) {
+                const target = activeTargets[i]!;
+                const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
+                if (outcome && !outcome.changed && changes.length === 1) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "skipped",
+                    code: "already_in_state",
+                    reason: unread
+                      ? `Thread ${target.backend}:${target.threadId} is already unread.`
+                      : `Thread ${target.backend}:${target.threadId} is already read.`,
+                  };
+                  continue;
+                }
+                nextActive.push(target);
+              }
             } catch (error) {
               const failure = federatedThreadInspectionFailure(error);
               for (const target of activeTargets) {
@@ -2751,6 +2797,16 @@ export class ThreadInspectionTools {
               for (let i = 0; i < activeTargets.length; i += 1) {
                 const target = activeTargets[i]!;
                 const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
                 if (outcome && !outcome.changed && lockOnly) {
                   results[target.index] = {
                     backend: target.backend,
