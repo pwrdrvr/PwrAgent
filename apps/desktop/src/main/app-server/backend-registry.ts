@@ -15537,7 +15537,7 @@ export class DesktopBackendRegistry {
       this.context.turnState.restoreObservation(params.threadId, observation.sequence, observation.previous);
     }
     const observedStatus = this.context.turnState.statusObservation(params.threadId)?.status;
-    if (reserved && observedStatus) this.seedBackendCodexThreadStatus(params.threadId, observedStatus);
+    if (reserved && observedStatus) this.context.turnState.seedStatus(params.threadId, observedStatus);
     this.threadTitles.forgetPendingInput(params);
   }
 
@@ -18666,20 +18666,15 @@ export class DesktopBackendRegistry {
     return this.context.turnState.reserveStatusSequence();
   }
 
-  private seedBackendCodexThreadStatus(
-    threadId: string,
-    status: AppServerThreadStatus | undefined,
-  ): void {
-    this.context.turnState.seedStatus(threadId, status);
-  }
-
   private reconcileCodexThreadListStatus(
     thread: AppServerThreadSummary,
   ): AppServerThreadSummary {
     const observation = this.context.turnState.statusObservation(thread.id);
     if (!observation) {
-      this.seedBackendCodexThreadStatus(thread.id, thread.threadStatus);
-      return thread;
+      const status = this.context.turnState.seedStatus(thread.id, thread.threadStatus);
+      return status === thread.threadStatus || this.threadHasActiveTurn(thread.id)
+        ? thread
+        : { ...thread, threadStatus: status };
     }
     const observedStatus = observation.status;
 

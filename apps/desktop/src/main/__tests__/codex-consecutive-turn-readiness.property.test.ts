@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
-import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerNotification, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { waitForWorkspaceTurn } from "./helpers/model-request-workspace-turn";
@@ -300,6 +300,62 @@ async function runConsecutiveCodexTurnScenario(
 }
 
 describe("Codex consecutive turn readiness", () => {
+  it("admits a follow-up after a late active listing lands behind an acknowledged completion", async () => {
+    const identity = { backend: "codex" as const, threadId: "workspace" };
+    const row: AppServerThreadSummary = {
+      id: identity.threadId, source: identity.backend, title: "Workspace", titleSource: "explicit",
+      linkedDirectories: [], updatedAt: 1, threadStatus: "active",
+    };
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "thread/list"] },
+      startTurnResults: [
+        { threadId: identity.threadId, turnId: "turn-1" },
+        { threadId: identity.threadId, turnId: "turn-2" },
+      ],
+    });
+    const staleListEntered = Promise.withResolvers<void>();
+    const releaseStaleList = Promise.withResolvers<void>();
+    const listThreads = codexClient.listThreads.bind(codexClient);
+    vi.spyOn(codexClient, "listThreads").mockImplementation(async (params, diagnostics) => {
+      if (params?.filter !== "Workspace") return listThreads(params, diagnostics);
+      staleListEntered.resolve();
+      await releaseStaleList.promise;
+      return [row];
+    });
+    const owner = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+
+    let staleList: Promise<AppServerThreadSummary[]> | undefined;
+    try {
+      const first = await owner.startTurn({ ...identity, input: [{ type: "text", text: "First" }] });
+      staleList = owner.listThreads({ backend: "codex", filter: "Workspace", forceRefresh: true });
+      await staleListEntered.promise;
+
+      await codexClient.emit({
+        method: "turn/completed",
+        params: { ...first, turn: { id: first.turnId, status: "completed", output: [] } },
+      });
+      codexClient.setThreads([{ ...row, threadStatus: "idle" }]);
+      await expect(owner.listThreads({ backend: "codex", forceRefresh: true })).resolves.toMatchObject([
+        { id: row.id, threadStatus: "idle" },
+      ]);
+      expect(owner.isThreadTurnOccupied(identity)).toBe(false);
+
+      releaseStaleList.resolve();
+      const lateRows = await staleList;
+
+      // Discovery cannot make a finished turn block the next send.
+      await expect(owner.startTurn({ ...identity, input: [{ type: "text", text: "Follow-up" }] }))
+        .resolves.toMatchObject({ turnId: "turn-2" });
+      expect(lateRows).toMatchObject([{ id: row.id, threadStatus: "idle" }]);
+    } finally {
+      releaseStaleList.resolve();
+      await staleList?.catch(() => undefined);
+      await owner.close();
+    }
+  });
+
   it("waits for owner admission after a workspace turn completes", async () => {
     const identity = { backend: "codex" as const, threadId: "workspace" };
     const codexClient = new MockBackendClient({

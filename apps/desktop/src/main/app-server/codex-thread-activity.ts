@@ -266,6 +266,11 @@ export function transition(
       });
     }
     case "seed":
+      // A matching list can acknowledge an observation while another list
+      // still carries an older active row. Only lifecycle evidence can reopen
+      // a thread whose provider status has already settled.
+      if (event.status === "active" && state.lifecycleStatusWatermark > 0
+        && state.providerStatus !== undefined && state.providerStatus !== "active") return state;
       return event.status ? classify({ ...state, providerStatus: event.status,
         providerOrder: event.status === "active" ? state.providerOrder ?? event.order : undefined,
       }) : state;

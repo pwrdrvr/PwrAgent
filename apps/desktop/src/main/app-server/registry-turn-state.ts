@@ -403,9 +403,10 @@ export class RegistryTurnState {
   ): void {
     this.transition(threadId, { type: "observe", observation: { status, sequence }, order: ++this.order, source });
   }
-  seedStatus(threadId: string, status?: AppServerThreadStatus): void {
-    if (!status || (status !== "active" && !this.activities.has(threadId))) return;
+  seedStatus(threadId: string, status?: AppServerThreadStatus): AppServerThreadStatus | undefined {
+    if (!status || (status !== "active" && !this.activities.has(threadId))) return status;
     this.transition(threadId, { type: "seed", status, order: ++this.order });
+    return status === "active" ? this.codex(threadId).providerStatus : status;
   }
   acknowledgeObservation(threadId: string, observation: CodexStatusObservation): void {
     this.transition(threadId, { type: "acknowledgeObservation", observation });

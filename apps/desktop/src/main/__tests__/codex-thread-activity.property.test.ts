@@ -170,6 +170,8 @@ function exerciseSession(model: LegacyProjection, real: { state: CodexThreadActi
       send({ type: "acknowledgeObservation", observation: acknowledged });
       // A delayed read remains stale even after list acknowledges idle.
       observe("active", model.watermark - 1);
+      // A second inventory can still carry the active row that preceded idle.
+      send({ type: "seed", status: "active", order: ++real.order });
     }
   }
   if (model.compact) {
