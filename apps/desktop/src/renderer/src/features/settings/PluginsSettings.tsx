@@ -3631,19 +3631,6 @@ function ManagedMcpConnectionRow(props: {
   const toolApprovalLabelId = useId();
   const toolApprovalHintId = useId();
   const [expanded, setExpanded] = useState(false);
-  // Search can name a switch that lives in the closed drawer. Open the row so
-  // the switch mounts and reveals itself.
-  const drawerSearchLabels = [
-    ...(props.onLinearPasteImagesChange ? ["Attach images in text pasted from Linear"] : []),
-    ...(props.onSandboxerCleanupOnPrCloseChange ? ["Clean up Sandboxer sandboxes when PRs close"] : []),
-    ...(connection.kind === "boat"
-      ? ["Keep my credentials out of Boat sandboxes", "Clean up Boat sandboxes when PRs close"]
-      : []),
-  ];
-  const searchOpensDrawer = useSettingsRevealNames(drawerSearchLabels);
-  useEffect(() => {
-    if (searchOpensDrawer) setExpanded(true);
-  }, [searchOpensDrawer]);
   const [sandboxerSetupOpen, setSandboxerSetupOpen] = useState(
     props.sandboxerSetupInitiallyOpen === true,
   );
@@ -3670,6 +3657,25 @@ function ManagedMcpConnectionRow(props: {
     gatewayEnabled: props.gatewayEnabled,
     ...(localStatus ? { localAvailability: localStatus.availability } : {}),
   });
+  // Search can name a switch that lives in the closed drawer. Open the row so
+  // the switch mounts and reveals itself. Sandboxer's and Boat's switches sit
+  // in the policy block, which a connection without credentials withholds,
+  // so their names open the drawer only when the block will be there.
+  const drawerSearchLabels = [
+    ...(props.onLinearPasteImagesChange ? ["Attach images in text pasted from Linear"] : []),
+    ...(setup.offersAvailabilitySwitch && props.onAvailabilityChange
+      ? [
+        ...(props.onSandboxerCleanupOnPrCloseChange ? ["Clean up Sandboxer sandboxes when PRs close"] : []),
+        ...(connection.kind === "boat"
+          ? ["Keep my credentials out of Boat sandboxes", "Clean up Boat sandboxes when PRs close"]
+          : []),
+      ]
+      : []),
+  ];
+  const searchOpensDrawer = useSettingsRevealNames(drawerSearchLabels);
+  useEffect(() => {
+    if (searchOpensDrawer) setExpanded(true);
+  }, [searchOpensDrawer]);
   const listable = setup.state === "ready" || (setup.state === "parked" && connection.configured
     && connection.state !== "disconnected" && connection.state !== "reauthorization_required");
   const { inventory: fetchedInventory, test: testConnection, testResult } = useManagedConnectionTools({
@@ -3763,11 +3769,18 @@ function ManagedMcpConnectionRow(props: {
    * Disconnect, Edit and Remove wait in the drawer: five buttons on every
    * healthy row made the list read as a control panel. A row that needs one
    * of them (no credentials, a lapsed sign-in, a command that will not
-   * start) keeps them on the row, where the remedy is the next step.
+   * start, a server whose tool list failed) keeps them on the row, where the
+   * remedy is the next step.
    */
   const manageOnRow = !connection.configured
     || couldNotStart
-    || !(setup.state === "ready" || setup.state === "parked" || setup.state === "gateway_off");
+    || health === "failed"
+    // `connecting` covers a background token refresh: a working row must not
+    // gain and lose four buttons while one runs.
+    || !(setup.state === "ready"
+      || setup.state === "parked"
+      || setup.state === "gateway_off"
+      || setup.state === "connecting");
   const authorizeButton = stdio || ipc || github || boat || connection.authMode === "none" ? null : (
     <button
       className="button button--secondary"

@@ -1555,6 +1555,48 @@ describe("PluginsSettings", () => {
       expect(row.queryByText("fixture_tool")).not.toBeInTheDocument();
     });
 
+    /**
+     * A working row keeps its sign-in, Disconnect, Edit and Remove in its
+     * drawer; a row that needs one of them keeps them on the row. A
+     * background token refresh is still a working row, and a failed tool
+     * listing is not.
+     */
+    it.each([
+      { name: "signed in and listing", overrides: {}, failListing: false, onRow: false },
+      { name: "refreshing its token", overrides: { state: "refreshing" as const }, failListing: false, onRow: false },
+      { name: "not offered (parked)", overrides: { enabled: false }, failListing: false, onRow: false },
+      { name: "signed in but its listing failed", overrides: {}, failListing: true, onRow: true },
+      { name: "a lapsed sign-in", overrides: { state: "reauthorization_required" as const }, failListing: false, onRow: true },
+      { name: "never signed in", overrides: { configured: false, state: "disconnected" as const }, failListing: false, onRow: true },
+    ])("puts Edit and Remove on the row only when it needs them: $name", async ({ overrides, failListing, onRow }) => {
+      const api = managedApi([managed(overrides)]);
+      if (failListing) {
+        api.listMcpConnectionTools = vi.fn(async () => {
+          throw new Error("upstream answered 502");
+        });
+      }
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+      const article = await findRow("Datadog");
+      if (failListing) {
+        await waitFor(() => expect(article).toHaveAttribute("data-health", "failed"));
+      } else {
+        // Rows without working credentials never list tools; let any
+        // listing that does start settle before reading the row.
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      const header = within(article.querySelector<HTMLElement>(".settings-mcp-row__main")!);
+      for (const action of ["Edit", "Remove"]) {
+        expect(header.queryByRole("button", { name: action }) !== null).toBe(onRow);
+      }
+      // Either way the actions are reachable once the row is open.
+      openDrawer(article);
+      expect(within(article).getByRole("button", { name: "Edit" })).toBeInTheDocument();
+      expect(within(article).getAllByRole("button", { name: "Remove" })).toHaveLength(1);
+    });
+
     it("says when a listing failed, instead of claiming an empty server", async () => {
       const api = managedApi([managed()]);
       api.listMcpConnectionTools = vi.fn(async () => {

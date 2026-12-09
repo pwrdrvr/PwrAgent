@@ -65,15 +65,14 @@ export function McpGatewayStatus(props: {
             : "No thread can reach these servers right now. Sign-ins and every thread's choices are kept, so turning it on restores them."}
         </p>
       </div>
-      <div className="mcp-gateway-status__control">
-        <SettingsSwitch
-          checked={props.enabled}
-          disabled={props.saving}
-          label="Managed MCP gateway"
-          searchKeywords={["MCP proxy", "turn off MCP", "OAuth credentials"]}
-          onChange={props.onChange}
-        />
-      </div>
+      {/* A direct child, so a search reveal outlines the whole strip. */}
+      <SettingsSwitch
+        checked={props.enabled}
+        disabled={props.saving}
+        label="Managed MCP gateway"
+        searchKeywords={["MCP proxy", "turn off MCP", "OAuth credentials"]}
+        onChange={props.onChange}
+      />
     </div>
   );
 }

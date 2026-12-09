@@ -6,10 +6,17 @@
   align-items: center;
   gap: 14px 16px;
   margin: 14px 18px 4px;
+  transition: box-shadow 600ms ease;
   padding: 14px 16px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel-elevated);
+}
+
+/* A search result for the gateway switch outlines the strip, as a revealed
+   settings field is outlined (app.css). */
+.mcp-gateway-status[data-search-revealed] {
+  box-shadow: 0 0 0 1px var(--accent-border), 0 0 0 3px var(--accent-soft);
 }
 
 .mcp-gateway-status--off {
@@ -107,9 +114,9 @@
   line-height: 1.45;
 }
 
-.mcp-gateway-status__control {
-  display: flex;
-  justify-content: flex-end;
+.mcp-gateway-status > .settings-switch {
+  justify-self: end;
+  align-self: center;
 }
 
 /* Off: the switch is the remedy, so it draws the eye once. */
@@ -133,6 +140,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .mcp-gateway-status {
+    transition: none;
+  }
+
   .mcp-gateway-status__pip::after,
   .mcp-gateway-status--off .settings-switch {
     animation: none;
@@ -144,8 +155,8 @@
     grid-template-columns: auto minmax(0, 1fr);
   }
 
-  .mcp-gateway-status__control {
+  .mcp-gateway-status > .settings-switch {
     grid-column: 2;
-    justify-content: flex-start;
+    justify-self: start;
   }
 }
