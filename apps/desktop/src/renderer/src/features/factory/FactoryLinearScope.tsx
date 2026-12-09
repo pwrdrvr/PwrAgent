@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useState, type Ref } from "react";
-import type { SelectOption } from "../../components/Select";
 import type { FactoryLinearIssueCounts, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
 import { Select } from "../../components/Select";
 import { getDesktopApi } from "../../lib/desktop-api";
+import { FactoryLinearProjectPicker } from "./FactoryLinearProjectPicker";
+import {
+  buildLinearProjectOptions,
+  LINEAR_PROJECT_MANUAL_VALUE,
+  LINEAR_PROJECT_PENDING_VALUE,
+  usesLinearProjectSearch,
+} from "./factory-linear-project-options";
 
 export interface LinearScopeSelection {
   linearTeamKey: string | null;
@@ -125,7 +131,7 @@ export function FactoryLinearScopeFields(props: {
     else onChange({ linearTeamKey: next, linearProjectId: null });
   };
   const changeProject = (nextValue: string) => {
-    if (nextValue === "\0manual") {
+    if (nextValue === LINEAR_PROJECT_MANUAL_VALUE) {
       setManualTeam(linearTeamKey ?? undefined);
       return;
     }
@@ -139,19 +145,24 @@ export function FactoryLinearScopeFields(props: {
     ...(options.teams ?? []).map(({ key, name }) => ({ value: key, label: key, description: name })),
   ];
   if (linearTeamKey && !matchedTeam) teamOptions.push({ value: linearTeamKey, label: linearTeamKey });
-  const projectGroup = `Projects in ${linearTeamKey}`;
-  const match = uniqueLinearProjectMatch(props.repositoryName, options);
-  const projectOptions: SelectOption[] = [
-    { value: "", label: "Whole team", group: "Scope" },
-    ...(options.projects ?? []).map(({ id, name }) => ({
-      value: id, label: name, group: projectGroup,
-      ...(match?.id === id ? { description: "Matches this repository" } : {}),
-    })),
-  ];
-  if (linearProjectId && !matchedProject) projectOptions.push({
-    value: linearProjectId, label: linearProjectId, group: projectGroup, description: `Not found in ${linearTeamKey}`,
+  const projectOptions = buildLinearProjectOptions({
+    teamKey: linearTeamKey,
+    projects: options.projects,
+    savedProjectId: linearProjectId,
+    resolvedProjectId: matchedProject?.id,
+    repositoryMatchId: uniqueLinearProjectMatch(props.repositoryName, options)?.id,
   });
-  projectOptions.push({ value: "\0manual", label: "Enter project manually", group: projectGroup });
+  const projectField = {
+    className: linearProjectId ? "factory-linear-scope__project" : "factory-linear-scope__project factory-linear-scope__project--team",
+    "aria-label": "Linear project",
+    "aria-describedby": props.projectWarningId,
+    value: props.awaitingProject ? LINEAR_PROJECT_PENDING_VALUE : (matchedProject?.id ?? linearProjectId ?? ""),
+    placeholder: "Choose project",
+    options: projectOptions,
+    disabled: disabled || !linearTeamKey,
+    onChange: changeProject,
+    ref: projectTriggerRef,
+  };
 
   return (
     <span className="factory-linear-scope" role="group" aria-label="Linear intake scope">
@@ -165,11 +176,9 @@ export function FactoryLinearScopeFields(props: {
       )}
       <span className="factory-linear-scope__sep" aria-hidden="true">/</span>
       {!manualProject && (options.projects || !linearTeamKey) ? (
-        <Select className={linearProjectId ? "factory-linear-scope__project" : "factory-linear-scope__project factory-linear-scope__project--team"}
-          aria-label="Linear project" aria-describedby={props.projectWarningId}
-          value={props.awaitingProject ? "\0pending" : (matchedProject?.id ?? linearProjectId ?? "")}
-          placeholder="Choose project" options={projectOptions}
-          disabled={disabled || !linearTeamKey} onChange={changeProject} ref={projectTriggerRef} valueTooltip />
+        usesLinearProjectSearch(options.projects)
+          ? <FactoryLinearProjectPicker {...projectField} />
+          : <Select {...projectField} valueTooltip />
       ) : (
         <>
           <ScopeInput label="Linear project" placeholder="Project name, ID, or UUID" value={linearProjectId}

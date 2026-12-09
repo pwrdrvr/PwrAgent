@@ -38,7 +38,14 @@ const HEAD_OID = (n: number) => `${n}`.padStart(40, "c");
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
-const linearScopeFixture = params.get("linearScope") === "1";
+const linearScopeFixture = params.get("linearScope") === "1" || params.get("linearScope") === "many";
+// "many" lists enough projects that the project field becomes a search popover.
+const manyLinearProjects = params.get("linearScope") === "many";
+const LINEAR_PROJECT_NAMES = [
+  "Archive Tools", "Billing", "Cartography", "Dormer", "Echo", "Fjord", "Garnet", "Harbor", "Iris", "Juniper",
+  "Kestrel", "Lumen", "Mesa", "Nimbus", "Onyx", "Pylon", "Quill", "Rgit", "Sable", "Tern", "Umber",
+  "Vesper", "Willow", "Xenon", "Yarrow", "Zephyr", "Alder", "Basalt", "Cobalt", "Delta", "Ember",
+];
 const selectedLinearProject = new Map<string, string | null>();
 const errorBanner = params.get("errorBanner") === "1";
 const withLocalItem = params.get("local") === "1";
@@ -595,7 +602,18 @@ const api: Partial<DesktopApi> = {
     return existing;
   }) as DesktopApi["factoryAutopilot"],
   readFactoryLinearScopeOptions: linearScopeFixture ? async (teamKey) => teamKey
-    ? { projects: [{ id: "aster-project", name: "Aster Web" }, { id: "archive-project", name: "Archive Tools" }] }
+    ? {
+      projects: manyLinearProjects
+        ? [
+          { id: "aster-project", name: "Aster Web", identifier: "AST-WEB" },
+          ...LINEAR_PROJECT_NAMES.map((name, index) => ({
+            id: index === 0 ? "archive-project" : `project-${index}`,
+            name,
+            identifier: `AST-${index}`,
+          })),
+        ]
+        : [{ id: "aster-project", name: "Aster Web" }, { id: "archive-project", name: "Archive Tools" }],
+    }
     : { teams: [{ key: "AST", name: "Aster Engineering" }] }
     : undefined,
   factoryDeliveryLoop: async (req) => {

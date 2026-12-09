@@ -44,3 +44,42 @@ test("Linear scope pickers stay usable with a whole-team warning at narrow and w
     expect(axe.violations.map((v) => ({ id: v.id, selectors: v.nodes.map((node) => node.target) }))).toEqual([]);
   }
 });
+
+test("past 30 projects, Choose project opens a fixed-size search popover that passes axe", async ({ page }) => {
+  for (const [theme, width] of [["dark", 650], ["light", 1440]] as const) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`/factory-v3-1.html?theme=${theme}&linearScope=many`);
+    await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
+    const card = page.getByTestId("factory-backlog").getByTestId("factory-delivery-loop");
+    const project = card.getByRole("combobox", { name: "Linear project" });
+    await expect(project).toHaveText("Whole team");
+    await expect(project).toHaveAttribute("aria-haspopup", "dialog");
+
+    await card.getByRole("button", { name: "Choose project" }).click();
+    const dialog = page.getByRole("dialog", { name: "Linear project" });
+    const search = dialog.getByRole("combobox", { name: "Find a Linear project" });
+    await expect(search).toBeFocused();
+    const opened = await dialog.boundingBox();
+    expect(opened).not.toBeNull();
+    expect(opened!.x).toBeGreaterThanOrEqual(0);
+    expect(opened!.x + opened!.width).toBeLessThanOrEqual(width);
+    expect(opened!.y + opened!.height).toBeLessThanOrEqual(800);
+    const axe = await runAxeAudit(page, "[role='dialog']");
+    expect(axe.violations.map((v) => ({ id: v.id, selectors: v.nodes.map((node) => node.target) }))).toEqual([]);
+
+    // Only the list changes as the search narrows; the box keeps its size and place.
+    for (const query of ["a", "ast-1", "zzz"]) {
+      await search.fill(query);
+      expect(await dialog.boundingBox()).toEqual(opened);
+    }
+    await expect(dialog.getByRole("status")).toHaveText("No projects match “zzz”.");
+    const emptyAxe = await runAxeAudit(page, "[role='dialog']");
+    expect(emptyAxe.violations.map((v) => ({ id: v.id, selectors: v.nodes.map((node) => node.target) }))).toEqual([]);
+
+    await search.fill("ast-web");
+    await page.keyboard.press("Enter");
+    await expect(dialog).toHaveCount(0);
+    await expect(project).toBeFocused();
+    await expect(project).toHaveText("Aster Web");
+  }
+});
