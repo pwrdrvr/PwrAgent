@@ -9,7 +9,7 @@ import {
   resolveReviewCoverageDecisionPort,
   type ReviewCoverageDecisionPort,
 } from "../factory/factory-review-coverage-runtime";
-import { readFactoryOrigin } from "../factory/factory-branch-evidence";
+import { readFactoryDeliveryRemote } from "../factory/factory-branch-evidence";
 import { createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
 import { readReviewCoverageDelta, type ReviewCoverageGitDelta } from "../factory/factory-review-staleness";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -26,7 +26,7 @@ vi.mock(import("../app-server/backend-registry"), async (load) => ({
 }));
 vi.mock(import("../factory/factory-branch-evidence"), async (load) => ({
   ...await load(),
-  readFactoryOrigin: vi.fn(),
+  readFactoryDeliveryRemote: vi.fn(),
 }));
 vi.mock(import("../factory/factory-autopilot-runtime"), async (load) => ({
   ...await load(),
@@ -182,7 +182,7 @@ describe("Factory review-coverage pending verdict notifications", () => {
         resolveFactoryRequireExactHeadReview: () => false,
         isForgeEnabled: () => true,
       } as unknown as ReturnType<typeof getDesktopSettingsService>);
-      vi.mocked(readFactoryOrigin).mockResolvedValue({
+      vi.mocked(readFactoryDeliveryRemote).mockResolvedValue({
         host: "github.com",
         owner: "northwind-labs",
         repo: "Aster",

@@ -5095,7 +5095,9 @@ class DesktopAppServerService {
             ?? (options?.allowUntrackedProjects ? await resolveUntrackedPath(projectKey) : undefined);
           if (!projectPath) return;
           const localRef = tracked && !tracked.origin ? await readFactoryLocalBaseRef(localDeliveryGit, projectPath).catch(() => undefined) : undefined;
-          const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath, localRef);
+          const parsed = localRef
+            ? await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath, localRef)
+            : await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath);
           const localPolicy = factoryConfig?.projectPolicies?.[projectKey];
           const resolved = parsed.policy?.source
             ? effectiveFactoryPolicy(parsed, localPolicy)
