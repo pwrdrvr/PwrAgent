@@ -432,6 +432,17 @@ describe("factory-workflow properties", () => {
     expect(workflow.steps.map((step) => step.kind)).toEqual(["commit", "verify", "review", "rebase", "land_local"]);
   });
 
+  it("preserves the repo's manual draft preference and unrelated step gates under an Ask ceiling", () => {
+    const projectKey = "directory:/ask";
+    const library = withProjectOpenPrAuthority({ workflows: [], snippets: [], assignments: {} }, projectKey, "ask");
+    const resolved = resolveEffectiveProjectWorkflow(projectKey, library, { steps: [
+      { id: "review", kind: "review", label: "Review", gate: "auto" },
+      { id: "open_pr", kind: "open_pr", label: "Open PR", gate: "ask", draft: true },
+    ] });
+    expect(resolved.steps.find((step) => step.kind === "review")?.gate).toBe("auto");
+    expect(resolved.steps.find((step) => step.kind === "open_pr")?.draft).toBe(true);
+  });
+
   it("dedupeProjectSkills merges harnesses and prioritizes repo > user > builtin", () => {
     const entries: FactoryProjectSkillCatalogEntry[] = [
       {

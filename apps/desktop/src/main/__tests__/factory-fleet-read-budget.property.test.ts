@@ -157,8 +157,8 @@ it("observes every tracked GitHub repository in a fleet of up to 64 without star
         const firstPass = await fleet.readBatch(false);
         expect(firstPass).toHaveLength(fleetSize);
         for (const row of firstPass) {
-          expect(row.ok, row.ok ? "" : `${row.projectKey}: ${row.message}`).toBe(true);
-          if (row.ok) {
+          expect(row.ok && "projection" in row, row.ok ? "" : `${row.projectKey}: ${row.message}`).toBe(true);
+          if (row.ok && "projection" in row) {
             expect(row.projection.inventory).toBe("observed");
             expect(row.projection.pullRequests).toHaveLength(1);
           }
@@ -186,8 +186,8 @@ it("loads PwrAgnt at position 49 of 49 tracked GitHub projects and keeps all 49 
   const pass1 = await fleet.readBatch(false);
   const pwrAgnt = pass1[48]!;
   expect(pwrAgnt.projectKey).toBe("directory:/workspace/PwrAgnt");
-  expect(pwrAgnt.ok, pwrAgnt.ok ? "" : pwrAgnt.message).toBe(true);
-  if (pwrAgnt.ok) {
+  expect(pwrAgnt.ok && "projection" in pwrAgnt, pwrAgnt.ok ? "" : pwrAgnt.message).toBe(true);
+  if (pwrAgnt.ok && "projection" in pwrAgnt) {
     expect(pwrAgnt.projection.pullRequests).toHaveLength(1);
     expect(pwrAgnt.projection.repository.name).toBe("PwrAgent");
   }

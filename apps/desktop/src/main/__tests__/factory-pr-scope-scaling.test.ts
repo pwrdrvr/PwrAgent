@@ -173,7 +173,7 @@ describe("Factory PR scope scaling probes", () => {
       expect(results.every((entry) => entry.ok)).toBe(true);
       // Remote-only project's explicitly imported #777 must survive sibling-checkout sharing on repo-0.
       const remoteOnlyResult = results[projectCount - 1]!;
-      expect(remoteOnlyResult.ok && remoteOnlyResult.projection.pullRequests.map((pr) => pr.number)).toContain(777);
+      expect(remoteOnlyResult.ok && "projection" in remoteOnlyResult && remoteOnlyResult.projection.pullRequests.map((pr) => pr.number)).toContain(777);
 
       // O(1) federated thread reads across the entire batch (NOT P + 1!).
       expect(federatedThreadReads).toBeLessThanOrEqual(1);
