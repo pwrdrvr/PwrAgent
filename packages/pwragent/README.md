@@ -50,7 +50,7 @@ replaced; neither host silently deletes or overwrites them.
 ## Local commands
 
 `pwragent --version` reports the installed version. `status` reports the selected
-Codex executable, backends and federation health. `list` lists owner threads;
+Codex executable, backends, federation health and Outpost host policy. `list` lists owner threads;
 `show` reads a thread. Other commands take `--params-file /request.json` with the
 same parameter object as the desktop owner contracts:
 
@@ -142,17 +142,37 @@ enables only Codex. Default mode is read-only. Auto mode can also write the
 thread's workspace. By default, Full Access is unavailable and tool network
 access is disabled.
 
-The operator sets these environment variables when the Outpost starts, for
-example with `docker run -e`. Agents cannot change the running owner's
-environment. An unknown value stops startup instead of falling back.
+The operator sets host policy in the Outpost profile's `config.toml`. The
+owner reads the settings once per start. Container environment variables
+override TOML field by field. An unknown effective value stops startup.
+
+```toml
+[outpost]
+federation_role = "contained"
+execution_modes = ["default", "auto"]
+approvals = "never"
+codex_openai_provider = "on"
+
+[outpost.agent_network]
+default = "off"
+auto = "off"
+```
 
 | Variable | Values | Default |
 | --- | --- | --- |
 | `PWRAGENT_OUTPOST_EXECUTION_MODES` | Comma-separated `default`, `auto`, `full-access` | `default,auto` |
-| `PWRAGENT_OUTPOST_AGENT_NETWORK` | `on` or `off`: network for agent commands | `off` |
-| `PWRAGENT_OUTPOST_APPROVALS` | `ask` or `never` | `ask` |
+| `PWRAGENT_OUTPOST_AGENT_NETWORK` | `on` or `off` for both locked-down modes | `off` |
+| `PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT` | `on` or `off` for Default | `off` |
+| `PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO` | `on` or `off` for Auto | `off` |
+| `PWRAGENT_OUTPOST_APPROVALS` | `ask` or `never` | `never` for new Outposts. Existing profiles with no setting retain `ask`. |
 | `PWRAGENT_OUTPOST_FEDERATION_ROLE` | `contained` or `full` | `contained` |
 | `PWRAGENT_OUTPOST_OPENAI_PROVIDER` | `on` or `off` for Codex's built-in OpenAI provider | `on` |
+
+The per-mode environment variable takes precedence over the shared network
+variable. Setting the shared variable keeps its existing effect on both modes
+unless a per-mode override is present. Paired viewers need Full Federation
+access and the host-policy capability to read the settings under Settings → Federation. The operator
+changes them at the Outpost and restarts the owner.
 
 Execution mode and federation role are independent. A contained Outpost
 supports Auto with workspace writes and operator-controlled approvals. With
@@ -250,12 +270,16 @@ out of its profile directory, which holds `state/headless/rpc.sock`, the
 `headless-secret.key` file and the state database. Each Outpost Codex sandbox
 is a named permission profile (`pwragent-outpost-read-only`,
 `pwragent-outpost-workspace-write`) that denies `$PWRAGENT_HOME/profiles`.
-Both profiles take their network from `PWRAGENT_OUTPOST_AGENT_NETWORK`. The
+Each profile applies the network policy for its own mode. The
 Outpost refuses any other sandbox or profile, a thread working directory
 inside that directory, and Codex config overrides of `permissions`,
 `default_permissions`, `sandbox_mode` or `sandbox_workspace_write`. The one
 exception is Full Access when the operator allows it: a request whose every
 sandbox selection asks for it reaches Codex unchanged, with no profile.
+Use operator-controlled container environment overrides or mount
+`config.toml` read-only for Full Access deployments. Keep the profile's
+`state` directory writable. Full Access processes share the owner's filesystem
+permissions, so a writable profile file can be changed before the next start.
 
 The Codex sandbox preflight runs before the owner starts. It applies the
 workspace-write profile and fails unless the sandbox prevents a read of the

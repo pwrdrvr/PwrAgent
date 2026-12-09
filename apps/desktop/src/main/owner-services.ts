@@ -554,10 +554,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const config = initializeDesktopConfigStore({
     appVersion: host.application.getVersion(),
     applyProviderModelDefaults: (previous, next) => launchpadStore.applyProviderModelDefaults(previous, next),
+    onboardingCompletedByHost: Boolean(host.runtimePolicy?.exclusiveProfileOwner && host.runtimePolicy.codexCommand),
   });
-  if (host.runtimePolicy?.exclusiveProfileOwner && host.runtimePolicy.codexCommand) {
-    await config.write({ onboarding: { completed: true }, models: { codex: { path: host.runtimePolicy.codexCommand } } }, ["onboarding", "models"]);
-  }
   const settings = initializeDesktopSettingsService();
   const federationLease = initializeRuntimeFederationLeaseCoordinator();
   const messagingLease = initializeRuntimeMessagingLeaseCoordinator();

@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react";
 import { chooseSelectOption } from "../../../test/select";
 import { useState } from "react";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   DesktopSettingsConfigPatch,
@@ -30,12 +31,70 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function outpostDiagnostics(role: "full" | "contained"): ReadFederationDiagnosticsResponse {
+  return { events: [], health: {
+    enabled: true, role: "client", status: "connected",
+    memberContainment: { configuredRole: "full", gatewayAssignedRole: role, effectiveRole: role },
+    peers: [{ id: "outpost", label: "Assembly Outpost", role: "client", status: "connected",
+      canRevoke: true, permissionRole: "full", capabilities: ["outpost_host_policy_v1"], host: { outpost: {
+        kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+      } } }],
+  } };
+}
+
 describe("FederationSettings", () => {
   const folderResponse: ReceivingFolderResponse = {
     directory: "/Users/fixture/Downloads",
     privacySettingsSupported: true,
     privacyPermission: "unknown",
   };
+
+  it("keeps a newer viewer demotion when an older diagnostics poll settles last", async () => {
+    vi.useFakeTimers();
+    const full = outpostDiagnostics("full");
+    const contained = outpostDiagnostics("contained");
+    const scheduler = fc.schedulerFor([2, 1]);
+    const readFederationDiagnostics = vi.fn()
+      .mockResolvedValueOnce(full)
+      .mockImplementationOnce(() => scheduler.schedule(Promise.resolve(full), "poll before viewer demotion"))
+      .mockImplementationOnce(() => scheduler.schedule(Promise.resolve(contained), "refresh after access change"));
+    const readOutpostHostPolicy = vi.fn(async () => ({ policy: {
+      federationRole: "contained" as const, effectiveRole: "contained" as const, executionModes: ["default" as const],
+      agentNetworkByMode: { default: false, auto: false }, approvals: "never" as const, codexOpenAiProviderEnabled: true,
+    } }));
+    render(<FederationSettings desktopApi={{
+      readFederationDiagnostics, readOutpostHostPolicy,
+      setFederationPeerRole: async ({ role }) => ({ peer: { ...full.health.peers[0]!, permissionRole: role } }),
+    }} snapshot={settingsSnapshot()} saving={false} onSettingsChanged={async () => {}}
+      onClearSecret={async () => true} onReplaceSecret={async () => true} onWriteConfig={async () => true} />);
+    await act(async () => {});
+    const panel = screen.getByRole("group", { name: "Host policy for Assembly Outpost" });
+    expect(panel).toHaveTextContent("Default off");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    chooseSelectOption(screen.getByRole("combobox", { name: "Peer access for Assembly Outpost" }), "Contained");
+    await act(async () => {});
+    expect(scheduler.count()).toBe(2);
+    await act(async () => { await scheduler.waitOne(); });
+    expect(panel).toHaveTextContent("Full viewer access is required.");
+    await act(async () => { await scheduler.waitOne(); });
+    expect(panel).toHaveTextContent("Full viewer access is required.");
+    expect(readOutpostHostPolicy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([16, 32, 64])("keeps one diagnostics read in flight across %i polls", async (polls) => {
+    vi.useFakeTimers();
+    const held = Promise.withResolvers<ReadFederationDiagnosticsResponse>();
+    const readFederationDiagnostics = vi.fn()
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValue(outpostDiagnostics("full"));
+    render(<FederationSettings desktopApi={{ readFederationDiagnostics }} snapshot={settingsSnapshot()} saving={false}
+      onSettingsChanged={async () => {}} onClearSecret={async () => true} onReplaceSecret={async () => true} onWriteConfig={async () => true} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(polls * 2_000); });
+    expect(readFederationDiagnostics).toHaveBeenCalledTimes(1);
+    await act(async () => { held.resolve(outpostDiagnostics("full")); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(readFederationDiagnostics).toHaveBeenCalledTimes(2);
+  });
 
   it("shows receiver-owned peer access and saves a role change through the local API", async () => {
     let role: "full" | "contained" = "contained";

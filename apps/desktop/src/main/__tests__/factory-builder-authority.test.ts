@@ -61,9 +61,9 @@ it("enforces Factory scope at owner ingress and gives a subsequent manual turn i
     };
     const isolation = { factoryBuilderIsolation: FACTORY_BUILDER_ISOLATION };
     await expect(registry.submitTurn(request)).rejects.toThrow("request_start_refused");
-    policy.agentNetwork = true;
+    policy.agentNetworkByMode = { default: false, auto: true };
     await expect(registry.submitTurn({ ...request, ...isolation })).rejects.toThrow("request_start_refused");
-    policy.agentNetwork = false;
+    policy.agentNetworkByMode = { default: true, auto: false };
     policy.factoryBuilderWorkspaceRoot = path.join(preparedRoot, "other-workspace");
     await expect(registry.submitTurn({ ...request, ...isolation })).rejects.toThrow("request_start_refused");
     policy.factoryBuilderWorkspaceRoot = preparedRoot;

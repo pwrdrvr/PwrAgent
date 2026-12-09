@@ -4,6 +4,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
+import { OUTPOST_HOST_POLICY_CAPABILITY } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { expect, test as base } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
@@ -32,7 +33,8 @@ test.beforeAll(() => {
 test("the mounted Node owner keeps one native turn and distinct immutable queued inputs", async ({ startOutpostDaemon }) => {
   test.skip(process.platform === "win32", "The executable Outpost supports Linux and macOS");
   test.setTimeout(120_000);
-  const outpost = await startOutpostDaemon({ packageRoot: path.resolve(specDir, "../../../packages/pwragent") });
+  const outpost = await startOutpostDaemon({ packageRoot: path.resolve(specDir, "../../../packages/pwragent"),
+    env: { PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO: "on" } });
   let app: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
   const command = async (method: string, params: Record<string, unknown> = {}) => {
     const file = path.join(outpost.env.PWRAGENT_TEST_DATA!, `command-${randomUUID()}.json`);
@@ -56,6 +58,16 @@ test("the mounted Node owner keeps one native turn and distinct immutable queued
     }, invite.invite);
     await expect.poll(async () => app!.window.evaluate(async () =>
       (await (window as unknown as { pwragent: DesktopApi }).pwragent.readFederationHealth!()).health.status)).toBe("connected");
+    const pairedPolicy = await app.window.evaluate(async (instanceId) => {
+      const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+      const { health } = await api.readFederationHealth!();
+      return { capabilities: health.peers.find(peer => peer.id === instanceId)?.capabilities,
+        reported: await api.readOutpostHostPolicy!({ instanceId }) };
+    }, outpost.ownerInstanceId);
+    expect(pairedPolicy.capabilities).toContain(OUTPOST_HOST_POLICY_CAPABILITY);
+    expect(pairedPolicy.reported.policy).toEqual({ federationRole: "contained", effectiveRole: "contained",
+      executionModes: ["default", "auto"], agentNetworkByMode: { default: false, auto: true }, approvals: "never",
+      codexOpenAiProviderEnabled: true });
     await app.window.evaluate(async ({ instanceId, threadId }) => {
       const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
       const ref = { backend: "codex" as const, threadId, target: { scope: "remote" as const, instanceId } };

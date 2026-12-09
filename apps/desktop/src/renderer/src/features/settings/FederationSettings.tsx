@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Select } from "../../components/Select";
+import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationTailscaleSection } from "./FederationTailscaleSection";
 import {
@@ -40,6 +41,7 @@ import {
   federationAssignedRoleMismatch,
   formatFederationPeerDisplayLabel,
   isFederationGatewayEndpointUrl,
+  OUTPOST_HOST_POLICY_CAPABILITY,
 } from "@pwragent/shared/contracts/federation";
 import { CelestialIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -86,12 +88,13 @@ export function FederationSettings(props: FederationSettingsProps) {
   >([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
+  const healthRead = useRef({ sequence: 0, pending: false });
   const [actionError, setActionError] = useState<string>();
   const transferTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const [tailscaleStatus, setTailscaleStatus] = useState<FederationTailscaleStatus>();
   const [advertisedEndpointsPreview, setAdvertisedEndpointsPreview] =
     useState<string[]>();
-  const [tailscaleRefreshNonce, setTailscaleRefreshNonce] = useState(0);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [inviteRole, setInviteRole] = useState<"full" | "contained">("contained");
   const [generatedInvite, setGeneratedInvite] = useState("");
   const [generatedInviteExpiresAt, setGeneratedInviteExpiresAt] = useState<number>();
@@ -236,31 +239,39 @@ export function FederationSettings(props: FederationSettingsProps) {
       setError("Federation diagnostics are unavailable.");
       return;
     }
+    const read = healthRead.current;
+    const sequence = ++read.sequence;
+    read.pending = true;
     setLoading(true);
     setError(undefined);
     try {
-      if (diagnosticsReader) {
-        const response = await diagnosticsReader({ limit: DIAGNOSTIC_EVENT_LIMIT });
-        setHealth(response.health);
-        setDiagnosticEvents(response.events);
-      } else if (healthReader) {
-        const response = await healthReader({});
-        setHealth(response.health);
-        setDiagnosticEvents([]);
-      }
+      const response = diagnosticsReader
+        ? await diagnosticsReader({ limit: DIAGNOSTIC_EVENT_LIMIT })
+        : { health: (await healthReader?.({}))?.health, events: [] };
+      if (read.sequence !== sequence) return;
+      setHealth(response.health);
+      setDiagnosticEvents(response.events);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (read.sequence === sequence) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (read.sequence === sequence) {
+        read.pending = false;
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    const read = healthRead.current;
     void loadHealth();
     const refreshInterval = window.setInterval(() => {
-      void loadHealth();
+      if (!read.pending) void loadHealth();
     }, 2_000);
-    return () => window.clearInterval(refreshInterval);
+    return () => {
+      window.clearInterval(refreshInterval);
+      read.sequence += 1;
+      read.pending = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.desktopApi]);
 
@@ -711,7 +722,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
             onClick={() => {
               void loadHealth();
-              setTailscaleRefreshNonce((value) => value + 1);
+              setRefreshNonce((value) => value + 1);
             }}
           >
             {loading ? "Refreshing..." : "Refresh"}
@@ -1327,7 +1338,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         cloudflareEndpoint={federation.cloudflareEndpoint.value}
         advertisedEndpoints={federation.advertisedEndpoints.value}
         saving={props.saving}
-        refreshNonce={tailscaleRefreshNonce}
+        refreshNonce={refreshNonce}
         onWriteConfig={props.onWriteConfig}
         onSettingsChanged={props.onSettingsChanged}
         onOpenInvites={props.onOpenInvites}
@@ -1616,6 +1627,7 @@ export function FederationSettings(props: FederationSettingsProps) {
 
       <SettingsSection
         sectionId="instances"
+        className="federation-peers"
         eyebrow="Peers"
         title="Federation Instances"
         chip={`${effectiveHealth.peers.length}`}
@@ -1644,10 +1656,17 @@ export function FederationSettings(props: FederationSettingsProps) {
           </div>
         ) : (
           <dl className="settings-aboutkv">
-            {effectiveHealth.peers.map((peer) => (
-              <div key={peer.id}>
+            {effectiveHealth.peers.map((peer) => {
+              const isOutpost = peer.host?.outpost?.kind === "outpost";
+              const connected = peer.status === "connected";
+              const supported = peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY);
+              return <OutpostHostPolicyRead key={peer.id} instanceId={peer.id} connected={connected} supported={supported}
+                connectedAt={peer.lastConnectedAt} role={peer.permissionRole} viewerRole={effectiveHealth.memberContainment?.effectiveRole}
+                refreshNonce={refreshNonce} read={props.desktopApi?.readOutpostHostPolicy}>
+                {({ policy, pending, authorized, reportedAt }) => <div>
                 <dt>{formatFederationPeerDisplayLabel(peer)}</dt>
                 <dd className="federation-peer-summary">
+                  {policy ? <OutpostPolicyBadges policy={policy} /> : null}
                   <span>
                     {roleLabel(peer.role)} · {statusLabel(peer.status)}
                   </span>
@@ -1673,6 +1692,8 @@ export function FederationSettings(props: FederationSettingsProps) {
                             .finally(() => setSettingRoleFor(undefined));
                         }} />} />
                   ) : <span>Peer access: {peer.permissionRole === "contained" ? "Contained" : "Full"}</span>}
+                  {(isOutpost || policy) && peer.status !== "revoked" ? <OutpostHostPolicy label={peer.label}
+                    policy={policy} pending={pending} connected={connected} supported={supported} authorized={authorized} reportedAt={reportedAt} /> : null}
                   {peer.assignsLocalRole ? (
                     <span>
                       {assignedRoleLabel(
@@ -1836,8 +1857,9 @@ export function FederationSettings(props: FederationSettingsProps) {
                     </p>
                   ) : null}
                 </dd>
-              </div>
-            ))}
+              </div>}
+              </OutpostHostPolicyRead>;
+            })}
           </dl>
         )}
         {transferTooltip.tooltipNode}
@@ -2195,6 +2217,7 @@ function formatTransferDetail(transfer: FederationTransferStats): string {
 const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   peer_roles_v1: "receiver-enforced peer access",
   member_role_declaration_v1: "declare its own containment",
+  outpost_host_policy_v1: "show Outpost host policy",
   contained_messaging_upload_v1: "send scoped messaging attachments",
   remote_window: "open a remote workspace",
   thread_navigation: "browse and create threads",

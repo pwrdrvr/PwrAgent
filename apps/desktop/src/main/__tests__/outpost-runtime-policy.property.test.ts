@@ -112,11 +112,21 @@ function profileNetwork(args: string[]): string[] {
     .map(id => launchOverrides(args).get(`permissions.${id}.network.enabled`) ?? "missing");
 }
 
+it("a per-mode network override changes only that mode's Codex permission profile", () => {
+  fc.assert(fc.property(fc.boolean(), fc.boolean(), (defaultNetwork, autoNetwork) => {
+    const created = createOutpostRuntimePolicy({
+      PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT: defaultNetwork ? "on" : "off",
+      PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO: autoNetwork ? "on" : "off",
+    });
+    expect(profileNetwork(buildCodexClientArgs({}, [], [], created))).toEqual([String(defaultNetwork), String(autoNetwork)]);
+  }));
+});
+
 it("with no operator settings the Outpost keeps the locked-down policy", () => {
   const created = createOutpostRuntimePolicy({});
   expect(created.executionModes).toEqual(["default", "auto"]);
   expect(created.sandboxByMode).toEqual({ default: "read-only", auto: "workspace-write" });
-  expect(created.agentNetwork).toBe(false);
+  expect(created.agentNetworkByMode).toEqual({ default: false, auto: false });
   // A person approves escalations, and the member cannot call into the federation.
   expect(created.approvals).toBe("ask");
   expect(created.memberRole).toBe("contained");
@@ -131,13 +141,14 @@ it("operator execution modes and agent network are independent, and admission fo
     (modes, network, requestedMode, sandbox) => {
       const created = createOutpostRuntimePolicy({ PWRAGENT_OUTPOST_EXECUTION_MODES: modes.join(" , "), PWRAGENT_OUTPOST_AGENT_NETWORK: network });
       expect(created.executionModes).toEqual(allModes.filter(mode => modes.includes(mode)));
-      expect(created.agentNetwork).toBe(network?.trim().toLowerCase() === "on");
+      const enabled = network?.trim().toLowerCase() === "on";
+      expect(created.agentNetworkByMode).toEqual({ default: enabled, auto: enabled });
       expect(created.approvals).toBe("ask");
       expect(created.memberRole).toBe("contained");
       // Both Outpost permission profiles carry the operator's network choice,
       // and no legacy sandbox setting reaches Codex.
       const args = buildCodexClientArgs({}, [], [], created);
-      expect(profileNetwork(args)).toEqual([String(created.agentNetwork), String(created.agentNetwork)]);
+      expect(profileNetwork(args)).toEqual([String(enabled), String(enabled)]);
       expect([...launchOverrides(args).keys()].some(key => key.startsWith("sandbox"))).toBe(false);
       const sandboxOf = { default: "read-only", auto: "workspace-write", "full-access": "danger-full-access" } as const;
       // An allowed mode, and at most a restatement of that mode's own sandbox.

@@ -12512,7 +12512,7 @@ export class DesktopBackendRegistry {
     thread: Pick<NavigationThreadSummary, "source" | "id" | "linkedDirectories" | "prs" | "prAutoDispatchEnabled" | "prAutoDispatchActive" | "prAutoDispatchPending"> | undefined,
   ): Promise<boolean> {
     const policy = getOwnerHostServices().runtimePolicy;
-    if (identity.backend !== "codex" || !policy?.factoryBuilderWorkspaceRoot || policy.agentNetwork !== false
+    if (identity.backend !== "codex" || !policy?.factoryBuilderWorkspaceRoot || policy.agentNetworkByMode?.auto !== false
         || policy.codexOpenAiProviderEnabled !== true || policy.sandboxByMode.auto !== "workspace-write"
         || policy.executionModes.includes("full-access") || thread?.source !== "codex" || thread.id !== identity.threadId
         || thread.prs?.length || thread.prAutoDispatchEnabled || thread.prAutoDispatchActive || thread.prAutoDispatchPending) return false;
