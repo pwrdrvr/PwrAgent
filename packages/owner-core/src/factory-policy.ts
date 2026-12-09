@@ -182,6 +182,8 @@ export function parseFactoryPolicy(
     base.autopilot.maxConcurrentByState = mergedStageWip;
   }
   if (local?.linearTeam) base.intake.linearTeam = local.linearTeam;
+  if (local?.linearProject?.trim()) base.intake.linearProject = local.linearProject.trim();
+  if (base.intake.linearTeam || base.intake.linearProject) base.intake.linearScopeFromProfile = true;
   if (local?.enabledTrackers !== undefined) {
     const normalizedLocalTrackers = local.enabledTrackers.filter((entry) => VALID_INTAKE_TRACKERS.has(entry));
     base.intake.trackers = [...new Set(normalizedLocalTrackers)];
@@ -375,6 +377,9 @@ export function parseFactoryPolicy(
   if (intake) {
     if (!local?.linearTeam && typeof intake.linear_team === "string" && intake.linear_team.trim()) {
       base.intake.linearTeam = intake.linear_team.trim();
+    }
+    if (!base.intake.linearProject && typeof intake.linear_project === "string" && intake.linear_project.trim()) {
+      base.intake.linearProject = intake.linear_project.trim();
     }
     if (typeof intake.label === "string" && intake.label.trim()) {
       base.intake.label = intake.label.trim();

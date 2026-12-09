@@ -53,7 +53,7 @@ const stageWipValidators = {
 
 function isFactoryProjectPolicy(value: unknown): value is FactoryLocalProjectPolicy {
   return matchesFields(value, {
-    autopilotMode: oneOf("off", "observe", "semi_auto"), preferredBackend: text, linearTeam: text,
+    autopilotMode: oneOf("off", "observe", "semi_auto"), preferredBackend: text, linearTeam: text, linearProject: text,
     prImport: oneOf("linked", "mine", "all"),
     dailySpendUsd: nonNegNumber,
     maxConcurrentRuns: integer(1, 20),
@@ -80,6 +80,7 @@ type FactorySettings = {
 
 const fields = [
   ["autopilotMode", "autopilot_mode"], ["prImport", "pr_import"], ["linearTeam", "linear_team"], ["preferredBackend", "preferred_backend"],
+  ["linearProject", "linear_project"],
   ["dailySpendUsd", "daily_spend_usd"], ["maxConcurrentRuns", "max_concurrent_runs"],
   ["enabledTrackers", "enabled_trackers"], ["standingMergeAuthority", "standing_merge_authority"],
   ["autoContinueAfterMerge", "auto_continue_after_merge"],

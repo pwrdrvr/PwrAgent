@@ -394,6 +394,7 @@ export function registerAppServerIpcHandlers(
   factoryLanding?: Parameters<typeof registerFactoryIpcHandlers>[2],
   factoryAutopilot?: Parameters<typeof registerFactoryIpcHandlers>[3],
   factoryDeliveryLoop?: Parameters<typeof registerFactoryIpcHandlers>[4],
+  readFactoryLinearScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[5],
 ): void {
   registerFactoryIpcHandlers(
     appServerService,
@@ -401,6 +402,7 @@ export function registerAppServerIpcHandlers(
     factoryLanding,
     factoryAutopilot,
     factoryDeliveryLoop,
+    readFactoryLinearScopeOptions,
   );
   ipcMain.removeHandler(AGENT_PRESETS_CHANNEL);
   ipcMain.handle(AGENT_PRESETS_CHANNEL, (event, request: ManageAgentPresetsRequest) => {

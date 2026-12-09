@@ -6,6 +6,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { evaluateDeliveryLoopTick } from "@pwragent/owner-core/factory-delivery-loop";
+import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import {
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
@@ -21,6 +22,7 @@ import {
 } from "../factory/factory-delivery-loop-github";
 import {
   createFactoryDeliveryLoopLinearClient,
+  createLinearFactoryTracker,
   mapDeliveryLoopStateToLinearName,
   mapLinearStateToDeliveryLoopState,
   parseLinearIssuesPayload,
@@ -78,6 +80,50 @@ function makeLinearConnection(overrides: Partial<McpConnectionStatus> & { id: st
 }
 
 describe("factory-delivery-loop-linear adapter", () => {
+  it.each(["River Git", "P-PWR-11", "21840b95-d889-46ea-a7b6-e56e264207cc"])(
+    "applies the project limit at Linear and counts statuses from the same query for %s",
+    async (project) => {
+      const callTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+        if (name === "list_issue_statuses") return mcpJson([]);
+        const matching = [
+          { id: "PWR-201", title: "Document exports", status: "Backlog", blockedBy: [] },
+          { id: "PWR-202", title: "Ship imports", status: "In Progress", blockedBy: [] },
+          { id: "PWR-203", title: "Polish settings", status: "In Progress", blockedBy: [] },
+        ];
+        const unrelated = Array.from({ length: 100 }, (_, i) => ({
+          id: `PWR-${i + 1}`, title: "Other project", status: "Todo", blockedBy: [],
+        }));
+        const feed = args.project === project ? matching : [...unrelated, ...matching];
+        return mcpJson({ issues: feed.slice(0, 100), hasNextPage: feed.length > 100 });
+      });
+      const client = createFactoryDeliveryLoopLinearClient({
+        listConnections: async () => [makeLinearConnection({ id: "linear" })],
+        openSession: async () => ({
+          listToolNames: async () => ["list_issues", "list_issue_statuses"],
+          callTool,
+          close: () => undefined,
+        }),
+      });
+      const projectKey = "directory:/example/river";
+      const { policy } = parseFactoryPolicy(`---\nintake:\n  linear_team: PWR\n  linear_project: ${project}\n---\n`, {
+        ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), found: true,
+      });
+      const result = await createLinearFactoryTracker(client).fetchCandidates({
+        projectKey, policy, config: defaultFactoryDeliveryLoopConfig(projectKey),
+        persistedIssues: [], signal: new AbortController().signal,
+      });
+      expect(result.items.map(({ key }) => key)).toEqual(["PWR-201", "PWR-202", "PWR-203"]);
+      expect(result.linearIssueCounts).toEqual({
+        todo: 0,
+        otherStatuses: [{ name: "Backlog", count: 1 }, { name: "In Progress", count: 2 }],
+        truncated: false,
+      });
+      expect(callTool.mock.calls.filter(([name]) => name === "list_issues")).toEqual([
+        ["list_issues", { team: "PWR", project, limit: 100, includeArchived: false }],
+      ]);
+    },
+  );
+
   it("maps Linear states, parses blockedBy relations, selects ready connections, and closes MCP sessions", async () => {
     expect(mapLinearStateToDeliveryLoopState("In Progress")).toBe("in_progress");
     expect(mapLinearStateToDeliveryLoopState("Ready for Owner Review")).toBe("ready_for_owner_review");
@@ -128,6 +174,7 @@ describe("factory-delivery-loop-linear adapter", () => {
         title: "Wire live delivery loop",
         description: "Connect Linear and GitHub.",
         state: "todo",
+        statusName: "Todo",
         labels: ["factory-ready"],
         branchName: "factory/ast-101",
         updatedAt: Date.parse("2026-12-01T10:00:00.000Z"),

@@ -912,7 +912,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       config: input.config,
       policy: input.policy,
     });
-    const linearTeamKey = input.config.linearTeamKey ?? input.policy?.intake.linearTeam;
+    const linearTeamKey = input.config.linearTeamKey === undefined ? input.policy?.intake.linearTeam : input.config.linearTeamKey;
     const linearRequested = Boolean(
       enabledTrackers.includes("linear")
       && linearTeamKey
@@ -926,6 +926,8 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       ? githubTrackerItems.map(trackerItemToHydratedGithubWorkItem)
       : undefined;
     const teamStatuses = fetched.linearWorkflowStatuses;
+    const linearIssueCounts = fetched.linearIssueCounts;
+    const fetchedLinearIssueIds = new Set(linearTrackerItems.map((item) => item.id));
     const linearSyncSucceeded = linearRequested && fetched.succeededByKind.linear;
     const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear;
     const githubFullSync = fetched.completeByKind.github;
@@ -948,7 +950,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       || githubTrackerItems.length > 0
       || hasPersistedGithub;
     if (linearFailedHard && !hasNonLinearToHydrate) {
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false };
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false, linearReadFailed: true };
     }
     const hasAnyToHydrate = linearSyncSucceeded
       || hasNonLinearToHydrate
@@ -1085,6 +1087,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         warnings,
         fullLinearSync,
         githubFullSync,
+        ...(linearIssueCounts ? { linearIssueCounts } : {}),
+        fetchedLinearIssueIds,
+        ...(linearFailedHard ? { linearReadFailed: true } : {}),
       };
     }
 
@@ -1126,6 +1131,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       fullLinearSync,
       githubFullSync,
       readyFrontIds: dagHydrated.readyFrontIds,
+      ...(linearIssueCounts ? { linearIssueCounts } : {}),
+      fetchedLinearIssueIds,
+      ...(linearFailedHard ? { linearReadFailed: true } : {}),
       ...(observedActiveTaskIds.length > 0 ? { observedActiveTaskIds } : {}),
       ...(canDeferCommit
         ? {

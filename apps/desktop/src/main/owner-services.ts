@@ -2590,6 +2590,7 @@ wireOwnerRendererEvents();
         ? async (projectKey) => await factoryAutopilot.readPolicy(projectKey)
         : undefined,
       checkTrackerAvailability: deliveryLoopWiring.checkTrackerAvailability,
+      readLinearScopeOptions: (team, signal) => linearClient.readScopeOptions?.(team, signal) ?? Promise.resolve({}),
       syncProjectIssues: deliveryLoopWiring.syncProjectIssues,
       ports: {
         ...deliveryLoopWiring.ports,

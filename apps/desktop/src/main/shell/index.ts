@@ -1386,6 +1386,9 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
     ownerServices.factoryDeliveryLoop
       ? (request) => ownerServices.factoryDeliveryLoop!.command(request)
       : false,
+    ownerServices.factoryDeliveryLoop
+      ? (teamKey) => ownerServices.factoryDeliveryLoop!.readLinearScopeOptions(teamKey)
+      : false,
   );
   registerAgentIpcHandlers();
   registerThreadTodoIpcHandlers(ownerServices.queues.events);

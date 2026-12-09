@@ -1,3 +1,4 @@
+import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
 import {
@@ -385,6 +386,8 @@ export interface FactorySetupStepPaneProps {
   receipt: FactorySetupReceiptModel;
   prTiming: "early" | "late";
   intakeSources: readonly FactorySetupIntakeOption[];
+  linearScope?: LinearScopeSelection;
+  linearScopeFromRepo?: boolean;
   plan: FactoryDryRunPlanModel;
   gates: readonly FactoryLandingGate[];
   planBusy?: boolean;
@@ -400,6 +403,7 @@ export interface FactorySetupStepPaneProps {
   onSaveWorkflowAndIntake: (params: {
     prTiming: "early" | "late";
     enabledSourceIds: string[];
+    linearScope?: LinearScopeSelection;
   }) => void;
   onConnectIntake?: (sourceId: string) => void;
   onRerunPlan?: () => void;
@@ -446,6 +450,12 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     onOpenFullLog,
   } = props;
 
+  const [editedLinearScope, setEditedLinearScope] = useState<LinearScopeSelection>();
+  const linearScope = editedLinearScope ?? props.linearScope;
+  const setupLinearOptions = useLinearScopeOptions(
+    stepId === "workflow" && Boolean(linearScope && intakeSources.some((source) => source.kind === "linear")),
+    linearScope?.linearTeamKey ?? null,
+  );
   const [timing, setTiming] = useState<"early" | "late">(props.prTiming);
   const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>(() => {
     const map: Record<string, boolean> = {};
@@ -616,6 +626,18 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
                       Connect
                     </button>
                   )}
+                  {src.kind === "linear" && (checked || !src.connected) && linearScope ? (
+                    <div className="factory-intake-source__scope">
+                      <FactoryLinearScopeFields selection={linearScope} options={setupLinearOptions}
+                        onChange={setEditedLinearScope} disabled={saving} />
+                      {!editedLinearScope && props.linearScopeFromRepo ? (
+                        <span className="factory-context">From .pwragent/FACTORY.md</span>
+                      ) : null}
+                      {linearScope.linearTeamKey && isWholeTeamScope(linearScope, setupLinearOptions) ? (
+                        <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} />
+                      ) : null}
+                    </div>
+                  ) : null}
                 </li>
               );
             })}
@@ -631,7 +653,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
               const enabledIds = intakeSources
                 .filter((s) => s.connected && (enabledMap[s.id] ?? s.enabled))
                 .map((s) => s.id);
-              onSaveWorkflowAndIntake({ prTiming: timing, enabledSourceIds: enabledIds });
+              onSaveWorkflowAndIntake({ prTiming: timing, enabledSourceIds: enabledIds, linearScope: editedLinearScope });
             }}
           >
             {saving ? "Saving…" : "Save and preview a dry run"}

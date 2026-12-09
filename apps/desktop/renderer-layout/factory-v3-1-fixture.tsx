@@ -38,6 +38,8 @@ const HEAD_OID = (n: number) => `${n}`.padStart(40, "c");
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
+const linearScopeFixture = params.get("linearScope") === "1";
+const selectedLinearProject = new Map<string, string | null>();
 const errorBanner = params.get("errorBanner") === "1";
 const withLocalItem = params.get("local") === "1";
 const withSpecRun = params.get("spec") === "1";
@@ -592,7 +594,34 @@ const api: Partial<DesktopApi> = {
     }
     return existing;
   }) as DesktopApi["factoryAutopilot"],
+  readFactoryLinearScopeOptions: linearScopeFixture ? async (teamKey) => teamKey
+    ? { projects: [{ id: "aster-project", name: "Aster Web" }, { id: "archive-project", name: "Archive Tools" }] }
+    : { teams: [{ key: "AST", name: "Aster Engineering" }] }
+    : undefined,
   factoryDeliveryLoop: async (req) => {
+    if (linearScopeFixture) {
+      if (req.action === "set_linear_scope" && req.linearProjectId !== undefined) {
+        selectedLinearProject.set(req.projectKey, req.linearProjectId);
+      }
+      return {
+        projectKey: req.projectKey,
+        linearConnected: true,
+        liveExecutionAvailable: true,
+        config: {
+          ...defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "AST" }),
+          linearProjectId: selectedLinearProject.get(req.projectKey),
+          enrolled: true,
+          mode: "live",
+          enabledTrackers: ["local", "linear"],
+        },
+        linearIssueCounts: {
+          todo: 0,
+          otherStatuses: [{ name: "Backlog", count: 3 }, { name: "In Progress", count: 7 }],
+          truncated: false,
+        },
+        issues: [],
+      };
+    }
     const baseCfg = defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "PWR" });
     return {
       projectKey: req.projectKey,

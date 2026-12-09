@@ -45,6 +45,7 @@ interface RepoIntake {
   trackers?: FactoryTrackerKind[];
   redMain?: boolean;
   linearTeam?: string;
+  linearProject?: string;
 }
 
 function repoPolicy(intake: RepoIntake): ParsedFactoryPolicy {
@@ -52,6 +53,7 @@ function repoPolicy(intake: RepoIntake): ParsedFactoryPolicy {
   if (intake.trackers) lines.push(`  trackers: [${intake.trackers.join(", ")}]`);
   if (intake.redMain !== undefined) lines.push(`  red_main: ${intake.redMain}`);
   if (intake.linearTeam) lines.push(`  linear_team: ${intake.linearTeam}`);
+  if (intake.linearProject) lines.push(`  linear_project: ${intake.linearProject}`);
   lines.push("  label: agent-ready", "---", "");
   return parseFactoryPolicy(lines.join("\n"), SOURCE);
 }
@@ -110,6 +112,44 @@ function createRuntime(readPolicy: () => ParsedFactoryPolicy, options?: { live?:
 }
 
 describe("Delivery loop config provenance (PWR-242)", () => {
+  it("resolves Linear project references from repository policy until explicitly overridden or cleared", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("River Git", "P-PWR-11"),
+      fc.uuid(),
+      async (repoProject, chosenProject) => {
+        const policy = repoPolicy({ linearTeam: "PWR", linearProject: repoProject });
+        expect(policy.policy.intake.linearProject).toBe(repoProject);
+        const { store, runtime } = createRuntime(() => policy, { live: true });
+        const read = () => runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+        await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+        await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+        expect(store.configs.get(PROJECT_KEY)?.linearProjectId).toBeUndefined();
+        expect((await read()).config.linearProjectId).toBe(repoProject);
+
+        for (const linearProjectId of [chosenProject, null]) {
+          await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, linearProjectId });
+          const snapshot = await read();
+          expect(snapshot.config).toMatchObject({ enrolled: true, mode: "live", linearTeamKey: "PWR", linearProjectId });
+        }
+      },
+    ), { numRuns: 12 });
+  });
+
+  it("can reset a cleared project to the profile policy while preserving Live mode", async () => {
+    const policy = parseFactoryPolicy(
+      "---\nintake:\n  linear_team: PWR\n  linear_project: River Git\n---\n",
+      SOURCE,
+      { linearProject: "P-PWR-11" },
+    );
+    const { runtime, store } = createRuntime(() => policy, { live: true });
+    await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+    await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+    await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, linearProjectId: null });
+    const reset = await runtime.command({ action: "set_linear_scope", projectKey: PROJECT_KEY, usePolicyDefaults: true });
+    expect(store.configs.get(PROJECT_KEY)?.linearProjectId).toBeUndefined();
+    expect(reset.config).toMatchObject({ enrolled: true, mode: "live", linearProjectId: "P-PWR-11" });
+  });
+
   it("never freezes repo .pwragent/FACTORY.md intake defaults into the profile after unrelated commands", async () => {
     await fc.assert(
       fc.asyncProperty(

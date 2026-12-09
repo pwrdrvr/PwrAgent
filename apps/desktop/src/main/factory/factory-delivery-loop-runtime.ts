@@ -46,6 +46,8 @@ import {
   type FactoryDeliveryLoopIntakeTriageRecord,
   type FactoryDeliveryLoopIssueAttempts,
   type FactoryDeliveryLoopIssueInput,
+  type FactoryLinearIssueCounts,
+  type FactoryLinearScopeOptions,
   type FactoryDeliveryLoopIssueSource,
   type FactoryDeliveryLoopLiveTask,
   type FactoryDeliveryLoopLocalItemInput,
@@ -137,6 +139,10 @@ const DEFAULT_SCHEDULER_POLL_INTERVAL_MS = 15_000;
 
 export interface FactoryDeliveryLoopSyncResult {
   issues: FactoryDeliveryLoopIssueInput[];
+  linearIssueCounts?: FactoryLinearIssueCounts;
+  linearReadFailed?: boolean;
+  /** Issue IDs observed in the current Linear list, excluding retained local history. */
+  fetchedLinearIssueIds?: ReadonlySet<string>;
   warnings?: string[];
   /** True when the Linear sync returned the complete active issue set (not truncated or failed). */
   fullLinearSync?: boolean;
@@ -155,6 +161,22 @@ export interface FactoryDeliveryLoopSyncResult {
     readyFrontIds?: string[];
     warnings?: string[];
   };
+}
+
+function linearScopeKey(config: FactoryDeliveryLoopConfig): string {
+  return JSON.stringify([config.linearTeamKey, config.linearProjectId]);
+}
+
+function restrictLinearIntake(
+  config: FactoryDeliveryLoopConfig,
+  issues: FactoryDeliveryLoopIssueInput[],
+  fetchedIds?: ReadonlySet<string>,
+): FactoryDeliveryLoopIssueInput[] {
+  if (!config.linearProjectId && config.linearTeamKey !== null) return issues;
+  return issues.filter((issue) => (
+    (issue.source !== undefined && issue.source !== "linear")
+    || (config.linearTeamKey !== null && fetchedIds?.has(issue.id))
+  ));
 }
 
 export interface FactoryDeliveryLoopDispatchResult {
@@ -294,6 +316,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
   dagStore?: FactoryWorkItemDagStore;
   leaseHeld(): boolean;
   readLinearTeamKey?: (projectKey: string) => Promise<string | undefined>;
+  readLinearScopeOptions?: (teamKey: string | undefined, signal: AbortSignal) => Promise<FactoryLinearScopeOptions>;
   readRepoPolicy?: (projectKey: string) => Promise<ParsedFactoryPolicy | undefined>;
   checkTrackerAvailability?: (input: {
     projectKey: string;
@@ -335,6 +358,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
 export interface FactoryDeliveryLoopRuntime {
   enrollDryRun(args: { projectKey: string; linearTeamKey?: string; linearProjectId?: string }): Promise<FactoryDeliveryLoopConfig>;
   command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot>;
+  readLinearScopeOptions(rawTeamKey?: unknown): Promise<FactoryLinearScopeOptions>;
   evaluateTick(input: {
     projectKey: string;
     issues?: readonly FactoryDeliveryLoopIssueInput[];
@@ -352,6 +376,7 @@ export interface FactoryDeliveryLoopRuntime {
  */
 const POLICY_DERIVED_DELIVERY_LOOP_KEYS = [
   "linearTeamKey",
+  "linearProjectId",
   "enabledTrackers",
   "redMainEnabled",
   "specNeededThreshold",
@@ -412,6 +437,9 @@ function resolveDeliveryLoopConfigSources(
   const redMainFallback = policy?.intake.redMainSource ?? "default";
   const trackersStored = stored?.enabledTrackers !== undefined;
   const redMainStored = stored?.redMainEnabled !== undefined;
+  const hasScopeOverride = stored?.linearProjectId !== undefined
+    || (stored?.linearTeamKey !== undefined && policy?.intake.linearProject !== undefined);
+  const hasPolicyScope = policy?.intake.linearProject !== undefined;
   const overridesRepo = {
     trackers: trackersStored && trackersFallback === "repo",
     redMain: redMainStored && redMainFallback === "repo",
@@ -419,6 +447,10 @@ function resolveDeliveryLoopConfigSources(
   return {
     trackers: trackersStored ? "profile" : trackersFallback,
     redMain: redMainStored ? "profile" : redMainFallback,
+    ...(hasScopeOverride || hasPolicyScope ? {
+      linearScope: hasScopeOverride || policy?.intake.linearScopeFromProfile ? "profile" : "repo",
+      ...(hasScopeOverride && hasPolicyScope ? { linearScopeOverridesPolicy: true } : {}),
+    } : {}),
     ...(overridesRepo.trackers || overridesRepo.redMain ? { overridesRepo } : {}),
   };
 }
@@ -1262,6 +1294,24 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       }
       return { action: "set_linear_team", projectKey, linearTeamKey };
     }
+    case "set_linear_scope": {
+      if (input.usePolicyDefaults === true) {
+        if (input.linearTeamKey !== undefined || input.linearProjectId !== undefined) {
+          throw new Error("Reset Linear scope without supplying a team or project.");
+        }
+        return { action, projectKey, usePolicyDefaults: true };
+      }
+      const linearTeamKey = input.linearTeamKey == null
+        ? input.linearTeamKey
+        : requireText(input.linearTeamKey, "linearTeamKey", 64);
+      const linearProjectId = input.linearProjectId == null
+        ? input.linearProjectId
+        : requireText(input.linearProjectId, "linearProjectId", 128);
+      if (linearTeamKey === undefined && linearProjectId === undefined) {
+        throw new Error("Set or clear the Linear team or project.");
+      }
+      return { action, projectKey, linearTeamKey, linearProjectId };
+    }
     case "set_enrolled":
       if (typeof input.enrolled !== "boolean") {
         throw new Error("set_enrolled requires a boolean 'enrolled' field.");
@@ -1933,6 +1983,9 @@ export function createFactoryDeliveryLoopRuntime(
   const pollIntervalMs = Math.max(100, options.schedulerPollIntervalMs ?? DEFAULT_SCHEDULER_POLL_INTERVAL_MS);
   const lastTickByProject = new Map<string, FactoryDeliveryLoopTickResult>();
   const lastSyncedIssuesByProject = new Map<string, FactoryDeliveryLoopIssueInput[]>();
+  const lastLinearIssueCountsByProject = new Map<string, { scope: string; counts: FactoryLinearIssueCounts }>();
+  const lastLinearReadByProject = new Map<string, { scope: string; ids: ReadonlySet<string> }>();
+  const linearScopeRevisionByProject = new Map<string, number>();
   const lastScheduledAtByProject = new Map<string, number>();
   const lastReconciledRefineryEpochByProject = new Map<string, number>();
   const lastReclaimByProject = new Map<string, FactoryLeaseReclaimResult>();
@@ -2010,7 +2063,8 @@ export function createFactoryDeliveryLoopRuntime(
     policy: FactoryPolicy | undefined,
     policyTeamKey: string | undefined,
   ): { config: FactoryDeliveryLoopConfig; configSources: FactoryDeliveryLoopConfigSources } {
-    const effectiveTeamKey = stored?.linearTeamKey ?? policyTeamKey;
+    const effectiveTeamKey = stored?.linearTeamKey !== undefined ? stored.linearTeamKey : policyTeamKey;
+    const effectiveProjectId = stored?.linearProjectId !== undefined ? stored.linearProjectId : policy?.intake.linearProject;
     const policyTrackers = policy?.intake.trackers !== undefined
       ? normalizeEnabledTrackers(policy.intake.trackers)
       : undefined;
@@ -2059,7 +2113,7 @@ export function createFactoryDeliveryLoopRuntime(
       })()
       : profileStageWip;
     // Security boundary: repo-committed .pwragent/FACTORY.md may supply shared
-    // intake defaults (linearTeam, label, trackers, redMain, triage threshold)
+    // intake defaults (Linear scope, label, trackers, redMain, triage threshold)
     // and tighten placement isolation, but can NEVER grant enrollment, live
     // mode, owner logins, weaker containment, or higher caps.
     const config: FactoryDeliveryLoopConfig = stored
@@ -2073,7 +2127,8 @@ export function createFactoryDeliveryLoopRuntime(
         ...(stored.releaseLabel === "factory" && policy?.intake.label
           ? { releaseLabel: policy.intake.label }
           : {}),
-        ...(effectiveTeamKey ? { linearTeamKey: effectiveTeamKey } : {}),
+        ...(effectiveTeamKey !== undefined ? { linearTeamKey: effectiveTeamKey } : {}),
+        ...(effectiveProjectId !== undefined ? { linearProjectId: effectiveProjectId } : {}),
         ...(stored.enabledTrackers === undefined && policyTrackers !== undefined
           ? { enabledTrackers: policyTrackers }
           : {}),
@@ -2086,7 +2141,8 @@ export function createFactoryDeliveryLoopRuntime(
       }
       : (() => {
         const base = defaultFactoryDeliveryLoopConfig(projectKey, {
-          linearTeamKey: effectiveTeamKey,
+          linearTeamKey: effectiveTeamKey ?? undefined,
+          linearProjectId: effectiveProjectId ?? undefined,
           now: 0,
         });
         return {
@@ -2149,6 +2205,8 @@ export function createFactoryDeliveryLoopRuntime(
       configSources?: FactoryDeliveryLoopConfigSources;
       lastReclaim?: FactoryLeaseReclaimResult;
       placementHosts?: FactoryPlacementHostSummary[];
+      linearIssueCounts?: FactoryLinearIssueCounts;
+      linearReadFailed?: boolean;
     },
   ): FactoryDeliveryLoopSnapshot {
     let enrichedIssues = issues;
@@ -2162,6 +2220,8 @@ export function createFactoryDeliveryLoopRuntime(
     return {
       projectKey,
       linearConnected,
+      ...(trackerMeta?.linearIssueCounts ? { linearIssueCounts: trackerMeta.linearIssueCounts } : {}),
+      ...(trackerMeta?.linearReadFailed ? { linearReadFailed: true } : {}),
       ...(trackerMeta?.githubConnected !== undefined ? { githubConnected: trackerMeta.githubConnected } : {}),
       ...(trackerMeta?.availableTrackers ? { availableTrackers: trackerMeta.availableTrackers } : {}),
       ...(trackerMeta?.configSources ? { configSources: trackerMeta.configSources } : {}),
@@ -2181,6 +2241,8 @@ export function createFactoryDeliveryLoopRuntime(
     dryRunOverride?: boolean;
   }): Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }> {
     const runSignal = abortController.signal;
+    const scopeRevision = linearScopeRevisionByProject.get(input.projectKey);
+    const scopeChanged = () => linearScopeRevisionByProject.get(input.projectKey) !== scopeRevision;
     const initialResolved = await resolveConfig(input.projectKey);
     const persistedIssues = input.issues ? undefined : store.listIssues(input.projectKey);
 
@@ -2192,6 +2254,7 @@ export function createFactoryDeliveryLoopRuntime(
     let syncedReadyFrontIds: string[] | undefined;
     let commitDagSync: FactoryDeliveryLoopSyncResult["commitDagSync"];
     let observedActiveTaskIdSet: Set<string> | undefined;
+    let fetchedLinearIssueIds: ReadonlySet<string> | undefined;
     if (input.issues) {
       currentIssues = [...input.issues];
     } else if (options.syncProjectIssues) {
@@ -2213,6 +2276,7 @@ export function createFactoryDeliveryLoopRuntime(
       syncedReadyFrontIds = synced.readyFrontIds;
       commitDagSync = synced.commitDagSync;
       observedActiveTaskIdSet = new Set(synced.observedActiveTaskIds ?? []);
+      fetchedLinearIssueIds = synced.fetchedLinearIssueIds;
     } else {
       const projected = projectIssuesWithDag(input.projectKey, persistedIssues ?? []);
       currentIssues = projected.issues;
@@ -2238,6 +2302,10 @@ export function createFactoryDeliveryLoopRuntime(
       ? await resolveConfig(input.projectKey)
       : initialResolved;
     const trackerMeta = { githubConnected, availableTrackers, configSources };
+    if (scopeChanged() || (hydratedFromSync && linearScopeKey(initialResolved.config) !== linearScopeKey(config))) {
+      syncWarnings.push("Linear scope changed during sync. The next tick will use the updated scope.");
+      fetchedLinearIssueIds = undefined;
+    }
     const effectiveDryRunOverride = input.dryRunOverride ?? (
       hydratedFromSync && (!config.enrolled || config.mode === "dry_run")
         ? true
@@ -2269,7 +2337,7 @@ export function createFactoryDeliveryLoopRuntime(
 
     const rawTick = evaluateDeliveryLoopTick({
       config,
-      issues: currentIssues,
+      issues: hydratedFromSync ? restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds) : currentIssues,
       now: evaluatedAt,
       dryRunOverride: effectiveDryRunOverride,
       ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
@@ -2288,7 +2356,7 @@ export function createFactoryDeliveryLoopRuntime(
     // Dry run: zero side effects and zero SQLite commits.
     if (tick.dryRun) {
       lastTickByProject.set(input.projectKey, tick);
-      if (hydratedFromSync) {
+      if (hydratedFromSync && syncWarnings.length === 0) {
         lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
       }
       const dryRunIssues = input.issues
@@ -2300,7 +2368,7 @@ export function createFactoryDeliveryLoopRuntime(
           for (const issue of currentIssues) mergedById.set(issue.id, issue);
           return [...mergedById.values()];
         })()
-        : currentIssues;
+        : restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds);
       return {
         snapshot: buildSnapshot(input.projectKey, config, linearConnected, dryRunIssues, tick, syncedReadyFrontIds, trackerMeta),
         tick,
@@ -2476,7 +2544,7 @@ export function createFactoryDeliveryLoopRuntime(
     if (preTickLeaseMutations.size > 0) {
       const refreshed = evaluateDeliveryLoopTick({
         config,
-        issues: currentIssues,
+        issues: hydratedFromSync ? restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds) : currentIssues,
         now: evaluatedAt,
         dryRunOverride: effectiveDryRunOverride,
         ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
@@ -2489,6 +2557,7 @@ export function createFactoryDeliveryLoopRuntime(
 
     // Commit hydrated tracker graph to the persisted DAG ONLY after post-sync
     // abort, config re-validation, active lease, Refinery authority, and warning checks all pass.
+    if (scopeChanged()) throw new Error("Linear scope changed before the delivery loop could apply its plan.");
     if (commitDagSync) {
       commitDagSync();
     }
@@ -2517,6 +2586,7 @@ export function createFactoryDeliveryLoopRuntime(
     let portsCompletedCleanly = false;
     try {
       for (const issue of currentIssues) {
+        if (scopeChanged()) throw new Error("Linear scope changed while the delivery loop was applying its plan.");
         const planned = actionByIssueId.get(issue.id);
         if (!planned) {
           if (
@@ -2939,7 +3009,7 @@ export function createFactoryDeliveryLoopRuntime(
         if (changed) recordMutatedIssue(applied);
         appliedByIssueId.set(issue.id, applied);
       }
-      portsCompletedCleanly = firstPortError === undefined;
+      portsCompletedCleanly = firstPortError === undefined && !scopeChanged();
     } finally {
       if (mutatedIssuesById.size > 0) {
         const mutatedIssues = [...mutatedIssuesById.values()];
@@ -3128,8 +3198,13 @@ export function createFactoryDeliveryLoopRuntime(
         availableTrackers,
         configSources,
         policy,
+        policyTeamKey,
       } = await resolveConfig(cmd.projectKey, cmd.linearTeamKey);
       const storedIssues = store.listIssues(cmd.projectKey);
+      const scope = linearScopeKey(config);
+      let counted = lastLinearIssueCountsByProject.get(cmd.projectKey);
+      let observed = lastLinearReadByProject.get(cmd.projectKey);
+      let linearReadFailed = false;
       let baseIssues: FactoryDeliveryLoopIssueInput[];
       let readyFrontIdsOverride: string[] | undefined;
       if (cmd.refresh && options.syncProjectIssues && !inFlightByProject.has(cmd.projectKey)) {
@@ -3145,18 +3220,33 @@ export function createFactoryDeliveryLoopRuntime(
           });
           baseIssues = [...synced.issues];
           readyFrontIdsOverride = synced.readyFrontIds;
-          lastSyncedIssuesByProject.set(cmd.projectKey, baseIssues);
+          // Do not publish the outcome into shared caches if the scope changed during the read.
+          const latest = mergeStoredConfig(cmd.projectKey, store.readConfig(cmd.projectKey), policy, policyTeamKey).config;
+          counted = synced.linearIssueCounts ? { scope, counts: synced.linearIssueCounts } : undefined;
+          observed = synced.fetchedLinearIssueIds ? { scope, ids: synced.fetchedLinearIssueIds } : undefined;
+          linearReadFailed = synced.linearReadFailed === true;
+          if (linearScopeKey(latest) === scope) {
+            if (counted) lastLinearIssueCountsByProject.set(cmd.projectKey, counted);
+            else lastLinearIssueCountsByProject.delete(cmd.projectKey);
+            if (observed) lastLinearReadByProject.set(cmd.projectKey, observed);
+            else lastLinearReadByProject.delete(cmd.projectKey);
+            lastSyncedIssuesByProject.set(cmd.projectKey, baseIssues);
+          }
         } catch (error) {
           if (error instanceof Error && error.name === "AbortError") {
             throw error;
           }
           baseIssues = lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues;
+          counted = undefined;
+          observed = undefined;
+          linearReadFailed = Boolean(config.linearTeamKey);
         }
       } else {
         baseIssues = config.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
           ? lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues
           : storedIssues;
       }
+      baseIssues = restrictLinearIntake(config, baseIssues, observed?.scope === scope ? observed.ids : undefined);
       const projected = readyFrontIdsOverride !== undefined
         ? { issues: baseIssues, readyFrontIds: readyFrontIdsOverride }
         : projectIssuesWithDag(cmd.projectKey, baseIssues);
@@ -3185,6 +3275,8 @@ export function createFactoryDeliveryLoopRuntime(
           githubConnected,
           availableTrackers,
           configSources,
+          ...(linearConnected && counted?.scope === scope ? { linearIssueCounts: counted.counts } : {}),
+          linearReadFailed,
           ...(placementHosts ? { placementHosts } : {}),
         },
       );
@@ -3329,6 +3421,7 @@ export function createFactoryDeliveryLoopRuntime(
     switch (cmd.action) {
       case "enroll":
         if (cmd.linearTeamKey) explicitPolicyKeys.add("linearTeamKey");
+        if (cmd.linearProjectId) explicitPolicyKeys.add("linearProjectId");
         if (cmd.enabledTrackers) explicitPolicyKeys.add("enabledTrackers");
         nextConfig = {
           ...current,
@@ -3370,10 +3463,25 @@ export function createFactoryDeliveryLoopRuntime(
         break;
       }
       case "set_linear_team":
-        explicitPolicyKeys.add("linearTeamKey");
-        // Unlike enroll, a team change never touches enrollment or mode.
-        nextConfig = { ...current, linearTeamKey: cmd.linearTeamKey, updatedAt };
+      case "set_linear_scope":
+        nextConfig = { ...current, updatedAt };
+        if (cmd.action === "set_linear_scope" && cmd.usePolicyDefaults) {
+          clearedPolicyKeys.add("linearTeamKey");
+          clearedPolicyKeys.add("linearProjectId");
+          nextConfig.linearTeamKey = policyTeamKey;
+          nextConfig.linearProjectId = currentPolicy?.intake.linearProject;
+        }
+        if (cmd.linearTeamKey !== undefined) {
+          explicitPolicyKeys.add("linearTeamKey");
+          nextConfig.linearTeamKey = cmd.linearTeamKey;
+        }
+        if (cmd.action === "set_linear_scope" && cmd.linearProjectId !== undefined) {
+          explicitPolicyKeys.add("linearProjectId");
+          nextConfig.linearProjectId = cmd.linearProjectId;
+        }
         lastSyncedIssuesByProject.delete(cmd.projectKey);
+        lastLinearIssueCountsByProject.delete(cmd.projectKey);
+        lastLinearReadByProject.delete(cmd.projectKey);
         break;
       case "set_enrolled":
         nextConfig = {
@@ -3682,6 +3790,9 @@ export function createFactoryDeliveryLoopRuntime(
         explicitStageWip,
       );
       store.saveConfig(persisted);
+      if (linearScopeKey(current) !== linearScopeKey(nextConfig)) {
+        linearScopeRevisionByProject.set(cmd.projectKey, (linearScopeRevisionByProject.get(cmd.projectKey) ?? 0) + 1);
+      }
       nextSources = resolveDeliveryLoopConfigSources(persisted, currentPolicy);
     }
     if (
@@ -3696,7 +3807,10 @@ export function createFactoryDeliveryLoopRuntime(
     const baseIssues = nextConfig.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
       ? lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues
       : storedIssues;
-    const projected = projectIssuesWithDag(cmd.projectKey, baseIssues);
+    const observed = lastLinearReadByProject.get(cmd.projectKey);
+    const projected = projectIssuesWithDag(cmd.projectKey, restrictLinearIntake(
+      nextConfig, baseIssues, observed?.scope === linearScopeKey(nextConfig) ? observed.ids : undefined,
+    ));
     const tick = nextConfig.enrolled && projected.issues.length > 0
       ? evaluateDeliveryLoopTick({
         config: nextConfig,
@@ -3722,6 +3836,10 @@ export function createFactoryDeliveryLoopRuntime(
 
   return {
     command,
+    readLinearScopeOptions: async (rawTeamKey) => {
+      const teamKey = rawTeamKey === undefined ? undefined : requireText(rawTeamKey, "Linear team", 64);
+      return await options.readLinearScopeOptions?.(teamKey, abortController.signal) ?? {};
+    },
     enrollDryRun,
     evaluateTick: evaluateTickInternal,
     start,

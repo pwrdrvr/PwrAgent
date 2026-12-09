@@ -15,6 +15,7 @@ import type {
 
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 import { FactoryBacklogView } from "../FactoryBacklogView";
+import type { DesktopApi } from "../../../lib/desktop-api";
 import { FactoryWindow } from "../FactoryWindow";
 import { formatFactoryProjectMarkdownExport } from "../FactoryPolicyPanel";
 
@@ -1064,7 +1065,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(within(loopCard).getByText(/plans each tick from these sources and dispatches nothing/)).toBeVisible();
 
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "Linear" })); });
-    expect(screen.getByRole("heading", { name: "Linear isn't connected" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Linear intake is disabled" })).toBeVisible();
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "GitHub" })); });
     expect(screen.getByRole("heading", { name: "The loop isn't watching GitHub Issues" })).toBeVisible();
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "To-dos" })); });
@@ -1180,9 +1181,54 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(within(loopCard).queryByRole("button", { name: "Reset to repo defaults" })).toBeNull();
   });
 
-  it("changing the Linear team on a Live loop sends set_linear_team, never enroll", async () => {
+  it("shows the multi-project warning and exact Linear counts, then saves a project without re-enrolling", async () => {
+    const projectKey = pwrAgntProject.key;
     const onCommand = vi.fn(async () => true);
-    const onChangeLinearTeam = vi.fn();
+    const desktopApi = {
+      readFactoryLinearScopeOptions: async (teamKey?: string) => teamKey
+        ? { projects: [{ id: "rgit-id", name: "rgit" }, { id: "dormer-id", name: "Dormer" }] }
+        : { teams: [{ key: "PWR", name: "PwrDrvr" }] },
+    } as DesktopApi;
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey,
+      linearConnected: true,
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "PWR" }),
+        enrolled: true, mode: "live", enabledTrackers: ["linear"],
+      },
+      linearIssueCounts: {
+        todo: 0,
+        otherStatuses: [{ name: "Backlog", count: 3 }, { name: "In Progress", count: 7 }],
+        truncated: false,
+      },
+      issues: [],
+    };
+    const view = (config = snapshot.config, linearReadFailed = false) => (
+      <FactoryBacklogView scope={projectKey} projects={[pwrAgntProject]} todos={[]}
+        startHostOptions={[]} deliveryLoopSnapshot={{ ...snapshot, config, linearReadFailed }}
+        deliveryLoopProject={pwrAgntProject} desktopApi={desktopApi} onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined} />
+    );
+    const rendered = render(view());
+    await screen.findByText("Scoped to whole team PWR");
+    fireEvent.click(screen.getByRole("tab", { name: "Linear" }));
+    expect(screen.getByRole("list", { name: "Linear issue counts" })).toHaveTextContent("0 issues in Todo3 in Backlog7 in In Progress");
+    fireEvent.click(screen.getByRole("button", { name: "Choose project" }));
+    fireEvent.click(screen.getByRole("option", { name: "rgit" }));
+    expect(onCommand).toHaveBeenCalledWith({ action: "set_linear_scope", projectKey, linearProjectId: "rgit-id" });
+    rendered.rerender(view({ ...snapshot.config, linearProjectId: "rgit-id" }));
+    expect(screen.queryByText("Scoped to whole team PWR")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Connected to PWR / rgit" })).toBeVisible();
+    rendered.rerender(view({ ...snapshot.config, linearProjectId: "rgit-id" }, true));
+    expect(screen.queryByRole("list", { name: "Linear issue counts" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Couldn’t read PWR / rgit" })).toBeVisible();
+    rendered.rerender(view({ ...snapshot.config, linearTeamKey: null }));
+    expect(screen.getByRole("heading", { name: "Linear enabled, but no Team/Project configured" })).toBeVisible();
+  });
+
+  it("changing the Linear team on a Live loop saves scope without enrolling again", async () => {
+    const onCommand = vi.fn(async () => true);
     const snapshot: FactoryDeliveryLoopSnapshot = {
       projectKey: pwrAgntProject.key,
       linearConnected: true,
@@ -1206,7 +1252,6 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
         deliveryLoopProject={pwrAgntProject}
         deliveryLoopSnapshot={snapshot}
         onDeliveryLoopCommand={onCommand}
-        onChangeLinearTeam={onChangeLinearTeam}
         onOpenThread={() => undefined}
       />,
     );
@@ -1214,14 +1259,14 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     const loopCard = screen.getByTestId("factory-delivery-loop");
     const teamInput = within(loopCard).getByRole("textbox", { name: "Linear team" });
     await act(async () => {
-      fireEvent.change(teamInput, { target: { value: "lab" } });
+      fireEvent.change(teamInput, { target: { value: "LAB" } });
       fireEvent.keyDown(teamInput, { key: "Enter" });
     });
-    expect(onChangeLinearTeam).toHaveBeenCalledWith("LAB");
     expect(onCommand).toHaveBeenCalledWith({
-      action: "set_linear_team",
+      action: "set_linear_scope",
       projectKey: pwrAgntProject.key,
       linearTeamKey: "LAB",
+      linearProjectId: null,
     });
     expect(onCommand).not.toHaveBeenCalledWith(expect.objectContaining({ action: "enroll" }));
   });

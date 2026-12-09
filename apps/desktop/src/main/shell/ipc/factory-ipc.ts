@@ -47,6 +47,7 @@ import {
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
+  FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
@@ -83,6 +84,7 @@ const channels = [
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
+  FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
@@ -163,6 +165,7 @@ export function registerFactoryIpcHandlers(
   landing?: false | ((request: unknown) => Promise<unknown>),
   autopilot?: false | ((request: unknown) => Promise<unknown>),
   deliveryLoop?: false | ((request: unknown) => Promise<unknown>),
+  readLinearScopeOptions?: false | ((teamKey?: unknown) => Promise<unknown>),
 ): void {
   disposeFactoryIpcHandlers();
   ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event) => {
@@ -192,6 +195,12 @@ export function registerFactoryIpcHandlers(
     }
     if (!deliveryLoop) throw new Error("Factory delivery loop requires an active owner profile.");
     return deliveryLoop(request);
+  });
+  ipcMain.handle(FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, (event, teamKey?: unknown) => {
+    if (!isLocalFactoryOperator(event)) {
+      throw new Error("Linear scope options are available to this profile's local operator.");
+    }
+    return readLinearScopeOptions ? readLinearScopeOptions(teamKey) : {};
   });
   ipcMain.handle(FACTORY_LANDING_CHANNEL, (event, request: unknown) => {
     if (!isLocalFactoryOperator(event)) {
