@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { FederationRouter } from "@pwragent/federation/federation-router";
-import { OUTPOST_HOST_POLICY_CAPABILITY, type FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
+import { OUTPOST_HOST_POLICY_CAPABILITY, type FederationCapability,
+  type FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { OUTPOST_HOST_POLICY_METHOD_CAPABILITIES, registerOutpostHostPolicyHandler } from "../federation/outpost-host-policy";
 import { createHeadlessOwnerHostServices } from "../headless/owner-host-services";
@@ -35,8 +36,9 @@ it("reads current owner facts over Federation without a SQLite write and skips o
 
     const owner = new DesktopFederationRuntime();
     const viewer = new DesktopFederationRuntime();
-    const ownerRouter = new FederationRouter({ localInstanceId: "pwr_owner", methodCapabilities: OUTPOST_HOST_POLICY_METHOD_CAPABILITIES });
-    const viewerRouter = new FederationRouter({ localInstanceId: "pwr_viewer" });
+    const ownerRouter = new FederationRouter({ localInstanceId: "pwr_owner", trustedRelayPeerId: "pwr_gateway",
+      methodCapabilities: OUTPOST_HOST_POLICY_METHOD_CAPABILITIES });
+    const viewerRouter = new FederationRouter({ localInstanceId: "pwr_viewer", trustedRelayPeerId: "pwr_gateway" });
     const send = vi.fn((envelope: FederationProtocolEnvelope) => {
       void ownerRouter.routeEnvelope({ envelope, sourcePeerId: "pwr_viewer" });
     });
@@ -58,6 +60,24 @@ it("reads current owner facts over Federation without a SQLite write and skips o
     expect(measured.result.legacy).toEqual({ policy: null });
     expect(send).toHaveBeenCalledTimes(1);
     expect(measured.writes).toMatchObject({ commits: 0, preparedDmlAttempts: 0, walCommits: 0 });
+
+    const gateway = new FederationRouter({ localInstanceId: "pwr_gateway" });
+    const relayGrants = [OUTPOST_HOST_POLICY_CAPABILITY, "gateway_relay"] satisfies FederationCapability[];
+    viewerRouter.unregisterConnection("pwr_owner");
+    Object.assign(viewer, { gatewayInstanceId: "pwr_gateway", remotePeerDirectory: new Map([[
+      "pwr_owner", { id: "pwr_owner", status: "connected", capabilities: [OUTPOST_HOST_POLICY_CAPABILITY] },
+    ]]) });
+    viewerRouter.registerConnection({ peerId: "pwr_gateway", capabilities: relayGrants,
+      sendEnvelope: (envelope) => { void gateway.routeEnvelope({ envelope, sourcePeerId: "pwr_viewer" }); } });
+    gateway.registerConnection({ peerId: "pwr_owner", capabilities: relayGrants,
+      sendEnvelope: (envelope) => { void ownerRouter.routeEnvelope({ envelope, sourcePeerId: "pwr_gateway" }); } });
+    ownerRouter.registerConnection({ peerId: "pwr_gateway", capabilities: relayGrants,
+      sendEnvelope: (envelope) => { void gateway.routeEnvelope({ envelope, sourcePeerId: "pwr_owner" }); } });
+    gateway.registerConnection({ peerId: "pwr_viewer", capabilities: relayGrants,
+      sendEnvelope: (envelope) => { void receive.receiveEnvelope(envelope, "pwr_gateway"); } });
+    const relayed = await measureSqliteWrites(() => viewer.readRemoteOutpostHostPolicy("pwr_owner"));
+    expect(relayed.result).toEqual(measured.result.online);
+    expect(relayed.writes).toMatchObject({ commits: 0, preparedDmlAttempts: 0, walCommits: 0 });
 
     desktopFederationState.write("gatewayAssignedRole", JSON.stringify({ gatewayInstanceId: "pwr_gateway", role: "contained" }));
     forgetCachedGatewayAssignedMemberRole();

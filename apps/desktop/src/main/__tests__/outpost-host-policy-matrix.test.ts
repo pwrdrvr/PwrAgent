@@ -179,3 +179,21 @@ it("uses the daemon environment independently for each TOML setting, including t
   expect(() => createOutpostRuntimePolicy({}, { outpost: { federation_role: "invalid" } })).toThrow(/outpost.federation_role/);
   expect(() => createOutpostRuntimePolicy({}, { outpost: { approvals: "invalid" } })).toThrow(/outpost.approvals/);
 });
+
+it("keeps the startup roots protected while applying completely independent settings", () => {
+  const user = path.resolve("/fixture/user");
+  const state = path.resolve("/fixture/state");
+  const codexOperator = path.resolve("/fixture/codex-operator");
+  const codexInherited = path.resolve("/fixture/codex-inherited");
+  const env = { HOME: user, PWRAGENT_HOME: ` ${state} `, PWRAGENT_CODEX_HOME: ` ${codexOperator} `,
+    CODEX_HOME: ` ${codexInherited} `, PWRAGENT_OUTPOST_EXECUTION_MODES: " , auto, , default,auto " };
+  const host = createOutpostRuntimePolicy(env);
+  expect(host).toMatchObject({ exclusiveProfileOwner: true, executionModes: ["default", "auto"] });
+  expect(host.codexProtectedRoots).toContain(path.join(state, "profiles"));
+  expect(host.codexProtectedRoots).toContain(path.join(codexOperator, "auth.json"));
+  expect(host.codexReadOnlyRoots).toEqual([codexOperator]);
+  expect(createOutpostRuntimePolicy({ ...env, PWRAGENT_CODEX_HOME: " " }).codexReadOnlyRoots).toEqual([codexInherited]);
+  expect(createOutpostRuntimePolicy({ ...env, PWRAGENT_CODEX_HOME: " ", CODEX_HOME: " " }).codexReadOnlyRoots).toEqual([path.join(user, ".codex")]);
+  expect(createOutpostRuntimePolicy({ PWRAGENT_OUTPOST_EXECUTION_MODES: "  " }).executionModes).toEqual(["default", "auto"]);
+  expect(createOutpostRuntimePolicy({ PWRAGENT_OUTPOST_OPENAI_PROVIDER: "  " }).codexOpenAiProviderEnabled).toBe(true);
+});
