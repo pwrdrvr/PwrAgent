@@ -983,6 +983,7 @@ import type {
 } from "../../../shared/app-metadata";
 
 export type DesktopApi = Partial<NativeVoiceApi> & {
+  remoteProject?: import("@pwragent/shared/contracts/remote-projects").InvokeRemoteProject;
   readThreadGoal?: (threadId: string) => Promise<import("@pwragent/shared/contracts/thread-goal").ThreadGoalState>;
   setThreadGoal?: (threadId: string, objective: string, confirmedObjective?: string) => Promise<import("@pwragent/shared/contracts/thread-goal").ThreadGoalState>;
   pauseThreadGoal?: (threadId: string) => Promise<import("@pwragent/shared/contracts/thread-goal").ThreadGoalState>;

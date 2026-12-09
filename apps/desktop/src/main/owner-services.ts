@@ -164,6 +164,10 @@ import type {
 } from "@pwragent/shared/contracts/federation-tools";
 import { createStarMapAgentToolsHandler } from "./star-map/star-map-agent-tools-service";
 import { createFederationAgentToolsHandler } from "./federation/federation-agent-tools-service";
+import { RemoteProjectService, remoteProjectLaunchpadRequest } from "./federation/remote-project-service";
+import { resolveDirectoryRegistrationKey } from "./app-server/directory-registration-service";
+import { readGithubAuthToken } from "./pr-status/github-graphql-client";
+import { discoverGhCommands } from "./settings/gh-discovery";
 import { createFederatedThreadInspectionHandler } from "./federation/federated-thread-inspection-service";
 import { createFederatedThreadMutationHandler } from "./federation/federated-thread-mutation-service";
 import { createFederatedThreadControlHandler, createFederatedThreadMessageHandler } from "./federation/federated-thread-message-service";
@@ -460,21 +464,28 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     logger: mainLog,
     observer: options.shutdown?.observer,
     phases: [
-      {
-        // Ask each backend to stop its running turns while messaging and
-        // federation still listen, so chats and peers see those turns end as
-        // interrupted instead of never hearing that they ended.
-        name: "running-turns",
-        timeoutMs: RUNNING_TURNS_SHUTDOWN_TIMEOUT_MS,
-        run: async () => {
-          activeFactoryDeliveryLoop?.stop();
-          activeFactoryDeliveryLoop = undefined;
-          await closeResearchOwner();
-          await getExistingDesktopBackendRegistry()?.stopRunningTurnsForShutdown({
-            timeoutMs: RUNNING_TURNS_STOP_TIMEOUT_MS,
-          });
+      [
+        {
+          // Ask each backend to stop its running turns while messaging and
+          // federation still listen, so chats and peers see those turns end as
+          // interrupted instead of never hearing that they ended.
+          name: "running-turns",
+          timeoutMs: RUNNING_TURNS_SHUTDOWN_TIMEOUT_MS,
+          run: async () => {
+            activeFactoryDeliveryLoop?.stop();
+            activeFactoryDeliveryLoop = undefined;
+            await closeResearchOwner();
+            await getExistingDesktopBackendRegistry()?.stopRunningTurnsForShutdown({
+              timeoutMs: RUNNING_TURNS_STOP_TIMEOUT_MS,
+            });
+          },
         },
-      },
+        {
+          name: "remote-project-clones",
+          timeoutMs: FEDERATION_SHUTDOWN_TIMEOUT_MS,
+          run: () => getExistingDesktopFederationRuntime()?.drainRemoteProjectClones(),
+        },
+      ],
       {
         name: "integrated-terminal",
         timeoutMs: INTEGRATED_TERMINAL_SHUTDOWN_TIMEOUT_MS,
@@ -588,6 +599,24 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
   }
   const federationRuntime = initializeDesktopFederationRuntime();
+  if (bootMode === "active-profile") {
+    federationRuntime.setRemoteProjectService(new RemoteProjectService({
+      roots: () => host.runtimePolicy
+        ? (host.runtimePolicy.remoteProjectWorkspaceRoot ? [host.runtimePolicy.remoteProjectWorkspaceRoot] : [])
+        : settings.readFederationConfig().remoteProjectRoots ?? [],
+      canManageProjects: (source) => !ownerShutdownStarted && federationRuntime.remoteProjectViewerIsUncontained(source)
+        && settings.readFederationConfig().remoteProjectManagerIds?.includes(source) === true,
+      readGithubToken: async () => {
+        const gh = await discoverGhCommands({ configuredCommand: settings.resolveGhCommandPreference() });
+        return gh.selectedCommand ? readGithubAuthToken(gh.selectedCommand, "github.com") : null;
+      },
+      register: async (project) => {
+        const directoryKey = await resolveDirectoryRegistrationKey(project.directoryPath, () => launchpadStore.listDirectoryLaunchpads());
+        const response = await registry.ensureDirectoryLaunchpad(remoteProjectLaunchpadRequest({ ...project, directoryKey }));
+        return response.launchpad.directoryKey;
+      },
+    }));
+  }
   const resourceCheckoutsEnabled = () => getDesktopSettingsService().resolveResourceCheckoutsEnabled?.() === true;
   const resourceCheckouts = bootMode === "active-profile"
     ? await initializeResourceCheckouts(
@@ -2772,6 +2801,7 @@ export function prepareOwnerShutdown(): void {
   catch (error) { mainLog.error("archive cleanup quit checkpoint failed", { error: error instanceof Error ? error.message : String(error) }); }
   // Announce while the sockets and publishers still exist. No peer acknowledgement wait.
   getExistingDesktopFederationRuntime()?.shutdown.exiting();
+  getExistingDesktopFederationRuntime()?.abortRemoteProjectClones();
   getExistingRuntimeMessagingLeaseCoordinator()?.stopRecovery();
   getExistingRuntimeFederationLeaseCoordinator()?.stopRecovery();
   void closeOwnerCommandDiscovery().catch((error: unknown) => {

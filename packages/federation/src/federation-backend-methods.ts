@@ -6,6 +6,11 @@ import type { FederationCapability } from "@pwragent/shared/contracts/federation
 // methods, never assign a different capability.
 export const FEDERATION_BACKEND_METHODS = {
   getNavigationQueryPage: "backend.getNavigationQueryPage",
+  listRemoteProjectRoots: "backend.listRemoteProjectRoots",
+  browseRemoteProjectFolders: "backend.browseRemoteProjectFolders",
+  registerRemoteProjectFolder: "backend.registerRemoteProjectFolder",
+  cloneRemoteProjectRepository: "backend.cloneRemoteProjectRepository",
+  cancelRemoteProjectClone: "backend.cancelRemoteProjectClone",
   removeNavigationDirectory: "backend.removeNavigationDirectory",
   archiveNavigationDirectory: "backend.archiveNavigationDirectory",
   markNavigationDirectorySeen: "backend.markNavigationDirectorySeen",
@@ -211,6 +216,11 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   FederationCapability
 > = {
   [FEDERATION_BACKEND_METHODS.getNavigationQueryPage]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.listRemoteProjectRoots]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone]: "remote_project_management_v1",
   [FEDERATION_BACKEND_METHODS.removeNavigationDirectory]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.archiveNavigationDirectory]: "turn_control",
   [FEDERATION_BACKEND_METHODS.markNavigationDirectorySeen]: "thread_navigation",
@@ -441,6 +451,11 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
 // owner method requires a security decision here, even though unknowns fail closed.
 export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.getNavigationQueryPage]: "deny",
+  [FEDERATION_BACKEND_METHODS.listRemoteProjectRoots]: "deny",
+  [FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders]: "deny",
+  [FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder]: "deny",
+  [FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository]: "deny",
+  [FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone]: "deny",
   [FEDERATION_BACKEND_METHODS.removeNavigationDirectory]: "deny",
   [FEDERATION_BACKEND_METHODS.archiveNavigationDirectory]: "deny",
   [FEDERATION_BACKEND_METHODS.markNavigationDirectorySeen]: "deny",

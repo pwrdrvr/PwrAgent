@@ -35,6 +35,8 @@ import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } fr
 import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { FederationRoleDeniedError } from "@pwragent/federation/federation-router";
+import { REMOTE_PROJECT_MANAGEMENT_CAPABILITY, type RemoteProjectRequest, type RemoteProjectResult } from "@pwragent/shared/contracts/remote-projects";
+import type { RemoteProjectService } from "./remote-project-service";
 import { appendFederationRefusalAudit } from "@pwragent/federation/federation-refusal-audit";
 import { containedFederationNotificationAllowed } from "@pwragent/federation/federation-backend-methods";
 import { FEDERATION_MEMBER_ROLE_DECLARE_METHOD, FEDERATION_PEER_ROLE_METHOD, FEDERATION_PEER_ROLE_CHANGED_METHOD, FEDERATION_PROBE_ROUTE_METHOD } from "@pwragent/federation/federation-backend-methods";
@@ -865,6 +867,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "scheduled_actions",
   "pending_request_control",
   "environment_actions",
+  REMOTE_PROJECT_MANAGEMENT_CAPABILITY,
   "launchpad_metadata",
   "federated_search",
   "messaging_route",
@@ -2529,6 +2532,7 @@ export class DesktopFederationRuntime {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    const cloneDrain = this.remoteProjectService?.drainClones();
     this.localEventStream.flush();
     this.blobLifetime.abort(new Error("Federation stopped."));
     this.parked = false;
@@ -2624,6 +2628,7 @@ export class DesktopFederationRuntime {
     this.gatewayListenerError = undefined;
     this.setCloudflareSignInRequired(undefined);
     this.setCloudflareSignInExpiring(undefined);
+    await cloneDrain;
   }
 
   async setDetailedTrafficCapture(enabled: boolean): Promise<ReadFederationActivityResponse> {
@@ -3666,6 +3671,35 @@ export class DesktopFederationRuntime {
     // navigation marker for background queues and also refresh selected details.
     this.forwardLocalBackendEvent({ backend: event.backend ?? "codex",
       notification: { method: "thread/todoDetails/changed", params: event } });
+  }
+
+  private remoteProjectService?: RemoteProjectService;
+
+  setRemoteProjectService(service: RemoteProjectService): void {
+    this.remoteProjectService = service;
+  }
+
+  abortRemoteProjectClones(): void {
+    this.remoteProjectService?.abortClones();
+  }
+
+  drainRemoteProjectClones(): Promise<void> | undefined {
+    return this.remoteProjectService?.drainClones();
+  }
+
+  remoteProjectViewerIsUncontained(instanceId: string): boolean {
+    const enrolled = this.store().getPeer(instanceId);
+    const relayed = this.remotePeerDirectory.get(instanceId);
+    return [enrolled, relayed].every((peer) => peer?.permissionRole !== "contained"
+      && peer?.status !== "revoked" && peer?.revokedAt === undefined);
+  }
+
+  async remoteProject(target: FederationRemoteTarget, request: RemoteProjectRequest): Promise<RemoteProjectResult> {
+    if (localMemberRole() === "contained") throw new FederationRoleDeniedError("This instance cannot manage projects on other owners.");
+    if (!this.remoteTargetSupportsCapability(target, REMOTE_PROJECT_MANAGEMENT_CAPABILITY)) {
+      throw new Error("Update PwrAgent on the owning instance to add projects remotely.");
+    }
+    return await this.remoteBackend(target).remoteProject(request);
   }
 
   remoteBackend(target: FederationRemoteTarget): FederationRemoteBackendClient {
@@ -5286,6 +5320,14 @@ export class DesktopFederationRuntime {
     registerFederationBackendHandlers({
       router,
       backend: localBackendOperations(() => this.receiverPermissions()),
+      remoteProjects: async (source, action, input) => {
+        const service = this.remoteProjectService;
+        if (this.stopping || !service || !this.remoteProjectViewerIsUncontained(source)
+          || !this.remoteTargetSupportsCapability({ scope: "remote", instanceId: source }, REMOTE_PROJECT_MANAGEMENT_CAPABILITY)) {
+          throw new FederationRoleDeniedError("This viewer needs a project-management grant on the owning instance.");
+        }
+        return await service.handle(source, action, input);
+      },
       durableTurnRequests: this.durableTurnRequestService(),
       resolveTurnInput: async (input, sourceInstanceId) =>
         await this.turnInputAttachmentReceiver.resolveInput(

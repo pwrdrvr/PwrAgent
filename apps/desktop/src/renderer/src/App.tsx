@@ -98,6 +98,7 @@ import {
 } from "./features/chrome/federation-thread-targets";
 import { FederationDisplayLabelsProvider, federationLocalDisplayLabel } from "./lib/federation-display-label";
 import { buildThreadHandoffTargets } from "./features/federation/thread-handoff-targets";
+import { useRemoteProjects } from "./features/federation/useRemoteProjects";
 import {
   SendThreadToMachineDialog,
   type FindThreadHandoffRepository,
@@ -732,64 +733,11 @@ function DesktopAppShell(props: {
     });
   }, [desktopApi]);
   const {
-    health: liveFederationHealth,
-    refresh: refreshFederationHealth,
-  } = useFederationHealth({
-    desktopApi,
-    enabled: true,
-  });
-  const newThreadFederationTargets = useMemo(
-    () =>
-      desktopApi?.getNavigationQueryPage && desktopApi?.ensureDirectoryLaunchpad
-        ? buildFederationThreadTargets(
-            liveFederationHealth,
-            readRendererFederationTarget()?.instanceId,
-          )
-        : [],
-    [
-      desktopApi?.ensureDirectoryLaunchpad,
-      desktopApi?.getNavigationQueryPage,
-      liveFederationHealth,
-    ],
-  );
-  // The machine pickers list connected peers only. Lookups that name a
-  // thread's or launchpad's machine keep the full list.
-  const listedNewThreadFederationTargets = useMemo(
-    () => listedFederationPeerTargets(newThreadFederationTargets),
-    [newThreadFederationTargets],
-  );
-  // A peer window offers its projects' Forge Automation only when the peer
-  // can store and enforce it, and lets this machine control its turns.
-  const federationOwnerForgeAutomation = useMemo(() => {
-    const ownerId = readRendererFederationTarget()?.instanceId;
-    const capabilities = ownerId === undefined
-      ? undefined
-      : liveFederationHealth?.peers.find((peer) => peer.id === ownerId)?.capabilities;
-    return capabilities?.includes("project_forge_automation") === true
-      && capabilities.includes("turn_control");
-  }, [liveFederationHealth]);
+    liveFederationHealth, refreshFederationHealth, federationMachines,
+    newThreadFederationTargets, listedNewThreadFederationTargets,
+    federationOwnerForgeAutomation, peerForgeAutomationInstanceIds,
+  } = useAppFederationProjects(desktopApi);
   const federationOwnerSettle = useFederationOwnerSettle(liveFederationHealth);
-  // This instance's windows offer the same items on a placeholder row
-  // standing for a connected peer's project, under the same rule.
-  const peerForgeAutomationInstanceIds = useMemo(() => new Set(
-    readRendererFederationTarget()
-      ? []
-      : (liveFederationHealth?.peers ?? [])
-        .filter((peer) => peer.status === "connected"
-          && peer.capabilities?.includes("project_forge_automation") === true
-          && peer.capabilities.includes("turn_control"))
-        .map((peer) => peer.id),
-  ), [liveFederationHealth]);
-  // Every known machine, the window's owner included, for naming one.
-  const federationMachines = useMemo(
-    () => buildFederationThreadTargets(liveFederationHealth),
-    [liveFederationHealth],
-  );
-  useEffect(() => {
-    return desktopApi?.onWindowFocus?.(() => {
-      refreshFederationHealth();
-    });
-  }, [desktopApi, refreshFederationHealth]);
   const claudeSignIn = useDesktopClaudeSignIn(
     desktopApi,
     openSettingsSection,
@@ -3812,6 +3760,10 @@ function DesktopAppShell(props: {
         : {}),
     };
   })();
+  const [remoteProjectActions, remoteProjectDialog] = useRemoteProjects(
+    liveFederationHealth, federationMachines, desktopApi?.remoteProject,
+    navigation.openRegisteredFederatedProject, () => setMainView("thread"),
+  );
   const mastheadActions = {
     voiceControl: directorVoiceControl,
     notificationsControl: agentNotices.control,
@@ -3823,6 +3775,7 @@ function DesktopAppShell(props: {
     creatingThread: Boolean(navigation.creatingThread),
     newThreadDirectoryLabel: navigation.newThreadDirectoryLabel,
     newThreadFederationTargets: listedNewThreadFederationTargets,
+    remoteProjectActions,
     onAddProjectDirectory: readRendererFederationTarget()
       ? undefined
       : addProjectDirectory,
@@ -3845,38 +3798,7 @@ function DesktopAppShell(props: {
     },
     onCreateThreadOnFederationTarget: createThreadOnFederationTarget,
   };
-  // The Star Map is a whole-federation surface owned by the primary window;
-  // federation remote-viewer windows never render its toggle. The map
-  // itself lives in a dedicated OS window — the control opens (or
-  // focuses) it via main-process IPC.
-  const starMapControls = readRendererFederationTarget()
-    ? undefined
-    : {
-        onOpen: () => {
-          // The control can mount before useDesktopApi resolves. Report
-          // the missing bridge and any rejection from the native handler.
-          if (!desktopApi?.openStarMapWindow) {
-            console.error(
-              "Open Star Map ignored: the desktop bridge is not ready.",
-              { bridgePresent: Boolean(desktopApi) },
-            );
-            return;
-          }
-          if (desktopApi.replayFixtureActive) {
-            console.debug("[star-map-open] invoking main");
-          }
-          void desktopApi.openStarMapWindow()
-            .then(() => {
-              if (desktopApi.replayFixtureActive) {
-                console.debug("[star-map-open] main acknowledged open");
-              }
-            })
-            .catch((error) => {
-              console.error("Opening the Star Map window failed.", error);
-            });
-        },
-        onOpenFederationSettings: () => openSettingsSection("federation"),
-      };
+  const starMapControls = appStarMapControls(desktopApi, () => openSettingsSection("federation"));
   useEffect(() => {
     const thread = navigation.selectedThread;
     const lines = session.response?.pricing?.lines;
@@ -4568,6 +4490,7 @@ function DesktopAppShell(props: {
             )}
           </LiveThreadHandoff>
         ) : null}
+        {remoteProjectDialog}
         {continueAfter ? (
           <ContinueAfterDialog
             key={`${continueAfter.thread.federation?.ref.target.scope === "remote" ? continueAfter.thread.federation.ref.target.instanceId : "local"}:${continueAfter.thread.source}:${continueAfter.thread.id}`}
@@ -4742,6 +4665,7 @@ function DesktopAppShell(props: {
               });
             }}
             newThreadFederationTargets={newThreadFederationTargets}
+            remoteProjectActions={remoteProjectActions}
             localMachineLabel={federationLocalDisplayLabel(liveFederationHealth)}
             localApplications={settings.snapshot?.applications}
             contextWindows={navigation.contextWindows}
@@ -5399,6 +5323,110 @@ function isSettingsSection(
  * A peer window offers Settle only when the peer holds it and lets this
  * machine change its sidebar.
  */
+function appStarMapControls(
+  desktopApi: Parameters<typeof useFederationHealth>[0]["desktopApi"],
+  onOpenFederationSettings: () => void,
+) {
+  // The Star Map is a whole-federation surface owned by the primary window;
+  // federation remote-viewer windows never render its toggle. The map
+  // itself lives in a dedicated OS window — the control opens (or
+  // focuses) it via main-process IPC.
+  return readRendererFederationTarget()
+    ? undefined
+    : {
+        onOpen: () => {
+          // The control can mount before useDesktopApi resolves. Report
+          // the missing bridge and any rejection from the native handler.
+          if (!desktopApi?.openStarMapWindow) {
+            console.error(
+              "Open Star Map ignored: the desktop bridge is not ready.",
+              { bridgePresent: Boolean(desktopApi) },
+            );
+            return;
+          }
+          if (desktopApi.replayFixtureActive) {
+            console.debug("[star-map-open] invoking main");
+          }
+          void desktopApi.openStarMapWindow()
+            .then(() => {
+              if (desktopApi.replayFixtureActive) {
+                console.debug("[star-map-open] main acknowledged open");
+              }
+            })
+            .catch((error) => {
+              console.error("Opening the Star Map window failed.", error);
+            });
+        },
+        onOpenFederationSettings,
+      };
+}
+
+function useAppFederationProjects(desktopApi: Parameters<typeof useFederationHealth>[0]["desktopApi"]) {
+  const {
+    health: liveFederationHealth,
+    refresh: refreshFederationHealth,
+  } = useFederationHealth({
+    desktopApi,
+    enabled: true,
+  });
+  const newThreadFederationTargets = useMemo(
+    () =>
+      desktopApi?.getNavigationQueryPage && desktopApi?.ensureDirectoryLaunchpad
+        ? buildFederationThreadTargets(
+            liveFederationHealth,
+            readRendererFederationTarget()?.instanceId,
+          )
+        : [],
+    [
+      desktopApi?.ensureDirectoryLaunchpad,
+      desktopApi?.getNavigationQueryPage,
+      liveFederationHealth,
+    ],
+  );
+  // The machine pickers list connected peers only. Lookups that name a
+  // thread's or launchpad's machine keep the full list.
+  const listedNewThreadFederationTargets = useMemo(
+    () => listedFederationPeerTargets(newThreadFederationTargets),
+    [newThreadFederationTargets],
+  );
+  // A peer window offers its projects' Forge Automation only when the peer
+  // can store and enforce it, and lets this machine control its turns.
+  const federationOwnerForgeAutomation = useMemo(() => {
+    const ownerId = readRendererFederationTarget()?.instanceId;
+    const capabilities = ownerId === undefined
+      ? undefined
+      : liveFederationHealth?.peers.find((peer) => peer.id === ownerId)?.capabilities;
+    return capabilities?.includes("project_forge_automation") === true
+      && capabilities.includes("turn_control");
+  }, [liveFederationHealth]);
+  // This instance's windows offer the same items on a placeholder row
+  // standing for a connected peer's project, under the same rule.
+  const peerForgeAutomationInstanceIds = useMemo(() => new Set(
+    readRendererFederationTarget()
+      ? []
+      : (liveFederationHealth?.peers ?? [])
+        .filter((peer) => peer.status === "connected"
+          && peer.capabilities?.includes("project_forge_automation") === true
+          && peer.capabilities.includes("turn_control"))
+        .map((peer) => peer.id),
+  ), [liveFederationHealth]);
+  // Every known machine, the window's owner included, for naming one.
+  const federationMachines = useMemo(
+    () => buildFederationThreadTargets(liveFederationHealth),
+    [liveFederationHealth],
+  );
+  useEffect(() => {
+    return desktopApi?.onWindowFocus?.(() => {
+      refreshFederationHealth();
+    });
+  }, [desktopApi, refreshFederationHealth]);
+  return {
+    liveFederationHealth, refreshFederationHealth, federationMachines,
+    newThreadFederationTargets, listedNewThreadFederationTargets,
+    federationOwnerForgeAutomation, peerForgeAutomationInstanceIds,
+  };
+}
+
 function useFederationOwnerSettle(health: ReturnType<typeof useFederationHealth>["health"]) {
   return useMemo(() => {
     const ownerId = readRendererFederationTarget()?.instanceId;

@@ -1,4 +1,5 @@
 import { useId, type ReactElement } from "react";
+import { FolderPlusIcon } from "../../icons";
 import {
   describeFederationThreadTargetAvailability,
   FEDERATION_PROJECT_STATE_LABEL,
@@ -35,6 +36,8 @@ export function FederationTargetMenuSection(props: {
   /** Project the rows start a thread in, when the menu is project-scoped. */
   projectLabel?: string;
   projectStates?: Readonly<Record<string, FederationTargetProjectState>>;
+  canAddProject?: (instanceId: string) => boolean;
+  onAddProject?: (target: FederationThreadTarget) => void;
 }): ReactElement {
   const labelId = useId();
   return (
@@ -64,17 +67,13 @@ export function FederationTargetMenuSection(props: {
               target.shortLabel ? target.label : undefined,
               describeFederationThreadTargetAvailability(target.availability),
             ].filter(Boolean).join(" · ") || undefined;
-        return (
+        const create = (
           <button
             key={target.instanceId}
             type="button"
             role="menuitem"
             className="new-thread-menu__item new-thread-menu__item--target"
-            // `aria-disabled`, not `disabled`: a disabled button leaves the tab
-            // order, and this menu has no arrow-key navigation, so the real
-            // `disabled` attribute would hide unreachable machines from
-            // keyboard and screen-reader users entirely — the opposite of why
-            // they are listed instead of filtered out.
+            // Keep unavailable machines and their reasons in the menu's keyboard walk.
             aria-disabled={unavailable || undefined}
             title={title}
             onClick={() => {
@@ -82,6 +81,12 @@ export function FederationTargetMenuSection(props: {
                 return;
               }
               props.onSelect(target.instanceId);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowRight" && props.canAddProject?.(target.instanceId)) {
+                (event.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                event.preventDefault();
+              }
             }}
           >
             <span
@@ -94,6 +99,23 @@ export function FederationTargetMenuSection(props: {
               <span className="new-thread-menu__target-state">{stateLabel}</span>
             ) : null}
           </button>
+        );
+        if (unavailable || !props.canAddProject?.(target.instanceId) || !props.onAddProject) return create;
+        const addLabel = `Add project on ${target.shortLabel ?? target.label}…`;
+        return (
+          <div key={target.instanceId} className="new-thread-menu__project-split">
+            {create}
+            <button type="button" role="menuitem" className="new-thread-menu__item new-thread-menu__project-add tooltip-target"
+              aria-label={addLabel} data-tooltip={addLabel} onClick={() => props.onAddProject?.(target)}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowLeft") {
+                  (event.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                  event.preventDefault();
+                }
+              }}>
+              <FolderPlusIcon size={15} />
+            </button>
+          </div>
         );
       })}
     </div>

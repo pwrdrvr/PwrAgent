@@ -9,7 +9,7 @@ import type { FederationThreadTarget } from "./federation-thread-targets";
 import { MessagingStatusBar } from "../messaging-status/MessagingStatusBar";
 import { AppMenuBar } from "./AppMenuBar";
 import { AutomationsButton } from "./AutomationsButton";
-import { NewThreadButton } from "./NewThreadButton";
+import { NewThreadButton, type RemoteProjectMenuActions } from "./NewThreadButton";
 import { PanelToggleButtons } from "./PanelToggleButtons";
 import { WindowControls } from "./WindowControls";
 import { FederationStatusControl } from "../federation-activity/FederationStatusControl";
@@ -66,6 +66,7 @@ export function AppTitleBar(props: {
     threadSearchActive?: boolean;
     newThreadDirectoryLabel?: string;
     newThreadFederationTargets?: readonly FederationThreadTarget[];
+    remoteProjectActions?: RemoteProjectMenuActions;
     settingsActive: boolean;
     creatingThread: boolean;
     onAddProjectDirectory?: () => void | Promise<void>;
@@ -147,6 +148,7 @@ export function AppTitleBar(props: {
                 actions.onCreateThreadOnFederationTarget
               }
               remoteTargets={actions.newThreadFederationTargets}
+              remoteProjectActions={actions.remoteProjectActions}
             />
           </div>
         ) : null}

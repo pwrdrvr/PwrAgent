@@ -27,6 +27,7 @@ export const FEDERATION_CAPABILITIES = [
   "scheduled_actions",
   "pending_request_control",
   "environment_actions",
+  "remote_project_management_v1",
   "launchpad_metadata",
   "federated_search",
   "messaging_route",

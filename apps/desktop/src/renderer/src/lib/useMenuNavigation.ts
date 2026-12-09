@@ -63,6 +63,7 @@ export function useMenuNavigation({
   triggerRef,
   onClose,
   includeAriaDisabled = false,
+  focusOnOpen = true,
 }: {
   open: boolean;
   menuRef: RefObject<HTMLElement | null>;
@@ -74,6 +75,8 @@ export function useMenuNavigation({
   onClose: () => void;
   /** Reach disabled rows whose descriptions explain why the action is unavailable. */
   includeAriaDisabled?: boolean;
+  /** Hover or focus previews leave focus on the trigger until ArrowDown or Tab. */
+  focusOnOpen?: boolean;
 }): void {
   // Held in a ref so an inline callback does not rebuild the key listener
   // on every render.
@@ -86,6 +89,7 @@ export function useMenuNavigation({
     open,
     onDismiss: onClose,
     surfaceRef: menuRef,
+    dismissOnExternalFocus: !focusOnOpen,
     ...(triggerRef === undefined ? {} : { triggerRef }),
   });
 
@@ -111,7 +115,7 @@ export function useMenuNavigation({
     const trigger = triggerRef?.current;
     const menu = menuRef.current;
     const first = menuItems(menu, includeAriaDisabled)[0];
-    (first ?? menu)?.focus();
+    if (focusOnOpen) (first ?? menu)?.focus();
     return () => {
       const heldFocus = heldFocusRef.current;
       heldFocusRef.current = false;
@@ -122,13 +126,18 @@ export function useMenuNavigation({
       if (active !== null && active !== document.body) return;
       if (trigger?.isConnected === true) trigger.focus();
     };
-  }, [open, menuRef, triggerRef, includeAriaDisabled]);
+  }, [open, menuRef, triggerRef, includeAriaDisabled, focusOnOpen]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       const menu = menuRef.current;
       const active = document.activeElement;
+      if (!focusOnOpen && event.key === "ArrowDown" && active === triggerRef?.current) {
+        event.preventDefault();
+        (menuItems(menu, includeAriaDisabled)[0] ?? menu)?.focus();
+        return;
+      }
       if (menu === null || active === null || !menu.contains(active)) return;
 
       if (event.key === "Tab") {
@@ -178,5 +187,5 @@ export function useMenuNavigation({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, menuRef, triggerRef, includeAriaDisabled]);
+  }, [open, menuRef, triggerRef, includeAriaDisabled, focusOnOpen]);
 }

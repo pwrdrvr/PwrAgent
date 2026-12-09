@@ -28,13 +28,14 @@ export async function shutdownHeadlessHost(source: string) {
 
 export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), options: {
   manageSignals?: boolean; exitedRuntimeInstanceIds?: readonly string[]; factoryBuilderWorkspaceRoot?: string;
+  remoteProjectWorkspaceRoot?: string;
 } = {}) {
   if (!runtime) throw new Error("The headless runtime manifest is missing. Run build:headless before starting the Node host.");
   const decision = resolveProfileBootDecision();
   if (decision.kind !== "open") throw new Error("The Node host requires an existing PwrAgent profile. Select it with PWRAGENT_PROFILE or --profile.");
   const profileDirectory = resolveActiveProfileDir();
   const runtimePolicy = { ...readOutpostRuntimePolicy(profileDirectory), exitedRuntimeInstanceIds: options.exitedRuntimeInstanceIds ?? [],
-    factoryBuilderWorkspaceRoot: options.factoryBuilderWorkspaceRoot };
+    factoryBuilderWorkspaceRoot: options.factoryBuilderWorkspaceRoot, remoteProjectWorkspaceRoot: options.remoteProjectWorkspaceRoot };
   initializeOutpostPolicyDefaults(profileDirectory);
   initializeMainLogger({ profileName: resolveActiveProfileName(), logDirectory: path.join(profileDirectory, "logs"), appName: "PwrAgent Outpost" });
   configureBundledGit(runtime.isPackaged ? runtime.resourcesPath : undefined);

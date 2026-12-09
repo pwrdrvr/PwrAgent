@@ -456,6 +456,7 @@ import {
   normalizeNavigationSnapshotThreadKeys,
 } from "@pwragent/shared/contracts/navigation";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
+import type { RemoteProjectAction, RemoteProjectRequest, RemoteProjectResult } from "@pwragent/shared/contracts/remote-projects";
 import type { FederationRouter } from "./federation-router";
 import { hasFederationErrorCode } from "./federation-rpc";
 import type {
@@ -1501,9 +1502,18 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   ): Promise<FactoryControlThreadContinuationResult>;
 };
 
+export const REMOTE_PROJECT_METHODS = {
+  listRoots: FEDERATION_BACKEND_METHODS.listRemoteProjectRoots,
+  browse: FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders,
+  register: FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder,
+  clone: FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository,
+  cancelClone: FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone,
+} satisfies Record<RemoteProjectAction, FederationBackendMethod>;
+
 export function registerFederationBackendHandlers(params: {
   router: FederationRouter;
   backend: FederationBackendOperations;
+  remoteProjects?: (source: FederationInstanceId, action: RemoteProjectAction, input: unknown) => Promise<RemoteProjectResult>;
   durableTurnRequests?: DurableTurnRequestService;
   resolveSourceInstance?: (
     instanceId: string,
@@ -1524,6 +1534,13 @@ export function registerFederationBackendHandlers(params: {
     outcome: TurnInputOutcome,
   ) => void;
 }): void {
+  const remoteProjects = params.remoteProjects;
+  if (remoteProjects) {
+    for (const action of Object.keys(REMOTE_PROJECT_METHODS) as RemoteProjectAction[]) {
+      params.router.registerHandler(REMOTE_PROJECT_METHODS[action], (envelope) =>
+        remoteProjects(envelope.sourceInstanceId, action, envelope.params));
+    }
+  }
   const turnInputAccepted = (
     sourceInstanceId: FederationInstanceId,
     thread: { backend: AppServerBackendKind; threadId: string },
@@ -3045,6 +3062,13 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     private readonly prepareTurnInput?: PrepareOutgoingFederationTurnInput,
     private readonly senderInstanceId?: () => FederationInstanceId,
   ) {}
+
+  async remoteProject(request: RemoteProjectRequest): Promise<RemoteProjectResult> {
+    return await this.rpc.request<RemoteProjectResult>({
+      method: REMOTE_PROJECT_METHODS[request.action], params: request,
+      ...(request.action === "clone" ? { timeoutMs: 300_000 } : {}),
+    });
+  }
 
   /**
    * A bare thread link means "a thread on the machine reading this", and the
