@@ -1467,7 +1467,7 @@ describe("thread row to-do chip", () => {
         <ThreadMetaChips thread={{ ...thread, id: "thread-b" }} />
       </OperatorWaitsContext.Provider>,
     );
-    const chip = screen.getByRole("img", { name: "Question: Which environment?" });
+    const chip = screen.getByRole("img", { name: "Question: Which environment?, unread" });
     expect(chip.className).toContain("thread-row__chip--question");
   });
 

@@ -17,7 +17,9 @@ afterEach(cleanup);
 it("agrees with owner items after generated local/remote changes, seen marks and action replacements", () => {
   // Model: each owner has an optional question and card, and independent seen
   // facts. A row shows their sum and exactly the unseen subset, even when the
-  // two owners use the same provider thread id.
+  // two owners use the same provider thread id. A question with no card is the
+  // row's only item: the question chip carries its unread state and no count
+  // chip repeats it.
   fc.assert(fc.property(fc.array(fc.record({
     owner: fc.integer({ min: 0, max: 1 }),
     action: fc.constantFrom("question", "todo", "seen", "resolve", "dependency", "actions", "ready"),
@@ -82,18 +84,23 @@ it("agrees with owner items after generated local/remote changes, seen marks and
         view.rerender(tree());
         states.forEach((owner, i) => {
           const row = view.container.querySelector(`[data-owner="${i}"]`)! as HTMLElement;
-          const count = Number(Boolean(owner.todo)) + Number(ready && Boolean(owner.wait));
+          const waitShown = ready && Boolean(owner.wait);
+          const count = Number(Boolean(owner.todo)) + Number(waitShown);
+          const countChipShown = Boolean(owner.todo);
           const unread = ready ? Number(Boolean(owner.wait && !owner.seen.has(owner.wait.key)))
             + Number(Boolean(owner.todo && !owner.seen.has(operatorTodoItemKey(owner.todo.id)))) : 0;
           const chip = row.querySelector("[data-thread-todos]");
-          expect(chip?.getAttribute("data-thread-todos") ?? "0").toBe(String(count));
-          expect(chip?.getAttribute("data-unread") ?? "0").toBe(String(unread));
+          const waitChip = row.querySelector("[data-thread-wait]");
+          expect(chip?.getAttribute("data-thread-todos") ?? "0").toBe(String(countChipShown ? count : 0));
+          expect((countChipShown ? chip : waitChip)?.getAttribute("data-unread") ?? "0").toBe(String(unread));
+          if (countChipShown) expect(waitChip?.hasAttribute("data-unread") ?? false).toBe(false);
           expect(within(row).queryByLabelText("Input needed") !== null).toBe(!ready || !owner.wait);
           if (ready && owner.wait) {
-            fireEvent.click(within(row).getByRole("button", { name: `Question: ${owner.wait.title}` }));
+            const unreadSuffix = !countChipShown && unread ? ", unread" : "";
+            fireEvent.click(within(row).getByRole("button", { name: `Question: ${owner.wait.title}${unreadSuffix}` }));
             expect(openWait).toHaveBeenLastCalledWith(owner.wait);
           }
-          if (count) { fireEvent.click(chip!); expect(reveal).toHaveBeenLastCalledWith(threads[i]); }
+          if (countChipShown) { fireEvent.click(chip!); expect(reveal).toHaveBeenLastCalledWith(threads[i]); }
           const dependencyChip = within(row).queryByRole("button", { name: "Continue after: Merge held" });
           expect(Boolean(dependencyChip)).toBe(owner.dependency);
           if (dependencyChip) { fireEvent.click(dependencyChip); expect(openDependency).toHaveBeenLastCalledWith(threads[i]); }

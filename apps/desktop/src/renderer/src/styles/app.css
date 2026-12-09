@@ -10183,6 +10183,12 @@ button.stack-display__thread,
   font-weight: 700;
 }
 
+/* The question is the thread's only open item, so no count chip shows, and it
+   arrived since the operator last looked. */
+.thread-row__chip--question.is-unread {
+  border-color: var(--accent-bright);
+}
+
 /* A thread that just woke from Snooze (`seenAt < snoozedUntil`). */
 .thread-row__chip--woke {
   border: 1px solid var(--accent-border);

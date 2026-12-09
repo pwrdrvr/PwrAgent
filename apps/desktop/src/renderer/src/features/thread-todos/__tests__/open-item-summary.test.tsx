@@ -58,6 +58,24 @@ type Case = {
 
 const cases: Case[] = [
   { name: "one card", waits: [], todos: [todo("Ship it", 1)], lead: "Ship it", label: "1 to-do", unread: 1 },
+  { name: "one question", waits: [wait("question", "Which base?", 1)], todos: [], lead: "Which base?", label: "1 item", unread: 1 },
+  {
+    name: "one seen approval",
+    waits: [wait("approval", "Run the migration", 1)],
+    todos: [],
+    seen: [operatorQuestionItemKey("codex", "thread-a", "Run the migration")],
+    lead: "Run the migration",
+    label: "1 item",
+    unread: 0,
+  },
+  {
+    name: "a question and a card",
+    waits: [wait("question", "Which base?", 2)],
+    todos: [todo("Ship it", 1)],
+    lead: "Which base?",
+    label: "2 items",
+    unread: 2,
+  },
   {
     name: "cards only, all seen",
     waits: [],
@@ -99,27 +117,73 @@ describe("summarizeOpenItems", () => {
   });
 
   // Oracle: the row's chips. The card says what they say, from the same data.
+  // A lone wait has no count chip, so its chip carries the unread state.
   it.each(cases)("agrees with the row's chips: $name", ({ waits, todos, seen }) => {
     const seenKeys = new Set(seen);
     const summary = summarizeOpenItems(waits, todos, seenKeys)!;
-    const view = render(
-      <ThreadTodoCountsContext.Provider value={new Map([[threadKey, todos]])}>
-        <OperatorWaitsContext.Provider value={{ waitsByThreadKey: new Map([[threadKey, waits]]), seenKeys }}>
-          <ThreadMetaChips thread={thread} />
-        </OperatorWaitsContext.Provider>
-      </ThreadTodoCountsContext.Provider>,
-    );
-    const chip = view.container.querySelector("[data-thread-todos]")!;
+    const view = renderChips(waits, todos, seenKeys);
+    const chip = view.container.querySelector("[data-thread-todos]");
+    const waitChip = view.container.querySelector("[data-thread-wait]");
+    const waitLabel = waitChip?.getAttribute("aria-label")?.replace(/, unread$/, "");
     expect({
-      count: chip.getAttribute("data-thread-todos"),
-      unread: chip.getAttribute("data-unread") ?? "0",
-      label: chip.getAttribute("aria-label")!.split(",")[0],
-      lead: view.container.querySelector("[data-thread-wait]")?.getAttribute("aria-label")?.split(": ").slice(1).join(": "),
+      count: chip?.getAttribute("data-thread-todos") ?? "1",
+      unread: (chip ?? waitChip)!.getAttribute("data-unread") ?? "0",
+      label: chip?.getAttribute("aria-label")!.split(",")[0],
+      lead: waitLabel?.split(": ").slice(1).join(": "),
     }).toEqual({
       count: String(summary.count),
       unread: String(summary.unread),
-      label: `${summary.count} open ${summary.noun}${summary.count === 1 ? "" : "s"}`,
+      label: summary.count === 1 && waits.length === 1
+        ? undefined
+        : `${summary.count} open ${summary.noun}${summary.count === 1 ? "" : "s"}`,
       lead: waits.length ? summary.lead : undefined,
     });
+  });
+});
+
+function renderChips(waits: OperatorWait[], todos: ThreadTodo[], seenKeys: ReadonlySet<string> = new Set()) {
+  return render(
+    <ThreadTodoCountsContext.Provider value={new Map([[threadKey, todos]])}>
+      <OperatorWaitsContext.Provider value={{ waitsByThreadKey: new Map([[threadKey, waits]]), seenKeys }}>
+        <ThreadMetaChips thread={thread} />
+      </OperatorWaitsContext.Provider>
+    </ThreadTodoCountsContext.Provider>,
+  );
+}
+
+describe("the row's count chip", () => {
+  const questions = (n: number) => Array.from({ length: n }, (_, i) => wait("question", `Question ${i}`, i));
+  const cards = (n: number) => Array.from({ length: n }, (_, i) => todo(`Card ${i}`, i));
+
+  // Rule: the count chip shows every open item, except when the wait chip
+  // already names the only one.
+  it.each([
+    { waits: questions(1), todos: cards(0), lead: "Question", count: null },
+    { waits: [wait("approval", "Run the migration", 1)], todos: cards(0), lead: "Approval", count: null },
+    { waits: questions(2), todos: cards(0), lead: "Question", count: "2" },
+    { waits: questions(1), todos: cards(3), lead: "Question", count: "4" },
+    { waits: questions(2), todos: cards(7), lead: "Question", count: "9" },
+    { waits: questions(0), todos: cards(7), lead: null, count: "7" },
+    { waits: questions(0), todos: cards(1), lead: null, count: "1" },
+  ])("$waits.0.kind × $waits.length and $todos.length cards: count $count", ({ waits, todos, lead, count }) => {
+    const view = renderChips(waits, todos);
+    expect({
+      lead: view.container.querySelector("[data-thread-wait]")?.textContent ?? null,
+      count: view.container.querySelector("[data-thread-todos]")?.textContent ?? null,
+    }).toEqual({ lead, count });
+  });
+
+  it("moves a lone question's unread state onto the question chip", () => {
+    const question = wait("question", "Which base?", 1);
+    const unread = renderChips([question], []);
+    const chip = unread.getByRole("img", { name: "Question: Which base?, unread" });
+    expect({ className: chip.className.includes("is-unread"), unread: chip.getAttribute("data-unread") })
+      .toEqual({ className: true, unread: "1" });
+    unread.unmount();
+
+    const seen = renderChips([question], [], new Set([question.key]));
+    const seenChip = seen.getByRole("img", { name: "Question: Which base?" });
+    expect({ className: seenChip.className.includes("is-unread"), unread: seenChip.getAttribute("data-unread") })
+      .toEqual({ className: false, unread: null });
   });
 });
