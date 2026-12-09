@@ -325,8 +325,9 @@ import {
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
-  hashReferenceAnchorKey,
   isHashReferencePeerSearchOption,
+  isHashReferenceQueryCold,
+  retireHashReferenceQuery,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
 import { normalizeImageFile } from "../../lib/image-normalization";
@@ -3496,9 +3497,8 @@ function useComposerAutocompleteEffects({
       return;
     }
 
-    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
     setColdHashAnchors((current) =>
-      current.has(key) ? current : new Set(current).add(key),
+      retireHashReferenceQuery(current, rawHashReferenceQuery),
     );
   }, [
     federatedHashSearchSettled,
@@ -6348,7 +6348,7 @@ function useComposerController(props: ComposerProps) {
   const rawHashReferenceQuery = rawHashReferenceTrigger?.query;
   const hashReferenceTrigger =
     rawHashReferenceTrigger
-    && !coldHashAnchors.has(hashReferenceAnchorKey(rawHashReferenceTrigger.query))
+    && !isHashReferenceQueryCold(coldHashAnchors, rawHashReferenceTrigger.query)
       ? rawHashReferenceTrigger
       : undefined;
   const {
