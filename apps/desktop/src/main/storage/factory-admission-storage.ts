@@ -1,3 +1,4 @@
+import { SqliteFactoryWorktreePoolStore } from "@pwragent/sqlite-storage/factory-worktree-pool-store";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-work-item-dag-store";
@@ -61,4 +62,8 @@ export function createFactoryWorkflowRunStorage(): SqliteFactoryWorkflowRunStore
 
 export function createFactoryThreadContinuationStorage(): SqliteFactoryThreadContinuationStore {
   return new SqliteFactoryThreadContinuationStore(getAppStateDb());
+}
+
+export function createFactoryWorktreePoolStorage(): SqliteFactoryWorktreePoolStore {
+  return new SqliteFactoryWorktreePoolStore(getAppStateDb());
 }

@@ -174,6 +174,34 @@ describe("factory-delivery-loop-runtime", () => {
     expect(cancelTask).not.toHaveBeenCalled();
   });
 
+  it("returns the saved pool size with a separate warning when the checkout could not be drained", async () => {
+    const projectKey = "directory:/example/aster";
+    const store = createMemoryStore();
+    const pool = { slots: [{ path: "/repo/slot", state: "dirty_quarantined" as const }] };
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      worktreePool: { summary: () => pool, inspect: async () => pool, trim: async () => { throw new Error("Checkout is locked."); } },
+    });
+    await expect(runtime.command({ action: "set_worktree_pool_size", projectKey, worktreePoolSize: 0 })).resolves.toMatchObject({
+      config: { worktreePoolSize: 0 },
+      worktreePool: { ...pool, cleanupWarning: "Checkout is locked." },
+    });
+    expect(store.readConfig(projectKey)?.worktreePoolSize).toBe(0);
+  });
+
+  it("includes current worktree pool state in preview and reclaim responses", async () => {
+    const projectKey = "directory:/example/aster";
+    const pool = { slots: [{ path: "/repo/slot", state: "idle" as const }] };
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: createMemoryStore(),
+      leaseHeld: () => true,
+      worktreePool: { summary: () => pool, inspect: async () => pool, trim: async () => {} },
+    });
+    for (const action of ["snapshot", "evaluate_tick", "reclaim_leases"]) {
+      await expect(runtime.command({ action, projectKey, dryRun: true })).resolves.toMatchObject({ worktreePool: pool });
+    }
+  });
 
   it("gates live mode until live ports are wired, enrolls strictly in dry_run first, and resets re-enroll to dry_run", async () => {
     const store = createMemoryStore();

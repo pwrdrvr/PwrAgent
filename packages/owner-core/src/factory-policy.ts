@@ -1,3 +1,4 @@
+import { isFactoryWorktreePoolSize } from "@pwragent/shared/factory-delivery-loop";
 import {
   createFactoryGlobMatcher,
   FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
@@ -157,6 +158,10 @@ export function parseFactoryPolicy(
   base.policySource = source.found ? "repo" : local ? "local" : "default";
   base.riskRouting = { ...base.riskRouting, ...local?.riskRouting };
   base.preferredBackend = local?.preferredBackend;
+  if (isFactoryWorktreePoolSize(local?.worktreePoolSize)) {
+    base.worktreePoolSize = local.worktreePoolSize;
+    base.worktreePoolSizeSource = "profile";
+  }
   if (local?.autopilotMode) base.autopilot.mode = local.autopilotMode;
   if (local?.autoContinueAfterMerge !== undefined) {
     base.autopilot.autoContinueAfterMerge = local.autoContinueAfterMerge;
@@ -233,6 +238,18 @@ export function parseFactoryPolicy(
   }
 
   warnForbiddenRepoAuthorityKeys(root, "", warnings);
+
+  const worktree = asMapping(root.placement);
+  if (worktree?.worktree_pool_size !== undefined) {
+    if (isFactoryWorktreePoolSize(worktree.worktree_pool_size)) {
+      if (base.worktreePoolSize === undefined) {
+        base.worktreePoolSize = worktree.worktree_pool_size;
+        base.worktreePoolSizeSource = "repo";
+      }
+    } else {
+      warnings.push("placement.worktree_pool_size must be an integer between 0 and 8.");
+    }
+  }
 
   const autopilot = asMapping(root.autopilot);
   warnForbiddenRepoAuthorityKeys(autopilot, "autopilot", warnings);

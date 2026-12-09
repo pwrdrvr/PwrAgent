@@ -1,3 +1,4 @@
+import { FactoryWarmWorktreePool } from "./FactoryWarmWorktreePool";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { MaterializeDirectoryLaunchpadResponse } from "@pwragent/shared/contracts/agent";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
@@ -950,6 +951,25 @@ export function FactoryLocalAutopilotPanel(props: {
               runLoopUpdate();
             }
           }}
+          worktreePool={onDeliveryLoopCommand && deliveryLoopSnapshot?.projectKey === selectedProject.key && deliveryLoopSnapshot.worktreePool ? (
+            <FactoryWarmWorktreePool
+              key={selectedProject.key}
+              size={deliveryLoopSnapshot.config.worktreePoolSize ?? 0}
+              slots={deliveryLoopSnapshot.worktreePool?.slots ?? []}
+              cleanupWarning={deliveryLoopSnapshot.worktreePool.cleanupWarning}
+              busy={Boolean(busy)}
+              repoDefault={deliveryLoopSnapshot.configSources?.worktreePoolSize === "repo"}
+              onChange={(worktreePoolSize) => onDeliveryLoopCommand({
+                action: "set_worktree_pool_size", projectKey: selectedProject.key, worktreePoolSize,
+              })}
+              onMeasure={() => onDeliveryLoopCommand({
+                action: "snapshot", projectKey: selectedProject.key, inspectWorktreePool: true,
+              })}
+              onPurge={() => onDeliveryLoopCommand({
+                action: "purge_worktree_pool", projectKey: selectedProject.key,
+              })}
+            />
+          ) : undefined}
           onShowWaiting={onOpenBacklog}
         />
       ) : null}

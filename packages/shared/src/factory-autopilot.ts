@@ -111,6 +111,7 @@ export interface FactoryRepoWorkflowDocument {
 export type FactoryPrImportPolicy = "linked" | "mine" | "all";
 
 export interface FactoryLocalProjectPolicy {
+  worktreePoolSize?: number;
   autopilotMode?: "off" | "observe" | "semi_auto";
   /** Profile-local PR import scope; repo .pwragent/FACTORY.md never sets it. */
   prImport?: FactoryPrImportPolicy;
@@ -146,6 +147,8 @@ export interface FactoryRiskRouting {
 }
 
 export interface FactoryPolicy {
+  worktreePoolSize?: number;
+  worktreePoolSizeSource?: "repo" | "profile";
   riskRouting?: FactoryRiskRouting;
   preferredBackend?: string;
   policySource?: "local" | "repo" | "default";

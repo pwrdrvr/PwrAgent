@@ -290,6 +290,7 @@ export interface DispatchOrReuseDeliveryLoopThreadInput {
   existingThreadId?: string;
   existingWorktreePath?: string;
   requireExistingThread?: boolean;
+  readBoundWorktree?: () => Promise<{ threadId: string; worktreePath: string } | undefined>;
   hostLabel?: string;
   assertAutomationAllowed: (backend: AppServerBackendKind) => void;
   getThreadArchivedInMemory: (ref: { backend: AppServerBackendKind; threadId: string }) => boolean | undefined;
@@ -326,7 +327,12 @@ export async function dispatchOrReuseDeliveryLoopThread(
   hostLabel?: string;
   reusedOwningThread: boolean;
 }> {
-  const { workMode, prompt, existingThreadId, existingWorktreePath, hostLabel } = input;
+  const { workMode, prompt, hostLabel } = input;
+  const bound = workMode === "worktree" && !input.existingThreadId && !input.requireExistingThread
+    ? await input.readBoundWorktree?.()
+    : undefined;
+  const existingThreadId = input.existingThreadId ?? bound?.threadId;
+  const existingWorktreePath = input.existingWorktreePath ?? bound?.worktreePath;
 
   if (workMode === "worktree" && existingThreadId) {
     const ref = parseThreadUrl(existingThreadId);

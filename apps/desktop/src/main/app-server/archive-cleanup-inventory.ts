@@ -982,6 +982,7 @@ export class ArchiveCleanupInventory {
     return {
       workspaceRevision: revision, activeThreads: lists.activeThreads, archivedThreads, thread, activeTarget, targetIsActive: Boolean(activeTarget),
       overlaysByThreadKey, activeChildren, worktreeEvidence: lists.worktreeEvidence, ownershipPaths: lists.ownershipPaths,
+      worktreeOverlayFor: (threadKey) => lists.byKey.get(threadKey)?.row.overlay,
       legacyParentBackends: new Set([params.backend, ...index.withThreadId(params.threadId).map((row) => row.backend)]),
     };
   }

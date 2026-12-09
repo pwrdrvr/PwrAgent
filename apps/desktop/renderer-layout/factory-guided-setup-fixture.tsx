@@ -26,6 +26,7 @@ import { FactoryBacklogView } from "../src/renderer/src/features/factory/Factory
 import { FactoryFleetHealthStrip } from "../src/renderer/src/features/factory/FactoryFleetHealthStrip";
 import { FactoryLocalAutopilotPanel } from "../src/renderer/src/features/factory/FactoryPolicyPanel";
 import { FactoryLocalDrawer } from "../src/renderer/src/features/factory/FactoryLocalDrawer";
+import { useModalDialog } from "../src/renderer/src/lib/useModalDialog";
 import {
   FactorySetupChecklist,
   FactorySetupCollapsed,
@@ -387,6 +388,11 @@ function localLandingFixture(): FactoryLocalItem {
 }
 
 function GuidedSetupSceneApp() {
+  const poolDialog = params.get("poolDialog") === "1";
+  const [dialogClosed, setDialogClosed] = useState(false);
+  const dialogRef = useModalDialog<HTMLElement>({ open: poolDialog && !dialogClosed, onClose: () => setDialogClosed(true) });
+  const [profilePoolSize, setProfilePoolSize] = useState<number>();
+  const repoPoolSize = params.get("repoPool") === "1" && profilePoolSize === undefined;
   const [readFailed, setReadFailed] = useState(scene === "read-failure");
   const [retried, setRetried] = useState(scene === "receipt-retried");
   const isRemote = scene === "setup-remote";
@@ -481,8 +487,10 @@ function GuidedSetupSceneApp() {
   const activeReceipt = retried ? retriedReceipt : failedReceipt;
   const activeProblem = fleetDerived.problems[0]!;
 
+  if (dialogClosed) return null;
   return (
-    <main className="document-window factory-window" aria-label="Factory" data-testid="factory-window">
+    <main className="document-window factory-window" aria-label="Factory" data-testid="factory-window"
+      ref={dialogRef} role={poolDialog ? "dialog" : undefined} aria-modal={poolDialog || undefined}>
       <header className="activity-titlebar">
         <BrandLockup variant="activity-titlebar" />
         <div className="activity-titlebar__breadcrumb">
@@ -558,6 +566,38 @@ function GuidedSetupSceneApp() {
               onOpenThread={() => undefined}
               onDeliveryLoopCommand={async () => ({ ok: true as const, snapshot: snap })}
             />
+          ) : scene === "policy-warm-worktrees" || scene === "policy-before-worktrees" ? (
+            <div style={{ padding: "16px 24px", overflow: "auto", minHeight: 0, maxWidth: 568, width: "100%" }}>
+              <FactoryLocalAutopilotPanel
+                projects={[sampleProject]}
+                selectedProject={sampleProject}
+                onSelectProject={() => undefined}
+                onUpdateLocalPolicy={() => undefined}
+                onOpenBacklog={() => undefined}
+                deliveryLoopSnapshot={{
+                  ...snap,
+                  ...(scene === "policy-warm-worktrees" ? {
+                    config: { ...snap.config, worktreePoolSize: profilePoolSize ?? 4 },
+                    configSources: { trackers: "profile", redMain: "profile", worktreePoolSize: repoPoolSize ? "repo" : "profile" },
+                    worktreePool: {
+                      slots: [
+                        { path: "/Projects/.worktrees/cargo-atlas/01", state: "idle", bytes: 6_800_000_000 },
+                        { path: "/Projects/.worktrees/cargo-atlas/02", state: "leased", bytes: 7_400_000_000 },
+                        { path: "/Projects/.worktrees/cargo-atlas/03", state: "resetting", bytes: 3_900_000_000 },
+                        { path: "/Projects/.worktrees/cargo-atlas/04", state: "dirty_quarantined", bytes: 940_000_000 },
+                      ],
+                    },
+                  } : {}),
+                }}
+                onDeliveryLoopCommand={async (command) => {
+                  if (command.action === "set_worktree_pool_size") setProfilePoolSize(command.worktreePoolSize);
+                  if (params.get("failPool") === "1" && command.action === "purge_worktree_pool") {
+                    return { ok: false as const, error: "Factory owner is unavailable." };
+                  }
+                  return { ok: true as const };
+                }}
+              />
+            </div>
           ) : scene === "policy-remote" ? (
             <div style={{ padding: "16px 24px", overflow: "auto", minHeight: 0 }}>
               <FactoryLocalAutopilotPanel

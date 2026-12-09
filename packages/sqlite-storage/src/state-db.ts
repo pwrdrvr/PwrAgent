@@ -10,6 +10,7 @@ import { OWNER_JOB_SCHEMA } from "./owner-job-schema";
 import { ensureAppUpdateNoticeSchema } from "./app-update-notice-store";
 import { RESEARCH_SCHEMA, ensureResearchProjections } from "./research-store";
 import { FACTORY_AUTOPILOT_SCHEMA } from "./factory-autopilot-store";
+import { FACTORY_WORKTREE_POOL_SCHEMA } from "./factory-worktree-pool-store";
 import { FACTORY_DELIVERY_LOOP_SCHEMA } from "./factory-delivery-loop-store";
 import { FACTORY_WORK_ITEM_DAG_SCHEMA } from "./factory-work-item-dag-store";
 import { removeUsageActivityIndex } from "./usage-activity-index";
@@ -3336,6 +3337,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(THREAD_REVIEW_SCHEMA);
     db.exec(FACTORY_AUTOPILOT_SCHEMA);
     db.exec(FACTORY_DELIVERY_LOOP_SCHEMA);
+    db.exec(FACTORY_WORKTREE_POOL_SCHEMA);
     db.exec(FACTORY_WORK_ITEM_DAG_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCOPE_INDEXES);

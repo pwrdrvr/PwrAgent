@@ -1,3 +1,4 @@
+import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
@@ -2076,7 +2077,7 @@ wireOwnerRendererEvents();
     },
   ));
 
-  void getDesktopFederationRuntime().restart().catch((error) => {
+  const federationStarted = getDesktopFederationRuntime().restart().catch((error) => {
     mainLog.error("federation runtime failed during startup", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -2241,6 +2242,13 @@ wireOwnerRendererEvents();
           : undefined
     );
     const deliveryLoopStore = createFactoryDeliveryLoopStorage();
+    const { pool, recoverPool, unsubscribe } = wireFactoryWorktreePool({
+      registry, deliveryLoopStore,
+      leaseHeld: () => isRunning() && federationLease.snapshot().leaseHeld,
+      readRepoPolicy: factoryAutopilot ? (projectKey) => factoryAutopilot.readPolicy(projectKey) : undefined,
+    });
+    ownerSubscriptions.add(unsubscribe);
+    void federationStarted.then(recoverPool);
     const deliveryLoopPlacement = createFactoryFederationPlacementService({
       localIdentity: () => {
         const fedCfg = config.read("federation");
@@ -2318,6 +2326,11 @@ wireOwnerRendererEvents();
         ...(existingThreadId ? { existingThreadId } : {}),
         ...(existingWorktreePath ? { existingWorktreePath } : {}),
         requireExistingThread: workMode === "worktree" && issue.adoptedThread === true,
+        readBoundWorktree: async () => {
+          await recoverPool();
+          const bound = pool.boundLease(projectKey, issue.id);
+          return bound?.threadId ? { threadId: bound.threadId, worktreePath: bound.path } : undefined;
+        },
         hostLabel: resolveDeliveryLoopHostLabel(),
         assertAutomationAllowed: (provider) => {
           assertDesktopProviderAutomationAllowed({
@@ -2365,20 +2378,32 @@ wireOwnerRendererEvents();
         },
         resolveNewBackend: async () => await dispatchBackend(projectKey),
         startThread: async ({ backend, workMode: startWorkMode, branchName }) => {
+          let factoryCheckout: Awaited<ReturnType<typeof pool.claim>>;
+          if (startWorkMode === "worktree") {
+            await recoverPool();
+            const previous = existingThreadId ?? pool.boundLease(projectKey, issue.id)?.threadId;
+            if (previous) await pool.finishThread(projectKey, previous);
+            const slug = issue.key.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+            factoryCheckout = await pool.claim({ projectKey, issueId: issue.id, branch: branchName ?? `factory/${slug}`, backend });
+          }
           const started = await registry.startThread({
             backend,
             cwd: projectDir,
             directoryKey: projectKey,
             workMode: startWorkMode,
+            ...(factoryCheckout ? { factoryCheckout } : {}),
             ...(startWorkMode === "worktree"
               ? {
                 requiredWorkMode: "worktree" as const,
                 ...(branchName ? { branchName } : {}),
               }
               : {}),
+          }).catch(async (error) => {
+            await factoryCheckout?.workspace.rollback?.();
+            throw error;
           });
           const worktreePath = startWorkMode === "worktree"
-            ? registry.getCachedThreadSummary({ backend, threadId: started.threadId })
+            ? factoryCheckout?.workspace.cwd ?? registry.getCachedThreadSummary({ backend, threadId: started.threadId })
               ?.linkedDirectories
               .find((dir) => dir.kind === "worktree" && dir.worktreePath)
               ?.worktreePath
@@ -2532,7 +2557,9 @@ wireOwnerRendererEvents();
         if (!active.turnId) return;
         await remote.interruptTurn({ backend, threadId, turnId: active.turnId });
       },
-      cleanupLocalWorktree: async ({ threadId: taskRef }) => {
+      cleanupLocalWorktree: async ({ projectKey, threadId: taskRef }) => {
+        await recoverPool();
+        if (await pool.finishThread(projectKey, taskRef)) return;
         const ref = parseThreadUrl(taskRef);
         const backend = ref?.backend ?? "codex";
         const threadId = ref?.threadId ?? taskRef;
@@ -2610,6 +2637,7 @@ wireOwnerRendererEvents();
     });
     const runtime = createFactoryDeliveryLoopRuntime({
       store: deliveryLoopStore,
+      worktreePool: pool,
       dagStore: factoryWorkItemDag,
       leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),
       localInstanceId: readKnownLocalInstanceId() ?? "local",

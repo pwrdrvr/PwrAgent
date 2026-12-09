@@ -1,3 +1,4 @@
+import { isFactoryWorktreePoolSize, type FactoryWorktreePoolSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
   evaluateDeliveryLoopTick,
   measureFactoryActiveWip,
@@ -345,6 +346,11 @@ export interface FactoryDeliveryLoopRuntimeOptions {
   ports?: FactoryDeliveryLoopLivePorts;
   /** Evaluates local Singleton Refinery authority before any automatic live placement. */
   evaluateRefineryAuthority?: (projectKey: string) => Promise<FactoryRefineryAuthorityDecision>;
+  worktreePool?: {
+    summary(projectKey: string): FactoryWorktreePoolSnapshot;
+    inspect(projectKey: string): Promise<FactoryWorktreePoolSnapshot>;
+    trim(projectKey: string, capacity: number, purge?: boolean): Promise<void>;
+  };
   /** Owner & forge reality oracle for stale-lease reclamation and Refinery handoff reconciliation. */
   checkLeaseReality?: (
     projectKey: string,
@@ -393,6 +399,7 @@ const POLICY_DERIVED_DELIVERY_LOOP_KEYS = [
   "enabledTrackers",
   "redMainEnabled",
   "specNeededThreshold",
+  "worktreePoolSize",
   "placement",
 ] as const;
 
@@ -457,6 +464,7 @@ function resolveDeliveryLoopConfigSources(
     redMain: redMainStored && redMainFallback === "repo",
   };
   return {
+    worktreePoolSize: stored?.worktreePoolSize !== undefined ? "profile" : policy?.worktreePoolSizeSource,
     trackers: trackersStored ? "profile" : trackersFallback,
     redMain: redMainStored ? "profile" : redMainFallback,
     ...(hasScopeOverride || hasPolicyScope ? {
@@ -1286,7 +1294,13 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
         projectKey,
         linearTeamKey: optionalText(input.linearTeamKey, 64),
         ...(typeof input.refresh === "boolean" ? { refresh: input.refresh } : {}),
+        ...(input.inspectWorktreePool === true ? { inspectWorktreePool: true } : {}),
       };
+    case "set_worktree_pool_size":
+      if (!isFactoryWorktreePoolSize(input.worktreePoolSize)) throw new Error("Factory worktree pool size must be an integer between 0 and 8.");
+      return { action, projectKey, worktreePoolSize: input.worktreePoolSize };
+    case "purge_worktree_pool":
+      return { action, projectKey };
     case "enroll":
       return {
         action: "enroll",
@@ -2196,6 +2210,8 @@ export function createFactoryDeliveryLoopRuntime(
             : {}),
         };
       })();
+    const size = stored?.worktreePoolSize ?? policy?.worktreePoolSize;
+    if (isFactoryWorktreePoolSize(size)) config.worktreePoolSize = size;
     return { config, configSources };
   }
 
@@ -2284,6 +2300,7 @@ export function createFactoryDeliveryLoopRuntime(
       ...(trackerMeta?.configSources ? { configSources: trackerMeta.configSources } : {}),
       liveExecutionAvailable,
       config,
+      ...(options.worktreePool ? { worktreePool: options.worktreePool.summary(projectKey) } : {}),
       issues: enrichedIssues,
       ...(trackerMeta?.ownership ? {
         externalThreads: trackerMeta.ownership.threads,
@@ -3459,6 +3476,13 @@ export function createFactoryDeliveryLoopRuntime(
   async function command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot> {
     const cmd = parseCommand(rawRequest);
 
+    if (cmd.action === "purge_worktree_pool") {
+      requireLease();
+      if (!options.worktreePool) throw new Error("Factory worktree pool is unavailable.");
+      await options.worktreePool.trim(cmd.projectKey, 0, true);
+      return await command({ action: "snapshot", projectKey: cmd.projectKey, inspectWorktreePool: true });
+    }
+
     if (cmd.action === "snapshot") {
       const scopeRevision = linearScopeRevisionByProject.get(cmd.projectKey);
       const {
@@ -3524,7 +3548,7 @@ export function createFactoryDeliveryLoopRuntime(
       const placementHosts = options.listPlacementHosts
         ? await options.listPlacementHosts(cmd.projectKey).catch(() => undefined)
         : undefined;
-      return buildSnapshot(
+      const snapshot = buildSnapshot(
         cmd.projectKey,
         config,
         linearConnected,
@@ -3541,6 +3565,10 @@ export function createFactoryDeliveryLoopRuntime(
           ...(placementHosts ? { placementHosts } : {}),
         },
       );
+      if (options.worktreePool && cmd.inspectWorktreePool) {
+        snapshot.worktreePool = await options.worktreePool.inspect(cmd.projectKey);
+      }
+      return snapshot;
     }
 
     if (cmd.action === "adopt_thread") {
@@ -3785,6 +3813,10 @@ export function createFactoryDeliveryLoopRuntime(
         lastSyncedIssuesByProject.delete(cmd.projectKey);
         break;
       }
+      case "set_worktree_pool_size":
+        explicitPolicyKeys.add("worktreePoolSize");
+        nextConfig = { ...current, worktreePoolSize: cmd.worktreePoolSize, updatedAt };
+        break;
       case "update_caps": {
         if (cmd.caps.stageWip !== undefined) {
           explicitStageWip = true;
@@ -4032,6 +4064,7 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     let nextSources = resolveDeliveryLoopConfigSources(storedConfig, currentPolicy);
+    let poolCleanupWarning: string | undefined;
     if (
       cmd.action !== "upsert_local_item"
       && cmd.action !== "transition_local_item"
@@ -4048,6 +4081,13 @@ export function createFactoryDeliveryLoopRuntime(
       store.saveConfig(persisted);
       invalidateChangedLinearScope(cmd.projectKey, current, nextConfig);
       nextSources = resolveDeliveryLoopConfigSources(persisted, currentPolicy);
+      if (cmd.action === "set_worktree_pool_size") {
+        try {
+          await options.worktreePool?.trim(cmd.projectKey, cmd.worktreePoolSize);
+        } catch (error) {
+          poolCleanupWarning = error instanceof Error ? error.message : String(error);
+        }
+      }
     }
     if (
       cmd.action === "enroll"
@@ -4077,7 +4117,7 @@ export function createFactoryDeliveryLoopRuntime(
     if (tick) lastTickByProject.set(cmd.projectKey, tick);
     else lastTickByProject.delete(cmd.projectKey);
 
-    return buildSnapshot(
+    const snapshot = buildSnapshot(
       cmd.projectKey,
       nextConfig,
       availableTrackers ? availableTrackers.linear : (linearConnected || nextConfig.enrolled),
@@ -4086,6 +4126,10 @@ export function createFactoryDeliveryLoopRuntime(
       projected.readyFrontIds,
       { githubConnected, availableTrackers, configSources: nextSources, ownership },
     );
+    if (poolCleanupWarning !== undefined && snapshot.worktreePool) {
+      snapshot.worktreePool = { ...snapshot.worktreePool, cleanupWarning: poolCleanupWarning };
+    }
+    return snapshot;
   }
 
   return {

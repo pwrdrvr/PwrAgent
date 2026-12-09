@@ -798,6 +798,7 @@ const runtimeMessagingLeaseCoordinatorMock = {
 };
 
 const runtimeFederationLeaseCoordinatorMock = {
+  snapshot: () => ({ leaseHeld: false }),
   shutdownSync: federationLeaseShutdownSyncMock,
   stopRecovery: vi.fn(),
 };
@@ -809,6 +810,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     stopRunningTurnsForShutdown: vi.fn(async () => undefined),
   })),
   getDesktopBackendRegistry: vi.fn(() => ({
+    setFactoryPoolPathLookup: vi.fn(),
     setForgeReadHandlers: vi.fn(),
     setForgePrToolHandler: vi.fn(),
     setForgeToolPolicyResolver: vi.fn(),
@@ -1039,7 +1041,7 @@ describe("bootstrapApp", async () => {
       "registry.setThreadTurnRecoveryOperatorActivityHook",
       "registry.setPwrAgentThreadTodoHandler",
     ];
-    expect(events.filter(isHandler)).toEqual(handlers);
+    expect(events.filter(isHandler)).toEqual([...handlers, "registry.setFactoryPoolPathLookup"]);
     // Core subscribers retain their recorded order.
     const coreSubscriber = /^(maintenance|working|renderer)\.subscribe$/;
     expect(events.filter((name) => coreSubscriber.test(name)))
@@ -1066,6 +1068,8 @@ describe("bootstrapApp", async () => {
       "registry.onCodexAppServerRestartStatusChanged",
       "registry.onThreadArchiveSweepStatusChanged",
     ]);
+    expect(events.filter((name) => name === "factoryWorktreePool.subscribe")).toHaveLength(1);
+    assertOwnerHooksBeforeWork(events, ["registry.setFactoryPoolPathLookup"], ["factoryWorktreePool.subscribe"]);
     assertOwnerHooksBeforeWork(events, [...coreHandlers, "research.subscribe", "factoryAutopilot.subscribe"], ["maintenance.start"]);
     // Both owners observe Factory Autopilot turn/queue lifecycle and mount membership before navigation and intake start.
     expect(events.filter((name) => name === "factoryAutopilot.subscribe")).toHaveLength(1);
@@ -1085,6 +1089,27 @@ describe("bootstrapApp", async () => {
     projectorSpy.mockRestore();
     progressSpy.mockRestore();
     previewSpy.mockRestore();
+  });
+
+  it("does not read Factory lease state when federation startup resolves after shutdown", async () => {
+    let finishFederation!: () => void;
+    const runningFederation = new Promise<void>((resolve) => { finishFederation = resolve; });
+    federationRuntimeRestartMock.mockReturnValueOnce(runningFederation);
+    const snapshot = vi.spyOn(runtimeFederationLeaseCoordinatorMock, "snapshot");
+    try {
+      await import("../index");
+      await flushMicrotasks();
+      expect(federationRuntimeRestartMock).toHaveBeenCalledOnce();
+      const { prepareOwnerShutdown } = await import("../owner-services");
+      prepareOwnerShutdown();
+      snapshot.mockClear();
+      finishFederation();
+      await flushMicrotasks();
+      expect(snapshot).not.toHaveBeenCalled();
+    } finally {
+      finishFederation();
+      snapshot.mockRestore();
+    }
   });
 
   it("never starts intake after shutdown wins an unfinished owner boot", async () => {

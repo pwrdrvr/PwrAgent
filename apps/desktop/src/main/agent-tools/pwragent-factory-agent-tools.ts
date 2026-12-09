@@ -74,7 +74,8 @@ const configureInputSchema = {
   required: ["projectKey", "action"],
   properties: {
     projectKey: setupProjectKey,
-    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_item_placement", "adopt_current_thread"] },
+    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_item_placement", "adopt_current_thread", "set_worktree_pool_size", "purge_worktree_pool"] },
+    worktreePoolSize: { type: "integer", minimum: 0, maximum: 8 },
     workflowId: stepId,
     openPrAuthority: { type: "string", enum: FACTORY_OPEN_PR_AUTHORITIES },
     steps: {
@@ -158,7 +159,7 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "read_factory_project_setup":
       return "Inspect the local project's default-branch Factory policy, workflows, skills, delivery loop and tracker readiness.";
     case "configure_factory_project_workflow":
-      return "Assign a profile workflow, enroll a project in dry run, or adopt in-flight issueKeys from the current thread with adopt_current_thread. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
+      return "Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
       return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
     case "read_factory_pr_evidence":
