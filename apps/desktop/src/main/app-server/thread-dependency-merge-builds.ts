@@ -55,21 +55,28 @@ export function mergeBuildPollDelay(firstCheckedAt: number, now: number): number
 
 const IMMUTABLE_GITHUB_COMPARE_PATTERN = /\/compare\/[0-9a-f]{40}(?:[0-9a-f]{24})?\.\.\.[0-9a-f]{40}(?:[0-9a-f]{24})?(?:\?|$)/i;
 const IMMUTABLE_GITLAB_MERGE_BASE_PATTERN = /\/repository\/merge_base\?refs%5B%5D=[0-9a-f]{40}(?:[0-9a-f]{24})?&refs%5B%5D=[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+const BRANCH_HEAD_PATH_PATTERN = /\/branches\/[^/?]+(?:\?|$)/;
 
 function isImmutableAncestryPath(path: string): boolean {
   return IMMUTABLE_GITHUB_COMPARE_PATTERN.test(path) || IMMUTABLE_GITLAB_MERGE_BASE_PATTERN.test(path);
 }
 
+function isBranchHeadPath(path: string): boolean {
+  return BRANCH_HEAD_PATH_PATTERN.test(path);
+}
+
 /**
  * Coalesces duplicate merge-build reads across concurrent or back-to-back
- * merged PRs watching the same `(repository, sha)` or branch head. Mutable
- * check/branch reads stay cached just under one poll interval so a single
- * watch still refreshes every tick; SHA-to-SHA ancestry checks are immutable.
- * Rejected reads are never cached.
+ * merged PRs watching the same `(repository, sha)`. Mutable commit check reads
+ * stay cached just under one poll interval so a single watch still refreshes
+ * every tick; SHA-to-SHA ancestry checks are immutable. Branch-head lookups
+ * coalesce only while in flight so a cancelled build never sees a stale branch
+ * head and stops following. Rejected reads are never cached.
  */
 export class MergeBuildReadCache {
   private readonly entries = new Map<string, { value: unknown; expiresAt: number }>();
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  private generation = 0;
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
@@ -86,34 +93,40 @@ export class MergeBuildReadCache {
 
   read(repository: ForgeRepository, path: string, get: MergeBuildGet): Promise<unknown> {
     const key = `${repository.provider}:${repository.host.toLowerCase()}/${repository.owner.toLowerCase()}/${repository.repo.toLowerCase()}:${path}`;
-    const now = this.now();
-    const cached = this.entries.get(key);
-    if (cached) {
-      if (cached.expiresAt > now) {
+    const cacheable = !isBranchHeadPath(path);
+    if (cacheable) {
+      const now = this.now();
+      const cached = this.entries.get(key);
+      if (cached) {
+        if (cached.expiresAt > now) {
+          this.entries.delete(key);
+          this.entries.set(key, cached);
+          return Promise.resolve(cached.value);
+        }
         this.entries.delete(key);
-        this.entries.set(key, cached);
-        return Promise.resolve(cached.value);
       }
-      this.entries.delete(key);
     }
     const existing = this.inFlight.get(key);
     if (existing) return existing;
+    const generation = this.generation;
     const immutable = isImmutableAncestryPath(path);
     const pending = Promise.resolve().then(() => get(repository, path)).then((value) => {
-      this.inFlight.delete(key);
-      this.entries.delete(key);
-      this.entries.set(key, {
-        value,
-        expiresAt: immutable ? Number.POSITIVE_INFINITY : this.now() + this.ttlMs,
-      });
-      while (this.entries.size > this.maxEntries) {
-        const oldest = this.entries.keys().next().value;
-        if (oldest === undefined) break;
-        this.entries.delete(oldest);
+      if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
+      if (cacheable && generation === this.generation) {
+        this.entries.delete(key);
+        this.entries.set(key, {
+          value,
+          expiresAt: immutable ? Number.POSITIVE_INFINITY : this.now() + this.ttlMs,
+        });
+        while (this.entries.size > this.maxEntries) {
+          const oldest = this.entries.keys().next().value;
+          if (oldest === undefined) break;
+          this.entries.delete(oldest);
+        }
       }
       return value;
     }, (error) => {
-      this.inFlight.delete(key);
+      if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
       throw error;
     });
     this.inFlight.set(key, pending);
@@ -121,6 +134,7 @@ export class MergeBuildReadCache {
   }
 
   clear(): void {
+    this.generation += 1;
     this.entries.clear();
     this.inFlight.clear();
   }

@@ -642,6 +642,7 @@ export class ForgeCiClient {
     if (conditionalKey) {
       const etag = response.headers.get("etag");
       if (etag) this.writeConditionalCache(conditionalKey, { etag, value: parsed });
+      else this.conditionalCache.delete(conditionalKey);
     }
     return parsed;
   }

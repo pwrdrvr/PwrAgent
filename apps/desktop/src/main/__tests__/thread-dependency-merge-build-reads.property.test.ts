@@ -119,6 +119,110 @@ describe("merge build read optimizations", () => {
     expect(attempts).toBe(2);
   });
 
+  it("never TTL-caches branch-head lookups so a cancelled build always sees a newer push on the branch", async () => {
+    const sha1 = "1".repeat(40);
+    const sha2 = "2".repeat(40);
+    const sha3 = "3".repeat(40);
+    let now = 1_000_000;
+    let mainHead = sha2;
+    let branchReads = 0;
+    const cache = new MergeBuildReadCache({ now: () => now, ttlMs: 55_000 });
+    const cachedGet = cache.wrap(async (_repo, path) => {
+      if (path === "repos/example/app/branches/main") {
+        branchReads += 1;
+        return { commit: { sha: mainHead } };
+      }
+      if (path.includes(`/commits/${sha1}/check-runs`)) {
+        return { total_count: 1, check_runs: [{ name: "ci", status: "completed", conclusion: "cancelled" }] };
+      }
+      if (path.includes(`/commits/${sha2}/check-runs`)) {
+        return {
+          total_count: 1,
+          check_runs: [mainHead === sha3
+            ? { name: "ci", status: "completed", conclusion: "cancelled" }
+            : { name: "ci", status: "in_progress", conclusion: null }],
+        };
+      }
+      if (path.includes(`/commits/${sha3}/check-runs`)) {
+        return { total_count: 1, check_runs: [{ name: "ci", status: "in_progress", conclusion: null }] };
+      }
+      if (path.includes("/status?")) return { statuses: [] };
+      if (path.includes("/compare/")) return { status: "ahead" };
+      throw new Error(`unexpected ${path}`);
+    });
+
+    // t = 0: Watch B reads sha2 while running (cached until t = 55s).
+    const watchBInitial = await readMergeBuild(cachedGet, { repository: GITHUB, mergeCommitSha: sha2, baseBranch: "main", mergedAt: now - MERGE_BUILD_SETTLE_MS }, now);
+    expect(watchBInitial.status).toBe("running");
+
+    // t = 35s: Watch A follows sha1 -> sha2 via branches/main (would have been TTL-cached until t = 90s pre-fix).
+    now += 35_000;
+    const watchA = await readMergeBuild(cachedGet, { repository: GITHUB, mergeCommitSha: sha1, baseBranch: "main", mergedAt: now - MERGE_BUILD_SETTLE_MS }, now);
+    expect(watchA.followedSha).toBe(sha2);
+
+    // t = 60s: sha2's check-runs cache has expired, sha3 has landed on main and cancelled sha2,
+    // while t = 35s + 55s = 90s would still be inside a branch-head TTL window.
+    now += 25_000;
+    mainHead = sha3;
+    const watchB = await readMergeBuild(cachedGet, { repository: GITHUB, mergeCommitSha: sha2, baseBranch: "main", mergedAt: now - MERGE_BUILD_SETTLE_MS }, now);
+    expect(watchB.followedSha).toBe(sha3);
+    expect(watchB.status).toBe("running");
+    expect(branchReads).toBe(2);
+
+    // Concurrent in-flight branch reads still coalesce into one provider call.
+    const gate = Promise.withResolvers<unknown>();
+    let inflightCalls = 0;
+    const inflightCache = new MergeBuildReadCache({ now: () => now });
+    const inflightGet = inflightCache.wrap(async () => {
+      inflightCalls += 1;
+      return await gate.promise;
+    });
+    const concurrent = [
+      inflightGet(GITHUB, "repos/example/app/branches/main"),
+      inflightGet(GITHUB, "repos/example/app/branches/main"),
+    ];
+    gate.resolve({ commit: { sha: sha3 } });
+    await Promise.all(concurrent);
+    expect(inflightCalls).toBe(1);
+  });
+
+  it("prevents in-flight reads from repopulating MergeBuildReadCache or clobbering newer requests after clear()", async () => {
+    const cache = new MergeBuildReadCache({ now: () => 1_000 });
+    const path = `repos/example/app/commits/${MERGE_SHA}/check-runs?filter=latest&per_page=100&page=1`;
+    const first = Promise.withResolvers<unknown>();
+    const second = Promise.withResolvers<unknown>();
+    let calls = 0;
+    const cachedGet = cache.wrap(async () => {
+      calls += 1;
+      return calls === 1 ? await first.promise : await second.promise;
+    });
+
+    const stale = cachedGet(GITHUB, path);
+    cache.clear();
+    const fresh = cachedGet(GITHUB, path);
+    // A second caller after clear() joins `fresh`, not a duplicate third call.
+    const joined = cachedGet(GITHUB, path);
+    await setImmediate();
+    expect(calls).toBe(2);
+
+    first.resolve({ stale: true });
+    await expect(stale).resolves.toEqual({ stale: true });
+
+    // Settling the pre-clear read must not have cached stale data or evicted `fresh` from inFlight.
+    const joinedAfterStale = cachedGet(GITHUB, path);
+    await setImmediate();
+    expect(calls).toBe(2);
+
+    second.resolve({ fresh: true });
+    await expect(Promise.all([fresh, joined, joinedAfterStale])).resolves.toEqual([
+      { fresh: true },
+      { fresh: true },
+      { fresh: true },
+    ]);
+    await expect(cachedGet(GITHUB, path)).resolves.toEqual({ fresh: true });
+    expect(calls).toBe(2);
+  });
+
   it("uses the 60s/2m merge-build cadence when configured on the poller", async () => {
     let now = 0;
     const timers: { fn: () => void; at: number }[] = [];

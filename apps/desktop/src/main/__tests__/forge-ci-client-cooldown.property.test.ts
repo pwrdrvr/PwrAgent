@@ -360,4 +360,43 @@ describe("Forge CI client cooldown (model)", () => {
       },
     ));
   });
+
+  it("evicts a stale conditional ETag cache entry when a 200 response omits ETag", async () => {
+    const sentIfNoneMatch: (string | null)[] = [];
+    let call = 0;
+    const fetcher = vi.fn<typeof fetch>(async (_input, init) => {
+      sentIfNoneMatch.push(new Headers(init?.headers).get("if-none-match"));
+      call += 1;
+      if (call === 1) {
+        return new Response(JSON.stringify({ gen: 1 }), {
+          status: 200,
+          headers: { "content-type": "application/json", etag: 'W/"gen-1"' },
+        });
+      }
+      if (call === 2) {
+        // Newer 200 response without an ETag must clear the cached validator.
+        return new Response(JSON.stringify({ gen: 2 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ gen: 3 }), {
+        status: 200,
+        headers: { "content-type": "application/json", etag: 'W/"gen-3"' },
+      });
+    });
+    const client = new ForgeCiClient({
+      fetch: fetcher,
+      githubToken: async () => "fixture-token",
+      gitlab: { readApi: vi.fn() },
+      enabled: () => true,
+      takeToken: () => true,
+      logger: { warn: vi.fn() },
+    });
+    const path = "repos/example/project/commits/abc/check-runs?filter=latest";
+    await expect(client.requestGithub(REPO, { path, conditional: true })).resolves.toEqual({ gen: 1 });
+    await expect(client.requestGithub(REPO, { path, conditional: true })).resolves.toEqual({ gen: 2 });
+    await expect(client.requestGithub(REPO, { path, conditional: true })).resolves.toEqual({ gen: 3 });
+    expect(sentIfNoneMatch).toEqual([null, 'W/"gen-1"', null]);
+  });
 });
