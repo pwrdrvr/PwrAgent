@@ -49,6 +49,8 @@ function mountIndex(projectRows: Row[], { gap = 8, height = 145, scrollTop = 0 }
   let target = createRef<HTMLDivElement>();
   let regionVersion = 0;
   let selectedKey: string | undefined;
+  // The last name clicked in the index, until the selection changes.
+  let jumpedKey: string | undefined;
   let projects = entriesOf(projectRows);
   const onJump = vi.fn();
   const onWidthChange = vi.fn();
@@ -210,9 +212,12 @@ function mountIndex(projectRows: Row[], { gap = 8, height = 145, scrollTop = 0 }
     const nav = view.container.querySelector("nav")!;
     expect(Array.from(nav.querySelectorAll<HTMLElement>(".is-current, .is-in-view"), (item) =>
       item.dataset["projectKey"]).sort()).toEqual([...expected].sort());
-    // The accent marks one project: the selected one while it is on screen,
-    // else the one at the top of the list.
-    const located = expected.find((key) => key === selectedKey) ?? expected[0];
+    // The accent marks one project: the one last clicked in the index while
+    // it is on screen, else the selected one while it is on screen, else the
+    // one at the top of the list.
+    const located = expected.find((key) => key === jumpedKey)
+      ?? expected.find((key) => key === selectedKey)
+      ?? expected[0];
     expect(nav.querySelector("[aria-current=location]")?.getAttribute("data-project-key")).toBe(located);
     expect(Array.from(nav.querySelectorAll<HTMLElement>(".is-current"), (item) =>
       item.dataset["projectKey"])).toEqual(located === undefined ? [] : [located]);
@@ -253,6 +258,7 @@ function mountIndex(projectRows: Row[], { gap = 8, height = 145, scrollTop = 0 }
       view.rerender(tree());
     },
     replaceProjects(next: Row[], selected?: string) {
+      if (selected !== selectedKey) jumpedKey = undefined;
       selectedKey = selected;
       projects = entriesOf(next, selected);
       rows = next;
@@ -260,9 +266,16 @@ function mountIndex(projectRows: Row[], { gap = 8, height = 145, scrollTop = 0 }
       view.rerender(tree());
     },
     select(next: string | undefined) {
+      if (next !== selectedKey) jumpedKey = undefined;
       selectedKey = next;
       projects = entriesOf(rows, next);
       view.rerender(tree());
+    },
+    jump(key: string) {
+      jumpedKey = key;
+      act(() => {
+        view.container.querySelector<HTMLElement>(`nav button[data-project-key="${key}"]`)!.click();
+      });
     },
     tabStops: () => Array.from(
       view.container.querySelectorAll<HTMLElement>('nav button[data-project-key][tabindex="0"]'),
@@ -528,6 +541,45 @@ describe("Project Index scroll work", () => {
       fixture.paint();
       expect(fixture.matchOracle()).toEqual(["pwrsnap", "dormer"]);
       expect(current()).toEqual(["pwrsnap"]);
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  // The other side of the same report: with a riser thread open and riser on
+  // screen, clicking dormer in the index must mark dormer, the project the
+  // operator just asked for, not keep marking riser.
+  it("gives the accent to the project clicked in the index until the selection changes", () => {
+    const rows: Row[] = [
+      { key: "pwrsnap", height: 100 },
+      { key: "dormer", height: 300 },
+      { key: "riser", height: 400 },
+      { key: "agent-swarm", height: 100 },
+    ];
+    const fixture = mountIndex(rows, { gap: 0, height: 200 });
+    const current = () => Array.from(
+      document.querySelectorAll<HTMLElement>("nav .is-current"),
+      (item) => item.dataset["projectKey"],
+    );
+    try {
+      fixture.select("riser");
+      fixture.scroll(300);
+      fixture.paint();
+      expect(fixture.matchOracle()).toEqual(["dormer", "riser"]);
+      expect(current()).toEqual(["riser"]);
+
+      // The fixture's jump does not scroll, so both stay on screen.
+      fixture.jump("dormer");
+      fixture.paint();
+      expect(fixture.matchOracle()).toEqual(["dormer", "riser"]);
+      expect(current()).toEqual(["dormer"]);
+
+      // Opening a thread is the newer choice again.
+      fixture.select("agent-swarm");
+      fixture.select("riser");
+      fixture.paint();
+      expect(fixture.matchOracle()).toEqual(["dormer", "riser"]);
+      expect(current()).toEqual(["riser"]);
     } finally {
       fixture.dispose();
     }

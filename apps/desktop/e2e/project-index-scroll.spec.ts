@@ -47,8 +47,10 @@ async function writeReplay(root: string): Promise<string> {
 async function expectIndexMatchesViewport(
   page: Page,
   reactionChange?: { present: boolean; previousHeight: number },
+  /** The project last clicked in the index, while the selection is unchanged. */
+  jumpedKey?: string,
 ): Promise<void> {
-  await expect.poll(() => page.evaluate((expectedReaction) => {
+  await expect.poll(() => page.evaluate(({ expectedReaction, jumpedKey }) => {
     const list = document.querySelector<HTMLElement>(".sidebar__scroll-region > .directory-list")!;
     const nav = document.querySelector<HTMLElement>("nav.project-index")!;
     if (expectedReaction !== undefined) {
@@ -72,14 +74,17 @@ async function expectIndexMatchesViewport(
       return end > top + reserve + 1 && start < bottom;
     });
     const expected = onScreen.map((section) => section.getAttribute("data-directory-key")!);
-    // The accent marks where the operator is: the selected thread's project
-    // while its section is on screen, else the project at the top. The
-    // selection is read from the list's own rows, not from the index. A
-    // project's header is a `.thread-row` too, and can carry `is-selected`,
-    // so it is excluded by name, as DirectoriesList's reveal does.
-    const located = onScreen.find((section) =>
-      section.querySelector(".thread-row.is-selected:not(.directory-row__summary)"))
-      ?.getAttribute("data-directory-key") ?? expected[0];
+    // The accent marks the project the operator last chose while it is on
+    // screen: a name clicked in the index, then the selected thread's
+    // project; else the project at the top. The selection is read from the
+    // list's own rows, not from the index. A project's header is a
+    // `.thread-row` too, and can carry `is-selected`, so it is excluded by
+    // name, as DirectoriesList's reveal does.
+    const located = (jumpedKey !== undefined && expected.includes(jumpedKey) ? jumpedKey : undefined)
+      ?? onScreen.find((section) =>
+        section.querySelector(".thread-row.is-selected:not(.directory-row__summary)"))
+        ?.getAttribute("data-directory-key")
+      ?? expected[0];
     const current = nav.querySelector("[aria-current=location]")?.getAttribute("data-project-key");
     const visible = Array.from(nav.querySelectorAll(".is-current, .is-in-view"), (item) =>
       item.getAttribute("data-project-key")!).sort();
@@ -87,7 +92,7 @@ async function expectIndexMatchesViewport(
       return "matched";
     }
     return { expected, located, current, visible, reserve };
-  }, reactionChange)).toBe("matched");
+  }, { expectedReaction: reactionChange, jumpedKey })).toBe("matched");
 }
 
 test("Project Index tracks live directory geometry during navigation and scroll", async () => {
@@ -144,14 +149,16 @@ test("Project Index tracks live directory geometry during navigation and scroll"
       await page.keyboard.press("Enter");
       await expect(last).toHaveAttribute("aria-current", "location");
       await expect(last).toBeFocused();
-      await expectIndexMatchesViewport(page);
+      const jumpedKey = (await last.getAttribute("data-project-key"))!;
+      await expectIndexMatchesViewport(page, undefined, jumpedKey);
 
       await browser.getByRole("tab", { name: "Updated", exact: true }).click();
       await expect(projects).toHaveCount(0);
       await expect(index.locator("[aria-current=location]")).toHaveCount(0);
       await directories.click();
       await expect(projects).toHaveCount(1);
-      await expectIndexMatchesViewport(page);
+      // The index stays mounted across lenses, so the click still counts.
+      await expectIndexMatchesViewport(page, undefined, jumpedKey);
     } finally {
       await app.close();
     }
