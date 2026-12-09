@@ -1686,6 +1686,40 @@ describe("CompactComposer Linear pastes", () => {
     ).toBeTruthy();
   });
 
+  it("keeps a `#` popover closed after Escape reaches it through the window", async () => {
+    // With focus outside the editor, Escape arrives through the
+    // window-level listener rather than the editor's key handler. It must
+    // dismiss the `#` itself, not just the current query.
+    renderComposer({
+      mentionSources: {
+        threads: [{
+          id: "factory-pilot",
+          source: "codex" as const,
+          title: "Factory pilot live walkthrough",
+          titleSource: "explicit" as const,
+          updatedAt: 100,
+          linkedDirectories: [],
+        }],
+      },
+    });
+
+    const input = screen.getByRole("textbox", { name: "Message Thread t1" });
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.change(input, { target: { value: "Fix #Factory" } });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(listbox()).toBeNull());
+
+    fireEvent.change(input, { target: { value: "Fix #Factory p" } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(listbox()).toBeNull();
+  });
+
   it("preserves highlighted # option across async reorder and toggles sticky PRs/MRs vs Threads order", () => {
     const pr12345 = {
       provider: "github.com" as const,

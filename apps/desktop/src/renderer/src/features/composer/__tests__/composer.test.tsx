@@ -6780,6 +6780,62 @@ describe("Composer", () => {
     ).toBeInTheDocument();
   });
 
+  it("drops an Escaped `#` dismissal when the composer switches threads", async () => {
+    const threadOne: NavigationThreadSummary = {
+      id: "thread-one",
+      title: "First thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const threadTwo: NavigationThreadSummary = {
+      id: "thread-two",
+      title: "Second thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const composer = (thread: NavigationThreadSummary) => (
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={thread}
+        threads={[threadOne, threadTwo, targetThread]}
+      />
+    );
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+    const { rerender } = render(composer(threadOne));
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), {
+      target: { value: "Fix #Factory" },
+    });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Reply" }), { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+
+    rerender(composer(threadTwo));
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), {
+      target: { value: "Fix #Factory" },
+    });
+    expect(
+      within(
+        await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+      ).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
+    ).toBeInTheDocument();
+  });
+
   it("keeps a long multi-word `#` query armed while it still matches", async () => {
     // The threshold must not punish a legitimate long title — the query
     // spans spaces precisely because thread titles do.
