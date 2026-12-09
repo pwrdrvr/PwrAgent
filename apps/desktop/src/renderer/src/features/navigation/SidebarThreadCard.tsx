@@ -46,7 +46,7 @@ import {
   sidebarPrCardBridge,
 } from "../../lib/hover-card-bridge";
 import type { ResolvedThreadLink } from "../../lib/thread-links";
-import { useViewportTooltip, type TooltipKeep } from "../../lib/useViewportTooltip";
+import { readHeldTriggerRect, useViewportTooltip, type TooltipKeep } from "../../lib/useViewportTooltip";
 import { ThreadInfoCard, type ThreadInfo } from "../thread-detail/ThreadInfoCard";
 import {
   readThreadInfoCost,
@@ -206,26 +206,28 @@ export const SidebarThreadCardHost = forwardRef<
   // A move to another row while the card is up waits here, not in the
   // tooltip's delay, which would re-anchor the visible card at once.
   const swapTimerRef = useRef<number | undefined>(undefined);
-  // The listeners a wait on that timer arms while no card is up: Escape, a
+  // The listeners a wait on that timer arms. With no card up: Escape, a
   // scroll under the row, or the window losing focus or size ends it, as
-  // they end the tooltip's own delay.
-  const approachListenersRef = useRef<(() => void) | undefined>(undefined);
+  // they end the tooltip's own delay. With a card up for another row: a
+  // scroll that leaves the pointer resting on this row swaps at once, since
+  // the card is letting go of the row it showed.
+  const waitListenersRef = useRef<(() => void) | undefined>(undefined);
   const cancelSwap = (): void => {
     window.clearTimeout(swapTimerRef.current);
     swapTimerRef.current = undefined;
-    approachListenersRef.current?.();
+    waitListenersRef.current?.();
   };
   useEffect(() => {
     if (visible) return;
     window.clearTimeout(swapTimerRef.current);
     swapTimerRef.current = undefined;
-    approachListenersRef.current?.();
+    waitListenersRef.current?.();
     // A card opened again (by keyboard, say) marks nothing until pointed at.
     setPointed((current) => current.fact === undefined ? current : { arrivals: current.arrivals });
   }, [visible]);
   useEffect(() => () => {
     window.clearTimeout(swapTimerRef.current);
-    approachListenersRef.current?.();
+    waitListenersRef.current?.();
   }, []);
   const crossingRowRef = useRef<HTMLElement | null>(null);
   bridgeCardRef.current.holds = (trigger) =>
@@ -305,8 +307,27 @@ export const SidebarThreadCardHost = forwardRef<
       }
       if (visibleRef.current) {
         // Up for another row: it stays there until the pointer rests here.
+        const onScroll = (event: Event): void => {
+          const scrolled = event.target;
+          if (!(scrolled === window || scrolled === document || (scrolled instanceof Node && scrolled.contains(target)))) {
+            return;
+          }
+          if (!readHeldTriggerRect(target)) return;
+          cancelSwap();
+          const next = target.isConnected ? content(threadKey, target) : null;
+          if (!next) return;
+          aboutRow();
+          show(target, next);
+          sidebarPrCardBridge.keep(card);
+        };
+        window.addEventListener("scroll", onScroll, true);
+        waitListenersRef.current = () => {
+          waitListenersRef.current = undefined;
+          window.removeEventListener("scroll", onScroll, true);
+        };
         swapTimerRef.current = window.setTimeout(() => {
           swapTimerRef.current = undefined;
+          waitListenersRef.current?.();
           const next = target.isConnected ? content(threadKey, target) : null;
           // Render state lags a card that took over this frame; the bridge does not.
           if (!next || !visibleRef.current || !sidebarPrCardBridge.isShowing(card)) return;
@@ -342,8 +363,8 @@ export const SidebarThreadCardHost = forwardRef<
         window.addEventListener("scroll", onScroll, true);
         window.addEventListener("blur", stop);
         window.addEventListener("resize", stop);
-        approachListenersRef.current = () => {
-          approachListenersRef.current = undefined;
+        waitListenersRef.current = () => {
+          waitListenersRef.current = undefined;
           window.removeEventListener("keydown", onKeyDown, true);
           window.removeEventListener("scroll", onScroll, true);
           window.removeEventListener("blur", stop);
@@ -356,7 +377,7 @@ export const SidebarThreadCardHost = forwardRef<
               approach(POINTER_AIM_SETTLE_MS);
               return;
             }
-            approachListenersRef.current?.();
+            waitListenersRef.current?.();
             pendingRef.current = false;
             const next = target.isConnected ? content(threadKey, target) : null;
             if (!next) return;

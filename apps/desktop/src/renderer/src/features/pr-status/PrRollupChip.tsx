@@ -315,11 +315,42 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   });
   const { reset: resetRowCard, forgetCrossedRow, hide: hideRowCard, getElement: getCardElement } = rowCard;
 
+  // While the hover delay runs, what ends a tooltip's delay ends it too:
+  // Escape, a scroll that moves the chip out from under the pointer, or the
+  // window losing focus or size.
+  const hoverDelayListenersRef = useRef<(() => void) | undefined>(undefined);
   const clearHoverTimer = (): void => {
     if (hoverTimerRef.current !== null) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
     }
+    hoverDelayListenersRef.current?.();
+  };
+  const listenDuringHoverDelay = (): void => {
+    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key === "Escape") clearHoverTimer();
+    };
+    const onScroll = (event: Event): void => {
+      const scrolled = event.target;
+      const trigger = triggerRef.current;
+      if (
+        (scrolled === window || scrolled === document || (scrolled instanceof Node && scrolled.contains(trigger)))
+        && !(trigger && readHeldTriggerRect(trigger))
+      ) {
+        clearHoverTimer();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("blur", clearHoverTimer);
+    window.addEventListener("resize", clearHoverTimer);
+    hoverDelayListenersRef.current = () => {
+      hoverDelayListenersRef.current = undefined;
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("blur", clearHoverTimer);
+      window.removeEventListener("resize", clearHoverTimer);
+    };
   };
   const close = useCallback((): void => {
     resetRowCard();
@@ -378,7 +409,12 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
 
   useDismissableLayer({
     open,
-    onDismiss: close,
+    // The list claims Escape, so a sidebar card still waiting out its hover
+    // delay never hears it: dismissing the list drops that card too.
+    onDismiss: () => {
+      sidebarPrCardBridge.dismissPending();
+      close();
+    },
     surfaceRef: popoverRef,
     triggerRef,
     getPortaledSurface: getCardElement,
@@ -798,6 +834,9 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
         onMouseEnter={(event) => {
           cancelHoverDismiss();
           if (open) {
+            // On its chip the list follows the chip: the grace for a pointer
+            // that slipped out of the list is over.
+            clearListLeaveGrace();
             // Back on the chip of a list a scroll moved it away from while
             // held: the list is about this chip again, so it rejoins it.
             if (anchorLostWhileHeldRef.current) {
@@ -816,8 +855,10 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             event.currentTarget,
             TOOLTIP_HOVER_DELAY_MS,
           );
+          listenDuringHoverDelay();
           hoverTimerRef.current = window.setTimeout(() => {
             hoverTimerRef.current = null;
+            hoverDelayListenersRef.current?.();
             if (sidebarPrCardBridge.hasPinnedCard()) return;
             // Close the thread's card in this update, not after the list's first paint.
             showOnBridge("hover");

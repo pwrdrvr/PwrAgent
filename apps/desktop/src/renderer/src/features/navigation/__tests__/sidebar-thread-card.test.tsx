@@ -1835,7 +1835,16 @@ describe("sidebar hover cards with a PR list, modeled", () => {
     | { kind: "more" }
     | { kind: "list" }
     | { kind: "listRow" };
-  type Step = { kind: "go"; to: Spot } | { kind: "click" } | { kind: "wait"; ms: number } | { kind: "settle" };
+  type Step =
+    | { kind: "go"; to: Spot }
+    | { kind: "click" }
+    | { kind: "wait"; ms: number }
+    | { kind: "settle" }
+    // Dismissals and layout under the pointer: Escape, a press outside the
+    // sidebar, and a scroll of the sidebar.
+    | { kind: "escape" }
+    | { kind: "press" }
+    | { kind: "scroll" };
 
   const LIST_PRS = [100, 101, 102];
   const CHIP_PR = 200;
@@ -1857,8 +1866,13 @@ describe("sidebar hover cards with a PR list, modeled", () => {
     },
     { weight: 1, arbitrary: fc.constant({ kind: "click" as const }) },
     { weight: 1, arbitrary: fc.constant({ kind: "settle" as const }) },
+    { weight: 1, arbitrary: fc.constantFrom("escape" as const, "press" as const, "scroll" as const).map((kind) => ({ kind })) },
   );
   const steps = fc.array(step, { minLength: 1, maxLength: 16, size: "max" });
+
+  /** Every sidebar spot the model rests on lies under this point; outside is clear of them all. */
+  const OVER = { clientX: 100, clientY: 140 };
+  const CLEAR = { clientX: 900, clientY: 800 };
 
   /** A frame at a time, each in its own `act`, as a browser runs timers. */
   function advance(ms: number): void {
@@ -1902,10 +1916,39 @@ describe("sidebar hover cards with a PR list, modeled", () => {
         thread("b", { updatedAt: 9, prs: [pr(CHIP_PR)] }),
       ],
     });
+    // Staleness of a pointer's path is read from `performance.now()`; jsdom
+    // stamps events with the fake clock.
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
     try {
       expect(moreChip()).not.toBeNull();
       let at: Element = document.body;
       let spotNow: Spot = { kind: "outside" };
+      // The model's clock, for the hover grace a held list gets on leaving.
+      let clock = 0;
+      const tick = (ms: number): void => {
+        advance(ms);
+        clock += ms;
+      };
+      // After Escape or a press, nothing shows until the pointer moves on.
+      let quiet = false;
+      // A scroll moved the chip while the pointer held the list: leaving the
+      // list (and its grace) closes it, pinned or not; back on the chip, it
+      // rejoins the chip.
+      let anchorLost = false;
+      let leftListAt: number | undefined;
+      // Where a pinned list closed under the pointer, the card a refused hover
+      // asked for may or may not show: no hover retries a refused card.
+      let relaxed = false;
+      const inListSpot = (where: Spot): boolean => where.kind === "list" || where.kind === "listRow";
+      // A held list whose chip moved closes once its leave grace ends.
+      const resolveLostAnchor = (): void => {
+        if (!anchorLost || inListSpot(spotNow) || spotNow.kind === "more") return;
+        if (leftListAt === undefined || clock - leftListAt < HOVER_TRANSITION_GRACE_MS) return;
+        anchorLost = false;
+        pinned = false;
+        rowPr = undefined;
+        relaxed = true;
+      };
       // A click pins the list, a second closes it: closed there, it stays
       // closed until the pointer comes back to the chip.
       let pinned = false;
@@ -1923,6 +1966,7 @@ describe("sidebar hover cards with a PR list, modeled", () => {
         return list()?.querySelector(".pr-rollup-popover__chip .pr-chip__label") ?? null;
       };
       const expected = (): string[] => {
+        if (quiet) return [];
         const inList = spotNow.kind === "listRow" || spotNow.kind === "list";
         const rowCard = inList && rowPr ? [`row ${rowPr}`] : [];
         if (pinned) {
@@ -1938,28 +1982,62 @@ describe("sidebar hover cards with a PR list, modeled", () => {
         }
       };
       const check = (label: string): void => {
-        advance(SETTLE_MS);
-        expect({ label, layers: layers() }).toEqual({ label, layers: expected().sort() });
+        tick(SETTLE_MS);
+        resolveLostAnchor();
+        const want = expected().sort();
+        const now = layers();
+        if (relaxed && now.length === 0) return;
+        expect({ label, layers: now }).toEqual({ label, layers: want });
       };
       plan.forEach((next, index) => {
+        resolveLostAnchor();
         if (next.kind === "wait") {
-          advance(next.ms);
+          tick(next.ms);
         } else if (next.kind === "settle") {
           check(`settle at step ${index}`);
         } else if (next.kind === "click") {
           // Only the `+N PRs` chip is clicked: a click elsewhere opens a thread or a PR.
-          if (spotNow.kind !== "more") return;
+          if (spotNow.kind !== "more" || quiet) return;
           fireEvent.click(moreChip());
           pinned = !pinned;
           dismissed = !pinned;
+        } else if (next.kind === "escape" || next.kind === "press") {
+          // A press lands only outside: anywhere else it opens a thread or a PR.
+          if (next.kind === "press" && spotNow.kind !== "outside") return;
+          if (next.kind === "escape") fireEvent.keyDown(document, { key: "Escape" });
+          else fireEvent.pointerDown(document.body, CLEAR);
+          quiet = true;
+          pinned = false;
+          anchorLost = false;
+          rowPr = undefined;
+          relaxed = false;
+        } else if (next.kind === "scroll") {
+          const listUp = list() !== null;
+          fireEvent.scroll(document.querySelector(".sidebar")!);
+          if (listUp && (inListSpot(spotNow)
+            || (leftListAt !== undefined && clock - leftListAt < HOVER_TRANSITION_GRACE_MS && spotNow.kind !== "more"))) {
+            // Held (the pointer is in it, or left it within the grace): it stays.
+            anchorLost = true;
+          } else if (listUp && pinned && spotNow.kind !== "more") {
+            // Nothing holds it and the pointer is not on its chip: it closes.
+            pinned = false;
+            rowPr = undefined;
+            relaxed = true;
+          }
+          // Otherwise the cards follow the triggers the pointer rests on.
         } else {
           const to = elementFor(next.to);
           // Replay guard: the list and its rows exist only while it is up.
           if (!to || to === at) return;
+          if (inListSpot(spotNow) && !inListSpot(next.to)) leftListAt = clock;
           move(at, to);
+          fireEvent.mouseMove(to, next.to.kind === "outside" ? CLEAR : OVER);
           at = to;
           spotNow = next.to;
           dismissed = false;
+          quiet = false;
+          relaxed = false;
+          if (next.to.kind === "more") anchorLost = false;
           if (next.to.kind === "listRow") rowPr = /#(\d+)/.exec(to.textContent ?? "")?.[1];
           else if (next.to.kind !== "list") rowPr = undefined;
         }
@@ -1992,6 +2070,70 @@ describe("sidebar hover cards with a PR list, modeled", () => {
       { kind: "settle" },
       { kind: "go", to: { kind: "more" } },
       { kind: "click" },
+    ]);
+  });
+
+  // Found by the model: the list's hover delay ignored Escape (and a
+  // scroll, blur or resize), which end a PR chip's delay, so Escape on the
+  // chip still opened the list a moment later.
+  it("opens no list after Escape during the chip's hover delay", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "escape" },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model on the first fix for the case above: a scroll during
+  // the delay ended it even with the pointer still on the chip, where a
+  // tooltip's delay follows its trigger.
+  it("opens the list after a scroll that leaves the chip under the pointer", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "scroll" },
+    ]);
+  });
+
+  // Found by the model: from the list back onto its chip, a scroll within
+  // the list's leave grace counted the list as held, so it closed when the
+  // grace ended, under a pointer resting on its chip.
+  it("keeps a pinned list whose chip the pointer came back to through a scroll", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "scroll" },
+      { kind: "wait", ms: 300 },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model: with the list pinned, a PR chip's card waited out
+  // its delay; Escape closed the list, which claims the key, so the waiting
+  // card never heard it and opened under a pointer just dismissed.
+  it("opens no PR card waiting under a pinned list after Escape closes the list", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+      { kind: "go", to: { kind: "chip" } },
+      { kind: "escape" },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model: with row b's card up and the pointer resting on row
+  // a (its swap waiting out the rest), a scroll closed the card for row b,
+  // which no longer held the pointer, and cancelled the swap with it: no
+  // card at all for the row under the pointer.
+  it("swaps to the row under the pointer when a scroll ends the other row's card", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "row", id: "b" } },
+      { kind: "wait", ms: 160 },
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "scroll" },
     ]);
   });
 

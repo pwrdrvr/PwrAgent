@@ -136,6 +136,17 @@ export class HoverCardBridge {
   }
 
   /**
+   * A layer over the sidebar was dismissed (Escape, which that layer claims,
+   * so a waiting card never hears it). The card waiting out its delay was
+   * asked for under that layer: it does not open now that the layer is gone.
+   */
+  dismissPending(): void {
+    const delayed = this.delayed;
+    this.delayed = undefined;
+    if (delayed && delayed !== this.visible) delayed.hide();
+  }
+
+  /**
    * Whether `card` is the visible card now. Unlike a component's own render
    * state, this changes at once when another card takes over.
    */
