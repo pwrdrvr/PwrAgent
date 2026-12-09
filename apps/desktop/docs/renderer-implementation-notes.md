@@ -73,11 +73,11 @@ says when to read this document. Relative links were updated for this location.
     (a stack tag, a ✕, another thread row) waits its full hover delay, so a
     pass never swaps. The thread card asks again when that delay ends
     (`HoverCardBridge.headsForOther`), so a slow crossing of its own row to a
-    card beside the sidebar does not swap either. Otherwise it swaps after `HOVER_CARD_SWAP_REST_MS` of
-    rest, so a sweep down the chips stays quick without letting a slide
-    across one steal the card. A card shared by many triggers (every thread
-    row, every project header) passes `showsFor`, so another of its triggers
-    is a swap too. While the pointer is on any of its triggers the card
+    card beside the sidebar does not swap either. Otherwise it swaps after
+    `HOVER_CARD_SWAP_REST_MS` of rest, so a sweep down the chips stays quick
+    without letting a slide across one steal the card. A card shared by
+    many triggers (every thread row, every project header) passes
+    `showsFor`, so another of its triggers is a swap too. While the pointer is on any of its triggers the card
     stays put; it moves only once the pointer rests on one. The host waits on
     its own timer, because the tooltip's delay re-anchors a visible card at
     once. A trigger with its own tooltip, as each lens tab has

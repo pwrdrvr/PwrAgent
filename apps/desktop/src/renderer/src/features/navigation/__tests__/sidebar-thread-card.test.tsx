@@ -2059,6 +2059,38 @@ describe("sidebar hover cards with a PR list, modeled", () => {
     });
   });
 
+  // Found in review: the wait for a pointer still heading for the list ran
+  // on the host's own timer, so Escape or a scroll that ended the list did
+  // not end it, and the row's card opened under a pointer just dismissed.
+  it.each(["Escape", "scroll"] as const)("ends the wait for a crossing pointer on %s", (how) => {
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const layout = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("pr-rollup-popover")) return new DOMRect(450, 120, 340, 200);
+      return layout.call(this);
+    });
+    const cross = (from: Element, to: Element, x: number, y: number): void => {
+      fireEvent.mouseOut(from, { relatedTarget: to, clientX: x, clientY: y });
+      fireEvent.mouseOver(to, { relatedTarget: from, clientX: x, clientY: y });
+      fireEvent.mouseMove(to, { clientX: x, clientY: y });
+    };
+    renderSidebar({ threads: [thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) })] });
+    cross(document.querySelector(".sidebar")!, moreChip(), 280, 140);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    for (const x of [282, 284]) fireEvent.mouseMove(moreChip(), { clientX: x, clientY: 140 });
+    cross(moreChip(), rowTitle("a"), 286, 140);
+    // Past the row card's own delay, still heading for the list.
+    for (let x = 288; x < 380; x += 2) {
+      fireEvent.mouseMove(rowTitle("a"), { clientX: x, clientY: 140 });
+      act(() => vi.advanceTimersByTime(16));
+    }
+    expect(list()).not.toBeNull();
+    if (how === "Escape") fireEvent.keyDown(document, { key: "Escape" });
+    else fireEvent.scroll(document.querySelector(".sidebar")!);
+    advance(SETTLE_MS);
+    expect({ list: Boolean(list()), threadCard: Boolean(card()) }).toEqual({ list: false, threadCard: false });
+  });
+
   it("shows the card for wherever the pointer rests", () => {
     fc.assert(fc.property(steps, (plan) => replay(plan)), {
       // A mounted sidebar keeps five generated runs (see

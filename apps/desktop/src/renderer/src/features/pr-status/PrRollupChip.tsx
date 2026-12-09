@@ -797,7 +797,15 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
         }}
         onMouseEnter={(event) => {
           cancelHoverDismiss();
-          if (open) return;
+          if (open) {
+            // Back on the chip of a list a scroll moved it away from while
+            // held: the list is about this chip again, so it rejoins it.
+            if (anchorLostWhileHeldRef.current) {
+              anchorLostWhileHeldRef.current = false;
+              setAnchorMoves((moves) => moves + 1);
+            }
+            return;
+          }
           clearHoverTimer();
           // The bridge decides how long the list waits while another sidebar
           // card is up: the row's own card holds its chips, so the list takes

@@ -704,6 +704,27 @@ describe("PrRollupChip", () => {
       },
     );
 
+    // Found in review: back on the chip of a list a scroll left behind, the
+    // list stayed where the chip had been, and still closed on letting go.
+    it("rejoins its chip when the pointer comes back to it", () => {
+      vi.useFakeTimers();
+      mockMovingChip();
+      const { chip, sidebar, list } = openList(true);
+      fireEvent.mouseEnter(list);
+      chipTop = 340;
+      fireEvent.scroll(sidebar);
+      expect(list.style.top).toBe("400px");
+      fireEvent.mouseLeave(list);
+      fireEvent.mouseEnter(chip);
+      expect(list.style.top).toBe("340px");
+      fireEvent.mouseLeave(chip);
+      fireEvent.mouseEnter(list);
+      fireEvent.mouseLeave(list);
+      act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS * 2));
+      // A pinned list beside its chip again holds its place.
+      expect(screen.getByRole("group")).toBe(list);
+    });
+
     it.each([false, true])("follows the chip under a resting pointer (pinned: %s)", (pinned) => {
       vi.useFakeTimers();
       mockMovingChip();
