@@ -382,17 +382,18 @@ export class ThreadDependencyCoordinator {
     }
     if ((item.conditions[0]?.localFile && item.id !== candidate.id)
       || (checkout && item.status !== "waiting" && item.status !== "ready")) return this.response(request);
-    if (
-      deliver === "agent"
-      && !compactionHook
-      && this.busyConsumers.has(identity(request))
-      && this.options.confirmConsumerIdle
-      && await this.options.confirmConsumerIdle({ backend: request.backend, threadId: request.threadId }).catch(() => false)
-    ) {
-      this.busyConsumers.delete(identity(request));
-    }
+    const wasBusy = this.busyConsumers.has(identity(request));
     const registered = JSON.stringify(item);
     await this.evaluate(item);
+    if (
+      wasBusy
+      && deliver === "agent"
+      && !compactionHook
+      && this.busyConsumers.has(identity(request))
+      && this.options.store.get(item.backend, item.threadId, item.id)?.status === "ready"
+    ) {
+      await this.recoverIdleConsumers([{ backend: request.backend, threadId: request.threadId }]);
+    }
     // Evaluation publishes whatever it saved; announce the registration only
     // when it left the record as registered.
     const stored = this.options.store.get(item.backend, item.threadId, item.id);
@@ -735,8 +736,9 @@ export class ThreadDependencyCoordinator {
           if (!item.error) await this.save(item, { ...item, error: "Continuation delivery was interrupted. Inspect this thread before scheduling another dependency." });
         } else {
           const wasWaiting = item.status === "waiting";
+          const wasBusy = this.busyConsumers.has(identity(item));
           await this.evaluate(item);
-          if (wasWaiting && this.busyConsumers.has(identity(item))) {
+          if (wasWaiting && wasBusy && this.busyConsumers.has(identity(item))) {
             const after = this.options.store.get(item.backend, item.threadId, item.id);
             if (after?.status === "ready") {
               newlyReadyConsumers.set(identity(item), { backend: item.backend, threadId: item.threadId });

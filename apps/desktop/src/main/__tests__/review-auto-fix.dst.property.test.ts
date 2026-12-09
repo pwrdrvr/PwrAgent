@@ -330,8 +330,11 @@ describe("ReviewAutoFix DST", () => {
       expect(nextReviewAutoFixRun(running, event)).toEqual(running);
       expect(nextReviewAutoFixRun(finished, event)).toEqual(finished);
     }
-    // Late started must not regress a finished run back to running.
+    // Once finished, late queue events (including started/failed/blocked/cancelled) must leave it finished.
     expect(nextReviewAutoFixRun(finished, { kind: "queue", status: "started", at: 300 })).toEqual(finished);
+    expect(nextReviewAutoFixRun(finished, { kind: "queue", status: "failed", errorMessage: "Late", at: 300 })).toEqual(finished);
+    expect(nextReviewAutoFixRun(finished, { kind: "queue", status: "blocked", errorMessage: "Late", at: 300 })).toEqual(finished);
+    expect(nextReviewAutoFixRun(finished, { kind: "queue", status: "cancelled", at: 300 })).toEqual(finished);
   });
 
   it("releases suspendDispatch handoff when onTurnEnded(reviewTurnId) raced ahead of onReviewLanded() and another turn is busy", async () => {

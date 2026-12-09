@@ -738,6 +738,108 @@ describe("ThreadDependencyCoordinator DST", () => {
     expect(submittedIds).toContain(dep4Id);
   });
 
+  it("does not strand existing ready waits or jump FIFO order when createLocked() runs on a busyConsumers-latched thread", async () => {
+    const clock = createVirtualClock();
+    const store = new MemoryThreadDependencyStore();
+    const consumer: { backend: AppServerBackendKind; threadId: string } = { backend: "codex", threadId: "c1" };
+    const prereq: { backend: AppServerBackendKind; threadId: string } = { backend: "codex", threadId: "p1" };
+    let busy = true;
+    let confirmCalls = 0;
+    const completedTurns = new Set<string>(["p-turn-1"]);
+    const submittedIds: string[] = [];
+
+    const coordinator = new ThreadDependencyCoordinator({
+      store,
+      now: clock.now,
+      readThread: async (condition): Promise<DependencyThreadSnapshot> => {
+        if (condition.threadId === "p1") {
+          return {
+            turns: [
+              ...[...completedTurns].map((id) => ({ id, status: "completed" as const })),
+              { id: "p-turn-2", status: "in_progress" as const },
+            ],
+            prs: [],
+          };
+        }
+        return { turns: [], prs: [] };
+      },
+      confirmConsumerIdle: async () => {
+        confirmCalls += 1;
+        return !busy;
+      },
+      submit: async (params) => {
+        if (busy) return { status: "busy" };
+        busy = true;
+        submittedIds.push(params.messageOrigin.dependencyId!);
+        return { status: "started", turnId: `turn-${submittedIds.length}` };
+      },
+      changed: async () => {},
+    });
+
+    // 1. dep1 becomes ready while c1 is busy -> latches busyConsumers.
+    const created1 = await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-1" }],
+      continuation: "Existing ready wait",
+    });
+    const dep1Id = created1.dependencies.find((dep) => dep.continuation === "Existing ready wait")!.id;
+    expect(store.get("codex", "c1", dep1Id)?.status).toBe("ready");
+
+    // 2. c1 becomes idle (missed idle event). Registering an unmet waiting dep2 must NOT
+    // probe confirmConsumerIdle or clear busyConsumers, or dep1 would be stranded on list().
+    busy = false;
+    clock.advance(10);
+    const created2 = await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-2" }],
+      continuation: "Still waiting",
+    });
+    const dep2Id = created2.dependencies.find((dep) => dep.continuation === "Still waiting")!.id;
+    expect(store.get("codex", "c1", dep2Id)?.status).toBe("waiting");
+    expect(confirmCalls).toBe(0);
+
+    // Opening Continue After (manage list) must still see busyConsumers latched and recover dep1.
+    await coordinator.manage({ action: "list", ...consumer });
+    expect(confirmCalls).toBe(1);
+    expect(store.get("codex", "c1", dep1Id)?.status).toBe("delivered");
+    expect(submittedIds).toEqual([dep1Id]);
+
+    // 3. Even when a newly registered wait IS immediately ready on a busyConsumers-latched thread,
+    // recovery must admit existing ready dep3 ahead of newly created dep4 in FIFO order.
+    await coordinator.manage({ action: "cancel", ...consumer, dependencyId: dep2Id });
+    completedTurns.add("p-turn-3");
+    completedTurns.add("p-turn-4");
+    busy = true;
+    confirmCalls = 0;
+    submittedIds.length = 0;
+
+    clock.advance(10);
+    const created3 = await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-3" }],
+      continuation: "First ready",
+    });
+    const dep3Id = created3.dependencies.find((dep) => dep.continuation === "First ready")!.id;
+    expect(store.get("codex", "c1", dep3Id)?.status).toBe("ready");
+
+    busy = false;
+    clock.advance(10);
+    const created4 = await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-4" }],
+      continuation: "Second ready",
+    });
+    const dep4Id = created4.dependencies.find((dep) => dep.continuation === "Second ready")!.id;
+    expect(confirmCalls).toBe(1);
+    expect(submittedIds).toEqual([dep3Id]);
+    expect(store.get("codex", "c1", dep3Id)?.status).toBe("delivered");
+    expect(store.get("codex", "c1", dep4Id)?.status).toBe("ready");
+  });
+
   it("does not leak queuedDeliveries or poison busyConsumers when a claim is revoked during submit()", async () => {
     const clock = createVirtualClock();
     const store = new MemoryThreadDependencyStore();
@@ -746,6 +848,7 @@ describe("ThreadDependencyCoordinator DST", () => {
     let submitResult: "busy" | "queued" | "started" = "busy";
     let revokeDuringSubmit = true;
     const submittedIds: string[] = [];
+    const seenSubmitDepIds: string[] = [];
 
     const coordinator = new ThreadDependencyCoordinator({
       store,
@@ -758,6 +861,7 @@ describe("ThreadDependencyCoordinator DST", () => {
       },
       submit: async (params) => {
         const depId = params.messageOrigin.dependencyId!;
+        seenSubmitDepIds.push(depId);
         if (revokeDuringSubmit) {
           // Simulate external cancellation/revocation while submit() is in flight.
           const row = store.rows.get(depId)!;
@@ -769,12 +873,12 @@ describe("ThreadDependencyCoordinator DST", () => {
       changed: async () => {},
     });
 
-    // Revoked claim returning "busy" must NOT latch busyConsumers for a future wait on the same thread!
+    // 1. Revoked claim returning "busy" must NOT latch busyConsumers for a future wait on the same thread.
     await coordinator.manage({
       action: "create",
       ...consumer,
       conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-1" }],
-      continuation: "Revoked",
+      continuation: "Revoked busy",
     });
 
     revokeDuringSubmit = false;
@@ -784,10 +888,128 @@ describe("ThreadDependencyCoordinator DST", () => {
       action: "create",
       ...consumer,
       conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-1" }],
-      continuation: "Fresh",
+      continuation: "Fresh after busy",
     });
-    const dep2Id = second.dependencies.find((dep) => dep.continuation === "Fresh")!.id;
+    const dep2Id = second.dependencies.find((dep) => dep.continuation === "Fresh after busy")!.id;
     expect(store.get("codex", "c1", dep2Id)?.status).toBe("delivered");
     expect(submittedIds).toEqual([dep2Id]);
+
+    // 2. Revoked claim returning "queued" must NOT retain a stale queuedDeliveries entry.
+    revokeDuringSubmit = true;
+    submitResult = "queued";
+    clock.advance(10);
+    await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-1" }],
+      continuation: "Revoked queued",
+    });
+    const revokedQueuedId = seenSubmitDepIds.at(-1)!;
+    const revokedRow = store.rows.get(revokedQueuedId)!;
+    expect(revokedRow.status).toBe("cancelled");
+
+    // Re-insert the same identity as an orphan dispatching row (e.g. deterministic-ID reuse / restart):
+    // without a leaked queuedDeliveries entry, reconcile() must flag it interrupted and
+    // handleDeliveryProgress(cancelled) must NOT treat it as admitted by this process.
+    store.rows.set(revokedQueuedId, {
+      ...revokedRow,
+      status: "dispatching",
+      dispatchOwnerPid: process.pid,
+      error: undefined,
+      updatedAt: clock.advance(10),
+    });
+    await coordinator.reconcile();
+    expect(store.get("codex", "c1", revokedQueuedId)?.error).toContain("interrupted");
+
+    await coordinator.handleDeliveryProgress({
+      ...consumer,
+      dependencyId: revokedQueuedId,
+      status: "cancelled",
+    });
+    expect(store.get("codex", "c1", revokedQueuedId)?.status).toBe("dispatching");
+  });
+
+  it("clears queuedDeliveries when queued claims are dismissed, bulk-dismissed, or retired on archive", async () => {
+    const clock = createVirtualClock();
+    const store = new MemoryThreadDependencyStore();
+    const consumer: { backend: AppServerBackendKind; threadId: string } = { backend: "codex", threadId: "c1" };
+    const prereq: { backend: AppServerBackendKind; threadId: string } = { backend: "codex", threadId: "p1" };
+
+    const coordinator = new ThreadDependencyCoordinator({
+      store,
+      now: clock.now,
+      readThread: async (condition): Promise<DependencyThreadSnapshot> => {
+        if (condition.threadId === "p1") {
+          return { turns: [{ id: "p-turn-1", status: "completed" }], prs: [] };
+        }
+        return { turns: [], prs: [] };
+      },
+      submit: async () => ({ status: "queued" }),
+      changed: async () => {},
+    });
+
+    const assertNotInQueuedDeliveries = async (depId: string): Promise<void> => {
+      const row = store.rows.get(depId)!;
+      store.rows.set(depId, {
+        ...row,
+        status: "dispatching",
+        dispatchOwnerPid: process.pid,
+        error: undefined,
+        updatedAt: clock.advance(10),
+      });
+      await coordinator.reconcile();
+      expect(store.get("codex", "c1", depId)?.error).toContain("interrupted");
+      // Clean up so the next scenario has no uncertain delivery blocking admission.
+      await coordinator.manage({ action: "dismiss", ...consumer, dependencyId: depId });
+    };
+
+    // 1. dismiss clears queuedDeliveries.
+    const d = await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-1" }],
+      continuation: "Dismiss queued",
+    });
+    const depDismissId = d.dependencies.find((dep) => dep.continuation === "Dismiss queued")!.id;
+    expect(store.get("codex", "c1", depDismissId)?.status).toBe("dispatching");
+    store.rows.set(depDismissId, { ...store.rows.get(depDismissId)!, error: "uncertain delivery" });
+    await coordinator.manage({ action: "dismiss", ...consumer, dependencyId: depDismissId });
+    await assertNotInQueuedDeliveries(depDismissId);
+
+    // 2. dismissMany clears queuedDeliveries.
+    clock.advance(10);
+    const dm = await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-1" }],
+      continuation: "DismissMany queued",
+    });
+    const depDismissManyId = dm.dependencies.find((dep) => dep.continuation === "DismissMany queued")!.id;
+    expect(store.get("codex", "c1", depDismissManyId)?.status).toBe("dispatching");
+    store.rows.set(depDismissManyId, { ...store.rows.get(depDismissManyId)!, error: "uncertain delivery" });
+    await coordinator.manage({ action: "dismiss", ...consumer, dependencyIds: [depDismissManyId] });
+    await assertNotInQueuedDeliveries(depDismissManyId);
+
+    // 3. retireForArchivedThread clears queuedDeliveries.
+    clock.advance(10);
+    const a = await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-1" }],
+      continuation: "Archive queued",
+    });
+    const depArchiveId = a.dependencies.find((dep) => dep.continuation === "Archive queued")!.id;
+    expect(store.get("codex", "c1", depArchiveId)?.status).toBe("dispatching");
+    store.archivedThreads.add("codex:c1");
+    // Trigger evaluate() on the archived consumer so retireForArchivedThread runs.
+    await coordinator.manage({
+      action: "create",
+      ...consumer,
+      conditions: [{ ...prereq, when: "turn_completed", turnId: "p-turn-1" }],
+      continuation: "Trigger archive retirement",
+    });
+    expect(store.get("codex", "c1", depArchiveId)?.status).toBe("cancelled");
+    store.archivedThreads.delete("codex:c1");
+    await assertNotInQueuedDeliveries(depArchiveId);
   });
 });

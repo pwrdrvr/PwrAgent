@@ -212,24 +212,25 @@ export function nextReviewAutoFixRun(
   current: ReviewAutoFixRun | undefined,
   event: ReviewAutoFixRunEvent,
 ): ReviewAutoFixRun | undefined {
+  if (current?.phase === "finished") return current;
   const queuedSince = current?.phase === "queued" ? current.at : event.at;
-  const activeOrDone = current?.phase === "running" || current?.phase === "finished";
+  const running = current?.phase === "running";
   if (event.kind === "sendFailed") {
-    return activeOrDone ? current : { phase: "failed", at: event.at, reason: event.reason };
+    return running ? current : { phase: "failed", at: event.at, reason: event.reason };
   }
   if (event.kind === "reviewUpdated") return current?.phase === "failed" ? undefined : current;
   if (event.kind === "stackHold") {
-    if (activeOrDone) return current;
+    if (running) return current;
     if (event.reason) return { phase: "queued", at: queuedSince, hold: event.reason };
     return current?.phase === "queued" ? { phase: "queued", at: current.at } : current;
   }
   switch (event.status) {
     case "queued":
     case "held":
-      if (activeOrDone) return current;
+      if (running) return current;
       return current?.phase === "queued" ? current : { phase: "queued", at: event.at };
     case "started":
-      return current?.phase === "finished" ? current : { phase: "running", at: event.at };
+      return running ? current : { phase: "running", at: event.at };
     case "failed":
     case "blocked":
       return { phase: "failed", at: event.at, reason: event.errorMessage ?? "The turn could not start." };
