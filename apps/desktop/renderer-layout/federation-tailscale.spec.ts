@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import { wcagWithExtraRules } from "./axe-audit";
 import type { TailscaleFixtureScenario } from "./federation-tailscale-fixture";
 
 const VIEWPORTS: ReadonlyArray<{ label: string; width: number; height: number }> = [
@@ -183,15 +184,11 @@ test.describe("Federation Tailscale & Pairing geometric & accessibility invarian
           const includeSelector = entry.axeRoot ?? ".settings-content";
           const results = await new AxeBuilder({ page })
             .include(includeSelector)
-            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-            .analyze();
-          const extra = await new AxeBuilder({ page })
-            .include(includeSelector)
-            .withRules(A11Y_EXTRA_RULES)
+            .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
             .analyze();
 
           expect(
-            [...results.violations, ...extra.violations].map((v) => ({
+            results.violations.map((v) => ({
               id: v.id,
               impact: v.impact,
               targets: v.nodes.map((n) => n.target.join(" ")),

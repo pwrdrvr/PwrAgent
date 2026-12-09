@@ -784,6 +784,7 @@ export type FactoryFaultInjectionKind =
 export interface FactoryInvariantsHandle {
   waitSettled: () => Promise<void>;
   setTheme: (nextTheme: "dark" | "light") => Promise<void>;
+  reset: (nextTheme?: "dark" | "light") => Promise<void>;
   injectFault: (fault: FactoryFaultInjectionKind) => Promise<void>;
   checkSurface: (options?: {
     surface?: string;
@@ -854,10 +855,25 @@ const FAULT_CSS: Record<Exclude<FactoryFaultInjectionKind, "none">, string> = {
   "rail-mark-gap-collapsed": ".factory-rail-row__branch-mark, .factory-rail-row__num, .factory-rail-row__title-wrap .factory-spec-chip { margin-right: 0 !important; }",
 };
 
+const reactRoot = createRoot(document.getElementById("root")!);
+let mountGeneration = 0;
+function renderFactory() {
+  window.localStorage.clear();
+  mountGeneration += 1;
+  reactRoot.render(<FactoryWindow key={mountGeneration} />);
+}
+
 host.factoryInvariants = {
   waitSettled,
   async setTheme(nextTheme) {
     document.documentElement.setAttribute("data-theme", nextTheme);
+    await waitSettled();
+  },
+  async reset(nextTheme) {
+    if (nextTheme) {
+      document.documentElement.setAttribute("data-theme", nextTheme);
+    }
+    renderFactory();
     await waitSettled();
   },
   async injectFault(fault) {
@@ -1007,4 +1023,4 @@ declare global {
   }
 }
 
-createRoot(document.getElementById("root")!).render(<FactoryWindow />);
+renderFactory();

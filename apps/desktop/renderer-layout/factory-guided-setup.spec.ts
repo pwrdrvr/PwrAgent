@@ -103,6 +103,7 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
       await page.setViewportSize({ width: vp.width, height: vp.height });
       await page.goto("/factory-guided-setup.html?scene=read-failure&theme=dark");
       await expect(page.getByTestId("factory-viewbar")).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
 
       // Measure toolbar vertical & horizontal stability while toggling read-health partial <-> ok <-> partial.
       const measureToolbar = () => page.evaluate(() => {

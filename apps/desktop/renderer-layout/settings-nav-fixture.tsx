@@ -202,6 +202,7 @@ function checkMcpGatewayInvariants() {
 declare global {
   interface Window {
     mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
+    settingsNavFixture?: { selectSection: (section: SettingsSection) => void };
   }
 }
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
@@ -212,11 +213,21 @@ const root = document.getElementById("root")!;
 root.style.cssText = "display: flex; height: 100vh;";
 document.body.style.margin = "0";
 
-createRoot(root).render(
-  <SettingsScreen
-    desktopApi={pane ? desktopApi : undefined}
-    initialSection={pane ?? undefined}
-    settings={settings}
-    onClose={() => undefined}
-  />,
-);
+const reactRoot = createRoot(root);
+function renderSection(section: SettingsSection | null) {
+  reactRoot.render(
+    <SettingsScreen
+      key={section ?? "default"}
+      desktopApi={section ? desktopApi : undefined}
+      initialSection={section ?? undefined}
+      settings={settings}
+      onClose={() => undefined}
+    />,
+  );
+}
+window.settingsNavFixture = {
+  selectSection(section) {
+    renderSection(section);
+  },
+};
+renderSection(pane);

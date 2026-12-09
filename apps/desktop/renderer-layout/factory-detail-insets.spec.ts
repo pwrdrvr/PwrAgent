@@ -25,6 +25,12 @@ async function openFactory(page: Page, theme: "dark" | "light" = "dark"): Promis
   await page.evaluate(() => window.factoryInvariants!.waitSettled());
 }
 
+async function resetFactory(page: Page, theme: "dark" | "light"): Promise<void> {
+  await page.evaluate((nextTheme) => window.factoryInvariants!.reset(nextTheme), theme);
+  await expect(page.locator(LOCAL_ROW)).toHaveCount(1);
+  await expect(page.locator(SPEC_CHIP)).toHaveCount(1);
+}
+
 async function settle(page: Page): Promise<void> {
   await page.evaluate(() => window.factoryInvariants!.waitSettled());
 }
@@ -68,12 +74,14 @@ test.describe("Factory detail pane spacing", () => {
     const pageErrors: string[] = [];
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
 
+    await openFactory(page, THEMES[0]);
+
     for (const { vp, theme } of VIEWPORTS.flatMap((vp) => THEMES.map((theme) => ({ vp, theme })))) {
       await test.step(`${vp.label} (${vp.width}x${vp.height}) ${theme}`, async () => {
         await page.setViewportSize({ width: vp.width, height: vp.height });
 
         // Queue rail marks, then the PR decision drawer.
-        await openFactory(page, theme);
+        await resetFactory(page, theme);
         const rail = await page.evaluate(() => window.factoryInvariants!.checkDetailPanes());
         expect(rail.railMarks, `rail marks measured at ${vp.label} ${theme}`).toBeGreaterThan(2);
         expect(
@@ -85,7 +93,7 @@ test.describe("Factory detail pane spacing", () => {
         await expectDetailPaneLaws(page, `${vp.label} ${theme} queue PR drawer`, "factory-decision-drawer");
 
         // Queue split view with the pre-PR local drawer.
-        await openFactory(page, theme);
+        await resetFactory(page, theme);
         await page.locator(LOCAL_ROW).click();
         await expect(page.getByTestId("factory-local-drawer")).toBeVisible();
         await settle(page);
@@ -94,7 +102,7 @@ test.describe("Factory detail pane spacing", () => {
 
         // The guided setup step pane (production wraps it in the same drawer).
         // Below 480px the Setup pill hides and setup opens from the rail strip.
-        await openFactory(page, theme);
+        await resetFactory(page, theme);
         if (vp.width > 480) {
           await page.getByTestId("factory-setup-pill").click();
         } else {
@@ -105,7 +113,7 @@ test.describe("Factory detail pane spacing", () => {
         await expectDetailPaneLaws(page, `${vp.label} ${theme} setup step pane`, "Factory setup", 0);
 
         // The same drawers opened from the Board.
-        await openFactory(page, theme);
+        await resetFactory(page, theme);
         await page.locator(LOCAL_ROW).click();
         await settle(page);
         await page.getByTestId("factory-views").getByRole("tab", { name: /^Board/ }).click();

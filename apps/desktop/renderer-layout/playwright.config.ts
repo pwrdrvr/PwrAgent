@@ -1,12 +1,13 @@
+import { availableParallelism } from "node:os";
 import { defineConfig } from "@playwright/test";
 
-const viteCommand = "pnpm exec vite --config vite.config.ts --host 127.0.0.1 --port 5591";
+const workers = process.env.CI ? 4 : Math.max(1, Math.min(4, availableParallelism()));
 
 export default defineConfig({
   testDir: ".",
   testMatch: "**/*.spec.ts",
   outputDir: "../test-results/renderer-layout",
-  workers: 1,
+  workers,
   projects: [{
     name: "chromium",
     use: {
@@ -17,8 +18,9 @@ export default defineConfig({
     },
   }],
   webServer: {
-    // Locally Vite advances to the next port if a probe or bind finds a collision.
-    command: process.env.CI ? `${viteCommand} --strictPort` : viteCommand,
+    // Build fixtures once and serve statically so each test context does not
+    // request hundreds of unbundled ES modules from Vite's dev server.
+    command: "node serve-fixtures.mjs",
     // Playwright exports named captures as uppercase environment variables.
     // Its baseURL fixture reads PLAYWRIGHT_TEST_BASE_URL in each worker.
     wait: { stdout: /\bLocal:\s+(?<playwright_test_base_url>http:\/\/127\.0\.0\.1:\d+)\// },

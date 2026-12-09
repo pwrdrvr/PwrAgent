@@ -42,14 +42,17 @@ type CompactRow = {
   columnGap: number;
 };
 
+async function settle(page: Page) {
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
 async function openPane(page: Page, pane: string, width: number) {
   await page.setViewportSize({ width, height: 1000 });
   // `ghe=1` seeds GitHub Enterprise hosts, so Git draws its host rows too.
   await page.goto(`/settings-nav.html?pane=${pane}&ghe=1`);
   // Not every pane is a section stack (Keyboard, About); its head is common.
   await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
-  // Panes that list connections or probes fill in from the stub API.
-  await page.waitForLoadState("networkidle");
+  await settle(page);
 }
 
 // Every visible field whose control is a switch or a segmented group, found by
@@ -121,28 +124,42 @@ function misplacedRows(rows: CompactRow[]) {
   });
 }
 
-// One load per pane, measured at every width by resizing it: loading all 22
-// panes once per width made this the slowest file in the renderer-layout job
-// and pushed that job past its 10-minute limit on main.
+// One SettingsScreen load, switching panes in-process instead of reloading the
+// page and waiting for networkidle 22 times.
 test("every switch and segmented row ends at its control at each window width, and the column stops at 880px", async ({ page }) => {
   test.setTimeout(150_000);
   const widestFirst = [...WINDOW_WIDTHS].sort((a, b) => b - a);
   const rows = new Map<number, CompactRow[]>(widestFirst.map((width) => [width, []]));
   const wideColumns: Array<{ pane: string; width: number }> = [];
-  for (const id of PANES) {
-    await openPane(page, id, widestFirst[0]!);
-    // The widest window is the one whose column the cap has to stop.
-    for (const width of await page.locator(".settings-content > *").evaluateAll(
-      (children) => children.map((child) => child.getBoundingClientRect().width),
-    )) wideColumns.push({ pane: id, width });
-    for (const width of widestFirst) {
-      if (width !== widestFirst[0]) {
-        await page.setViewportSize({ width, height: 1000 });
-        // Let the resize lay out before measuring.
-        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  await openPane(page, PANES[0], widestFirst[0]!);
+
+  const selectPane = async (id: (typeof PANES)[number]) => {
+    await page.evaluate((section) => window.settingsNavFixture!.selectSection(section), id);
+    await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
+    if (id === "git") {
+      // Wait for the async stub enterprise discovery to populate its row.
+      await expect(page.getByText("ghe.design.example")).toBeVisible();
+    }
+    await settle(page);
+  };
+
+  for (const width of widestFirst) {
+    if (width !== widestFirst[0]) {
+      await page.setViewportSize({ width, height: 1000 });
+      await settle(page);
+    }
+    // Measured at the width it claims, not the load's.
+    expect(await page.evaluate(() => window.innerWidth), `${width}px viewport`).toBe(width);
+
+    for (const id of PANES) {
+      await selectPane(id);
+      if (width === widestFirst[0]) {
+        // The widest window is the one whose column the cap has to stop.
+        for (const columnWidth of await page.locator(".settings-content > *").evaluateAll(
+          (children) => children.map((child) => child.getBoundingClientRect().width),
+        )) wideColumns.push({ pane: id, width: columnWidth });
       }
-      // Measured at the width it claims, not the load's.
-      expect(await page.evaluate(() => window.innerWidth), `${id} viewport`).toBe(width);
       rows.get(width)!.push(...await measureCompactRows(page, id));
     }
   }
