@@ -383,9 +383,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .local/ci/depcruise-cache
-          key: depcruise-v2-linux-x64-${{ hashFiles('.dependency-cruiser.cjs', 'tsconfig.base.json', 'pnpm-lock.yaml', 'patches/dependency-cruiser@18.7.0.patch') }}-${{ github.sha }}
+          key: depcruise-v2-linux-x64-${{ hashFiles('.dependency-cruiser.cjs', 'tsconfig.base.json', 'pnpm-lock.yaml', 'patches/dependency-cruiser@18.9.1.patch') }}-${{ github.sha }}
           restore-keys: |
-            depcruise-v2-linux-x64-${{ hashFiles('.dependency-cruiser.cjs', 'tsconfig.base.json', 'pnpm-lock.yaml', 'patches/dependency-cruiser@18.7.0.patch') }}-
+            depcruise-v2-linux-x64-${{ hashFiles('.dependency-cruiser.cjs', 'tsconfig.base.json', 'pnpm-lock.yaml', 'patches/dependency-cruiser@18.9.1.patch') }}-
             depcruise-v2-linux-x64-
 
       # Measure independently of the PR test plan. Only the benchmark uses
