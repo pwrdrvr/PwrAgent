@@ -115,6 +115,10 @@ signature check.
 
 Install the browser once with
 `pnpm --filter @pwragent/desktop exec playwright install --only-shell chromium`.
+CI runs that same command and fails the step if the log shows apt.
+Do not pass `--with-deps` in CI. The GitHub-hosted Ubuntu image already
+has Chromium's shared libraries, and apt has cancelled the ten-minute
+renderer layout job while downloading fonts and Mesa.
 Run `pnpm --filter @pwragent/desktop test:renderer-layout`.
 Local Vite runs start at loopback port `5591` and advance when a port is occupied.
 Playwright uses the URL that Vite reports at startup. CI verifies the local
