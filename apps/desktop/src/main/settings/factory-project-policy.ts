@@ -1,3 +1,4 @@
+import { isFactoryWorktreePoolSize } from "@pwragent/shared/factory-delivery-loop";
 import type { TomlEdit, TomlEditScalar, TomlValue } from "./toml-editor";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import { isFactoryProjectKey, normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
@@ -57,6 +58,7 @@ function isFactoryProjectPolicy(value: unknown): value is FactoryLocalProjectPol
     prImport: oneOf("linked", "mine", "all"),
     dailySpendUsd: nonNegNumber,
     maxConcurrentRuns: integer(1, 20),
+    worktreePoolSize: isFactoryWorktreePoolSize,
     enabledTrackers: trackerList,
     standingMergeAuthority: bool,
     autoContinueAfterMerge: bool,
@@ -83,7 +85,7 @@ const fields = [
   ["linearProject", "linear_project"],
   ["dailySpendUsd", "daily_spend_usd"], ["maxConcurrentRuns", "max_concurrent_runs"],
   ["enabledTrackers", "enabled_trackers"], ["standingMergeAuthority", "standing_merge_authority"],
-  ["autoContinueAfterMerge", "auto_continue_after_merge"],
+  ["autoContinueAfterMerge", "auto_continue_after_merge"], ["worktreePoolSize", "worktree_pool_size"],
 ] as const;
 const reviewFields = [
   ["maxRounds", "review_max_rounds"], ["laterRounds", "review_later_rounds"], ["coverage", "review_coverage"],

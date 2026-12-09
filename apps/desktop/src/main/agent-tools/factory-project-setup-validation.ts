@@ -80,4 +80,6 @@ export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("actio
   setLinearScope,
   setItemPlacement,
   adoptCurrentThread,
+  setupRead.extend({ action: z.literal("set_worktree_pool_size"), worktreePoolSize: z.number().int().min(0).max(8) }),
+  setupRead.extend({ action: z.literal("purge_worktree_pool") }),
 ]);

@@ -269,6 +269,7 @@ export interface FactoryDeliveryLoopTrackerAvailability {
 export type FactoryDeliveryLoopConfigSource = "profile" | "repo" | "default";
 
 export interface FactoryDeliveryLoopConfigSources {
+  worktreePoolSize?: FactoryDeliveryLoopConfigSource;
   trackers: FactoryDeliveryLoopConfigSource;
   redMain: FactoryDeliveryLoopConfigSource;
   linearScope?: FactoryDeliveryLoopConfigSource;
@@ -284,8 +285,24 @@ export interface FactoryDeliveryLoopConfigSources {
   };
 }
 
+export const MAX_FACTORY_WORKTREE_POOL_SIZE = 8;
+export const FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX = "refs/pwragent/snapshots/factory-";
+
+export function isFactoryWorktreePoolSize(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MAX_FACTORY_WORKTREE_POOL_SIZE;
+}
+
+export type FactoryWorktreePoolSlotState = "idle" | "leased" | "dirty_quarantined" | "resetting";
+
+export interface FactoryWorktreePoolSnapshot {
+  slots: Array<{ state: FactoryWorktreePoolSlotState; bytes?: number; path: string }>;
+  /** A saved capacity change whose checkout cleanup could not finish. */
+  cleanupWarning?: string;
+}
+
 export interface FactoryDeliveryLoopConfig {
   projectKey: string;
+  worktreePoolSize?: number;
   enrolled: boolean;
   mode: FactoryDeliveryLoopMode;
   /** A stored null explicitly clears the policy default for this field. */
@@ -776,6 +793,7 @@ export interface FactoryDeliveryLoopSnapshot {
   availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
   /** Provenance of the effective tracker selection and red-main intake. */
   configSources?: FactoryDeliveryLoopConfigSources;
+  worktreePool?: FactoryWorktreePoolSnapshot;
   liveExecutionAvailable: boolean;
   config: FactoryDeliveryLoopConfig;
   issues: FactoryDeliveryLoopIssueInput[];
@@ -798,7 +816,10 @@ export type FactoryDeliveryLoopCommand =
     linearTeamKey?: string;
     /** When true, performs a read-only tracker sync (0 SQLite commits) to hydrate live Backlog intake. */
     refresh?: boolean;
+    inspectWorktreePool?: boolean;
   }
+  | { action: "set_worktree_pool_size"; projectKey: string; worktreePoolSize: number }
+  | { action: "purge_worktree_pool"; projectKey: string }
   | {
     action: "enroll";
     projectKey: string;

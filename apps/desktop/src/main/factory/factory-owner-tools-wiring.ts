@@ -647,6 +647,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (!directory) throw new Error("Select a tracked local Factory project.");
         return dedupeProjectSkills(await readFactoryRepoSkills(directory), []);
       },
+      worktreePool: async (command) => {
+        const loop = getDeliveryLoop();
+        if (!loop) throw new Error("Factory delivery loop is unavailable.");
+        return await loop.command(command);
+      },
       readLoopConfig: (projectKey) => createFactoryDeliveryLoopStorage().readConfig(projectKey),
       enroll: async ({ projectKey, linearTeamKey, linearProjectId }) => {
         const deliveryLoop = getDeliveryLoop();

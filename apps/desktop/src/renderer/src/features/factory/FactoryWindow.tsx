@@ -4256,6 +4256,9 @@ function FactoryWorkspace(props: {
                       resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
                         ? resolvePrimaryOpenPr : undefined}
                       intakeSources={guided.setupIntakeSources}
+                      worktreePoolSize={props.deliveryLoop && !guided.setupReceipt.remote
+                        ? primaryDeliveryLoopSnapshot?.config.worktreePoolSize ?? autopilotSnapshots[primaryProject.key]?.policy.worktreePoolSize ?? 0
+                        : undefined}
                       linearScope={props.deliveryLoop && primaryDeliveryLoopSnapshot ? {
                         linearTeamKey: primaryDeliveryLoopSnapshot.config.linearTeamKey ?? null,
                         linearProjectId: primaryDeliveryLoopSnapshot.config.linearProjectId ?? null,
@@ -4272,7 +4275,7 @@ function FactoryWorkspace(props: {
                       onAdvanceStep={(nextStep) => setSelectedSetupStep(nextStep)}
                       onUseAnotherCheckout={props.adding?.add}
                       onRetryFirstRead={handleRefresh}
-                      onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds, linearScope }) => {
+                      onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds, worktreePoolSize, linearScope }) => {
                         if (setupSaving) return;
                         setSetupSaving(true);
                         void (async () => {
@@ -4327,6 +4330,17 @@ function FactoryWorkspace(props: {
                               if (!trackerRes.ok) {
                                 allOk = false;
                                 showToast(trackerRes.error || "Could not save intake sources.");
+                              }
+                              if (worktreePoolSize !== undefined && allOk) {
+                                const poolResult = await deliveryLoopState.runCommandResult({
+                                  action: "set_worktree_pool_size", projectKey: primaryProject.key, worktreePoolSize,
+                                });
+                                if (!poolResult.ok) {
+                                  allOk = false;
+                                  showToast(poolResult.error || "Could not save the worktree pool size.");
+                                } else if (poolResult.snapshot.worktreePool?.cleanupWarning) {
+                                  showToast(`Pool size saved. ${poolResult.snapshot.worktreePool.cleanupWarning}`);
+                                }
                               }
                             }
                             if (allOk) {

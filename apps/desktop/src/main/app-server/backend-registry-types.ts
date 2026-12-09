@@ -752,6 +752,8 @@ export type ArchiveCleanupMetadata = {
   archivedThreads: AppServerThreadSummary[];
   thread: AppServerThreadSummary;
   overlaysByThreadKey?: Map<string, ThreadOverlayState | undefined>;
+  /** Overlay evidence already read for the worktree's scoped inventory. */
+  worktreeOverlayFor?: (key: string) => ThreadOverlayState | undefined;
   activeChildren?: AppServerThreadSummary[];
   legacyParentBackends?: Set<AppServerBackendKind>;
   worktreeEvidence?: {

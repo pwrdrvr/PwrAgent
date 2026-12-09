@@ -1,3 +1,4 @@
+import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { constants, lstatSync, readFileSync, realpathSync } from "node:fs";
@@ -42,6 +43,9 @@ type ArchiveWorktreeParams = {
   worktreePath: string;
   repositoryPath?: string;
   now?: number;
+  retainFactoryCheckout?: true;
+  factorySnapshot?: true;
+  verifySnapshotTree?: true;
   /** One reviewed approval to snapshot past the service limit. Never lower. */
   maxSnapshotBytes?: number;
   /** Returns a synchronous admission check for the actual removal dispatch. */
@@ -237,6 +241,15 @@ function snapshotIdForPath(worktreePath: string): string {
     .digest("hex");
 }
 
+export function isFactoryWorktreeSnapshot(snapshot: Pick<WorktreeSnapshotSummary, "snapshotRef">): boolean {
+  return snapshot.snapshotRef.startsWith(FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX);
+}
+
+function factoryWorktreeSnapshotRef(backend: SnapshotOwner, threadId: string, worktreePath: string, commit: string): string {
+  const key = [backend, threadId, worktreePath, ...(backend === "pwragent" ? [commit] : [])];
+  return `${FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX}${createHash("sha256").update(JSON.stringify(key)).digest("hex")}`;
+}
+
 function snapshotRefForBackend(
   backend: SnapshotOwner,
   worktreePath: string,
@@ -420,9 +433,16 @@ export class WorktreeArchiveService {
 
   /** Snapshot and remove a checkout no thread owns. The snapshot goes under
    * refs/pwragent/snapshots/, like every non-Codex archive. */
-  async archiveUnreferenced(params: { worktreePath: string }): Promise<{ snapshotRef: string; repositoryPath: string }> {
+  async archiveUnreferenced(params: {
+    worktreePath: string;
+    beforeRemove?: ArchiveWorktreeParams["beforeRemove"];
+  }): Promise<{ snapshotRef: string; repositoryPath: string }> {
     const { snapshotRef, repositoryPath } = await this.snapshotAndRemove({
       backend: "pwragent", threadId: "unreferenced", worktreePath: params.worktreePath,
+      ...(params.beforeRemove ? {
+        beforeRemove: params.beforeRemove, verifyCheckoutIdentity: true,
+        verifySnapshotTree: true, factorySnapshot: true,
+      } : {}),
     });
     return { snapshotRef, repositoryPath };
   }
@@ -462,6 +482,27 @@ export class WorktreeArchiveService {
     } finally {
       await rm(tempDir, { force: true, recursive: true });
     }
+  }
+
+  async verifyFactorySnapshot(snapshot: WorktreeSnapshotSummary): Promise<void> {
+    const { worktreePath, snapshotRef, snapshotCommit, sourceHead } = snapshot;
+    const head = async () => trimGitOutput((await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"])).stdout);
+    if (!sourceHead || await head() !== sourceHead
+      || await this.readRef(snapshot.repositoryPath, snapshotRef) !== snapshotCommit) {
+      throw new SnapshotTreeMismatchError(worktreePath);
+    }
+    const expectedTree = trimGitOutput((await this.runGit(worktreePath, ["rev-parse", `${snapshotCommit}^{tree}`])).stdout);
+    if (await this.readCheckoutTree(worktreePath) !== expectedTree || await head() !== sourceHead) {
+      throw new SnapshotTreeMismatchError(worktreePath);
+    }
+  }
+
+  async pinFactorySnapshotForThread(
+    snapshot: WorktreeSnapshotSummary, identity: Pick<WorktreeSnapshotSummary, "backend" | "threadId">,
+  ): Promise<WorktreeSnapshotSummary> {
+    const snapshotRef = factoryWorktreeSnapshotRef(identity.backend, identity.threadId, snapshot.worktreePath, snapshot.snapshotCommit);
+    await this.runGit(snapshot.repositoryPath, ["update-ref", snapshotRef, snapshot.snapshotCommit]);
+    return { ...snapshot, ...identity, snapshotRef };
   }
 
   private async snapshotAndRemove(
@@ -602,7 +643,9 @@ export class WorktreeArchiveService {
       maxSnapshotBytes: params.maxSnapshotBytes,
       capSnapshotBytes: hibernation?.capSnapshotBytes,
     });
-    const snapshotRef = snapshotRefForBackend(params.backend, worktreePath);
+    const snapshotRef = params.retainFactoryCheckout || params.factorySnapshot
+      ? factoryWorktreeSnapshotRef(params.backend, params.threadId, worktreePath, snapshotCommit)
+      : snapshotRefForBackend(params.backend, worktreePath);
     const rollbackSnapshotOnRefusal = hibernation || params.rollbackSnapshotOnRefusal;
     const previousRef = rollbackSnapshotOnRefusal ? await this.readRef(repositoryPath, snapshotRef) : undefined;
     await this.runGit(repositoryPath, ["update-ref", snapshotRef, snapshotCommit]);
@@ -611,10 +654,10 @@ export class WorktreeArchiveService {
     try {
       assertRemoval = await params.beforeRemove?.();
       assertRemoval?.();
-      if (hibernation) {
+      if (hibernation || params.verifySnapshotTree) {
         params.onStage?.("verifying");
         // Check 6: the work about to be removed is exactly what was saved.
-        if (await hibernation.verifyTree(worktreePath) !== snapshotTree) throw new SnapshotTreeMismatchError(worktreePath);
+        if (await (hibernation?.verifyTree(worktreePath) ?? this.readCheckoutTree(worktreePath)) !== snapshotTree) throw new SnapshotTreeMismatchError(worktreePath);
         assertRemoval?.();
       }
     } catch (error) {
@@ -624,7 +667,7 @@ export class WorktreeArchiveService {
       throw error;
     }
     try {
-      await this.removeCheckout({ worktreePath, gitDirectory, commonDirectory, repositoryPath, head, assertRemoval,
+      if (!params.retainFactoryCheckout) await this.removeCheckout({ worktreePath, gitDirectory, commonDirectory, repositoryPath, head, assertRemoval,
         approvedLockReason: params.approvedLockReason,
         ...(deferIgnoredDependencies && checkout ? { dependencyParking: { snapshotCommit, checkout } } : {}),
         verifyIdentity: checkout && (async () => {

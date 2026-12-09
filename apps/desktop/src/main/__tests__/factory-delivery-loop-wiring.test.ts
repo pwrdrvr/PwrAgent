@@ -1497,6 +1497,26 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(dispatchSpy).not.toHaveBeenCalled();
   });
 
+  it.each(["busy", "throws"] as const)("reuses the bound pool checkout after initial dispatch %s", async (outcome) => {
+    const workspace = { threadId: "pool-builder", worktreePath: "/tmp/pool/builder" };
+    let bound: typeof workspace | undefined;
+    const startThread = vi.fn(async () => (bound = workspace));
+    const submitTurnIfIdle = vi.fn(async () => ({ status: "started" }));
+    if (outcome === "busy") submitTurnIfIdle.mockResolvedValueOnce({ status: "busy" });
+    else submitTurnIfIdle.mockRejectedValueOnce(new Error("provider did not accept the turn"));
+    const dispatch = () => dispatchOrReuseDeliveryLoopThread({
+      workMode: "worktree", prompt: "Build item", startThread, submitTurnIfIdle,
+      readBoundWorktree: async () => bound,
+      resolveNewBackend: async () => "codex",
+      assertAutomationAllowed: () => {},
+      hasActiveTurn: () => false,
+      getThreadArchivedInMemory: () => false,
+    });
+    await expect(dispatch()).rejects.toThrow();
+    await expect(dispatch()).resolves.toMatchObject({ ...workspace, reusedOwningThread: true });
+    expect(startThread).toHaveBeenCalledTimes(1);
+  });
+
   it("dispatchOrReuseDeliveryLoopThread rejects busy owning threads without dropping prompts and recreates archived-in-overlay or deleted threads", async () => {
     const startThread = vi.fn(async () => ({ threadId: "new-wt-1", worktreePath: "/tmp/wt/new-1" }));
     const baseOps = {

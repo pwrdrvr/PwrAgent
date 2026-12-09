@@ -1,5 +1,7 @@
 {
   "bulk-mutate-threads-25-batched": {"commits": 5, "note": "Five batched SQLite commits across 25 threads (settle, pin, unread, lock, unlock) plus two 25-thread idempotent repeats (0 commits); 125 row writes in 5 commits instead of 125.", "observedWalBytes": 119480, "rowsChanged": 125, "statements": 125},
+  "factory-pool-read-idle": {"commits": 0, "note": "Ten indexed pool inspections and slot reads.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "factory-pool-claim-recycle": {"commits": 7, "note": "Reserve, register, bind, reset, release and claim a warm slot.", "observedWalBytes": 115392, "rowsChanged": 6, "statements": 7},
   "factory-linear-scope-metadata": {"commits": 0, "note": "Cold team and project metadata reads and repeated cache hits make zero SQLite commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-automatic-workflow-failure": {"commits": 1, "note": "One commit for a failed step at a head, including duplicate delivery of the failure.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "factory-local-delivery-receipts": {"commits": 2, "note": "One commit each for Verify and Land locally. Reads write nothing.", "observedWalBytes": 12392, "rowsChanged": 2, "statements": 2},

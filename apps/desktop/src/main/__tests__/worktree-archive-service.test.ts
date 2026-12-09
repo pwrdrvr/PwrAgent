@@ -35,6 +35,74 @@ async function pathExists(filePath: string): Promise<boolean> {
 }
 
 describe("WorktreeArchiveService", () => {
+  it("verifies the pinned Factory snapshot against HEAD and non-ignored work before recycle", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-factory-snapshot-"));
+    const repo = path.join(root, "repo");
+    const checkout = path.join(root, "checkout");
+    try {
+      await mkdir(repo);
+      await git(repo, ["init", "-b", "main"]);
+      await writeFile(path.join(repo, ".gitignore"), "target/\n");
+      await writeFile(path.join(repo, "tracked.txt"), "base");
+      await git(repo, ["add", "."]);
+      const commit = ["-c", "user.email=test@example.com", "-c", "user.name=Fixture", "commit"];
+      await git(repo, [...commit, "-m", "base"]);
+      await git(repo, ["worktree", "add", "--detach", checkout]);
+      const service = new WorktreeArchiveService();
+      const snapshot = await service.archive({
+        backend: "codex", threadId: "owner", worktreePath: checkout, retainFactoryCheckout: true,
+      });
+      const sibling = await service.pinFactorySnapshotForThread(snapshot, { backend: "claude", threadId: "sibling" });
+      await service.deleteSnapshot(snapshot);
+      expect(await git(repo, ["rev-parse", sibling.snapshotRef])).toBe(snapshot.snapshotCommit);
+      await mkdir(path.join(checkout, "target"));
+      await writeFile(path.join(checkout, "target", "sentinel"), "warm");
+      await expect(service.verifyFactorySnapshot(sibling)).resolves.toBeUndefined();
+      for (const name of ["tracked.txt", "stray.txt"]) {
+        const file = path.join(checkout, name);
+        await writeFile(file, "edited after snapshot");
+        await expect(service.verifyFactorySnapshot(sibling)).rejects.toThrow(/snapshot/i);
+        if (name === "tracked.txt") await writeFile(file, "base");
+        else await rm(file);
+      }
+      await git(checkout, [...commit, "--allow-empty", "-m", "new HEAD with the same tree"]);
+      await expect(service.verifyFactorySnapshot(sibling)).rejects.toThrow(/snapshot/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])("retains work in an unowned checkout after purge admission (changed=%s)", async (changed) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-purge-snapshot-"));
+    const repo = path.join(root, "repo");
+    const checkout = path.join(root, "checkout");
+    try {
+      await mkdir(repo);
+      await git(repo, ["init", "-b", "main"]);
+      await git(repo, ["-c", "user.email=test@example.com", "-c", "user.name=Fixture", "commit", "--allow-empty", "-m", "base"]);
+      await git(repo, ["worktree", "add", "--detach", checkout]);
+      const file = path.join(checkout, "unsaved.txt");
+      await writeFile(file, "saved before removal");
+      const archived = new WorktreeArchiveService().archiveUnreferenced({
+        worktreePath: checkout,
+        beforeRemove: async () => {
+          if (changed) await writeFile(file, "new work after snapshot");
+          return () => {};
+        },
+      });
+      if (changed) {
+        await expect(archived).rejects.toThrow(/changed|snapshot/i);
+        expect(await readFile(file, "utf8")).toBe("new work after snapshot");
+      } else {
+        const { snapshotRef } = await archived;
+        expect(await pathExists(checkout)).toBe(false);
+        expect(await git(repo, ["show", `${snapshotRef}:unsaved.txt`])).toBe("saved before removal");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["tracked", "staged", "untracked", "assume-unchanged", "skip-worktree"])("keeps oversized %s work intact before writing any snapshot objects", async (kind) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-snapshot-budget-"));
     const repoPath = path.join(root, "repo");

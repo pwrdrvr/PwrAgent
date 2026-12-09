@@ -245,6 +245,10 @@ export interface RegistryHostPorts {
     worktreeBase?: WorktreeBaseSource;
     requiredWorkMode?: NavigationLaunchpadDraft["workMode"];
     stackWorktree?: StackWorktreeStart;
+    factoryCheckout?: {
+      workspace: import("./git-directory-service").PreparedLaunchpadWorkspace;
+      bind: (threadId: string) => void;
+    };
     parentThreadId?: string;
     parentThreadBackend?: AppServerBackendKind;
     parentThreadInstanceId?: string;

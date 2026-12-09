@@ -1,3 +1,4 @@
+import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import { buildPullRequestStatusKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
 import type {
@@ -111,6 +112,9 @@ export interface FactoryProjectSetupPorts {
   readLibrary(): FactoryWorkflowLibrarySnapshot;
   saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment): Promise<FactoryWorkflowLibrarySnapshot>;
   listSkills(projectKey: string): Promise<FactoryProjectSkill[]>;
+  worktreePool?(command: Extract<FactoryDeliveryLoopCommand, {
+    action: "snapshot" | "set_worktree_pool_size" | "purge_worktree_pool";
+  }>): Promise<FactoryDeliveryLoopSnapshot>;
   readLoopConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
   enroll(args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "enroll_dry_run" }>): Promise<FactoryDeliveryLoopConfig>;
   setLinearScope?(
@@ -137,6 +141,7 @@ export async function handleFactoryProjectSetup(
     const projectSkills = await ports.listSkills(projectKey);
     const discovery = ports.linearDiscovery();
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
+    const worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
     const linearTeamKey = config.linearTeamKey === undefined ? policy.intake.linearTeam : config.linearTeamKey;
     const linearProjectId = config.linearProjectId === undefined ? policy.intake.linearProject : config.linearProjectId;
     const enabledTrackers = resolveEnabledTrackers({ config, policy });
@@ -200,6 +205,8 @@ export async function handleFactoryProjectSetup(
       projectSkills,
       deliveryLoop: {
         ...config,
+        worktreePoolSize: config.worktreePoolSize ?? policy.worktreePoolSize ?? 0,
+        ...(worktreePool?.worktreePool ? { worktreePool: worktreePool.worktreePool } : {}),
         linearTeamKey,
         linearProjectId,
         enabledTrackers,
@@ -274,6 +281,11 @@ export async function handleFactoryProjectSetup(
     const threadRef = buildThreadUrl({ backend: caller.backend, threadId: caller.threadId });
     const deliveryLoop = await ports.adoptCurrentThread({ projectKey, threadRef, issueKeys: args.issueKeys });
     return { ok: true, data: { projectKey, threadRef, issueKeys: args.issueKeys, deliveryLoop } };
+  }
+  if (args.action === "set_worktree_pool_size" || args.action === "purge_worktree_pool") {
+    if (!ports.worktreePool) return { ok: false, error: { code: "provider_unavailable", message: "Factory worktree pool is unavailable." } };
+    const result = await ports.worktreePool(args);
+    return { ok: true, data: { projectKey, worktreePoolSize: result.config.worktreePoolSize ?? 0, worktreePool: result.worktreePool } };
   }
   if (args.action === "set_item_placement") {
     if (!ports.setItemPlacement) {

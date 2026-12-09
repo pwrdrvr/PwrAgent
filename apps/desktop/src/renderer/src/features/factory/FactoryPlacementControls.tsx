@@ -396,6 +396,7 @@ export function PlacementIsolationSection(props: {
   onUpdatePlacement: (next: FactoryPlacementPolicy) => void;
   onUpdateStageCaps: (next: FactoryDeliveryLoopStageWipCaps) => void;
   onShowWaiting?: () => void;
+  worktreePool?: ReactNode;
 }) {
   const {
     policy,
@@ -574,6 +575,7 @@ export function PlacementIsolationSection(props: {
           });
         }}
       />
+      {props.worktreePool}
     </div>
   );
 }

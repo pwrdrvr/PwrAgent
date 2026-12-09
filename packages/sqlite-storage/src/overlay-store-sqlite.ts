@@ -1,3 +1,4 @@
+import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import type {
   PrAutoDispatchPendingRecord,
   PrAutoDispatchRecoveryResult,
@@ -9147,7 +9148,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return String(this.stateDb.raw.pragma("data_version", { simple: true }));
   }
 
-  /** Cleanup needs ownership/grouping only, never histories or PR claims. */
+  /** Cleanup projects ownership, grouping and Factory checkout generations. */
   async getArchiveCleanupOverlayStates(params: {
     backend: ThreadOverlayState["backend"];
     threadIds: string[];
@@ -9163,14 +9164,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           'threadId', json_extract(threads.payload, '$.threadId'),
           'extraLinkedDirectories', json_extract(threads.payload, '$.extraLinkedDirectories'),
           'retainedWorktrees', json_extract(threads.payload, '$.retainedWorktrees'),
+          'worktreeSnapshots', json(NULLIF((
+            SELECT json_group_array(json(snapshot.value))
+            FROM json_each(threads.payload, '$.worktreeSnapshots') AS snapshot
+            WHERE json_extract(snapshot.value, '$.snapshotRef') GLOB ?
+          ), '[]')),
           'parentThreadId', json_extract(threads.payload, '$.parentThreadId'),
           'parentThreadBackend', json_extract(threads.payload, '$.parentThreadBackend'),
           'parentThreadInstanceId', json_extract(threads.payload, '$.parentThreadInstanceId'),
+          'archiveRetentionStartedAt', json_extract(threads.payload, '$.archiveRetentionStartedAt'),
           'archiveTombstonedAt', json_extract(threads.payload, '$.archiveTombstonedAt')
         ) END AS payload
       FROM json_each(?) AS requested
       LEFT JOIN threads ON threads.thread_id = json_extract(requested.value, '$.key')
-    `).all(JSON.stringify(requested)) as Array<{ id: string; payload: string | null }>;
+    `).all(`${FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX}*`, JSON.stringify(requested)) as Array<{ id: string; payload: string | null }>;
     return Object.fromEntries(rows.map((row) => {
       // json_object materializes absent optional fields as JSON null. The
       // overlay contract uses absence, especially for archive tombstones;

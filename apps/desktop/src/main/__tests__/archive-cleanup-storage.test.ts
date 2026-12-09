@@ -1,3 +1,5 @@
+import type { WorktreeSnapshotSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
@@ -8,7 +10,7 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 afterEach(() => vi.restoreAllMocks());
 
 describe("archive cleanup storage budgets", () => {
-  it("projects only ownership/grouping in indexed identity slices, with zero writes", async () => {
+  it("projects ownership, grouping and Factory snapshots in indexed identity slices, with zero writes", async () => {
     const db = openInMemoryStateDb();
     const store = new SqliteOverlayStore(db);
     const sessions = new AcpSessionStore(db);
@@ -22,6 +24,17 @@ describe("archive cleanup storage budgets", () => {
       }));
       sessions.upsertSession({ backendId: "acp:kimi", sessionId: threadId, title: "fixture", cwd: "/fixture/worktree",
         executionMode: "default", status: "idle", createdAt: 1, updatedAt: 2, ...(id % 2 ? { archivedAt: 3 } : {}) });
+    }
+    const factorySnapshot: WorktreeSnapshotSummary = {
+      id: "factory", backend: "codex", threadId: "000", worktreePath: "/fixture/factory",
+      repositoryPath: "/fixture/repo", snapshotRef: `${FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX}fixture`,
+      snapshotCommit: "abc123", createdAt: 1, state: "archived", ignoredFilesExcluded: true,
+    };
+    const ordinarySnapshot = {
+      ...factorySnapshot, id: "ordinary", worktreePath: "/fixture/ordinary", snapshotRef: "refs/codex/snapshots/ordinary",
+    };
+    for (const snapshot of [factorySnapshot, ordinarySnapshot]) {
+      await store.upsertWorktreeSnapshot({ backend: "codex", threadId: "000", snapshot });
     }
     const prepare = db.raw.prepare.bind(db.raw);
     const plans: string[] = [];
@@ -38,8 +51,10 @@ describe("archive cleanup storage budgets", () => {
     });
     try {
       const { writes } = await measureSqliteWrites(async () => {
-        const projected = await store.getArchiveCleanupOverlayStates({ backend: "codex", threadIds: ["000", "missing"] });
+        const projected = await store.getArchiveCleanupOverlayStates({ backend: "codex", threadIds: ["000", "001", "missing"] });
         expect(projected["000"]).toMatchObject({ extraLinkedDirectories: [directory], parentThreadId: "parent", parentThreadInstanceId: "remote-owner" });
+        expect(projected["000"]?.worktreeSnapshots).toEqual([factorySnapshot]);
+        expect(projected["001"]?.worktreeSnapshots).toBeUndefined();
         expect(projected["000"]?.managedReviewEntries).toBeUndefined();
         expect(projected.missing).toBeUndefined();
         let after: string | undefined;

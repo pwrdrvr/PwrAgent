@@ -8620,6 +8620,46 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.publishArchivedThreadAutomationRetirements(retired);
   }
 
+  setFactoryPoolPathLookup(lookup: (worktreePath: string) => boolean | Promise<boolean>): void {
+    this.threadArchiveCoordinator.setFactoryPoolPathLookup(lookup);
+  }
+
+  async allocateFactoryPoolPath(repository: string, backend: AppServerBackendKind): Promise<string> {
+    return await this.gitDirectoryService.allocateFactoryPoolPath(repository, backend);
+  }
+
+  async discardUnownedFactoryCheckout(
+    worktreePath: string, assertAuthority: () => void, verifyCheckout: () => Promise<unknown>,
+  ): Promise<void> {
+    await this.threadArchiveCoordinator.discardUnownedFactoryCheckout(worktreePath, assertAuthority, verifyCheckout);
+  }
+
+  async prepareUnownedFactoryCheckout(
+    worktreePath: string, prepare: (assertExclusive: () => void) => Promise<void>,
+  ): Promise<void> {
+    await this.threadArchiveCoordinator.prepareUnownedFactoryCheckout(worktreePath, prepare);
+  }
+
+  async recycleFactoryCheckout(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    worktreePath: string,
+    recycle: (assertExclusive: () => void, verifySnapshot: () => Promise<void>) => Promise<void>,
+    snapshotFailed: (error: unknown) => void,
+    ownerMissing: boolean,
+    leasedAt?: number,
+  ): Promise<void> {
+    if (this.codexRuntimeSupervisor.backgroundTerminalRecords.has(identity.threadId)) {
+      throw new Error("A command still uses the Factory checkout.");
+    }
+    await this.threadArchiveCoordinator.recycleFactoryCheckout(identity, worktreePath, (assertExclusive, verifySnapshot) =>
+      recycle(() => {
+        assertExclusive();
+        if (this.codexRuntimeSupervisor.backgroundTerminalRecords.has(identity.threadId)) {
+          throw new Error("A command still uses the Factory checkout.");
+        }
+      }, verifySnapshot), snapshotFailed, ownerMissing, leasedAt);
+  }
+
   /** `refuseBusy` re-checks {@link threadArchiveBusy} at the archive's mutation. */
   archiveThread(
     request: ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true },
@@ -10982,6 +11022,10 @@ export class DesktopBackendRegistry {
     worktreeBase?: WorktreeBaseSource;
     requiredWorkMode?: NavigationLaunchpadDraft["workMode"];
     stackWorktree?: StackWorktreeStart;
+    factoryCheckout?: {
+      workspace: import("./git-directory-service").PreparedLaunchpadWorkspace;
+      bind: (threadId: string) => void;
+    };
     parentThreadId?: string;
     parentThreadBackend?: AppServerBackendKind;
     parentThreadInstanceId?: string;
@@ -11199,6 +11243,7 @@ export class DesktopBackendRegistry {
       worktreeBase,
       requiredWorkMode,
       stackWorktree,
+      factoryCheckout,
       parentThreadId,
       parentThreadBackend,
       parentThreadInstanceId,
@@ -11239,7 +11284,7 @@ export class DesktopBackendRegistry {
     if (workMode === "worktree" && request.cwd?.trim()) {
       pending?.stage("worktree");
       const preparedWorkspace =
-        await (stackWorktree?.prepare() ?? this.gitDirectoryService.prepareLaunchpadWorkspace({
+        await (factoryCheckout?.workspace ?? stackWorktree?.prepare() ?? this.gitDirectoryService.prepareLaunchpadWorkspace({
           backend,
           branchName,
           directoryKind: "directory",
@@ -11609,6 +11654,7 @@ export class DesktopBackendRegistry {
       },
       markPlaceholder: (identity) => { this.threadNaming.markSystemPlaceholder(identity); },
       recordWorktreeOwner: async (identity) => {
+        factoryCheckout?.bind(identity.backend === "codex" ? identity.threadId : buildThreadUrl(identity));
         if (stackWorktree && identity.backend === "codex" && cwd) {
           await this.gitDirectoryService.recordCodexWorktreeOwnerThread({ ...identity, worktreePath: cwd, preserveExisting: true });
         } else {

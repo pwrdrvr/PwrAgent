@@ -1,3 +1,4 @@
+import { WorktreePoolSizeStepper } from "./FactoryWarmWorktreePool";
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
@@ -396,6 +397,7 @@ export interface FactorySetupStepPaneProps {
   verifyCommands?: readonly string[];
   resolveOpenPrAuthority?: (ceiling: FactoryOpenPrAuthority) => FactoryOpenPrAuthority;
   intakeSources: readonly FactorySetupIntakeOption[];
+  worktreePoolSize?: number;
   linearScope?: LinearScopeSelection;
   linearScopeFromRepo?: boolean;
   plan: FactoryDryRunPlanModel;
@@ -413,6 +415,7 @@ export interface FactorySetupStepPaneProps {
   onSaveWorkflowAndIntake: (params: {
     prTiming: "early" | "late";
     enabledSourceIds: string[];
+    worktreePoolSize?: number;
     linearScope?: LinearScopeSelection;
   }) => void;
   onConnectIntake?: (sourceId: string) => void;
@@ -460,6 +463,8 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     onOpenFullLog,
   } = props;
 
+  const [poolSizeDraft, setPoolSizeDraft] = useState<number>();
+  const poolSize = poolSizeDraft ?? props.worktreePoolSize;
   const [editedLinearScope, setEditedLinearScope] = useState<LinearScopeSelection>();
   const linearScope = editedLinearScope ?? props.linearScope;
   const setupLinearOptions = useLinearScopeOptions(
@@ -612,6 +617,17 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
           </p>
         </div>}
 
+        {poolSize !== undefined ? (
+          <div className="factory-field">
+            <span className="factory-field__label">Warm worktrees</span>
+            <div className="factory-setup-pool">
+              <span>{poolSize === 0 ? "Every item starts in a fresh worktree" : "Finished worktrees wait for the next item"}</span>
+              <WorktreePoolSizeStepper size={poolSize} disabled={saving} onChange={setPoolSizeDraft} />
+            </div>
+            <p className="factory-field__help">Reuse finished worktrees to keep ignored build caches. Each slot is a separate checkout.</p>
+          </div>
+        ) : null}
+
         <div className="factory-field">
           <span className="factory-field__label">Intake sources</span>
           <ul className="factory-intake-sources">
@@ -681,7 +697,10 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
               const enabledIds = intakeSources
                 .filter((s) => s.connected && (enabledMap[s.id] ?? s.enabled))
                 .map((s) => s.id);
-              onSaveWorkflowAndIntake({ prTiming: timing, enabledSourceIds: enabledIds, linearScope: editedLinearScope });
+              onSaveWorkflowAndIntake({
+                prTiming: timing, enabledSourceIds: enabledIds, linearScope: editedLinearScope,
+                ...(poolSizeDraft !== undefined ? { worktreePoolSize: poolSizeDraft } : {}),
+              });
             }}
           >
             {saving ? "Saving…" : "Save and preview a dry run"}

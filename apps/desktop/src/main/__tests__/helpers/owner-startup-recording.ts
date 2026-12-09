@@ -21,6 +21,7 @@ export function recordOwnerCalls(getter: unknown, prefix: string, names: RegExp)
             : source.includes("handleAgentEventForWorkingState") ? "working.subscribe"
             : source.includes("research.observeStart") ? "research.subscribe"
             : source.includes("pendingQueuedReviewTriggers") ? "factoryAutopilot.subscribe"
+            : source.includes("finishArchivedThread") ? "factoryWorktreePool.subscribe"
             : source.includes("liveFeed.handleBackendEvent") ? "threadTodos.subscribe"
             : source.includes("this.handleEvent(event)") ? "operatorRequests.subscribe"
             : source.includes("changesOperatorQueueMounts") ? "operatorRequestMounts.subscribe"

@@ -15,6 +15,7 @@ const SCENES = [
   "fleet-stuck",
   "backlog-plan",
   "policy-remote",
+  "policy-warm-worktrees",
   "read-failure",
   "receipt-failed",
   "receipt-retried",
@@ -223,4 +224,54 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
       }
     }
   });
+});
+
+test("warm worktree purge is keyboard reachable and restores focus on cancel", async ({ page }) => {
+  await page.setViewportSize({ width: 520, height: 810 });
+  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&theme=dark&poolDialog=1");
+  const slideover = page.getByRole("dialog", { name: "Factory" });
+  const pool = page.getByTestId("factory-worktree-pool-section");
+  const purge = pool.getByRole("button", { name: "Purge…", exact: true });
+  await purge.click();
+  await expect(pool.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(slideover).toBeVisible();
+  await expect(purge).toBeFocused();
+  await expect(pool.getByRole("list", { name: "Warm worktree slots" }).getByRole("listitem")).toHaveCount(4);
+  await page.keyboard.press("Escape");
+  await expect(slideover).toHaveCount(0);
+});
+
+test("Autopilot can override a repository-sourced worktree pool size", async ({ page }) => {
+  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&repoPool=1");
+  const pool = page.getByTestId("factory-worktree-pool-section");
+  await expect(pool.getByText("Repo .pwragent/FACTORY.md", { exact: true })).toBeVisible();
+  await pool.getByRole("button", { name: "Fewer warm worktrees" }).click();
+  await expect(pool.getByRole("group", { name: "Warm worktree pool size" })).toContainText("3");
+  await expect(pool.getByText("Profile", { exact: true })).toBeVisible();
+});
+
+test("a rejected pool purge keeps confirmation visible and reports the owner error", async ({ page }) => {
+  await page.setViewportSize({ width: 520, height: 810 });
+  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&failPool=1");
+  const pool = page.getByTestId("factory-worktree-pool-section");
+  await pool.getByRole("button", { name: "Purge…", exact: true }).click();
+  await pool.getByRole("button", { name: "Purge worktrees", exact: true }).click();
+  await expect(pool.getByRole("alert")).toHaveText("Factory owner is unavailable.");
+  await expect(pool.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+});
+
+test("capture Factory worktree pool before and after", async ({ page }) => {
+  test.skip(!CAPTURE_SHOTS, "Screenshots are requested explicitly.");
+  await mkdir(PR_SHOT_DIR, { recursive: true });
+  await page.setViewportSize({ width: 568, height: 1740 });
+  for (const theme of ["light", "dark"]) {
+    for (const [scene, label] of [["policy-before-worktrees", "before"], ["policy-warm-worktrees", "after"]]) {
+      await page.goto(`/factory-guided-setup.html?scene=${scene}&theme=${theme}`);
+      const section = page.getByTestId("factory-placement-isolation-section");
+      await expect(section).toBeVisible();
+      await expect(page.getByTestId("factory-worktree-pool-section")).toHaveCount(label === "after" ? 1 : 0);
+      await section.screenshot({ path: resolve(PR_SHOT_DIR, `pwr-379-${label}-${theme}.png`) });
+    }
+  }
 });
