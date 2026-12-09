@@ -1818,6 +1818,440 @@ describe("sidebar hover cards, modeled", () => {
   });
 });
 
+/*
+ * The `+N PRs` list is one of the sidebar's cards. Oracle: wherever the
+ * pointer rests, exactly the card that place asks for is up, and at no
+ * step do two of the sidebar's cards show together. The list's own row card
+ * (a PR chip in the list) is the list's, beside it, and counts with it.
+ *
+ * Found on the pre-fix code: from a thread's row onto its `+N PRs` chip, the
+ * list opened over the row while the thread's card stayed beside the sidebar.
+ */
+describe("sidebar hover cards with a PR list, modeled", () => {
+  type Spot =
+    | { kind: "outside" }
+    | { kind: "row"; id: "a" | "b" }
+    | { kind: "chip" }
+    | { kind: "more" }
+    | { kind: "list" }
+    | { kind: "listRow" };
+  type Step =
+    | { kind: "go"; to: Spot }
+    | { kind: "click" }
+    | { kind: "wait"; ms: number }
+    | { kind: "settle" }
+    // Dismissals and layout under the pointer: Escape, a press outside the
+    // sidebar, and a scroll of the sidebar.
+    | { kind: "escape" }
+    | { kind: "press" }
+    | { kind: "scroll" };
+
+  const LIST_PRS = [100, 101, 102];
+  const CHIP_PR = 200;
+  const SETTLE_MS = 2_000;
+
+  const spot: fc.Arbitrary<Spot> = fc.oneof(
+    { weight: 1, arbitrary: fc.constant({ kind: "outside" as const }) },
+    { weight: 3, arbitrary: fc.constantFrom("a" as const, "b" as const).map((id) => ({ kind: "row" as const, id })) },
+    { weight: 2, arbitrary: fc.constant({ kind: "chip" as const }) },
+    { weight: 3, arbitrary: fc.constant({ kind: "more" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "list" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "listRow" as const }) },
+  );
+  const step: fc.Arbitrary<Step> = fc.oneof(
+    { weight: 4, arbitrary: spot.map((to) => ({ kind: "go" as const, to })) },
+    {
+      weight: 3,
+      arbitrary: fc.constantFrom(40, 100, 160, 260, 400, 700).map((ms) => ({ kind: "wait" as const, ms })),
+    },
+    { weight: 1, arbitrary: fc.constant({ kind: "click" as const }) },
+    { weight: 1, arbitrary: fc.constant({ kind: "settle" as const }) },
+    { weight: 1, arbitrary: fc.constantFrom("escape" as const, "press" as const, "scroll" as const).map((kind) => ({ kind })) },
+  );
+  const steps = fc.array(step, { minLength: 1, maxLength: 16, size: "max" });
+
+  /** Every sidebar spot the model rests on lies under this point; outside is clear of them all. */
+  const OVER = { clientX: 100, clientY: 140 };
+  const CLEAR = { clientX: 900, clientY: 800 };
+
+  /** A frame at a time, each in its own `act`, as a browser runs timers. */
+  function advance(ms: number): void {
+    for (let left = ms; left > 0; left -= 16) {
+      act(() => vi.advanceTimersByTime(Math.min(16, left)));
+    }
+  }
+
+  function list(): HTMLElement | null {
+    return document.querySelector<HTMLElement>(".pr-rollup-popover");
+  }
+
+  function moreChip(): HTMLElement {
+    return row("a").querySelector<HTMLElement>(".thread-row__pr-overflow [data-pr-rollup]")!;
+  }
+
+  /**
+   * Every sidebar layer up now, by what it is about. The list's own row card
+   * (`row N`) is the one a list row names in `aria-describedby`; any other PR
+   * card (`pr N`), the lead chip's for a listed PR included, is a sidebar card.
+   */
+  function layers(): string[] {
+    const shown = [...document.querySelectorAll<HTMLElement>(".pr-status-card")].map((layer) => {
+      if (layer.classList.contains("sidebar-thread-card")) {
+        return `thread ${["a", "b"].find((id) => layer.textContent?.includes(`Thread ${id}`)) ?? "?"}`;
+      }
+      const number = [...LIST_PRS, CHIP_PR].find((value) => layer.textContent?.includes(`#${value}`));
+      const rowCard = layer.id !== "" && Boolean(list()?.querySelector(
+        `.pr-rollup-popover__row[aria-describedby~="${layer.id}"]`,
+      ));
+      return `${rowCard ? "row" : "pr"} ${number ?? "?"}`;
+    });
+    if (list()) shown.push("list");
+    return shown.sort();
+  }
+
+  function replay(plan: Step[]): void {
+    const view = renderSidebar({
+      threads: [
+        thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) }),
+        thread("b", { updatedAt: 9, prs: [pr(CHIP_PR)] }),
+      ],
+    });
+    // Staleness of a pointer's path is read from `performance.now()`; jsdom
+    // stamps events with the fake clock.
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    try {
+      expect(moreChip()).not.toBeNull();
+      let at: Element = document.body;
+      let spotNow: Spot = { kind: "outside" };
+      // The model's clock, for the hover grace a held list gets on leaving.
+      let clock = 0;
+      const tick = (ms: number): void => {
+        advance(ms);
+        clock += ms;
+      };
+      // After Escape or a press, nothing shows until the pointer moves on.
+      let quiet = false;
+      // A scroll moved the chip while the pointer held the list: leaving the
+      // list (and its grace) closes it, pinned or not; back on the chip, it
+      // rejoins the chip.
+      let anchorLost = false;
+      let leftListAt: number | undefined;
+      // Where a pinned list closed under the pointer, the card a refused hover
+      // asked for may or may not show: no hover retries a refused card.
+      let relaxed = false;
+      const inListSpot = (where: Spot): boolean => where.kind === "list" || where.kind === "listRow";
+      // A held list whose chip moved closes once its leave grace ends.
+      const resolveLostAnchor = (): void => {
+        if (!anchorLost || inListSpot(spotNow) || spotNow.kind === "more") return;
+        if (leftListAt === undefined || clock - leftListAt < HOVER_TRANSITION_GRACE_MS) return;
+        anchorLost = false;
+        pinned = false;
+        rowPr = undefined;
+        relaxed = true;
+      };
+      // A click pins the list, a second closes it: closed there, it stays
+      // closed until the pointer comes back to the chip.
+      let pinned = false;
+      let dismissed = false;
+      // The PR whose row card is up: the list orders its rows. A row's card
+      // stays while the pointer is anywhere in the list, so it can cross the
+      // list to reach the card; leaving the list closes it.
+      let rowPr: string | undefined;
+      const elementFor = (to: Spot): Element | null => {
+        if (to.kind === "outside") return document.body;
+        if (to.kind === "row") return rowTitle(to.id);
+        if (to.kind === "chip") return row("b").querySelector("[data-pr-chip]");
+        if (to.kind === "more") return moreChip();
+        if (to.kind === "list") return list();
+        return list()?.querySelector(".pr-rollup-popover__chip .pr-chip__label") ?? null;
+      };
+      const expected = (): string[] => {
+        if (quiet) return [];
+        const inList = spotNow.kind === "listRow" || spotNow.kind === "list";
+        const rowCard = inList && rowPr ? [`row ${rowPr}`] : [];
+        if (pinned) {
+          // A clicked list holds its place wherever the pointer rests.
+          return ["list", ...rowCard];
+        }
+        switch (spotNow.kind) {
+          case "outside": return [];
+          case "row": return [`thread ${spotNow.id}`];
+          case "chip": return [`pr ${CHIP_PR}`];
+          case "more": return dismissed ? [] : ["list"];
+          case "list": case "listRow": return ["list", ...rowCard];
+        }
+      };
+      const check = (label: string): void => {
+        tick(SETTLE_MS);
+        resolveLostAnchor();
+        const want = expected().sort();
+        const now = layers();
+        if (relaxed && now.length === 0) return;
+        expect({ label, layers: now }).toEqual({ label, layers: want });
+      };
+      plan.forEach((next, index) => {
+        resolveLostAnchor();
+        if (next.kind === "wait") {
+          tick(next.ms);
+        } else if (next.kind === "settle") {
+          check(`settle at step ${index}`);
+        } else if (next.kind === "click") {
+          // Only the `+N PRs` chip is clicked: a click elsewhere opens a thread or a PR.
+          if (spotNow.kind !== "more" || quiet) return;
+          fireEvent.click(moreChip());
+          pinned = !pinned;
+          dismissed = !pinned;
+        } else if (next.kind === "escape" || next.kind === "press") {
+          // A press lands only outside: anywhere else it opens a thread or a PR.
+          if (next.kind === "press" && spotNow.kind !== "outside") return;
+          if (next.kind === "escape") fireEvent.keyDown(document, { key: "Escape" });
+          else fireEvent.pointerDown(document.body, CLEAR);
+          quiet = true;
+          pinned = false;
+          anchorLost = false;
+          rowPr = undefined;
+          relaxed = false;
+        } else if (next.kind === "scroll") {
+          const listUp = list() !== null;
+          fireEvent.scroll(document.querySelector(".sidebar")!);
+          if (listUp && (inListSpot(spotNow)
+            || (leftListAt !== undefined && clock - leftListAt < HOVER_TRANSITION_GRACE_MS && spotNow.kind !== "more"))) {
+            // Held (the pointer is in it, or left it within the grace): it stays.
+            anchorLost = true;
+          } else if (listUp && pinned && spotNow.kind !== "more") {
+            // Nothing holds it and the pointer is not on its chip: it closes.
+            pinned = false;
+            rowPr = undefined;
+            relaxed = true;
+          }
+          // Otherwise the cards follow the triggers the pointer rests on.
+        } else {
+          const to = elementFor(next.to);
+          // Replay guard: the list and its rows exist only while it is up.
+          if (!to || to === at) return;
+          if (inListSpot(spotNow) && !inListSpot(next.to)) leftListAt = clock;
+          move(at, to);
+          fireEvent.mouseMove(to, next.to.kind === "outside" ? CLEAR : OVER);
+          at = to;
+          spotNow = next.to;
+          dismissed = false;
+          quiet = false;
+          relaxed = false;
+          if (next.to.kind === "more") anchorLost = false;
+          if (next.to.kind === "listRow") rowPr = /#(\d+)/.exec(to.textContent ?? "")?.[1];
+          else if (next.to.kind !== "list") rowPr = undefined;
+        }
+        const now = layers();
+        const sidebarCards = now.filter((layer) => layer !== "list" && !layer.startsWith("row "));
+        expect({ step: index, layers: now }, "the list never shows with another sidebar card")
+          .toSatisfy(() => !(list() && sidebarCards.length > 0) && sidebarCards.length <= 1);
+      });
+      check("final");
+    } finally {
+      view.unmount();
+    }
+  }
+
+  // The operator's report: the thread's card stayed up beside the list.
+  it("replaces the thread's card with the list from the row's `+N PRs` chip", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "listRow" } },
+    ]);
+  });
+
+  it("replaces the thread's card with the list at once on a click", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+    ]);
+  });
+
+  // Found by the model: the list's hover delay ignored Escape (and a
+  // scroll, blur or resize), which end a PR chip's delay, so Escape on the
+  // chip still opened the list a moment later.
+  it("opens no list after Escape during the chip's hover delay", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "escape" },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model on the first fix for the case above: a scroll during
+  // the delay ended it even with the pointer still on the chip, where a
+  // tooltip's delay follows its trigger.
+  it("opens the list after a scroll that leaves the chip under the pointer", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "scroll" },
+    ]);
+  });
+
+  // Found by the model: from the list back onto its chip, a scroll within
+  // the list's leave grace counted the list as held, so it closed when the
+  // grace ended, under a pointer resting on its chip.
+  it("keeps a pinned list whose chip the pointer came back to through a scroll", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "scroll" },
+      { kind: "wait", ms: 300 },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model: with the list pinned, a PR chip's card waited out
+  // its delay; Escape closed the list, which claims the key, so the waiting
+  // card never heard it and opened under a pointer just dismissed.
+  it("opens no PR card waiting under a pinned list after Escape closes the list", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+      { kind: "go", to: { kind: "chip" } },
+      { kind: "escape" },
+      { kind: "settle" },
+    ]);
+  });
+
+  // Found by the model: with row b's card up and the pointer resting on row
+  // a (its swap waiting out the rest), a scroll closed the card for row b,
+  // which no longer held the pointer, and cancelled the swap with it: no
+  // card at all for the row under the pointer.
+  it("swaps to the row under the pointer when a scroll ends the other row's card", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "row", id: "b" } },
+      { kind: "wait", ms: 160 },
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "scroll" },
+    ]);
+  });
+
+  it("gives the sidebar back to a PR chip's card from the list", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "chip" } },
+    ]);
+  });
+
+  /*
+   * A pointer still heading for the list keeps it, however slowly it crosses
+   * the rest of its own row: the row's card takes over only once the pointer
+   * stops or turns away. Found on the pre-fix code: the row's card waited
+   * its 600ms delay, then took over while the pointer was still on its way.
+   * Property: for any glide speed toward the list, nothing replaces it while
+   * the pointer moves; once it rests on the row, the row's card does.
+   */
+  it("keeps the list for a pointer crossing its row toward it, at any speed", () => {
+    // jsdom stamps events with the fake clock; the bridge reads staleness
+    // from `performance.now()`, which fake timers leave alone.
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const layout = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      // The list where it opens: past the sidebar's edge, level with the chip.
+      if (this.classList.contains("pr-rollup-popover")) return new DOMRect(450, 120, 340, 200);
+      return layout.call(this);
+    });
+    const cross = (from: Element, to: Element, x: number, y: number): void => {
+      fireEvent.mouseOut(from, { relatedTarget: to, clientX: x, clientY: y });
+      fireEvent.mouseOver(to, { relatedTarget: from, clientX: x, clientY: y });
+      fireEvent.mouseMove(to, { clientX: x, clientY: y });
+    };
+    fc.assert(fc.property(
+      // Pixels per 16ms frame: 1px crosses the row in about two seconds.
+      fc.integer({ min: 1, max: 6 }),
+      (pxPerFrame) => {
+        const view = renderSidebar({ threads: [thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) })] });
+        try {
+          cross(document.querySelector(".sidebar")!, moreChip(), 280, 140);
+          act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+          expect(list()).not.toBeNull();
+          for (const x of [282, 284]) fireEvent.mouseMove(moreChip(), { clientX: x, clientY: 140 });
+          cross(moreChip(), rowTitle("a"), 286, 140);
+          for (let x = 286 + pxPerFrame; x < 440; x += pxPerFrame) {
+            fireEvent.mouseMove(rowTitle("a"), { clientX: x, clientY: 140 });
+            act(() => vi.advanceTimersByTime(16));
+            expect({ x, list: Boolean(list()), threadCard: Boolean(card()) })
+              .toEqual({ x, list: true, threadCard: false });
+          }
+          // At rest on the row, it asks about the row.
+          advance(SETTLE_MS);
+          expect({ list: Boolean(list()), threadCard: card()?.textContent?.includes("Thread a") })
+            .toEqual({ list: false, threadCard: true });
+        } finally {
+          view.unmount();
+        }
+      },
+    ), {
+      numRuns: 5,
+      // The slowest hand, which took longest to fail on the pre-fix code.
+      examples: [[1]],
+    });
+  });
+
+  // Found in review: the wait for a pointer still heading for the list ran
+  // on the host's own timer, so Escape or a scroll that ended the list did
+  // not end it, and the row's card opened under a pointer just dismissed.
+  it.each(["Escape", "scroll"] as const)("ends the wait for a crossing pointer on %s", (how) => {
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const layout = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("pr-rollup-popover")) return new DOMRect(450, 120, 340, 200);
+      return layout.call(this);
+    });
+    const cross = (from: Element, to: Element, x: number, y: number): void => {
+      fireEvent.mouseOut(from, { relatedTarget: to, clientX: x, clientY: y });
+      fireEvent.mouseOver(to, { relatedTarget: from, clientX: x, clientY: y });
+      fireEvent.mouseMove(to, { clientX: x, clientY: y });
+    };
+    renderSidebar({ threads: [thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) })] });
+    cross(document.querySelector(".sidebar")!, moreChip(), 280, 140);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    for (const x of [282, 284]) fireEvent.mouseMove(moreChip(), { clientX: x, clientY: 140 });
+    cross(moreChip(), rowTitle("a"), 286, 140);
+    // Past the row card's own delay, still heading for the list.
+    for (let x = 288; x < 380; x += 2) {
+      fireEvent.mouseMove(rowTitle("a"), { clientX: x, clientY: 140 });
+      act(() => vi.advanceTimersByTime(16));
+    }
+    expect(list()).not.toBeNull();
+    if (how === "Escape") fireEvent.keyDown(document, { key: "Escape" });
+    else fireEvent.scroll(document.querySelector(".sidebar")!);
+    advance(SETTLE_MS);
+    expect({ list: Boolean(list()), threadCard: Boolean(card()) }).toEqual({ list: false, threadCard: false });
+  });
+
+  it("shows the card for wherever the pointer rests", () => {
+    fc.assert(fc.property(steps, (plan) => replay(plan)), {
+      // A mounted sidebar keeps five generated runs (see
+      // docs/property-model-oracle-testing.md). Raise this locally to
+      // search wider; 300 runs passed when the case below was pinned.
+      numRuns: 5,
+      examples: [
+        // Found on the pre-fix code: a clicked list left the row's card
+        // free to open beside it.
+        [[
+          { kind: "go", to: { kind: "more" } },
+          { kind: "click" },
+          { kind: "go", to: { kind: "row", id: "a" } },
+        ]],
+      ],
+    });
+  });
+});
+
 it("keeps Factory's prompt actions off a thread's hover card", () => {
   const submit = vi.fn();
   Object.assign(window, { pwragent: { readFactoryProject: vi.fn(), submitThreadReply: submit } });

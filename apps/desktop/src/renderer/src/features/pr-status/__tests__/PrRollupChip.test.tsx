@@ -535,6 +535,219 @@ describe("PrRollupChip", () => {
     expect(screen.queryByRole("group")).toBeNull();
   });
 
+  describe("in the sidebar", () => {
+    // A 300px sidebar, the chip near its right edge, and the list where the
+    // sidebar's cards open: 10px past its edge, level with the chip.
+    function mockSidebarLayout(): void {
+      vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(340);
+      vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(200);
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("sidebar")) return new DOMRect(0, 0, 300, 900);
+        if (this.hasAttribute("data-pr-rollup")) return new DOMRect(200, 400, 60, 20);
+        if (this.classList.contains("pr-rollup-popover")) return new DOMRect(310, 400, 340, 200);
+        return new DOMRect(0, 380, 300, 56);
+      });
+    }
+
+    function renderInSidebar() {
+      return render(
+        <aside className="sidebar">
+          <PrRollupChip prs={[passing, merged, failing]} repoPrefixedUrls="" threadTitle="Orbit refactor" onOpen={vi.fn()} />
+        </aside>,
+      );
+    }
+
+    // The operator's report: the list opened below its chip, over the rows,
+    // where the thread's card beside the sidebar stayed up with it.
+    it("opens beside the sidebar, level with its chip, as the sidebar's other cards do", () => {
+      vi.useFakeTimers();
+      mockSidebarLayout();
+      const { container } = renderInSidebar();
+      fireEvent.mouseEnter(container.querySelector<HTMLElement>("[data-pr-rollup]")!);
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+      const list = screen.getByRole("group");
+      expect(list.style.left).toBe("310px");
+      expect(list.style.top).toBe("400px");
+      // The rows' chips sit on the side the pointer comes from.
+      expect(list).toHaveClass("pr-rollup-popover--chips-left");
+      // A strip fills the 10px gap from the sidebar's edge, as the sidebar's
+      // other cards draw it, so the way in crosses nothing else.
+      const strip = list.querySelector<HTMLElement>(":scope > .tooltip-hover-bridge")!;
+      expect(strip).not.toBeNull();
+      expect(strip).toHaveAttribute("aria-hidden", "true");
+      expect([strip.style.left, strip.style.width, strip.style.top, strip.style.height])
+        .toEqual(["-10px", "10px", "-400px", "900px"]);
+    });
+
+    // The list beside the sidebar is a row's width from its chip. A pointer
+    // still heading for it keeps it, however long the way takes, as the
+    // sidebar's other cards do; a flat grace lost it on a slow hand.
+    it("keeps the list while the pointer heads for it across the row", () => {
+      vi.useFakeTimers();
+      mockSidebarLayout();
+      const { container } = renderInSidebar();
+      const chip = container.querySelector<HTMLElement>("[data-pr-rollup]")!;
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+      const row = container.querySelector<HTMLElement>(".sidebar")!;
+      fireEvent.mouseMove(chip, { clientX: 258, clientY: 410 });
+      fireEvent.mouseLeave(chip);
+      // 2px a frame, from the chip's edge to the list's: well past the grace.
+      let elapsed = 0;
+      for (let x = 260; x < 310; x += 2) {
+        fireEvent.mouseMove(row, { clientX: x, clientY: 410 + (x - 260) / 5 });
+        act(() => vi.advanceTimersByTime(16));
+        elapsed += 16;
+      }
+      expect(elapsed).toBeGreaterThan(HOVER_TRANSITION_GRACE_MS);
+      const list = screen.getByRole("group");
+      fireEvent.mouseEnter(list);
+      act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS * 2));
+      expect(screen.getByRole("group")).toBeInTheDocument();
+
+      // A row's PR chip in the list still opens that PR's card beside the list.
+      const rowChip = list.querySelector<HTMLElement>(".pr-rollup-popover__item")!;
+      fireEvent.mouseEnter(rowChip, { clientX: 330, clientY: 420 });
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+      expect(screen.getByRole("tooltip")).toHaveClass("pr-status-card");
+      expect(screen.getByRole("group")).toBeInTheDocument();
+
+      // Once the pointer leaves for somewhere else, the list goes.
+      fireEvent.mouseLeave(list);
+      act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS));
+      expect(screen.queryByRole("group")).toBeNull();
+    });
+  });
+
+  /*
+   * The held-card rules the sidebar's other cards keep
+   * (`renderer-implementation-notes.md`), for the list beside the sidebar:
+   *
+   *   A scroll that moves the chip leaves a held list (pointer in it or its
+   *   row card, or focus inside) in place, and the list closes once the
+   *   operator lets go, pinned or not. A list whose chip the pointer still
+   *   rests on follows the chip. Any other closes.
+   *
+   * Found on the pre-fix code: every sidebar scroll closed the list, even
+   * under a pointer resting on one of its rows.
+   */
+  describe("when a sidebar scroll moves its chip", () => {
+    let chipTop = 400;
+    function mockMovingChip(): void {
+      chipTop = 400;
+      vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(340);
+      vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(200);
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("sidebar")) return new DOMRect(0, 0, 300, 700);
+        if (this.hasAttribute("data-pr-rollup")) return new DOMRect(200, chipTop, 60, 20);
+        if (this.classList.contains("pr-rollup-popover")) return new DOMRect(310, 400, 340, 200);
+        if (this.classList.contains("pr-status-card")) return new DOMRect(660, 400, 272, 300);
+        return new DOMRect(0, 380, 300, 56);
+      });
+    }
+
+    function openList(pinned: boolean) {
+      const view = render(
+        <aside className="sidebar">
+          <PrRollupChip prs={[passing, merged, failing]} repoPrefixedUrls="" threadTitle="Orbit refactor" onOpen={vi.fn()} />
+        </aside>,
+      );
+      const chip = view.container.querySelector<HTMLElement>("[data-pr-rollup]")!;
+      if (pinned) {
+        fireEvent.click(chip);
+      } else {
+        fireEvent.mouseEnter(chip);
+        act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+      }
+      return { chip, sidebar: view.container.querySelector<HTMLElement>(".sidebar")!, list: screen.getByRole("group") };
+    }
+
+    // Focus holds only a pinned list: a hovered one closes once the pointer
+    // leaves it, wherever focus is.
+    const cases = [
+      ["pointer", false], ["pointer", true],
+      ["row card", false], ["row card", true],
+      ["focus", true],
+    ] as const;
+    it.each(cases)(
+      "keeps a list held by its %s (pinned: %s) in place, then closes it on letting go",
+      (hold, pinned) => {
+        vi.useFakeTimers();
+        mockMovingChip();
+        const { chip, sidebar, list } = openList(pinned);
+        const row = within(list).getAllByRole("button")[0]!;
+        fireEvent.mouseLeave(chip);
+        fireEvent.mouseEnter(list);
+        if (hold === "row card") {
+          fireEvent.mouseEnter(row.closest("li")!, { clientX: 330, clientY: 420 });
+          act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+          fireEvent.mouseLeave(list);
+          fireEvent.mouseEnter(screen.getByRole("tooltip"));
+        } else if (hold === "focus") {
+          act(() => row.focus());
+          fireEvent.mouseLeave(list);
+          act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS * 2));
+        }
+        const placed = { top: list.style.top, left: list.style.left };
+
+        chipTop = 340;
+        fireEvent.scroll(sidebar);
+        act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS * 2));
+        expect(screen.getByRole("group")).toBe(list);
+        expect({ top: list.style.top, left: list.style.left }).toEqual(placed);
+
+        if (hold === "pointer") fireEvent.mouseLeave(list);
+        else if (hold === "row card") fireEvent.mouseLeave(screen.getByRole("tooltip"));
+        else act(() => row.blur());
+        act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS));
+        expect(screen.queryByRole("group")).toBeNull();
+      },
+    );
+
+    // Found in review: back on the chip of a list a scroll left behind, the
+    // list stayed where the chip had been, and still closed on letting go.
+    it("rejoins its chip when the pointer comes back to it", () => {
+      vi.useFakeTimers();
+      mockMovingChip();
+      const { chip, sidebar, list } = openList(true);
+      fireEvent.mouseEnter(list);
+      chipTop = 340;
+      fireEvent.scroll(sidebar);
+      expect(list.style.top).toBe("400px");
+      fireEvent.mouseLeave(list);
+      fireEvent.mouseEnter(chip);
+      expect(list.style.top).toBe("340px");
+      fireEvent.mouseLeave(chip);
+      fireEvent.mouseEnter(list);
+      fireEvent.mouseLeave(list);
+      act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS * 2));
+      // A pinned list beside its chip again holds its place.
+      expect(screen.getByRole("group")).toBe(list);
+    });
+
+    it.each([false, true])("follows the chip under a resting pointer (pinned: %s)", (pinned) => {
+      vi.useFakeTimers();
+      mockMovingChip();
+      const { chip, sidebar, list } = openList(pinned);
+      fireEvent.mouseMove(chip, { clientX: 230, clientY: 410 });
+      // The chip moves 8px up, still under the pointer.
+      chipTop = 392;
+      fireEvent.scroll(sidebar);
+      expect(screen.getByRole("group")).toBe(list);
+      expect(list.style.top).toBe("392px");
+    });
+
+    it.each([false, true])("closes when nothing holds it (pinned: %s)", (pinned) => {
+      vi.useFakeTimers();
+      mockMovingChip();
+      const { sidebar } = openList(pinned);
+      fireEvent.mouseMove(document.body, { clientX: 900, clientY: 650 });
+      chipTop = 340;
+      fireEvent.scroll(sidebar);
+      expect(screen.queryByRole("group")).toBeNull();
+    });
+  });
+
   it("keeps the hovered list mounted when a transcript update scrolls another pane", () => {
     vi.useFakeTimers();
     const props = {
