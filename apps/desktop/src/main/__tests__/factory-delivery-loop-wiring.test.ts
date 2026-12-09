@@ -1517,6 +1517,23 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(startThread).toHaveBeenCalledTimes(1);
   });
 
+  it("does not use a pool lease as a fallback when the adopted Factory thread is unavailable", async () => {
+    const readBoundWorktree = vi.fn(async () => ({ threadId: "pool-builder", worktreePath: "/tmp/pool/builder" }));
+    const startThread = vi.fn(async () => ({ threadId: "new-builder" }));
+    const submitTurnIfIdle = vi.fn(async () => ({ status: "started" }));
+    await expect(dispatchOrReuseDeliveryLoopThread({
+      workMode: "worktree", prompt: "Continue the adopted issue", requireExistingThread: true,
+      readBoundWorktree, startThread, submitTurnIfIdle,
+      resolveNewBackend: async () => "codex",
+      assertAutomationAllowed: () => {},
+      hasActiveTurn: () => false,
+      getThreadArchivedInMemory: () => false,
+    })).rejects.toThrow("The adopted Factory thread's workspace is unavailable.");
+    expect(readBoundWorktree).not.toHaveBeenCalled();
+    expect(submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(startThread).not.toHaveBeenCalled();
+  });
+
   it("dispatchOrReuseDeliveryLoopThread rejects busy owning threads without dropping prompts and recreates archived-in-overlay or deleted threads", async () => {
     const startThread = vi.fn(async () => ({ threadId: "new-wt-1", worktreePath: "/tmp/wt/new-1" }));
     const baseOps = {

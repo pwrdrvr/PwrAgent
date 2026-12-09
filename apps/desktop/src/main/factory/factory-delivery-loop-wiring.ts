@@ -328,7 +328,9 @@ export async function dispatchOrReuseDeliveryLoopThread(
   reusedOwningThread: boolean;
 }> {
   const { workMode, prompt, hostLabel } = input;
-  const bound = workMode === "worktree" && !input.existingThreadId ? await input.readBoundWorktree?.() : undefined;
+  const bound = workMode === "worktree" && !input.existingThreadId && !input.requireExistingThread
+    ? await input.readBoundWorktree?.()
+    : undefined;
   const existingThreadId = input.existingThreadId ?? bound?.threadId;
   const existingWorktreePath = input.existingWorktreePath ?? bound?.worktreePath;
 
