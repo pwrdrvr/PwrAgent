@@ -97,48 +97,64 @@ test("the pane list covers every section in the Settings nav", async ({ page }) 
   await expect(page.locator(".settings-nav__row")).toHaveCount(PANES.length);
 });
 
-for (const width of WINDOW_WIDTHS) {
-  test(`every switch and segmented row ends at its control, with the label filling the row, at ${width}px`, async ({ page }) => {
-    test.setTimeout(120_000);
-    const rows: CompactRow[] = [];
-    for (const id of PANES) {
-      await openPane(page, id, width);
-      rows.push(...await measureCompactRows(page, id));
+function misplacedRows(rows: CompactRow[]) {
+  return rows.flatMap((row) => {
+    // A control too wide to sit beside the label wraps under it, at the
+    // row's start. That is the only other place it may be.
+    if (row.controlTop >= row.labelBottom - 0.5) {
+      return Math.abs(row.controlLeft - row.labelLeft) <= 1
+        ? []
+        : [{ pane: row.pane, label: row.label, problem: "wrapped control is not under the label" }];
     }
-    const measured = rows.filter((row) => !EXEMPT_LABELS.has(row.label));
-    // The fixture draws dozens of these; a handful means the panes did not load
-    // and every rule below would pass on nothing.
-    expect(measured.filter((row) => row.kind === "switch").length).toBeGreaterThan(40);
-    expect(measured.filter((row) => row.kind === "segmented").length).toBeGreaterThan(5);
-
-    const misplaced = measured.flatMap((row) => {
-      // A control too wide to sit beside the label wraps under it, at the
-      // row's start. That is the only other place it may be.
-      if (row.controlTop >= row.labelBottom - 0.5) {
-        return Math.abs(row.controlLeft - row.labelLeft) <= 1
-          ? []
-          : [{ pane: row.pane, label: row.label, problem: "wrapped control is not under the label" }];
-      }
-      const problems: string[] = [];
-      if (Math.abs(row.controlRight - row.fieldRight) > 1) problems.push("control does not end the row");
-      // Nothing but the gap between the label and the control.
-      if (row.controlLeft - row.labelRight > row.columnGap + 1) problems.push("empty space between label and control");
-      const middle = (row.controlTop + row.controlBottom) / 2;
-      if (middle < row.labelTop || middle > row.labelBottom) problems.push("control is not beside its label");
-      return problems.map((problem) => ({ pane: row.pane, label: row.label, problem }));
-    });
-    expect(misplaced).toEqual([]);
+    const problems: string[] = [];
+    if (Math.abs(row.controlRight - row.fieldRight) > 1) problems.push("control does not end the row");
+    // Nothing but the gap between the label and the control.
+    if (row.controlLeft - row.labelRight > row.columnGap + 1) problems.push("empty space between label and control");
+    const middle = (row.controlTop + row.controlBottom) / 2;
+    if (middle < row.labelTop || middle > row.labelBottom) problems.push("control is not beside its label");
+    return problems.map((problem) => ({ pane: row.pane, label: row.label, problem }));
   });
 }
 
-test("the settings column stops at a reading width on a wide window", async ({ page }) => {
-  for (const pane of ["general", "git", "pricing"]) {
-    await openPane(page, pane, 1600);
-    const widths = await page.locator(".settings-content > *").evaluateAll(
+// One load per pane, measured at every width by resizing it: loading all 22
+// panes once per width made this the slowest file in the renderer-layout job
+// and pushed that job past its 10-minute limit on main.
+test("every switch and segmented row ends at its control at each window width, and the column stops at 880px", async ({ page }) => {
+  test.setTimeout(150_000);
+  const widestFirst = [...WINDOW_WIDTHS].sort((a, b) => b - a);
+  const rows = new Map<number, CompactRow[]>(widestFirst.map((width) => [width, []]));
+  const wideColumns: Array<{ pane: string; width: number }> = [];
+  for (const id of PANES) {
+    await openPane(page, id, widestFirst[0]!);
+    // The widest window is the one whose column the cap has to stop.
+    for (const width of await page.locator(".settings-content > *").evaluateAll(
       (children) => children.map((child) => child.getBoundingClientRect().width),
-    );
-    expect(widths.length).toBeGreaterThan(0);
-    for (const width of widths) expect(width, pane).toBeLessThanOrEqual(880);
+    )) wideColumns.push({ pane: id, width });
+    for (const width of widestFirst) {
+      if (width !== widestFirst[0]) {
+        await page.setViewportSize({ width, height: 1000 });
+        // Let the resize lay out before measuring.
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      }
+      // Measured at the width it claims, not the load's.
+      expect(await page.evaluate(() => window.innerWidth), `${id} viewport`).toBe(width);
+      rows.get(width)!.push(...await measureCompactRows(page, id));
+    }
+  }
+
+  // Soft, so one run reports the column and both widths: these were three
+  // tests before they shared the pane loads, and a failure in one must not
+  // hide the others.
+  expect.soft(wideColumns.length).toBeGreaterThanOrEqual(PANES.length);
+  expect.soft(wideColumns.filter((column) => column.width > 880), "columns wider than 880px").toEqual([]);
+
+  for (const width of widestFirst) {
+    const measured = rows.get(width)!.filter((row) => !EXEMPT_LABELS.has(row.label));
+    // The fixture draws dozens of these; a handful means the panes did not load
+    // and every rule below would pass on nothing.
+    expect.soft(measured.filter((row) => row.kind === "switch").length, `switch rows at ${width}px`).toBeGreaterThan(40);
+    expect.soft(measured.filter((row) => row.kind === "segmented").length, `segmented rows at ${width}px`).toBeGreaterThan(5);
+    expect.soft(misplacedRows(measured), `misplaced rows at ${width}px`).toEqual([]);
   }
 });
 
