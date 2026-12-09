@@ -1159,7 +1159,10 @@ describe("FederationSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rename short name for DESKTOP-17ISFOI" }));
     fireEvent.change(screen.getByLabelText("Short name for DESKTOP-17ISFOI"), { target: { value: "M4 Mini" } });
     fireEvent.keyDown(screen.getByLabelText("Short name for DESKTOP-17ISFOI"), { key: "Enter" });
-    expect(await screen.findByText("Mac-Mini-M4 already uses that name.")).toBeInTheDocument();
+    const refusal = await screen.findByText("Mac-Mini-M4 already uses that name.");
+    // The refusal belongs to the peer being renamed, and shows only there.
+    expect(screen.getByText("DESKTOP-17ISFOI", { selector: "dt" }).closest("div")).toContainElement(refusal);
+    expect(screen.getAllByText("Mac-Mini-M4 already uses that name.")).toHaveLength(1);
     // Escape leaves the editor and hands focus back to Rename.
     fireEvent.keyDown(screen.getByLabelText("Short name for DESKTOP-17ISFOI"), { key: "Escape" });
     expect(screen.queryByLabelText("Short name for DESKTOP-17ISFOI")).not.toBeInTheDocument();

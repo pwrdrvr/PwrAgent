@@ -22,6 +22,19 @@ describe("federationCapabilityLabels", () => {
     ])).toEqual(["Browse and create threads", "Open a remote workspace"]);
   });
 
+  it("names protocol support as a protocol, never as an action the peer allows", () => {
+    // Whether the peer allows these is its receiver permissions' call; the
+    // capability only says the protocol is understood.
+    expect(federationCapabilityLabels(["service_forward_v1", "service_forward_v2", "file_pull", "file_push", "remote_pty"]))
+      .toEqual([
+        "Fast port forwarding protocol",
+        "File pull protocol",
+        "File push protocol",
+        "Port forwarding protocol",
+        "Remote terminal protocol",
+      ]);
+  });
+
   it("names every capability as an action or leaves it out, never as text that is not a label", () => {
     const labels = federationCapabilityLabels([...FEDERATION_CAPABILITIES]);
     expect(labels.length).toBeGreaterThan(20);

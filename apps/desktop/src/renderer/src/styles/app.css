@@ -28069,8 +28069,6 @@ button.stack-display__thread,
   }
 }
 
-/* Celestial identity icon picker: 16px preview + select, in both the
-   Configuration card (local instance) and each peer row. */
 /* Celestial icon Select, in the Configuration card and each peer row. Five
    short names need no more than this, however wide the column. */
 .federation-celestial-picker {
