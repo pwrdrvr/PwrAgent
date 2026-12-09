@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { findLinearPastedImages, type LinearPastedImage } from "@pwragent/shared/linear-paste";
 import {
@@ -30,11 +31,6 @@ const FETCH_TIMEOUT_MS = 60_000;
 const DIRECT_FETCH_TIMEOUT_MS = 15_000;
 /** A signature this close to expiring is left to the MCP. */
 const SIGNATURE_EXPIRY_MARGIN_MS = 10_000;
-
-// The MCP gateway shares one bridge grant among sessions with the same scope
-// key, and closing any of them revokes it. Concurrent Linear pastes overlap on
-// the same connection, so each session gets its own key and closes only itself.
-let sessionCount = 0;
 
 export type LinearPastedImagesOptions = {
   /** The Linear connections to try in order, or `undefined` when the setting is off. */
@@ -207,9 +203,13 @@ async function fetchThroughConnections(
   for (const connectionId of connectionIds) {
     let session: Awaited<ReturnType<LinearPastedImagesOptions["openSession"]>> | undefined;
     try {
+      // The MCP gateway (and shared owner broker across instances on the same
+      // profile) keys bridge grants by connection and scope key, and closing
+      // any session revokes the shared grant. Give each paste session a UUID
+      // so concurrent pastes within or across processes close only themselves.
       session = await options.openSession({
         connectionId,
-        scopeKey: JSON.stringify([LINEAR_SCOPE_NAME, String(sessionCount += 1)]),
+        scopeKey: JSON.stringify([LINEAR_SCOPE_NAME, randomUUID()]),
         signal,
       });
       const result = await session.callTool(EXTRACT_IMAGES_TOOL, {

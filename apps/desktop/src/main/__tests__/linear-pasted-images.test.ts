@@ -221,6 +221,70 @@ describe("fetchLinearPastedImages", () => {
     });
   });
 
+  it("keeps concurrent Linear paste sessions alive across separate instances sharing a broker", async () => {
+    // Two PwrAgent instances sharing a profile register bridges with one owner
+    // broker keyed by `${connectionId}:${scopeKey}`. Fresh module loads model
+    // two separate processes whose first Linear pastes overlap on the broker.
+    vi.resetModules();
+    const firstInstance = await import("../mcp-connections/linear-pasted-images");
+    vi.resetModules();
+    const secondInstance = await import("../mcp-connections/linear-pasted-images");
+
+    const grants = new Map<string, { revoked: boolean }>();
+    let openedCount = 0;
+    let announceBothOpened!: () => void;
+    const bothOpened = new Promise<void>((resolve) => { announceBothOpened = resolve; });
+    let announceClose!: () => void;
+    const firstClose = new Promise<void>((resolve) => { announceClose = resolve; });
+
+    const opts: LinearPastedImagesOptions = {
+      connectionIds: ["linear"],
+      fetch: vi.fn(async () => {
+        throw new Error("unexpected direct fetch");
+      }),
+      now: () => NOW,
+      openSession: async ({ connectionId, scopeKey }) => {
+        const key = `${connectionId}:${scopeKey}`;
+        const grant = grants.get(key) ?? { revoked: false };
+        grants.set(key, grant);
+        openedCount += 1;
+        if (openedCount === 2) announceBothOpened();
+        return {
+          callTool: async (_name, args) => {
+            const markdown = String(args.markdown ?? "");
+            const isSecond = markdown.includes(`${FILE}-b`);
+            await (isSecond ? firstClose : bothOpened);
+            if (grant.revoked) throw new Error("MCP bridge grant was revoked.");
+            return {
+              content: [{ type: "image", data: PNG, mimeType: "image/png" }],
+            };
+          },
+          close: () => {
+            grant.revoked = true;
+            grants.delete(key);
+            announceClose();
+          },
+        };
+      },
+    };
+
+    const [first, second] = await Promise.all([
+      firstInstance.fetchLinearPastedImages(pasted(signed(`${FILE}-a`, -60), "a.png"), opts),
+      secondInstance.fetchLinearPastedImages(pasted(signed(`${FILE}-b`, -60), "b.png"), opts),
+    ]);
+
+    expect(first).toEqual({
+      status: "fetched",
+      failed: 0,
+      images: [{ name: "a.png", mimeType: "image/png", dataBase64: PNG }],
+    });
+    expect(second).toEqual({
+      status: "fetched",
+      failed: 0,
+      images: [{ name: "b.png", mimeType: "image/png", dataBase64: PNG }],
+    });
+  });
+
   it("isolates bridge grants across arbitrary interleavings of concurrent paste fetches", async () => {
     await fc.assert(
       fc.asyncProperty(
