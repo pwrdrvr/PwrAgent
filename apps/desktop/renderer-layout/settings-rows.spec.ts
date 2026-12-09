@@ -159,9 +159,9 @@ test("every switch and segmented row ends at its control at each window width, a
     // and every rule below would pass on nothing.
     expect.soft(measured.filter((row) => row.kind === "switch").length, `switch rows at ${width}px`).toBeGreaterThan(40);
     expect.soft(measured.filter((row) => row.kind === "segmented").length, `segmented rows at ${width}px`).toBeGreaterThan(5);
-    // Git's GitHub Enterprise host rows: two saved, one discovered.
+    // Git's GitHub Enterprise host rows: three saved, one discovered.
     expect.soft(measured.filter((row) => row.pane === "git" && row.label.startsWith("ghe.")).map((row) => row.label).sort(), `enterprise host rows at ${width}px`)
-      .toEqual(["ghe.build.example", "ghe.design.example", "ghe.example.com"]);
+      .toEqual(["ghe.build.example", "ghe.design.example", "ghe.example.com", "ghe.port.example:8443"]);
     expect.soft(misplacedRows(measured), `misplaced rows at ${width}px`).toEqual([]);
   }
 });

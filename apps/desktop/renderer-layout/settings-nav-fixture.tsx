@@ -26,9 +26,10 @@ document.documentElement.setAttribute("data-platform", "darwin");
 (window as Window & { pwragent?: DesktopApi }).pwragent = { platform: "darwin" };
 
 const pane = params.get("pane") as SettingsSection | null;
-// `?ghe=1` saves two contrived GitHub Enterprise hosts, so Git's host list
+// `?ghe=1` saves three contrived GitHub Enterprise hosts, so Git's host list
 // draws its rows: one signed in with an account picker, one allowed but not
-// signed in (Remove and a sign-in hint), and one discovered but off.
+// signed in (Remove and the `gh auth login` hint), one with a port (Remove and
+// the GH_HOST environment hint), and one discovered but off.
 const enterpriseHosts = params.get("ghe") === "1";
 const baseSnapshot = pane ? createSettingsSnapshot() : undefined;
 // `?gateway=off`: the PwrAgent MCP gateway is switched off in config.
@@ -40,7 +41,7 @@ const snapshot = baseSnapshot && enterpriseHosts
       ...baseSnapshot,
       git: {
         ...baseSnapshot.git,
-        githubEnterpriseHosts: { value: ["ghe.example.com", "ghe.build.example"], source: "config" as const, revision: "fixture" },
+        githubEnterpriseHosts: { value: ["ghe.example.com", "ghe.build.example", "ghe.port.example:8443"], source: "config" as const, revision: "fixture" },
         githubEnterpriseAccounts: [],
       },
     }
