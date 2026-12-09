@@ -8812,7 +8812,7 @@ describe("App", () => {
     await screen.findByRole("heading", { level: 2, name: "Build Codex client" });
     const browseSection = screen.getByRole("region", { name: "Thread browser" });
     fireEvent.click(await within(browseSection).findByRole("button", {
-      name: "Question: Which region should we deploy to?",
+      name: "Question: Which region should we deploy to?, unread",
     }));
 
     await screen.findByRole("heading", { level: 2, name: "Deploy the gateway" });
@@ -8835,7 +8835,7 @@ describe("App", () => {
 
     const browseSection = screen.getByRole("region", { name: "Thread browser" });
     fireEvent.click(await within(browseSection).findByRole("button", {
-      name: "Question: Which region should we deploy to?",
+      name: "Question: Which region should we deploy to?, unread",
     }));
 
     await screen.findByRole("heading", { level: 2, name: "Build Codex client" });

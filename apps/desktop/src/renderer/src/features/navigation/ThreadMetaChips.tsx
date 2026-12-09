@@ -268,6 +268,11 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
     ? openContinueAfter ? `${dependency.tooltip}\nClick to manage` : dependency.tooltip
     : "";
   const openItemCount = openTodos.length + waits.length;
+  // With one wait and no cards, the wait chip already names the only open
+  // item. The count chip would repeat it, so the wait chip carries the item's
+  // unread state instead.
+  const leadWaitIsOnlyItem = openTodos.length === 0 && waits.length === 1;
+  const leadWaitUnread = leadWaitIsOnlyItem && unreadItemCount > 0;
   // "to-do" while only cards are open, so the chip names what it counts.
   const openItemNoun = waits.length === 0 ? "to-do" : "item";
   // The row would open the thread as it was left; the chip also brings its
@@ -508,14 +513,15 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
 
       {leadWait ? (
         <span
-          aria-label={`${operatorWaitLabel(leadWait)}: ${leadWait.title}`}
+          aria-label={`${operatorWaitLabel(leadWait)}: ${leadWait.title}${leadWaitUnread ? ", unread" : ""}`}
           role={openQuestion ? "button" : "img"}
           tabIndex={openQuestion ? 0 : undefined}
           data-card-fact="todos"
           className={`thread-row__chip thread-row__chip--essential ${
             isBlockingWait(leadWait) ? "thread-row__chip--approval" : "thread-row__chip--question"
-          }`}
+          }${leadWaitUnread ? " is-unread" : ""}`}
           data-thread-wait={leadWait.kind}
+          data-unread={leadWaitUnread ? unreadItemCount : undefined}
           onBlur={openQuestion ? leaveTooltip : undefined}
           onClick={openQuestion ? openLeadQuestion : undefined}
           onFocus={openQuestion
@@ -531,7 +537,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         </span>
       ) : null}
 
-      {openItemCount > 0 ? (
+      {openItemCount > 0 && !leadWaitIsOnlyItem ? (
         <span
           aria-label={`${openItemCount} open ${openItemNoun}${openItemCount === 1 ? "" : "s"}${
             unreadItemCount > 0 ? `, ${unreadItemCount} unread` : ""
