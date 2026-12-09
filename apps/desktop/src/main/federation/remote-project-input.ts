@@ -10,10 +10,12 @@ export const REMOTE_PROJECT_MAX_PATH_BYTES = 4096;
 const MAX_SEGMENTS = 48;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/i;
 
+export const REMOTE_PROJECT_STAGING_PREFIX = ".pwragent-clone-";
+
 export function isRemoteProjectFolderName(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 255
     && !/[<>:"/\\|?*\p{Cc}]/u.test(value) && !/[. ]$/.test(value)
-    && value.toLowerCase() !== ".git"
+    && value.toLowerCase() !== ".git" && !value.toLowerCase().startsWith(REMOTE_PROJECT_STAGING_PREFIX)
     && !WINDOWS_DEVICE.test(value.split(".")[0]!.trimEnd());
 }
 

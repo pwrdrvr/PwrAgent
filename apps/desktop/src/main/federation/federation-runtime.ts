@@ -2532,6 +2532,7 @@ export class DesktopFederationRuntime {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    const cloneDrain = this.remoteProjectService?.drainClones();
     this.localEventStream.flush();
     this.blobLifetime.abort(new Error("Federation stopped."));
     this.parked = false;
@@ -2627,6 +2628,7 @@ export class DesktopFederationRuntime {
     this.gatewayListenerError = undefined;
     this.setCloudflareSignInRequired(undefined);
     this.setCloudflareSignInExpiring(undefined);
+    await cloneDrain;
   }
 
   async setDetailedTrafficCapture(enabled: boolean): Promise<ReadFederationActivityResponse> {
@@ -3675,6 +3677,14 @@ export class DesktopFederationRuntime {
 
   setRemoteProjectService(service: RemoteProjectService): void {
     this.remoteProjectService = service;
+  }
+
+  abortRemoteProjectClones(): void {
+    this.remoteProjectService?.abortClones();
+  }
+
+  drainRemoteProjectClones(): Promise<void> | undefined {
+    return this.remoteProjectService?.drainClones();
   }
 
   remoteProjectViewerIsUncontained(instanceId: string): boolean {
@@ -5312,7 +5322,7 @@ export class DesktopFederationRuntime {
       backend: localBackendOperations(() => this.receiverPermissions()),
       remoteProjects: async (source, action, input) => {
         const service = this.remoteProjectService;
-        if (!service || !this.remoteProjectViewerIsUncontained(source)
+        if (this.stopping || !service || !this.remoteProjectViewerIsUncontained(source)
           || !this.remoteTargetSupportsCapability({ scope: "remote", instanceId: source }, REMOTE_PROJECT_MANAGEMENT_CAPABILITY)) {
           throw new FederationRoleDeniedError("This viewer needs a project-management grant on the owning instance.");
         }

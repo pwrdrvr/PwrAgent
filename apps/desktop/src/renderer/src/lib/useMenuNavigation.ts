@@ -89,6 +89,7 @@ export function useMenuNavigation({
     open,
     onDismiss: onClose,
     surfaceRef: menuRef,
+    dismissOnExternalFocus: !focusOnOpen,
     ...(triggerRef === undefined ? {} : { triggerRef }),
   });
 

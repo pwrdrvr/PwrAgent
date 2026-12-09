@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -150,8 +150,79 @@ it("never removes or registers an unrelated folder that replaced a clone's claim
     },
   });
   await expect(service.handle("viewer", "clone", cloneRequest(root))).rejects.toThrow("could not safely clean up");
-  expect((await stat(path.join(root, "sample", "keep"))).isFile()).toBe(true);
+  await expect(stat(path.join(root, "sample"))).rejects.toMatchObject({ code: "ENOENT" });
+  const entries = await readdir(root);
+  const staged = entries.find((entry) => entry.startsWith(".pwragent-clone-"));
+  expect(staged).toBeDefined();
+  expect((await stat(path.join(root, staged!, "keep"))).isFile()).toBe(true);
   expect(register).not.toHaveBeenCalled();
+});
+
+it("stages Git privately, fences descendants, and preserves a destination that appears during checkout", async () => {
+  const active = Promise.withResolvers<string>();
+  const finish = Promise.withResolvers<void>();
+  const register = vi.fn(async () => {});
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register,
+    clone: async ({ cwd }) => {
+      active.resolve(cwd);
+      await finish.promise;
+      await writeFile(path.join(cwd, "clone-file"), "checkout");
+    },
+  });
+  const clone = service.handle("viewer", "clone", cloneRequest(root));
+  const failed = expect(clone).rejects.toThrow("already exists");
+  const staging = await active.promise;
+  const destination = path.join(root, "sample");
+  expect(staging).not.toBe(destination);
+  await mkdir(path.join(destination, "child"), { recursive: true });
+  await writeFile(path.join(destination, "keep"), "owner data");
+  const location = { root, segments: ["sample", "child"] };
+  for (const action of ["browse", "register"] as const) {
+    await expect(service.handle("viewer", action, { action, location })).rejects.toThrow("still being cloned");
+  }
+  await expect(service.handle("viewer", "browse", { action: "browse", location: { root, segments: [] } }))
+    .resolves.toEqual({ action: "browse", folders: [], truncated: false });
+  finish.resolve();
+  await failed;
+  expect(await readdir(root)).toEqual(["sample"]);
+  expect((await stat(path.join(destination, "keep"))).isFile()).toBe(true);
+  expect(register).not.toHaveBeenCalled();
+});
+
+it("drains a cancelled checkout and its staging cleanup before owner shutdown completes", async () => {
+  const active = Promise.withResolvers<void>();
+  const abortSeen = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const register = vi.fn(async () => {});
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register,
+    clone: async ({ cwd, signal }) => {
+      await writeFile(path.join(cwd, "clone-file"), "checkout");
+      signal.addEventListener("abort", () => abortSeen.resolve(), { once: true });
+      active.resolve();
+      await finish.promise;
+      signal.throwIfAborted();
+    },
+  });
+  const failed = expect(service.handle("viewer", "clone", cloneRequest(root))).rejects.toThrow("owning instance is stopping");
+  await active.promise;
+  let drained = false;
+  const drain = service.drainClones().then(() => { drained = true; });
+  await abortSeen.promise;
+  expect(drained).toBe(false);
+  finish.resolve();
+  await drain;
+  await failed;
+  expect(await readdir(root)).toEqual([]);
+  expect(register).not.toHaveBeenCalled();
+});
+
+it("returns the owner-persisted legacy key with the canonical folder path", async () => {
+  await mkdir(path.join(root, "Sample"));
+  const directoryPath = path.join(root, "Sample").replaceAll("\\", "/");
+  const legacyKey = `directory:${directoryPath.toLowerCase()}`;
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register: async () => legacyKey });
+  await expect(service.handle("viewer", "register", { action: "register", location: { root, segments: ["Sample"] } }))
+    .resolves.toMatchObject({ project: { directoryKey: legacyKey, directoryPath } });
 });
 
 it("refuses an escaping realpath even when the earlier directory check accepted the entry", async () => {

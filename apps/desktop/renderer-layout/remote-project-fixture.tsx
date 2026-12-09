@@ -17,7 +17,8 @@ const invoke: InvokeRemoteProject = async (_instanceId, request) => {
     case "browse": {
       if (request.location.segments[0] === "restricted") throw new Error("The folder is unavailable.");
       const folders = request.location.segments.length ? [] : ["docs", "orbit-web", "restricted"];
-      return { action: request.action, folders: folders.filter((folder) => !request.filter || folder.includes(request.filter)), truncated: false };
+      return { action: request.action, folders: folders.filter((folder) => !request.filter || folder.includes(request.filter)),
+        truncated: params.has("wide") && request.location.segments.length === 0 };
     }
     case "clone":
       if (request.url.includes("/private")) throw new Error("The repository could not be accessed. Check Git credentials on the owning instance.");
@@ -46,6 +47,7 @@ function Fixture() {
         setOpener(undefined);
       }} /> : null}
     <output>{started}</output>
+    {params.has("external-focus") ? <input aria-label="Compose message" /> : null}
   </main>;
 }
 

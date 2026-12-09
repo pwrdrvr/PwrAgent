@@ -6,6 +6,7 @@ type Layer = {
   triggerRef?: RefObject<HTMLElement | null>;
   getPortaledSurface?: () => HTMLElement | null;
   tabThrough?: boolean;
+  dismissOnExternalFocus?: boolean;
   /** Read at dismiss time, so a re-rendered callback is never stale. */
   onDismiss: RefObject<() => void>;
 };
@@ -101,7 +102,8 @@ function focusedLayer(): Layer | undefined {
 function onGlobalKeyDown(event: KeyboardEvent): void {
   if ((event.key !== "Escape" && event.key !== "Tab") || event.defaultPrevented || event.isComposing) return;
   if (event.key === "Tab" && !openLayers.some((layer) => layer.tabThrough)) return;
-  const owner = focusedLayer();
+  const owner = focusedLayer()
+    ?? (event.key === "Escape" ? openLayers.findLast((layer) => layer.dismissOnExternalFocus) : undefined);
   if (owner === undefined) return;
   if (event.key === "Tab") {
     // A non-modal portal sits at the end of the document. At either edge,
@@ -158,6 +160,7 @@ export function useDismissableLayer({
   triggerRef,
   getPortaledSurface,
   tabThrough,
+  dismissOnExternalFocus,
 }: {
   open: boolean;
   onDismiss: () => void;
@@ -167,6 +170,8 @@ export function useDismissableLayer({
   triggerRef?: RefObject<HTMLElement | null>;
   /** Let Tab leave a non-modal portal in its trigger’s document order. */
   tabThrough?: boolean;
+  /** A hover preview can dismiss while an unrelated control keeps focus. */
+  dismissOnExternalFocus?: boolean;
   /** A control surface rendered in a separate portal but owned by this layer. */
   getPortaledSurface?: () => HTMLElement | null;
 }): void {
@@ -182,13 +187,14 @@ export function useDismissableLayer({
     const layer: Layer = {
       surfaceRef,
       tabThrough,
+      dismissOnExternalFocus,
       onDismiss: onDismissRef,
       ...(triggerRef === undefined ? {} : { triggerRef }),
       ...(getPortaledSurface === undefined ? {} : { getPortaledSurface }),
     };
     register(layer);
     return () => unregister(layer);
-  }, [open, surfaceRef, triggerRef, getPortaledSurface, tabThrough]);
+  }, [open, surfaceRef, triggerRef, getPortaledSurface, tabThrough, dismissOnExternalFocus]);
 }
 
 /**

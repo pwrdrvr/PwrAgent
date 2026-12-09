@@ -689,6 +689,9 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     setAgentEventPublisher: vi.fn(),
     setEnvironmentSetupProgressPublisher: vi.fn(),
     setFactoryPeerHandler: vi.fn(),
+    setRemoteProjectService: vi.fn(),
+    abortRemoteProjectClones: vi.fn(),
+    drainRemoteProjectClones: vi.fn(),
     shutdown: { exiting: federationShutdownExitingMock },
     hydrateLiveThreadMessageOrigin: (event: AgentEvent) => event,
     restart: federationRuntimeRestartMock,
@@ -1027,6 +1030,7 @@ describe("bootstrapApp", async () => {
       return [name];
     });
     const handlers = [
+      "federation.setRemoteProjectService",
       ...coreHandlers,
       "registry.setThreadAutoCompactionReader",
       "registry.setThreadTurnRecoveryReader",

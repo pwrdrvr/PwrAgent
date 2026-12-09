@@ -6030,6 +6030,35 @@ describe("useThreadNavigation", () => {
     });
   });
 
+  it("opens a newly registered federated project before the owner's directory pages arrive", async () => {
+    const target = { scope: "remote" as const, instanceId: "studio" };
+    const project = { directoryKey: "directory:/remote/new-project", directoryLabel: "New project", directoryPath: "/remote/new-project" };
+    const defaults = { backend: "codex" as const, executionMode: "default" as const };
+    const inventory = Promise.withResolvers<void>();
+    const getNavigationQueryPage = vi.fn<NonNullable<DesktopApi["getNavigationQueryPage"]>>(async (request) => {
+      if (request.federationTarget?.scope === "remote") await inventory.promise;
+      return navigationQueryFixture(request, {
+        backend: "all", fetchedAt: 1, unchanged: false, inboxThreadKeys: [], threads: [], directories: [], launchpadDefaults: defaults,
+      });
+    });
+    const ensureDirectoryLaunchpad = vi.fn<NonNullable<DesktopApi["ensureDirectoryLaunchpad"]>>(async (request) => ({
+      launchpad: {
+        ...request, backend: "codex", executionMode: "default", prompt: "", workMode: "local", createdAt: 1, updatedAt: 2,
+      },
+      defaults,
+    }));
+    const api: DesktopApi = { ensureDirectoryLaunchpad, getNavigationQueryPage, onAgentEvent: () => () => undefined };
+    const { result } = renderHook(() => useThreadNavigation(api));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    try {
+      await act(async () => { void result.current.openRegisteredFederatedProject(target, project); });
+      expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({ ...project, federationTarget: target }));
+      expect(result.current.selectedLaunchpad?.directoryKey).toBe(project.directoryKey);
+    } finally {
+      await act(async () => inventory.resolve());
+    }
+  });
+
   it("brings back an offline peer's composer from its last session, and only while it lives", async () => {
     const studio = { scope: "remote" as const, instanceId: "studio" };
     const tower = { scope: "remote" as const, instanceId: "tower" };

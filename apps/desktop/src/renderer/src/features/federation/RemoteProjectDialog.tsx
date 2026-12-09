@@ -174,7 +174,7 @@ export function RemoteProjectDialog({ instanceId, machine, invoke, returnFocus, 
   };
 
   const handleFolderKey = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.metaKey || event.ctrlKey || event.altKey || busy) return;
+    if (event.target !== event.currentTarget || event.metaKey || event.ctrlKey || event.altKey || busy) return;
     switch (event.key) {
       case "ArrowDown": moveSelection(activeIndex + 1); break;
       case "ArrowUp": moveSelection(activeIndex - 1); break;
@@ -241,6 +241,7 @@ export function RemoteProjectDialog({ instanceId, machine, invoke, returnFocus, 
             <div ref={outcome} tabIndex={-1} role="status" className="remote-project__success">
               <strong><CheckIcon size={16} /> {added.directoryLabel} is a project on {machine}</strong>
               <code>{added.directoryPath}</code>
+              {mode === "clone" ? <p>Repositories that use Git LFS keep their large files as pointers until fetched on {machine}.</p> : null}
             </div>
           ) : failed ? (
             <div ref={outcome} tabIndex={-1} role="alert" className="remote-project__error">
@@ -311,34 +312,39 @@ export function RemoteProjectDialog({ instanceId, machine, invoke, returnFocus, 
                       aria-label="Filter folders" readOnly={busy}
                       onChange={(event) => { setFilter(event.target.value); setBrowse({ state: "loading" }); setSelected(undefined); }}
                       onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); list.current?.focus(); } }} />
-                    {browse.state === "failed" ? (
-                      <div className="remote-project__folder-state" role="alert">
-                        <strong>{machine} can’t read {segments.at(-1) ?? folderLabel(root)}</strong>
-                        <p>{browse.message}</p>
-                        {segments.length ? <button className="button" type="button"
-                          onClick={() => changeLocation(segments.slice(0, -1), segments.at(-1))}>Go back</button> : null}
+                    <div className="remote-project__folders" role={folders.length ? "listbox" : "group"} tabIndex={0} ref={list}
+                      aria-label={folders.length ? "Folders" : "Folder browser"} aria-busy={browse.state === "loading"}
+                      aria-activedescendant={activeIndex >= 0 ? `${id}-folder-${activeIndex}` : undefined}
+                      onKeyDown={handleFolderKey} onFocus={() => { if (activeIndex < 0 && filter && folders.length) moveSelection(0); }}>
+                      {folders.map((folder, index) => (
+                        <div key={folder} id={`${id}-folder-${index}`} role="option" aria-selected={folder === currentSelection}
+                          onClick={() => { if (!busy) { list.current?.focus(); setSelected(folder); } }}
+                          onDoubleClick={() => { if (!busy) changeLocation([...segments, folder]); }}>
+                          <FolderIcon size={15} /><span>{folder}</span><ChevronRightIcon size={13} />
+                        </div>
+                      ))}
+                      {browse.state === "failed" ? (
+                        <div className="remote-project__folder-state" role="alert">
+                          <strong>{machine} can’t read {segments.at(-1) ?? folderLabel(root)}</strong>
+                          <p>{browse.message}</p>
+                          {segments.length ? <button className="button" type="button" onClick={() => {
+                            list.current?.focus();
+                            changeLocation(segments.slice(0, -1), segments.at(-1));
+                          }}>Go back</button> : null}
+                        </div>
+                      ) : null}
+                      {browse.state === "loading" ? <p className="remote-project__folder-state" role="status">Loading folders on {machine}…</p>
+                        : browse.state === "ready" && folders.length === 0 ? <p className="remote-project__folder-state" role="status">{filter ? "No matching folders in this listing." : "This folder has no subfolders."}</p> : null}
+                    </div>
+                    {browse.state === "ready" && browse.truncated ? (
+                      <div className="remote-project__folder-state">
+                        <p>This listing is limited. Filter the results or open a folder by its exact name.</p>
+                        {filter ? <button type="button" className="remote-project__text-button" disabled={busy} onClick={() => {
+                          list.current?.focus();
+                          changeLocation([...segments, filter]);
+                        }}>Open folder named {filter}</button> : null}
                       </div>
-                    ) : (
-                      <>
-                        {folders.length ? <div className="remote-project__folders" role="listbox" tabIndex={0} ref={list}
-                          aria-label="Folders" aria-busy={browse.state === "loading"}
-                          aria-activedescendant={activeIndex >= 0 ? `${id}-folder-${activeIndex}` : undefined}
-                          onKeyDown={handleFolderKey} onFocus={() => { if (activeIndex < 0 && filter) moveSelection(0); }}>
-                          {folders.map((folder, index) => (
-                            <div key={folder} id={`${id}-folder-${index}`} role="option" aria-selected={folder === currentSelection}
-                              onClick={() => { if (!busy) { list.current?.focus(); setSelected(folder); } }}
-                              onDoubleClick={() => { if (!busy) changeLocation([...segments, folder]); }}>
-                              <FolderIcon size={15} /><span>{folder}</span><ChevronRightIcon size={13} />
-                            </div>
-                          ))}
-                        </div> : null}
-                        {browse.state === "loading" ? <p className="remote-project__folder-state" role="status">Loading folders on {machine}…</p>
-                          : folders.length === 0 ? <p className="remote-project__folder-state" role="status">{filter ? "No matching folders in this listing." : "This folder has no subfolders."}</p> : null}
-                        {browse.state === "ready" && browse.truncated ? (
-                          <p className="remote-project__folder-state">This listing is limited. Filter by name to narrow the results.</p>
-                        ) : null}
-                      </>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               )}

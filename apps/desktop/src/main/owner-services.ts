@@ -165,6 +165,7 @@ import type {
 import { createStarMapAgentToolsHandler } from "./star-map/star-map-agent-tools-service";
 import { createFederationAgentToolsHandler } from "./federation/federation-agent-tools-service";
 import { RemoteProjectService, remoteProjectLaunchpadRequest } from "./federation/remote-project-service";
+import { resolveDirectoryRegistrationKey } from "./app-server/directory-registration-service";
 import { readGithubAuthToken } from "./pr-status/github-graphql-client";
 import { discoverGhCommands } from "./settings/gh-discovery";
 import { createFederatedThreadInspectionHandler } from "./federation/federated-thread-inspection-service";
@@ -596,14 +597,16 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       roots: () => host.runtimePolicy
         ? (host.runtimePolicy.remoteProjectWorkspaceRoot ? [host.runtimePolicy.remoteProjectWorkspaceRoot] : [])
         : settings.readFederationConfig().remoteProjectRoots ?? [],
-      canManageProjects: (source) => federationRuntime.remoteProjectViewerIsUncontained(source)
+      canManageProjects: (source) => !ownerShutdownStarted && federationRuntime.remoteProjectViewerIsUncontained(source)
         && settings.readFederationConfig().remoteProjectManagerIds?.includes(source) === true,
       readGithubToken: async () => {
         const gh = await discoverGhCommands({ configuredCommand: settings.resolveGhCommandPreference() });
         return gh.selectedCommand ? readGithubAuthToken(gh.selectedCommand, "github.com") : null;
       },
       register: async (project) => {
-        await registry.ensureDirectoryLaunchpad(remoteProjectLaunchpadRequest(project));
+        const directoryKey = await resolveDirectoryRegistrationKey(project.directoryPath, () => launchpadStore.listDirectoryLaunchpads());
+        const response = await registry.ensureDirectoryLaunchpad(remoteProjectLaunchpadRequest({ ...project, directoryKey }));
+        return response.launchpad.directoryKey;
       },
     }));
   }
@@ -2791,6 +2794,7 @@ export function prepareOwnerShutdown(): void {
   catch (error) { mainLog.error("archive cleanup quit checkpoint failed", { error: error instanceof Error ? error.message : String(error) }); }
   // Announce while the sockets and publishers still exist. No peer acknowledgement wait.
   getExistingDesktopFederationRuntime()?.shutdown.exiting();
+  getExistingDesktopFederationRuntime()?.abortRemoteProjectClones();
   getExistingRuntimeMessagingLeaseCoordinator()?.stopRecovery();
   getExistingRuntimeFederationLeaseCoordinator()?.stopRecovery();
   void closeOwnerCommandDiscovery().catch((error: unknown) => {
@@ -2832,6 +2836,8 @@ export async function disposeOwnerServices(source: string, remainingTimeoutMs?: 
   ownerShutdownStarted = true;
   mainProcessShutdownPromise ??= (async () => {
     prepareDesktopAutomationShutdown();
+    const cloneDrain = getExistingDesktopFederationRuntime()?.drainRemoteProjectClones();
+    if (cloneDrain) await cloneDrain;
     const checkoutShutdown = disposeResourceCheckouts(remainingTimeoutMs === undefined ? undefined : Math.min(2_000, remainingTimeoutMs))
       .catch((error: unknown) => mainLog.warn("checkout shutdown failed", { error: String(error) }));
     try {

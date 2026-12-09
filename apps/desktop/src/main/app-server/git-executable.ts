@@ -137,7 +137,7 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
           env,
           cwd: childCwd,
           keepDrainEvidenceOnStop: true,
-          compiledLauncher: options.purpose && COMPILED_WINDOWS_JOB_PURPOSES.has(options.purpose)
+          compiledLauncher: options.bundledOnly || (options.purpose && COMPILED_WINDOWS_JOB_PURPOSES.has(options.purpose))
             ? windowsJobLauncherPath() : undefined,
         })
       : undefined;

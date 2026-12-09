@@ -3529,7 +3529,7 @@ export function useThreadNavigation(
     localDirectory: ProjectIdentity,
     targetLabel?: string,
   ) => Promise<void>;
-  openRegisteredFederatedProject: (target: FederationRemoteTarget, directoryKey: string) => Promise<void>;
+  openRegisteredFederatedProject: (target: FederationRemoteTarget, project: import("@pwragent/shared/contracts/remote-projects").RegisteredRemoteProject) => Promise<void>;
   /**
    * The branch a sub-thread's new worktree would start from on `instanceId`
    * (undefined is this machine); undefined when it has no such project.
@@ -8397,12 +8397,26 @@ export function useThreadNavigation(
   );
 
   const openRegisteredFederatedProject = useCallback(
-    (target: FederationRemoteTarget, directoryKey: string) => openFederatedLaunchpadFromOwnerIndex(
-      target,
-      (directories) => directories.find((directory) => directory.key === directoryKey),
-      "The owner did not return the registered project.",
-    ),
-    [openFederatedLaunchpadFromOwnerIndex],
+    async (target: FederationRemoteTarget, project: import("@pwragent/shared/contracts/remote-projects").RegisteredRemoteProject) => {
+      const revision = ++federatedLaunchpadOpenRevisionRef.current;
+      await openFederatedDirectoryLaunchpad(target, {
+        key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath,
+        kind: "directory",
+      }, undefined, revision);
+      if (federatedLaunchpadOpenRevisionRef.current !== revision || !desktopApi?.getNavigationQueryPage) return;
+      const read = federatedDirectoryIndexes.begin(target.instanceId);
+      void readOwnerDirectoryIndex(target, `workspace-launchpad:${attentionViewId}:${revision}`,
+        () => federatedLaunchpadOpenRevisionRef.current !== revision).then((directories) => {
+        if (federatedLaunchpadOpenRevisionRef.current !== revision) return;
+        federatedDirectoryIndexes.record(read, directories);
+        setFederatedLaunchpad((current) => current && federationTargetsEqual(current.target, target)
+          && current.directory.key === project.directoryKey ? {
+            ...current,
+            directories: upsertLaunchpadDirectory(directories, current.launchpad),
+          } : current);
+      }).catch(() => { /* The registered project is already open. */ });
+    },
+    [attentionViewId, desktopApi, federatedDirectoryIndexes, openFederatedDirectoryLaunchpad, readOwnerDirectoryIndex, setFederatedLaunchpad],
   );
 
   const federatedTargetHasProject = useCallback(

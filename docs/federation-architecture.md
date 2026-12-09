@@ -82,8 +82,10 @@ owner-side grant for the authenticated viewer. Set
 `remote_project_roots = ["/absolute/canonical/projects"]`. Outposts use the
 workspace passed to `serve --workspace`. Roots default to empty on desktop and
 the grant defaults to empty on every host. The owner runs HTTPS clones with
-its bundled Git and its own Git credential helpers. Contained callers cannot
-use these methods.
+its bundled Git and its own Git credential helpers. It stages each clone in a
+private directory and reserves the destination without replacing an existing
+folder. The remote checkout leaves Git LFS content as pointers. Fetch large
+files on the owner when needed. Contained callers cannot use these methods.
 
 Transcript images stay behind the renderer-safe `pwragent-image://` protocol.
 For a remote thread, the viewer rewrites owner-local image URLs to identify the
