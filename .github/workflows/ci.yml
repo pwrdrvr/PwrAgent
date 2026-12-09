@@ -512,8 +512,30 @@ jobs:
           node-version: "^24.22.1"
           cache-electron: "true"
 
+      # The hosted Ubuntu image already has Chromium's shared libraries.
+      # `--with-deps` runs apt-get, which has cancelled this 10-minute job
+      # while downloading fonts and Mesa, before the layout tests start.
       - name: Install Chromium headless shell
-        run: pnpm --filter @pwragent/desktop exec playwright install --with-deps --only-shell chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/playwright-install.log"
+          pnpm --filter @pwragent/desktop exec playwright install --only-shell chromium 2>&1 | tee "$log"
+          if grep -E -q 'azure\.archive\.ubuntu\.com|apt-get|Installing dependencies' "$log"; then
+            echo "::error::Chromium install contacted apt or the Ubuntu archive."
+            exit 1
+          fi
+          shell_bin="$(find "${HOME}/.cache/ms-playwright" -type f -name chrome-headless-shell -print -quit)"
+          if [[ -z "${shell_bin}" ]]; then
+            echo "::error::Chromium headless shell was not installed."
+            exit 1
+          fi
+          version="$("${shell_bin}" --version)"
+          echo "${version}"
+          {
+            echo "Installed the pinned Chromium headless shell without apt."
+            echo "Chromium headless shell: ${version}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check renderer layout startup with port 5591 occupied
         run: node --test apps/desktop/renderer-layout/web-server-collision.test.mjs
