@@ -614,8 +614,9 @@ function GuidedSetupSceneApp() {
                 </div>
               </aside>
 
-              <section className="factory-pane" aria-label="Detail pane">
-                <div className="factory-pane__body" style={{ padding: "18px 22px", overflow: "auto" }}>
+              {/* Same wrapper FactoryWindow renders these panes in. */}
+              <section className="factory-drawer" aria-label="Detail pane">
+                <div className="factory-drawer-v3__scroll">
                   {scene === "fleet-stuck" || scene === "fleet-popover" ? (
                     <FactoryProblemDetail
                       problem={activeProblem}

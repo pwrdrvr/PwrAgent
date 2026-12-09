@@ -2402,19 +2402,6 @@
   min-width: 0;
 }
 
-.factory-drawer h2.factory-drawer__title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 650;
-  line-height: 1.3;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  min-height: calc(2 * 1.3em);
-  min-height: 2lh;
-}
-
 .factory-drawer__head .factory-track {
   flex-wrap: nowrap;
   overflow: hidden;
@@ -6176,6 +6163,11 @@
   vertical-align: 1px;
 }
 
+/* A spec-stage row leads with the spec chip where PR rows show a number. */
+.factory-rail-row__title-wrap .factory-spec-chip {
+  margin-right: 6px;
+}
+
 .factory-rail-row__title {
   min-width: 0;
   color: inherit;
@@ -8992,6 +8984,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  margin-right: 6px;
   color: var(--text-muted);
   flex: none;
 }

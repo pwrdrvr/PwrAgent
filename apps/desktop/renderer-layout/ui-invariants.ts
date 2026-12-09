@@ -27,7 +27,10 @@ export type InvariantViolation = {
     | "scroll-anchor-stability"
     | "layout-box-preserved"
     | "focus-ring-containment"
-    | "popover-viewport-bounds";
+    | "popover-viewport-bounds"
+    | "pane-content-inset"
+    | "stacked-section-gap"
+    | "inline-icon-gap";
   surface: string;
   target: string;
   detail: string;
@@ -883,4 +886,230 @@ export function checkPopoverViewportBounds(
   }
 
   return violations;
+}
+
+function clipToHorizontalAncestors(
+  element: Element,
+  stopAt: Element,
+  box: { left: number; right: number },
+): { left: number; right: number } {
+  let left = box.left;
+  let right = box.right;
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    if (clipsHorizontally(node)) {
+      const edges = clippingHorizontalEdges(node);
+      left = Math.max(left, edges.left);
+      right = Math.min(right, edges.right);
+    }
+    if (node === stopAt) break;
+  }
+  return { left, right };
+}
+
+function hasVisibleBorder(style: CSSStyleDeclaration): boolean {
+  return (["Top", "Right", "Bottom", "Left"] as const).some((side) => {
+    const width = Number.parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`));
+    const lineStyle = style.getPropertyValue(`border-${side.toLowerCase()}-style`);
+    const color = style.getPropertyValue(`border-${side.toLowerCase()}-color`);
+    return width > 0
+      && lineStyle !== "none"
+      && lineStyle !== "hidden"
+      && color !== "transparent"
+      // Zero alpha in legacy (`, 0)`) or modern (`/ 0)`) color syntax.
+      && !/(?:,|\/)\s*0\)$/.test(color);
+  });
+}
+
+/**
+ * Law 9 — Detail panes keep their content off the pane edges.
+ *
+ * A detail pane (a Factory drawer, a split-view detail column) sits against a
+ * split divider on one side and the window edge on the other. Every visible
+ * glyph and every bordered box inside it must keep at least `minInset` from
+ * the pane's inner left and right edges; only the pane's own full-bleed bands
+ * (`fullBleedSelector`, such as a header strip or the scroller that owns the
+ * padding) may touch them. The closest content must also sit no farther than
+ * `maxInset` from the left edge, which catches a second wrapper padding the
+ * pane again. Measures text through `Range` rects, clipped by horizontally
+ * clipping ancestors, so ellipsized text is judged by what paints.
+ */
+export function checkPaneContentInsets(
+  pane: Element,
+  options: {
+    surface: string;
+    minInset: number;
+    maxInset?: number;
+    minTopInset?: number;
+    fullBleedSelector?: string;
+    tolerancePx?: number;
+  },
+): {
+  violations: InvariantViolation[];
+  checkedBoxes: number;
+  minLeftInset: number;
+  minRightInset: number;
+  minTopInset: number;
+} {
+  const tolerance = options.tolerancePx ?? 0.5;
+  const paneRect = pane.getBoundingClientRect();
+  const innerLeft = paneRect.left + pane.clientLeft;
+  const innerRight = paneRect.right - Number.parseFloat(getComputedStyle(pane).borderRightWidth || "0");
+  const innerTop = paneRect.top + pane.clientTop;
+  const violations: InvariantViolation[] = [];
+  const offenders = new Map<string, { left: number; right: number; top: number }>();
+  let checkedBoxes = 0;
+  let minLeftInset = Number.POSITIVE_INFINITY;
+  let minRightInset = Number.POSITIVE_INFINITY;
+  let minTopInset = Number.POSITIVE_INFINITY;
+
+  const measure = (owner: Element, rect: { left: number; right: number; top: number; bottom: number }) => {
+    const clipped = clipToHorizontalAncestors(owner, pane, rect);
+    if (clipped.right - clipped.left < 1 || rect.bottom - rect.top < 1) return;
+    checkedBoxes += 1;
+    const left = clipped.left - innerLeft;
+    const right = innerRight - clipped.right;
+    const top = rect.top - innerTop;
+    minLeftInset = Math.min(minLeftInset, left);
+    minRightInset = Math.min(minRightInset, right);
+    minTopInset = Math.min(minTopInset, top);
+    if (left < options.minInset - tolerance || right < options.minInset - tolerance) {
+      const key = describeElement(owner);
+      const prior = offenders.get(key);
+      offenders.set(key, {
+        left: Math.min(prior?.left ?? left, left),
+        right: Math.min(prior?.right ?? right, right),
+        top: Math.min(prior?.top ?? top, top),
+      });
+    }
+  };
+
+  const walker = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!node.textContent?.trim()) continue;
+    const owner = node.parentElement;
+    if (!owner || !isElementVisible(owner)) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    for (const rect of range.getClientRects()) measure(owner, rect);
+  }
+
+  for (const element of pane.querySelectorAll("*")) {
+    if (options.fullBleedSelector && element.matches(options.fullBleedSelector)) continue;
+    if (!isElementVisible(element)) continue;
+    if (!hasVisibleBorder(getComputedStyle(element))) continue;
+    measure(element, element.getBoundingClientRect());
+  }
+
+  for (const [target, inset] of offenders) {
+    violations.push({
+      invariant: "pane-content-inset",
+      surface: options.surface,
+      target,
+      detail: `Content sits ${inset.left.toFixed(1)}px from the pane's left edge and ${inset.right.toFixed(1)}px from its right edge; expected at least ${options.minInset}px`,
+      measured: {
+        leftInset: Number(inset.left.toFixed(1)),
+        rightInset: Number(inset.right.toFixed(1)),
+        topInset: Number(inset.top.toFixed(1)),
+        minInset: options.minInset,
+      },
+    });
+  }
+  if (checkedBoxes > 0 && options.maxInset !== undefined && minLeftInset > options.maxInset + tolerance) {
+    violations.push({
+      invariant: "pane-content-inset",
+      surface: options.surface,
+      target: describeElement(pane),
+      detail: `The closest content sits ${minLeftInset.toFixed(1)}px from the pane's left edge; more than ${options.maxInset}px means the pane is padded twice`,
+      measured: { minLeftInset: Number(minLeftInset.toFixed(1)), maxInset: options.maxInset },
+    });
+  }
+  if (checkedBoxes > 0 && options.minTopInset !== undefined && minTopInset < options.minTopInset - tolerance) {
+    violations.push({
+      invariant: "pane-content-inset",
+      surface: options.surface,
+      target: describeElement(pane),
+      detail: `The first content sits ${minTopInset.toFixed(1)}px below the pane's top edge; expected at least ${options.minTopInset}px`,
+      measured: { minTopInset: Number(minTopInset.toFixed(1)), expected: options.minTopInset },
+    });
+  }
+  return { violations, checkedBoxes, minLeftInset, minRightInset, minTopInset };
+}
+
+/**
+ * Law 10 — Stacked sections in a column keep a visible gap.
+ *
+ * Consecutive visible in-flow children of `container` that stack vertically
+ * (the next one starts at or below the previous one's top) must leave at
+ * least `minGap` between them, so bordered cards and hint lines never butt
+ * against one another.
+ */
+export function checkStackedSectionGaps(
+  container: Element,
+  options: { surface: string; minGap: number; tolerancePx?: number },
+): { violations: InvariantViolation[]; checkedPairs: number } {
+  const tolerance = options.tolerancePx ?? 0.5;
+  const children = [...container.children].filter((child) => {
+    if (!isElementVisible(child)) return false;
+    const position = getComputedStyle(child).position;
+    if (position === "absolute" || position === "fixed") return false;
+    const rect = child.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  });
+  const violations: InvariantViolation[] = [];
+  let checkedPairs = 0;
+  for (let index = 1; index < children.length; index += 1) {
+    const prev = children[index - 1]!.getBoundingClientRect();
+    const next = children[index]!.getBoundingClientRect();
+    if (next.top < prev.top + 1) continue;
+    checkedPairs += 1;
+    const gap = next.top - prev.bottom;
+    if (gap < options.minGap - tolerance) {
+      violations.push({
+        invariant: "stacked-section-gap",
+        surface: options.surface,
+        target: `${describeElement(children[index - 1]!)} → ${describeElement(children[index]!)}`,
+        detail: `Sections are ${gap.toFixed(1)}px apart; expected at least ${options.minGap}px`,
+        measured: { gap: Number(gap.toFixed(1)), minGap: options.minGap },
+      });
+    }
+  }
+  return { violations, checkedPairs };
+}
+
+/**
+ * Law 11 — A leading icon keeps a gap before the text it labels.
+ *
+ * Measures from the icon's right edge to the first painted glyph of `text`.
+ */
+export function checkInlineIconGap(
+  icon: Element,
+  text: Element,
+  options: { surface: string; minGap: number; tolerancePx?: number },
+): { violations: InvariantViolation[]; gap: number | null } {
+  const tolerance = options.tolerancePx ?? 0.5;
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const first = [...range.getClientRects()].find((rect) => rect.width > 0);
+  if (!first) {
+    return {
+      gap: null,
+      violations: [{
+        invariant: "inline-icon-gap",
+        surface: options.surface,
+        target: describeElement(text),
+        detail: "Text has no painted glyphs to measure",
+      }],
+    };
+  }
+  const gap = first.left - icon.getBoundingClientRect().right;
+  const violations: InvariantViolation[] = gap < options.minGap - tolerance
+    ? [{
+      invariant: "inline-icon-gap",
+      surface: options.surface,
+      target: `${describeElement(icon)} → ${describeElement(text)}`,
+      detail: `Icon sits ${gap.toFixed(1)}px from its text; expected at least ${options.minGap}px`,
+      measured: { gap: Number(gap.toFixed(1)), minGap: options.minGap },
+    }]
+    : [];
+  return { violations, gap };
 }

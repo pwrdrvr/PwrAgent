@@ -740,11 +740,12 @@
 }
 
 /* ---------------------------------------------------------------- setup step pane */
+/* The step renders inside the drawer scroll, which owns the horizontal inset. */
 .factory-setup-step {
   display: grid;
   gap: 24px;
   max-width: 760px;
-  padding: 32px 40px 48px;
+  padding: 18px 0 48px;
   align-content: start;
 }
 
@@ -2192,7 +2193,7 @@
 /* ---------------------------------------------------------------- responsive (960px / 480px) */
 @media (max-width: 960px) {
   .factory-setup-step {
-    padding: 24px 24px 40px;
+    padding: 10px 0 40px;
   }
 
   .factory-gates__cells {
@@ -2207,7 +2208,7 @@
   }
 
   .factory-setup-step {
-    padding: 16px 16px 32px;
+    padding: 2px 0 32px;
     gap: 16px;
   }
 
