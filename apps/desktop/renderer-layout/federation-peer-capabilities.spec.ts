@@ -26,25 +26,32 @@ async function settle(page: Page) {
   });
 }
 
-type Anchors = Record<"peerAccess" | "receiverPermissions" | "browse" | "revoke", { top: number; bottom: number }>;
+type Box = { top: number; bottom: number };
+type Anchors = Record<"peerAccess" | "receiverPermissions" | "browse" | "revoke", Box>;
+
+/**
+ * A box relative to the card's own top, so a scroll (a click scrolls its
+ * target into view) cannot read as movement within the card.
+ */
+async function cardBox(card: Locator, locator: Locator): Promise<Box> {
+  const [cardRect, rect] = [await card.boundingBox(), await locator.boundingBox()];
+  if (!cardRect || !rect) throw new Error("Box is not rendered");
+  return { top: rect.y - cardRect.y, bottom: rect.y + rect.height - cardRect.y };
+}
 
 async function anchors(card: Locator): Promise<Anchors> {
-  const box = async (locator: Locator) => {
-    const rect = await locator.boundingBox();
-    if (!rect) throw new Error("Anchor is not rendered");
-    return { top: rect.y, bottom: rect.y + rect.height };
-  };
   return {
-    peerAccess: await box(card.getByRole("combobox", { name: "Peer access for Juniper build runner" })),
-    receiverPermissions: await box(card.getByText(/^Remote shells:/)),
-    browse: await box(card.getByRole("button", { name: "Browse remote threads" })),
-    revoke: await box(card.getByRole("button", { name: "Revoke", exact: true })),
+    peerAccess: await cardBox(card, card.getByRole("combobox", { name: "Peer access for Juniper build runner" })),
+    receiverPermissions: await cardBox(card, card.getByText(/^Remote shells:/)),
+    browse: await cardBox(card, card.getByRole("button", { name: "Browse remote threads" })),
+    revoke: await cardBox(card, card.getByRole("button", { name: "Revoke", exact: true })),
   };
 }
 
-/** Viewport tops of every painted text run that names a sample capability. */
+/** Card-relative tops of every painted text run that names a sample capability. */
 async function paintedCapabilityTops(card: Locator): Promise<number[]> {
   return card.evaluate((element, samples) => {
+    const cardTop = element.getBoundingClientRect().top;
     const tops: number[] = [];
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -56,24 +63,38 @@ async function paintedCapabilityTops(card: Locator): Promise<number[]> {
         range.setStart(node, at);
         range.setEnd(node, at + sample.length);
         const rect = range.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) tops.push(rect.top);
+        if (rect.width > 0 && rect.height > 0) tops.push(rect.top - cardTop);
       }
     }
     return tops;
   }, SAMPLE_CAPABILITY_LABELS);
 }
 
+async function expectCapabilitiesBelowControls(card: Locator, label: string, minimumPainted: number) {
+  const lowestAnchor = Math.max(...Object.values(await anchors(card)).map(anchor => anchor.bottom));
+  const tops = await paintedCapabilityTops(card);
+  // Hidden labels paint nothing; an empty check would pass vacuously.
+  expect(tops.length, `${label}: painted capability labels`).toBeGreaterThanOrEqual(minimumPainted);
+  for (const top of tops) {
+    expect(top, `${label}: a capability label paints above the peer's controls`).toBeGreaterThanOrEqual(lowestAnchor);
+  }
+}
+
 test("A peer's capability list never paints above its access, permissions, or actions", async ({ page }) => {
   await mount(page, "light");
   const card = peerCard(page, "Juniper build runner");
+  // The code before the disclosure painted the list inline, so the toggle is optional here.
+  const toggle = card.locator(".federation-peer-capabilities__toggle");
   for (const width of WIDTHS) {
     await page.setViewportSize({ width, height: 1080 });
     await settle(page);
-    const placed = await anchors(card);
-    const lowestAnchor = Math.max(...Object.values(placed).map(anchor => anchor.bottom));
-    for (const top of await paintedCapabilityTops(card)) {
-      expect(top, `${width}px: a capability label paints above the peer's controls`).toBeGreaterThanOrEqual(lowestAnchor);
-    }
+    const hasToggle = await toggle.count() > 0;
+    await expectCapabilitiesBelowControls(card, `${width}px as rendered`, hasToggle ? 0 : SAMPLE_CAPABILITY_LABELS.length);
+    if (!hasToggle) continue;
+    await toggle.click();
+    await settle(page);
+    await expectCapabilitiesBelowControls(card, `${width}px opened`, SAMPLE_CAPABILITY_LABELS.length);
+    await toggle.click();
   }
 });
 
@@ -98,9 +119,9 @@ for (const theme of ["light", "dark"] as const) {
       await panel.scrollIntoViewIfNeeded();
       await settle(page);
       const collapsed = await anchors(card);
-      const toggleBox = (await toggle.boundingBox())!;
+      const toggleBox = await cardBox(card, toggle);
       for (const anchor of Object.values(collapsed)) {
-        expect(anchor.bottom, `${width}px ${theme}: control below the disclosure`).toBeLessThanOrEqual(toggleBox.y);
+        expect(anchor.bottom, `${width}px ${theme}: control below the disclosure`).toBeLessThanOrEqual(toggleBox.top);
       }
       const closedGeometry = await page.evaluate(() => window.tailscaleAuditFixture!.checkInvariants(".federation-peers"));
       expect(closedGeometry.violations, `${width}px ${theme} closed`).toEqual([]);
@@ -112,8 +133,7 @@ for (const theme of ["light", "dark"] as const) {
       await expect(card.getByRole("list", { name: "Capabilities of Juniper build runner" })).toBeVisible();
       await expect(list.getByRole("listitem").filter({ hasText: /^Open a remote workspace$/ })).toHaveCount(1);
       expect(await anchors(card), `${width}px ${theme}: opening moved a control`).toEqual(collapsed);
-      const listBox = (await list.boundingBox())!;
-      expect(listBox.y).toBeGreaterThanOrEqual(toggleBox.y + toggleBox.height);
+      expect((await cardBox(card, list)).top).toBeGreaterThanOrEqual(toggleBox.bottom);
       const openGeometry = await page.evaluate(() => window.tailscaleAuditFixture!.checkInvariants(".federation-peers"));
       expect(openGeometry.checkedControls).toBeGreaterThan(0);
       expect(openGeometry.violations, `${width}px ${theme} open`).toEqual([]);
