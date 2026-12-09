@@ -142,16 +142,19 @@ test("every switch and segmented row ends at its control at each window width, a
     }
   }
 
-  expect(wideColumns.length).toBeGreaterThanOrEqual(PANES.length);
-  expect(wideColumns.filter((column) => column.width > 880)).toEqual([]);
+  // Soft, so one run reports the column and both widths: these were three
+  // tests before they shared the pane loads, and a failure in one must not
+  // hide the others.
+  expect.soft(wideColumns.length).toBeGreaterThanOrEqual(PANES.length);
+  expect.soft(wideColumns.filter((column) => column.width > 880), "columns wider than 880px").toEqual([]);
 
   for (const width of widestFirst) {
     const measured = rows.get(width)!.filter((row) => !EXEMPT_LABELS.has(row.label));
     // The fixture draws dozens of these; a handful means the panes did not load
     // and every rule below would pass on nothing.
-    expect(measured.filter((row) => row.kind === "switch").length, `switch rows at ${width}px`).toBeGreaterThan(40);
-    expect(measured.filter((row) => row.kind === "segmented").length, `segmented rows at ${width}px`).toBeGreaterThan(5);
-    expect(misplacedRows(measured), `misplaced rows at ${width}px`).toEqual([]);
+    expect.soft(measured.filter((row) => row.kind === "switch").length, `switch rows at ${width}px`).toBeGreaterThan(40);
+    expect.soft(measured.filter((row) => row.kind === "segmented").length, `segmented rows at ${width}px`).toBeGreaterThan(5);
+    expect.soft(misplacedRows(measured), `misplaced rows at ${width}px`).toEqual([]);
   }
 });
 
