@@ -8,11 +8,12 @@ import { ReviewAutoFixRuns, type ReviewAutoFixRunEvent } from "../thread-reviews
  * refused with the reason; a cancelled turn leaves no run. A queued run
  * names the owner's stack hold until the owner reports the gate open, a queue
  * update that keeps it queued leaves the hold alone, and leaving the queued
- * phase drops it. Once an agent or
- * the operator settles a finding, a failed send is dropped, while a run that
- * is still going or has ended stays. Viewers are told
- * exactly when what they show changes, so a queue position update that keeps
- * the run queued sends nothing.
+ * phase drops it. Once a run is running, stale pre-start events (sendFailed,
+ * stackHold, queued, held) do not regress it; once a run is finished, it is
+ * terminal and later events leave it finished. Once an agent or the operator
+ * settles a finding, a failed send is dropped, while a run that is still going
+ * or has ended stays. Viewers are told exactly when what they show changes, so
+ * a queue position update that keeps the run queued sends nothing.
  *
  * Oracle: a table of what each queue status means for the card, kept apart
  * from the reducer.
@@ -23,13 +24,17 @@ type Shown = { phase: string; reason?: string; hold?: string } | undefined;
 const QUEUE_STATUSES = ["queued", "held", "started", "failed", "blocked", "cancelled", "terminal", "updated"];
 
 function shownAfter(current: Shown, event: ReviewAutoFixRunEvent): Shown {
-  if (event.kind === "sendFailed") return { phase: "failed", reason: event.reason };
+  if (current?.phase === "finished") return current;
+  const running = current?.phase === "running";
+  if (event.kind === "sendFailed") return running ? current : { phase: "failed", reason: event.reason };
   if (event.kind === "reviewUpdated") return current?.phase === "failed" ? undefined : current;
   if (event.kind === "stackHold") {
+    if (running) return current;
     if (event.reason) return { phase: "queued", hold: event.reason };
     return current?.phase === "queued" ? { phase: "queued" } : current;
   }
   if (event.status === "queued" || event.status === "held") {
+    if (running) return current;
     return current?.phase === "queued" ? current : { phase: "queued" };
   }
   if (event.status === "started") return { phase: "running" };
