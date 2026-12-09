@@ -13,6 +13,7 @@ import {
   type MergeBuildTarget,
 } from "../app-server/thread-dependency-merge-builds";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
+import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const PR_URL = "https://github.com/example/app/pull/41";
 const MERGE_SHA = "9c1e3a7f0b2d4c6e8a0b1c2d3e4f5a6b7c8d9e0f";
@@ -221,6 +222,122 @@ describe("merge build read optimizations", () => {
     ]);
     await expect(cachedGet(GITHUB, path)).resolves.toEqual({ fresh: true });
     expect(calls).toBe(2);
+  });
+
+  it("refreshes cached merge-build entries immediately if the wall clock jumps backward", async () => {
+    let now = 10_000_000;
+    const cache = new MergeBuildReadCache({ now: () => now, ttlMs: 55_000 });
+    const path = `repos/example/app/commits/${MERGE_SHA}/check-runs?filter=latest&per_page=100&page=1`;
+    let fetches = 0;
+    const cachedGet = cache.wrap(async () => ({ total_count: ++fetches, check_runs: [] }));
+
+    await expect(cachedGet(GITHUB, path)).resolves.toEqual({ total_count: 1, check_runs: [] });
+    // Backward NTP/sleep clock jump must not freeze the cache for hours.
+    now -= 3_600_000;
+    await expect(cachedGet(GITHUB, path)).resolves.toEqual({ total_count: 2, check_runs: [] });
+    expect(fetches).toBe(2);
+  });
+
+  it("scales O(1) on branches/main and followed commit checks across 5, 10, and 20 back-to-back cancelled merges", async () => {
+    for (const prCount of [5, 10, 20]) {
+      const now = 2_000_000;
+      const headSha = prCount.toString(16).padStart(40, "f");
+      const cache = new MergeBuildReadCache({ now: () => now, ttlMs: 55_000 });
+      const counts = { branch: 0, headCheckRuns: 0, headStatus: 0, compare: 0 };
+      const cachedGet = cache.wrap(async (_repo, path) => {
+        if (path === "repos/example/app/branches/main") {
+          counts.branch += 1;
+          return { commit: { sha: headSha } };
+        }
+        if (path.includes(`/commits/${headSha}/check-runs`)) {
+          counts.headCheckRuns += 1;
+          return { total_count: 1, check_runs: [{ name: "ci", status: "in_progress", conclusion: null }] };
+        }
+        if (path.includes("/check-runs?")) {
+          return { total_count: 1, check_runs: [{ name: "ci", status: "completed", conclusion: "cancelled" }] };
+        }
+        if (path.includes(`/commits/${headSha}/status?`)) {
+          counts.headStatus += 1;
+          return { statuses: [] };
+        }
+        if (path.includes("/status?")) {
+          return { statuses: [] };
+        }
+        if (path.includes("/compare/")) {
+          counts.compare += 1;
+          return { status: "ahead" };
+        }
+        throw new Error(`unexpected ${path}`);
+      });
+
+      // Sequential poll pass across N back-to-back PRs (matching ThreadDependencyCiRunPoller).
+      for (let i = 0; i < prCount; i += 1) {
+        const mergeCommitSha = (i + 1).toString(16).padStart(40, "0");
+        const obs = await readMergeBuild(cachedGet, {
+          repository: GITHUB, mergeCommitSha, baseBranch: "main", mergedAt: now - MERGE_BUILD_SETTLE_MS,
+        }, now);
+        expect(obs.followedSha).toBe(headSha);
+        expect(obs.status).toBe("running");
+      }
+
+      // O(1) regardless of N = 5, 10, or 20:
+      expect(counts.branch).toBe(1);
+      expect(counts.headCheckRuns).toBe(1);
+      expect(counts.headStatus).toBe(0);
+    }
+  });
+
+  it("preserves cache safety across scheduled concurrent reads, clear(), failures, and clock jumps", async () => {
+    type Op =
+      | { kind: "read"; fail: boolean }
+      | { kind: "clear" }
+      | { kind: "jump"; deltaMs: number };
+
+    const opArb: fc.Arbitrary<Op> = fc.oneof(
+      fc.record({ kind: fc.constant("read" as const), fail: fc.boolean() }),
+      fc.constant({ kind: "clear" as const }),
+      fc.record({ kind: fc.constant("jump" as const), deltaMs: fc.constantFrom(-120_000, 10_000, 60_000) }),
+    );
+
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), fc.array(opArb, { minLength: 2, maxLength: 10 }), async (scheduler, ops) => {
+        let now = 5_000_000;
+        const cache = new MergeBuildReadCache({ now: () => now, ttlMs: 55_000 });
+        const path = `repos/example/app/commits/${MERGE_SHA}/check-runs?filter=latest&per_page=100&page=1`;
+        let gen = 0;
+        let readEpoch = 0;
+        let pendingCount = 0;
+        const promises: Promise<unknown>[] = [];
+
+        for (const op of ops) {
+          if (op.kind === "clear") {
+            gen += 1;
+            cache.clear();
+          } else if (op.kind === "jump") {
+            now += op.deltaMs;
+          } else {
+            const startedGen = gen;
+            const myEpoch = ++readEpoch;
+            pendingCount += 1;
+            const p = cache.read(GITHUB, path, async () => {
+              const outcome = await scheduler.schedule(Promise.resolve({ fail: op.fail }), `read-${myEpoch}`);
+              if (outcome.fail) throw new Error(`fail-${myEpoch}`);
+              return { gen: startedGen, epoch: myEpoch };
+            }).catch(() => undefined).finally(() => { pendingCount -= 1; });
+            promises.push(p);
+          }
+        }
+
+        await drainSchedulerUntil(scheduler, () => pendingCount === 0);
+        await Promise.all(promises);
+
+        // After all pre-clear reads drain, a fresh read at the current generation must NEVER see a pre-clear entry.
+        const currentGen = gen;
+        const finalValue = await cache.read(GITHUB, path, async () => ({ gen: currentGen, epoch: 9999 })) as { gen: number };
+        expect(finalValue.gen).toBe(currentGen);
+      }),
+      { numRuns: dstRunCount(25) },
+    );
   });
 
   it("uses the 60s/2m merge-build cadence when configured on the poller", async () => {

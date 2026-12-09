@@ -165,7 +165,8 @@ async function readGithubErrorReason(response: Response): Promise<string | undef
 export class ForgeCiClient {
   private readonly slotsByHost = new Map<string, ForgeRequestSlots>();
   private readonly cooldowns = new Map<string, HostCooldownState>();
-  private readonly conditionalCache = new Map<string, { etag: string; value: unknown }>();
+  private readonly conditionalCache = new Map<string, { etag?: string; value?: unknown; seq: number }>();
+  private conditionalSeq = 0;
   private readonly operatorMergePreflightBudgets = new ForgeHostTokenBuckets();
   private readonly factoryBoardBudgets = new ForgeHostTokenBuckets({
     capacity: FACTORY_BOARD_TOKEN_BUCKET_CAPACITY,
@@ -463,7 +464,7 @@ export class ForgeCiClient {
     }
   }
 
-  private writeConditionalCache(key: string, entry: { etag: string; value: unknown }): void {
+  private writeConditionalCache(key: string, entry: { etag?: string; value?: unknown; seq: number }): void {
     this.conditionalCache.delete(key);
     this.conditionalCache.set(key, entry);
     while (this.conditionalCache.size > MAX_CONDITIONAL_CACHE_ENTRIES) {
@@ -539,13 +540,20 @@ export class ForgeCiClient {
       ? `${forgeHostBucketKey("github", r.host)}|${createHash("sha256").update(token).digest("hex").slice(0, 16)}|${accept}|${request.path}`
       : undefined;
     const cachedConditional = conditionalKey ? this.conditionalCache.get(conditionalKey) : undefined;
-    if (cachedConditional) headers["If-None-Match"] = cachedConditional.etag;
+    const cachedConditionalEtag = cachedConditional?.etag;
+    if (cachedConditionalEtag) headers["If-None-Match"] = cachedConditionalEtag;
+    const conditionalDispatchSeq = conditionalKey ? ++this.conditionalSeq : 0;
     const requestBody = request.body === undefined ? undefined : JSON.stringify(request.body);
     request.beforeDispatch?.();
     let response = await fetcher(url, { method, signal: requestSignal, redirect: "manual", headers, ...(requestBody !== undefined ? { body: requestBody } : {}) });
-    if (response.status === 304 && conditionalKey && cachedConditional) {
-      const nextEtag = response.headers.get("etag") ?? cachedConditional.etag;
-      this.writeConditionalCache(conditionalKey, { etag: nextEtag, value: cachedConditional.value });
+    if (response.status === 304 && conditionalKey && cachedConditional && cachedConditionalEtag) {
+      const current = this.conditionalCache.get(conditionalKey);
+      if (current && current.etag === cachedConditionalEtag && current.seq <= conditionalDispatchSeq) {
+        const nextEtag = response.headers.get("etag") ?? cachedConditionalEtag;
+        // Preserve `current.seq` on 304 so a 304 confirming an older validator
+        // never prevents a concurrent 200 response from superseding it.
+        this.writeConditionalCache(conditionalKey, { etag: nextEtag, value: cachedConditional.value, seq: current.seq });
+      }
       return cachedConditional.value;
     }
     if ((raw || request.downloadArtifact) && response.status === 302) {
@@ -640,9 +648,16 @@ export class ForgeCiClient {
       }
     }
     if (conditionalKey) {
-      const etag = response.headers.get("etag");
-      if (etag) this.writeConditionalCache(conditionalKey, { etag, value: parsed });
-      else this.conditionalCache.delete(conditionalKey);
+      const current = this.conditionalCache.get(conditionalKey);
+      if (!current || current.seq <= conditionalDispatchSeq) {
+        const etag = response.headers.get("etag");
+        // Store a seq tombstone when ETag is omitted so a slower earlier-dispatched
+        // response cannot resurrect a superseded validator.
+        this.writeConditionalCache(
+          conditionalKey,
+          etag ? { etag, value: parsed, seq: conditionalDispatchSeq } : { seq: conditionalDispatchSeq },
+        );
+      }
     }
     return parsed;
   }
