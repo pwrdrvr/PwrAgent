@@ -17,6 +17,7 @@ import {
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import {
+  checkFocusRingContainment,
   checkInteractiveHitTests,
   checkNoHorizontalOverflow,
   type InvariantViolation,
@@ -53,6 +54,10 @@ declare global {
         violations: InvariantViolation[];
         checkedControls: number;
         hitTestedControls: number;
+      };
+      checkFocusRing: (selector: string) => {
+        violations: InvariantViolation[];
+        clipRoot: string;
       };
     };
   }
@@ -636,6 +641,27 @@ window.tailscaleAuditFixture = {
       violations: [...overflow.violations, ...hitTests.violations],
       checkedControls: overflow.checkedControls,
       hitTestedControls: hitTests.checked,
+    };
+  },
+
+  /** Measures the focused element's ring against its nearest clipping ancestor. */
+  checkFocusRing(selector: string) {
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) throw new Error(`Focus target not found (${selector})`);
+    let clipRoot: Element = document.documentElement;
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+        clipRoot = node;
+        break;
+      }
+    }
+    return {
+      violations: checkFocusRingContainment(element, clipRoot, {
+        surface: "federation-peer-capabilities",
+        alreadyFocused: true,
+      }),
+      clipRoot: clipRoot.className || clipRoot.tagName,
     };
   },
 };

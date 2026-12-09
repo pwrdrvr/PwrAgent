@@ -155,7 +155,17 @@ test("The disclosure works from the keyboard", async ({ page }) => {
   await mount(page, "dark");
   const card = peerCard(page, "Juniper build runner");
   const toggle = card.getByRole("button", { name: /^Capabilities/ });
-  await toggle.focus();
+  // Tab in from the control before it, so the ring paints as :focus-visible.
+  await card.getByRole("button", { name: "Revoke", exact: true }).focus();
+  await page.keyboard.press("Tab");
+  await expect(toggle).toBeFocused();
+  for (const width of [650, 1440]) {
+    await page.setViewportSize({ width, height: 1080 });
+    await settle(page);
+    const ring = await page.evaluate(() =>
+      window.tailscaleAuditFixture!.checkFocusRing(".federation-peer-capabilities__toggle"));
+    expect(ring.violations, `${width}px focus ring inside ${ring.clipRoot}`).toEqual([]);
+  }
   await page.keyboard.press("Enter");
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect(toggle).toBeFocused();
