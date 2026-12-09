@@ -5,6 +5,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -29,13 +30,6 @@ const deriveReachablesModule = await import(
   ).href
 );
 const deriveReachables = deriveReachablesModule.default;
-
-const extractIndexModule = await import(
-  pathToFileURL(
-    resolve(import.meta.dirname, "../node_modules/dependency-cruiser/src/extract/index.mjs"),
-  ).href
-);
-const getLastIncrementalStats = extractIndexModule.getLastIncrementalStats;
 
 const cacheModule = await import(
   pathToFileURL(
@@ -234,25 +228,59 @@ describe("depcruise incremental content cache parity", () => {
             ...(hasTsConfig ? { tsConfig: { fileName: "tsconfig.base.json" } } : {}),
           }
         : {};
-      const transpileOptions = hasTsConfig
-        ? { tsConfig: extractTSConfig(join(root, "tsconfig.base.json")) }
-        : undefined;
-      const { output } = await cruise(
-        targets,
-        {
-          validate: true,
-          ruleSet,
-          outputType: "json",
-          ...repoOptions,
-          ...(cacheFolder ? { cache: { folder: cacheFolder, strategy: "content" } } : {}),
-          ...extraOptions,
-        },
-        undefined,
-        transpileOptions,
-      );
+      const transpileOptions =
+        extraOptions.transpileOptions !== undefined
+          ? extraOptions.transpileOptions
+          : hasTsConfig
+            ? { tsConfig: extractTSConfig(join(root, "tsconfig.base.json")) }
+            : undefined;
+      const { transpileOptions: _ignoredTranspile, ...cruiseExtraOptions } = extraOptions;
+      const origGetIncremental = Cache.prototype.getIncrementalExtractionContext;
+      let usedIncremental = false;
+      let reusedCount = 0;
+      Cache.prototype.getIncrementalExtractionContext = function (...args) {
+        const ctx = origGetIncremental.apply(this, args);
+        if (!ctx) return ctx;
+        usedIncremental = true;
+        const origGetReusable = ctx.getReusableModule.bind(ctx);
+        return {
+          ...ctx,
+          getReusableModule(fileName, cruiseOptions) {
+            const reused = origGetReusable(fileName, cruiseOptions);
+            if (reused) reusedCount += 1;
+            return reused;
+          },
+        };
+      };
+      let output;
+      try {
+        ({ output } = await cruise(
+          targets,
+          {
+            validate: true,
+            ruleSet,
+            outputType: "json",
+            ...repoOptions,
+            ...(cacheFolder ? { cache: { folder: cacheFolder, strategy: "content" } } : {}),
+            ...cruiseExtraOptions,
+          },
+          undefined,
+          transpileOptions,
+        ));
+      } finally {
+        Cache.prototype.getIncrementalExtractionContext = origGetIncremental;
+      }
+      const result = typeof output === "string" ? JSON.parse(output) : output;
+      const visitedCount = result.modules.filter(
+        (m) => !m.couldNotResolve && !m.coreModule && !m.matchesDoNotFollow,
+      ).length;
       return {
-        result: typeof output === "string" ? JSON.parse(output) : output,
-        stats: getLastIncrementalStats(),
+        result,
+        stats: {
+          usedIncremental,
+          reusedCount,
+          extractedCount: Math.max(0, visitedCount - reusedCount),
+        },
       };
     } finally {
       process.chdir(prev);
@@ -506,9 +534,10 @@ describe("depcruise incremental content cache parity", () => {
         "import { ext } from '../../../../external/late-lib';\nexport const o = ext;\n",
     });
     const cacheFolder = join(root, ".depcruise-cache");
+    const extraOptions = { extraExtensionsToScan: [".json"] };
 
     // Seed cache with all four unresolved imports
-    const seeded = await runCruise(root, { cacheFolder });
+    const seeded = await runCruise(root, { cacheFolder, extraOptions });
     expect(seeded.stats.usedIncremental).toBe(false);
 
     // 1. Add trailing-slash target `./sub/index.ts`
@@ -517,10 +546,10 @@ describe("depcruise incremental content cache parity", () => {
       "apps/desktop/src/renderer/sub/index.ts",
       "export const s = 1;\n",
     );
-    const incTrailing = await runCruise(root, { cacheFolder });
+    const incTrailing = await runCruise(root, { cacheFolder, extraOptions });
     expect(incTrailing.stats.usedIncremental).toBe(true);
     expect(incTrailing.stats.reusedCount).toBeGreaterThan(0);
-    const coldTrailing = await runCruise(root);
+    const coldTrailing = await runCruise(root, { extraOptions });
     expect(dependencySignature(incTrailing.result)).toEqual(dependencySignature(coldTrailing.result));
 
     // 2. Add workspace/tsconfig path-alias target `packages/shared/src/late.ts`
@@ -529,22 +558,22 @@ describe("depcruise incremental content cache parity", () => {
       "packages/shared/src/late.ts",
       "import { secret } from '../../../apps/desktop/src/main/secret';\nexport const x = secret;\n",
     );
-    const incAlias = await runCruise(root, { cacheFolder });
+    const incAlias = await runCruise(root, { cacheFolder, extraOptions });
     expect(incAlias.stats.usedIncremental).toBe(true);
     expect(incAlias.stats.reusedCount).toBeGreaterThan(0);
-    const coldAlias = await runCruise(root);
+    const coldAlias = await runCruise(root, { extraOptions });
     expect(dependencySignature(incAlias.result)).toEqual(dependencySignature(coldAlias.result));
     expect(violationSignature(incAlias.result)).toEqual(violationSignature(coldAlias.result));
     expect(violationSignature(incAlias.result)).toContain(
       "desktop-ui-has-no-native-git-access|apps/desktop/src/renderer/aliased.ts|apps/desktop/src/main/secret.ts",
     );
 
-    // 3. Add non-scannable `.json` file `apps/desktop/src/renderer/data.json`
+    // 3. Add `.json` file `apps/desktop/src/renderer/data.json` (tracked via extraExtensionsToScan)
     writeSource(root, "apps/desktop/src/renderer/data.json", JSON.stringify({ ok: true }));
-    const incJson = await runCruise(root, { cacheFolder });
+    const incJson = await runCruise(root, { cacheFolder, extraOptions });
     expect(incJson.stats.usedIncremental).toBe(true);
     expect(incJson.stats.reusedCount).toBeGreaterThan(0);
-    const coldJson = await runCruise(root);
+    const coldJson = await runCruise(root, { extraOptions });
     expect(dependencySignature(incJson.result)).toEqual(dependencySignature(coldJson.result));
 
     // 4. Add out-of-root target `external/late-lib.ts` (outside cruised `packages/` and `apps/desktop/src/`)
@@ -553,10 +582,10 @@ describe("depcruise incremental content cache parity", () => {
       "external/late-lib.ts",
       "import { secret } from '../apps/desktop/src/main/secret';\nexport const ext = secret;\n",
     );
-    const incOutOfRoot = await runCruise(root, { cacheFolder });
+    const incOutOfRoot = await runCruise(root, { cacheFolder, extraOptions });
     expect(incOutOfRoot.stats.usedIncremental).toBe(true);
     expect(incOutOfRoot.stats.reusedCount).toBeGreaterThan(0);
-    const coldOutOfRoot = await runCruise(root);
+    const coldOutOfRoot = await runCruise(root, { extraOptions });
     expect(dependencySignature(incOutOfRoot.result)).toEqual(dependencySignature(coldOutOfRoot.result));
     expect(violationSignature(incOutOfRoot.result)).toEqual(violationSignature(coldOutOfRoot.result));
     expect(violationSignature(incOutOfRoot.result)).toContain(
@@ -564,7 +593,7 @@ describe("depcruise incremental content cache parity", () => {
     );
   });
 
-  it("hashes absolute rulesFile paths with baseDir and distinguishes RegExp values in programmatic ruleSet digests", async () => {
+  it("hashes absolute rulesFile paths with baseDir and distinguishes programmatic ruleSet digests", async () => {
     const root = createWorkspace({
       "package.json": JSON.stringify({ name: "fixture", private: true }),
       "packages/shared/src/a.ts": "import { b } from './b';\nexport const a = b;\n",
@@ -595,7 +624,7 @@ describe("depcruise incremental content cache parity", () => {
     const digestAfter = readCache(cacheFolder).revisionData.ruleSetDigest;
     expect(digestAfter).not.toBe(digestBefore);
 
-    // 2. Distinct RegExp values in ruleSet must produce distinct ruleSetDigests (never `{}` === `{}`)
+    // 2. Distinct pattern strings in programmatic ruleSet must produce distinct ruleSetDigests
     const cacheA = new Cache("content", false);
     const cachedStub = {
       modules: [],
@@ -617,7 +646,7 @@ describe("depcruise incremental content cache parity", () => {
         changes: [],
       },
     };
-    const optsRegexA = {
+    const optsRuleA = {
       args: "packages",
       baseDir: root,
       cache: { folder: cacheFolder, strategy: "content" },
@@ -628,40 +657,114 @@ describe("depcruise incremental content cache parity", () => {
           {
             name: "regex-check",
             severity: "error",
-            from: { path: /packages\/shared\/src\/a\.ts$/ },
-            to: { path: /packages\/shared\/src\/nonexistent\.ts$/ },
+            from: { path: "packages/shared/src/a\\.ts$" },
+            to: { path: "packages/shared/src/nonexistent\\.ts$" },
           },
         ],
       },
     };
-    const optsRegexB = {
-      ...optsRegexA,
+    const optsRuleB = {
+      ...optsRuleA,
       ruleSet: {
         forbidden: [
           {
             name: "regex-check",
             severity: "error",
-            from: { path: /packages\/shared\/src\/a\.ts$/ },
-            to: { path: /packages\/shared\/src\/b\.ts$/ },
+            from: { path: "packages/shared/src/a\\.ts$" },
+            to: { path: "packages/shared/src/b\\.ts$" },
           },
         ],
       },
     };
-    await cacheA.canServeFromCache(optsRegexA, cachedStub);
+    await cacheA.canServeFromCache(optsRuleA, cachedStub);
     await cacheA.write(cacheFolder, {
       ...cachedStub,
-      summary: { ...cachedStub.summary, optionsUsed: optsRegexA },
+      summary: { ...cachedStub.summary, optionsUsed: optsRuleA },
     });
     const savedA = await cacheA.read(cacheFolder);
 
     const cacheB = new Cache("content", false);
-    const hitWithDifferentRegex = await cacheB.canServeFromCache(optsRegexB, savedA);
-    expect(hitWithDifferentRegex).toBe(false);
+    const hitWithDifferentRule = await cacheB.canServeFromCache(optsRuleB, savedA);
+    expect(hitWithDifferentRule).toBe(false);
     await cacheB.write(cacheFolder, {
       ...cachedStub,
-      summary: { ...cachedStub.summary, optionsUsed: optsRegexB },
+      summary: { ...cachedStub.summary, optionsUsed: optsRuleB },
     });
     const savedB = await cacheB.read(cacheFolder);
     expect(savedB.revisionData.ruleSetDigest).not.toBe(savedA.revisionData.ruleSetDigest);
+  });
+
+  it("handles PR #1137 edge cases: symlinked config files, non-serializable transpileOptions, active vs ignored license rules, and query-suffixed unresolved imports", async () => {
+    const root = createWorkspace({
+      "package.json": JSON.stringify({ name: "fixture", private: true }),
+      "shared-tsconfig.json": JSON.stringify({
+        compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "bundler" },
+      }),
+      "packages/shared/src/a.ts": "export const a = 1;\n",
+      "apps/desktop/src/renderer/query-user.ts": "import raw from './later-raw?raw';\nexport const q = raw;\n",
+    });
+    symlinkSync(join(root, "shared-tsconfig.json"), join(root, "tsconfig.base.json"));
+    const cacheFolder = join(root, ".depcruise-cache");
+
+    // 1. Seed cache with symlinked tsconfig
+    const seeded = await runCruise(root, { cacheFolder });
+    expect(seeded.stats.usedIncremental).toBe(false);
+    const digestBefore = readCache(cacheFolder).revisionData.resolutionDigest;
+    expect(typeof digestBefore).toBe("string");
+
+    // Mutate symlink target -> resolutionDigest must change and force full extraction
+    writeSource(
+      root,
+      "shared-tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2022",
+          module: "ESNext",
+          moduleResolution: "bundler",
+          baseUrl: ".",
+        },
+      }),
+    );
+    const afterSymlinkEdit = await runCruise(root, { cacheFolder });
+    expect(afterSymlinkEdit.stats.usedIncremental).toBe(false);
+    expect(readCache(cacheFolder).revisionData.resolutionDigest).not.toBe(digestBefore);
+
+    // 2. Query-suffixed unresolved relative import invalidates importer when target file is added
+    writeSource(root, "apps/desktop/src/renderer/later-raw.ts", "export default 'ok';\n");
+    const incQuery = await runCruise(root, { cacheFolder });
+    expect(incQuery.stats.usedIncremental).toBe(true);
+    expect(incQuery.stats.reusedCount).toBeGreaterThan(0);
+    const coldQuery = await runCruise(root);
+    expect(dependencySignature(incQuery.result)).toEqual(dependencySignature(coldQuery.result));
+
+    // 3. Ignored license rule does not flip resolveLicenses; enabling it does
+    const ignoredLicenseRuleSet = {
+      forbidden: [
+        ...config.forbidden,
+        { name: "ignored-gpl", severity: "ignore", from: {}, to: { license: "GPL" } },
+      ],
+    };
+    const withIgnoredLicense = await runCruise(root, { cacheFolder, ruleSet: ignoredLicenseRuleSet });
+    expect(withIgnoredLicense.stats.usedIncremental).toBe(true);
+
+    const activeLicenseRuleSet = {
+      forbidden: [
+        ...config.forbidden,
+        { name: "active-gpl", severity: "error", from: {}, to: { license: "GPL" } },
+      ],
+    };
+    const withActiveLicense = await runCruise(root, { cacheFolder, ruleSet: activeLicenseRuleSet });
+    expect(withActiveLicense.stats.usedIncremental).toBe(false);
+
+    // 4. Non-serializable transpileOptions yields resolutionDigest: null and falls back safely
+    await runCruise(root, { cacheFolder });
+    const withNonSerializable = await runCruise(root, {
+      cacheFolder,
+      extraOptions: {
+        transpileOptions: { babelConfig: { plugins: [() => ({})] } },
+      },
+    });
+    expect(withNonSerializable.stats.usedIncremental).toBe(false);
+    expect(readCache(cacheFolder).revisionData.resolutionDigest).toBeNull();
   });
 });

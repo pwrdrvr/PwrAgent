@@ -67,7 +67,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^24.12.4",
-    "dependency-cruiser": "^18.0.0",
+    "dependency-cruiser": "^18.9.1",
     "esbuild": "0.28.2",
     "eslint": "^10.6.0",
     "eslint-plugin-react-hooks": "^7.1.1",
