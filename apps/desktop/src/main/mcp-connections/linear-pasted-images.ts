@@ -88,6 +88,11 @@ export async function fetchLinearPastedImages(
     };
   }
   if (options.connectionIds.length === 0) return { status: "unavailable" };
+  if (!failure && signal.aborted) {
+    failure = signal.reason instanceof Error
+      ? signal.reason.message
+      : "Linear image fetch timed out.";
+  }
   return { status: "failed", message: failure ?? "Linear returned no images." };
 }
 
@@ -110,9 +115,15 @@ async function fetchSignedImage(
     redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(DIRECT_FETCH_TIMEOUT_MS)]),
   });
-  if (!response.ok || !response.body) return undefined;
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
   const declared = Number(response.headers.get("content-length") ?? "0");
-  if (declared > MAX_IMAGE_BYTES) return undefined;
+  if (declared > MAX_IMAGE_BYTES) {
+    await response.body.cancel().catch(() => undefined);
+    return undefined;
+  }
   const bytes = await readCapped(response.body, MAX_IMAGE_BYTES);
   if (!bytes) return undefined;
   // Trust the bytes, not the header.
@@ -265,6 +276,7 @@ function readImages(
     pendingName = undefined;
     if (
       IMAGE_MIME_TYPES.has(mimeType)
+      && block.data.length > 0
       // Base64 carries 3 bytes in every 4 characters.
       && (block.data.length * 3) / 4 <= MAX_IMAGE_BYTES
     ) {

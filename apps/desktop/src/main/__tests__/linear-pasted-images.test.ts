@@ -161,6 +161,65 @@ describe("fetchLinearPastedImages", () => {
     });
   });
 
+  it("drops empty image blocks from extract_images", async () => {
+    const linear = session({
+      content: [{ type: "image", data: "", mimeType: "image/png" }],
+    });
+
+    await expect(fetchLinearPastedImages(pasted(FILE), options({ linear }))).resolves.toEqual({
+      status: "failed",
+      message: "Linear returned no images.",
+    });
+  });
+
+  it("cancels unread response bodies when rejecting oversized or error direct fetches", async () => {
+    const cancelOversized = vi.fn(async () => undefined);
+    const oversizedBody = new ReadableStream<Uint8Array>({
+      cancel: cancelOversized,
+    });
+    const optsOversized = options({}, []);
+    optsOversized.fetch = vi.fn(async () => new Response(oversizedBody, {
+      status: 200,
+      headers: { "content-length": String(26 * 1024 * 1024) },
+    }));
+
+    await expect(fetchLinearPastedImages(pasted(signed(FILE, 240)), optsOversized))
+      .resolves.toEqual({ status: "unavailable" });
+    expect(cancelOversized).toHaveBeenCalledOnce();
+
+    const cancelDenied = vi.fn(async () => undefined);
+    const deniedBody = new ReadableStream<Uint8Array>({
+      cancel: cancelDenied,
+    });
+    const optsDenied = options({}, []);
+    optsDenied.fetch = vi.fn(async () => new Response(deniedBody, { status: 403 }));
+
+    await expect(fetchLinearPastedImages(pasted(signed(FILE, 240)), optsDenied))
+      .resolves.toEqual({ status: "unavailable" });
+    expect(cancelDenied).toHaveBeenCalledOnce();
+  });
+
+  it("reports the timeout error instead of a generic empty response when direct fetch outlasts the budget", async () => {
+    const linear = session({ content: [{ type: "image", data: PNG, mimeType: "image/png" }] });
+    const opts: LinearPastedImagesOptions = {
+      ...options({ linear }),
+      timeoutMs: 15,
+      fetch: vi.fn((_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(init.signal?.reason ?? new Error("aborted"));
+        }, { once: true });
+      })),
+    };
+
+    const response = await fetchLinearPastedImages(pasted(signed(FILE, 240)), opts);
+    expect(response.status).toBe("failed");
+    if (response.status === "failed") {
+      expect(response.message).not.toBe("Linear returned no images.");
+      expect(response.message).toMatch(/timed out|abort/i);
+    }
+    expect(linear.callTool).not.toHaveBeenCalled();
+  });
+
   it("keeps concurrent Linear paste sessions alive when another one closes", async () => {
     // The MCP gateway keys a bridge grant by connection and scope key: a second
     // session on the same key reuses the grant, and any one close revokes it
