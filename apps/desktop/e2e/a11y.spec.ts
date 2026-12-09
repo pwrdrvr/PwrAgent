@@ -49,6 +49,7 @@ import { clickApplicationMenuItem } from "./fixtures/application-menu";
 import { launchElectronApp } from "./fixtures/electron-app";
 import {
   factoryBranch, factoryReviewId, factoryWorktreePath, fillFactoryBranch, openFactoryBoard, seedFactoryBoard,
+  seedFakeLinearMcp,
 } from "./fixtures/factory-board";
 import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
 import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
@@ -667,15 +668,41 @@ registerSharedAudit({
 
 registerSharedAudit({
   key: "factory",
-  title: "populated Factory board and evidence drawer have no violations",
+  title: "populated Factory board, Linear project search, and evidence drawer have no violations",
   launch: (appearance) => launchAuditApp({
     ...appearance,
     env: NO_FORGE_ACCESS,
-    preLaunchHook: async (homeRoot) => { await seedFactoryBoard(homeRoot); },
+    preLaunchHook: async (homeRoot) => {
+      await seedFactoryBoard(homeRoot);
+      await seedFakeLinearMcp(homeRoot);
+    },
   }),
   exercise: async (app, scan) => {
     const factory = await openFactoryBoard(app);
     await factory.emulateMedia({ reducedMotion: "reduce" });
+    const views = factory.getByTestId("factory-views");
+    await views.getByRole("tab", { name: /^Backlog/ }).click();
+    // The seeded loop watches the whole AST team. Its 32 active projects come
+    // from the fake Linear MCP server, past the threshold that swaps the
+    // project Select for the search popover.
+    const chooseProject = factory.locator(".factory-loop-card__scope-note")
+      .getByRole("button", { name: "Choose project", exact: true });
+    await expect(chooseProject).toBeVisible({ timeout: 20_000 });
+    await chooseProject.click();
+    const projectPicker = factory.getByRole("dialog", { name: "Linear project", exact: true });
+    const projectSearch = projectPicker.getByRole("combobox", { name: "Find a Linear project", exact: true });
+    await expect(projectSearch).toBeFocused();
+    await expect(projectPicker.getByRole("option", { name: /^Aster\b/ }))
+      .toHaveAccessibleDescription("Matches this repository");
+    await expect(projectPicker.getByRole("option", { name: /Retired Portal/ })).toHaveCount(0);
+    await scan(factory, "Factory Linear project search");
+    await projectSearch.fill("zzz");
+    await expect(projectPicker.getByRole("status")).toHaveText("No projects match “zzz”.");
+    await scan(factory, "Factory Linear project search with no match");
+    await factory.keyboard.press("Escape");
+    await expect(projectPicker).toBeHidden();
+    await expect(factory.getByRole("combobox", { name: "Linear project", exact: true })).toBeFocused();
+    await views.getByRole("tab", { name: /^Board/ }).click();
     await factory.getByText("Read a local branch", { exact: true }).click();
     await factory.getByRole("combobox", { name: "Tracking record", exact: true }).click();
     await factory.getByRole("option", { name: "GitHub pull request", exact: true }).click();
