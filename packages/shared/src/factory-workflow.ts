@@ -115,6 +115,17 @@ export function withProjectOpenPrAuthority(
   return { ...library, assignments: { ...library.assignments, [projectKey]: { ...assignment, openPrAuthority } } };
 }
 
+export function raisesFactoryOpenPrAuthority(
+  projectKey: string, library: FactoryWorkflowLibrarySnapshot, assignment: FactoryProjectWorkflowAssignment,
+): boolean {
+  const rank = (snapshot: FactoryWorkflowLibrarySnapshot) => FACTORY_OPEN_PR_AUTHORITIES.indexOf(
+    factoryOpenPrAuthority(resolveEffectiveProjectWorkflow(projectKey, snapshot).steps.find((step) => step.kind === "open_pr")),
+  );
+  return rank({ ...library, assignments: { ...library.assignments, [projectKey]: assignment } }) > rank(library);
+}
+
+export const FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE = "Raise Open PR authority from Factory's operator controls.";
+
 export interface FactoryWorkflowCompletedStep {
   stepId: string;
   headOid: string;
@@ -214,6 +225,7 @@ export interface FactoryLocalReviewState {
 
 export interface FactoryLocalGitSummary {
   dirtyFiles: number;
+  localDeliveryBranchReady?: boolean;
   dirtyAdditions: number;
   dirtyDeletions: number;
   untrackedFiles: number;
@@ -831,6 +843,12 @@ export function deriveLocalPrePrPlan(
   const local = factoryPrModeOf(allSteps) === "local";
   const base = normalizedOid(thread.git.baseTipCommit);
   const changedFiles = thread.changedFiles ?? thread.git.changedFiles;
+  if (local && thread.git.rebaseInProgress) {
+    const plan: FactoryPlannedStep[] = enabledSteps.map((step) => step.kind === "rebase" ? {
+      step, phase: "pre_pr", status: "blocked", subLabel: "Rebase in progress", blockedReason: "Finish or abort the local rebase.",
+    } : { step, phase: "pre_pr", status: "pending" });
+    return { plan, badges: [] };
+  }
 
   const plan: FactoryPlannedStep[] = [];
   const badges: FactoryLocalBadge[] = [];
@@ -869,7 +887,11 @@ export function deriveLocalPrePrPlan(
 
     switch (step.kind) {
       case "commit": {
-        if (clean && ahead) {
+        if (local && thread.git.localDeliveryBranchReady === false) {
+          status = "blocked";
+          subLabel = "Delivery branch needed";
+          blockedReason = "Switch to a delivery branch before committing.";
+        } else if (clean && ahead) {
           status = "done";
           subLabel = `↑${thread.git.baseAheadCommitCount ?? thread.git.unpushedCommits}`;
         } else if (thread.agentRunning || run?.running?.stepId === step.id) {
@@ -1003,6 +1025,11 @@ export function deriveLocalPrePrPlan(
       ? { label: badgeLabel, stale: false, headOid: doneRecord?.headOid ?? head! }
       : undefined;
 
+    if (status === "current" && run?.failed?.stepId === step.id && normalizedOid(run.failed.headOid) === head) {
+      status = "blocked";
+      subLabel = `${step.label} failed`;
+      blockedReason = run.failed.reason;
+    }
     plan.push({
       step,
       phase: "pre_pr",
@@ -1199,7 +1226,7 @@ export function disposeLocalThread(params: {
 }): FactoryLocalDisposition {
   const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation } = params;
   const now = params.now ?? Date.now();
-  const nextStep = plan.find((entry) => entry.status !== "done" && entry.status !== "skipped");
+  const nextStep = plan.find((entry) => entry.status === "current" || entry.status === "running" || entry.status === "blocked");
 
   // 0. Multi-PR post-merge continuation takes precedence while the thread is idle
   // waiting to start its next wave after a merged PR.

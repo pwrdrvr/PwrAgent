@@ -201,7 +201,9 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
     } else {
       child?.stdin?.end(options.input);
     }
-    const { stdout, stderr } = await execution;
+    // A prepared update may still be changing the checkout after Git exits.
+    // The caller can only decide whether to roll it back once that callback settles.
+    const { stdout, stderr } = await execution.finally(() => preparedRefUpdate?.catch(() => undefined));
     await preparedRefUpdate;
     failed = false;
     return {

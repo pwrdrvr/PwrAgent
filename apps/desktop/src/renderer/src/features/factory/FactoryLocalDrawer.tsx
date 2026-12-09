@@ -166,6 +166,9 @@ export function FactoryLocalDrawer(props: {
     }
     switch (nextStep.step.kind) {
       case "commit":
+        if (localOnly && item.git.localDeliveryBranchReady === false) {
+          return { label: "Open thread", onClick: () => onOpenThread(item.threadRef) };
+        }
         return {
           label: "Ask thread to commit",
           onClick: () => onAdvanceStep({ stepId: nextStep.step.id }),
@@ -184,7 +187,7 @@ export function FactoryLocalDrawer(props: {
         };
       case "rebase":
         return {
-          label: item.git.conflictedFiles && item.git.conflictedFiles.length > 0
+          label: localOnly && item.git.rebaseInProgress ? "Ask thread to finish rebase" : item.git.conflictedFiles && item.git.conflictedFiles.length > 0
             ? "Send conflicts to thread"
             : `Rebase onto ${item.baseBranch}`,
           onClick: () => onAdvanceStep({ stepId: nextStep.step.id }),
@@ -505,7 +508,7 @@ export function FactoryLocalDrawer(props: {
               {primaryAction.label}
             </button>
 
-            {nextStep?.step.kind === "commit" && totalDirty > 0 && !item.agentRunning ? (
+            {nextStep?.step.kind === "commit" && (!localOnly || item.git.localDeliveryBranchReady !== false) && totalDirty > 0 && !item.agentRunning ? (
               <button
                 type="button"
                 className="button button--secondary"
@@ -538,7 +541,7 @@ export function FactoryLocalDrawer(props: {
               </button>
             ) : null}
 
-            {nextStep?.step.kind === "rebase" && item.git.conflictedFiles && item.git.conflictedFiles.length > 0 ? (
+            {nextStep?.step.kind === "rebase" && (item.git.rebaseInProgress || item.git.conflictedFiles && item.git.conflictedFiles.length > 0) ? (
               <button
                 type="button"
                 className="button button--secondary"
@@ -560,7 +563,7 @@ export function FactoryLocalDrawer(props: {
             ) : null}
           </div>
 
-          {commitDialogOpen ? (
+          {commitDialogOpen && (!localOnly || item.git.localDeliveryBranchReady !== false) ? (
             <div className="factory-local-commit-box">
               <label className="factory-ap-field">
                 <span>{ownerCopy.commitLabel}</span>

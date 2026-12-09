@@ -13,7 +13,7 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { applyTomlEdits, parseTomlTables } from "../settings/toml-editor";
 import { factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "../settings/factory-workflow-config";
-import { advanceFactoryLocalStep, collectFactoryProjectSkills } from "../factory/factory-local-threads";
+import { advanceFactoryLocalStep, collectFactoryProjectSkills, recordFactoryAutomaticWorkflowFailure } from "../factory/factory-local-threads";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
@@ -73,6 +73,15 @@ describe("Factory workflow storage, config persistence, and skill discovery", ()
     });
     expect(writes.commits).toBe(2);
     expectSqliteWriteBudget({ scenario: "factory-local-delivery-receipts", note: "One commit each for Verify and Land locally. Reads write nothing.", writes });
+
+    const failedItem = { ...item, threadId: "automatic" };
+    const { writes: failureWrites } = await measureSqliteWrites(() => {
+      recordFactoryAutomaticWorkflowFailure(ports, failedItem, verify.step, 1);
+      recordFactoryAutomaticWorkflowFailure(ports, failedItem, verify.step, 2);
+      expect(store.get("codex", "automatic")?.failed).toMatchObject({ headOid, stepId: verify.step.id, at: 1 });
+    });
+    expect(failureWrites.commits).toBe(1);
+    expectSqliteWriteBudget({ scenario: "factory-automatic-workflow-failure", note: "One commit for a failed step at a head, including duplicate delivery of the failure.", writes: failureWrites });
   });
 
   it("keeps factory_workflow_runs writes bounded with zero writes on reads and duplicate upserts", async () => {

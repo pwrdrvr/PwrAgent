@@ -1,5 +1,5 @@
 import { exec } from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { FactoryLocalGitSummary, FactoryLocalLandingMethod } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
@@ -36,15 +36,24 @@ export async function readLocalDeliveryProof(git: ThreadGitRunner, cwd: string, 
 }
 
 export async function readLocalDeliveryGitSummary(git: ThreadGitRunner, cwd: string, baseRef: string, headOid: string): Promise<Partial<FactoryLocalGitSummary>> {
-  const [baseTipCommit, status] = await Promise.all([
+  const [baseTipCommit, status, branch, rebasePaths] = await Promise.all([
     git(cwd, ["rev-parse", "--verify", baseRef]).then((output) => output.trim(), () => ""),
     git(cwd, ["status", "--porcelain", "--untracked-files=all"]).catch(() => undefined),
+    git(cwd, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => ""),
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "rebase-merge", "--git-path", "rebase-apply"]).catch(() => ""),
   ]);
   if (!isGitObjectId(baseTipCommit) || status === undefined) return {};
   const rows = status.split(/\r?\n/).filter(Boolean);
   const untrackedFiles = rows.filter((row) => row.startsWith("??")).length;
+  const conflictedFiles = rows.filter((row) => /^(?:[ADU]U|U[AD]|AA|DD) /.test(row)).map((row) => row.slice(3));
+  const rebaseInProgress = (await Promise.all(rebasePaths.trim().split(/\r?\n/).filter(Boolean)
+    .map((entry) => stat(entry).then((value) => value.isDirectory(), () => false)))).some(Boolean);
+  const checkout = {
+    localDeliveryBranchReady: branch.trim().startsWith("refs/heads/") && branch.trim() !== baseRef,
+    rebaseInProgress, conflictedFiles, untrackedFiles, dirtyFiles: rows.length - untrackedFiles,
+  };
   const counts = (await git(cwd, ["rev-list", "--left-right", "--count", `${baseTipCommit}...${headOid}`]).catch(() => "")).trim();
-  if (!/^\d+\s+\d+$/.test(counts)) return { untrackedFiles, dirtyFiles: rows.length - untrackedFiles };
+  if (!/^\d+\s+\d+$/.test(counts)) return checkout;
   const [baseBehindCommitCount, baseAheadCommitCount] = counts.split(/\s+/).map(Number);
   const tally = baseAheadCommitCount > 0
     ? await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", `${baseTipCommit}...${headOid}`, "--"]).catch(() => "") : "";
@@ -57,7 +66,7 @@ export async function readLocalDeliveryGitSummary(git: ThreadGitRunner, cwd: str
   }
   return {
     baseTipCommit, baseBehindCommitCount, baseAheadCommitCount,
-    isBehindBase: Boolean(baseBehindCommitCount), dirtyFiles: rows.length - untrackedFiles, untrackedFiles,
+    ...checkout, isBehindBase: Boolean(baseBehindCommitCount),
     branchAdditions, branchDeletions,
   };
 }
@@ -86,12 +95,24 @@ export async function readLocalDeliveryTargetWarning(projectPath: string, baseRe
   }
 }
 
-export async function verifyFactoryLocalDelivery(input: { cwd: string; baseRef: string; commands: readonly string[] }) {
+export async function verifyFactoryLocalDelivery(input: {
+  cwd: string;
+  baseRef: string;
+  commands: readonly string[];
+  expectedBaseOid?: string;
+  expectedHeadOid?: string;
+  authorize?: () => void;
+}) {
   const { cwd, baseRef, commands } = input;
   if (commands.length === 0) throw new Error("Set verify.commands in .pwragent/FACTORY.md on the local base branch.");
   const proof = await readLocalDeliveryProof(localDeliveryGit, cwd, baseRef);
+  if ((input.expectedBaseOid && proof.baseOid !== input.expectedBaseOid)
+    || (input.expectedHeadOid && proof.headOid !== input.expectedHeadOid)) {
+    throw new Error("The local worktree or base moved. Refresh and run Verify again.");
+  }
   await requireClean(localDeliveryGit, cwd, "The Factory worktree");
   for (const [index, command] of commands.entries()) {
+    input.authorize?.();
     try {
       await execCommand(command, { cwd, env: gitEnv(), timeout: 300_000, maxBuffer: 1024 * 1024, windowsHide: true });
     } catch {

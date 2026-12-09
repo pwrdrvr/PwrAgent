@@ -22,6 +22,29 @@ const HEAD_A = "a".repeat(40);
 const HEAD_B = "b".repeat(40);
 const BASE_COMMIT = "c".repeat(40);
 
+it("keeps a review that could not run from clearing a verified local branch", async () => {
+  const run: FactoryWorkflowRun = {
+    backend: "codex", threadId: "t-1", workflowId: "local-delivery",
+    done: [{ stepId: "verify", headOid: HEAD_A, baseOid: BASE_COMMIT, at: NOW }], resumedGates: [], updatedAt: NOW,
+  };
+  const review: ThreadReview = {
+    backend: "codex", threadId: "t-1", id: "unavailable", title: "Review unavailable", sourceKey: "test",
+    status: "handled", origin: "automatic", items: [], createdAt: NOW, updatedAt: NOW,
+    context: { workspacePath: "/Users/dev/.pwragent/worktrees/wt1/PwrAgnt", headCommit: HEAD_A, baseCommit: BASE_COMMIT },
+    couldNotRun: { reason: "no_verdict", explanation: "No reviewer verdict" },
+  };
+  const items = await collectFactoryLocalItems({
+    listThreads: () => [makeThread()], hasActiveTurn: () => false, isLiveReviewRunning: () => false,
+    iterateThreadReviews: () => [review], readWorkflowRun: () => run,
+    readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: {} }), readProjectAutopilotMode: () => "off",
+    projectLabel: () => "Fixture", isLocalOnly: () => true, localBaseRef: () => "refs/heads/main", readHeadOid: () => HEAD_A,
+    git: async (_cwd, args) => args[0] === "symbolic-ref" ? "refs/heads/delivery" : args[1] === "--verify" ? BASE_COMMIT
+      : args[0] === "rev-list" ? "0\t1" : "",
+  }, [PROJECT_KEY]);
+  expect(items[0]?.review.status).toBe("none");
+  expect(items[0]?.disposition.nextStep?.step.kind).toBe("review");
+});
+
 function makeThread(overrides: Partial<NavigationThreadSummary> & {
   id?: string;
   branch?: string;
@@ -429,6 +452,27 @@ describe("factory-local-threads main-process orchestration", () => {
       ),
     ).rejects.toThrow(/resolved head commit/i);
     expect(saveWorkflowRun).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 2])("checks authority at publication boundary %s before the next write", async (deniedCheck) => {
+    let checks = 0;
+    const git = vi.fn(async (_cwd: string, args: string[]) => {
+      if (args[0] === "symbolic-ref") return "feature";
+      if (args[0] === "rev-parse") return HEAD_A;
+      return "";
+    });
+    const requestGithub = vi.fn();
+    await expect(openFactoryLocalPullRequest({
+      git, requestGithub, attachPullRequest: vi.fn(),
+      resolveWorktree: async () => ({ cwd: "/fixture", origin: { host: "github.com", owner: "example", repo: "fixture" },
+        title: "Fixture", baseBranch: "main", badges: [], rebaseRequired: false }),
+      authorize: async (head) => {
+        expect(head).toBe(HEAD_A);
+        if (++checks === deniedCheck) throw new Error("Factory grant revoked");
+      },
+    }, { projectKey: PROJECT_KEY, backend: "codex", threadId: "t-1" })).rejects.toThrow("Factory grant revoked");
+    expect(git.mock.calls.filter(([, args]) => args[0] === "push")).toHaveLength(deniedCheck - 1);
+    expect(requestGithub).not.toHaveBeenCalled();
   });
 
   it("validates branchName before git switch -c in openFactoryLocalPullRequest and appends badge checklist", async () => {

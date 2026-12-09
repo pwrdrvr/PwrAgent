@@ -18,7 +18,7 @@ Use the returned presets, including `pr-early`, `pr-late`, and `local-delivery`,
 {"projectKey":"directory:/path/to/repo","action":"assign_workflow","workflowId":"pr-late"}
 ```
 
-Set `openPrAuthority` to `ask`, `auto_draft`, or `auto_ready` when the operator requests a ceiling. Repository workflow gates can require stricter authority. Local delivery uses `.pwragent/FACTORY.md` `verify.commands`, independent review, and operator-confirmed landing.
+Set `openPrAuthority` to `ask`, `auto_draft`, or `auto_ready` to retain or lower an existing ceiling. The operator raises this ceiling from Factory's controls. Repository workflow gates can require stricter authority. Local delivery uses `.pwragent/FACTORY.md` `verify.commands`, independent review, and operator-confirmed landing.
 
 Omitting `steps` restores the preset for this project. To customize it, supply the complete ordered step list. Start from the existing steps to preserve unrelated gates. Each step has a unique `id`, `kind`, `label` (up to 40 characters) and `gate`, with optional `badge` (up to 18 characters) and `enabled`. Commit is first. PR workflows include one enabled `open_pr` step. Local delivery includes Verify, independent review, Rebase and `land_local`.
 

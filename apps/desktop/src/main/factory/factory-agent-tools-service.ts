@@ -53,7 +53,8 @@ import {
 } from "@pwragent/owner-core/factory-review-coverage";
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
-  allFactoryWorkflows, normalizeWorkflowSteps, resolveEffectiveProjectWorkflow, resolvePromptSnippet,
+  allFactoryWorkflows, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
+  resolveEffectiveProjectWorkflow, resolvePromptSnippet,
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
@@ -279,6 +280,9 @@ export async function handleFactoryProjectSetup(
     openPrAuthority: args.openPrAuthority ?? library.assignments[projectKey]?.openPrAuthority,
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
+  if (raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
+    return { ok: false, error: { code: "policy_blocked", message: FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE } };
+  }
   const saved = await ports.saveAssignment(projectKey, assignment);
   const localOnly = (await ports.githubStatus?.(projectKey))?.hasGithubOrigin === false;
   return { ok: true, data: {

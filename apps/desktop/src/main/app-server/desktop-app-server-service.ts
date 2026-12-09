@@ -45,6 +45,7 @@ import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type Forge
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
+  hasFactoryAutomaticWorkflowGrant,
   isFactoryProjectTracked,
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
@@ -109,8 +110,10 @@ import {
   advanceFactoryLocalStep,
   collectFactoryLocalItems,
   collectFactoryProjectSkills,
+  FactoryWorkflowAuthorityChanged,
   normalizeFactoryLocalProjectKey,
   openFactoryLocalPullRequest,
+  recordFactoryAutomaticWorkflowFailure,
   settleFactoryWorkflowRun,
 } from "../factory/factory-local-threads";
 import {
@@ -165,6 +168,8 @@ import {
   FACTORY_FEDERATION_CAPABILITY,
   FACTORY_PEER_LOCAL_ITEMS_LIMIT,
   type FactoryAdvanceLocalStepRequestPayload,
+  factoryOpenPrAuthority,
+  resolveEffectiveProjectWorkflow,
   type FactoryAdvanceLocalStepResultPayload,
   type FactoryListProjectSkillsRequestPayload,
   type FactoryLocalItem,
@@ -1541,6 +1546,13 @@ function isStalePrStatus(current: PrStatusRegistryEntry, pr: PrSummary, fetchedA
 const STALE_PR_OBSERVATION_LOG_SAMPLE = 5;
 
 type FactoryOrigin = GitHubRepoRef & { remoteName?: string };
+
+function factoryDeliveryPolicyBranch(source: { ref: string; commitOid: string } | undefined, remote: string): string | undefined {
+  const prefix = `refs/remotes/${remote}/`;
+  if (!source?.ref.startsWith(prefix) || /^0+$/.test(source.commitOid)) return undefined;
+  const branch = source.ref.slice(prefix.length);
+  return branch && branch !== "HEAD" ? branch : undefined;
+}
 type FactoryOriginCacheEntry = {
   at: number;
   origin: Promise<FactoryOrigin | undefined>;
@@ -4787,14 +4799,23 @@ class DesktopAppServerService {
       ?? await this.readEffectiveFactoryProjectPolicies(projectKeys, { allowUntrackedProjects: true });
     const localBases = new Map<string, string | undefined>();
     const localPaths = new Map<string, string>();
+    const deliveryRemotes = new Map<string, string>();
     const landingWarnings = new Map<string, Promise<string | undefined>>();
     for (const projectKey of projectKeys) {
       const project = await this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true }).catch(() => undefined);
-      if (!project || project.origin || !project.path) continue;
+      if (!project?.path) continue;
+      if (project.origin) {
+        deliveryRemotes.set(projectKey, project.origin.remoteName ?? "origin");
+        continue;
+      }
       const ref = await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
       localBases.set(projectKey, ref);
       localPaths.set(projectKey, project.path);
     }
+    const deliveryBase = (projectKey: string) => {
+      const remote = deliveryRemotes.get(projectKey);
+      return remote ? factoryDeliveryPolicyBranch(effectivePolicies.get(projectKey)?.source, remote) : undefined;
+    };
 
     return await collectFactoryLocalItems(
       {
@@ -4837,6 +4858,7 @@ class DesktopAppServerService {
         readWorkflowLibrary: () => library,
         isLocalOnly: (projectKey) => localBases.has(projectKey),
         localBaseRef: (projectKey) => localBases.get(projectKey),
+        readDeliveryBaseBranch: deliveryBase,
         readLandingWarning: (projectKey, baseRef) => {
           const existing = landingWarnings.get(projectKey);
           if (existing) return existing;
@@ -4849,8 +4871,12 @@ class DesktopAppServerService {
           const workflow = effectivePolicies.get(projectKey)?.workflow;
           return workflow && workflow.steps.length > 0 ? workflow : undefined;
         },
-        readProjectAutopilotMode: (projectKey) =>
-          this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autopilotMode,
+        readProjectAutopilotMode: (projectKey) => {
+          const mode = this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autopilotMode;
+          if (mode !== "semi_auto" && mode !== "enforce") return mode;
+          return hasFactoryAutomaticWorkflowGrant(projectKey, factoryConfig)
+            && (localBases.has(projectKey) || deliveryBase(projectKey)) ? mode : "observe";
+        },
         readProjectAutoContinueAfterMerge: (projectKey) =>
           this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autoContinueAfterMerge,
         projectLabel: (projectKey) => {
@@ -5022,11 +5048,8 @@ class DesktopAppServerService {
   private async resolveOwnedFactoryProjectContext(
     directoryKey: string,
     fallbackWorktreePath?: string,
-  ): Promise<{ path: string; origin?: GitHubRepoRef } | undefined> {
-    const tracked = await this.resolveFactoryProject(directoryKey, undefined, {
-      useCachedOrigin: true,
-      fallbackToCachedOriginOnThrottle: true,
-    }).catch(() => undefined);
+  ): Promise<{ path: string; origin?: FactoryOrigin } | undefined> {
+    const tracked = await this.resolveFactoryProject(directoryKey).catch(() => undefined);
     if (tracked?.path && tracked.origin) {
       return tracked;
     }
@@ -5036,11 +5059,7 @@ class DesktopAppServerService {
       ?? matched?.path
       ?? (fallbackWorktreePath && path.isAbsolute(fallbackWorktreePath) ? fallbackWorktreePath : undefined);
     if (!trustedPath) return undefined;
-    const origin = tracked?.origin
-      ?? await this.readCachedFactoryOrigin(trustedPath).catch(() => undefined)
-      ?? (matched?.origin
-        ? { host: "github.com" as const, owner: matched.origin.owner, repo: matched.origin.repository }
-        : undefined);
+    const origin = await readFactoryDeliveryRemote(trustedPath).catch(() => undefined);
     return { path: trustedPath, origin };
   }
 
@@ -5095,8 +5114,9 @@ class DesktopAppServerService {
             ?? (options?.allowUntrackedProjects ? await resolveUntrackedPath(projectKey) : undefined);
           if (!projectPath) return;
           const localRef = tracked && !tracked.origin ? await readFactoryLocalBaseRef(localDeliveryGit, projectPath).catch(() => undefined) : undefined;
-          const parsed = localRef
-            ? await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath, localRef)
+          const selection = tracked?.origin ? { remote: tracked.origin.remoteName ?? "origin" } : localRef;
+          const parsed = selection
+            ? await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath, selection)
             : await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath);
           const localPolicy = factoryConfig?.projectPolicies?.[projectKey];
           const resolved = parsed.policy?.source
@@ -5285,7 +5305,7 @@ class DesktopAppServerService {
 
   async openFactoryLocalPullRequestForOwner(
     request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
-    authorize?: () => Promise<void>,
+    authorize?: (headOid: string) => Promise<void>,
   ): Promise<FactoryOpenLocalPrResultPayload> {
     const key = buildThreadIdentityKey(request.backend, request.threadId);
     if (this.openingFactoryPullRequests.has(key)) throw new Error("Factory is already opening a pull request for this thread.");
@@ -5299,7 +5319,7 @@ class DesktopAppServerService {
 
   private async openFactoryPullRequestFromWorktree(
     request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
-    authorize?: () => Promise<void>,
+    authorize?: (headOid: string) => Promise<void>,
   ): Promise<FactoryOpenLocalPrResultPayload> {
     const candidateProjectKey = request.ownerProjectKey ?? request.projectKey;
     const item = await this.resolveOwnedLocalItemForAction(candidateProjectKey, request.backend, request.threadId);
@@ -5313,8 +5333,10 @@ class DesktopAppServerService {
       throw new Error("This local thread has no local checkout path.");
     }
     const ownedProjectKey = item.ownerProjectKey ?? item.projectKey;
-    const project = await this.resolveFactoryProject(ownedProjectKey);
-    if (!project?.origin) {
+    const project = authorize ? await this.resolveFactoryProject(ownedProjectKey)
+      : await this.resolveOwnedFactoryProjectContext(ownedProjectKey, item.worktreePath);
+    const origin = project?.origin;
+    if (!origin) {
       throw new Error("This project has no confirmed GitHub origin.");
     }
     const cwd = item.worktreePath;
@@ -5322,11 +5344,14 @@ class DesktopAppServerService {
 
     return await openFactoryLocalPullRequest(
       {
-        authorize,
+        authorize: authorize ? async (headOid) => {
+          await authorize(headOid);
+          await this.assertFactoryPublicationPolicy(ownedProjectKey, cwd, origin, item.baseBranch, request.draft === true);
+        } : undefined,
         resolveWorktree: async () => ({
           cwd,
-          origin: project.origin!,
-          remoteName: project.origin!.remoteName,
+          origin,
+          remoteName: origin.remoteName,
           title: item.title,
           baseBranch: item.baseBranch,
           badges: item.badges,
@@ -5386,6 +5411,27 @@ class DesktopAppServerService {
     }
   }
 
+  private async assertFactoryPublicationPolicy(projectKey: string, cwd: string, expected: FactoryOrigin, baseBranch: string, draft: boolean) {
+    const origin = await readFactoryDeliveryRemote(cwd);
+    const remote = expected.remoteName ?? "origin";
+    if (!origin || (origin.remoteName ?? "origin") !== remote || origin.host !== expected.host
+      || origin.owner.toLowerCase() !== expected.owner.toLowerCase() || origin.repo.toLowerCase() !== expected.repo.toLowerCase()) {
+      throw new FactoryWorkflowAuthorityChanged("The Factory delivery remote changed. Refresh the workflow before opening a pull request.");
+    }
+    const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(cwd, { remote });
+    const config = getExistingDesktopConfigStore()?.read("factory");
+    const policy = effectiveFactoryPolicy(parsed, config?.projectPolicies?.[projectKey]).policy;
+    const library = config?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+    const { steps } = resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow);
+    const authority = factoryOpenPrAuthority(steps.find((step) => step.kind === "open_pr"));
+    if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld || !hasFactoryAutomaticWorkflowGrant(projectKey, config)
+      || factoryDeliveryPolicyBranch(policy.source, remote) !== baseBranch
+      || (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce")
+      || authority !== (draft ? "auto_draft" : "auto_ready")) {
+      throw new FactoryWorkflowAuthorityChanged("Factory publication authority changed. Refresh the workflow before opening a pull request.");
+    }
+  }
+
   private async advanceOwnedWorkflowStep(
     request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
     automatic?: { headOid: string; draft?: boolean },
@@ -5395,11 +5441,11 @@ class DesktopAppServerService {
     const resolvedItem = await this.resolveOwnedLocalItemForAction(candidateProjectKey, request.backend, request.threadId);
     const ownedProjectKey = resolvedItem?.ownerProjectKey ?? resolvedItem?.projectKey ?? candidateProjectKey;
     if (automatic && (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld
-      || !isFactoryProjectTracked(ownedProjectKey, getExistingDesktopConfigStore()?.read("factory"))
+      || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, getExistingDesktopConfigStore()?.read("factory"))
       || !resolvedItem?.disposition.auto || resolvedItem.headOid !== automatic.headOid
       || resolvedItem.disposition.nextStep?.step.id !== request.stepId
       || (automatic.draft !== undefined && Boolean(resolvedItem.disposition.nextStep.step.draft) !== automatic.draft))) {
-      throw new Error("Factory workflow authority or the worktree head changed.");
+      throw new FactoryWorkflowAuthorityChanged("Factory workflow authority or the worktree head changed.");
     }
     return await advanceFactoryLocalStep(
       {
@@ -5461,23 +5507,34 @@ class DesktopAppServerService {
             });
           });
         },
-        openLocalPullRequest: (openReq) => this.openFactoryLocalPullRequestForOwner(openReq, automatic ? async () => {
+        openLocalPullRequest: (openReq) => this.openFactoryLocalPullRequestForOwner(openReq, automatic ? async (headOid) => {
           const current = await this.resolveOwnedLocalItemForAction(ownedProjectKey, request.backend, request.threadId);
           const step = current?.disposition.nextStep?.step;
           if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld
-            || !current?.disposition.auto || current.headOid !== automatic.headOid
+            || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, getExistingDesktopConfigStore()?.read("factory"))
+            || !current?.disposition.auto || current.headOid !== automatic.headOid || headOid !== automatic.headOid
             || step?.id !== request.stepId || step.kind !== "open_pr" || Boolean(step.draft) !== automatic.draft) {
-            throw new Error("Factory workflow authority or the worktree head changed.");
+            throw new FactoryWorkflowAuthorityChanged("Factory workflow authority or the worktree head changed.");
           }
         } : undefined),
         verifyLocal: async (item) => {
           const { project, baseRef } = await this.resolveFactoryLocalDelivery(ownedProjectKey, item);
-          const { policy } = await this.factoryPolicyReader.readDefaultBranchPolicy(project.path, baseRef);
-          const proof = await verifyFactoryLocalDelivery({ cwd: item.worktreePath!, baseRef, commands: policy.verify.commands ?? [] });
-          if (proof.baseOid !== item.git.baseTipCommit || proof.headOid !== item.headOid || proof.baseOid !== policy.source.commitOid) {
+          const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(project.path, baseRef);
+          if (parsed.policy.source.commitOid !== item.git.baseTipCommit) {
             throw new Error("The local worktree or base moved. Refresh and run Verify again.");
           }
-          return proof;
+          return await verifyFactoryLocalDelivery({
+            cwd: item.worktreePath!, baseRef, commands: parsed.policy.verify.commands ?? [],
+            expectedBaseOid: item.git.baseTipCommit, expectedHeadOid: item.headOid,
+            authorize: automatic ? () => {
+              const config = getExistingDesktopConfigStore()?.read("factory");
+              const { policy } = effectiveFactoryPolicy(parsed, config?.projectPolicies?.[ownedProjectKey]);
+              if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, config)
+                || (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce")) {
+                throw new FactoryWorkflowAuthorityChanged("Factory Verify authority changed.");
+              }
+            } : undefined,
+          });
         },
         rebaseLocal: async (item) => {
           const { baseRef } = await this.resolveFactoryLocalDelivery(ownedProjectKey, item);
@@ -5491,7 +5548,16 @@ class DesktopAppServerService {
         },
       },
       { ...request, projectKey: ownedProjectKey },
-    );
+    ).catch((error: unknown) => {
+      const step = resolvedItem?.disposition.nextStep?.step;
+      if (automatic && resolvedItem && step && !(error instanceof FactoryWorkflowAuthorityChanged)) {
+        recordFactoryAutomaticWorkflowFailure({
+          readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
+          saveWorkflowRun: (run) => { workflowRunStore.upsert(run); },
+        }, resolvedItem, step, Date.now());
+      }
+      throw error;
+    });
   }
 
   private async resolveFactoryLocalDelivery(projectKey: string, item: FactoryLocalItem) {
@@ -5506,9 +5572,11 @@ class DesktopAppServerService {
 
   private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {
     if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld) return;
+    const config = getExistingDesktopConfigStore()?.read("factory");
     const item = items.find((candidate) => {
       const step = candidate.disposition.nextStep?.step;
       return !candidate.peer && candidate.headOid && candidate.disposition.auto && step
+        && hasFactoryAutomaticWorkflowGrant(candidate.ownerProjectKey ?? candidate.projectKey, config)
         && !this.runningFactoryWorkflowSteps.has(buildThreadIdentityKey(candidate.backend, candidate.threadId))
         && (step.kind === "open_pr" || candidate.prMode === "local")
         && this.automaticFactorySteps.get(candidate.key) !== `${candidate.headOid}:${candidate.git.baseTipCommit}:${step.id}:${step.draft}`;
@@ -5523,10 +5591,15 @@ class DesktopAppServerService {
     }, { headOid: item.headOid!, ...(step.kind === "open_pr" ? { draft: Boolean(step.draft) } : {}) })
       .then((result) => result.action === "verified_locally" || result.action === "rebased_locally"
         ? this.advanceFactoryWorkflowAfterTurn(item) : undefined)
-      .catch((error: unknown) => logDebug("Factory automatic workflow action failed", {
-        backend: item.backend, threadId: item.threadId, step: step.kind,
-        error: error instanceof Error ? error.message : String(error),
-      }));
+      .catch((error: unknown) => {
+        if (error instanceof FactoryWorkflowAuthorityChanged && this.automaticFactorySteps.get(item.key) === signature) {
+          this.automaticFactorySteps.delete(item.key);
+        }
+        logDebug("Factory automatic workflow action failed", {
+          backend: item.backend, threadId: item.threadId, step: step.kind,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
   }
 
   private async advanceFactoryWorkflowAfterTurn(identity: { backend: AppServerBackendKind; threadId: string }) {
@@ -5534,8 +5607,7 @@ class DesktopAppServerService {
     const thread = getDesktopBackendRegistry().getCachedNavigationThread(identity);
     const projectKey = thread && normalizeFactoryLocalProjectKey(thread as NavigationThreadSummary);
     const config = getExistingDesktopConfigStore()?.read("factory");
-    const mode = projectKey && config?.projectPolicies?.[projectKey]?.autopilotMode;
-    if (!projectKey || !isFactoryProjectTracked(projectKey, config) || mode !== "semi_auto") return;
+    if (!projectKey || !hasFactoryAutomaticWorkflowGrant(projectKey, config)) return;
     const items = await this.readLocalOnlyFactoryItems([projectKey]);
     this.scheduleAutomaticFactorySteps(items.filter((item) => item.backend === identity.backend && item.threadId === identity.threadId));
   }

@@ -1,11 +1,12 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { resolveEffectiveProjectWorkflow, withProjectOpenPrAuthority } from "@pwragent/shared/factory-workflow";
+import { deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, withProjectOpenPrAuthority } from "@pwragent/shared/factory-workflow";
+import { createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
 import { readFactoryDeliveryRemote } from "../factory/factory-branch-evidence";
 import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
-import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, type FactoryLocalLandingInput } from "../factory/factory-local-delivery";
+import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, readLocalDeliveryGitSummary, type FactoryLocalLandingInput } from "../factory/factory-local-delivery";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -88,4 +89,43 @@ it("switches a tracked checkout to PR delivery after adding a GitHub remote", as
   expect(await readFactoryProjectsBatch(request, read)).toEqual([{ projectKey, ok: true, projection: await forge.mock.results[0]?.value }]);
   expect(forge).toHaveBeenCalledTimes(1);
   expect(resolveEffectiveProjectWorkflow(projectKey, library).steps.find((step) => step.kind === "open_pr")).toMatchObject({ gate: "auto", draft: true });
+});
+
+it("reads the selected delivery remote's default tip and fails closed without that remote's HEAD", async () => {
+  const { projectPath, baseOid, headOid } = await fixture();
+  await mkdir(path.join(projectPath, ".pwragent"));
+  await writeFile(path.join(projectPath, ".pwragent", "FACTORY.md"), "---\nworkflow:\n  steps:\n    - id: open_pr\n      kind: open_pr\n      gate: ask\n---\n");
+  await localDeliveryGit(projectPath, ["add", ".pwragent/FACTORY.md"]);
+  await localDeliveryGit(projectPath, ["commit", "-m", "Require approval on publishing repository"]);
+  const policyHead = await localDeliveryGit(projectPath, ["rev-parse", "HEAD"]);
+  await localDeliveryGit(projectPath, ["update-ref", "refs/remotes/publish/trunk", policyHead]);
+  await localDeliveryGit(projectPath, ["update-ref", "refs/remotes/origin/main", headOid]);
+  await localDeliveryGit(projectPath, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+  const reader = createGitDefaultBranchPolicyReader();
+  expect((await reader.readDefaultBranchPolicy(projectPath, { remote: "publish" })).policy.source.commitOid).toMatch(/^0+$/);
+  await localDeliveryGit(projectPath, ["symbolic-ref", "refs/remotes/publish/HEAD", "refs/remotes/publish/trunk"]);
+  const { policy } = await reader.readDefaultBranchPolicy(projectPath, { remote: "publish" });
+  expect(policy.source).toMatchObject({ commitOid: policyHead, ref: "refs/remotes/publish/trunk", found: true });
+  expect(policy.workflow?.steps.find((step) => step.kind === "open_pr")?.gate).toBe("ask");
+  expect((await reader.readDefaultBranchPolicy(projectPath, { remote: "origin" })).policy.source.commitOid).toBe(headOid);
+  expect(policyHead).not.toBe(baseOid);
+});
+
+it("blocks Commit on the base checkout and selects Rebase recovery for a conflicted worktree", async () => {
+  const { projectPath, cwd, baseRef, baseOid } = await fixture();
+  const { steps } = resolveEffectiveProjectWorkflow("directory:/fixture", { workflows: [], snippets: [], assignments: {} }, undefined, true);
+  async function disposition(checkout: string, headOid: string) {
+    const git = { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+      ...await readLocalDeliveryGitSummary(localDeliveryGit, checkout, baseRef, headOid) };
+    const { plan } = deriveLocalPrePrPlan({ headOid, git, agentRunning: false, review: { status: "none", open: 0, rounds: 0 } }, steps);
+    return { git, result: disposeLocalThread({ plan, headOid, autopilotMode: "semi_auto", agentRunning: false }) };
+  }
+  await writeFile(path.join(projectPath, "example.txt"), "concurrent trunk change\n");
+  const dirty = await disposition(projectPath, baseOid);
+  expect(dirty.result).toMatchObject({ auto: false, nextStep: { status: "blocked", step: { kind: "commit" } } });
+  await localDeliveryGit(projectPath, ["commit", "-am", "Diverge trunk"]);
+  await expect(localDeliveryGit(cwd, ["rebase", baseRef])).rejects.toThrow();
+  const conflict = await disposition(cwd, await localDeliveryGit(cwd, ["rev-parse", "HEAD"]));
+  expect(conflict.git).toMatchObject({ rebaseInProgress: true, conflictedFiles: ["example.txt"] });
+  expect(conflict.result).toMatchObject({ auto: false, nextStep: { status: "blocked", step: { kind: "rebase" } } });
 });

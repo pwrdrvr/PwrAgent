@@ -117,7 +117,7 @@ export function readFactoryOrigin(
   return readGitHubRemote(root, "origin", resolveSsh);
 }
 
-export async function readFactoryDeliveryRemote(root: string, resolveSsh?: (host: string) => Promise<string | undefined>) {
+export async function readFactoryDeliveryRemote(root: string, resolveSsh?: (host: string) => Promise<string | undefined>): Promise<(GitHubRepoRef & { remoteName?: string }) | undefined> {
   const origin = await readFactoryOrigin(root, resolveSsh);
   if (origin?.host === "github.com" && !origin.owner.includes("/")) return origin;
   const remotes = parseGitFetchRemotes(await git(root, ["remote", "-v"]) ?? "");

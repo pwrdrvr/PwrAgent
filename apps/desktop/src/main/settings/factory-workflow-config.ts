@@ -2,6 +2,7 @@ import {
   BUILTIN_PR_EARLY_WORKFLOW_ID,
   FACTORY_WORKFLOW_GATES,
   FACTORY_OPEN_PR_AUTHORITIES,
+  FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE,
   FACTORY_WORKFLOW_STEP_KINDS,
   MAX_FACTORY_PROMPT_TEXT_LENGTH,
   MAX_FACTORY_WORKFLOW_BADGE_LENGTH,
@@ -9,6 +10,7 @@ import {
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH,
   allFactoryWorkflows,
   normalizeWorkflowSteps,
+  raisesFactoryOpenPrAuthority,
   resolvePromptSnippet,
   type FactoryProjectWorkflowAssignment,
   type FactoryPromptSnippet,
@@ -200,6 +202,9 @@ export function factoryProjectWorkflowEdits(
   assignment: FactoryProjectWorkflowAssignment,
 ): TomlEdit[] {
   const library = readFactoryWorkflowLibrary(factoryTable);
+  if (raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
+    throw new Error(FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE);
+  }
   const preset = allFactoryWorkflows(library.workflows).find((workflow) => workflow.id === assignment.workflowId);
   const override = assignment.override;
   if (!preset || (override && (preset.revision !== override.basedOnRevision
