@@ -142,6 +142,21 @@ function createDesktopApi(
   } as unknown as DesktopApi;
 }
 
+/**
+ * A working row keeps its sign-in, Disconnect, Edit and Remove in its drawer.
+ * Opens every closed row once the list has rendered.
+ */
+async function openRowDrawers(): Promise<void> {
+  await waitFor(() => {
+    expect(document.querySelector(".settings-mcp-row__toggle")).not.toBeNull();
+  });
+  for (const toggle of document.querySelectorAll<HTMLButtonElement>(
+    ".settings-mcp-row__toggle[aria-expanded='false']",
+  )) {
+    fireEvent.click(toggle);
+  }
+}
+
 /** The PwrGit row in Settings → Plugins & MCPs. It has no URL to find it by. */
 
 /** Open the Add server card from its front door at the top of the Installed list. */
@@ -890,6 +905,7 @@ describe("PluginsSettings", () => {
       .not.toBeInTheDocument();
 
     // Every other row, and the plugin store, stay usable.
+    await openRowDrawers();
     for (const name of ["Reauthorize", "Disconnect", "Edit", "Remove"]) {
       expect(datadogRow.getByRole("button", { name })).toBeEnabled();
     }
@@ -1037,6 +1053,7 @@ describe("PluginsSettings", () => {
     }] });
     render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
+    await openRowDrawers();
     const disconnect = await screen.findByRole("button", { name: "Disconnect" });
     // The recoverable one has to say it is recoverable; that is the whole
     // distinction an operator is choosing between.
@@ -1094,6 +1111,13 @@ describe("PluginsSettings", () => {
       return article;
     }
 
+    /** A row's policy past Offer lives in its drawer, closed until opened. */
+    function openDrawer(article: HTMLElement): HTMLElement {
+      const toggle = article.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!;
+      if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
+      return article;
+    }
+
     it("connects hosted Sandboxer without CLI setup and offers cancellation", async () => {
       const sandboxer = managed({
         id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "oauth",
@@ -1133,6 +1157,7 @@ describe("PluginsSettings", () => {
       api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
       const row = within((await screen.findByText("Sandboxer")).closest("article")!);
+      await openRowDrawers();
       expect(row.getByRole("button", { name: "Reauthorize" })).toBeInTheDocument();
       expect(row.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
       chooseSelectOption(row.getByRole("combobox", { name: "Sandboxer connection method" }), "Local CLI · existing login or API key");
@@ -1156,7 +1181,6 @@ describe("PluginsSettings", () => {
       expect(within(row).queryByRole("button", { name: "Disconnect" })).toBeNull();
       expect(within(row).queryByRole("button", { name: "Remove" })).toBeNull();
       expect(within(row).getByRole("button", { name: "Test connection" })).toBeInTheDocument();
-      expect(within(row).getByText(/allows its sandbox tools, including commands and file writes/)).toBeInTheDocument();
       // The account that pays, and what it has left.
       expect(within(row).getByText("operator@example.com")).toBeInTheDocument();
       expect(within(row).getByText(/\$20\/month · 21\.4 h credit left/)).toBeInTheDocument();
@@ -1171,6 +1195,7 @@ describe("PluginsSettings", () => {
       expect(within(row).queryByText(/sbx mcp/)).toBeNull();
       fireEvent.click(within(row).getByRole("button", { name: /^Sandboxer/ }));
       expect(within(row).getByText("/usr/local/bin/sbx mcp --type small --ttl 1800 --no-update")).toBeInTheDocument();
+      expect(within(row).getByText(/allows its sandbox tools, including commands and file writes/)).toBeInTheDocument();
       fireEvent.click(within(row).getByRole("button", { name: "Machines & sizes" }));
       await waitFor(() => expect(api.openSandboxerLink).toHaveBeenLastCalledWith("docs_machines"));
 
@@ -1382,6 +1407,7 @@ describe("PluginsSettings", () => {
         render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
       });
       const article = (await screen.findByText("Native app", { exact: true })).closest("article")!;
+      await openRowDrawers();
       fireEvent.click(within(article).getByRole("button", { name: "Edit" }));
       const dialog = within(screen.getByRole("dialog", { name: "Edit connection" }));
       const token = dialog.getByLabelText("Session bearer token");
@@ -1431,6 +1457,7 @@ describe("PluginsSettings", () => {
         expect(row.getByRole("status")).toHaveTextContent("Testing Native app...");
       }
       const reads = vi.mocked(api.listMcpConnectionTools!).mock.calls.length;
+      await openRowDrawers();
       fireEvent.click(row.getByRole("button", { name: "Edit" }));
       const dialog = within(screen.getByRole("dialog", { name: "Edit connection" }));
       if (token) fireEvent.change(dialog.getByLabelText("Session bearer token"), { target: { value: token } });
@@ -1459,6 +1486,7 @@ describe("PluginsSettings", () => {
       const api = managedApi([connection]);
       api.updateMcpConnection = vi.fn(async () => ({ connectionId: connection.id, connection }));
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      await openRowDrawers();
       fireEvent.click(within(await findRow("Datadog")).getByRole("button", { name: "Edit" }));
       const dialog = within(screen.getByRole("dialog", { name: "Edit connection" }));
       fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "Renamed" } });
@@ -1555,7 +1583,7 @@ describe("PluginsSettings", () => {
       const api = managedApi([managed()]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       const offer = row.getByRole("switch", { name: "Offer Datadog to threads" });
       const newThreads = row.getByRole("switch", {
         name: "Select Datadog for new threads",
@@ -1586,7 +1614,7 @@ describe("PluginsSettings", () => {
       const api = managedApi([managed()]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       const field = row.getByRole("combobox", { name: "Tool approval" });
       // Absent reads as Codex's own rule, and its line says what that means.
       expect(field).toHaveTextContent("Ask before changes");
@@ -1618,7 +1646,7 @@ describe("PluginsSettings", () => {
       })]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       const projects = within(row.getByRole("group", { name: "Projects" }));
       // Without the Directories lens a project shows as owner/repo.
       const field = projects.getByRole("combobox", { name: "Tool approval in pwrdrvr/pwrapps" });
@@ -1660,7 +1688,7 @@ describe("PluginsSettings", () => {
         projectToolApprovals: [{ repository: "github.com/pwrdrvr/pwrapps", toolApproval: "prompt" }],
       })]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const projects = within(within(await findRow("Datadog")).getByRole("group", { name: "Projects" }));
+      const projects = within(within(openDrawer(await findRow("Datadog"))).getByRole("group", { name: "Projects" }));
       fireEvent.click(projects.getByRole("button", { name: "Add project" }));
       fireEvent.change(projects.getByRole("textbox", { name: "Repository" }), {
         target: { value: "https://github.com/pwrdrvr/PwrApps" },
@@ -1703,7 +1731,7 @@ describe("PluginsSettings", () => {
         return () => undefined;
       });
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       chooseSelectOption(row.getByRole("combobox", { name: "Tool approval" }), "Allow all tools");
       const notice = await screen.findByText("Datadog runs every tool without asking.");
 
@@ -1728,9 +1756,9 @@ describe("PluginsSettings", () => {
       }));
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const datadog = within(await findRow("Datadog"));
+      const datadog = within(openDrawer(await findRow("Datadog")));
       expect(datadog.queryByText("Clean up when PRs close")).toBeNull();
-      const row = within((await screen.findByText("Sandboxer")).closest("article")!);
+      const row = within(openDrawer((await screen.findByText("Sandboxer")).closest("article")!));
       const cleanup = row.getByRole("switch", {
         name: "Clean up Sandboxer sandboxes when PRs close",
       });
@@ -1777,7 +1805,7 @@ describe("PluginsSettings", () => {
       });
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = await findLinearRow();
+      const row = openDrawer(await findLinearRow());
       const toggle = within(row).getByRole("switch", {
         name: "Attach images in text pasted from Linear",
       });
@@ -1810,7 +1838,7 @@ describe("PluginsSettings", () => {
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
       expect(
-        within(await findLinearRow()).getByText(/download through this connection/),
+        within(openDrawer(await findLinearRow())).getByText(/download through this connection/),
       ).toBeInTheDocument();
     });
 
@@ -1819,7 +1847,7 @@ describe("PluginsSettings", () => {
       api.setLinearPasteImages = vi.fn(async () => undefined);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = await findLinearRow();
+      const row = openDrawer(await findLinearRow());
       expect(within(row).getByText(/Offer this connection to threads/)).toBeInTheDocument();
       expect(within(row).queryByText(/download through this connection/)).toBeNull();
     });
@@ -1834,7 +1862,7 @@ describe("PluginsSettings", () => {
       api.setLinearPasteImages = vi.fn(async () => undefined);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = await findLinearRow();
+      const row = openDrawer(await findLinearRow());
       expect(within(row).getByRole("switch", {
         name: "Attach images in text pasted from Linear",
       })).toBeChecked();
@@ -1849,7 +1877,7 @@ describe("PluginsSettings", () => {
       snapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as never;
       render(<PluginsSettings desktopApi={api} snapshot={snapshot} />);
 
-      const row = await findLinearRow();
+      const row = openDrawer(await findLinearRow());
       expect(within(row).getByText(/Turn on the managed MCP gateway/)).toBeInTheDocument();
       expect(within(row).queryByText(/Offer this connection to threads/)).toBeNull();
     });
@@ -1890,6 +1918,7 @@ describe("PluginsSettings", () => {
         connectionId: "datadog",
       });
 
+      await openRowDrawers();
       fireEvent.click(row.getByRole("button", { name: "Reauthorize" }));
 
       await waitFor(() => {
@@ -1909,7 +1938,7 @@ describe("PluginsSettings", () => {
       ]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       // The preference stands, but seeding skips a connection whose sign-in
       // stopped working, so the hint must not promise the next thread it.
       expect(
@@ -1929,7 +1958,7 @@ describe("PluginsSettings", () => {
       ]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       const newThreads = row.getByRole("switch", {
         name: "Select Datadog for new threads",
       });
@@ -1960,6 +1989,7 @@ describe("PluginsSettings dialogs, keyboard", () => {
     }] });
     render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
+    await openRowDrawers();
     const edit = await screen.findByRole("button", { name: "Edit" });
     openFrom(edit);
     const editDialog = screen.getByRole("dialog", { name: "Edit connection" });
@@ -2673,6 +2703,7 @@ describe("PluginsSettings GitHub connection", () => {
 
     // Closing Enterprise modal and switching between two Edit dialogs clears stale githubInspect.cli.
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await openRowDrawers();
     fireEvent.click(within(customRow).getByRole("button", { name: "Edit" }));
     const editTenant = screen.getByRole("dialog", { name: /Edit/ });
     expect(await within(editTenant).findByText("Signed in as @slee_acme")).toBeInTheDocument();
@@ -2929,6 +2960,7 @@ describe("Remote MCP gateway UI review regressions", () => {
 
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
     const headerRow = (await screen.findByText("Acme Header")).closest<HTMLElement>(".settings-mcp-row")!;
+    await openRowDrawers();
     fireEvent.click(within(headerRow).getByRole("button", { name: "Edit" }));
     const headerDialog = await screen.findByRole("dialog", { name: "Edit connection" });
     expect(within(headerDialog).queryByRole("button", { name: /Custom OAuth client/i })).not.toBeInTheDocument();

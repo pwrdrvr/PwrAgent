@@ -177,6 +177,21 @@ const FOCUSABLE = [
 ].join(", ");
 
 /**
+ * Whether a pending search result names one of these labels, for a control
+ * that is not mounted until its container opens (a connection row's drawer).
+ * The container opens on `true`, and the control's own
+ * `useSettingsFieldReveal` takes the reveal from there.
+ */
+export function useSettingsRevealNames(labels: readonly string[]): boolean {
+  const reveal = useContext(SettingsRevealContext);
+  const scope = useContext(SettingsRevealScopeContext);
+  const request = reveal?.request;
+  if (!request) return false;
+  const slug = nearestSlug(scope);
+  return labels.some((label) => settingsFieldRevealMatches(request, label, slug));
+}
+
+/**
  * Reveal a field or a standalone switch when a search result names it: open
  * its card, scroll it under the card's pinned header, outline it, and put
  * focus on its control. `highlight` picks what is outlined, from the
