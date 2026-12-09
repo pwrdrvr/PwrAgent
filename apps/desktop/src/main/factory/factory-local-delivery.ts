@@ -17,14 +17,19 @@ export const localDeliveryGit: ThreadGitRunner = async (cwd, args, options) => (
 ).stdout.trim();
 
 export async function readFactoryLocalBaseRef(git: ThreadGitRunner, projectPath: string): Promise<string | undefined> {
-  const refs = (await git(projectPath, ["for-each-ref", "--format=%(refname)", "refs/heads"])).trim().split("\n");
+  const exists = (ref: string) => git(projectPath, ["show-ref", "--verify", "--quiet", ref]).then(() => true, () => false);
+  for (const ref of ["refs/heads/main", "refs/heads/master"]) {
+    if (await exists(ref)) return ref;
+  }
   const configured = (await git(projectPath, ["config", "--get", "init.defaultBranch"]).catch(() => "")).trim();
-  const named = ["main", "master", configured].filter(Boolean).map((branch) => `refs/heads/${branch}`);
-  const known = named.find((ref) => refs.includes(ref));
-  if (known) return known;
+  if (configured && configured !== "main" && configured !== "master") {
+    const ref = `refs/heads/${configured}`;
+    if (await exists(ref)) return ref;
+  }
   const primary = (await git(projectPath, ["worktree", "list", "--porcelain", "-z"])).split("\0\0")[0];
   const primaryRef = primary?.split("\0").find((line) => line.startsWith("branch "))?.slice(7);
-  if (primaryRef && refs.includes(primaryRef)) return primaryRef;
+  if (primaryRef?.startsWith("refs/heads/") && await exists(primaryRef)) return primaryRef;
+  const refs = (await git(projectPath, ["for-each-ref", "--count=2", "--format=%(refname)", "refs/heads"])).trim().split("\n");
   return refs.length === 1 && refs[0]?.startsWith("refs/heads/") ? refs[0] : undefined;
 }
 

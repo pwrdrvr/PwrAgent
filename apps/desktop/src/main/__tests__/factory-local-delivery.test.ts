@@ -7,6 +7,7 @@ import { createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot
 import { readFactoryDeliveryRemote } from "../factory/factory-branch-evidence";
 import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
 import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, readLocalDeliveryGitSummary, type FactoryLocalLandingInput } from "../factory/factory-local-delivery";
+import { openFactoryLocalPullRequest } from "../factory/factory-local-threads";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -30,6 +31,21 @@ async function fixture(): Promise<FactoryLocalLandingInput> {
   const headOid = await localDeliveryGit(cwd, ["rev-parse", "HEAD"]);
   return { cwd, projectPath, baseRef: "refs/heads/trunk", baseOid, headOid, method: "squash", title: "Deliver change" };
 }
+
+it.each([64, 128, 256])("bounds local base discovery with %i sibling branches", async (siblingCount) => {
+  const base = "refs/heads/main";
+  let returnedRows = 0;
+  const git = vi.fn(async (_cwd: string, args: string[]) => {
+    if (args[0] === "show-ref" && args.at(-1) === base) return "";
+    if (args[0] === "for-each-ref") {
+      returnedRows += siblingCount + 1;
+      return [base, ...Array.from({ length: siblingCount }, (_, index) => `refs/heads/topic-${index}`)].join("\n");
+    }
+    throw new Error("Unexpected Git command");
+  });
+  expect(await readFactoryLocalBaseRef(git, "/fixture")).toBe(base);
+  expect({ processes: git.mock.calls.length, returnedRows }).toEqual({ processes: 1, returnedRows: 0 });
+});
 
 it.each(["squash", "fast_forward"] as const)("lands locally with %s and keeps the primary checkout clean", async (method) => {
   const input = await fixture();
@@ -109,6 +125,31 @@ it("reads the selected delivery remote's default tip and fails closed without th
   expect(policy.workflow?.steps.find((step) => step.kind === "open_pr")?.gate).toBe("ask");
   expect((await reader.readDefaultBranchPolicy(projectPath, { remote: "origin" })).policy.source.commitOid).toBe(headOid);
   expect(policyHead).not.toBe(baseOid);
+});
+
+it("refreshes the base used by publication policy even with a custom fetch mapping", async () => {
+  const { projectPath, cwd, baseOid } = await fixture();
+  const remoteBase = "refs/remotes/publish/trunk";
+  await localDeliveryGit(cwd, ["remote", "add", "publish", projectPath]);
+  await localDeliveryGit(cwd, ["config", "remote.publish.fetch", "+refs/heads/*:refs/remotes/publish/custom/*"]);
+  await localDeliveryGit(cwd, ["update-ref", remoteBase, baseOid]);
+  await localDeliveryGit(projectPath, ["commit", "--allow-empty", "-m", "Update delivery base"]);
+  const latestBase = await localDeliveryGit(projectPath, ["rev-parse", "HEAD"]);
+  const requestGithub = vi.fn().mockResolvedValue({ number: 9 });
+  const git: typeof localDeliveryGit = async (directory, args, options) => {
+    if (args[0] === "push") throw new Error("Publication should still require authorization");
+    return await localDeliveryGit(directory, args, options);
+  };
+  await expect(openFactoryLocalPullRequest({
+    git, requestGithub, attachPullRequest: vi.fn(),
+    resolveWorktree: async () => ({ cwd, remoteName: "publish", origin: { host: "github.com", owner: "example", repo: "fixture" },
+      title: "Fixture", baseBranch: "trunk", badges: [], rebaseRequired: false }),
+    authorize: async () => {
+      expect(await localDeliveryGit(cwd, ["rev-parse", "--verify", remoteBase])).toBe(latestBase);
+      throw new Error("Factory grant revoked");
+    },
+  }, { projectKey: `directory:${projectPath}`, backend: "codex", threadId: "t-1" })).rejects.toThrow("Factory grant revoked");
+  expect(requestGithub).not.toHaveBeenCalled();
 });
 
 it("blocks Commit on the base checkout and selects Rebase recovery for a conflicted worktree", async () => {

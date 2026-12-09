@@ -459,6 +459,7 @@ describe("factory-local-threads main-process orchestration", () => {
     const git = vi.fn(async (_cwd: string, args: string[]) => {
       if (args[0] === "symbolic-ref") return "feature";
       if (args[0] === "rev-parse") return HEAD_A;
+      if (args[0] === "rev-list") return "0";
       return "";
     });
     const requestGithub = vi.fn();
@@ -471,8 +472,31 @@ describe("factory-local-threads main-process orchestration", () => {
         if (++checks === deniedCheck) throw new Error("Factory grant revoked");
       },
     }, { projectKey: PROJECT_KEY, backend: "codex", threadId: "t-1" })).rejects.toThrow("Factory grant revoked");
+    expect(git.mock.calls.map(([, args]) => args)).toContainEqual([
+      "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--", "origin", "+refs/heads/main:refs/remotes/origin/main",
+    ]);
     expect(git.mock.calls.filter(([, args]) => args[0] === "push")).toHaveLength(deniedCheck - 1);
     expect(requestGithub).not.toHaveBeenCalled();
+  });
+
+  it.each(["fetch", "rev-list"])("stops automatic publication when the base %s fails", async (failedCommand) => {
+    const git = vi.fn(async (_cwd: string, args: string[]) => {
+      if (args[0] === failedCommand) throw new Error("Delivery base unavailable");
+      if (args[0] === "symbolic-ref") return "feature";
+      if (args[0] === "rev-parse") return HEAD_A;
+      if (args[0] === "rev-list") return "0";
+      return "";
+    });
+    const requestGithub = vi.fn().mockResolvedValue({ number: 9 });
+    const attachPullRequest = vi.fn();
+    await expect(openFactoryLocalPullRequest({
+      git, requestGithub, attachPullRequest, authorize: async () => {},
+      resolveWorktree: async () => ({ cwd: "/fixture", origin: { host: "github.com", owner: "example", repo: "fixture" },
+        remoteName: "publish", title: "Fixture", baseBranch: "main", badges: [], rebaseRequired: true }),
+    }, { projectKey: PROJECT_KEY, backend: "codex", threadId: "t-1" })).rejects.toThrow(/could not refresh/i);
+    expect(git.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(requestGithub).not.toHaveBeenCalled();
+    expect(attachPullRequest).not.toHaveBeenCalled();
   });
 
   it("validates branchName before git switch -c in openFactoryLocalPullRequest and appends badge checklist", async () => {

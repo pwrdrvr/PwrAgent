@@ -891,8 +891,18 @@ export async function openFactoryLocalPullRequest(
   }
   if (branch === baseBranch) throw new Error("Open a pull request from a branch other than the base branch.");
 
-  await git(cwd, ["fetch", "--", remote, baseBranch], { timeoutMs: 60_000 }).catch(() => "");
-  const behindRaw = (await git(cwd, ["rev-list", "--count", `HEAD..refs/remotes/${remote}/${baseBranch}`]).catch(() => "0")).trim();
+  const baseRef = `refs/remotes/${remote}/${baseBranch}`;
+  const onBaseReadError = () => {
+    if (ports.authorize) throw new Error("Factory could not refresh the delivery base before opening the pull request.");
+    return "0";
+  };
+  // Refresh the exact remote-tracking ref used by the policy check, including on custom refmaps.
+  const fetchArgs = ports.authorize
+    ? ["fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--", remote, `+refs/heads/${baseBranch}:${baseRef}`]
+    : ["fetch", "--", remote, baseBranch];
+  await git(cwd, fetchArgs, { timeoutMs: 60_000 }).catch(onBaseReadError);
+  const behindRaw = (await git(cwd, ["rev-list", "--count", `HEAD..${baseRef}`]).catch(onBaseReadError)).trim();
+  if (ports.authorize && !/^\d+$/.test(behindRaw)) onBaseReadError();
   const behindCount = Number.parseInt(behindRaw, 10) || 0;
   if (behindCount > 0 && resolved.rebaseRequired && !request.ignoreBehindBase) {
     throw new Error(`Branch is ${behindCount} commit${behindCount === 1 ? "" : "s"} behind ${remote}/${baseBranch}. Rebase first or use Open PR now.`);
