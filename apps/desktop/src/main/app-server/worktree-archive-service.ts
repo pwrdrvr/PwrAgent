@@ -492,8 +492,21 @@ export class WorktreeArchiveService {
       throw new SnapshotTreeMismatchError(worktreePath);
     }
     const expectedTree = trimGitOutput((await this.runGit(worktreePath, ["rev-parse", `${snapshotCommit}^{tree}`])).stdout);
+    await this.assertFactoryIndexPreserved(worktreePath, sourceHead, snapshotCommit);
     if (await this.readCheckoutTree(worktreePath) !== expectedTree || await head() !== sourceHead) {
       throw new SnapshotTreeMismatchError(worktreePath);
+    }
+  }
+
+  /** A worktree snapshot captures working files. Staged versions absent from
+   * both those files and the retained source commit must stay in the checkout. */
+  private async assertFactoryIndexPreserved(worktreePath: string, sourceHead: string, snapshotCommit: string): Promise<void> {
+    const stagedAgainst = async (commit: string) => (await this.runGit(worktreePath, [
+      "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ADMT", "-z", commit, "--",
+    ])).stdout.split("\0").filter(Boolean);
+    const staged = new Set(await stagedAgainst(sourceHead));
+    if (staged.size && (sourceHead === snapshotCommit || (await stagedAgainst(snapshotCommit)).some((file) => staged.has(file)))) {
+      throw new Error("The staged changes differ from both the saved worktree and its original commit. The checkout was kept.");
     }
   }
 
@@ -657,6 +670,7 @@ export class WorktreeArchiveService {
       if (hibernation || params.verifySnapshotTree) {
         params.onStage?.("verifying");
         // Check 6: the work about to be removed is exactly what was saved.
+        if (params.verifySnapshotTree) await this.assertFactoryIndexPreserved(worktreePath, head, snapshotCommit);
         if (await (hibernation?.verifyTree(worktreePath) ?? this.readCheckoutTree(worktreePath)) !== snapshotTree) throw new SnapshotTreeMismatchError(worktreePath);
         assertRemoval?.();
       }

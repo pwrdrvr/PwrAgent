@@ -2736,8 +2736,8 @@ export class ThreadArchiveCoordinator {
   ): Promise<void> {
     let inventory: Pick<ArchiveCleanupMetadata, "archivedThreads" | "ownershipPaths" | "worktreeOverlayFor" | "overlaysByThreadKey"> | undefined;
     await this.withHandoffWorktreeAccess(identity, worktreePath, "", async (access) => {
-      if (!access.beforeRemove) throw new Error(access.keepReason ?? "Could not verify Factory checkout ownership.");
-      const assertExclusive = await access.beforeRemove();
+      if (!access.assertExclusive) throw new Error(access.keepReason ?? "Could not verify Factory checkout ownership.");
+      const assertExclusive = access.assertExclusive;
       if (isAcpBackendId(identity.backend)) {
         await this.context.providers.acp.prepareWorktreeArchive(identity.backend, identity.threadId);
       }
@@ -2767,15 +2767,16 @@ export class ThreadArchiveCoordinator {
         }
         if (inventory && leasedAt !== undefined) {
           const { archivedThreads, ownershipPaths, worktreeOverlayFor, overlaysByThreadKey } = inventory;
+          const readOverlay = worktreeOverlayFor ?? ((key: string) => overlaysByThreadKey?.get(key));
           const siblings = await this.archivedWorktreeSiblings({
             archivedThreadId: identity.threadId, backend: identity.backend, archivedThreads, ownershipPaths, worktreePath,
           });
           for (const thread of siblings) {
             const key = buildThreadIdentityKey(thread.source, thread.id);
-            const overlay = worktreeOverlayFor ? worktreeOverlayFor(key) : overlaysByThreadKey?.get(key);
+            const overlay = readOverlay(key);
             if (overlay?.archiveRetentionStartedAt === undefined || overlay.archiveRetentionStartedAt < leasedAt) continue;
             const sibling = { backend: thread.source, threadId: thread.id };
-            if (await this.hasFactorySnapshotAtPath(sibling, worktreePath)) continue;
+            if (await this.hasFactorySnapshotAtPath(sibling, worktreePath, readOverlay)) continue;
             assertReleased();
             const saved = await archive.pinFactorySnapshotForThread(snapshot, sibling);
             await this.context.stores.archive.upsertWorktreeSnapshot({ ...sibling, snapshot: saved });

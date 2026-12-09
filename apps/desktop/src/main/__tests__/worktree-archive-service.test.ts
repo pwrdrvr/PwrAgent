@@ -58,6 +58,23 @@ describe("WorktreeArchiveService", () => {
       await mkdir(path.join(checkout, "target"));
       await writeFile(path.join(checkout, "target", "sentinel"), "warm");
       await expect(service.verifyFactorySnapshot(sibling)).resolves.toBeUndefined();
+      const tracked = path.join(checkout, "tracked.txt");
+      await writeFile(tracked, "index-only edit");
+      await git(checkout, ["add", "tracked.txt"]);
+      await writeFile(tracked, "base");
+      await expect(service.verifyFactorySnapshot(sibling)).rejects.toThrow(/staged/i);
+      await expect(service.archiveUnreferenced({ worktreePath: checkout, beforeRemove: async () => () => {} }))
+        .rejects.toThrow(/staged/i);
+      expect(await git(checkout, ["show", ":tracked.txt"])).toBe("index-only edit");
+      await git(checkout, ["reset", "--", "tracked.txt"]);
+      await writeFile(tracked, "captured staged edit");
+      await git(checkout, ["add", "tracked.txt"]);
+      const stagedSnapshot = await service.archive({
+        backend: "codex", threadId: "owner", worktreePath: checkout, retainFactoryCheckout: true,
+      });
+      await expect(service.verifyFactorySnapshot(stagedSnapshot)).resolves.toBeUndefined();
+      await git(checkout, ["reset", "--", "tracked.txt"]);
+      await writeFile(tracked, "base");
       for (const name of ["tracked.txt", "stray.txt"]) {
         const file = path.join(checkout, name);
         await writeFile(file, "edited after snapshot");

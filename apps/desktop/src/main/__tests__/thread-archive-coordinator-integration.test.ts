@@ -1965,10 +1965,11 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
-  it("pins the pooled snapshot for archived siblings of this lease without attaching it to previous occupants", async () => {
+  it.each([1, 2, 4, 8])("pins the pooled snapshot for %i current siblings from one ownership inventory", async (siblingCount) => {
     const worktreePath = "/repo/.worktrees/factory-shared";
     const identity = { backend: "codex" as const, threadId: "builder" };
-    const ids = [identity.threadId, "child", "older-occupant", "older-snapshot"];
+    const siblings = Array.from({ length: siblingCount }, (_, i) => `child-${i}`);
+    const ids = [identity.threadId, ...siblings, "older-occupant", "older-snapshot"];
     const archivedThreads: AppServerThreadSummary[] = ids.map((id) => ({
       id, title: id, titleSource: "explicit", source: "codex",
       linkedDirectories: [{ id: "worktree", label: "repo", kind: "worktree", path: "/repo", worktreePath }],
@@ -1988,11 +1989,17 @@ describe("DesktopBackendRegistry", () => {
       }])),
     });
     const pin = vi.fn(async (snapshot: WorktreeSnapshotSummary, sibling: Pick<WorktreeSnapshotSummary, "backend" | "threadId">) => ({
-      ...snapshot, ...sibling, snapshotRef: "refs/pwragent/snapshots/factory-child",
+      ...snapshot, ...sibling, snapshotRef: `refs/pwragent/snapshots/factory-${sibling.threadId}`,
     }));
     await mockArchiveWorktreePresence([worktreePath]);
+    const page = vi.fn(async ({ archived }: { archived: boolean }) => ({
+      threads: archived ? archivedThreads : [], nextCursor: undefined,
+    }));
+    const pointRead = vi.spyOn(overlayStore, "getThreadOverlayState");
     const registry = createDesktopBackendRegistry({
-      codexClient: new MockBackendClient({ initializeResult: { methods: ["thread/list"] }, archivedThreads }),
+      codexClient: Object.assign(new MockBackendClient({ initializeResult: { methods: ["thread/list"] } }), {
+        listArchiveCleanupThreadsPage: page,
+      }),
       overlayStore,
       worktreeArchiveService: {
         archive: vi.fn(async () => snapshot), pinFactorySnapshotForThread: pin,
@@ -2004,9 +2011,11 @@ describe("DesktopBackendRegistry", () => {
     await registry.recycleFactoryCheckout(identity, worktreePath, recycle, snapshotFailed, false, 800);
     expect(snapshotFailed).not.toHaveBeenCalled();
     expect(recycle).toHaveBeenCalledOnce();
-    expect(pin).toHaveBeenCalledExactlyOnceWith(snapshot, { backend: "codex", threadId: "child" });
+    expect(pin.mock.calls.map(([, sibling]) => sibling.threadId).sort()).toEqual(siblings);
+    expect(page).toHaveBeenCalledTimes(2); // One active page and one archived page.
+    expect(pointRead.mock.calls.map(([identity]) => identity.threadId)).toEqual(["builder"]);
     for (const [threadId, saved] of [
-      ["child", { threadId: "child", snapshotRef: "refs/pwragent/snapshots/factory-child" }],
+      ...siblings.map((threadId) => [threadId, { threadId, snapshotRef: `refs/pwragent/snapshots/factory-${threadId}` }] as const),
       ["older-occupant", undefined],
       ["older-snapshot", prior],
     ] as const) {

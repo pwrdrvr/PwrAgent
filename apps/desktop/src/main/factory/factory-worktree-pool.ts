@@ -48,6 +48,10 @@ export function createFactoryWorktreePool(options: FactoryWorktreePoolOptions) {
     if (store.change(slot, { state: "dirty_quarantined" })) options.reportQuarantine(slot, error);
   }
 
+  function exceedsCapacity(projectKey: string, capacity: number): boolean {
+    return store.list(projectKey).filter((slot) => slot.state !== "dirty_quarantined" && !slot.discard).length > capacity;
+  }
+
   async function claim(input: {
     projectKey: string; issueId: string; branch: string; backend: AppServerBackendKind;
   }): Promise<{ workspace: PreparedLaunchpadWorkspace; bind: (threadId: string) => void } | undefined> {
@@ -85,7 +89,7 @@ export function createFactoryWorktreePool(options: FactoryWorktreePoolOptions) {
       const available = store.list(input.projectKey).filter((entry) => entry.state !== "dirty_quarantined");
       if (available.length >= capacity && !available.some((entry) => entry.state === "idle" && entry.rootIdentity === rootIdentity)) {
         const obsolete = available.find((entry) => entry.state === "idle" && entry.rootIdentity !== rootIdentity);
-        if (obsolete) await runExclusive(obsolete, async () => { await discard(obsolete, repository); }).catch(() => {});
+        if (obsolete) await runExclusive(obsolete, () => discard(obsolete, repository)).catch(() => {});
       }
       assertAuthority();
       slot = store.claim({ ...input, path: allocated, capacity: currentCapacity(), rootIdentity });
@@ -166,15 +170,14 @@ export function createFactoryWorktreePool(options: FactoryWorktreePoolOptions) {
     }
   }
 
-  async function discard(slot: FactoryWorktreePoolSlot, repository: string): Promise<boolean> {
+  async function discard(slot: FactoryWorktreePoolSlot, repository: string): Promise<void> {
     assertAuthority();
     const resetting = store.change(slot, { state: "resetting", discard: true });
-    if (!resetting) return false;
-    await completeDiscard(resetting, repository);
-    return true;
+    if (resetting) await completeDiscard(resetting, repository);
   }
 
   async function finish(slot: FactoryWorktreePoolSlot): Promise<void> {
+    let trimCapacity: number | undefined;
     await runExclusive(slot, async () => {
       assertAuthority();
       const current = store.read(slot.path);
@@ -204,8 +207,7 @@ export function createFactoryWorktreePool(options: FactoryWorktreePoolOptions) {
       }
       assertAuthority();
       const capacity = options.readCapacity(current.projectKey, policy.capacity);
-      const shrink = current.state === "leased"
-        && store.list(current.projectKey).filter((entry) => entry.state !== "dirty_quarantined").length > capacity;
+      const shrink = current.state === "leased" && exceedsCapacity(current.projectKey, capacity);
       if (shrink) {
         const resetting = store.change(current, { state: "resetting", discard: true });
         if (resetting) await completeDiscard(resetting, repository);
@@ -225,32 +227,44 @@ export function createFactoryWorktreePool(options: FactoryWorktreePoolOptions) {
             repository, checkout, identity: checkoutIdentity, base, branch, assertExclusive: assertCurrent, verifySnapshot,
           });
           assertCurrent();
-          store.change(resetting, { state: "idle" });
+          if (store.change(resetting, { state: "idle" })) {
+            // A resize can run while archive admission or the base fetch is pending.
+            const capacity = options.readCapacity(current.projectKey, policy.capacity);
+            if (exceedsCapacity(current.projectKey, capacity)) trimCapacity = capacity;
+          }
         } catch (error) {
           quarantine(resetting, error);
         }
       }, (error) => quarantine(current, error));
     });
+    if (trimCapacity !== undefined) await trim(slot.projectKey, trimCapacity);
   }
 
   async function trim(projectKey: string, capacity: number, purge = false): Promise<void> {
     assertAuthority();
     const slots = store.list(projectKey);
-    let excess = slots.filter((slot) => slot.state !== "dirty_quarantined").length - capacity;
+    let repository: Promise<{ cwd: string; repoCapacity: number }> | undefined;
+    const readRepository = async () => {
+      const policy = await options.readPolicy(projectKey);
+      if (!policy) throw new Error("The Factory project is no longer available.");
+      return { cwd: await readFactoryPoolRepository(policy.cwd), repoCapacity: policy.capacity };
+    };
+    const eligible = (slot: FactoryWorktreePoolSlot, capacity: number) => slot.state === "idle"
+      ? purge || exceedsCapacity(projectKey, capacity)
+      : slot.state === "dirty_quarantined" && (purge || capacity === 0);
     let failure: unknown;
     for (const candidate of slots.toReversed()) {
-      if ((purge || excess > 0) && candidate.state === "resetting") {
+      assertAuthority();
+      if (candidate.state === "resetting" && (purge || exceedsCapacity(projectKey, capacity))) {
         await operations.get(candidate.path)?.catch((error) => { failure ??= error; });
+        assertAuthority();
       }
       const slot = store.read(candidate.path);
-      if (!slot || (slot.state !== "idle" || (!purge && excess <= 0))
-        && (slot.state !== "dirty_quarantined" || (!purge && capacity > 0))) continue;
+      if (!slot || !eligible(slot, capacity)) continue;
       await runExclusive(slot, async () => {
-        const policy = await options.readPolicy(projectKey);
-        if (!policy) throw new Error("The Factory project is no longer available.");
-        const repo = await readFactoryPoolRepository(policy.cwd);
+        const { cwd, repoCapacity } = await (repository ??= readRepository());
         assertAuthority();
-        if (await discard(slot, repo) && slot.state === "idle") excess -= 1;
+        if (eligible(slot, options.readCapacity(projectKey, repoCapacity))) await discard(slot, cwd);
       }).catch((error) => { failure ??= error; });
     }
     if (failure !== undefined) throw failure;

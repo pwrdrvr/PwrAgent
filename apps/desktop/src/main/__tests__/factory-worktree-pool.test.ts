@@ -302,6 +302,29 @@ it("retires an obsolete idle checkout before claiming in the new root at capacit
   }
 });
 
+it("finishes draining a checkout when the pool is disabled during archival", async () => {
+  const fixture = await makeFixture();
+  try {
+    const pool = fixture.makePool();
+    const claim = (await fixture.claim(pool, "one"))!;
+    claim.bind("thread-one");
+    fixture.releaseCheckout.mockImplementationOnce(async (_slot, recycle) => {
+      fixture.setCapacity(0);
+      await pool.trim(fixture.projectKey, 0);
+      await recycle(() => {}, fixture.verifySnapshot);
+    });
+    fixture.discardUnownedCheckout.mockImplementationOnce(async (slot, assertCurrent, verifyCheckout) => {
+      await verifyCheckout();
+      assertCurrent();
+      await runGitCommand(fixture.cwd, ["worktree", "remove", slot.path]);
+    });
+    expect(await pool.finishThread(fixture.projectKey, "thread-one")).toBe(true);
+    expect(fixture.readStore().list(fixture.projectKey)).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
 it("recognizes a pooled checkout by an alias to its managed root", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "pwragent-factory-pool-alias-"));
   const db = StateDb.open(path.join(root, "state.db"));
