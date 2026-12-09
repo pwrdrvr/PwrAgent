@@ -96,13 +96,15 @@ export function DataTooltipLayer() {
   }, [release, visible]);
 
   useEffect(() => {
-    const open = (element: HTMLElement, via: Anchor["via"]): void => {
+    // Says whether it opened: a target with no text, or a clipped-only one
+    // whose text fits, opens nothing and leaves the current tooltip alone.
+    const open = (element: HTMLElement, via: Anchor["via"]): boolean => {
       let content = element.getAttribute("data-tooltip");
       if (!content) {
-        return;
+        return false;
       }
       if (element.hasAttribute("data-tooltip-if-clipped") && !isTooltipTextClipped(element)) {
-        return;
+        return false;
       }
       release();
       // A command chip is editable text wrapped in a ProseMirror decoration.
@@ -142,6 +144,7 @@ export function DataTooltipLayer() {
       });
       contentObserverRef.current = observer;
       show(element, content);
+      return true;
     };
 
     // Leaving a hovered control falls back to the one holding keyboard focus,
@@ -151,8 +154,8 @@ export function DataTooltipLayer() {
     const closeOrRestoreFocus = (): void => {
       const focused = document.activeElement;
       const focusTarget = tooltipTargetAt(focused);
-      if (focused && focusTarget && isFocusVisible(focused)) {
-        open(focusTarget, "focus");
+      // A focused target that opens nothing must not leave the left one up.
+      if (focused && focusTarget && isFocusVisible(focused) && open(focusTarget, "focus")) {
         return;
       }
       close();

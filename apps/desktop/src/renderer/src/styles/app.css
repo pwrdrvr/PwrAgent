@@ -11426,6 +11426,16 @@ button.stack-display__thread,
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
+/* Muted text on the accent-soft wash of a marked or hovered row read 4.36:1
+   in the light theme, under WCAG AA's 4.5:1: lift it a step. The unread
+   count keeps its accent. */
+.thread-info-card__fact--pointed .thread-info-card__aside,
+.thread-info-card__fact--pointed > .thread-info-card__fact-meta:not(.thread-info-card__fact-meta--unread),
+.thread-info-card__fact--target:hover .thread-info-card__aside,
+.thread-info-card__fact--target:hover > .thread-info-card__fact-meta:not(.thread-info-card__fact-meta--unread) {
+  color: var(--text-secondary);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .thread-info-card__fact--pointed-odd {
     animation: thread-info-card-point-odd 600ms ease-out;

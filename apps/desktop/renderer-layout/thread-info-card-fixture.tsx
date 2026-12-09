@@ -6,7 +6,15 @@ import {
   type SidebarThreadCardHandle,
 } from "../src/renderer/src/features/navigation/SidebarThreadCard";
 import { ThreadInfoCard, type ThreadInfo } from "../src/renderer/src/features/thread-detail/ThreadInfoCard";
-import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import type {
+  MessagingThreadBindingSummary,
+  NavigationThreadSummary,
+  PrSummary,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  formatBindingCardFact,
+  formatBindingDetails,
+} from "../src/renderer/src/lib/messaging-binding-display";
 import type { ThreadInfoFact, ThreadInfoRowFacts } from "../src/renderer/src/features/thread-detail/thread-info";
 import type { ResolvedThreadLink } from "../src/renderer/src/lib/thread-links";
 
@@ -26,6 +34,16 @@ const common: ThreadInfoRowFacts = {
   model: "gemini-4-neon · high",
   context: { totalTokens: 399_000, modelContextWindow: 512_000 },
 };
+
+/** A binding as `threadInfoRowFacts` lists it on the card. */
+function messagingFact(binding: MessagingThreadBindingSummary): NonNullable<ThreadInfoRowFacts["messaging"]>[number] {
+  return {
+    bindingId: binding.bindingId,
+    platform: binding.platform,
+    details: formatBindingDetails(binding),
+    ...formatBindingCardFact(binding),
+  };
+}
 
 const branchAhead = { name: "main", ahead: 2, behind: 1, diff: { additions: 1_204, deletions: 37 } };
 
@@ -80,6 +98,31 @@ export const threadInfoCardScenarios = {
       lead: "Build PWR-286: Bubble child and sub-agent approvals into the parent transcript, then confirm every peer shows them",
       unread: 3,
     },
+  },
+  // Each binding kind the card names, with a container (muted) before the
+  // conversation, beside the other pointable rows.
+  messaging: {
+    ...common,
+    base: branchAhead,
+    todos: { count: 2, noun: "to-do", lead: "Verify the nightly build on arm64", unread: 1 },
+    messaging: [
+      messagingFact({
+        bindingId: "tg",
+        platform: "telegram",
+        conversationKind: "topic",
+        conversationTitle: "Git worktree sharing — research",
+        parentTitle: "PwrAgent M5 Group",
+      }),
+      messagingFact({ bindingId: "sl", platform: "slack", conversationKind: "channel", conversationTitle: "release-train" }),
+      messagingFact({
+        bindingId: "dc",
+        platform: "discord",
+        conversationKind: "channel",
+        conversationTitle: "Nightly build regressions after the Zig 0.15 bump",
+        parentTitle: "builds",
+        ancestorTitle: "PwrDrvr",
+      }),
+    ],
   },
 } satisfies Record<string, ThreadInfoRowFacts>;
 

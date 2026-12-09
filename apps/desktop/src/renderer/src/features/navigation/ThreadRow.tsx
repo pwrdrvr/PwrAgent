@@ -1010,9 +1010,11 @@ function BindingChip(props: {
   // aria-label needs to be a single line (screen readers), so flatten
   // the multi-line tooltip into a comma-separated form.
   const ariaTooltip = tooltip.replace(/\n/g, ", ");
+  // The name starts with the chip's visible text (WCAG 2.5.3, Label in Name:
+  // voice control users say what they see), then the details it stands for.
   const ariaLabel = onUnbind
-    ? `Open binding actions for ${ariaTooltip}`
-    : ariaTooltip;
+    ? `${label}. ${ariaTooltip}. Open binding actions`
+    : `${label}. ${ariaTooltip}`;
 
   // Dismiss the menu on outside click or Escape — same pattern as the
   // reaction picker. Capture-phase listener so we close before the

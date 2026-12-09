@@ -75,6 +75,23 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
+// A marked row sits on the accent-soft wash, and its muted text (a folder's
+// "+ docs", a binding's supergroup, every row's right-hand meta) read 4.36:1
+// there in the light theme. Point each row in turn and audit the card.
+const POINTABLE_ROWS = ["folder", "branch", "base", "todos", "messaging:tg", "messaging:dc"] as const;
+for (const theme of ["dark", "light"]) {
+  test(`thread card keeps AA contrast on every marked row: ${theme}`, async ({ page }) => {
+    for (const fact of POINTABLE_ROWS) {
+      await page.goto(`/thread-info-card.html?theme=${theme}&scenario=messaging&pointed=${encodeURIComponent(fact)}`);
+      const marked = page.locator(`[data-testid=card] [data-fact="${fact}"]`);
+      await expect(marked).toHaveClass(/thread-info-card__fact--pointed/);
+      const results = await runAxeAudit(page, "[data-testid=card]");
+      expect({ fact, violations: results.violations.map((violation) => violation.id) })
+        .toEqual({ fact, violations: [] });
+    }
+  });
+}
+
 test("thread card keeps WCAG 2.5.3 Label in Name while folder and branch rows show Copied", async ({ page }) => {
   await page.goto("/thread-info-card.html?theme=dark&scenario=longest");
   const card = page.getByTestId("card");
