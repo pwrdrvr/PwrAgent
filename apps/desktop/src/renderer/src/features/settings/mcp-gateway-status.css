@@ -119,9 +119,9 @@
   align-self: center;
 }
 
-/* Off: the switch is the remedy, so it draws the eye once. */
-.mcp-gateway-status--off .settings-switch {
-  border-color: var(--accent-border);
+/* Off: the switch is the remedy, so its track draws the eye once. The track,
+   not the button: the bare switch's round track is the visible control. */
+.mcp-gateway-status--off .settings-switch__track {
   animation: mcp-gateway-status-glow 1.6s ease-out 0.4s 1;
 }
 
@@ -145,7 +145,7 @@
   }
 
   .mcp-gateway-status__pip::after,
-  .mcp-gateway-status--off .settings-switch {
+  .mcp-gateway-status--off .settings-switch__track {
     animation: none;
   }
 }
