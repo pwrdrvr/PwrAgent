@@ -497,7 +497,7 @@ export function normalizeSafeToolImageUrl(
     return undefined;
   }
   if (options.allowFile && trimmed.startsWith("/")) {
-    return hasAsciiControlChar(trimmed) ? undefined : `file://${trimmed}`;
+    return `file://${trimmed}`;
   }
   if (options.allowFile && options.allowWindowsDrivePaths && /^[A-Za-z]:[\\/]/.test(trimmed)) {
     // Drive-qualified paths have no URL authority. Escape filename characters
@@ -526,7 +526,7 @@ export function normalizeSafeToolImageUrl(
     case "local-file":
       return options.allowProtocol ? trimmed : undefined;
     case "federated":
-      return options.allowProtocol === "all" ? trimmed : undefined;
+      return options.allowProtocol === "all" && parsed.ownerImage ? trimmed : undefined;
     case "file": {
       if (!options.allowFile || !trimmed.toLowerCase().startsWith("file://")) {
         return undefined;

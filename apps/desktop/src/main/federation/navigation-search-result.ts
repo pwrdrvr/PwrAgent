@@ -226,12 +226,18 @@ function applySimplePolicy<T extends Record<string, unknown>>(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const key of forwardKeys) {
+    if (!Object.hasOwn(source, key)) {
+      continue;
+    }
     const value = source[key];
     if (value !== undefined) {
       out[key] = value;
     }
   }
   for (const key of excerptKeys) {
+    if (!Object.hasOwn(source, key)) {
+      continue;
+    }
     const value = source[key];
     if (typeof value === "string") {
       out[key] = excerpt(value);

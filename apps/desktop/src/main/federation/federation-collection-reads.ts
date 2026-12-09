@@ -185,6 +185,9 @@ export function projectFederationArchivedThreads(
       .map((thread): AppServerThreadSummary => {
         const projected: Record<string, unknown> = {};
         for (const key of ARCHIVED_THREAD_SUMMARY_FORWARD_KEYS) {
+          if (!Object.hasOwn(thread, key)) {
+            continue;
+          }
           const value = thread[key];
           if (value !== undefined) {
             projected[key] = value;

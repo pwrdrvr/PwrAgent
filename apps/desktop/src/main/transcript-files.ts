@@ -74,7 +74,7 @@ export async function resolveTranscriptFiles(
   directories: string[],
   restrictToDirectories = false,
 ): Promise<ResolveTranscriptFilesResponse> {
-  if (!Array.isArray(request.references) || request.references.length > 128
+  if (!request || !Array.isArray(request.references) || request.references.length > 128
     || request.references.some((reference) => typeof reference !== "string")) {
     throw new Error("At most 128 file references may be resolved at once.");
   }
