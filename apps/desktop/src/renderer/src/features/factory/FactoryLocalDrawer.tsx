@@ -450,7 +450,7 @@ export function FactoryLocalDrawer(props: {
           <div className="factory-proof-tile" data-tone="ok">
             <div className="factory-proof-tile__k">Blast radius</div>
             <div className="factory-proof-tile__v">
-              +{item.git.dirtyAdditions} −{item.git.dirtyDeletions} · ↑{ahead}
+              +{item.git.branchAdditions ?? item.git.dirtyAdditions} −{item.git.branchDeletions ?? item.git.dirtyDeletions} · ↑{ahead}
             </div>
             <div className="factory-proof-tile__s">{ownerCopy.blastRadiusSub}</div>
           </div>

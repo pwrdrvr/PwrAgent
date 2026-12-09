@@ -1,7 +1,7 @@
 import { exec } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { promisify } from "node:util";
-import type { FactoryLocalLandingMethod } from "@pwragent/shared/factory-workflow";
+import type { FactoryLocalGitSummary, FactoryLocalLandingMethod } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
 import type { ThreadGitRunner } from "../app-server/thread-git-actions";
@@ -33,6 +33,33 @@ export async function readLocalDeliveryProof(git: ThreadGitRunner, cwd: string, 
   const baseOid = (await git(cwd, ["rev-parse", "--verify", baseRef])).trim();
   if (!isGitObjectId(refs) || !isGitObjectId(baseOid)) throw new Error("The worktree and local base must have commits.");
   return { headOid: refs, baseOid };
+}
+
+export async function readLocalDeliveryGitSummary(git: ThreadGitRunner, cwd: string, baseRef: string, headOid: string): Promise<Partial<FactoryLocalGitSummary>> {
+  const [baseTipCommit, status] = await Promise.all([
+    git(cwd, ["rev-parse", "--verify", baseRef]).then((output) => output.trim(), () => ""),
+    git(cwd, ["status", "--porcelain", "--untracked-files=all"]).catch(() => undefined),
+  ]);
+  if (!isGitObjectId(baseTipCommit) || status === undefined) return {};
+  const rows = status.split(/\r?\n/).filter(Boolean);
+  const untrackedFiles = rows.filter((row) => row.startsWith("??")).length;
+  const counts = (await git(cwd, ["rev-list", "--left-right", "--count", `${baseTipCommit}...${headOid}`]).catch(() => "")).trim();
+  if (!/^\d+\s+\d+$/.test(counts)) return { untrackedFiles, dirtyFiles: rows.length - untrackedFiles };
+  const [baseBehindCommitCount, baseAheadCommitCount] = counts.split(/\s+/).map(Number);
+  const tally = baseAheadCommitCount > 0
+    ? await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", `${baseTipCommit}...${headOid}`, "--"]).catch(() => "") : "";
+  let branchAdditions = 0;
+  let branchDeletions = 0;
+  for (const row of tally.split(/\r?\n/)) {
+    const [added, removed] = row.split("\t");
+    branchAdditions += Number(added) || 0;
+    branchDeletions += Number(removed) || 0;
+  }
+  return {
+    baseTipCommit, baseBehindCommitCount, baseAheadCommitCount,
+    isBehindBase: Boolean(baseBehindCommitCount), dirtyFiles: rows.length - untrackedFiles, untrackedFiles,
+    branchAdditions, branchDeletions,
+  };
 }
 
 async function requireClean(git: ThreadGitRunner, cwd: string, label: string) {

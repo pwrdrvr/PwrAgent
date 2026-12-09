@@ -42,6 +42,7 @@ import {
   type ThreadGitRunner,
 } from "../app-server/thread-git-actions";
 import { isAcceptableBranchName } from "../app-server/thread-git-action-rules";
+import { localDeliveryGit, readLocalDeliveryGitSummary } from "./factory-local-delivery";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
 
@@ -624,6 +625,7 @@ export async function collectFactoryLocalItems(
   }
 
   const items: FactoryLocalItem[] = [];
+  const localGitSummaries = new Map<string, Partial<FactoryLocalGitSummary>>();
 
   for (const { thread, projectKey, primaryDir, isRemote, remoteInstanceId } of eligibleThreads) {
     const identity = { backend: thread.source, threadId: thread.id };
@@ -668,24 +670,11 @@ export async function collectFactoryLocalItems(
       ...(gitState?.isBehindBase !== undefined ? { isBehindBase: gitState.isBehindBase } : {}),
     };
     if (localBase && headOid) {
-      const git = ports.git ?? defaultThreadGitRunner;
       const cwd = primaryDir.worktreePath ?? primaryDir.path;
-      const [baseOid, status] = await Promise.all([
-        git(cwd, ["rev-parse", "--verify", localBase]).then((output) => output.trim(), () => ""),
-        git(cwd, ["status", "--porcelain", "--untracked-files=all"]).catch(() => undefined),
-      ]);
-      if (status !== undefined) {
-        const rows = status.split(/\r?\n/).filter(Boolean);
-        gitSummary.untrackedFiles = rows.filter((row) => row.startsWith("??")).length;
-        gitSummary.dirtyFiles = rows.length - gitSummary.untrackedFiles;
-      }
-      if (baseOid) {
-        const counts = (await git(cwd, ["rev-list", "--left-right", "--count", `${baseOid}...${headOid}`]).catch(() => "")).trim();
-        if (/^\d+\s+\d+$/.test(counts)) {
-          const [behind, ahead] = counts.split(/\s+/).map(Number);
-          Object.assign(gitSummary, { baseTipCommit: baseOid, baseAheadCommitCount: ahead, baseBehindCommitCount: behind, isBehindBase: Boolean(behind) });
-        }
-      }
+      const checkoutKey = `${cwd}\0${localBase}\0${headOid}`;
+      const localSummary = localGitSummaries.get(checkoutKey) ?? await readLocalDeliveryGitSummary(ports.git ?? localDeliveryGit, cwd, localBase, headOid);
+      localGitSummaries.set(checkoutKey, localSummary);
+      Object.assign(gitSummary, localSummary);
     }
     if (effectiveWorkflow.prMode === "local" && !agentRunning
       && gitSummary.dirtyFiles + gitSummary.untrackedFiles + (gitSummary.baseAheadCommitCount ?? 0) === 0) continue;

@@ -225,6 +225,8 @@ export interface FactoryLocalGitSummary {
   conflictedFiles?: string[];
   changedFiles?: string[];
   baseTipCommit?: string;
+  branchAdditions?: number;
+  branchDeletions?: number;
 }
 
 export const FACTORY_FEDERATION_CAPABILITY = "factory_federation_v1" satisfies FederationCapability;
@@ -661,7 +663,7 @@ export function resolveEffectiveProjectWorkflow(
   if (assignment?.override && assignment.override.steps.length > 0) {
     return {
       workflowId: base.id,
-      workflowName: base.name,
+      workflowName: localOnly && base.builtin ? "Local delivery" : base.name,
       source: "customized",
       prMode: factoryPrModeOf(steps),
       steps,
@@ -671,7 +673,7 @@ export function resolveEffectiveProjectWorkflow(
   }
   return {
     workflowId: base.id,
-    workflowName: base.name,
+    workflowName: localOnly && base.builtin ? "Local delivery" : base.name,
     source: base.builtin ? "builtin" : "library",
     prMode: factoryPrModeOf(steps),
     steps,

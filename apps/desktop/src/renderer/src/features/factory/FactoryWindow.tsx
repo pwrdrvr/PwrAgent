@@ -66,6 +66,7 @@ import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID,
   factoryOpenPrAuthority,
+  withProjectOpenPrAuthority,
   type FactoryOpenPrAuthority,
   type FactoryAdvanceLocalStepRequestPayload,
   isStepEnabled,
@@ -1968,11 +1969,11 @@ function FactoryWorkspace(props: {
   }, [primaryProject, workflowLibrary]);
   const primaryLocalOnly = Boolean(primaryProject?.isGitRepository && !primaryProject.origin);
   const primaryRepoWorkflow = primaryProjectKey ? autopilotSnapshots[primaryProjectKey]?.policy.workflow : undefined;
+  const projectWorkflowLibrary: FactoryWorkflowLibrarySnapshot = workflowLibrary?.assignments && Array.isArray(workflowLibrary.workflows)
+    ? workflowLibrary : { assignments: {}, workflows: [], snippets: [] };
   const resolvePrimaryOpenPr = (ceiling?: FactoryOpenPrAuthority) => {
-    const library = workflowLibrary ?? { assignments: {}, workflows: [], snippets: [] };
     if (!primaryProjectKey) return "ask";
-    const assignment = library.assignments[primaryProjectKey] ?? { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID };
-    const scoped = ceiling ? { ...library, assignments: { ...library.assignments, [primaryProjectKey]: { ...assignment, openPrAuthority: ceiling } } } : library;
+    const scoped = ceiling ? withProjectOpenPrAuthority(projectWorkflowLibrary, primaryProjectKey, ceiling) : projectWorkflowLibrary;
     return factoryOpenPrAuthority(resolveEffectiveProjectWorkflow(primaryProjectKey, scoped, primaryRepoWorkflow).steps.find((step) => step.kind === "open_pr"));
   };
   const primaryOpenPr = primaryProject?.origin && !primaryProject.remoteOnly ? resolvePrimaryOpenPr() : undefined;
@@ -4248,7 +4249,7 @@ function FactoryWorkspace(props: {
                       openPrRequest={primaryRepoWorkflow ? factoryOpenPrAuthority(primaryRepoWorkflow.steps.find((step) => step.kind === "open_pr")) : undefined}
                       localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref.replace(/^refs\/heads\//, "")}
                       verifyCommands={autopilotSnapshots[primaryProject.key]?.policy.verify.commands}
-                      openPrCeiling={workflowLibrary?.assignments[primaryProject.key]?.openPrAuthority ?? primaryOpenPr}
+                      openPrCeiling={projectWorkflowLibrary.assignments[primaryProject.key]?.openPrAuthority ?? primaryOpenPr}
                       resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
                         ? resolvePrimaryOpenPr : undefined}
                       intakeSources={guided.setupIntakeSources}
@@ -4356,11 +4357,7 @@ function FactoryWorkspace(props: {
                         void (async () => {
                           try {
                             if (openPrAuthority && !primaryProject.remoteOnly) {
-                              const library = workflowLibrary ?? { assignments: {}, workflows: [], snippets: [] };
-                              const assignment = library.assignments[primaryProject.key] ?? { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID };
-                              const saved = await handleSaveWorkflowLibrary({ ...library, assignments: {
-                                ...library.assignments, [primaryProject.key]: { ...assignment, openPrAuthority },
-                              } });
+                              const saved = await handleSaveWorkflowLibrary(withProjectOpenPrAuthority(projectWorkflowLibrary, primaryProject.key, openPrAuthority));
                               if (!saved) return;
                             }
                             let policyOk = true;

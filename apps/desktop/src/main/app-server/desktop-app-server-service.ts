@@ -6964,7 +6964,7 @@ class DesktopAppServerService {
       const requiresRegistration = !project.registered && !tracked;
       return {
         key: project.key, label: project.label, path: project.path, tracked,
-        isGitRepository,
+        ...(!githubOrigin ? { isGitRepository } : {}),
         ...(requiresRegistration ? { requiresRegistration: true as const } : {}),
         ...(githubOrigin ? { origin: githubOrigin } : {}),
         ...(repositoryKey ? { repositoryKey } : {}),
