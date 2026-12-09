@@ -1,4 +1,4 @@
-import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, resolveLinearProjectOption, useLinearScopeOptions } from "./FactoryLinearScope";
+import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, resolveLinearProjectOption, useLinearScopeDraft, useLinearScopeOptions } from "./FactoryLinearScope";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   FACTORY_DELIVERY_LOOP_COLUMNS,
@@ -684,18 +684,24 @@ export function FactoryDeliveryLoopPanel(props: {
     linearProjectId: config.linearProjectId ?? null,
   };
   const linearEnabled = config.enabledTrackers?.includes("linear") ?? true;
-  const linearOptions = useLinearScopeOptions(linearEnabled, linearScope.linearTeamKey);
-  const linearProjectName = resolveLinearProjectOption(config.linearProjectId, linearOptions)?.name ?? config.linearProjectId;
+  const linearDraft = useLinearScopeDraft(snapshot.projectKey, linearScope, (next) => {
+    const teamChanged = next.linearTeamKey !== linearScope.linearTeamKey;
+    void onCommand({
+      action: "set_linear_scope",
+      projectKey: snapshot.projectKey,
+      ...(teamChanged ? { linearTeamKey: next.linearTeamKey } : {}),
+      ...(teamChanged || next.linearProjectId !== linearScope.linearProjectId ? { linearProjectId: next.linearProjectId } : {}),
+    });
+  });
+  const linearOptions = useLinearScopeOptions(linearEnabled, linearDraft.selection.linearTeamKey);
+  const linearProjectName = (!linearDraft.awaitingProject
+    ? resolveLinearProjectOption(config.linearProjectId, linearOptions)?.name
+    : undefined) ?? config.linearProjectId;
   const scopeControls = linearEnabled ? (
     <div className="factory-loop-card__scope-note">
-      <FactoryLinearScopeFields selection={linearScope} options={linearOptions} disabled={busy}
-        onChange={(next) => void onCommand({
-          action: "set_linear_scope",
-          projectKey: snapshot.projectKey,
-          ...(next.linearTeamKey !== linearScope.linearTeamKey ? { linearTeamKey: next.linearTeamKey } : {}),
-          ...(next.linearProjectId !== linearScope.linearProjectId ? { linearProjectId: next.linearProjectId } : {}),
-        })} />
-      {linearScope.linearTeamKey && isWholeTeamScope(linearScope, linearOptions) ? (
+      <FactoryLinearScopeFields selection={linearDraft.selection} options={linearOptions} disabled={busy}
+        awaitingProject={linearDraft.awaitingProject} onTeamChange={linearDraft.changeTeam} onChange={linearDraft.save} />
+      {!linearDraft.awaitingProject && linearScope.linearTeamKey && isWholeTeamScope(linearScope, linearOptions) ? (
         <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} />
       ) : null}
     </div>

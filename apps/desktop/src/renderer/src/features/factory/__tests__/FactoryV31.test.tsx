@@ -1215,6 +1215,13 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Linear" }));
     expect(screen.getByRole("list", { name: "Linear issue counts" })).toHaveTextContent("0 issues in Todo3 in Backlog7 in In Progress");
     fireEvent.click(screen.getByRole("button", { name: "Choose project" }));
+    fireEvent.click(screen.getByRole("option", { name: "Enter project manually" }));
+    const manualProject = screen.getByRole("textbox", { name: "Linear project" });
+    expect(manualProject).toHaveFocus();
+    fireEvent.change(manualProject, { target: { value: "P-PWR-900" } });
+    fireEvent.keyDown(manualProject, { key: "Enter" });
+    expect(onCommand).toHaveBeenCalledWith({ action: "set_linear_scope", projectKey, linearProjectId: "P-PWR-900" });
+    fireEvent.click(screen.getByRole("button", { name: "Choose project" }));
     fireEvent.click(screen.getByRole("option", { name: "rgit" }));
     expect(onCommand).toHaveBeenCalledWith({ action: "set_linear_scope", projectKey, linearProjectId: "rgit-id" });
     rendered.rerender(view({ ...snapshot.config, linearProjectId: "rgit-id" }));
@@ -1227,7 +1234,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(screen.getByRole("heading", { name: "Linear enabled, but no Team/Project configured" })).toBeVisible();
   });
 
-  it("changing the Linear team on a Live loop saves scope without enrolling again", async () => {
+  it("stages the new Linear team on a Live loop until the operator commits a project", async () => {
     const onCommand = vi.fn(async () => true);
     const snapshot: FactoryDeliveryLoopSnapshot = {
       projectKey: pwrAgntProject.key,
@@ -1237,7 +1244,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       configSources: { trackers: "default", redMain: "default" },
       liveExecutionAvailable: true,
       config: {
-        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key, { linearTeamKey: "PWR" }),
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key, { linearTeamKey: "PWR", linearProjectId: "old-project" }),
         enrolled: true,
         mode: "live",
       },
@@ -1262,13 +1269,37 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       fireEvent.change(teamInput, { target: { value: "LAB" } });
       fireEvent.keyDown(teamInput, { key: "Enter" });
     });
+    expect(onCommand).not.toHaveBeenCalled();
+    const projectInput = within(loopCard).getByRole("textbox", { name: "Linear project" });
+    fireEvent.change(projectInput, { target: { value: "P-LAB-9" } });
+    fireEvent.keyDown(projectInput, { key: "Enter" });
     expect(onCommand).toHaveBeenCalledWith({
       action: "set_linear_scope",
       projectKey: pwrAgntProject.key,
       linearTeamKey: "LAB",
-      linearProjectId: null,
+      linearProjectId: "P-LAB-9",
     });
     expect(onCommand).not.toHaveBeenCalledWith(expect.objectContaining({ action: "enroll" }));
+  });
+
+  it("can turn off disconnected Linear while keeping the one available source", () => {
+    const projectKey = pwrAgntProject.key;
+    const onCommand = vi.fn(async () => true);
+    render(
+      <FactoryBacklogView scope={projectKey} projects={[pwrAgntProject]} todos={[]} startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject} onDeliveryLoopCommand={onCommand} onOpenThread={() => undefined}
+        deliveryLoopSnapshot={{
+          projectKey, linearConnected: false, liveExecutionAvailable: true, issues: [],
+          availableTrackers: { local: true, github: false, linear: false },
+          config: { ...defaultFactoryDeliveryLoopConfig(projectKey), enabledTrackers: ["local", "linear"] },
+        }} />,
+    );
+    const sources = screen.getByRole("group", { name: "Watching" });
+    expect(within(sources).getByRole("button", { name: "To-dos" })).toBeDisabled();
+    const linear = within(sources).getByRole("button", { name: /^Linear$/ });
+    expect(linear).toBeEnabled();
+    fireEvent.click(linear);
+    expect(onCommand).toHaveBeenCalledWith({ action: "set_trackers", projectKey, enabledTrackers: ["local"] });
   });
 
   it("asks for an explicit project, imports only thread-linked PRs, and imports remote PRs on request", async () => {

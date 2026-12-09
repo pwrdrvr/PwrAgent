@@ -763,6 +763,104 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(prompt).toContain("AST-101");
   });
 
+  it.each([false, true])("preserves the previously admitted issue and its WIP after narrowing scope (truncated=%s)", async (truncated) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-dl-scope-wip-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const projectKey = "directory:/example/aster";
+    const store = new SqliteFactoryDeliveryLoopStore(db);
+    const dispatchThread = vi.fn(async () => ({ threadId: "running-thread" }));
+    const oldIssue: HydratedLinearIssue = {
+      id: "existing", key: "AST-100", title: "Fix the existing issue", state: "todo",
+      labels: [], blockedBy: [], updatedAt: 1000,
+    };
+    const newIssue: HydratedLinearIssue = {
+      ...oldIssue, id: "new", key: "AST-101", title: "Build the new project change",
+    };
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      linearClient: {
+        hasLinearConnection: async () => true,
+        fetchTeamIssues: async () => { throw new Error("Expected combined Linear lookup."); },
+        fetchTeamSyncData: async ({ projectId }) => ({
+          issues: projectId ? [newIssue] : [oldIssue],
+          teamStatuses: [],
+          issueCounts: { todo: 1, otherStatuses: [], truncated: Boolean(projectId) && truncated },
+        }),
+        transitionIssueState: async () => undefined,
+        postIssueComment: async () => undefined,
+      },
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      dispatchThread,
+      readTaskStatus: async (taskId) => ({ taskId, status: "running" }),
+      now: () => 2000,
+    });
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store, leaseHeld: () => true, ports: wiring.ports, syncProjectIssues: wiring.syncProjectIssues, now: () => 2000,
+    });
+    cleanups.push(() => runtime.stop());
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+    await runtime.command({ action: "update_caps", projectKey, caps: {
+      stageWip: { implement: 1, fix: 1, review: 1, preflight: 1, reservedReviewSlots: 0, maxTotalConcurrent: 1 },
+    } });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    await runtime.evaluateTick({ projectKey });
+    expect(dispatchThread).toHaveBeenCalledTimes(1);
+    const previous = store.listIssues(projectKey).find((item) => item.id === oldIssue.id)!;
+    expect(previous.executionLease?.threadRef).toBe("running-thread");
+
+    await runtime.command({ action: "set_linear_scope", projectKey, linearProjectId: "P-AST-9" });
+    expect(await runtime.runScheduledSweep()).toBe(1);
+    expect(dispatchThread).toHaveBeenCalledTimes(1);
+    expect(store.listIssues(projectKey).find((item) => item.id === oldIssue.id)).toMatchObject({
+      attempts: previous.attempts,
+      executionLease: previous.executionLease,
+    });
+    const snapshot = await runtime.command({ action: "snapshot", projectKey });
+    expect(snapshot.issues.map((item) => item.id)).toEqual([newIssue.id]);
+    expect(snapshot.linearIssueCounts).toEqual({ todo: 1, otherStatuses: [], truncated });
+    expect(snapshot.lastTick?.wipOccupancy?.active.total).toBe(1);
+  });
+
+  it("keeps local intake available when the policy names a team and the profile has no Linear connection", async () => {
+    const fetchTeamIssues = vi.fn<FactoryDeliveryLoopLinearClient["fetchTeamIssues"]>();
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      linearClient: {
+        hasLinearConnection: async () => false,
+        fetchTeamIssues,
+        transitionIssueState: async () => undefined,
+        postIssueComment: async () => undefined,
+      },
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      listLocalWorkItems: async () => [{
+        id: "local-card", key: "LOCAL-1", title: "Document the intake", source: "local_todo",
+        state: "todo", labels: [], updatedAt: 1000, blockedBy: [],
+      }],
+      dispatchThread: async () => ({ threadId: "local-thread" }),
+    });
+    const projectKey = "directory:/example/aster";
+    const result = await wiring.syncProjectIssues({
+      projectKey,
+      config: defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "AST", linearProjectId: "P-AST-9" }),
+      persistedIssues: [],
+      signal: new AbortController().signal,
+    });
+    expect(result.warnings).toEqual([]);
+    expect(result.linearReadFailed).toBeUndefined();
+    expect(result.issues.map((issue) => issue.id)).toEqual(["local-card"]);
+    expect(fetchTeamIssues).not.toHaveBeenCalled();
+  });
+
   it("fails closed in live mode on degraded sync, aborts cleanly on stop/dry_run/unenroll, and prunes archived issues", async () => {
     const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
     process.env[SQLITE_WRITE_METRICS_ENV] = "1";

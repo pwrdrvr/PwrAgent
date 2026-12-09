@@ -32,7 +32,7 @@ import {
 } from "@pwragent/shared/factory-guided-setup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { FactoryAuthoritySummary } from "./FactoryAuthoritySummary";
-import { FactoryLinearScopeFields, FactoryLinearScopeWarning, FactoryLinearStatusCounts, isWholeTeamScope, resolveLinearProjectOption, uniqueLinearProjectMatch, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
+import { FactoryLinearScopeFields, FactoryLinearScopeWarning, FactoryLinearStatusCounts, isWholeTeamScope, resolveLinearProjectOption, uniqueLinearProjectMatch, useLinearScopeDraft, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { FactoryDryRunPlan, FactoryGoLiveConfirm, FactoryPlanChip } from "./FactoryDryRunPlan";
 import {
   CheckIcon,
@@ -784,21 +784,6 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const showLinearScope = selectedTrackers.includes("linear") && Boolean(
     trackerAvailability?.linear || activeLoopSnapshot?.config.enabledTrackers || linearScope.linearTeamKey
   );
-  const linearOptions = useLinearScopeOptions(
-    showLinearScope,
-    linearScope.linearTeamKey,
-    desktopApi?.readFactoryLinearScopeOptions,
-  );
-  const wholeTeamWarning = isWholeTeamScope(linearScope, linearOptions);
-  const linearScopeWarningId = useId();
-  const linearScopeRepo = activeLoopProject?.path.split(/[/\\]/).filter(Boolean).pop() ?? activeLoopProject?.label;
-  const suggestedLinearProject = wholeTeamWarning ? uniqueLinearProjectMatch(linearScopeRepo, linearOptions) : undefined;
-  const linearTeamTriggerRef = useRef<HTMLButtonElement | HTMLInputElement>(null);
-  const chooseLinearTeam = () => {
-    const trigger = linearTeamTriggerRef.current;
-    trigger?.focus();
-    if (trigger instanceof HTMLButtonElement) trigger.click();
-  };
   const saveLinearScope = (next: LinearScopeSelection) => {
     if (!activeLoopSnapshot || !onDeliveryLoopCommand) return;
     const changedTeam = next.linearTeamKey !== linearScope.linearTeamKey;
@@ -808,6 +793,22 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       ...(changedTeam ? { linearTeamKey: next.linearTeamKey } : {}),
       ...(changedTeam || next.linearProjectId !== linearScope.linearProjectId ? { linearProjectId: next.linearProjectId } : {}),
     });
+  };
+  const scopeDraft = useLinearScopeDraft(activeLoopSnapshot?.projectKey, linearScope, saveLinearScope);
+  const linearOptions = useLinearScopeOptions(
+    showLinearScope,
+    scopeDraft.selection.linearTeamKey,
+    desktopApi?.readFactoryLinearScopeOptions,
+  );
+  const wholeTeamWarning = !scopeDraft.awaitingProject && isWholeTeamScope(linearScope, linearOptions);
+  const linearScopeWarningId = useId();
+  const linearScopeRepo = activeLoopProject?.path.split(/[/\\]/).filter(Boolean).pop() ?? activeLoopProject?.label;
+  const suggestedLinearProject = wholeTeamWarning ? uniqueLinearProjectMatch(linearScopeRepo, linearOptions) : undefined;
+  const linearTeamTriggerRef = useRef<HTMLButtonElement | HTMLInputElement>(null);
+  const chooseLinearTeam = () => {
+    const trigger = linearTeamTriggerRef.current;
+    trigger?.focus();
+    if (trigger instanceof HTMLButtonElement) trigger.click();
   };
   const linearProjectTriggerRef = useRef<HTMLButtonElement>(null);
   const redMainOn = Boolean(activeLoopSnapshot?.config.redMainEnabled);
@@ -1418,7 +1419,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             <div className="factory-loop-card__source-list" role="group" aria-labelledby="factory-loop-sources-label">
               {FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind] || (kind === "linear" && showLinearScope)).map((kind) => {
                 const on = kind === "linear" ? selectedTrackers.includes(kind) : watchedTrackers.includes(kind);
-                const lastWatched = on && watchedTrackers.length === 1;
+                const lastWatched = watchedTrackers.length === 1 && watchedTrackers.includes(kind);
                 return (
                   <span key={kind} className="factory-loop-card__source">
                     <button
@@ -1453,14 +1454,16 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     {kind === "linear" && on ? (
                       <FactoryLinearScopeFields
                         key={activeLoopSnapshot.projectKey}
-                        selection={linearScope}
+                        selection={scopeDraft.selection}
+                        awaitingProject={scopeDraft.awaitingProject}
+                        onTeamChange={scopeDraft.changeTeam}
                         options={linearOptions}
                         disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
                         teamTriggerRef={(element) => { linearTeamTriggerRef.current = element; }}
                         projectTriggerRef={linearProjectTriggerRef}
                         projectWarningId={wholeTeamWarning ? linearScopeWarningId : undefined}
                         repositoryName={linearScopeRepo}
-                        onChange={saveLinearScope}
+                        onChange={scopeDraft.save}
                       />
                     ) : null}
                   </span>
@@ -1698,7 +1701,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     </>
                   );
                   if (!snapshot.linearConnected) return <h3>Linear isn’t connected</h3>;
-                  const options = snapshot === activeLoopSnapshot ? linearOptions : {};
+                  const options = snapshot === activeLoopSnapshot && !scopeDraft.awaitingProject ? linearOptions : {};
                   const matchedProject = resolveLinearProjectOption(projectId, options);
                   const project = matchedProject?.name ?? projectId;
                   const scope = <span className="factory-backlog__empty-scope">{teamKey}{project ? ` / ${project}` : ""}</span>;

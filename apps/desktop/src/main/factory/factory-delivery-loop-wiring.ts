@@ -929,7 +929,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const linearIssueCounts = fetched.linearIssueCounts;
     const fetchedLinearIssueIds = new Set(linearTrackerItems.map((item) => item.id));
     const linearSyncSucceeded = linearRequested && fetched.succeededByKind.linear;
-    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear;
+    const linearProject = input.config.linearProjectId === undefined ? input.policy?.intake.linearProject : input.config.linearProjectId;
+    const teamPrefix = linearTeamKey ? `${linearTeamKey.toUpperCase()}-` : undefined;
+    // A complete project page says nothing about issues in other projects.
+    // A team-wide list likewise cannot retire history from a previous team.
+    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear && !linearProject
+      && input.persistedIssues.every((issue) => (
+        (issue.source !== undefined && issue.source !== "linear")
+        || (teamPrefix !== undefined && issue.key.toUpperCase().startsWith(teamPrefix))
+      ));
     const githubFullSync = fetched.completeByKind.github;
 
     const hasPersistedLocal = input.persistedIssues.some(

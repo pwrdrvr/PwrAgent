@@ -1637,7 +1637,7 @@ export function createLinearFactoryTracker(
         return { items: [], complete: false, warnings: [] };
       }
       if (!(await client.hasLinearConnection())) {
-        throw new Error("No enabled Linear MCP connection is available.");
+        return { items: [], complete: false, warnings: [] };
       }
       if (client.fetchTeamSyncData) {
         const syncData = await client.fetchTeamSyncData({

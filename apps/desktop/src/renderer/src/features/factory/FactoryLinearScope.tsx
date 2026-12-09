@@ -1,4 +1,4 @@
-import { useEffect, useState, type Ref } from "react";
+import { useCallback, useEffect, useState, type Ref } from "react";
 import type { SelectOption } from "../../components/Select";
 import type { FactoryLinearIssueCounts, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
 import { Select } from "../../components/Select";
@@ -7,6 +7,34 @@ import { getDesktopApi } from "../../lib/desktop-api";
 export interface LinearScopeSelection {
   linearTeamKey: string | null;
   linearProjectId: string | null;
+}
+
+/** A team change becomes effective only after the operator commits a project choice. */
+export function useLinearScopeDraft(
+  repositoryKey: string | undefined,
+  saved: LinearScopeSelection,
+  onSave: (scope: LinearScopeSelection) => void,
+) {
+  const [draft, setDraft] = useState<{ repositoryKey?: string; team: string; savedTeam: string | null }>();
+  const pending = draft && draft.repositoryKey === repositoryKey && draft.savedTeam === saved.linearTeamKey;
+  return {
+    selection: pending ? { linearTeamKey: draft.team, linearProjectId: null } : saved,
+    awaitingProject: Boolean(pending),
+    changeTeam: (team: string | null) => {
+      if (!team) {
+        setDraft(undefined);
+        onSave({ linearTeamKey: null, linearProjectId: null });
+      } else if (team === saved.linearTeamKey) {
+        setDraft(undefined);
+      } else {
+        setDraft({ repositoryKey, savedTeam: saved.linearTeamKey, team });
+      }
+    },
+    save: (next: LinearScopeSelection) => {
+      setDraft(undefined);
+      onSave(next);
+    },
+  };
 }
 
 type LinearScopePickerOptions = FactoryLinearScopeOptions & { retry?: () => void };
@@ -73,6 +101,8 @@ export function FactoryLinearScopeFields(props: {
   selection: LinearScopeSelection;
   options: LinearScopePickerOptions;
   onChange: (scope: LinearScopeSelection) => void;
+  onTeamChange?: (team: string | null) => void;
+  awaitingProject?: boolean;
   disabled?: boolean;
   projectTriggerRef?: Ref<HTMLButtonElement>;
   teamTriggerRef?: (element: HTMLButtonElement | HTMLInputElement | null) => void;
@@ -81,6 +111,9 @@ export function FactoryLinearScopeFields(props: {
 }) {
   const { selection, options, onChange, disabled, projectTriggerRef } = props;
   const { linearTeamKey, linearProjectId } = selection;
+  const [manualTeam, setManualTeam] = useState<string>();
+  const manualProject = manualTeam !== undefined && manualTeam === linearTeamKey;
+  const focusManualProject = useCallback((input: HTMLInputElement | null) => input?.focus(), []);
   const matchedTeam = options.teams?.find(({ key, name }) => (
     key.toLowerCase() === linearTeamKey?.toLowerCase() || name.toLowerCase() === linearTeamKey?.toLowerCase()
   ));
@@ -88,11 +121,16 @@ export function FactoryLinearScopeFields(props: {
   const changeTeam = (nextValue: string) => {
     const next = nextValue.trim() || null;
     if (next === (matchedTeam?.key ?? linearTeamKey)) return;
-    onChange({ linearTeamKey: next, linearProjectId: null });
+    if (props.onTeamChange) props.onTeamChange(next);
+    else onChange({ linearTeamKey: next, linearProjectId: null });
   };
   const changeProject = (nextValue: string) => {
+    if (nextValue === "\0manual") {
+      setManualTeam(linearTeamKey ?? undefined);
+      return;
+    }
     const next = nextValue.trim() || null;
-    if (next === (matchedProject?.id ?? linearProjectId)) return;
+    if (!props.awaitingProject && next === (matchedProject?.id ?? linearProjectId)) return;
     onChange({ linearTeamKey, linearProjectId: next });
   };
 
@@ -113,6 +151,7 @@ export function FactoryLinearScopeFields(props: {
   if (linearProjectId && !matchedProject) projectOptions.push({
     value: linearProjectId, label: linearProjectId, group: projectGroup, description: `Not found in ${linearTeamKey}`,
   });
+  projectOptions.push({ value: "\0manual", label: "Enter project manually", group: projectGroup });
 
   return (
     <span className="factory-linear-scope" role="group" aria-label="Linear intake scope">
@@ -125,14 +164,32 @@ export function FactoryLinearScopeFields(props: {
           disabled={disabled} onCommit={changeTeam} />
       )}
       <span className="factory-linear-scope__sep" aria-hidden="true">/</span>
-      {options.projects || !linearTeamKey ? (
+      {!manualProject && (options.projects || !linearTeamKey) ? (
         <Select className={linearProjectId ? "factory-linear-scope__project" : "factory-linear-scope__project factory-linear-scope__project--team"}
           aria-label="Linear project" aria-describedby={props.projectWarningId}
-          value={matchedProject?.id ?? linearProjectId ?? ""} options={projectOptions}
+          value={props.awaitingProject ? "\0pending" : (matchedProject?.id ?? linearProjectId ?? "")}
+          placeholder="Choose project" options={projectOptions}
           disabled={disabled || !linearTeamKey} onChange={changeProject} ref={projectTriggerRef} valueTooltip />
       ) : (
-        <ScopeInput label="Linear project" placeholder="Project name, ID, or UUID" value={linearProjectId}
-          disabled={disabled} onCommit={changeProject} />
+        <>
+          <ScopeInput label="Linear project" placeholder="Project name, ID, or UUID" value={linearProjectId}
+            inputRef={manualProject ? focusManualProject : undefined} disabled={disabled} onCommit={(value) => {
+              if ((manualProject || props.awaitingProject) && !value.trim()) return;
+              setManualTeam(undefined);
+              changeProject(value);
+            }} />
+          {manualProject && options.projects ? (
+            <button type="button" className="button button--ghost factory-btn--sm" onClick={() => setManualTeam(undefined)}>
+              Choose from list
+            </button>
+          ) : null}
+          {props.awaitingProject && !options.projects ? (
+            <button type="button" className="button button--ghost factory-btn--sm" disabled={disabled}
+              onClick={() => changeProject("")}>
+              Whole team
+            </button>
+          ) : null}
+        </>
       )}
       {options.retry ? (
         <span className="factory-linear-scope__offline">

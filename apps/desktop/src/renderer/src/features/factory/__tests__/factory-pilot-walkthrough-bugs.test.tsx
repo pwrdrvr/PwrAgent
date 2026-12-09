@@ -1003,6 +1003,8 @@ describe("PR #5268 review findings regressions", () => {
       fireEvent.keyDown(teamInput, { key: "Enter" });
     });
 
+    expect(onDeliveryLoopCommand).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Whole team" }));
     expect(onDeliveryLoopCommand).toHaveBeenCalledWith({
       action: "set_linear_scope", projectKey: docsProject.key, linearTeamKey: "DOCS2", linearProjectId: null,
     });
