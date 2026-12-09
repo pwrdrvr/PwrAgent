@@ -2020,3 +2020,54 @@ test("an unavailable rewind is a ghost at rest and answers the pointer without t
   expect(rewindHovered.border, "not Copy's accent").not.toBe(copyHovered.border);
   expect(rewindHovered.color, "not Copy's accent").not.toBe(copyHovered.color);
 });
+
+// An `@machine` mention is a chip in a line of prose, so its label reads as
+// part of the sentence only when it shares the sentence's baseline. The chip
+// is inline-flex, which takes its baseline from its first flex item; with the
+// icon first, that was the SVG's bottom edge and the label floated ~2.6px
+// above the words beside it at every transcript text size.
+for (const notch of ["xs", "md", "xl"] as const) {
+  test(`an @machine mention's label sits on the message baseline (${notch} transcript text)`, async ({ page }) => {
+    await open(page);
+    const measured = await page.evaluate((notch) => {
+      if (notch === "md") document.documentElement.removeAttribute("data-transcript-text");
+      else document.documentElement.dataset.transcriptText = notch;
+      window.transcriptLayout.renderEntries([
+        {
+          type: "message",
+          id: "user:machine-mention",
+          role: "user",
+          text: "I started my [@Linux VM](pwragent://instance/linux-vm) instance and you can use that for testing too.",
+          createdAt: 1_000,
+        },
+      ]);
+      const chip = document.querySelector<HTMLElement>(".thread-markdown .chip--instance");
+      const label = chip?.querySelector<HTMLElement>(".chip--instance__label");
+      const paragraph = chip?.parentElement;
+      if (!chip || !label || !paragraph) throw new Error("expected an instance chip inside a markdown paragraph");
+      // A zero-size inline-block's bottom edge is the baseline of the line it sits in.
+      const baselineOf = (host: HTMLElement, before: Node | null) => {
+        const probe = document.createElement("span");
+        probe.style.cssText = "display:inline-block;width:0;height:0";
+        host.insertBefore(probe, before);
+        const bottom = probe.getBoundingClientRect().bottom;
+        probe.remove();
+        return bottom;
+      };
+      const icon = chip.querySelector("svg");
+      if (!icon) throw new Error("expected the chip's icon");
+      return {
+        paragraph: baselineOf(paragraph, chip.nextSibling),
+        label: baselineOf(label, null),
+        fontSize: getComputedStyle(paragraph).fontSize,
+        iconInset: icon.getBoundingClientRect().left - chip.getBoundingClientRect().left,
+        paddingLeft: Number.parseFloat(getComputedStyle(chip).paddingLeft),
+      };
+    }, notch);
+    expect(measured.fontSize).toBe({ xs: "12px", md: "14px", xl: "16px" }[notch]);
+    expect(Math.abs(measured.label - measured.paragraph), "label baseline vs. paragraph baseline").toBeLessThan(0.5);
+    // Whatever fixes the baseline must not widen the pill: the icon still
+    // starts at the chip's own padding, with no leftover gap in front of it.
+    expect(Math.abs(measured.iconInset - measured.paddingLeft), "icon inset vs. chip padding").toBeLessThan(0.5);
+  });
+}
