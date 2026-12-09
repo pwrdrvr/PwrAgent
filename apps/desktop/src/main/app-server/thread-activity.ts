@@ -1,6 +1,7 @@
 import path from "node:path";
 import {
   formatWebSearchLabel,
+  stripLeadingCdSteps,
   unwrapAutomaticTokenMiserCommand,
 } from "@pwragent/shared/command-action-labels";
 import type {
@@ -85,7 +86,10 @@ export function summarizeToolActivityItems(
       details.push({
         id: itemId,
         kind: "command",
-        label: appendElapsedLabel(formatCommandLabel(effectiveCommand), elapsedMs),
+        label: appendElapsedLabel(
+          formatCommandLabel(effectiveCommand && stripLeadingCdSteps(effectiveCommand)),
+          elapsedMs,
+        ),
         command: buildCommandDetail(item, effectiveCommand, elapsedMs),
         status: itemStatus,
       });
