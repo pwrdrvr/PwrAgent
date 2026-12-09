@@ -152,3 +152,19 @@ test("a lone button in a field keeps its own width", async ({ page }) => {
   ]);
   expect(buttonWidth).toBeLessThan(columnWidth / 2);
 });
+
+test("hover lifts an off switch's edge and leaves an on switch's accent edge alone", async ({ page }) => {
+  await openPane(page, "general", 1440);
+  const edge = (switchLocator: ReturnType<Page["locator"]>) => switchLocator.locator(".settings-switch__track")
+    .evaluate((track) => getComputedStyle(track).borderTopColor);
+  for (const checked of ["true", "false"]) {
+    const control = page.locator(`.settings-field [role="switch"][aria-checked="${checked}"]:not([disabled])`).first();
+    await expect(control).toBeVisible();
+    await page.mouse.move(0, 0);
+    const resting = await edge(control);
+    await control.hover();
+    const hovered = await edge(control);
+    if (checked === "true") expect(hovered, "on switch").toBe(resting);
+    else expect(hovered, "off switch").not.toBe(resting);
+  }
+});

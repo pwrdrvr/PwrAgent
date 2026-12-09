@@ -21850,7 +21850,7 @@ button.stack-display__thread,
   appearance: none;
   cursor: pointer;
   border: 0;
-  border-radius: 999px;
+  border-radius: 8px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 11px;
@@ -21860,10 +21860,11 @@ button.stack-display__thread,
 }
 
 /* A neutral lift, per UI-THEME's "hover is a neutral wash": the off track's
-   edge steps up from muted to secondary text. Accent stays with focus and
-   the on state, whose filled track covers this border. A switch that cannot
-   be pressed does not answer the pointer. */
-.settings-switch:hover:not(:disabled):not(.is-locked) .settings-switch__track {
+   edge steps up from muted to secondary text. An on track keeps its accent
+   edge; without `:not(.is-on)` this rule's higher specificity would ring the
+   accent fill in grey. A switch that cannot be pressed does not answer the
+   pointer. */
+.settings-switch:hover:not(:disabled):not(.is-locked):not(.is-on) .settings-switch__track {
   border-color: var(--text-secondary);
 }
 

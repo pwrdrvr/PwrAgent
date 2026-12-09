@@ -656,7 +656,6 @@ export function GhToolSection(props: {
                             }}
                           />
                           <span aria-hidden="true" className="settings-switch__track"><span className="settings-switch__thumb" /></span>
-                          <span aria-hidden="true">{row.enabled ? "On" : "Off"}</span>
                         </label>
                       }
                     />
