@@ -97,6 +97,8 @@ test("keyboard confirmation restores visible slider focus without scrolling the 
     await expect(action).toBeFocused();
     expect(await panel.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
     await page.keyboard.press("Enter");
+    // Flush macrotasks so a delayed composer focus call cannot steal focus after assertion.
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 20)));
     await expect(slider).toBeFocused();
     const visibleInPanel = await slider.evaluate((element) => {
       const panel = element.closest<HTMLElement>(".access-picker__panel")!;

@@ -12192,9 +12192,10 @@ function useComposerController(props: ComposerProps) {
             option: pendingOption,
             currentAcpRuntime: props.launchpad.acpRuntime,
           }),
+          { keepFocus: true },
         );
       } else if (props.launchpad.executionMode !== executionMode) {
-        handleLaunchpadPatch({ executionMode });
+        handleLaunchpadPatch({ executionMode }, { keepFocus: true });
       }
       return;
     }
@@ -16954,6 +16955,7 @@ function useComposerController(props: ComposerProps) {
                       option,
                       currentAcpRuntime: props.launchpad.acpRuntime,
                     }),
+                    { keepFocus: true },
                   );
                   return;
                 }
