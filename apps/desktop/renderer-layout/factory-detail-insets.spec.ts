@@ -15,11 +15,13 @@ const VIEWPORTS: ReadonlyArray<{ label: string; width: number; height: number; s
 const THEMES = ["dark", "light"] as const;
 
 const LOCAL_ROW = ".factory-rail-row[data-local='true'] .factory-rail-row__select";
-const PR_ROW = ".factory-rail-row:not([data-local='true']) .factory-rail-row__select";
+const PR_ROW = ".factory-rail-row:has(.factory-rail-row__num) .factory-rail-row__select";
+const SPEC_CHIP = ".factory-rail-row .factory-spec-chip";
 
 async function openFactory(page: Page, theme: "dark" | "light" = "dark"): Promise<void> {
-  await page.goto(`/factory-v3-1.html?theme=${theme}&local=1`);
+  await page.goto(`/factory-v3-1.html?theme=${theme}&local=1&spec=1`);
   await expect(page.locator(LOCAL_ROW)).toHaveCount(1);
+  await expect(page.locator(SPEC_CHIP)).toHaveCount(1);
   await page.evaluate(() => window.factoryInvariants!.waitSettled());
 }
 
@@ -57,8 +59,9 @@ test.describe("Factory detail pane spacing", () => {
   // least 16px off the split divider and the window edge, never more than
   // 32px (one padding layer, never two), starts at least 10px below its top
   // edge, and separates stacked sections; Queue rail marks keep a gap before
-  // the title. Checked in Queue split view and the Board drawer, for the
-  // pre-PR local drawer and the PR decision drawer, from 1440px to 440px.
+  // the title, whether a PR number, branch mark, or spec chip. Checked in
+  // Queue split view and the Board drawer, for the pre-PR local drawer and
+  // the PR decision drawer, from 1440px to 440px.
   test("detail panes keep a 16-32px inset, section gaps, and rail icon gaps from 1440px to 440px", async ({ page }) => {
     // Eight viewport and theme passes, four panes each.
     test.setTimeout(120_000);

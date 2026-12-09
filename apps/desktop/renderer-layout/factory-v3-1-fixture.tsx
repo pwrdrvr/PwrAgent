@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
-import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import type { FactoryAutopilotProjectSnapshot, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryProjectOption,
   FactoryProjectProjection,
@@ -40,6 +40,7 @@ const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const errorBanner = params.get("errorBanner") === "1";
 const withLocalItem = params.get("local") === "1";
+const withSpecRun = params.get("spec") === "1";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 window.localStorage.clear();
@@ -314,6 +315,32 @@ const docsPrs: FactoryPullRequestProjection[] = [
   }),
 ];
 
+// A red-main run still in Spec: no PR yet, so its Queue row leads with the
+// spec chip instead of a PR number or branch mark.
+const specRuns = (policy: FactoryAutopilotProjectSnapshot["policy"]): FactoryRun[] => withSpecRun
+  ? [{
+    id: "run-spec-red-main",
+    projectKey: pwrAgnt.key,
+    repository: "pwrdrvr/PwrAgnt",
+    sourceKey: "red_main:ci",
+    source: { kind: "red_main", repository: "pwrdrvr/PwrAgnt", workflowName: "ci" },
+    title: "Restore the flaky snapshot upload retry on main",
+    referenceLabel: "main · ci",
+    policy,
+    stage: "spec",
+    status: "needs_you",
+    changedFiles: [],
+    spec: { required: true, approved: false },
+    review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+    threads: {},
+    steps: [],
+    spendUsd: 0,
+    revision: 1,
+    createdAt: NOW - 30 * MIN,
+    updatedAt: NOW - 12 * MIN,
+  }]
+  : [];
+
 const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
   [pwrAgnt.key]: {
     projectKey: pwrAgnt.key,
@@ -370,6 +397,9 @@ const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
     observedAt: NOW,
   },
 };
+
+const pwrAgntSnapshot = snapshots[pwrAgnt.key]!;
+pwrAgntSnapshot.runs = specRuns(pwrAgntSnapshot.policy);
 
 const sampleTodos: ThreadTodo[] = [
   {
@@ -744,7 +774,7 @@ const FAULT_CSS: Record<Exclude<FactoryFaultInjectionKind, "none">, string> = {
   "merge-method-occluded": ".factory-decision-v3__row::after { content: ''; position: fixed; inset: 0; z-index: 9999; pointer-events: auto; }",
   "detail-pane-unpadded": ".factory-drawer-v3__head, .factory-drawer-v3__scroll { padding: 0 !important; gap: 0 !important; }",
   "detail-pane-double-padding": ".factory-drawer { padding-inline: 24px !important; }",
-  "rail-mark-gap-collapsed": ".factory-rail-row__branch-mark, .factory-rail-row__num { margin-right: 0 !important; }",
+  "rail-mark-gap-collapsed": ".factory-rail-row__branch-mark, .factory-rail-row__num, .factory-rail-row__title-wrap .factory-spec-chip { margin-right: 0 !important; }",
 };
 
 host.factoryInvariants = {
@@ -881,7 +911,7 @@ host.factoryInvariants = {
       });
     let railMarks = 0;
     for (const row of document.querySelectorAll(".factory-rail-row")) {
-      const mark = row.querySelector(".factory-rail-row__branch-mark, .factory-rail-row__num");
+      const mark = row.querySelector(".factory-rail-row__branch-mark, .factory-rail-row__num, .factory-spec-chip");
       const title = row.querySelector(".factory-rail-row__title");
       if (!mark || !title || mark.getBoundingClientRect().width === 0) continue;
       railMarks += 1;

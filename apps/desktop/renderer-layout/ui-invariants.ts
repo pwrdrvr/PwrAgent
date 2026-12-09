@@ -915,7 +915,8 @@ function hasVisibleBorder(style: CSSStyleDeclaration): boolean {
       && lineStyle !== "none"
       && lineStyle !== "hidden"
       && color !== "transparent"
-      && !/rgba\([^)]*,\s*0\)$/.test(color);
+      // Zero alpha in legacy (`, 0)`) or modern (`/ 0)`) color syntax.
+      && !/(?:,|\/)\s*0\)$/.test(color);
   });
 }
 

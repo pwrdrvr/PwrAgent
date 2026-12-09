@@ -6163,6 +6163,11 @@
   vertical-align: 1px;
 }
 
+/* A spec-stage row leads with the spec chip where PR rows show a number. */
+.factory-rail-row__title-wrap .factory-spec-chip {
+  margin-right: 6px;
+}
+
 .factory-rail-row__title {
   min-width: 0;
   color: inherit;
