@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import { createEmptyDeliveryLoopAttempts, defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryAutopilotProjectSnapshot, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryProjectOption,
@@ -49,7 +49,7 @@ window.localStorage.clear();
 
 const pwrAgnt: FactoryProjectOption = {
   key: "directory:/Users/harold/pwrdrvr/PwrAgnt",
-  label: "PwrAgnt",
+  label: params.has("outside") ? "Aster" : "PwrAgnt",
   path: "/Users/harold/pwrdrvr/PwrAgnt",
   origin: { owner: "pwrdrvr", repository: "PwrAgnt" },
   tracked: true,
@@ -93,6 +93,48 @@ const untrackableDir: FactoryProjectOption = {
   path: "/Users/harold/notes/scratch-notes",
   tracked: false,
 };
+
+function externalThreadSnapshot(projectKey: string, showOutside: boolean): FactoryDeliveryLoopSnapshot {
+  const threadRef = "pwragent://thread/aster-rollout?backend=codex";
+  const issueFields = {
+    source: "linear" as const, labels: [], updatedAt: NOW, blockedBy: [],
+    preflightStatus: "posted" as const, attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const config = {
+    ...defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "AST" }),
+    enrolled: true,
+  };
+  return {
+    projectKey, config, linearConnected: true, liveExecutionAvailable: true,
+    issues: [
+      { ...issueFields, id: "export", key: "AST-16", title: "Stream large archive exports", state: "todo" },
+      { ...issueFields, id: "retry", key: "AST-19", title: "Retry stalled import batches", state: "in_progress" },
+      { ...issueFields, id: "schedule", key: "AST-25", title: "Keep archived schedules out of reports", state: "in_progress" },
+    ],
+    ...(showOutside ? {
+      externalThreads: [{
+        title: "Coordinate the Aster archive rollout", threadRef, hostLabel: "Studio Mac",
+        status: "active" as const, issueKeys: ["AST-16", "AST-19"], adoptableIssueKeys: ["AST-16", "AST-19"],
+      }, {
+        title: "Audit release notes", threadRef: "pwragent://thread/aster-notes?backend=claude",
+        hostLabel: "Build Mac", status: "idle" as const, issueKeys: [], adoptableIssueKeys: [],
+      }, ...Array.from({ length: params.get("outside") === "overflow" ? 40 : 0 }, (_, index) => ({
+        title: `Audit archive batch ${index + 1}`, threadRef: `pwragent://thread/batch-${index}?backend=codex`,
+        hostLabel: "Build Mac", status: "idle" as const, issueKeys: [], adoptableIssueKeys: [],
+      }))],
+      dispatchHoldsByIssueId: {
+        export: { kind: "external_thread", reason: "Active in thread Coordinate the Aster archive rollout (managed outside Factory)", threadRef },
+        retry: { kind: "external_thread", reason: "Active in thread Coordinate the Aster archive rollout (managed outside Factory)", threadRef },
+        schedule: { kind: "tracker_in_progress", reason: "Already In Progress in the tracker (managed outside Factory)" },
+      },
+      lastTick: {
+        dryRun: true, evaluatedAt: NOW, actions: [], cycleGroups: [],
+        controls: { ok: true, errors: [], issuesRead: 3 },
+        tickBudgetUsed: { implement: 0, fix: 0, reviewer: 0, preflight: 0, notifications: 0 },
+      },
+    } : {}),
+  };
+}
 
 function pr(
   repo: string,
@@ -537,7 +579,7 @@ const api: Partial<DesktopApi> = {
   materializeDirectoryLaunchpad: (async () => ({ backend: "codex", threadId: "fixture-brief" })) as unknown as DesktopApi["materializeDirectoryLaunchpad"],
   submitThreadReply: (async () => ({ backend: "codex", threadId: "fixture-brief", queueStatus: "started" })) as unknown as DesktopApi["submitThreadReply"],
   listBackends: async () => ({ fetchedAt: NOW, backends: fixtureBackends }),
-  listFactoryProjects: async () => projectsList,
+  listFactoryProjects: async () => params.has("outside") ? [pwrAgnt] : projectsList,
   readFactoryProjectsBatch: async (req) => {
     if (errorBanner) {
       throw new Error("Local Git is temporarily busy while loading Factory projects. Retry in a moment.");
@@ -621,6 +663,12 @@ const api: Partial<DesktopApi> = {
         },
         issues: [],
       };
+    }
+    if (params.has("outside") && req.projectKey === pwrAgnt.key) {
+      if (req.action === "adopt_thread" && params.get("outside") === "busy") {
+        return new Promise<FactoryDeliveryLoopSnapshot>(() => undefined);
+      }
+      return externalThreadSnapshot(req.projectKey, params.get("outside") !== "before");
     }
     const baseCfg = defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "PWR" });
     return {
@@ -712,7 +760,7 @@ const api: Partial<DesktopApi> = {
     };
   },
   listThreadTodos: async () => ({
-    todos: sampleTodos,
+    todos: params.has("outside") ? [] : sampleTodos,
     mergeMethods: { defaultMethod: "squash", byProject: {} },
   }),
   copyText: async () => undefined,

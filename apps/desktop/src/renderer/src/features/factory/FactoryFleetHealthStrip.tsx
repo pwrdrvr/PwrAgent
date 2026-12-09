@@ -5,6 +5,7 @@ import {
   type FactoryWorkerState,
 } from "@pwragent/shared/factory-guided-setup";
 import { ChevronRightIcon, ClockIcon, PauseIcon, PlugIcon } from "../../icons";
+import type { FactoryDeliveryLoopExternalThread } from "@pwragent/shared/factory-delivery-loop";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { FactoryOwnerChip, FactoryStatusMark, type FactoryStatusMarkTone } from "./FactoryAuthoritySummary";
@@ -29,6 +30,9 @@ export interface FactoryFleetHealthStripProps {
   phone?: boolean;
   defaultOpen?: boolean;
   onShowInStuck?: () => void;
+  outsideThreads?: readonly FactoryDeliveryLoopExternalThread[];
+  onReviewOutside?: () => void;
+  onOpenThread?: (threadRef: string) => void;
 }
 
 /**
@@ -37,7 +41,7 @@ export interface FactoryFleetHealthStripProps {
  * Zero-CLS: fixed 26px height, right-anchored leftward growth only.
  */
 export function FactoryFleetHealthStrip(props: FactoryFleetHealthStripProps) {
-  const { fleet, compact = false, phone = false, defaultOpen = false, onShowInStuck } = props;
+  const { fleet, compact = false, phone = false, defaultOpen = false, onShowInStuck, outsideThreads, onReviewOutside, onOpenThread } = props;
   const [open, setOpen] = useState(defaultOpen);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -69,7 +73,8 @@ export function FactoryFleetHealthStrip(props: FactoryFleetHealthStripProps) {
 
   const counts = countFactoryFleetWorkers(fleet);
   const refineryBad = fleet.refinery.state === "offline" || fleet.refinery.state === "paused";
-  const hasAnySignal = fleet.workers.length > 0 || refineryBad;
+  const outsideCount = outsideThreads?.length ?? 0;
+  const hasAnySignal = fleet.workers.length > 0 || refineryBad || outsideCount > 0;
   if (!hasAnySignal) return null;
 
   const problemSignals = counts.stale + counts.stuck + (refineryBad ? 1 : 0);
@@ -87,9 +92,10 @@ export function FactoryFleetHealthStrip(props: FactoryFleetHealthStripProps) {
 
   // Build visible-text-first accessible label so WCAG 2.5.3 label-content-name-mismatch passes.
   const visiblePrefix = phone
-    ? String(problemSignals || counts.working)
+    ? String(problemSignals || counts.working || outsideCount)
     : [
       ...visibleSegments.map((s) => `${counts[s]} ${s}`),
+      outsideCount ? `${outsideCount} outside Factory` : null,
       refineryBad ? `Refinery ${compact ? (fleet.refinery.state === "offline" ? "off" : "paused") : fleet.refinery.state}` : null,
     ].filter(Boolean).join(" ");
 
@@ -124,7 +130,7 @@ export function FactoryFleetHealthStrip(props: FactoryFleetHealthStripProps) {
                 <circle cx="8" cy="8" r="3" />
               </svg>
             )}
-            <span className="factory-fleet-health__n">{problemSignals || counts.working}</span>
+            <span className="factory-fleet-health__n">{problemSignals || counts.working || outsideCount}</span>
           </span>
         ) : (
           <>
@@ -144,12 +150,19 @@ export function FactoryFleetHealthStrip(props: FactoryFleetHealthStripProps) {
                 <span className="factory-fleet-health__w">{state}</span>
               </span>
             ))}
+            {outsideCount > 0 ? (
+              <span className="factory-fleet-health__seg">
+                {visibleSegments.length > 0 ? " " : null}
+                <span className="factory-fleet-health__n">{outsideCount}</span>{" "}
+                <span className="factory-fleet-health__w">outside Factory</span>
+              </span>
+            ) : null}
             {refineryBad ? (
               <span
                 className="factory-fleet-health__seg"
                 data-state={fleet.refinery.state === "paused" ? "refinery-paused" : "refinery"}
               >
-                {visibleSegments.length > 0 ? " " : null}
+                {visibleSegments.length > 0 || outsideCount ? " " : null}
                 <PlugIcon size={12} aria-hidden="true" />
                 <span className="factory-fleet-health__w">
                   Refinery{" "}
@@ -167,6 +180,12 @@ export function FactoryFleetHealthStrip(props: FactoryFleetHealthStripProps) {
         <FactoryFleetPopover
           ref={popoverRef}
           fleet={fleet}
+          outsideThreads={outsideThreads}
+          onOpenThread={onOpenThread}
+          onReviewOutside={onReviewOutside ? () => {
+            setOpen(false);
+            onReviewOutside();
+          } : undefined}
           onShowInStuck={() => {
             setOpen(false);
             onShowInStuck?.();
@@ -180,9 +199,12 @@ export function FactoryFleetHealthStrip(props: FactoryFleetHealthStripProps) {
 export function FactoryFleetPopover(props: {
   fleet: FactoryFleetHealth;
   onShowInStuck?: () => void;
+  outsideThreads?: readonly FactoryDeliveryLoopExternalThread[];
+  onReviewOutside?: () => void;
+  onOpenThread?: (threadRef: string) => void;
   ref?: React.Ref<HTMLDivElement>;
 }) {
-  const { fleet, onShowInStuck, ref } = props;
+  const { fleet, onShowInStuck, ref, outsideThreads, onReviewOutside, onOpenThread } = props;
   const order: Record<FactoryWorkerState, number> = { stuck: 0, stale: 1, working: 2 };
   const workers = [...fleet.workers].sort(
     (a, b) => order[a.state] - order[b.state] || a.lastProgressAt - b.lastProgressAt,
@@ -221,6 +243,33 @@ export function FactoryFleetPopover(props: {
             </li>
           ))}
         </ul>
+      ) : null}
+
+      {outsideThreads?.length ? (
+        <>
+          <div className="factory-toolbar-popover__head">Managed outside Factory · {outsideThreads.length}</div>
+          <ul className="factory-fleet-health__list">
+            {outsideThreads.map((thread) => (
+              <li key={thread.threadRef}>
+                <FactoryStatusMark tone={thread.status === "active" ? "done" : "todo"} />
+                <span className="factory-fleet-health__who">
+                  <b>{thread.title}</b>
+                  <span className="factory-fleet-health__meta">
+                    {thread.hostLabel} · {thread.status}{thread.issueKeys.length ? ` · ${thread.issueKeys.join(", ")}` : ""}
+                  </span>
+                </span>
+                {onOpenThread ? (
+                  <button type="button" className="factory-link-btn" onClick={() => onOpenThread(thread.threadRef)}>
+                    Open thread
+                  </button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+          {onReviewOutside ? (
+            <button type="button" className="factory-link-btn" onClick={onReviewOutside}>View in Backlog</button>
+          ) : null}
+        </>
       ) : null}
 
       {refinery.state !== "none" ? (

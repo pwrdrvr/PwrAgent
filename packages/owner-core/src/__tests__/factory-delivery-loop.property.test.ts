@@ -1402,12 +1402,12 @@ describe("factory-delivery-loop property and MBT invariants", () => {
 
     const keyArb = fc.oneof(
       fc.tuple(fc.constantFrom("AST", "PWR", "ENG"), fc.integer({ min: 1, max: 30 })).map(([p, n]) => `${p}-${n}`),
-      fc.constantFrom("SINGLE", "A-B-C", "FOO_1"),
+      fc.constantFrom("SINGLE", "A-B-C", "FOO_1", "#17", "#81"),
     );
     const branchArb = fc.oneof(
       fc.tuple(fc.constantFrom("feat/", "fix/", "factory/", ""), keyArb, fc.constantFrom("", "-fix", "/v2", "0"))
         .map(([pre, key, suf]) => `${pre}${key.toLowerCase()}${suf}`),
-      fc.constantFrom("main", "feat/unrelated", "feat/ast-1-and-ast-2"),
+      fc.constantFrom("main", "feat/unrelated", "feat/ast-1-and-ast-2", "other/repo#17", "fix/#81extra"),
     );
     const prArb = fc.record({
       number: fc.integer({ min: 1, max: 500 }),

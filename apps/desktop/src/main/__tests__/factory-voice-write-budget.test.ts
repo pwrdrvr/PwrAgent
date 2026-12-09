@@ -229,8 +229,8 @@ it("inspects project setup without writes and enrolls once in dry run", async ()
     enroll: (args) => loop.enrollDryRun(args),
   };
   const inspect = () => handleFactoryProjectSetup(ports, { operation: "read_factory_project_setup", context: {}, args: { projectKey: PROJECT_KEY } });
-  const enroll = () => handleFactoryProjectSetup(ports, { operation: "configure_factory_project_workflow", context: {},
-    args: { action: "enroll_dry_run", projectKey: PROJECT_KEY, linearTeamKey: "TEAM" } });
+  const enroll = (linearTeamKey = "TEAM") => handleFactoryProjectSetup(ports, { operation: "configure_factory_project_workflow", context: {},
+    args: { action: "enroll_dry_run", projectKey: PROJECT_KEY, linearTeamKey } });
   const { writes } = await measureSqliteWrites(async () => {
     expect(await inspect()).toMatchObject({ ok: true, data: {
       policy: { status: "present", ref: "refs/remotes/origin/trunk", seats: { agentApprovalCounts: false },
@@ -282,10 +282,12 @@ it("inspects project setup without writes and enrolls once in dry run", async ()
   expect(inherited.ok).toBe(true);
   expect(library().assignments[PROJECT_KEY]).toEqual({ workflowId: "pr-early" });
   const current = store.readConfig(PROJECT_KEY)!;
-  store.saveConfig({ ...current, mode: "live" });
+  const liveConfig = { ...current, mode: "live" as const };
+  store.saveConfig(liveConfig);
   const live = await measureSqliteWrites(async () => {
-    expect(await enroll()).toMatchObject({ ok: false, error: { code: "policy_blocked" } });
-    expect(store.readConfig(PROJECT_KEY)?.mode).toBe("live");
+    expect(await enroll()).toEqual({ ok: true, data: { projectKey: PROJECT_KEY, deliveryLoop: liveConfig } });
+    expect(await enroll("OTHER")).toMatchObject({ ok: false, error: { code: "policy_blocked" } });
+    expect(store.readConfig(PROJECT_KEY)).toEqual(liveConfig);
   });
   expect(live.writes.commits).toBe(0);
 });

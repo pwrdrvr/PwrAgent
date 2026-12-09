@@ -34,6 +34,7 @@ import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { FactoryAuthoritySummary } from "./FactoryAuthoritySummary";
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, FactoryLinearStatusCounts, isWholeTeamScope, resolveLinearProjectOption, uniqueLinearProjectMatch, useLinearScopeDraft, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { FactoryDryRunPlan, FactoryGoLiveConfirm, FactoryPlanChip } from "./FactoryDryRunPlan";
+import { FactoryAdoptThreadDialog, FactoryExternalThreads, type FactoryAdoptTarget } from "./FactoryExternalThreads";
 import {
   CheckIcon,
   GitHubIcon,
@@ -257,7 +258,7 @@ export interface FactoryBacklogViewProps {
   deliveryLoopProject?: FactoryProjectOption;
   linearTeamKey?: string;
   linearTeamByProject?: Readonly<Record<string, string | undefined>>;
-  onJumpToPr?: (prNumber: number, projectKey?: string) => void;
+  onJumpToPr?: (prNumber: number, projectKey?: string, prUrl?: string) => void;
   onDeliveryLoopCommand?: (
     command: FactoryDeliveryLoopCommand,
   ) => Promise<FactoryDeliveryLoopCommandOutcome | boolean | void>;
@@ -432,6 +433,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [reclaimExpanded, setReclaimExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
+  const [adoptTarget, setAdoptTarget] = useState<FactoryAdoptTarget>();
+  const [adoptReceipt, setAdoptReceipt] = useState("");
+  const intakeHeadingRef = useRef<HTMLHeadingElement>(null);
   const [goLiveSubmitting, setGoLiveSubmitting] = useState(false);
   const [staleBusy, setStaleBusy] = useState(false);
   const [staleError, setStaleError] = useState<string>();
@@ -505,6 +509,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     () => new Map(scopedLoopSnapshots.map((snap) => [snap.projectKey, snap])),
     [scopedLoopSnapshots],
   );
+  const adoptionSnapshot = adoptTarget ? snapshotByProject.get(adoptTarget.projectKey) : undefined;
+  const adoptingThread = adoptionSnapshot?.externalThreads?.find((thread) => thread.threadRef === adoptTarget?.threadRef);
 
   const loopMetaByProject = useMemo(() => {
     const map = new Map<string, ProjectDeliveryLoopMeta>();
@@ -549,6 +555,22 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const activeLoopProject = activeLoopSnapshot
     ? (projectByKey.get(activeLoopSnapshot.projectKey) ?? deliveryLoopProject)
     : deliveryLoopProject;
+  const adoptionTargetsByProject = useMemo(() => {
+    const byProject = new Map<string, Map<string, FactoryAdoptTarget>>();
+    for (const snapshot of scopedLoopSnapshots) {
+      const targets = new Map<string, FactoryAdoptTarget>();
+      const byKey = new Map(snapshot.issues.map((issue) => [issue.key.toUpperCase(), issue.id]));
+      for (const thread of snapshot.externalThreads ?? []) {
+        for (const issueKey of thread.adoptableIssueKeys) {
+          const issueId = byKey.get(issueKey);
+          if (issueId) targets.set(issueId, { projectKey: snapshot.projectKey, threadRef: thread.threadRef, issueKey });
+        }
+      }
+      byProject.set(snapshot.projectKey, targets);
+    }
+    return byProject;
+  }, [scopedLoopSnapshots]);
+  const activeAdoptionTargets = activeLoopSnapshot ? adoptionTargetsByProject.get(activeLoopSnapshot.projectKey) : undefined;
   const activeLoopMeta = activeLoopSnapshot
     ? loopMetaByProject.get(activeLoopSnapshot.projectKey)
     : undefined;
@@ -949,6 +971,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         for (const issue of snapshot.issues) {
           if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") continue;
           if (snapPipelineIds?.has(issue.id)) continue;
+          const dispatchHold = snapshot.dispatchHoldsByIssueId?.[issue.id];
+          if (issue.state === "in_progress" && dispatchHold && dispatchHold.kind !== "adopted_thread") continue;
           if (issue.source === "local_todo" && issue.sourceTodoId && renderedOrDoneTodoIds.has(issue.sourceTodoId)) {
             continue;
           }
@@ -1080,9 +1104,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       const outcome = await onDeliveryLoopCommand({
         action: "evaluate_tick",
         projectKey: targetProjectKey,
-        issues: [row.issue],
+        issueIds: [row.issue.id],
       });
-      if (outcome === false) {
+      if (!outcome) {
         setActionError(`Could not dispatch ${row.issue.key}.`);
         return;
       }
@@ -1092,16 +1116,13 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           return;
         }
         const snap = outcome.snapshot;
-        const updatedIssue = snap.issues.find((entry) => entry.id === row.issue!.id);
         const plannedAction = snap.lastTick?.actions.find((entry) => entry.issueId === row.issue!.id);
-        const actuallyDispatched = !snap.lastTick?.dryRun && Boolean(
-          updatedIssue?.liveTask?.status === "running"
-          || updatedIssue?.state === "in_progress"
-          || plannedAction?.action.startsWith("dispatch_"),
-        );
+        const actuallyDispatched = snap.lastTick?.dispatchedIssueIds?.includes(row.issue.id);
         if (!actuallyDispatched) {
           if (snap.lastTick?.dryRun || snap.config.mode === "dry_run") {
             setActionError(`${row.issue.key} wasn't dispatched because the Delivery loop is in dry run. Switch the loop to Live above.`);
+          } else if (snap.lastTick?.controls.errors[0]) {
+            setActionError(snap.lastTick.controls.errors[0]);
           } else if (plannedAction?.reason) {
             setActionError(`${row.issue.key} was not dispatched: ${plannedAction.reason}`);
           } else {
@@ -1401,6 +1422,11 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 variant="backlog"
                 live={loopLive}
                 busy={deliveryLoopBusy}
+                onOpenThread={onOpenThread}
+                onAdoptIssue={onDeliveryLoopCommand ? (issueId) => {
+                  setAdoptTarget(activeAdoptionTargets?.get(issueId));
+                } : undefined}
+                canAdoptIssue={(issueId) => !deliveryLoopBusy && Boolean(activeAdoptionTargets?.has(issueId))}
                 onRerun={onDeliveryLoopCommand
                   ? () => void handleRunDryRun()
                   : undefined}
@@ -1561,6 +1587,15 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                         <span className="factory-mono factory-loop-pipe__id">{issue.key}</span>
                         <span className="factory-loop-pipe__title">{issue.title}</span>
                         <span className="factory-loop-pipe__meta">
+                          {issue.adoptedThread && issue.owningThreadId ? (
+                            <button
+                              type="button"
+                              className="factory-link-btn"
+                              onClick={() => onOpenThread(issue.owningThreadId!)}
+                            >
+                              <HandoffIcon size={12} /> Adopted · Open thread
+                            </button>
+                          ) : null}
                           {blockDisplay ? (
                             <>
                               {issue.isExternalContributor || issue.pr?.isCrossRepository
@@ -1653,9 +1688,39 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         </section>
       ) : null}
 
+      {adoptReceipt ? <p className="factory-banner" role="status">{adoptReceipt}</p> : null}
+      <FactoryExternalThreads
+        snapshots={scopedLoopSnapshots}
+        projectLabels={projectLabelByKey}
+        disabled={deliveryLoopBusy}
+        onOpenThread={onOpenThread}
+        onAdopt={onDeliveryLoopCommand ? setAdoptTarget : undefined}
+        onJumpToPr={onJumpToPr}
+      />
+      {adoptTarget && adoptionSnapshot && adoptingThread && onDeliveryLoopCommand ? (
+        <FactoryAdoptThreadDialog
+          key={`${adoptTarget.projectKey}:${adoptTarget.threadRef}:${adoptTarget.issueKey ?? ""}`}
+          thread={adoptingThread}
+          issues={adoptionSnapshot.issues}
+          target={adoptTarget}
+          returnFocus={intakeHeadingRef}
+          onClose={() => setAdoptTarget(undefined)}
+          onAdopt={async (issueKeys) => {
+            setAdoptReceipt("");
+            const result = await onDeliveryLoopCommand({
+              action: "adopt_thread", projectKey: adoptTarget.projectKey, threadRef: adoptTarget.threadRef, issueKeys,
+            });
+            if (typeof result === "object" && !result.ok) return { ok: false, error: result.error };
+            if (result === false) return { ok: false };
+            setAdoptReceipt(`Adopted ${issueKeys.join(", ")} into Factory.`);
+            return { ok: true };
+          }}
+        />
+      ) : null}
+
       <div className="factory-backlog__intake-head">
         <div className="factory-backlog__intake-title">
-          <h2>Intake</h2>
+          <h2 ref={intakeHeadingRef} tabIndex={-1}>Intake</h2>
           <span className="factory-num">{visibleRows.length}</span>
         </div>
         <div className="factory-segmented factory-segmented--sm" role="tablist" aria-label="Backlog source">
@@ -1820,6 +1885,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
             const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
             const rowSnapshot = (row.projectKey ? snapshotByProject.get(row.projectKey) : undefined) ?? activeLoopSnapshot;
+            const ownerHold = row.issue ? rowSnapshot?.dispatchHoldsByIssueId?.[row.issue.id] : undefined;
+            const rowAdoptTarget = row.issue && rowSnapshot
+              ? adoptionTargetsByProject.get(rowSnapshot.projectKey)?.get(row.issue.id)
+              : undefined;
             const rowPlacementMeta = rowSnapshot ? placementMetaByProject.get(rowSnapshot.projectKey) : undefined;
             const rowPlacementUiHosts = rowPlacementMeta?.hosts ?? EMPTY_PLACEMENT_HOSTS;
             const rowOnlineContainedCount = rowPlacementMeta?.onlineContainedCount ?? 0;
@@ -1853,14 +1922,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     </span>
                     {showMultiRepoPills && row.projectLabel ? <FactoryRepoPill label={row.projectLabel} /> : null}
                     {row.ageMs ? <span className="factory-num">{formatRelativeTime(row.ageMs)}</span> : null}
-                    <span className="factory-brow__dep" data-ready={row.ready && !dispatchBlockedByIsolation ? "true" : "false"}>
-                      {row.dependencyLabel}
+                    <span className="factory-brow__dep" data-ready={row.ready && !dispatchBlockedByIsolation && !ownerHold ? "true" : "false"}>
+                      {ownerHold ? (ownerHold.kind === "adopted_thread" ? "Adopted" : "Managed outside Factory") : row.dependencyLabel}
                     </span>
                     {isExternalIssue ? <PlacementBadge kind="external" /> : null}
                     {rowBlockDisplay ? (
                       <PlacementBadge kind="blocked" targetLabel={rowBlockDisplay.targetLabel} />
                     ) : null}
-                    {nextInLoop && !dispatchBlockedByIsolation ? (
+                    {ownerHold ? null : nextInLoop && !dispatchBlockedByIsolation ? (
                       <span className="factory-brow__wip-note">
                         Loop picks this up when a WIP slot opens
                       </span>
@@ -1873,14 +1942,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   <div className="factory-brow__title">{row.title}</div>
                   <div className="factory-brow__stop">
                     <HandoffIcon size={12} />
-                    <span>{row.stopLine}</span>
+                    <span>{ownerHold?.reason ?? row.stopLine}</span>
                   </div>
                   {rowBlockDisplay ? (
                     <BacklogBlockedReason rowId={row.id}>{rowBlockDisplay.message}</BacklogBlockedReason>
                   ) : null}
                 </div>
                 <div className="factory-brow__act">
-                  {row.issue && rowSnapshot && !dispatched ? (
+                  {row.issue && rowSnapshot && !dispatched && !ownerHold ? (
                     <BacklogPlacementSelect
                       rowId={row.id}
                       rowTitle={row.title}
@@ -1909,7 +1978,23 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       }}
                     />
                   ) : null}
-                  {dispatched ? (
+                  {ownerHold?.kind === "external_thread" ? (
+                    <>
+                      <button type="button" className="button button--secondary factory-btn--sm" onClick={() => onOpenThread(ownerHold.threadRef)}>
+                        Open thread
+                      </button>
+                      {onDeliveryLoopCommand && rowAdoptTarget ? (
+                        <button
+                          type="button"
+                          className="button button--secondary factory-btn--sm"
+                          disabled={deliveryLoopBusy}
+                          onClick={() => setAdoptTarget(rowAdoptTarget)}
+                        >
+                          Adopt…
+                        </button>
+                      ) : null}
+                    </>
+                  ) : ownerHold ? null : dispatched ? (
                     <span className="factory-rail-row__receipt">
                       <CheckIcon size={13} />
                       Dispatched · in Board

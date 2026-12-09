@@ -112,7 +112,10 @@ export function validateFactoryPeerLocalItemsRequest(raw: unknown): FactoryPeerL
     const normalized = normalizeCanonicalRepositoryKey(entry);
     if (normalized) keys.add(normalized);
   }
-  return { repositoryKeys: [...keys] };
+  if (record.deliveryOwnership !== undefined && record.deliveryOwnership !== true) {
+    throw new Error("deliveryOwnership must be true when specified.");
+  }
+  return { repositoryKeys: [...keys], ...(record.deliveryOwnership ? { deliveryOwnership: true } : {}) };
 }
 
 export function validateFactoryPeerPrStatesRequest(raw: unknown): FactoryPeerPrStatesRequest {

@@ -86,6 +86,7 @@ import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import { assertDesktopProviderAutomationAllowed } from "./settings/provider-automation-policy-service";
 import path from "node:path";
+import { normalizeWorktreePathForComparison } from "./app-server/linked-directory-identity";
 import type { ApprovedLabCheckout } from "./resource-checkouts/pwrsuitelab-checkout-adapter";
 import { createResourceCheckoutToolHandler } from "./agent-tools/pwragent-resource-checkout-agent-tools";
 import { disposeResourceCheckouts, initializeResourceCheckouts } from "./resource-checkouts/checkout-runtime";
@@ -2316,6 +2317,7 @@ wireOwnerRendererEvents();
         ...(issue.branchName ? { branchName: issue.branchName } : {}),
         ...(existingThreadId ? { existingThreadId } : {}),
         ...(existingWorktreePath ? { existingWorktreePath } : {}),
+        requireExistingThread: workMode === "worktree" && issue.adoptedThread === true,
         hostLabel: resolveDeliveryLoopHostLabel(),
         assertAutomationAllowed: (provider) => {
           assertDesktopProviderAutomationAllowed({
@@ -2333,14 +2335,22 @@ wireOwnerRendererEvents();
           };
         },
         hasActiveTurn: (ref) => Boolean(registry.context.turnState.activeTurnIdForThread(ref)),
-        submitTurnIfIdle: async ({ backend, threadId, prompt: turnPrompt }) =>
-          await registry.submitTurnIfIdle({
+        submitTurnIfIdle: async ({ backend, threadId, prompt: turnPrompt }) => {
+          if (workMode === "worktree" && issue.adoptedThread) {
+            const cwd = await registry.resolveThreadWorkspaceCwd(backend, threadId);
+            if (!cwd || normalizeWorktreePathForComparison(cwd)
+              !== normalizeWorktreePathForComparison(existingWorktreePath ?? projectDir)) {
+              throw new Error("The adopted thread is no longer using its Factory checkout.");
+            }
+          }
+          return await registry.submitTurnIfIdle({
             backend,
             threadId,
             input: [{ type: "text", text: turnPrompt }],
             origin: "automation",
             messageOrigin: { kind: "automation" },
-          }),
+          });
+        },
         probeThreadExists: async (ref) => {
           try {
             await registry.readThread({
@@ -2407,6 +2417,21 @@ wireOwnerRendererEvents();
                 `Owning remote thread '${existingThreadId}' already has an active turn; skipping duplicate dispatch and worktree creation.`,
               );
             }
+            if (issue.adoptedThread) {
+              const repo = await resolveGithubRepository(localProjectKey);
+              if (!repo) throw new Error("Cannot verify the adopted thread's remote repository.");
+              const repositoryKey = `${repo.host}/${repo.owner}/${repo.repo}`.toLowerCase();
+              const inventory = await remote.readFactoryPeerLocalItems?.(
+                { repositoryKeys: [repositoryKey], deliveryOwnership: true }, { deadlineAt: Date.now() + 8_000 },
+              );
+              const expectedPath = existingWorktreePath ?? projectDirFromKey(ownerProjectKey);
+              const verified = !inventory?.truncated && inventory?.deliveryOwnership?.[repositoryKey]?.some((row) => {
+                const candidate = parseThreadUrl(row.threadRef);
+                return candidate?.threadId === rawThreadId && candidate.backend === remoteBackendKind
+                  && row.adoptionAllowed && row.status === "idle" && row.worktreePath === expectedPath;
+              });
+              if (!verified) throw new Error("Cannot verify the adopted thread's remote Factory checkout.");
+            }
             await remote.startTurn({
               backend: remoteBackendKind,
               threadId: rawThreadId,
@@ -2424,6 +2449,9 @@ wireOwnerRendererEvents();
               throw error;
             }
           }
+        }
+        if (workMode === "worktree" && issue.adoptedThread) {
+          throw new Error("The adopted Factory thread's remote workspace is unavailable.");
         }
         const remoteCwd = projectDirFromKey(ownerProjectKey);
         if (!remoteCwd) {
@@ -2598,6 +2626,10 @@ wireOwnerRendererEvents();
       checkTrackerAvailability: deliveryLoopWiring.checkTrackerAvailability,
       readLinearScopeOptions: (team, signal) => linearClient.readScopeOptions?.(team, signal) ?? Promise.resolve({}),
       syncProjectIssues: deliveryLoopWiring.syncProjectIssues,
+      readRepoThreads: (projectKey) => service.readFactoryDeliveryRepoThreads(
+        projectKey,
+        config.read("federation").instanceLabel?.trim() || resolveDeliveryLoopHostLabel() || "This machine",
+      ),
       ports: {
         ...deliveryLoopWiring.ports,
         armAutoMerge: deliveryLoopWiring.ports.armAutoMerge

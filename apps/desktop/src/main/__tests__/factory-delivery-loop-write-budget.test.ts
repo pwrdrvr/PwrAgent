@@ -654,3 +654,60 @@ it("makes zero idle SQLite commits on active-turn lease heartbeats, dry-run leas
     writes,
   });
 });
+
+it("writes the adoption batch once and makes zero commits during idle external ownership ticks", async () => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-adoption-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const projectKey = "directory:/example/aster";
+  const threadRef = "pwragent://thread/fixture-coordinator?backend=codex";
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    readRepoThreads: async () => [{
+      threadRef, title: "Run AST-237 and AST-238", status: "active", hostLabel: "Local",
+      branches: [], issueReferences: [], pullRequests: [],
+    }],
+    syncProjectIssues: async () => ({ issues: store.listIssues(projectKey) }),
+    ports: { dispatchTask: async () => { throw new Error("Active adopted work must not dispatch."); } },
+  });
+  await runtime.command({ action: "enroll", projectKey });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  store.saveIssuesBatch(projectKey, [
+    makeIssue({ id: "238", key: "AST-238", state: "in_progress" }),
+    makeIssue({ id: "237", key: "AST-237", state: "in_progress" }),
+  ]);
+
+  const command = { action: "adopt_thread", projectKey, threadRef, issueKeys: ["AST-237", "AST-238"] } as const;
+  const adoption = await measureSqliteWrites(() => runtime.command(command));
+  expect(adoption.writes.commits).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-adopt",
+    note: "One explicit adoption commit for two issues bound to the same existing coordinator.",
+    writes: adoption.writes,
+  });
+
+  const idle = await measureSqliteWrites(async () => {
+    await runtime.command(command);
+    for (let i = 0; i < 10; i += 1) {
+      const tick = await runtime.evaluateTick({ projectKey });
+      expect(tick.tick.actions.map((decision) => decision.dispatchHold?.kind)).toEqual(["adopted_thread", "adopted_thread"]);
+      await runtime.command({ action: "snapshot", projectKey, refresh: true });
+    }
+  });
+  expect(idle.writes.commits).toBe(0);
+  expect(idle.writes.statements).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-adoption-idle",
+    note: "Zero commits on repeated adoption, idle live ticks, and refreshed snapshots.",
+    writes: idle.writes,
+  });
+});

@@ -291,6 +291,8 @@
 
 .factory-fleet-health__popover {
   width: min(460px, calc(100vw - 24px));
+  max-height: min(65dvh, calc(100dvh - 140px));
+  overflow-y: auto;
 }
 
 .factory-fleet-health__list {

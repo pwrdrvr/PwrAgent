@@ -517,7 +517,7 @@ function applyAbandonedLeaseReclaim(
     lastCompletedTask: reclaimedTask,
     updatedAt: now,
   };
-  if (clearOwningThread) {
+  if (clearOwningThread && !issue.adoptedThread) {
     delete next.owningThreadId;
     delete next.owningWorktreePath;
   }

@@ -74,7 +74,7 @@ const configureInputSchema = {
   required: ["projectKey", "action"],
   properties: {
     projectKey: setupProjectKey,
-    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_item_placement"] },
+    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_item_placement", "adopt_current_thread"] },
     workflowId: stepId,
     openPrAuthority: { type: "string", enum: FACTORY_OPEN_PR_AUTHORITIES },
     steps: {
@@ -103,6 +103,7 @@ const configureInputSchema = {
     linearTeamKey: { anyOf: [{ ...stepId, maxLength: 64 }, { type: "null" }] },
     linearProjectId: { anyOf: [stepId, { type: "null" }] },
     issueId: { type: "string", minLength: 1, maxLength: 256 },
+    issueKeys: { type: "array", minItems: 1, maxItems: 100, items: stepId },
     executionTarget: { anyOf: [{ type: "string", enum: FACTORY_EXECUTION_TARGETS }, { type: "null" }] },
     pinnedInstanceId: { type: "string", minLength: 1, maxLength: 256 },
     pinnedHostLabel: { type: "string", minLength: 1, maxLength: 256 },
@@ -157,7 +158,7 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "read_factory_project_setup":
       return "Inspect the local project's default-branch Factory policy, workflows, skills, delivery loop and tracker readiness.";
     case "configure_factory_project_workflow":
-      return "Assign a profile workflow by workflowId with optional replacement steps, or enroll the project in dry_run. Use factory-project-setup for repository policy PRs.";
+      return "Assign a profile workflow, enroll a project in dry run, or adopt in-flight issueKeys from the current thread with adopt_current_thread. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
       return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
     case "read_factory_pr_evidence":

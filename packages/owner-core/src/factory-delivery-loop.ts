@@ -28,6 +28,7 @@ import {
   type FactoryGitHubAuthorAssociation,
   type FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
+import { factoryOwnershipThreadKey } from "./factory-delivery-ownership";
 import { resolveEffectivePlacementRequirement } from "./factory-placement";
 
 const EARLY_CRASH_WINDOW_MS = 3 * 60_000;
@@ -553,6 +554,7 @@ export function detectBlockingCycles(
 
 const SIMPLE_ALNUM_KEY_RE = /^[A-Za-z0-9]+$/;
 const HYPHEN_PAIR_KEY_RE = /^[A-Za-z0-9]+-[A-Za-z0-9]+$/;
+const LOCAL_GITHUB_ISSUE_KEY_RE = /^#\d+$/;
 const ALNUM_SPAN_RE = /[A-Za-z0-9]+/g;
 
 const AMBIGUOUS_PR_MATCH = Symbol("AMBIGUOUS_PR_MATCH");
@@ -580,14 +582,19 @@ export function createPullRequestMatcher(
 ): (issue: Pick<FactoryDeliveryLoopIssueInput, "key" | "branchName">) => FactoryDeliveryLoopPullRequest | undefined {
   const active: Array<{ pr: FactoryDeliveryLoopPullRequest; branch: string }> = [];
   const byExactBranch = new Map<string, IndexedPrEntry>();
+  const byLinkedIssue = new Map<string, IndexedPrEntry>();
   const byTokenLower = new Map<string, IndexedPrEntry>();
   const byHyphenPairLower = new Map<string, IndexedPrEntry>();
+  const byLocalGithubIssueKey = new Map<string, IndexedPrEntry>();
 
   for (const pr of pullRequests) {
     if (pr.state !== "open" && pr.state !== "merged") continue;
     const branch = pr.headBranch;
     active.push({ pr, branch });
     recordIndexedPr(byExactBranch, branch, pr);
+    if (pr.state === "open") {
+      for (const key of pr.issueReferences ?? []) recordIndexedPr(byLinkedIssue, key.toLowerCase(), pr);
+    }
 
     let prevToken: { lower: string; end: number } | undefined;
     ALNUM_SPAN_RE.lastIndex = 0;
@@ -600,27 +607,35 @@ export function createPullRequestMatcher(
       if (prevToken && start === prevToken.end + 1 && branch.charCodeAt(prevToken.end) === 45) {
         recordIndexedPr(byHyphenPairLower, `${prevToken.lower}-${lower}`, pr);
       }
+      if (branch.charCodeAt(start - 1) === 35 && prevToken?.end !== start - 1) {
+        const key = `#${lower}`;
+        if (LOCAL_GITHUB_ISSUE_KEY_RE.test(key)) recordIndexedPr(byLocalGithubIssueKey, key, pr);
+      }
       prevToken = { lower, end };
     }
   }
 
   return (issue) => {
+    const key = issue.key;
+    const linked = byLinkedIssue.get(key.toLowerCase());
+    if (linked === AMBIGUOUS_PR_MATCH) return undefined;
+    const branchIndex = HYPHEN_PAIR_KEY_RE.test(key) ? byHyphenPairLower
+      : SIMPLE_ALNUM_KEY_RE.test(key) ? byTokenLower
+      : LOCAL_GITHUB_ISSUE_KEY_RE.test(key) ? byLocalGithubIssueKey : undefined;
+    const branchMatch = branchIndex?.get(key.toLowerCase());
+    if (linked && (branchMatch === AMBIGUOUS_PR_MATCH || (branchMatch?.state === "open" && branchMatch !== linked))) {
+      return undefined;
+    }
     const targetBranch = issue.branchName?.trim();
     if (targetBranch) {
       const exact = byExactBranch.get(targetBranch);
       if (exact === AMBIGUOUS_PR_MATCH) return undefined;
-      if (exact !== undefined) return exact;
+      if (exact?.state === "open" && linked && exact !== linked) return undefined;
+      if (exact !== undefined) return linked ?? exact;
     }
 
-    const key = issue.key;
-    if (HYPHEN_PAIR_KEY_RE.test(key)) {
-      const matched = byHyphenPairLower.get(key.toLowerCase());
-      return matched === AMBIGUOUS_PR_MATCH ? undefined : matched;
-    }
-    if (SIMPLE_ALNUM_KEY_RE.test(key)) {
-      const matched = byTokenLower.get(key.toLowerCase());
-      return matched === AMBIGUOUS_PR_MATCH ? undefined : matched;
-    }
+    if (linked) return linked;
+    if (branchIndex) return branchMatch === AMBIGUOUS_PR_MATCH ? undefined : branchMatch;
 
     const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const wholeWord = new RegExp(`(?<![A-Za-z0-9])${escapedKey}(?![A-Za-z0-9])`, "i");
@@ -973,8 +988,38 @@ export interface EvaluateDeliveryLoopTickInput {
   wipIssues?: readonly FactoryDeliveryLoopIssueInput[];
   now: number;
   dryRunOverride?: boolean;
+  dispatchHolds?: ReadonlyMap<string, NonNullable<FactoryDeliveryLoopPlannedAction["dispatchHold"]>>;
+  onlyIssueIds?: ReadonlySet<string>;
   /** Optional repo-sourced placement policy (merged with profile-local policy via one-way isolation ratchet). */
   repoPlacementPolicy?: FactoryPlacementPolicy;
+}
+
+export function measureFactoryActiveWip(
+  issues: readonly FactoryDeliveryLoopIssueInput[],
+  holds?: EvaluateDeliveryLoopTickInput["dispatchHolds"],
+): Record<FactoryDeliveryLoopWipStage, number> & { total: number } {
+  const counts = { implement: 0, fix: 0, review: 0, preflight: 0, total: 0 };
+  const adoptedKeys = new Set(issues.flatMap((issue) => issue.adoptedThread && issue.owningThreadId
+    ? [factoryOwnershipThreadKey(issue.owningThreadId)] : []));
+  const counted = new Set<string>();
+  for (const issue of issues) {
+    if (issue.liveTask?.status !== "running") continue;
+    const key = factoryOwnershipThreadKey(issue.liveTask.taskId);
+    if (adoptedKeys.has(key) && counted.has(key)) continue;
+    counted.add(key);
+    counts[wipStageForLiveTask(issue.liveTask)] += 1;
+    counts.total += 1;
+  }
+  for (const issue of issues) {
+    const hold = holds?.get(issue.id);
+    if (hold?.kind !== "adopted_thread" || !hold.active || !issue.owningThreadId || isTerminalState(issue.state)) continue;
+    const key = factoryOwnershipThreadKey(issue.owningThreadId);
+    if (counted.has(key)) continue;
+    counted.add(key);
+    counts.implement += 1;
+    counts.total += 1;
+  }
+  return counts;
 }
 
 export interface FactoryDeliveryLoopStore {
@@ -1005,6 +1050,7 @@ interface DeliveryLoopDecisionDraft {
   action: FactoryDeliveryLoopActionKind;
   nextState: FactoryDeliveryLoopState;
   reason: string;
+  dispatchHold?: FactoryDeliveryLoopPlannedAction["dispatchHold"];
   disarmAutoMerge?: boolean;
   autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
   cancelTask?: FactoryDeliveryLoopCancelTaskIntent;
@@ -1499,34 +1545,17 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     preflight: 0,
     notifications: 0,
   };
-  const actualWipByStage: Record<FactoryDeliveryLoopWipStage, number> = {
-    implement: 0,
-    fix: 0,
-    review: 0,
-    preflight: 0,
-  };
-  for (const issue of input.wipIssues ?? issues) {
-    if (issue.liveTask && issue.liveTask.status === "running") {
-      const stage = wipStageForLiveTask(issue.liveTask);
-      actualWipByStage[stage] += 1;
-    }
-  }
+  const { total: actualTotal, ...actualWipByStage } = measureFactoryActiveWip(input.wipIssues ?? issues, input.dispatchHolds);
+  const reservedAdoptedThreads = new Set<string>();
   const plannedWipByStage: Record<FactoryDeliveryLoopWipStage, number> = { ...actualWipByStage };
   const stageWipCaps = config.caps.stageWip;
   const buildWipOccupancy = () => {
-    const activeTotal = actualWipByStage.implement
-      + actualWipByStage.fix
-      + actualWipByStage.review
-      + actualWipByStage.preflight;
     const plannedTotal = plannedWipByStage.implement
       + plannedWipByStage.fix
       + plannedWipByStage.review
       + plannedWipByStage.preflight;
     return {
-      active: {
-        ...actualWipByStage,
-        total: activeTotal,
-      },
+      active: { ...actualWipByStage, total: actualTotal },
       planned: {
         ...plannedWipByStage,
         total: plannedTotal,
@@ -1581,7 +1610,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
 
   if (!config.enrolled) {
     for (const issue of issues) {
+      if (input.onlyIssueIds && !input.onlyIssueIds.has(issue.id)) continue;
       const blockedInfo = getEffectiveBlockedInfo(issue);
+      const dispatchHold = input.dispatchHolds?.get(issue.id);
       actions.push({
         issueId: issue.id,
         issueKey: issue.key,
@@ -1590,7 +1621,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         action: "hold",
         label: "Hold",
         dryRunLabel: "Hold",
-        reason: "Project is not enrolled in the delivery loop.",
+        reason: dispatchHold?.reason ?? "Project is not enrolled in the delivery loop.",
+        ...(dispatchHold ? { dispatchHold } : {}),
         deferredByTickCap: false,
         disarmAutoMerge: false,
         nextAttempts: cloneAttempts(issue.attempts),
@@ -1625,6 +1657,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
   const precomputedChecks = { ignored: ignoredChecks, required: requiredChecks, requiredOriginalNames };
 
   for (const issue of issues) {
+    if (input.onlyIssueIds && !input.onlyIssueIds.has(issue.id)) continue;
     const blockedInfo = getEffectiveBlockedInfo(issue);
     const blockedByKeys = blockedInfo.blockedByKeys;
     const isBlocked = blockedInfo.isBlocked;
@@ -1660,7 +1693,23 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       ...(evaluatedReviews?.quotedUntrustedComments ?? []),
     ];
 
-    const finalize = (decision: DeliveryLoopDecisionDraft): FactoryDeliveryLoopPlannedAction => {
+    const dispatchHold = input.dispatchHolds?.get(issue.id);
+    const finalize = (proposed: DeliveryLoopDecisionDraft): FactoryDeliveryLoopPlannedAction => {
+      const adoptedThread = issue.adoptedThread && isWorktreeBackedDeliveryLoopAction(proposed.action)
+        ? factoryOwnershipThreadKey(issue.owningThreadId ?? "")
+        : undefined;
+      const waitingForAdoptedThread = adoptedThread !== undefined
+        && (dispatchHold?.kind === "adopted_thread" || dispatchHold?.kind === "external_thread");
+      const decision = waitingForAdoptedThread || (adoptedThread && reservedAdoptedThreads.has(adoptedThread))
+        ? {
+          action: "hold" as const,
+          nextState: issue.state,
+          reason: waitingForAdoptedThread ? dispatchHold.reason : "Another work item is scheduled to use this adopted thread.",
+          ...(waitingForAdoptedThread ? { dispatchHold } : {}),
+          disarmAutoMerge: proposed.disarmAutoMerge,
+          autoMergeDisarmed: proposed.autoMergeDisarmed,
+        }
+        : proposed;
       let action = decision.action;
       let nextState = decision.nextState;
       let reason = decision.reason;
@@ -1668,8 +1717,10 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       let deferredByWipCap = false;
       let disarmAutoMerge = decision.disarmAutoMerge === true;
       let autoMergeDisarmed = decision.autoMergeDisarmed;
-      const cancelTask = decision.cancelTask;
-      const cleanupWorktreeThreadId = decision.cleanupWorktreeThreadId;
+      const cancelTask = issue.adoptedThread && decision.cancelTask?.cleanupWorktree
+        ? { ...decision.cancelTask, cleanupWorktree: false }
+        : decision.cancelTask;
+      const cleanupWorktreeThreadId = issue.adoptedThread ? undefined : decision.cleanupWorktreeThreadId;
       const dispatchCategory = decision.dispatchCategory;
       const recordedDisposition = decision.recordedDisposition ?? pendingRecordedDisposition;
       let notifyEscalation: boolean | undefined;
@@ -1726,6 +1777,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           autoMergeDisarmed = undefined;
           reason = `Deferred to next tick: per-tick ${bucket} cap (${config.caps.perTick[bucket]}) reached.`;
         } else {
+          if (adoptedThread) reservedAdoptedThreads.add(adoptedThread);
           tickBudgetUsed[bucket] += 1;
           plannedWipByStage[stage] += 1;
           if (dispatchCategory && dispatchCategory !== "preflight") {
@@ -1785,6 +1837,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         label: labels.label,
         dryRunLabel: labels.dryRunLabel,
         reason,
+        ...(decision.dispatchHold ? { dispatchHold: decision.dispatchHold } : {}),
         deferredByTickCap,
         ...(deferredByWipCap ? { deferredByWipCap: true } : {}),
         ...(stage ? { wipStage: stage } : {}),
@@ -1929,7 +1982,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       if (issue.liveTask && issue.liveTask.status === "running") {
         const worktreeTask = issue.liveTask.role === "builder" || issue.liveTask.role === "fixer";
         const owningThreadId = issue.owningThreadId ?? (worktreeTask ? issue.liveTask.taskId : undefined);
-        const cleanupWorktree = Boolean(owningThreadId && !issue.worktreeCleanedUpAt);
+        const cleanupWorktree = Boolean(owningThreadId && !issue.adoptedThread && !issue.worktreeCleanedUpAt);
         const reason = cleanupWorktree
           ? `Issue moved to terminal state (${issue.state}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}) and cleaning up worktree.`
           : `Issue moved to terminal state (${issue.state}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
@@ -1950,7 +2003,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         }));
         continue;
       }
-      if (issue.owningThreadId && !issue.worktreeCleanedUpAt) {
+      if (issue.owningThreadId && !issue.adoptedThread && !issue.worktreeCleanedUpAt) {
         actions.push(finalize({
           action: "wait",
           nextState: issue.state,
@@ -1993,6 +2046,17 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         nextState: "requires_human",
         reason: "Escalated to Requires human; ignored until moved back.",
         ...requiresHumanDisarm,
+      }));
+      continue;
+    }
+
+    if (dispatchHold && dispatchHold.kind !== "adopted_thread" && !issue.adoptedThread) {
+      actions.push(finalize({
+        action: "hold",
+        nextState: issue.state,
+        reason: dispatchHold.reason,
+        dispatchHold,
+        ...(isBlocked ? buildOpenPrDisarm(`Disarmed auto-merge while blocked (${dispatchHold.reason}).`) : {}),
       }));
       continue;
     }
@@ -2217,6 +2281,14 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "hold",
           nextState: "todo",
           reason,
+        }));
+        continue;
+      }
+      if (issue.adoptedThread && issue.pr?.state === "open") {
+        actions.push(finalize({
+          action: "transition_state",
+          nextState: "pending_ci",
+          reason: `PR #${issue.pr.number} found for the adopted work item; moving to Pending CI.`,
         }));
         continue;
       }

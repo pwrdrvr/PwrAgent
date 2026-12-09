@@ -10,6 +10,8 @@ import {
 import {
   advanceFactoryLocalStep,
   collectFactoryLocalItems,
+  indexFactoryOwnershipThreads,
+  projectFactoryRepoThreads,
   openFactoryLocalPullRequest,
   reconcileSettledWorkflowRun,
   settleFactoryWorkflowRun,
@@ -558,4 +560,57 @@ describe("factory-local-threads main-process orchestration", () => {
     expect(githubBody).toContain("Audited");
     expect(attachPullRequest).toHaveBeenCalledTimes(1);
   });
+});
+
+it("offers adoption only in the effective workspace, even when another repo is linked", () => {
+  const thread = {
+    ...makeThread({
+      linkedDirectories: [
+        { id: "a", path: "/work/aster", label: "Aster", kind: "worktree", worktreePath: "/worktrees/aster" },
+        { id: "b", path: "/work/birch", label: "Birch", kind: "worktree", worktreePath: "/worktrees/birch" },
+      ],
+      projectKey: "directory:/work/aster",
+    }),
+    factoryTurnCwd: "/worktrees/aster",
+  };
+  const read = (projectKey: string) => projectFactoryRepoThreads({
+    projectKey, threads: [thread], localHostLabel: "Local", hasActiveTurn: () => false,
+  });
+  expect(read("directory:/work/aster")[0]).toMatchObject({ adoptionAllowed: true, worktreePath: "/worktrees/aster" });
+  expect(read("directory:/work/birch")[0]).toMatchObject({ adoptionAllowed: false });
+  expect(read("directory:/work/birch")[0]?.worktreePath).toBeUndefined();
+});
+
+it.each([false, true])("keeps short issue numbers in the thread's repository (federated=%s)", (remote) => {
+  const thread = {
+    ...makeThread({
+      title: "Implement #17, follow up on other/birch#20",
+      linkedDirectories: [
+        { id: "a", path: "/work/aster", label: "Aster", kind: "local", repositoryKey: "github.com/fixture/aster" },
+        { id: "b", path: "/work/birch", label: "Birch", kind: "local", repositoryKey: "github.com/other/birch" },
+      ],
+      projectKey: "directory:/work/aster",
+      ...(remote ? { remotePeer: { instanceId: "peer-a", instanceLabel: "Peer" } } : {}),
+    }),
+    ...(remote ? {} : { factoryTurnCwd: "/work/aster" }),
+  };
+  const read = (projectKey: string, repositoryKey: string) => projectFactoryRepoThreads({
+    projectKey, repositoryKey, threads: [thread], localHostLabel: "Local", hasActiveTurn: () => false,
+  });
+  expect(read("directory:/work/aster", "github.com/fixture/aster")[0]?.issueReferences).toEqual(["#17"]);
+  expect(read("directory:/work/birch", "github.com/other/birch")[0]?.issueReferences).toEqual([]);
+});
+
+it("indexes every thread workspace once for a fleet of distinct projects", () => {
+  const projects = Array.from({ length: 40 }, (_, index) => `/work/project-${index}`);
+  let visits = 0;
+  const lookup = indexFactoryOwnershipThreads(projects.map((path, n) => ({
+    ...makeThread({ id: `thread-${n}`, projectKey: `directory:${path}` }),
+    get linkedDirectories() {
+      visits += 1;
+      return [{ id: path, kind: "local" as const, path, label: path }];
+    },
+  })));
+  expect(projects.map((path) => lookup(`directory:${path}`).length)).toEqual(projects.map(() => 1));
+  expect(visits).toBe(projects.length);
 });
