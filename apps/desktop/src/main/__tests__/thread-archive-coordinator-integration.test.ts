@@ -4,6 +4,7 @@ import {
   flushAsync,
   createDeferred,
   git,
+  gitTestEnv,
   pathExists,
   waitForCondition,
   createOverlayStoreMock,
@@ -22,6 +23,8 @@ import type { ClaudeBackend } from "../claude/claude-backend";
 import { DEFAULT_THREAD_ARCHIVE_POLICY } from "@pwragent/shared/thread-archive-policy";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
 import { resolveActiveProfilePath } from "../profile";
+import { execFile } from "node:child_process";
+import { appendFileSync, writeFileSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -34,6 +37,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import {
+  afterAll,
   describe,
   expect,
   it,
@@ -3354,7 +3358,69 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  const archiveDiagnostics = process.env.PWRAGENT_ARCHIVE_DIAGNOSTICS;
+  const originalTracePath = process.env.GIT_TRACE2_EVENT;
+  const originalFixtureTracePath = gitTestEnv.GIT_TRACE2_EVENT;
+  function markArchivePhase(testCase: string, phase: string, root?: string): void {
+    if (!archiveDiagnostics) {
+      return;
+    }
+    const tracePath = `${archiveDiagnostics}.trace`;
+    process.env.GIT_TRACE2_EVENT = tracePath;
+    gitTestEnv.GIT_TRACE2_EVENT = tracePath;
+    appendFileSync(`${archiveDiagnostics}.jsonl`, `${JSON.stringify({
+      testCase, phase, root, time: Date.now(), elapsed: performance.now(),
+    })}\n`);
+  }
+
+  async function initArchiveRepo(repoPath: string): Promise<void> {
+    const direct = process.env.PWRAGENT_ARCHIVE_GIT_VARIANT === "direct";
+    const executable = direct ? path.join(process.env.DEVELOPER_DIR!, "usr/bin/git") : "git";
+    if (!archiveDiagnostics && !direct) {
+      await git(repoPath, ["init", "-b", "main"]);
+      return;
+    }
+
+    const record = (event: string, details: object = {}) => {
+      if (archiveDiagnostics) {
+        appendFileSync(archiveDiagnostics + ".launch.jsonl", JSON.stringify({
+          event, time: performance.timeOrigin + performance.now(), repoPath, ...details,
+        }) + "\n");
+      }
+    };
+    if (archiveDiagnostics) {
+      writeFileSync(archiveDiagnostics + ".watch", String(process.pid));
+    }
+    await new Promise<void>((resolve, reject) => {
+      const args = ["-C", repoPath, "init", "-b", "main"];
+      const options = { encoding: "utf8" as const, env: gitTestEnv, maxBuffer: 1024 * 1024 * 10 };
+      record("before", { executable, path: gitTestEnv.PATH, developerDir: gitTestEnv.DEVELOPER_DIR });
+      const child = execFile(executable, args, options, error => {
+        record("callback");
+        if (error) {
+          reject(error);
+        } else {
+          resolve();
+        }
+      });
+      record("returned", { pid: child.pid });
+      child.once("spawn", () => record("spawn-event"));
+    });
+  }
+
+  afterAll(() => {
+    if (archiveDiagnostics) {
+      gitTestEnv.GIT_TRACE2_EVENT = originalFixtureTracePath;
+      if (originalTracePath === undefined) {
+        delete process.env.GIT_TRACE2_EVENT;
+      } else {
+        process.env.GIT_TRACE2_EVENT = originalTracePath;
+      }
+    }
+  });
+
   it("removes a real Git worktree and unregisters it from the source repo when archiving a thread", async () => {
+    markArchivePhase("real", "start");
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-registry-archive-"));
     const repoPath = path.join(root, "PwrAgnt");
     const worktreeRoot = path.join(root, ".codex", "worktrees", "mozycyl1");
@@ -3362,14 +3428,17 @@ describe("DesktopBackendRegistry", () => {
 
     try {
       await mkdir(repoPath, { recursive: true });
-      await git(repoPath, ["init", "-b", "main"]);
+      markArchivePhase("real", "seed", root);
+      await initArchiveRepo(repoPath);
       await writeFile(path.join(repoPath, "README.md"), "base\n", "utf8");
       await git(repoPath, ["add", "README.md"]);
       await git(repoPath, ["commit", "-m", "initial"]);
       await mkdir(worktreeRoot, { recursive: true });
+      markArchivePhase("real", "worktree-add");
       await git(repoPath, ["worktree", "add", "-b", "feat/archive-cleanup", worktreePath, "main"]);
       const resolvedWorktreePath = await realpath(worktreePath);
 
+      markArchivePhase("real", "registry-setup");
       const thread: AppServerThreadSummary = {
         id: "thread-1",
         title: "Archive real worktree",
@@ -3396,11 +3465,13 @@ describe("DesktopBackendRegistry", () => {
         overlayStore: createOverlayStoreMock(),
       });
 
+      markArchivePhase("real", "archive");
       const response = await registry.archiveThread({
         backend: "codex",
         threadId: "thread-1",
       });
 
+      markArchivePhase("real", "verify");
       expect(response.cleanup).toEqual([
         {
           worktreePath: resolvedWorktreePath,
@@ -3414,27 +3485,34 @@ describe("DesktopBackendRegistry", () => {
         resolvedWorktreePath,
       );
 
+      markArchivePhase("real", "registry-close");
       await registry.close();
     } finally {
+      markArchivePhase("real", "remove-fixture");
       await rm(root, { recursive: true, force: true });
+      markArchivePhase("real", "end");
     }
   });
 
   it("archives the managed worktree after repeated project moves", async () => {
+    markArchivePhase("moves", "start");
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-repeated-project-move-"));
     let registry: DesktopBackendRegistry | undefined;
     try {
       const repoPath = path.join(root, "PwrGit");
       await mkdir(repoPath);
-      await git(repoPath, ["init", "-b", "main"]);
+      markArchivePhase("moves", "seed", root);
+      await initArchiveRepo(repoPath);
       await writeFile(path.join(repoPath, "README.md"), "base\n", "utf8");
       await git(repoPath, ["add", "README.md"]);
       await git(repoPath, ["commit", "-m", "initial"]);
       const handoffService = new GitWorkspaceHandoffService({ resolveWorktreeStorage: () => "in-repo" });
+      markArchivePhase("moves", "initial-handoff");
       const created = await handoffService.handoff({
         backend: "codex", threadId: "thread-1", direction: "to-project", targetPath: repoPath,
         sourceWorkMode: "worktree", now: 1000,
       });
+      markArchivePhase("moves", "registry-setup");
       const overlayStore = createOverlayStoreMock();
       await overlayStore.replaceWorkspaceLinkedDirectory({
         backend: "codex", threadId: "thread-1", directory: created.linkedDirectory,
@@ -3447,18 +3525,24 @@ describe("DesktopBackendRegistry", () => {
         codexClient: new MockBackendClient({ threads: [thread] }), overlayStore, gitWorkspaceHandoffService: handoffService,
       });
       for (let move = 0; move < 2; move += 1) {
+        markArchivePhase("moves", `handoff-${move + 1}`);
         const result = await registry.handoffThreadWorkspace({
           backend: "codex", threadId: thread.id, direction: "to-project", targetPath: repoPath,
         });
         expect(result.targetPath).toBe(created.targetPath);
       }
+      markArchivePhase("moves", "archive");
       const archived = await registry.archiveThread({ backend: "codex", threadId: thread.id });
+      markArchivePhase("moves", "verify");
       expect(archived.cleanup).toContainEqual(expect.objectContaining({ removedWorktree: true }));
       expect(await pathExists(created.targetPath)).toBe(false);
       expect(await git(repoPath, ["worktree", "list", "--porcelain"])).not.toContain(created.targetPath);
     } finally {
+      markArchivePhase("moves", "registry-close");
       await registry?.close();
+      markArchivePhase("moves", "remove-fixture");
       await rm(root, { recursive: true, force: true });
+      markArchivePhase("moves", "end");
     }
   });
 
