@@ -30,7 +30,8 @@ export type InvariantViolation = {
     | "popover-viewport-bounds"
     | "pane-content-inset"
     | "stacked-section-gap"
-    | "inline-icon-gap";
+    | "inline-icon-gap"
+    | "select-browser-chrome";
   surface: string;
   target: string;
   detail: string;
@@ -1112,4 +1113,53 @@ export function checkInlineIconGap(
     }]
     : [];
   return { violations, gap };
+}
+
+/**
+ * Law 12 — No Select trigger wears the browser's button chrome.
+ *
+ * `Select` (components/Select.tsx) renders a `<button>` that takes its
+ * chrome from the surface it sits in. A trigger no surface rule reached drew
+ * the user agent's gray fill and outset border: a browser-default control in
+ * the middle of a Settings card. The oracle is a bare `<button>` measured in
+ * the same document; a trigger matching its fill or border style fails.
+ */
+export function checkNoBrowserDefaultSelectChrome(
+  root: Element,
+  options: { surface: string },
+): { violations: InvariantViolation[]; checked: number } {
+  const reference = document.createElement("button");
+  reference.type = "button";
+  reference.textContent = "Reference";
+  root.appendChild(reference);
+  const referenceStyle = getComputedStyle(reference);
+  const browserFill = referenceStyle.backgroundColor;
+  const browserBorder = referenceStyle.borderTopStyle;
+  reference.remove();
+
+  const violations: InvariantViolation[] = [];
+  let checked = 0;
+  for (const trigger of root.querySelectorAll(".select-trigger")) {
+    if (!isElementVisible(trigger)) continue;
+    checked += 1;
+    const style = getComputedStyle(trigger);
+    if (
+      style.backgroundColor === browserFill
+      || style.borderTopStyle === browserBorder
+    ) {
+      violations.push({
+        invariant: "select-browser-chrome",
+        surface: options.surface,
+        target: describeElement(trigger),
+        detail: `Select trigger draws the browser's button chrome (fill ${style.backgroundColor}, border ${style.borderTopStyle})`,
+        measured: {
+          backgroundColor: style.backgroundColor,
+          borderTopStyle: style.borderTopStyle,
+          browserFill,
+          browserBorder,
+        },
+      });
+    }
+  }
+  return { violations, checked };
 }

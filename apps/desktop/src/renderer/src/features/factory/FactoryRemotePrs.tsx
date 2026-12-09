@@ -285,6 +285,7 @@ export function FactoryRemotePrsSheet(props: {
               <label htmlFor={projectSelectId}>Project</label>
               <Select
                 id={projectSelectId}
+                className="settings-input"
                 aria-label="Project"
                 value={project.key}
                 options={projectOptions}

@@ -19,7 +19,9 @@ import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import {
   checkFocusRingContainment,
   checkInteractiveHitTests,
+  checkNoBrowserDefaultSelectChrome,
   checkNoHorizontalOverflow,
+  checkPaneContentInsets,
   type InvariantViolation,
 } from "./ui-invariants";
 import "../src/renderer/src/styles/app.css";
@@ -32,6 +34,9 @@ export type TailscaleFixtureScenario =
   | "macos-tcc"
   | "linux-operator"
   | "client"
+  // A client whose every gateway endpoint fails: the Connection card shows
+  // per-endpoint errors and the unreachable summary, and no peers are listed.
+  | "client-unreachable"
   | "pairing-host-route"
   | "pairing-host-code"
   | "pairing-join"
@@ -64,6 +69,22 @@ declare global {
     };
   }
 }
+
+/**
+ * The least room a Settings card leaves between its edges and any text or
+ * bordered box in it. Card rows pad 18px; nested surfaces inset at least 12.
+ */
+const SETTINGS_CARD_MIN_INSET = 12;
+const SETTINGS_CARD_FULL_BLEED = [
+  ".settings-panel__header",
+  ".settings-section__body-clip",
+  ".settings-section__body",
+  // Rows divided by a top border that spans the card; their text is still
+  // measured.
+  ".settings-field",
+  ".federation-security-note",
+  ".tailscale-setup__disclosure",
+].join(", ");
 
 const LONG_DNS = "engineering-workstation-01.tail9c1f8a2b.ts.net";
 const LONG_SERVE_URL = `wss://${LONG_DNS}/pwragent-federation`;
@@ -397,22 +418,27 @@ window.tailscaleAuditFixture = {
       guidedRequest,
       initialPairingSession,
       candidates,
-    } = buildScenarioData(config.scenario);
+    } = buildScenarioData(
+      config.scenario === "client-unreachable" ? "client" : config.scenario,
+    );
+    const unreachable = config.scenario === "client-unreachable";
 
     const peerId =
       "pwr_22222222-2222-4222-8222-222222222222" as FederationHealthStatus["peers"][number]["id"];
     const health: FederationHealthStatus = {
       enabled: config.scenario !== "pairing-host-route",
       role:
-        config.scenario === "client" || config.scenario === "pairing-join"
+        config.scenario === "client" || config.scenario === "pairing-join" || unreachable
           ? "client"
           : "gateway",
       status:
-        config.scenario === "client" || config.scenario === "pairing-join"
-          ? "connected"
-          : config.scenario === "pairing-host-route"
-            ? "disabled"
-            : "listening",
+        unreachable
+          ? "connecting"
+          : config.scenario === "client" || config.scenario === "pairing-join"
+            ? "connected"
+            : config.scenario === "pairing-host-route"
+              ? "disabled"
+              : "listening",
       listenUrl:
         config.scenario === "stale-port" || config.scenario === "pairing-host-route"
           ? "ws://127.0.0.1:47830"
@@ -473,13 +499,28 @@ window.tailscaleAuditFixture = {
               },
             ]
           : [],
+      ...(unreachable
+        ? {
+            unavailableReason:
+              `Federation gateway is unreachable on every configured endpoint. ws://192.168.1.42:47830: Opening handshake has timed out; ws://${LONG_DNS}:47830: WebSocket was closed before the connection was established`,
+          }
+        : {}),
       gatewayEndpoints:
-        config.scenario === "client"
+        unreachable
           ? [
-              { url: `ws://${LONG_DNS}:47830`, state: "active" },
-              { url: "ws://192.168.1.42:47830", state: "idle" },
+              { url: "ws://192.168.1.42:47830", state: "failed", lastError: "Opening handshake has timed out" },
+              {
+                url: `ws://${LONG_DNS}:47830`,
+                state: "failed",
+                lastError: "WebSocket was closed before the connection was established",
+              },
             ]
-          : [],
+          : config.scenario === "client"
+            ? [
+                { url: `ws://${LONG_DNS}:47830`, state: "active" },
+                { url: "ws://192.168.1.42:47830", state: "idle" },
+              ]
+            : [],
     };
 
     let failPolicyRead = config.failFirstPolicyRead;
@@ -655,8 +696,27 @@ window.tailscaleAuditFixture = {
           : document.querySelector(".settings-content"),
       probeCorners: true,
     });
+    // Every Settings card keeps its text and bordered boxes off its own left
+    // and right edges. Only the bands the card draws edge to edge (its
+    // header, the body and its clip, and divider rows) may touch them.
+    const insetViolations: InvariantViolation[] = [];
+    for (const card of target.querySelectorAll(".settings-panel")) {
+      insetViolations.push(...checkPaneContentInsets(card, {
+        surface: "federation-settings-card",
+        minInset: SETTINGS_CARD_MIN_INSET,
+        fullBleedSelector: SETTINGS_CARD_FULL_BLEED,
+      }).violations);
+    }
+    const selectChrome = checkNoBrowserDefaultSelectChrome(target, {
+      surface: "federation-settings",
+    });
     return {
-      violations: [...overflow.violations, ...hitTests.violations],
+      violations: [
+        ...overflow.violations,
+        ...hitTests.violations,
+        ...insetViolations,
+        ...selectChrome.violations,
+      ],
       checkedControls: overflow.checkedControls,
       hitTestedControls: hitTests.checked,
     };

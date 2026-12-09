@@ -20508,9 +20508,18 @@ button.stack-display__thread,
    `margin-top`), while later or higher-specificity rules (`.auto-compaction-rule__add`,
    `.codex-provider-editor > .settings-field__help`) still win. Scoping
    `.settings-fields` to `.settings-section__body > .settings-fields` avoids
-   indenting `.settings-fields` nested inside `.settings-field__control`. */
+   indenting `.settings-fields` nested inside `.settings-field__control`.
+   `renderer-layout/federation-tailscale.spec.ts` measures every card for
+   text that reaches its edge; a new loose child class belongs in this list. */
 :where(.settings-section__body, .settings-section__body > .settings-fields)
-  > :is(.settings-empty, .settings-field__help, .settings-field__sub, .settings-error) {
+  > :is(
+    .settings-empty,
+    .settings-field__help,
+    .settings-field__sub,
+    .settings-error,
+    .settings-row__error,
+    .pairing-task
+  ) {
   max-width: none;
   margin: 0;
   padding: 12px 18px;
@@ -21152,6 +21161,17 @@ button.stack-display__thread,
 .select-trigger:disabled {
   cursor: not-allowed;
   opacity: 0.55;
+}
+
+/* A trigger no surface rule reaches would otherwise draw the user agent's
+   gray fill and outset border. `:where()` keeps this at zero specificity, so
+   every surface rule and `className` above still wins.
+   `checkNoBrowserDefaultSelectChrome` (renderer-layout) holds the line. */
+:where(.select-trigger) {
+  border: 1px solid var(--border-default, var(--border-subtle));
+  border-radius: 6px;
+  background-color: var(--bg-input);
+  color: var(--text-primary);
 }
 
 .select-trigger__value {

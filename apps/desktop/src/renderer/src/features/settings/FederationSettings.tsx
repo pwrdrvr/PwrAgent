@@ -1004,6 +1004,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             sub="Gateway accepts peers. Client connects to one gateway. Dual does both."
             control={
               <Select
+                className="settings-select"
                 aria-label="Mode"
                 value={mode}
                 disabled={props.saving}
@@ -1678,7 +1679,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                     <SettingsField label="Peer access" pending={settingRole.has(peer.id)}
                       error={instanceErrors.get("role", peer.id)}
                       help="Contained peers can reply to their users. Requests to operate other instances are blocked."
-                      control={<Select value={peer.permissionRole ?? "full"}
+                      control={<Select className="settings-select" value={peer.permissionRole ?? "full"}
                         aria-label={`Peer access for ${peer.label}`}
                         disabled={settingRole.has(peer.id)}
                         options={[{ value: "full", label: "Full" }, { value: "contained", label: "Contained" }]}
