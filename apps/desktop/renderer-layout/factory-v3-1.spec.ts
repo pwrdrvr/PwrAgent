@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
 import type { FactoryFaultInjectionKind } from "./factory-v3-1-fixture";
 
 const SCREENSHOT_DIR = resolve(import.meta.dirname, "../../../.local/factory-v3-1-screenshots");
@@ -13,13 +13,6 @@ const FACTORY_VIEWPORT_MATRIX: ReadonlyArray<{ label: string; width: number; hei
   { label: "narrow-780", width: 780, height: 760 },
   { label: "compact-720", width: 720, height: 760 },
   { label: "min-420", width: 420, height: 760 },
-];
-
-const A11Y_EXTRA_RULES = [
-  "label-content-name-mismatch",
-  "landmark-main-is-top-level",
-  "landmark-no-duplicate-main",
-  "landmark-unique",
 ];
 
 // Rule: every queue-rail section header control, focus ring included, fits
@@ -585,10 +578,7 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.getByTestId("factory-views").getByRole("tab", { name: /^Queue/ }).click();
         await expect(page.getByTestId("factory-queue-rail")).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
-        const queueAxe = await new AxeBuilder({ page })
-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-          .options({ rules: Object.fromEntries(A11Y_EXTRA_RULES.map((id) => [id, { enabled: true }])) })
-          .analyze();
+        const queueAxe = await runAxeAudit(page);
         expect(
           queueAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
           `Queue axe violations (${theme})`,
@@ -598,11 +588,7 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.getByTestId("factory-scope").click();
         await expect(page.getByTestId("factory-scope-menu")).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
-        const scopeAxe = await new AxeBuilder({ page })
-          .include("[data-testid='factory-scope-menu']")
-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-          .options({ rules: Object.fromEntries(A11Y_EXTRA_RULES.map((id) => [id, { enabled: true }])) })
-          .analyze();
+        const scopeAxe = await runAxeAudit(page, "[data-testid='factory-scope-menu']");
         expect(
           scopeAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
           `Scope dialog axe violations (${theme})`,
@@ -613,11 +599,7 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.getByTestId("factory-merge-all").click();
         await expect(page.getByTestId("factory-merge-all-sheet")).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
-        const mergeAllAxe = await new AxeBuilder({ page })
-          .include("[data-testid='factory-merge-all-sheet']")
-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-          .options({ rules: Object.fromEntries(A11Y_EXTRA_RULES.map((id) => [id, { enabled: true }])) })
-          .analyze();
+        const mergeAllAxe = await runAxeAudit(page, "[data-testid='factory-merge-all-sheet']");
         expect(
           mergeAllAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
           `Merge all sheet axe violations (${theme})`,
@@ -628,11 +610,7 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.getByTestId("factory-autopilot-pill").click();
         await expect(page.getByTestId("factory-local-autopilot")).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
-        const autopilotAxe = await new AxeBuilder({ page })
-          .include("[data-testid='factory-local-autopilot']")
-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-          .options({ rules: Object.fromEntries(A11Y_EXTRA_RULES.map((id) => [id, { enabled: true }])) })
-          .analyze();
+        const autopilotAxe = await runAxeAudit(page, "[data-testid='factory-local-autopilot']");
         expect(
           autopilotAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
           `Autopilot slideover axe violations (${theme})`,
@@ -643,10 +621,7 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.getByTestId("factory-views").getByRole("tab", { name: /^Board/ }).click();
         await expect(page.getByTestId("factory-board-mode")).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
-        const boardAxe = await new AxeBuilder({ page })
-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-          .options({ rules: Object.fromEntries(A11Y_EXTRA_RULES.map((id) => [id, { enabled: true }])) })
-          .analyze();
+        const boardAxe = await runAxeAudit(page);
         expect(
           boardAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
           `Board axe violations (${theme})`,
@@ -656,16 +631,25 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
         await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
-        const backlogAxe = await new AxeBuilder({ page })
-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-          .options({ rules: Object.fromEntries(A11Y_EXTRA_RULES.map((id) => [id, { enabled: true }])) })
-          .analyze();
+        const backlogAxe = await runAxeAudit(page);
         expect(
           backlogAxe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
           `Backlog axe violations (${theme})`,
         ).toEqual([]);
       });
     }
+  });
+
+  test("the axe audit reports an unnamed Factory Projects dialog", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 840 });
+    await page.goto("/factory-v3-1.html?theme=dark");
+    await page.getByTestId("factory-scope").click();
+    const projects = page.getByRole("dialog", { name: "Projects in Factory" });
+    await expect(projects).toBeVisible();
+    await projects.evaluate((dialog) => dialog.removeAttribute("aria-label"));
+
+    const audit = await runAxeAudit(page, "[data-testid='factory-scope-menu']");
+    expect(audit.violations.map((violation) => violation.id)).toContain("aria-dialog-name");
   });
 
   test("mutation kill-power: injected Factory layout, popover-bounds, and occlusion regressions fail their invariants", async ({ page }) => {

@@ -1,5 +1,5 @@
-import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
 import type { ThreadInfoCardScenario } from "./thread-info-card-fixture";
 
 /**
@@ -70,11 +70,7 @@ for (const theme of ["dark", "light"]) {
   test(`thread card passes axe with unread to-dos and every Git row: ${theme}`, async ({ page }) => {
     await page.goto(`/thread-info-card.html?theme=${theme}&scenario=longest`);
     await expect(page.getByTestId("card")).toBeVisible();
-    const results = await new AxeBuilder({ page })
-      .include("[data-testid=card]")
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
-      .analyze();
+    const results = await runAxeAudit(page, "[data-testid=card]");
     expect(results.violations.map((violation) => violation.id)).toEqual([]);
   });
 }
@@ -88,11 +84,7 @@ test("thread card keeps WCAG 2.5.3 Label in Name while folder and branch rows sh
     const button = card.locator(`button[data-fact=${fact}]`);
     await button.click();
     await expect(button).toContainText("Copied");
-    const results = await new AxeBuilder({ page })
-      .include("[data-testid=card]")
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
-      .analyze();
+    const results = await runAxeAudit(page, "[data-testid=card]");
     expect(
       results.violations.map((violation) => violation.id),
       `axe violations during ${fact} Copied state`,
@@ -106,6 +98,8 @@ test("thread card keeps WCAG 2.5.3 Label in Name while folder and branch rows sh
 // hover-bridge strip outside the card border unclipped.
 for (const viewportHeight of [460, 520]) {
   test(`hosted sidebar thread card stays inside short viewport (${viewportHeight}px) when Snooze expands`, async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
     await page.setViewportSize({ width: 900, height: viewportHeight });
     await page.goto("/thread-info-card.html?hosted=1&scenario=longest");
     const card = page.locator(".sidebar-thread-card");
@@ -156,11 +150,7 @@ for (const viewportHeight of [460, 520]) {
     expect(expanded.scrollHeight).toBeGreaterThan(expanded.scrollClientHeight);
     expect(expanded.scrollTabIndex).toBe("0");
 
-    const axeResults = await new AxeBuilder({ page })
-      .include(".sidebar-thread-card")
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
-      .analyze();
+    const axeResults = await runAxeAudit(page, ".sidebar-thread-card");
     expect(
       axeResults.violations.map((violation) => violation.id),
       `axe violations while overflowing at ${viewportHeight}px`,
@@ -189,6 +179,7 @@ for (const viewportHeight of [460, 520]) {
     await expect(card).toBeVisible();
     expect(scrolled.scrollTop).toBeGreaterThan(0);
     expect(scrolled.actionsBottom).toBeLessThanOrEqual(scrolled.cardBottom + 0.5);
+    expect(pageErrors, "no uncaught errors while hosting the thread card").toEqual([]);
   });
 }
 

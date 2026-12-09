@@ -88,11 +88,14 @@ export type ThreadInfoCardScenario = keyof typeof threadInfoCardScenarios;
 const params = new URLSearchParams(location.search);
 document.documentElement.dataset.theme = params.get("theme") ?? "dark";
 document.documentElement.dataset.platform = "darwin";
-// The card reads cost and peers through the desktop API; nothing here needs them.
+// Pricing is optional, and the hosted scenario exercises layout without it.
 (window as unknown as { pwragent: unknown }).pwragent = new Proxy({}, {
-  get: (_target, key) => typeof key === "string" && /^on[A-Z]/.test(key)
-    ? () => () => undefined
-    : async () => ({}),
+  get: (_target, key) => {
+    if (key === "readThreadFamilyPricing") return undefined;
+    return typeof key === "string" && /^on[A-Z]/.test(key)
+      ? () => () => undefined
+      : async () => ({});
+  },
 });
 
 const now = Date.UTC(2026, 11, 8, 12, 0, 0);
