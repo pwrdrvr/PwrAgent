@@ -4772,7 +4772,8 @@ function FactoryWorkspace(props: {
                       const exported = formatFactoryProjectMarkdownExport(
                         effectiveAutopilotSnapshot,
                         workflowLibrary
-                          ? { projectKey: effectiveAutopilotProject.key, library: workflowLibrary }
+                          ? { projectKey: effectiveAutopilotProject.key, library: workflowLibrary,
+                              localOnly: effectiveAutopilotProject.isGitRepository && !effectiveAutopilotProject.origin }
                           : undefined,
                       );
                       void copyText(exported).then(

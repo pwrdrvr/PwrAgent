@@ -203,6 +203,7 @@ export function formatFactoryProjectMarkdownExport(
   workflowContext?: {
     projectKey: string;
     library?: FactoryWorkflowLibrarySnapshot;
+    localOnly?: boolean;
   },
 ): string {
   const { policy } = snapshot;
@@ -230,11 +231,15 @@ export function formatFactoryProjectMarkdownExport(
   if (policy.intake.linearTeam) {
     lines.push("intake:", `  linear_team: ${JSON.stringify(policy.intake.linearTeam)}`);
   }
+  if (policy.verify.commands?.length) {
+    lines.push("verify:", "  commands:", ...policy.verify.commands.map((command) => `    - ${JSON.stringify(command)}`));
+  }
   if (workflowContext?.library) {
     const resolved = resolveEffectiveProjectWorkflow(
       workflowContext.projectKey,
       workflowContext.library,
       policy.workflow,
+      workflowContext.localOnly,
     );
     lines.push(
       "workflow:",
