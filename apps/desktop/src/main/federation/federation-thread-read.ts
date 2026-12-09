@@ -76,6 +76,9 @@ export function pickRemoteReadThreadRequest(
 ): Omit<FederationThreadReadRequest, PolicyKeys<"viewer_routing">> {
   const picked: Record<string, unknown> = {};
   for (const key of REMOTE_RPC_READ_THREAD_KEYS) {
+    if (!Object.hasOwn(request, key)) {
+      continue;
+    }
     const value = request[key];
     if (value !== undefined) {
       picked[key] = value;
@@ -90,6 +93,9 @@ export function pickRegistryReadThreadRequest(
 ): Pick<FederationThreadReadRequest, PolicyKeys<"forward">> {
   const picked: Record<string, unknown> = {};
   for (const key of REGISTRY_READ_THREAD_KEYS) {
+    if (!Object.hasOwn(request, key)) {
+      continue;
+    }
     const value = request[key];
     if (value !== undefined) {
       picked[key] = value;
@@ -102,7 +108,9 @@ export function pickRegistryReadThreadRequest(
 export function federationReadThreadDedupKey(
   request: FederationThreadReadRequest,
 ): string {
-  return JSON.stringify(REMOTE_RPC_READ_THREAD_KEYS.map((key) => request[key]));
+  return JSON.stringify(
+    REMOTE_RPC_READ_THREAD_KEYS.map((key) => (Object.hasOwn(request, key) ? request[key] : undefined)),
+  );
 }
 
 export type FederationThreadReadData = AppServerReadThreadResponse & {
@@ -152,12 +160,23 @@ export function projectFederationThreadRead(response: FederationThreadReadData):
   };
 }
 
+function isMessageReference(
+  value: AppServerThreadMessage | MessageReference,
+): value is MessageReference {
+  return Object.hasOwn(value, "entryIndex");
+}
+
 export function materializeFederationThreadRead(response: FederationThreadReadResponse): FederationThreadReadData {
   const { lastUserMessage, lastAssistantMessage, ...replay } = response.replay;
   const messages = response.replay.messages.map((message): AppServerThreadMessage => {
-    if (!("entryIndex" in message)) return message;
-    const entry = response.replay.entries[message.entryIndex];
-    if (!Number.isInteger(message.entryIndex) || !entry || entry.type !== "message"
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      throw new Error("Invalid federation transcript message reference.");
+    }
+    if (!isMessageReference(message)) return message;
+    const entry = Number.isInteger(message.entryIndex) && message.entryIndex >= 0
+      ? response.replay.entries[message.entryIndex]
+      : undefined;
+    if (!entry || entry.type !== "message"
       || !Array.isArray(message.fields)
       || !["id", "role", "text"].every((field) => message.fields.includes(field))
       || !message.fields.every((field) => typeof field === "string" && Object.hasOwn(entry, field)
@@ -168,7 +187,9 @@ export function materializeFederationThreadRead(response: FederationThreadReadRe
   });
   const text = (value: string | TextReference | undefined): string | undefined => {
     if (value === undefined || typeof value === "string") return value;
-    if (!Number.isInteger(value.messageIndex) || !messages[value.messageIndex]) {
+    if (!value || typeof value !== "object" || Array.isArray(value)
+      || !Number.isInteger(value.messageIndex) || value.messageIndex < 0
+      || !messages[value.messageIndex]) {
       throw new Error("Invalid federation transcript text reference.");
     }
     return messages[value.messageIndex].text;

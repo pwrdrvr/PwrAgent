@@ -537,12 +537,14 @@ export function sanitizeFederatedTranscriptImageUrlForRenderer(
         : undefined;
     case "malformed-protocol":
     case "file":
+    case "blob":
       return undefined;
     case "inline-data":
+      return DATA_IMAGE_EXTENSIONS.has(parsed.mimeType) ? url : undefined;
     case "remote-http":
-    case "blob":
-    case "other":
       return url;
+    case "other":
+      return isPwrSnapResourceUri(url) ? url : undefined;
     default:
       return assertNever(parsed, "sanitizeFederatedTranscriptImageUrlForRenderer");
   }
@@ -628,7 +630,7 @@ function sanitizeFederatedImagePart(
   const part = candidate as Record<string, unknown>;
   const result: Record<string, unknown> = {};
   for (const [key, policy] of IMAGE_PART_SANITIZE_ENTRIES) {
-    const rawValue = part[key];
+    const rawValue = Object.hasOwn(part, key) ? part[key] : undefined;
     switch (policy) {
       case "literal_image":
         if (rawValue !== "image") {
@@ -785,7 +787,10 @@ export function sanitizeFederatedNotificationImageContent(
   ) {
     return notification;
   }
-  const params = notification.params as Record<string, unknown>;
+  const params = notification.params as Record<string, unknown> | null | undefined;
+  if (!params || typeof params !== "object") {
+    return notification;
+  }
   const itemValue = params.item;
   if (!itemValue || typeof itemValue !== "object" || Array.isArray(itemValue)) {
     return notification;
@@ -1559,6 +1564,7 @@ export function decodeFederatedTranscriptImageResponse(
   if (
     bytes.byteLength === 0
     || bytes.byteLength > MAX_TRANSCRIPT_IMAGE_BYTES
+    || !isValidImageContentForMimeType(bytes, mimeType)
   ) {
     return undefined;
   }
