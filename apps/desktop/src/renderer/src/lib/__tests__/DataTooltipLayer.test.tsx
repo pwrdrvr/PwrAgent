@@ -242,7 +242,7 @@ describe("DataTooltipLayer", () => {
       expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     });
   });
-  it("opens a clipped-only tooltip only while its text is cut short", () => {
+  it("opens a clipped-only tooltip only while its text is cut short", async () => {
     let clipped = false;
     const scrollWidth = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get")
       .mockImplementation(function (this: HTMLElement) {
@@ -273,5 +273,14 @@ describe("DataTooltipLayer", () => {
     enter(row);
     expect(screen.getByRole("tooltip")).toHaveTextContent("feat/a-branch-name-longer-than-its-row");
     expect(scrollWidth).toHaveBeenCalled();
+
+    // Rewritten to a name that fits while it shows: it would only repeat the row.
+    clipped = false;
+    act(() => {
+      row.setAttribute("data-tooltip", "feat/short");
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    });
   });
 });

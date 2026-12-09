@@ -125,7 +125,11 @@ export function DataTooltipLayer() {
         const next = element.matches(DATA_TOOLTIP_SELECTOR)
           ? element.getAttribute("data-tooltip")
           : null;
-        if (!next) {
+        // A clipped-only tooltip whose text now fits would repeat the row.
+        if (
+          !next
+          || (element.hasAttribute("data-tooltip-if-clipped") && !isTooltipTextClipped(element))
+        ) {
           close();
         } else if (next !== content) {
           content = next;
