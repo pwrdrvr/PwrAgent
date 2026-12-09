@@ -15,7 +15,7 @@ export type HashReferenceDismissal = {
   start: number;
 };
 
-type HashReferenceAnchor = Pick<HashReferenceTrigger, "start">;
+export type HashReferenceAnchor = Pick<HashReferenceTrigger, "start">;
 
 export function dismissHashReference(
   trigger: HashReferenceAnchor,

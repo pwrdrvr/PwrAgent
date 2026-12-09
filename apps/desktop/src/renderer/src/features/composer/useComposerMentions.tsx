@@ -24,12 +24,6 @@ import {
 } from "../../lib/directory-references";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import {
-  dismissHashReference,
-  isHashReferenceDismissed,
-  reconcileHashReferenceDismissal,
-  type HashReferenceDismissal,
-} from "../../lib/hash-reference-dismissal";
-import {
   buildHashReferenceOptions,
   describeHashReferenceThread,
   findHashReferenceTrigger,
@@ -45,6 +39,7 @@ import {
   useHashReferencePreferences,
 } from "../../lib/hash-reference-preferences";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
+import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { buildSkillTooltip, findSkillTrigger } from "../../lib/skill-mentions";
 import {
   EMOJI_AUTOCOMPLETE_LIMIT,
@@ -264,12 +259,6 @@ export function useComposerMentions(params: {
     () => new Set(),
   );
   /**
-   * Escape on the `#` popover closes it for that `#` until the caret leaves
-   * the reference. `dismissedKey` names the query, which the next keystroke
-   * changes, so `#` keeps its own. See `HashReferenceDismissal`.
-   */
-  const [dismissedHashReference, setDismissedHashReference] = useState<HashReferenceDismissal>();
-  /**
    * The stale echo an in-flight programmatic insert is expected to produce.
    *
    * `ComposerTiptapInput` re-emits its still-pre-insert content through
@@ -307,13 +296,13 @@ export function useComposerMentions(params: {
   const rawHashTrigger = referenceTriggers
     ? referenceTriggers["#"]
     : findHashReferenceTrigger(draft, selectionStart);
+  const hashDismissal = useHashReferenceDismissal(rawHashTrigger);
   const hashTrigger =
     rawHashTrigger
     && !isHashReferenceQueryCold(coldHashAnchors, rawHashTrigger.query)
-    && !isHashReferenceDismissed(dismissedHashReference, rawHashTrigger)
+    && !hashDismissal.dismissed
       ? rawHashTrigger
       : undefined;
-  const rawHashStart = rawHashTrigger?.start;
   const hashTriggerLive = Boolean(hashTrigger);
 
   const skillQuery = skillTrigger?.query;
@@ -475,13 +464,14 @@ export function useComposerMentions(params: {
   const open =
     Boolean(kind) && !params.disabled && dismissKey !== dismissedKey;
   const dismissableHashStart = kind === "hash" ? hashTrigger?.start : undefined;
+  const dismissHashAt = hashDismissal.dismiss;
   const dismissPopover = useCallback((): void => {
     if (dismissableHashStart !== undefined) {
-      setDismissedHashReference(dismissHashReference({ start: dismissableHashStart }));
+      dismissHashAt(dismissableHashStart);
     } else {
       setDismissedKey(dismissKey);
     }
-  }, [dismissKey, dismissableHashStart]);
+  }, [dismissHashAt, dismissKey, dismissableHashStart]);
   const activeOption = kind === "hash"
     ? Math.min(activeHashIndex, Math.max(optionCount - 1, 0))
     : Math.min(activeIndex, Math.max(optionCount - 1, 0));
@@ -563,13 +553,6 @@ export function useComposerMentions(params: {
       retireHashReferenceQuery(current, rawHashQuery),
     );
   }, [hashOptions.length, hashTriggerLive, localSearchSettled, rawHashQuery, remoteSearchSettled]);
-
-  useEffect(() => {
-    setDismissedHashReference((current) => reconcileHashReferenceDismissal(
-      current,
-      rawHashStart === undefined ? undefined : { start: rawHashStart },
-    ));
-  }, [rawHashStart]);
 
   // Cold anchors belong to one composing session: a run that matched
   // nothing must not suppress `#` in the next message.
@@ -1148,7 +1131,7 @@ export function useComposerMentions(params: {
       setContent({ draft: "", skillTokens: [] });
       setActiveIndex(0);
       setDismissedKey(undefined);
-      setDismissedHashReference(undefined);
+      hashDismissal.clear();
     },
     draft,
     handleChange,

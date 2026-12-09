@@ -321,12 +321,6 @@ import {
   normalizeDirectoryReferencePath,
 } from "../../lib/directory-references";
 import {
-  dismissHashReference,
-  isHashReferenceDismissed,
-  reconcileHashReferenceDismissal,
-  type HashReferenceDismissal,
-} from "../../lib/hash-reference-dismissal";
-import {
   describeHashReferenceThread,
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
@@ -418,6 +412,7 @@ import { HighlightedAutocompleteLabel } from "./HighlightedAutocompleteLabel";
 import { EmojiAutocompleteList } from "./EmojiAutocompleteList";
 import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
 import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
+import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
@@ -6348,30 +6343,20 @@ function useComposerController(props: ComposerProps) {
   const [coldHashAnchors, setColdHashAnchors] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  // Escape on the `#` popover closes it for that `#` until the caret leaves
-  // the reference; the generic `dismissedAutocompleteKey` names the query,
-  // which the next keystroke changes. See `HashReferenceDismissal`.
-  const [dismissedHashReference, setDismissedHashReference] = useState<HashReferenceDismissal>();
   const rawHashReferenceTrigger = referenceTriggers
     ? referenceTriggers["#"]
     : findHashReferenceTrigger(draft, selectionStart);
+  const hashReferenceDismissal = useHashReferenceDismissal(
+    rawHashReferenceTrigger,
+    `${props.launchpad?.directoryKey}:${props.thread?.id}`,
+  );
   const rawHashReferenceQuery = rawHashReferenceTrigger?.query;
   const hashReferenceTrigger =
     rawHashReferenceTrigger
     && !isHashReferenceQueryCold(coldHashAnchors, rawHashReferenceTrigger.query)
-    && !isHashReferenceDismissed(dismissedHashReference, rawHashReferenceTrigger)
+    && !hashReferenceDismissal.dismissed
       ? rawHashReferenceTrigger
       : undefined;
-  const rawHashReferenceStart = rawHashReferenceTrigger?.start;
-  useEffect(() => {
-    setDismissedHashReference((current) => reconcileHashReferenceDismissal(
-      current,
-      rawHashReferenceStart === undefined ? undefined : { start: rawHashReferenceStart },
-    ));
-  }, [rawHashReferenceStart]);
-  useEffect(() => {
-    setDismissedHashReference(undefined);
-  }, [props.launchpad?.directoryKey, props.thread?.id]);
   const {
     available: federatedHashSearchAvailable,
     loading: federatedHashSearchLoading,
@@ -13396,12 +13381,13 @@ function useComposerController(props: ComposerProps) {
     const dismissableHashReferenceStart = autocompleteKind === "hash-references"
       ? hashReferenceTrigger?.start
       : undefined;
+    const dismissHashReferenceAt = hashReferenceDismissal.dismiss;
     const dismissAutocomplete = useCallback((restoreFocus = false): void => {
       if (!autocompleteKey) {
         return;
       }
       if (dismissableHashReferenceStart !== undefined) {
-        setDismissedHashReference(dismissHashReference({ start: dismissableHashReferenceStart }));
+        dismissHashReferenceAt(dismissableHashReferenceStart);
       } else {
         setDismissedAutocompleteKey(autocompleteKey);
       }
@@ -13416,6 +13402,7 @@ function useComposerController(props: ComposerProps) {
     }, [
       autocompleteKey,
       clearHashReferenceSelection,
+      dismissHashReferenceAt,
       dismissableHashReferenceStart,
       emojiAutocomplete.setActiveIndex,
     ]);
