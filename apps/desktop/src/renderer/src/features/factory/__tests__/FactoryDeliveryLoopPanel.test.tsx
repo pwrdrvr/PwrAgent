@@ -240,7 +240,7 @@ function buildContrivedSnapshot(overrides?: {
 }
 
 describe("FactoryDeliveryLoopPanel", () => {
-  it("renders un-enrolled empty state and enrolls strictly into dry run", () => {
+  it("enrolls into dry run while leaving the Linear scope to the profile or repository policy", () => {
     const onCommand = vi.fn();
     const snapshot = buildContrivedSnapshot({ enrolled: false, mode: "dry_run" });
 
@@ -258,7 +258,6 @@ describe("FactoryDeliveryLoopPanel", () => {
     expect(onCommand).toHaveBeenCalledWith({
       action: "enroll",
       projectKey: "directory:/example/aster",
-      linearTeamKey: "AST",
     });
   });
 
