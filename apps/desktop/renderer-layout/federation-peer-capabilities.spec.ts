@@ -187,3 +187,119 @@ test("Older and negotiation-only peers keep their behavior", async ({ page }) =>
   await expect(bare.getByText("Capabilities: no remote actions advertised")).toBeVisible();
   await expect(bare.getByRole("button", { name: /^Capabilities/ })).toHaveCount(0);
 });
+
+const RECEIVER_PERMISSIONS = {
+  // Reports every field this build knows.
+  "Juniper build runner": "Remote shells: allowed · Port forwarding: blocked · Incoming files: allowed"
+    + " · File pull: allowed · File pull outside thread directories: blocked",
+  // Older software omits port forwarding and both file-pull fields.
+  "Alder field laptop": "Remote shells: blocked · Port forwarding: unknown · Incoming files: allowed"
+    + " · File pull: unknown · File pull outside thread directories: unknown",
+} as const;
+
+for (const theme of ["light", "dark"] as const) {
+  test(`A peer's celestial icon is a labeled Select and its permissions name file pull in ${theme} theme`, async ({ page }) => {
+    await mount(page, theme);
+    const panel = page.locator(".federation-peers");
+    // The shared Select, never a browser-default control.
+    await expect(panel.locator("select")).toHaveCount(0);
+
+    for (const width of WIDTHS) {
+      await page.setViewportSize({ width, height: 1080 });
+      await settle(page);
+
+      for (const [label, line] of Object.entries(RECEIVER_PERMISSIONS)) {
+        const card = peerCard(page, label);
+        await expect(card.getByText(/^Remote shells:/), `${width}px ${theme} ${label}`).toHaveText(line);
+
+        const picker = card.getByRole("combobox", { name: `Celestial icon for ${label}` });
+        await expect(picker).toBeEnabled();
+        // A `has` locator resolves inside each candidate, so it starts from the page.
+        const field = card.locator(".settings-field")
+          .filter({ has: page.getByRole("combobox", { name: `Celestial icon for ${label}` }) });
+        const fieldLabel = field.locator(".settings-field__label").getByText("Celestial icon", { exact: true });
+        await expect(fieldLabel).toBeVisible();
+        // The visible label sits above or beside the control, inside the card.
+        const [cardRect, labelRect, pickerRect] = await Promise.all(
+          [card.boundingBox(), fieldLabel.boundingBox(), picker.boundingBox()]);
+        if (!cardRect || !labelRect || !pickerRect) throw new Error(`${label}: field is not rendered`);
+        expect(labelRect.y, `${width}px ${theme} ${label}: label below its control`).toBeLessThanOrEqual(pickerRect.y);
+        expect(pickerRect.x + pickerRect.width, `${width}px ${theme} ${label}: control leaves the card`)
+          .toBeLessThanOrEqual(cardRect.x + cardRect.width + 0.5);
+      }
+
+      // The chosen icon's full name fits its trigger.
+      const juniperPicker = page.getByRole("combobox", { name: "Celestial icon for Juniper build runner" });
+      await expect(juniperPicker).toHaveText("Ringed planet");
+      const value = juniperPicker.locator(".select-trigger__value");
+      expect(await value.evaluate(element => element.scrollWidth <= element.clientWidth),
+        `${width}px ${theme}: the icon name truncates`).toBe(true);
+
+      const geometry = await page.evaluate(() => window.tailscaleAuditFixture!.checkInvariants(".federation-peers"));
+      expect(geometry.violations, `${width}px ${theme}`).toEqual([]);
+
+      await juniperPicker.click();
+      const listbox = page.getByRole("listbox");
+      await expect(listbox.getByRole("option")).toHaveText(
+        ["Auto", "Sun", "Moon", "Ringed planet", "Steep-ring planet", "Black hole"]);
+      await expect(listbox.getByRole("option", { name: "Ringed planet" })).toHaveAttribute("aria-selected", "true");
+      const listRect = await listbox.boundingBox();
+      if (!listRect) throw new Error("Listbox is not rendered");
+      expect(listRect.x).toBeGreaterThanOrEqual(0);
+      expect(listRect.x + listRect.width, `${width}px ${theme}: list leaves the window`).toBeLessThanOrEqual(width);
+      if (width === AXE_WIDTH) {
+        expect((await runAxeAudit(page, ".federation-peers")).violations, `${width}px ${theme}`).toEqual([]);
+      }
+      await page.keyboard.press("Escape");
+      await expect(listbox).toHaveCount(0);
+      await expect(juniperPicker).toBeFocused();
+    }
+  });
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test(`Failed peer actions show their errors inside that peer's card in ${theme} theme`, async ({ page }) => {
+    await page.goto("/federation-tailscale.html");
+    await page.waitForFunction(() => Boolean(window.tailscaleAuditFixture));
+    const config: TailscaleFixtureConfig = { theme, scenario: "peer-capabilities", failPeerActions: true };
+    await page.evaluate(config => window.tailscaleAuditFixture!.mount(config), config);
+    await page.setViewportSize({ width: 1440, height: 1080 });
+    await settle(page);
+
+    const juniper = peerCard(page, "Juniper build runner");
+    await juniper.getByRole("combobox", { name: "Peer access for Juniper build runner" }).click();
+    await page.getByRole("option", { name: "Contained" }).click();
+    await juniper.getByRole("combobox", { name: "Celestial icon for Juniper build runner" }).click();
+    await page.getByRole("option", { name: "Moon" }).click();
+    const alder = peerCard(page, "Alder field laptop");
+    await alder.getByRole("button", { name: "Revoke", exact: true }).click();
+    await alder.getByRole("button", { name: "Confirm revoke" }).click();
+
+    const errors = {
+      access: juniper.getByText("The peer did not accept the access change.", { exact: false }),
+      icon: juniper.getByText("The icon change did not reach the federation.", { exact: false }),
+      revoke: alder.getByText("The revoke did not complete.", { exact: false }),
+    };
+    for (const error of Object.values(errors)) await expect(error).toBeVisible();
+    // Each failure shows once, in its own peer's card; nothing at the top of the page.
+    await expect(page.getByRole("alert")).toHaveCount(3);
+
+    for (const width of WIDTHS) {
+      await page.setViewportSize({ width, height: 1080 });
+      await settle(page);
+      for (const [name, error] of Object.entries(errors)) {
+        const card = name === "revoke" ? alder : juniper;
+        const [cardRect, errorRect] = await Promise.all([card.boundingBox(), error.boundingBox()]);
+        if (!cardRect || !errorRect) throw new Error(`${name}: error is not rendered`);
+        expect(errorRect.x, `${width}px ${theme} ${name}: error starts left of its card`).toBeGreaterThanOrEqual(cardRect.x - 0.5);
+        expect(errorRect.x + errorRect.width, `${width}px ${theme} ${name}: error leaves its card`)
+          .toBeLessThanOrEqual(cardRect.x + cardRect.width + 0.5);
+      }
+      const geometry = await page.evaluate(() => window.tailscaleAuditFixture!.checkInvariants(".federation-peers"));
+      expect(geometry.violations, `${width}px ${theme}`).toEqual([]);
+      if (EDGE_WIDTHS.includes(width as (typeof EDGE_WIDTHS)[number])) {
+        expect((await runAxeAudit(page, ".federation-peers")).violations, `${width}px ${theme}`).toEqual([]);
+      }
+    }
+  });
+}

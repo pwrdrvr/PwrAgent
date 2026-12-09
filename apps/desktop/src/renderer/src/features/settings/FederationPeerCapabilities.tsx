@@ -35,12 +35,14 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   pwrsnap_connection: "read PwrSnap availability",
   gateway_relay: "reach sibling instances",
   remote_pty: "remote terminal protocol",
-  service_forward_v1: "port forwarding",
-  service_forward_v2: "fast port forwarding",
+  // Protocol support only; the receiver-permissions line says whether the
+  // peer allows it.
+  service_forward_v1: "port forwarding protocol",
+  service_forward_v2: "fast port forwarding protocol",
   file_push: "file push protocol",
   thread_handoff: "transfer existing threads",
   thread_handoff_continuation_v1: "continue threads from a handoff summary",
-  file_pull: "File pull",
+  file_pull: "file pull protocol",
   event_subscriptions: "stream explicitly subscribed events",
   turn_input_blobs: "transfer turn attachments",
   resumable_blobs: "resume binary file transfers",

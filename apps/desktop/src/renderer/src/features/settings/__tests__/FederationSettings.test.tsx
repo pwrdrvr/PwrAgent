@@ -8,7 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { chooseSelectOption } from "../../../test/select";
+import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 import { useState } from "react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1159,7 +1159,10 @@ describe("FederationSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rename short name for DESKTOP-17ISFOI" }));
     fireEvent.change(screen.getByLabelText("Short name for DESKTOP-17ISFOI"), { target: { value: "M4 Mini" } });
     fireEvent.keyDown(screen.getByLabelText("Short name for DESKTOP-17ISFOI"), { key: "Enter" });
-    expect(await screen.findByText("Mac-Mini-M4 already uses that name.")).toBeInTheDocument();
+    const refusal = await screen.findByText("Mac-Mini-M4 already uses that name.");
+    // The refusal belongs to the peer being renamed, and shows only there.
+    expect(screen.getByText("DESKTOP-17ISFOI", { selector: "dt" }).closest("div")).toContainElement(refusal);
+    expect(screen.getAllByText("Mac-Mini-M4 already uses that name.")).toHaveLength(1);
     // Escape leaves the editor and hands focus back to Rename.
     fireEvent.keyDown(screen.getByLabelText("Short name for DESKTOP-17ISFOI"), { key: "Escape" });
     expect(screen.queryByLabelText("Short name for DESKTOP-17ISFOI")).not.toBeInTheDocument();
@@ -1170,7 +1173,7 @@ describe("FederationSettings", () => {
     expect(screen.getByRole("button", { name: "Rename short name for Mac-Mini-M4" })).toBeInTheDocument();
   });
 
-  it("drives the celestial icon pickers: override, reset to auto, pending lock, invalid guard", async () => {
+  it("drives the celestial icon pickers: override, reset to auto, pending lock", async () => {
     const health: FederationHealthStatus = {
       enabled: true,
       role: "gateway",
@@ -1212,10 +1215,22 @@ describe("FederationSettings", () => {
       />,
     );
 
-    const peerPicker = await screen.findByLabelText(
-      "Celestial icon for Studio Mac",
-    );
-    fireEvent.change(peerPicker, { target: { value: "black-hole" } });
+    const peerPicker = await screen.findByRole("combobox", {
+      name: "Celestial icon for Studio Mac",
+    });
+    // The field carries a visible label, not just the accessible name.
+    expect(
+      peerPicker.closest(".settings-field")?.querySelector(".settings-field__label"),
+    ).toHaveTextContent("Celestial icon");
+    expect(selectOptionLabels(peerPicker)).toEqual([
+      "Auto",
+      "Sun",
+      "Moon",
+      "Ringed planet",
+      "Steep-ring planet",
+      "Black hole",
+    ]);
+    chooseSelectOption(peerPicker, "Black hole");
     expect(setCelestialIcon).toHaveBeenCalledWith({
       instanceId: "client_one",
       icon: "black-hole",
@@ -1228,28 +1243,114 @@ describe("FederationSettings", () => {
     await waitFor(() => expect(peerPicker).not.toBeDisabled());
 
     // The Auto option is selectable and clears the override (null icon).
-    const localPicker = screen.getByLabelText("Instance icon");
-    expect(
-      within(localPicker).getByRole("option", { name: "Auto" }),
-    ).not.toBeDisabled();
-    fireEvent.change(localPicker, { target: { value: "" } });
+    const localPicker = screen.getByRole("combobox", { name: "Instance icon" });
+    chooseSelectOption(localPicker, "Auto");
     expect(setCelestialIcon).toHaveBeenLastCalledWith({
       instanceId: "gateway_one",
       icon: null,
     });
+    expect(localPicker).toBeDisabled();
     await act(async () => {
       resolveSet({ assignments: [] });
     });
     await waitFor(() => expect(localPicker).not.toBeDisabled());
+  });
 
-    // A non-empty value that is not a known icon id never reaches the API.
-    const callsBefore = setCelestialIcon.mock.calls.length;
-    Object.defineProperty(peerPicker, "value", {
-      configurable: true,
-      get: () => "comet",
+  it("disables the celestial icon pickers when the preload cannot set an icon", async () => {
+    const health: FederationHealthStatus = {
+      enabled: true,
+      role: "gateway",
+      status: "listening",
+      instanceId: "gateway_one",
+      peers: [
+        {
+          id: "client_one",
+          label: "Studio Mac",
+          role: "client",
+          status: "connected",
+          capabilities: ["thread_navigation"],
+        },
+      ],
+    };
+    render(
+      <FederationSettings
+        desktopApi={{ readFederationHealth: vi.fn(async () => ({ health })) }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={settingsSnapshot()}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+    const peerPicker = await screen.findByRole("combobox", {
+      name: "Celestial icon for Studio Mac",
     });
-    fireEvent.change(peerPicker);
-    expect(setCelestialIcon.mock.calls.length).toBe(callsBefore);
+    expect(peerPicker).toBeDisabled();
+    expect(peerPicker).toHaveTextContent("Auto");
+    expect(screen.getByRole("combobox", { name: "Instance icon" })).toBeDisabled();
+  });
+
+  it("reports each receiver permission a peer sends, and unknown for each it omits", async () => {
+    // Every combination of the two optional file-pull fields, once with the
+    // file_pull capability advertised and once without: support for the
+    // protocol never stands in for the peer's own permission.
+    const states = [true, false, undefined] as const;
+    const peers: FederationHealthStatus["peers"] = [];
+    for (const filePull of states) {
+      for (const filePullOutsideThreadDirectories of states) {
+        for (const advertised of [true, false]) {
+          peers.push({
+            id: `peer_${peers.length}`,
+            label: `Peer ${peers.length}`,
+            role: "client",
+            status: "connected",
+            capabilities: advertised
+              ? ["thread_navigation", "file_pull"]
+              : ["thread_navigation"],
+            receiverPermissions: {
+              remoteShells: peers.length % 2 === 0,
+              filePush: peers.length % 3 === 0,
+              ...(filePull === undefined ? {} : { filePull }),
+              ...(filePullOutsideThreadDirectories === undefined
+                ? {}
+                : { filePullOutsideThreadDirectories }),
+            },
+          });
+        }
+      }
+    }
+    const health: FederationHealthStatus = {
+      enabled: true,
+      role: "gateway",
+      status: "listening",
+      peers,
+    };
+    render(
+      <FederationSettings
+        desktopApi={{ readFederationHealth: vi.fn(async () => ({ health })) }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={settingsSnapshot()}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+    const word = (allowed: boolean | undefined) =>
+      allowed === undefined ? "unknown" : allowed ? "allowed" : "blocked";
+    const lines = await screen.findAllByText(/^Remote shells:/);
+    expect(lines).toHaveLength(peers.length);
+    for (const [index, peer] of peers.entries()) {
+      const permissions = peer.receiverPermissions!;
+      expect(lines[index]!.textContent, peer.label).toBe(
+        `Remote shells: ${word(permissions.remoteShells)}`
+          + ` · Port forwarding: ${word(permissions.portForwarding)}`
+          + ` · Incoming files: ${word(permissions.filePush)}`
+          + ` · File pull: ${word(permissions.filePull)}`
+          + ` · File pull outside thread directories: ${word(permissions.filePullOutsideThreadDirectories)}`,
+      );
+    }
   });
 
   it("refreshes stale connection health while settings remains open", async () => {
@@ -2581,8 +2682,8 @@ describe("FederationSettings per-peer pending state", () => {
       start: (label: string) => chooseSelectOption(actions.role.control(label), "Full"),
     },
     icon: {
-      control: (label: string) => screen.getByLabelText(`Celestial icon for ${label}`),
-      start: (label: string) => fireEvent.change(actions.icon.control(label), { target: { value: "moon" } }),
+      control: (label: string) => screen.getByRole("combobox", { name: `Celestial icon for ${label}` }),
+      start: (label: string) => chooseSelectOption(actions.icon.control(label), "Moon"),
     },
   };
 
@@ -2675,6 +2776,249 @@ describe("FederationSettings per-peer pending state", () => {
     expect(birchState()).toBe(before);
     if (confirmNext) expect(before).toBeDisabled();
     else expect(before).toBeEnabled();
+  });
+
+  // Alder's request fails and Birch's succeeds. Each step can only follow
+  // the earlier step for the same peer, so these six orders are every
+  // interleaving of the two.
+  type Step = "startA" | "failA" | "startB" | "settleB";
+  const INTERLEAVINGS: readonly (readonly Step[])[] = [
+    ["startA", "failA", "startB", "settleB"],
+    ["startA", "startB", "failA", "settleB"],
+    ["startA", "startB", "settleB", "failA"],
+    ["startB", "startA", "failA", "settleB"],
+    ["startB", "startA", "settleB", "failA"],
+    ["startB", "settleB", "startA", "failA"],
+  ];
+  const KINDS = ["role", "icon", "revoke"] as const;
+
+  it.each(KINDS.flatMap((kind) => INTERLEAVINGS.map((steps) => [kind, steps] as const)))(
+    "keeps a failed %s change's error on that peer alone (%j)", async (kind, steps) => {
+      type Request = { resolve: () => void; reject: (cause: Error) => void };
+      const requests = new Map<string, Request>();
+      const begin = (peerId: string) => new Promise<void>((resolve, reject) => {
+        requests.set(peerId, { resolve, reject });
+      });
+      renderSettings({
+        setFederationPeerRole: vi.fn(async ({ peerId }: { peerId: string }) => {
+          await begin(peerId);
+          return { peer: health.peers.find((peer) => peer.id === peerId)! };
+        }),
+        setCelestialIcon: vi.fn(async ({ instanceId }: { instanceId: string }) => {
+          await begin(instanceId);
+          return { assignments: [] };
+        }),
+        revokeFederationPeer: vi.fn(async ({ peerId }: { peerId: string }) => {
+          await begin(peerId);
+          return { revoked: true };
+        }),
+      } as unknown as DesktopApi);
+      await screen.findByText(PEERS[1].label, { selector: "dt" });
+      const [alder, birch] = PEERS;
+      const failure = `${alder.label} refused the ${kind} change`;
+
+      const start = async (peer: (typeof PEERS)[number]) => {
+        const card = within(peerCard(peer.label));
+        if (kind === "revoke") {
+          fireEvent.click(card.getByRole("button", { name: "Revoke" }));
+          fireEvent.click(await card.findByRole("button", { name: "Confirm revoke" }));
+        } else {
+          actions[kind].start(peer.label);
+        }
+        await waitFor(() => expect(requests.has(peer.id)).toBe(true));
+      };
+      let alderFailed = false;
+      for (const step of steps) {
+        if (step === "startA") await start(alder);
+        if (step === "startB") await start(birch);
+        if (step === "failA") {
+          await act(async () => requests.get(alder.id)!.reject(new Error(failure)));
+          alderFailed = true;
+        }
+        if (step === "settleB") await act(async () => requests.get(birch.id)!.resolve());
+        // The failure shows once, in Alder's card, from the moment it fails.
+        await waitFor(() => {
+          expect({ step, shown: screen.queryAllByText(failure).length })
+            .toEqual({ step, shown: alderFailed ? 1 : 0 });
+          expect({ step, inAlder: within(peerCard(alder.label)).queryByText(failure) !== null })
+            .toEqual({ step, inAlder: alderFailed });
+        });
+        expect(within(peerCard(birch.label)).queryByRole("alert")).toBeNull();
+      }
+    });
+});
+
+// Model: each (peer, action) is idle or in flight, and holds the failure of
+// its last settled request until that action starts again. Requests settle
+// in any order, and refreshes drop, restore and reorder peers between steps.
+// After every step, each listed peer's control is disabled exactly while its
+// own request is in flight, and each failure shows once, in its own card.
+describe("FederationSettings peer actions model", () => {
+  const PEERS = [
+    { id: "peer_alder", label: "Alder relay" },
+    { id: "peer_birch", label: "Birch relay" },
+  ] as const;
+  type PeerIndex = 0 | 1;
+  type Kind = "role" | "icon" | "revoke";
+  type Op =
+    | { op: "start"; peer: PeerIndex; kind: Kind }
+    | { op: "settle"; peer: PeerIndex; kind: Kind; ok: boolean }
+    | { op: "list"; order: readonly PeerIndex[] };
+  const KIND = fc.constantFrom<Kind>("role", "icon", "revoke");
+  const PEER = fc.constantFrom<PeerIndex>(0, 1);
+  const OP: fc.Arbitrary<Op> = fc.oneof(
+    fc.record({ op: fc.constant("start" as const), peer: PEER, kind: KIND }),
+    fc.record({ op: fc.constant("settle" as const), peer: PEER, kind: KIND, ok: fc.boolean() }),
+    fc.record({ op: fc.constant("list" as const), order: fc.constantFrom<readonly PeerIndex[]>([0, 1], [1, 0], [0], [1]) }),
+  );
+
+  function peerRow(id: string, label: string): FederationHealthStatus["peers"][number] {
+    return { id, label, role: "client", status: "connected", permissionRole: "contained",
+      capabilities: [], canRevoke: true };
+  }
+
+  async function replay(ops: readonly Op[]) {
+    let listed: readonly PeerIndex[] = [0, 1];
+    const health = (): FederationHealthStatus => ({ enabled: true, role: "gateway", status: "listening",
+      peers: listed.map((index) => peerRow(PEERS[index].id, PEERS[index].label)) });
+    type Request = { resolve: () => void; reject: (cause: Error) => void };
+    const requests = new Map<string, Request>();
+    const key = (kind: Kind, id: string) => `${kind}:${id}`;
+    const begin = (kind: Kind, id: string) => new Promise<void>((resolve, reject) => {
+      requests.set(key(kind, id), { resolve, reject });
+    });
+    const readFederationHealth = vi.fn(async () => ({ health: health() }));
+    render(<FederationSettings desktopApi={{
+      readFederationHealth,
+      setFederationPeerRole: vi.fn(async ({ peerId }: { peerId: string }) => {
+        await begin("role", peerId);
+        return {};
+      }),
+      setCelestialIcon: vi.fn(async ({ instanceId }: { instanceId: string }) => {
+        await begin("icon", instanceId);
+        return { assignments: [] };
+      }),
+      revokeFederationPeer: vi.fn(async ({ peerId }: { peerId: string }) => {
+        await begin("revoke", peerId);
+        return { revoked: true };
+      }),
+    } as unknown as DesktopApi} snapshot={settingsSnapshot()} saving={false} onSettingsChanged={vi.fn(async () => {})}
+      onClearSecret={vi.fn(async () => true)} onReplaceSecret={vi.fn(async () => true)}
+      onWriteConfig={vi.fn(async () => true)} />);
+
+    const inFlight = new Set<string>();
+    const failures = new Map<string, string>();
+    let failureCount = 0;
+    const card = (label: string) => screen.queryByText(label, { selector: "dt" })?.closest("div") ?? null;
+    const control = (kind: Kind, label: string) => {
+      const scope = within(card(label)!);
+      if (kind === "role") return scope.getByRole("combobox", { name: `Peer access for ${label}` });
+      if (kind === "icon") return scope.getByRole("combobox", { name: `Celestial icon for ${label}` });
+      return scope.getByRole("button", { name: /^(Revoke|Revoking\.\.\.|Confirm revoke)$/ });
+    };
+    const shown = async () => {
+      const expected = listed.map((index) => PEERS[index].label);
+      await waitFor(() => expect(screen.queryAllByText(/ relay$/, { selector: "dt" })
+        .map((term) => term.textContent)).toEqual(expected));
+    };
+    const check = async (step: string) => {
+      await waitFor(() => {
+        const actual: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        for (const index of listed) {
+          const { id, label } = PEERS[index];
+          for (const kind of ["role", "icon", "revoke"] as const) {
+            actual[`${label} ${kind} pending`] = (control(kind, label) as HTMLButtonElement).disabled;
+            expected[`${label} ${kind} pending`] = inFlight.has(key(kind, id));
+          }
+        }
+        for (const [failureKey, message] of failures) {
+          const id = failureKey.slice(failureKey.indexOf(":") + 1);
+          const index = PEERS.findIndex((peer) => peer.id === id) as PeerIndex;
+          const visible = listed.includes(index);
+          actual[message] = {
+            onPage: screen.queryAllByText(message).length,
+            inCard: visible && within(card(PEERS[index].label)!).queryByText(message) !== null,
+          };
+          expected[message] = { onPage: visible ? 1 : 0, inCard: visible };
+        }
+        expect({ step, ...actual }).toEqual({ step, ...expected });
+      });
+    };
+
+    await shown();
+    for (const [index, op] of ops.entries()) {
+      const step = `${index}: ${JSON.stringify(op)}`;
+      if (op.op === "list") {
+        listed = op.order;
+        await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+        fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+        await shown();
+      } else {
+        const { id, label } = PEERS[op.peer];
+        const requestKey = key(op.kind, id);
+        if (op.op === "start") {
+          // The control is disabled while in flight, and a hidden peer has none.
+          if (inFlight.has(requestKey) || !listed.includes(op.peer)) continue;
+          if (op.kind === "role") chooseSelectOption(control("role", label), "Full");
+          else if (op.kind === "icon") chooseSelectOption(control("icon", label), "Moon");
+          else {
+            const scope = within(card(label)!);
+            const button = control("revoke", label);
+            if (button.textContent === "Revoke") fireEvent.click(button);
+            fireEvent.click(await scope.findByRole("button", { name: "Confirm revoke" }));
+          }
+          await waitFor(() => expect(requests.has(requestKey)).toBe(true));
+          inFlight.add(requestKey);
+          failures.delete(requestKey);
+        } else {
+          if (!inFlight.has(requestKey)) continue;
+          const request = requests.get(requestKey)!;
+          requests.delete(requestKey);
+          if (op.ok) {
+            await act(async () => request.resolve());
+            failures.delete(requestKey);
+          } else {
+            const message = `${label} ${op.kind} failure ${++failureCount}`;
+            await act(async () => request.reject(new Error(message)));
+            failures.set(requestKey, message);
+          }
+          inFlight.delete(requestKey);
+        }
+      }
+      await check(step);
+    }
+  }
+
+  // Shrunk from a mutant whose settle cleared every peer's pending state, as
+  // the single-slot state before #5293 did: Birch's revoke lost its pending
+  // state the moment Alder's failed.
+  it("keeps Birch's revoke pending when Alder's revoke fails first", () => replay([
+    { op: "start", peer: 0, kind: "revoke" },
+    { op: "start", peer: 1, kind: "revoke" },
+    { op: "settle", peer: 0, kind: "revoke", ok: false },
+  ]));
+
+  // A peer that leaves and returns while its request is in flight keeps its
+  // pending state, and its failure, when the list brings it back.
+  it("keeps a hidden peer's pending state and failure across a refresh", () => replay([
+    { op: "start", peer: 1, kind: "role" },
+    { op: "list", order: [0] },
+    { op: "settle", peer: 1, kind: "role", ok: false },
+    { op: "list", order: [1, 0] },
+  ]));
+
+  // The generated search mounts the whole settings page per run, so CI runs
+  // three. Raise numRuns locally to search: 500 runs of up to 12 steps found
+  // nothing on #5302, and the single-slot mutant failed within 50.
+  it("agrees with the model across starts, settles and refreshes", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(OP, { minLength: 1, maxLength: 12, size: "max" }), async (ops) => {
+      try {
+        await replay(ops);
+      } finally {
+        cleanup();
+      }
+    }), { numRuns: 3 });
   });
 });
 

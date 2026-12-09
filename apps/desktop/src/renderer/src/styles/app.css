@@ -28069,17 +28069,11 @@ button.stack-display__thread,
   }
 }
 
-/* Celestial identity icon picker: 16px preview + select, in both the
-   Configuration card (local instance) and each peer row. */
+/* Celestial icon Select, in the Configuration card and each peer row. Five
+   short names need no more than this, however wide the column. */
 .federation-celestial-picker {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-secondary);
-}
-
-.federation-celestial-picker svg {
-  flex: 0 0 auto;
+  width: 200px;
+  max-width: 100%;
 }
 
 /* Short name row: value, who chose it, and the rename controls, in both

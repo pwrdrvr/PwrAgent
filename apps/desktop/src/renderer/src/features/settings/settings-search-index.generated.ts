@@ -279,6 +279,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"field","label":"Gateway endpoint","section":"federation","sectionSlug":"enrollment","sectionTitle":"Gateway Enrollment"},
   {"kind":"field","label":"Invite imported","section":"federation","sectionSlug":"enrollment","sectionTitle":"Gateway Enrollment","description":"When the current pairing was created."},
   {"kind":"section","label":"Federation Instances","section":"federation","sectionSlug":"instances"},
+  {"kind":"field","label":"Celestial icon","section":"federation","sectionSlug":"instances","sectionTitle":"Federation Instances","description":"This peer's mark on the Star Map and thread viewers."},
   {"kind":"field","label":"Peer access","section":"federation","sectionSlug":"instances","sectionTitle":"Federation Instances","description":"Contained peers can reply to their users. Requests to operate other instances are blocked."},
   {"kind":"section","label":"Pairing","section":"federation","sectionSlug":"pairing","description":"Connect this computer and another one with a short code."},
   {"kind":"field","label":"Connect to another computer","section":"federation","sectionSlug":"pairing","sectionTitle":"Pairing","description":"Type the code shown on the other computer."},
