@@ -1,7 +1,11 @@
 import { availableParallelism } from "node:os";
 import { defineConfig } from "@playwright/test";
 
-const workers = process.env.CI ? 4 : Math.max(1, Math.min(4, availableParallelism()));
+// Leave one core for Vite preview and Playwright coordination on 4-vCPU CI
+// runners; cap local runs at 4 workers to match the default local CPU budget.
+const workers = process.env.CI
+  ? Math.max(1, availableParallelism() - 1)
+  : Math.max(1, Math.min(4, availableParallelism()));
 
 export default defineConfig({
   testDir: ".",
