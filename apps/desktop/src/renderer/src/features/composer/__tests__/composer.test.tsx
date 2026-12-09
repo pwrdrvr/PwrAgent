@@ -6669,6 +6669,117 @@ describe("Composer", () => {
     expect(await findOption()).toBeInTheDocument();
   });
 
+  it("keeps an Escaped `#` popover closed while typing on, until the caret leaves", async () => {
+    // Escape names the `#`, not its query: typing ` p` after it must not
+    // bring the popover back, but leaving the reference and returning does.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" }) as HTMLTextAreaElement;
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory" } });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(listbox()).not.toBeInTheDocument();
+
+    act(() => textbox.setSelectionRange(2, 2));
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    act(() => textbox.setSelectionRange(14, 14));
+    const reopened = await screen.findByRole("listbox", {
+      name: "Threads and pull requests",
+    });
+    expect(
+      within(reopened).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not retire a `#` query as cold just because Escape hid its rows", async () => {
+    // Escape hides the popover, so the picker has no rows. That is not the
+    // query matching nothing: coming back to the reference must list the
+    // thread again rather than finding the `#` gone cold.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" }) as HTMLTextAreaElement;
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory pilot" } });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    act(() => textbox.setSelectionRange(2, 2));
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    act(() => textbox.setSelectionRange(18, 18));
+    expect(
+      within(
+        await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+      ).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
+    ).toBeInTheDocument();
+  });
+
   it("keeps a long multi-word `#` query armed while it still matches", async () => {
     // The threshold must not punish a legitimate long title — the query
     // spans spaces precisely because thread titles do.

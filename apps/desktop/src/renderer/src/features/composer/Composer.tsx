@@ -321,6 +321,12 @@ import {
   normalizeDirectoryReferencePath,
 } from "../../lib/directory-references";
 import {
+  dismissHashReference,
+  isHashReferenceDismissed,
+  reconcileHashReferenceDismissal,
+  type HashReferenceDismissal,
+} from "../../lib/hash-reference-dismissal";
+import {
   describeHashReferenceThread,
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
@@ -6342,6 +6348,10 @@ function useComposerController(props: ComposerProps) {
   const [coldHashAnchors, setColdHashAnchors] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  // Escape on the `#` popover closes it for that `#` until the caret leaves
+  // the reference; the generic `dismissedAutocompleteKey` names the query,
+  // which the next keystroke changes. See `HashReferenceDismissal`.
+  const [dismissedHashReference, setDismissedHashReference] = useState<HashReferenceDismissal>();
   const rawHashReferenceTrigger = referenceTriggers
     ? referenceTriggers["#"]
     : findHashReferenceTrigger(draft, selectionStart);
@@ -6349,8 +6359,19 @@ function useComposerController(props: ComposerProps) {
   const hashReferenceTrigger =
     rawHashReferenceTrigger
     && !isHashReferenceQueryCold(coldHashAnchors, rawHashReferenceTrigger.query)
+    && !isHashReferenceDismissed(dismissedHashReference, rawHashReferenceTrigger)
       ? rawHashReferenceTrigger
       : undefined;
+  const rawHashReferenceStart = rawHashReferenceTrigger?.start;
+  useEffect(() => {
+    setDismissedHashReference((current) => reconcileHashReferenceDismissal(
+      current,
+      rawHashReferenceStart === undefined ? undefined : { start: rawHashReferenceStart },
+    ));
+  }, [rawHashReferenceStart]);
+  useEffect(() => {
+    setDismissedHashReference(undefined);
+  }, [props.launchpad?.directoryKey, props.thread?.id]);
   const {
     available: federatedHashSearchAvailable,
     loading: federatedHashSearchLoading,
@@ -7198,7 +7219,9 @@ function useComposerController(props: ComposerProps) {
     directoryQuery: directoryRefTrigger?.query,
     directoryKey: props.launchpad?.directoryKey,
     threadId: props.thread?.id,
-    rawHashReferenceQuery,
+    // Only a live `#` can go cold. A dismissed one has no rows because
+    // Escape hid them, not because its query matched nothing.
+    rawHashReferenceQuery: hashReferenceTrigger && rawHashReferenceQuery,
     federatedHashSearchSettled,
     localHashSearchSettled,
     hashOptionCount: filteredHashReferenceOptions.length,
@@ -13370,11 +13393,18 @@ function useComposerController(props: ComposerProps) {
       return true;
     };
 
+    const dismissableHashReferenceStart = autocompleteKind === "hash-references"
+      ? hashReferenceTrigger?.start
+      : undefined;
     const dismissAutocomplete = useCallback((restoreFocus = false): void => {
       if (!autocompleteKey) {
         return;
       }
-      setDismissedAutocompleteKey(autocompleteKey);
+      if (dismissableHashReferenceStart !== undefined) {
+        setDismissedHashReference(dismissHashReference({ start: dismissableHashReferenceStart }));
+      } else {
+        setDismissedAutocompleteKey(autocompleteKey);
+      }
       setActiveSkillIndex(0);
       setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
@@ -13383,7 +13413,12 @@ function useComposerController(props: ComposerProps) {
       if (restoreFocus) {
         requestAnimationFrame(() => inputRef.current?.focus());
       }
-    }, [autocompleteKey, clearHashReferenceSelection, emojiAutocomplete.setActiveIndex]);
+    }, [
+      autocompleteKey,
+      clearHashReferenceSelection,
+      dismissableHashReferenceStart,
+      emojiAutocomplete.setActiveIndex,
+    ]);
 
     const handleAutocompleteKeyDown = (
       event: ReactKeyboardEvent<HTMLElement>,

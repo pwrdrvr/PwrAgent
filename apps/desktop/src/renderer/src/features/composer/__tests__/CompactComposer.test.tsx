@@ -1643,6 +1643,49 @@ describe("CompactComposer Linear pastes", () => {
     expect(onAttachmentError).not.toHaveBeenCalledWith(expect.any(String));
   });
 
+  it("keeps an Escaped `#` popover closed while typing on, until the caret leaves", async () => {
+    // Escape names the `#`, not its query. Typing on keeps it closed, and
+    // the hidden rows must not retire the `#` as cold: leaving the reference
+    // and returning lists the thread again.
+    renderComposer({
+      mentionSources: {
+        threads: [{
+          id: "factory-pilot",
+          source: "codex" as const,
+          title: "Factory pilot live walkthrough",
+          titleSource: "explicit" as const,
+          updatedAt: 100,
+          linkedDirectories: [],
+        }],
+      },
+    });
+
+    const input = screen.getByRole("textbox", { name: "Message Thread t1" }) as HTMLTextAreaElement;
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.change(input, { target: { value: "Fix #Factory" } });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => expect(listbox()).toBeNull());
+
+    fireEvent.change(input, { target: { value: "Fix #Factory pilot" } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(listbox()).toBeNull();
+
+    act(() => input.setSelectionRange(2, 2));
+    await waitFor(() => expect(listbox()).toBeNull());
+    act(() => input.setSelectionRange(18, 18));
+    expect(
+      within(
+        await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+      ).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
+    ).toBeTruthy();
+  });
+
   it("preserves highlighted # option across async reorder and toggles sticky PRs/MRs vs Threads order", () => {
     const pr12345 = {
       provider: "github.com" as const,

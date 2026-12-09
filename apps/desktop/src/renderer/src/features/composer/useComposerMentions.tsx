@@ -1,5 +1,6 @@
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -22,6 +23,12 @@ import {
   findDirectoryReferenceTrigger,
 } from "../../lib/directory-references";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
+import {
+  dismissHashReference,
+  isHashReferenceDismissed,
+  reconcileHashReferenceDismissal,
+  type HashReferenceDismissal,
+} from "../../lib/hash-reference-dismissal";
 import {
   buildHashReferenceOptions,
   describeHashReferenceThread,
@@ -257,6 +264,12 @@ export function useComposerMentions(params: {
     () => new Set(),
   );
   /**
+   * Escape on the `#` popover closes it for that `#` until the caret leaves
+   * the reference. `dismissedKey` names the query, which the next keystroke
+   * changes, so `#` keeps its own. See `HashReferenceDismissal`.
+   */
+  const [dismissedHashReference, setDismissedHashReference] = useState<HashReferenceDismissal>();
+  /**
    * The stale echo an in-flight programmatic insert is expected to produce.
    *
    * `ComposerTiptapInput` re-emits its still-pre-insert content through
@@ -297,8 +310,11 @@ export function useComposerMentions(params: {
   const hashTrigger =
     rawHashTrigger
     && !isHashReferenceQueryCold(coldHashAnchors, rawHashTrigger.query)
+    && !isHashReferenceDismissed(dismissedHashReference, rawHashTrigger)
       ? rawHashTrigger
       : undefined;
+  const rawHashStart = rawHashTrigger?.start;
+  const hashTriggerLive = Boolean(hashTrigger);
 
   const skillQuery = skillTrigger?.query;
   const slashQuery = slashTrigger?.query;
@@ -458,6 +474,14 @@ export function useComposerMentions(params: {
     : undefined;
   const open =
     Boolean(kind) && !params.disabled && dismissKey !== dismissedKey;
+  const dismissableHashStart = kind === "hash" ? hashTrigger?.start : undefined;
+  const dismissPopover = useCallback((): void => {
+    if (dismissableHashStart !== undefined) {
+      setDismissedHashReference(dismissHashReference({ start: dismissableHashStart }));
+    } else {
+      setDismissedKey(dismissKey);
+    }
+  }, [dismissKey, dismissableHashStart]);
   const activeOption = kind === "hash"
     ? Math.min(activeHashIndex, Math.max(optionCount - 1, 0))
     : Math.min(activeIndex, Math.max(optionCount - 1, 0));
@@ -525,6 +549,9 @@ export function useComposerMentions(params: {
   useEffect(() => {
     if (
       rawHashQuery === undefined
+      // Only a live `#` can go cold. A dismissed one has no rows because
+      // Escape hid them, not because its query matched nothing.
+      || !hashTriggerLive
       || rawHashQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
       || !remoteSearchSettled
       || !localSearchSettled
@@ -535,7 +562,14 @@ export function useComposerMentions(params: {
     setColdHashAnchors((current) =>
       retireHashReferenceQuery(current, rawHashQuery),
     );
-  }, [hashOptions.length, localSearchSettled, rawHashQuery, remoteSearchSettled]);
+  }, [hashOptions.length, hashTriggerLive, localSearchSettled, rawHashQuery, remoteSearchSettled]);
+
+  useEffect(() => {
+    setDismissedHashReference((current) => reconcileHashReferenceDismissal(
+      current,
+      rawHashStart === undefined ? undefined : { start: rawHashStart },
+    ));
+  }, [rawHashStart]);
 
   // Cold anchors belong to one composing session: a run that matched
   // nothing must not suppress `#` in the next message.
@@ -571,11 +605,11 @@ export function useComposerMentions(params: {
       // Already handled by the editor path, which prevents the default.
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
-      setDismissedKey(dismissKey);
+      dismissPopover();
     };
     window.addEventListener("keydown", dismissOnEscape);
     return () => window.removeEventListener("keydown", dismissOnEscape);
-  }, [dismissKey, open]);
+  }, [dismissPopover, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -774,7 +808,7 @@ export function useComposerMentions(params: {
       event.preventDefault();
       // Closing the picker must not clear the star map's card selection.
       event.stopPropagation();
-      setDismissedKey(dismissKey);
+      dismissPopover();
       return true;
     }
     if (optionCount === 0) return false;
@@ -1070,7 +1104,7 @@ export function useComposerMentions(params: {
           numericOrder={hashNumericOrder}
           onChangeNumericOrder={setHashNumericOrder}
           onDismiss={() => {
-            setDismissedKey(dismissKey);
+            dismissPopover();
             inputRef.current?.focus();
           }}
         />
@@ -1114,6 +1148,7 @@ export function useComposerMentions(params: {
       setContent({ draft: "", skillTokens: [] });
       setActiveIndex(0);
       setDismissedKey(undefined);
+      setDismissedHashReference(undefined);
     },
     draft,
     handleChange,
