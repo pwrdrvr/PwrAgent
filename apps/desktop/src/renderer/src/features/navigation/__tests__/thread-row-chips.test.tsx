@@ -17,6 +17,7 @@ import {
   endNativeDragInteraction,
 } from "../../../lib/native-drag-interaction";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
+import { checkLabelContentNameMatch } from "../../../test/ui-interaction-invariants";
 
 // Regression coverage for the unified chip-flow refactor (#188 / plan
 // 2026-05-05-001). The historical bug pattern was:
@@ -295,6 +296,35 @@ describe("ThreadRow chip flow", () => {
     expect(
       container.querySelector(".thread-row__heading")?.querySelector("button, [role='button']"),
     ).toBeNull();
+  });
+
+  it("hands a pointed-at binding chip to the row's card, not a tooltip of its own", () => {
+    const { container } = renderRow();
+    const chip = container.querySelector<HTMLElement>(".thread-row__chip--binding")!;
+    // The card marks the matching binding row (`messaging:<bindingId>`).
+    expect(chip).toHaveAttribute("data-card-fact", `messaging:${telegramBinding.bindingId}`);
+    fireEvent.mouseEnter(chip);
+    fireEvent.mouseOver(chip);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  // WCAG 2.5.3: a voice control user says the chip's visible label, elided or
+  // not, so its name starts with it. It used to start "Open binding actions for
+  // Telegram, …", which matched nothing on screen.
+  it.each([
+    ["with Unbind", true, "Wood chuck joke"],
+    ["without Unbind", false, "Git worktree sharing — research and every follow-up"],
+  ])("names the binding chip by its visible label (%s)", (_case, canUnbind, topic) => {
+    const { container } = renderRow({
+      thread: {
+        ...baseThread,
+        messagingBindings: [{ ...telegramBinding, conversationTitle: topic }],
+      },
+      ...(canUnbind ? {} : { onUnbindMessagingBinding: undefined }),
+    });
+    const chip = container.querySelector<HTMLElement>(".thread-row__chip--binding")!;
+    expect(chip.getAttribute("aria-label")).toContain("SuperGroup: PwrDrvr");
+    expect(checkLabelContentNameMatch(chip.parentElement!)).toEqual([]);
   });
 
   it("uses span[role=button] for the binding chip (not nested <button>)", () => {

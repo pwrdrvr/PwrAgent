@@ -9,9 +9,15 @@ import type { ThreadLinkRow } from "../../lib/thread-link-rows";
 import type { OpenItemSummary } from "../thread-todos/open-item-summary";
 import {
   buildPullRequestStatusKey,
+  type MessagingThreadBindingSummary,
   type NavigationThreadSummary,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
+import {
+  formatBindingCardFact,
+  formatBindingDetails,
+  type BindingCardFact,
+} from "../../lib/messaging-binding-display";
 import { getThreadNamedBranch, getThreadPrimaryDirectory } from "../../lib/subthread-launchpads";
 import { resolvePrOverflow } from "../pr-status/pr-rollup";
 export { readThreadInfoRow } from "../../lib/thread-link-rows";
@@ -163,6 +169,8 @@ export type ThreadInfoRowFacts = {
   /** What the row's to-dos chip counts: waits on the operator, then open cards. */
   todos?: OpenItemSummary;
   pr?: { pr: PrSummary; more: number };
+  /** Each messaging conversation the thread is bound to, as its row chips list them. */
+  messaging?: readonly ThreadInfoMessagingFact[];
   model?: string;
   context?: ThreadInfoContext;
   settled?: boolean;
@@ -178,8 +186,16 @@ export type ThreadInfoFact =
   | "dirty"
   | "todos"
   | "pr"
+  | `messaging:${string}`
   | "model"
   | "context";
+
+export type ThreadInfoMessagingFact = BindingCardFact & {
+  bindingId: string;
+  platform: MessagingThreadBindingSummary["platform"];
+  /** Platform, type and each named level, one per line: the row's tooltip. */
+  details: string;
+};
 
 export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWindow"]> & {
   /** Compaction threshold as a percent of the effective window, when an auto-compaction rule applies. */
@@ -251,6 +267,16 @@ export function threadInfoRowFacts(
         }
       : {}),
     ...(lead ? { pr: { pr: lead, more: prs.length - 1 } } : {}),
+    ...(thread.messagingBindings?.length
+      ? {
+          messaging: thread.messagingBindings.map((binding) => ({
+            bindingId: binding.bindingId,
+            platform: binding.platform,
+            details: formatBindingDetails(binding),
+            ...formatBindingCardFact(binding),
+          })),
+        }
+      : {}),
     ...(model ? { model } : {}),
     ...(options.context && options.context.modelContextWindow > 0 ? { context: options.context } : {}),
   };

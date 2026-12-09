@@ -11421,6 +11421,14 @@ button.stack-display__thread,
   color: var(--text-muted);
 }
 
+/* A messaging platform with no mark: its first letters, as the row chip draws it. */
+.thread-info-card__platform {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
 .thread-info-card__fact--target {
   cursor: pointer;
 }
@@ -11435,6 +11443,16 @@ button.stack-display__thread,
 .thread-info-card__fact--pointed {
   background: var(--accent-soft);
   box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* Muted text on the accent-soft wash of a marked or hovered row read 4.36:1
+   in the light theme, under WCAG AA's 4.5:1: lift it a step. The unread
+   count keeps its accent. */
+.thread-info-card__fact--pointed .thread-info-card__aside,
+.thread-info-card__fact--pointed > .thread-info-card__fact-meta:not(.thread-info-card__fact-meta--unread),
+.thread-info-card__fact--target:hover .thread-info-card__aside,
+.thread-info-card__fact--target:hover > .thread-info-card__fact-meta:not(.thread-info-card__fact-meta--unread) {
+  color: var(--text-secondary);
 }
 
 @media (prefers-reduced-motion: no-preference) {

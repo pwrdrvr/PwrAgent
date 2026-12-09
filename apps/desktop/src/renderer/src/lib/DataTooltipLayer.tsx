@@ -24,6 +24,19 @@ function tooltipTargetAt(node: EventTarget | null): HTMLElement | null {
     : null;
 }
 
+/**
+ * `data-tooltip-if-clipped` opens the tooltip only while text it names is cut
+ * short: the target itself, or its `data-tooltip-clip` descendants, by an
+ * ellipsis or a line clamp. A tooltip that repeats the visible text is noise.
+ */
+export function isTooltipTextClipped(element: HTMLElement): boolean {
+  const measured = element.hasAttribute("data-tooltip-clip")
+    ? [element]
+    : Array.from(element.querySelectorAll<HTMLElement>("[data-tooltip-clip]"));
+  return measured.some((node) =>
+    node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight);
+}
+
 function isFocusVisible(element: Element): boolean {
   try {
     return element.matches(":focus-visible");
@@ -83,10 +96,15 @@ export function DataTooltipLayer() {
   }, [release, visible]);
 
   useEffect(() => {
-    const open = (element: HTMLElement, via: Anchor["via"]): void => {
+    // Says whether it opened: a target with no text, or a clipped-only one
+    // whose text fits, opens nothing and leaves the current tooltip alone.
+    const open = (element: HTMLElement, via: Anchor["via"]): boolean => {
       let content = element.getAttribute("data-tooltip");
       if (!content) {
-        return;
+        return false;
+      }
+      if (element.hasAttribute("data-tooltip-if-clipped") && !isTooltipTextClipped(element)) {
+        return false;
       }
       release();
       // A command chip is editable text wrapped in a ProseMirror decoration.
@@ -109,7 +127,11 @@ export function DataTooltipLayer() {
         const next = element.matches(DATA_TOOLTIP_SELECTOR)
           ? element.getAttribute("data-tooltip")
           : null;
-        if (!next) {
+        // A clipped-only tooltip whose text now fits would repeat the row.
+        if (
+          !next
+          || (element.hasAttribute("data-tooltip-if-clipped") && !isTooltipTextClipped(element))
+        ) {
           close();
         } else if (next !== content) {
           content = next;
@@ -122,6 +144,7 @@ export function DataTooltipLayer() {
       });
       contentObserverRef.current = observer;
       show(element, content);
+      return true;
     };
 
     // Leaving a hovered control falls back to the one holding keyboard focus,
@@ -131,8 +154,8 @@ export function DataTooltipLayer() {
     const closeOrRestoreFocus = (): void => {
       const focused = document.activeElement;
       const focusTarget = tooltipTargetAt(focused);
-      if (focused && focusTarget && isFocusVisible(focused)) {
-        open(focusTarget, "focus");
+      // A focused target that opens nothing must not leave the left one up.
+      if (focused && focusTarget && isFocusVisible(focused) && open(focusTarget, "focus")) {
         return;
       }
       close();

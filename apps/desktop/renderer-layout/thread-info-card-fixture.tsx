@@ -6,7 +6,15 @@ import {
   type SidebarThreadCardHandle,
 } from "../src/renderer/src/features/navigation/SidebarThreadCard";
 import { ThreadInfoCard, type ThreadInfo } from "../src/renderer/src/features/thread-detail/ThreadInfoCard";
-import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import type {
+  MessagingThreadBindingSummary,
+  NavigationThreadSummary,
+  PrSummary,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  formatBindingCardFact,
+  formatBindingDetails,
+} from "../src/renderer/src/lib/messaging-binding-display";
 import type { ThreadInfoFact, ThreadInfoRowFacts } from "../src/renderer/src/features/thread-detail/thread-info";
 import type { ResolvedThreadLink } from "../src/renderer/src/lib/thread-links";
 
@@ -26,6 +34,16 @@ const common: ThreadInfoRowFacts = {
   model: "gemini-4-neon · high",
   context: { totalTokens: 399_000, modelContextWindow: 512_000 },
 };
+
+/** A binding as `threadInfoRowFacts` lists it on the card. */
+function messagingFact(binding: MessagingThreadBindingSummary): NonNullable<ThreadInfoRowFacts["messaging"]>[number] {
+  return {
+    bindingId: binding.bindingId,
+    platform: binding.platform,
+    details: formatBindingDetails(binding),
+    ...formatBindingCardFact(binding),
+  };
+}
 
 const branchAhead = { name: "main", ahead: 2, behind: 1, diff: { additions: 1_204, deletions: 37 } };
 
@@ -81,6 +99,31 @@ export const threadInfoCardScenarios = {
       unread: 3,
     },
   },
+  // Each binding kind the card names, with a container (muted) before the
+  // conversation, beside the other pointable rows.
+  messaging: {
+    ...common,
+    base: branchAhead,
+    todos: { count: 2, noun: "to-do", lead: "Verify the nightly build on arm64", unread: 1 },
+    messaging: [
+      messagingFact({
+        bindingId: "tg",
+        platform: "telegram",
+        conversationKind: "topic",
+        conversationTitle: "Git worktree sharing — research",
+        parentTitle: "PwrAgent M5 Group",
+      }),
+      messagingFact({ bindingId: "sl", platform: "slack", conversationKind: "channel", conversationTitle: "release-train" }),
+      messagingFact({
+        bindingId: "dc",
+        platform: "discord",
+        conversationKind: "channel",
+        conversationTitle: "Nightly build regressions after the Zig 0.15 bump",
+        parentTitle: "builds",
+        ancestorTitle: "PwrDrvr",
+      }),
+    ],
+  },
 } satisfies Record<string, ThreadInfoRowFacts>;
 
 export type ThreadInfoCardScenario = keyof typeof threadInfoCardScenarios;
@@ -117,6 +160,9 @@ const info: ThreadInfo = {
 const scenario = (params.get("scenario") ?? "committed") as ThreadInfoCardScenario;
 // `?pointed=base`: the row a pointed-at sidebar chip answers for.
 const pointed = (params.get("pointed") ?? undefined) as ThreadInfoFact | undefined;
+// `?pointedEach=folder,branch`: one card per listed row, each with that row
+// marked, so a spec audits every marked state in one page load.
+const pointedEach = (params.get("pointedEach")?.split(",") ?? []) as ThreadInfoFact[];
 // `?hosted=1`: mount the real `SidebarThreadCardHost` beside a sidebar with a
 // macOS stoplight gutter and full settle/snooze actions to exercise viewport
 // placement, clamping, scrolling, and the hover bridge.
@@ -213,30 +259,40 @@ function HostedSidebarThreadCardFixture() {
   );
 }
 
+function FixtureCard(props: { testId: string; pointedFact?: ThreadInfoFact }) {
+  return (
+    <div
+      className="pr-status-card thread-info-card sidebar-thread-card"
+      data-testid={props.testId}
+      style={{ position: "static", pointerEvents: "auto" }}
+    >
+      <ThreadInfoCard
+        link={link}
+        label="Managing Multi-Threaded Factory Workflows"
+        info={info}
+        now={now}
+        row={threadInfoCardScenarios[scenario]}
+        onCopyBranch={() => undefined}
+        onCopyFolder={() => undefined}
+        onOpenPullRequest={() => undefined}
+        onShowTodos={() => undefined}
+        pointedFact={props.pointedFact}
+        pointedPulse="odd"
+      />
+    </div>
+  );
+}
+
 createRoot(document.getElementById("root")!).render(
   hosted ? (
     <HostedSidebarThreadCardFixture />
+  ) : pointedEach.length > 0 ? (
+    <div data-testid="cards" style={{ display: "flex", flexWrap: "wrap", gap: 16, padding: 24 }}>
+      {pointedEach.map((fact) => <FixtureCard key={fact} testId={`card-${fact}`} pointedFact={fact} />)}
+    </div>
   ) : (
     <div style={{ padding: 24 }}>
-      <div
-        className="pr-status-card thread-info-card sidebar-thread-card"
-        data-testid="card"
-        style={{ position: "static", pointerEvents: "auto" }}
-      >
-        <ThreadInfoCard
-          link={link}
-          label="Managing Multi-Threaded Factory Workflows"
-          info={info}
-          now={now}
-          row={threadInfoCardScenarios[scenario]}
-          onCopyBranch={() => undefined}
-          onCopyFolder={() => undefined}
-          onOpenPullRequest={() => undefined}
-          onShowTodos={() => undefined}
-          pointedFact={pointed}
-          pointedPulse="odd"
-        />
-      </div>
+      <FixtureCard testId="card" pointedFact={pointed} />
     </div>
   ),
 );

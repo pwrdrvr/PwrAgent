@@ -44,6 +44,13 @@ says when to read this document. Relative links were updated for this location.
   bar until the declarative path moved onto the portal. When a tooltip is
   clipped or buried, fix the layer it renders in. Do not move one
   tooltip's x or raise one control's z-index.
+  - **A tooltip that only repeats clipped text says so.** Add
+    `data-tooltip-if-clipped` to the target and `data-tooltip-clip` to the
+    text it repeats (or to the target itself): the layer opens it only while
+    that text is cut by an ellipsis or a line clamp, and closes it if a
+    rewrite makes the text fit. The thread card uses it for its title and its
+    branch, to-do, machine and model rows; a row whose value the card never
+    shows, such as a folder's path, always has its tooltip.
   - **A window shows one plain tooltip at a time.** Every hook instance,
     including the one `DataTooltipLayer` owns, takes a module-level slot on
     `show`, which hides the instance that held it. Without the slot, a hovered
