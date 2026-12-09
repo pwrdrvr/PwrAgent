@@ -97,10 +97,11 @@ import {
   buildNextChunkActionReceipt,
   buildOpenPrActionReceipt,
   INITIAL_PREPR_READ_STATE,
-  receiptMatchesBoardSelection,
   reduceFactoryPrePrReadState,
   resolveAcceptedActionReceipt,
   resolveFactoryPrePrHostLabels,
+  shouldReceiptHoldBoardDrawer,
+  shouldReceiptHoldQueueDrawer,
   type FactoryAcceptedActionReceipt,
   type FactoryAcceptedActionResolution,
   type FactoryReceiptMatchCandidate,
@@ -965,19 +966,30 @@ function FactoryWorkspace(props: {
   }, [api?.readFactoryWorkflowLibrary, workflowLibraryRefreshNonce]);
 
   // Read local & federated pre-PR threads across tracked projects (owner-computed git state + workflow runs).
-  // Uses stale-while-revalidate + monotonic request sequencing so a failed refresh never silently wipes rows.
+  // Uses stale-while-revalidate + monotonic request sequencing so a failed refresh never silently wipes rows,
+  // and keys the effect on tracked project keys so metadata-only relists never double-fire IPCs on focus.
+  const trackedProjectKeysSignature = props.projects.map((p) => p.key).join("\0");
+  const stableTrackedProjectKeys = useMemo(
+    () => (trackedProjectKeysSignature ? trackedProjectKeysSignature.split("\0") : []),
+    [trackedProjectKeysSignature],
+  );
   useEffect(() => {
     const readLocals = api?.readFactoryLocalItems;
-    if (!readLocals || props.projects.length === 0) {
+    if (!readLocals || stableTrackedProjectKeys.length === 0) {
       prePrRequestSeqRef.current += 1;
       setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, { type: "reset" }));
       return undefined;
     }
+    const activeProjectKeySet = new Set(stableTrackedProjectKeys);
+    setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, {
+      type: "prune",
+      activeProjectKeys: activeProjectKeySet,
+    }));
     let active = true;
     const load = () => {
       const seq = ++prePrRequestSeqRef.current;
       setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, { type: "start", seq }));
-      void readLocals({ projectKeys: props.projects.map((p) => p.key) }).then(
+      void readLocals({ projectKeys: stableTrackedProjectKeys }).then(
         (items) => {
           if (!active) return;
           setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, {
@@ -1007,7 +1019,7 @@ function FactoryWorkspace(props: {
       active = false;
       window.removeEventListener("focus", load);
     };
-  }, [api?.readFactoryLocalItems, localRefreshNonce, props.projects]);
+  }, [api?.readFactoryLocalItems, localRefreshNonce, stableTrackedProjectKeys]);
 
   const retryPrePrRead = useCallback(() => {
     setLocalRefreshNonce((n) => n + 1);
@@ -1264,6 +1276,10 @@ function FactoryWorkspace(props: {
     () => scopedProjects.map((project) => project.key),
     [scopedProjects],
   );
+  const scopedProjectKeySet = useMemo(
+    () => new Set(scopedProjectKeys),
+    [scopedProjectKeys],
+  );
   const deliveryLoopProjectKeys = useMemo(() => {
     if (
       props.overlay === "policy"
@@ -1291,10 +1307,10 @@ function FactoryWorkspace(props: {
     refreshNonce: autopilotRefreshNonce,
     refreshOnSync: homeView === "backlog",
   });
-  const scopedDeliveryLoopSnapshots = useMemo(() => {
-    const scopedSet = new Set(scopedProjectKeys);
-    return deliveryLoopState.snapshots.filter((snapshot) => scopedSet.has(snapshot.projectKey));
-  }, [deliveryLoopState.snapshots, scopedProjectKeys]);
+  const scopedDeliveryLoopSnapshots = useMemo(
+    () => deliveryLoopState.snapshots.filter((snapshot) => scopedProjectKeySet.has(snapshot.projectKey)),
+    [deliveryLoopState.snapshots, scopedProjectKeySet],
+  );
 
   // Build rows & queue items across all loaded projects with per-project memoization
   // so updating one project's PR detail or policy rebuilds only that project (O(M), not O(P * M)).
@@ -1726,7 +1742,12 @@ function FactoryWorkspace(props: {
   }, [acceptedActionReceipt, railItemIdSet, receiptCandidates]);
 
   useEffect(() => {
-    if (!acceptedActionReceipt || !acceptedReceiptResolution) return;
+    if (!acceptedActionReceipt) return;
+    if (!projectByKey.has(acceptedActionReceipt.projectKey)) {
+      setAcceptedActionReceipt(undefined);
+      return;
+    }
+    if (!acceptedReceiptResolution) return;
     if (homeView === "board") {
       if (
         acceptedReceiptResolution.status === "materialized_in_rail"
@@ -1741,23 +1762,21 @@ function FactoryWorkspace(props: {
       setSelectedQueueId(acceptedReceiptResolution.targetItemId);
       setAcceptedActionReceipt(undefined);
     }
-  }, [acceptedActionReceipt, acceptedReceiptResolution, homeView]);
+  }, [acceptedActionReceipt, acceptedReceiptResolution, homeView, projectByKey]);
 
-  const receiptHoldsQueueDrawer = Boolean(
-    acceptedActionReceipt
-    && acceptedReceiptResolution
-    && acceptedReceiptResolution.status !== "materialized_in_rail"
-    && (
-      selectedQueueId === undefined
-      || selectedQueueId === acceptedActionReceipt.sourceItemId
-      || !railItemById.has(selectedQueueId)
-    ),
-  );
+  const receiptHoldsQueueDrawer = shouldReceiptHoldQueueDrawer({
+    receipt: acceptedActionReceipt,
+    resolution: acceptedReceiptResolution,
+    scopedProjectKeys: scopedProjectKeySet,
+    selectedQueueId,
+    hasSelectedInRail: Boolean(selectedQueueId && railItemById.has(selectedQueueId)),
+  });
 
-  const receiptHoldsBoardDrawer = Boolean(
-    acceptedActionReceipt
-    && receiptMatchesBoardSelection(acceptedActionReceipt, boardSelectedRowKey),
-  );
+  const receiptHoldsBoardDrawer = shouldReceiptHoldBoardDrawer({
+    receipt: acceptedActionReceipt,
+    scopedProjectKeys: scopedProjectKeySet,
+    boardSelectedRowKey,
+  });
 
   // Keep selectedQueueId pointing at a valid rail item (defaults to first visible rail item)
   // unless an accepted-action receipt is actively retaining focus across projection lag.
@@ -3327,7 +3346,7 @@ function FactoryWorkspace(props: {
                       Couldn&apos;t refresh pre-PR work
                     </strong>
                     <p className="factory-prepr-error__detail">
-                      {prePrReadState.lastSuccessAt !== undefined
+                      {partition.prePr.length > 0 && prePrReadState.lastSuccessAt !== undefined
                         ? `Showing cached pre-PR rows from ${formatRelativeTime(prePrReadState.lastSuccessAt)}. `
                         : "Pre-PR rows may be missing until this read succeeds. "}
                       {prePrReadState.error}

@@ -49,7 +49,10 @@ import {
 } from "./factory-dwell";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { FactoryChip, FactoryHostBadge, FactoryScanner } from "./FactoryPrimitives";
-import { resolveFactoryPrePrHostLabels } from "./factory-prepr-state";
+import {
+  formatFactoryPrePrThreadCount,
+  resolveFactoryPrePrHostLabels,
+} from "./factory-prepr-state";
 
 type AgentFilter = "active" | "pr";
 
@@ -403,13 +406,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                   return `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"} · ${projection.localCount} ${axisPrePrLabels.boardCountSuffix}`;
                 }
                 if (projection.localCount > 0) {
-                  if (axisPrePrLabels.boardCountSuffix === "local") {
-                    return `${projection.localCount} local ${projection.localCount === 1 ? "thread" : "threads"}`;
-                  }
-                  const suffix = axisPrePrLabels.boardCountSuffix.startsWith("on ")
-                    ? ` ${axisPrePrLabels.boardCountSuffix}`
-                    : "";
-                  return `${projection.localCount} pre-PR ${projection.localCount === 1 ? "thread" : "threads"}${suffix}`;
+                  return formatFactoryPrePrThreadCount(projection.localCount, axisPrePrLabels);
                 }
                 if (projection.prCount > 0) {
                   return `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"}`;
@@ -647,10 +644,16 @@ const DwellSummaryBand = memo(function DwellSummaryBand(props: { projection: Fac
         return `${bucket.label} ${pct}%`;
       }).join(", ")
     : "No observed dwell time";
+  const dwellLocalItems = projection.groups
+    .filter((group) => group.key === "local")
+    .flatMap((group) => group.rows.map((item) => item.row.localItem))
+    .filter((local): local is NonNullable<typeof local> => Boolean(local));
+  const dwellPrePrLabels = resolveFactoryPrePrHostLabels(dwellLocalItems);
+  const localThreadLabel = formatFactoryPrePrThreadCount(localCount, dwellPrePrLabels);
   const scopeCountLabel = localCount > 0
     ? prCount > 0
-      ? `${prCount} ${prCount === 1 ? "PR" : "PRs"} and ${localCount} ${localCount === 1 ? "local thread" : "local threads"}`
-      : `${localCount} ${localCount === 1 ? "local thread" : "local threads"}`
+      ? `${prCount} ${prCount === 1 ? "PR" : "PRs"} and ${localThreadLabel}`
+      : localThreadLabel
     : `${prCount} ${prCount === 1 ? "PR" : "PRs"}`;
 
   return (

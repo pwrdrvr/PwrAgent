@@ -4,7 +4,10 @@ import { BranchIcon, CheckIcon, ClockIcon, MergeIcon, PlusIcon } from "../../ico
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { formatRelativeTime } from "../navigation/thread-time";
-import { resolveFactoryPrePrHostLabels } from "./factory-prepr-state";
+import {
+  resolveFactoryPrePrHostLabels,
+  resolveFactoryPrePrItemHostLabel,
+} from "./factory-prepr-state";
 import {
   effectiveQueueRuntimeEntry,
   type groupFactoryRailNeeds,
@@ -67,9 +70,10 @@ function QueueRailRow(props: {
   const updatedAt = local?.lastActivityAt ?? pr?.activity?.updatedAt ?? item.row.run?.updatedAt;
   const ageText = updatedAt ? formatRelativeTime(updatedAt) : "";
   const botAuthor = item.author ? item.author.replace(/\[bot\]$/i, "") : "bot";
+  const localHostLabel = resolveFactoryPrePrItemHostLabel(local);
   const selectLabel = [
     showRepo ? item.projectLabel : undefined,
-    pr ? `#${pr.number}` : local ? (local.branch || "local") : undefined,
+    pr ? `#${pr.number}` : local ? (local.branch || localHostLabel || "local") : undefined,
     item.row.title,
     tomb ? (runtime?.tombLabel ?? "Done") : item.reasonLine,
   ].filter(Boolean).join(" · ");
@@ -78,7 +82,7 @@ function QueueRailRow(props: {
   const visibleLocalBadges = localBadges.slice(0, 2);
   const hiddenLocalBadgeCount = Math.max(0, localBadges.length - visibleLocalBadges.length);
   const localStageLabel = local
-    ? (local.disposition.pill || local.disposition.nextStep?.step.label || "Local")
+    ? (local.disposition.pill || local.disposition.nextStep?.step.label || localHostLabel || "Local")
     : undefined;
   const localDiffLabel = local && (local.git.dirtyAdditions > 0 || local.git.dirtyDeletions > 0)
     ? `+${local.git.dirtyAdditions} −${local.git.dirtyDeletions}`

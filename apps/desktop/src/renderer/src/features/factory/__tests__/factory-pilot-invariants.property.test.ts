@@ -15,11 +15,14 @@ import {
 import {
   buildNextChunkActionReceipt,
   buildOpenPrActionReceipt,
+  formatFactoryPrePrThreadCount,
   INITIAL_PREPR_READ_STATE,
   reduceFactoryPrePrReadState,
   resolveAcceptedActionReceipt,
   resolveFactoryLocalDrawerOwnerCopy,
   resolveFactoryPrePrHostLabels,
+  shouldReceiptHoldBoardDrawer,
+  shouldReceiptHoldQueueDrawer,
   type FactoryPrePrReadAction,
   type FactoryReceiptMatchCandidate,
 } from "../factory-prepr-state";
@@ -199,7 +202,7 @@ describe("Factory pilot walkthrough invariants (property tests)", () => {
           state = reduceFactoryPrePrReadState(prev, action);
           // Request sequence is monotonically non-decreasing.
           expect(state.requestSeq).toBeGreaterThanOrEqual(prev.requestSeq);
-          if (action.type !== "reset" && action.seq < prev.requestSeq) {
+          if (action.type !== "reset" && action.type !== "prune" && action.seq < prev.requestSeq) {
             // Out-of-order older responses never clobber newer state.
             expect(state).toBe(prev);
           }
@@ -388,6 +391,107 @@ describe("Factory pilot walkthrough invariants (property tests)", () => {
         },
       ),
       { numRuns: 60 },
+    );
+  });
+
+  it("Audit invariants: pre-PR pruning, scope-fenced receipt holding, and federated thread-count parity hold across arbitrary inputs", () => {
+    const projectKeys = ["directory:/a", "directory:/b", "directory:/c"] as const;
+    const itemArb = fc.record({
+      key: fc.string({ minLength: 1, maxLength: 6 }),
+      projectKey: fc.constantFrom(...projectKeys),
+    }).map(({ key, projectKey }) => ({
+      ...stubLocalItem(key),
+      projectKey,
+    }));
+
+    fc.assert(
+      fc.property(
+        fc.array(itemArb, { maxLength: 8 }),
+        fc.subarray([...projectKeys]),
+        fc.boolean(),
+        (items, activeProjects, thenFail) => {
+          const activeSet = new Set<string>(activeProjects);
+          let state = reduceFactoryPrePrReadState(INITIAL_PREPR_READ_STATE, {
+            type: "succeed",
+            seq: 1,
+            items,
+            now: NOW,
+          });
+          state = reduceFactoryPrePrReadState(state, {
+            type: "prune",
+            activeProjectKeys: activeSet,
+          });
+          if (thenFail) {
+            state = reduceFactoryPrePrReadState(state, { type: "start", seq: 2 });
+            state = reduceFactoryPrePrReadState(state, {
+              type: "fail",
+              seq: 2,
+              error: "timeout",
+              now: NOW + 1_000,
+            });
+          }
+          for (const remaining of state.items) {
+            expect(activeSet.has(remaining.projectKey)).toBe(true);
+          }
+        },
+      ),
+      { numRuns: 60 },
+    );
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...projectKeys),
+        fc.subarray([...projectKeys]),
+        fc.constantFrom<"pending" | "materialized_in_rail" | "materialized_in_board">("pending", "materialized_in_rail", "materialized_in_board"),
+        fc.boolean(),
+        fc.boolean(),
+        (receiptProject, scopedProjects, resolutionStatus, selectSource, hasSelectedInRail) => {
+          const localItem = { ...stubLocalItem("k1"), projectKey: receiptProject };
+          const receipt = buildOpenPrActionReceipt({ localItem, prNumber: 77, now: NOW });
+          const scopedSet = new Set<string>(scopedProjects);
+          const resolution = resolutionStatus === "pending"
+            ? { status: "pending" as const }
+            : { status: resolutionStatus, targetItemId: `${receiptProject}::pr:77` };
+
+          const holdsQueue = shouldReceiptHoldQueueDrawer({
+            receipt,
+            resolution,
+            scopedProjectKeys: scopedSet,
+            selectedQueueId: selectSource ? receipt.sourceItemId : "other-id",
+            hasSelectedInRail,
+          });
+          const holdsBoard = shouldReceiptHoldBoardDrawer({
+            receipt,
+            scopedProjectKeys: scopedSet,
+            boardSelectedRowKey: selectSource ? receipt.sourceRowKey : "other-row",
+          });
+
+          if (!scopedSet.has(receiptProject)) {
+            expect(holdsQueue).toBe(false);
+            expect(holdsBoard).toBe(false);
+          }
+          if (resolutionStatus === "materialized_in_rail") {
+            expect(holdsQueue).toBe(false);
+          }
+        },
+      ),
+      { numRuns: 60 },
+    );
+
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom("Mac Studio", "Lab Outpost", "Mini"), { minLength: 1, maxLength: 5 }),
+        (peerLabels) => {
+          const items = peerLabels.map((label, idx) => stubLocalItem(`p-${idx}`, label));
+          const hostLabels = resolveFactoryPrePrHostLabels(items);
+          const threadCount = formatFactoryPrePrThreadCount(items.length, hostLabels);
+          expect(threadCount.toLowerCase()).not.toContain("local");
+          expect(hostLabels.columnLabel.toLowerCase()).not.toContain("local");
+          expect(hostLabels.emptyCopy.toLowerCase()).not.toContain("local");
+          expect(hostLabels.queueSectionLabel.toLowerCase()).not.toContain("local");
+        },
+      ),
+      { numRuns: 40 },
     );
   });
 });

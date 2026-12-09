@@ -133,7 +133,7 @@ describe("read_factory_project_setup multi-tracker readiness (Bug 4)", () => {
           if (!response.ok) return;
 
           const data = response.data as {
-            tracker: { ready: boolean };
+            tracker: { ready: boolean; provider: string };
             trackers: {
               ready: boolean;
               local: { enabled: boolean; ready: boolean };
@@ -148,6 +148,10 @@ describe("read_factory_project_setup multi-tracker readiness (Bug 4)", () => {
           const expectedRedMain = redMainEnabled && enabledTrackers.includes("github") && githubReady;
           const expectedLinear = enabledTrackers.includes("linear") && linearDiscovery === "ready" && Boolean(linearTeamKey);
           const expectedAny = expectedLocal || expectedGithub || expectedRedMain || expectedLinear;
+          const distinctReadyProviders = new Set<"local" | "github" | "linear">();
+          if (expectedLocal) distinctReadyProviders.add("local");
+          if (expectedGithub || expectedRedMain) distinctReadyProviders.add("github");
+          if (expectedLinear) distinctReadyProviders.add("linear");
 
           expect(data.trackers.local.ready).toBe(expectedLocal);
           expect(data.trackers.github.ready).toBe(expectedGithub);
@@ -155,10 +159,56 @@ describe("read_factory_project_setup multi-tracker readiness (Bug 4)", () => {
           expect(data.trackers.linear.ready).toBe(expectedLinear);
           expect(data.trackers.ready).toBe(expectedAny);
           expect(data.tracker.ready).toBe(expectedAny);
+          if (distinctReadyProviders.size === 1) {
+            expect(data.tracker.provider).toBe([...distinctReadyProviders][0]);
+          } else if (distinctReadyProviders.size > 1) {
+            expect(data.tracker.provider).toBe(expectedLinear ? "linear" : "multi");
+          }
         },
       ),
       { numRuns: 40 },
     );
+  });
+
+  it("reports tracker.provider='github' (not 'multi') when only GitHub Issues and red-main CI are ready", async () => {
+    const policy = parseFactoryPolicy(
+      [
+        "---",
+        "intake:",
+        "  trackers: [github]",
+        "  red_main: true",
+        "---",
+      ].join("\n"),
+      { ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true },
+    );
+    const ports: FactoryProjectSetupPorts = {
+      readRegisteredPolicy: async () => policy,
+      readLibrary: () => ({ workflows: [], snippets: [], assignments: {} }),
+      saveAssignment: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      listSkills: async () => [],
+      readLoopConfig: () => undefined,
+      enroll: async (args) => ({ ...defaultFactoryDeliveryLoopConfig(args.projectKey), enrolled: true, mode: "dry_run" }),
+      linearDiscovery: () => "missing",
+      githubStatus: () => ({
+        enabled: true,
+        hasGithubOrigin: true,
+        repository: "pwrdrvr/PwrAgnt",
+        ready: true,
+      }),
+    };
+
+    const response = await handleFactoryProjectSetup(ports, {
+      operation: "read_factory_project_setup",
+      context: {},
+      args: { projectKey: PROJECT_KEY },
+    });
+
+    expect(response.ok).toBe(true);
+    if (!response.ok) return;
+    const data = response.data as { tracker: { provider: string; ready: boolean; readySources: string[] } };
+    expect(data.tracker.ready).toBe(true);
+    expect(data.tracker.readySources).toEqual(["github", "red_main"]);
+    expect(data.tracker.provider).toBe("github");
   });
 
   it("documents multi-tracker intake (local, github, red_main, linear) in factory-project-setup/SKILL.md", () => {

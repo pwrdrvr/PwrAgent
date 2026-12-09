@@ -11,7 +11,10 @@ import { factoryPrSummary } from "./factory-pr-summary";
 import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import { FactoryTrackView } from "./FactoryTrackView";
-import { resolveFactoryPrePrHostLabels } from "./factory-prepr-state";
+import {
+  resolveFactoryPrePrHostLabels,
+  resolveFactoryPrePrItemHostLabel,
+} from "./factory-prepr-state";
 import {
   FACTORY_PRIMARY_KANBAN_COLUMNS,
   factoryCardStatus,
@@ -289,7 +292,10 @@ const EMPTY_COLUMN_COPY: Record<FactoryKanbanColumn, string> = {
 function cardReferenceBadge(row: FactoryRow): string {
   if (row.pr) return `#${row.pr.number}`;
   if (row.run?.referenceLabel) return row.run.referenceLabel;
-  if (row.branch) return "Local branch";
+  if (row.branch) {
+    const peerHost = resolveFactoryPrePrItemHostLabel(row.localItem);
+    return peerHost ? `${peerHost} branch` : "Local branch";
+  }
   return row.context;
 }
 

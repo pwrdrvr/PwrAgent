@@ -23,6 +23,7 @@ export type FactoryPrePrReadAction =
   | { type: "start"; seq: number }
   | { type: "succeed"; seq: number; items: FactoryLocalItem[]; now: number }
   | { type: "fail"; seq: number; error: string; now: number }
+  | { type: "prune"; activeProjectKeys: ReadonlySet<string> }
   | { type: "reset" };
 
 export function reduceFactoryPrePrReadState(
@@ -32,6 +33,14 @@ export function reduceFactoryPrePrReadState(
   switch (action.type) {
     case "reset":
       return INITIAL_PREPR_READ_STATE;
+    case "prune": {
+      const kept = state.items.filter((item) => action.activeProjectKeys.has(item.projectKey));
+      if (kept.length === state.items.length) return state;
+      return {
+        ...state,
+        items: kept,
+      };
+    }
     case "start":
       if (action.seq < state.requestSeq) return state;
       return {
@@ -159,10 +168,33 @@ export interface FactoryLocalDrawerOwnerCopy {
   overviewHeading: string;
 }
 
+export function resolveFactoryPrePrItemHostLabel(
+  item: Pick<FactoryLocalItem, "peer"> | undefined,
+): string | undefined {
+  const label = item?.peer?.instanceLabel?.trim();
+  if (label) return label;
+  const id = item?.peer?.instanceId?.trim();
+  return id || undefined;
+}
+
+export function formatFactoryPrePrThreadCount(
+  localCount: number,
+  labels: Pick<FactoryPrePrHostLabels, "boardCountSuffix">,
+): string {
+  const noun = localCount === 1 ? "thread" : "threads";
+  if (labels.boardCountSuffix === "local") {
+    return `${localCount} local ${noun}`;
+  }
+  const suffix = labels.boardCountSuffix.startsWith("on ")
+    ? ` ${labels.boardCountSuffix}`
+    : "";
+  return `${localCount} pre-PR ${noun}${suffix}`;
+}
+
 export function resolveFactoryLocalDrawerOwnerCopy(
   item: Pick<FactoryLocalItem, "peer" | "baseBranch">,
 ): FactoryLocalDrawerOwnerCopy {
-  const host = item.peer?.instanceLabel?.trim() || item.peer?.instanceId?.trim();
+  const host = resolveFactoryPrePrItemHostLabel(item);
   if (!host) {
     return {
       proofAriaLabel: "Local branch evidence",
@@ -279,6 +311,35 @@ export function receiptMatchesBoardSelection(
 ): boolean {
   if (!boardSelectedRowKey) return false;
   return boardSelectedRowKey === receipt.sourceItemId || boardSelectedRowKey === receipt.sourceRowKey;
+}
+
+export function shouldReceiptHoldQueueDrawer(params: {
+  receipt: FactoryAcceptedActionReceipt | undefined;
+  resolution: FactoryAcceptedActionResolution | undefined;
+  scopedProjectKeys: ReadonlySet<string>;
+  selectedQueueId: string | undefined;
+  hasSelectedInRail: boolean;
+}): boolean {
+  const { receipt, resolution, scopedProjectKeys, selectedQueueId, hasSelectedInRail } = params;
+  if (!receipt || !resolution) return false;
+  if (!scopedProjectKeys.has(receipt.projectKey)) return false;
+  if (resolution.status === "materialized_in_rail") return false;
+  return (
+    selectedQueueId === undefined
+    || selectedQueueId === receipt.sourceItemId
+    || !hasSelectedInRail
+  );
+}
+
+export function shouldReceiptHoldBoardDrawer(params: {
+  receipt: FactoryAcceptedActionReceipt | undefined;
+  scopedProjectKeys: ReadonlySet<string>;
+  boardSelectedRowKey: string | undefined;
+}): boolean {
+  const { receipt, scopedProjectKeys, boardSelectedRowKey } = params;
+  if (!receipt) return false;
+  if (!scopedProjectKeys.has(receipt.projectKey)) return false;
+  return receiptMatchesBoardSelection(receipt, boardSelectedRowKey);
 }
 
 export interface FactoryReceiptMatchCandidate {

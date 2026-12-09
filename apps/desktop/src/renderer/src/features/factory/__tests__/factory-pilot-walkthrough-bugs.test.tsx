@@ -20,10 +20,11 @@ import { FactoryKanbanView } from "../FactoryKanbanView";
 import { FactoryLocalDrawer } from "../FactoryLocalDrawer";
 import { FactoryLocalAutopilotPanel } from "../FactoryPolicyPanel";
 import { FactoryProofStrip } from "../FactoryProofStrip";
+import { FactoryQueueRail } from "../FactoryQueueView";
 import { FactoryTimelineView } from "../FactoryTimelineView";
 import { FactoryWindow } from "../FactoryWindow";
 import { localItemToFactoryRow } from "../factory-board";
-import { buildFactoryQueueItem } from "../factory-queue-model";
+import { buildFactoryQueueItem, partitionFactoryQueue } from "../factory-queue-model";
 
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 
@@ -1028,5 +1029,386 @@ describe("PR #5268 review findings regressions", () => {
     const axisLeft = screen.getByTestId("factory-timeline-axis-left");
     expect(axisLeft.textContent).toMatch(/Lab Outpost/);
     expect(axisLeft.textContent?.toLowerCase()).not.toContain("local");
+  });
+});
+
+describe("Factory audit findings (DST, MBT, scaling, and parity)", () => {
+  it("Audit 1a [DST]: stale in-flight snapshot read does not overwrite a newer runCommandResult mutation", async () => {
+    let resolveInitialRead!: (snap: FactoryDeliveryLoopSnapshot) => void;
+    const staleSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      liveExecutionAvailable: true,
+      config: { ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key), enrolled: true, mode: "dry_run" },
+      issues: [],
+    };
+    const liveSnap: FactoryDeliveryLoopSnapshot = {
+      ...staleSnap,
+      config: { ...staleSnap.config, mode: "live" },
+    };
+
+    const command = vi.fn((req: FactoryDeliveryLoopCommand) => {
+      if (req.action === "snapshot") {
+        return new Promise<FactoryDeliveryLoopSnapshot>((resolve) => {
+          resolveInitialRead = resolve;
+        });
+      }
+      return Promise.resolve(liveSnap);
+    });
+
+    let capturedRun: ((cmd: FactoryDeliveryLoopCommand) => Promise<unknown>) | undefined;
+    function Harness() {
+      const state = useFactoryDeliveryLoops({
+        command,
+        projectKeys: [pwrAgntProject.key],
+        refreshNonce: 0,
+      });
+      capturedRun = state.runCommandResult;
+      return (
+        <div data-testid="loop-mode">
+          {state.snapshotsByProject[pwrAgntProject.key]?.config.mode ?? "none"}
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+
+    // User switches loop to Live while initial snapshot read is still in flight.
+    await act(async () => {
+      await capturedRun!({ action: "set_mode", projectKey: pwrAgntProject.key, mode: "live" });
+    });
+    expect(screen.getByTestId("loop-mode")).toHaveTextContent("live");
+
+    // Stale initial snapshot read resolves afterwards — must NOT overwrite "live" back to "dry_run".
+    await act(async () => {
+      resolveInitialRead(staleSnap);
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("loop-mode")).toHaveTextContent("live");
+  });
+
+  it("Audit 1b [DST]: overlapping runCommandResult calls keep busy true until both finish and fence stale responses", async () => {
+    let resolveCmd1!: (snap: FactoryDeliveryLoopSnapshot) => void;
+    let resolveCmd2!: (snap: FactoryDeliveryLoopSnapshot) => void;
+    const baseSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      liveExecutionAvailable: true,
+      config: { ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key), enrolled: true, mode: "dry_run" },
+      issues: [],
+    };
+    const snap1: FactoryDeliveryLoopSnapshot = { ...baseSnap, config: { ...baseSnap.config, mode: "dry_run" } };
+    const snap2: FactoryDeliveryLoopSnapshot = { ...baseSnap, config: { ...baseSnap.config, mode: "live" } };
+
+    let cmdCalls = 0;
+    const command = vi.fn((req: FactoryDeliveryLoopCommand) => {
+      if (req.action === "snapshot") return Promise.resolve(baseSnap);
+      cmdCalls += 1;
+      if (cmdCalls === 1) return new Promise<FactoryDeliveryLoopSnapshot>((resolve) => { resolveCmd1 = resolve; });
+      return new Promise<FactoryDeliveryLoopSnapshot>((resolve) => { resolveCmd2 = resolve; });
+    });
+
+    let capturedRun: ((cmd: FactoryDeliveryLoopCommand) => Promise<unknown>) | undefined;
+    function Harness() {
+      const state = useFactoryDeliveryLoops({
+        command,
+        projectKeys: [pwrAgntProject.key],
+        refreshNonce: 0,
+      });
+      capturedRun = state.runCommandResult;
+      return (
+        <div>
+          <span data-testid="loop-mode">{state.snapshotsByProject[pwrAgntProject.key]?.config.mode ?? "none"}</span>
+          <span data-testid="loop-busy">{state.busy ? "busy" : "idle"}</span>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId("loop-mode")).toHaveTextContent("dry_run"));
+
+    let p1!: Promise<unknown>;
+    let p2!: Promise<unknown>;
+    act(() => {
+      p1 = capturedRun!({ action: "set_mode", projectKey: pwrAgntProject.key, mode: "dry_run" });
+      p2 = capturedRun!({ action: "set_mode", projectKey: pwrAgntProject.key, mode: "live" });
+    });
+    expect(screen.getByTestId("loop-busy")).toHaveTextContent("busy");
+
+    // Newer command #2 finishes first -> mode becomes live, busy MUST remain true while #1 is still in flight.
+    await act(async () => {
+      resolveCmd2(snap2);
+      await p2;
+    });
+    expect(screen.getByTestId("loop-mode")).toHaveTextContent("live");
+    expect(screen.getByTestId("loop-busy")).toHaveTextContent("busy");
+
+    // Older command #1 finishes last -> must NOT overwrite mode back to dry_run, and busy now returns to idle.
+    await act(async () => {
+      resolveCmd1(snap1);
+      await p1;
+    });
+    expect(screen.getByTestId("loop-mode")).toHaveTextContent("live");
+    expect(screen.getByTestId("loop-busy")).toHaveTextContent("idle");
+  });
+
+  it("Audit 1c [MBT]: removing a project prunes its cached snapshot from snapshotsByProject", async () => {
+    const docsSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: docsProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      liveExecutionAvailable: true,
+      config: { ...defaultFactoryDeliveryLoopConfig(docsProject.key), enrolled: true, mode: "live" },
+      issues: [],
+    };
+    const pwrSnap: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      liveExecutionAvailable: true,
+      config: { ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key), enrolled: true, mode: "dry_run" },
+      issues: [],
+    };
+    const command = vi.fn(async (req: FactoryDeliveryLoopCommand) => (
+      req.projectKey === docsProject.key ? docsSnap : pwrSnap
+    ));
+
+    function Harness(props: { projectKeys: string[] }) {
+      const state = useFactoryDeliveryLoops({
+        command,
+        projectKeys: props.projectKeys,
+        refreshNonce: 0,
+      });
+      return <div data-testid="docs-cached">{state.snapshotsByProject[docsProject.key] ? "present" : "absent"}</div>;
+    }
+
+    const { rerender } = render(<Harness projectKeys={[pwrAgntProject.key, docsProject.key]} />);
+    await waitFor(() => expect(screen.getByTestId("docs-cached")).toHaveTextContent("present"));
+
+    rerender(<Harness projectKeys={[pwrAgntProject.key]} />);
+    await waitFor(() => expect(screen.getByTestId("docs-cached")).toHaveTextContent("absent"));
+  });
+
+  it("Audit 2 [MBT]: switching scope to another repo does not let an out-of-scope accepted-action receipt hijack its Queue drawer", async () => {
+    const repoALocal = makeLocalItem({
+      key: "thread:codex:scope-receipt-a",
+      projectKey: pwrAgntProject.key,
+      projectLabel: pwrAgntProject.label,
+      title: "Repo A local change",
+      branch: "feat/repo-a",
+    });
+    const repoBPr = makePr({ number: 702, title: "Repo B ready PR" });
+    const projectionsByKey: Record<string, FactoryProjectProjection> = {
+      [pwrAgntProject.key]: makeProjection(pwrAgntProject, []),
+      [docsProject.key]: makeProjection(docsProject, [repoBPr]),
+    };
+    let locals: FactoryLocalItem[] = [repoALocal];
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject, docsProject]),
+      readFactoryProject: vi.fn(async (req: { projectKey: string }) => projectionsByKey[req.projectKey]!),
+      readFactoryLocalItems: vi.fn(async () => locals),
+      advanceFactoryLocalStep: vi.fn(async () => {
+        locals = [];
+        return {
+          ok: true as const,
+          action: "open_pr",
+          prNumber: 909,
+          prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/909",
+        };
+      }),
+      factoryAutopilot: vi.fn(async (req: { projectKey: string }) => (
+        makeAutopilotSnapshot(req.projectKey === docsProject.key ? docsProject : pwrAgntProject)
+      )),
+      openFactoryThread: vi.fn(async () => undefined),
+    });
+
+    render(<FactoryWindow />);
+    const rowA = await screen.findByRole("button", { name: /Repo A local change/i });
+    await act(async () => { fireEvent.click(rowA); });
+
+    const openBtn = await screen.findByRole("button", { name: /^Open PR$/i });
+    await act(async () => { fireEvent.click(openBtn); });
+    await screen.findByTestId("factory-accepted-action-receipt");
+
+    // Switch scope to docs.pwragent.ai (Repo B) — Repo A's receipt must NOT hijack Docs's Queue drawer!
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    await act(async () => {
+      const filter = screen.getByTestId("factory-scope-filter");
+      fireEvent.change(filter, { target: { value: "docs.pwragent.ai" } });
+      fireEvent.keyDown(filter, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("factory-accepted-action-receipt")).toBeNull();
+    });
+    expect(within(screen.getByRole("complementary")).getByText(/Repo B ready PR/)).toBeInTheDocument();
+  });
+
+  it("Audit 3 [MBT]: untracking one project prunes its stale pre-PR items before a subsequent read failure", async () => {
+    const docsLocal = makeLocalItem({
+      key: "thread:codex:docs-only-branch",
+      projectKey: docsProject.key,
+      projectLabel: docsProject.label,
+      title: "Docs-only unpushed branch",
+    });
+    let tracked = [pwrAgntProject, docsProject];
+    const projectionsByKey: Record<string, FactoryProjectProjection> = {
+      [pwrAgntProject.key]: makeProjection(pwrAgntProject, [makePr({ number: 801, title: "PwrAgnt PR" })]),
+      [docsProject.key]: makeProjection(docsProject, []),
+    };
+    let readCall = 0;
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => tracked.map((p) => ({ ...p }))),
+      readFactoryProject: vi.fn(async (req: { projectKey: string }) => projectionsByKey[req.projectKey]!),
+      readFactoryLocalItems: vi.fn(async () => {
+        readCall += 1;
+        if (readCall === 1) return [docsLocal];
+        throw new Error("Git worktree scan timed out");
+      }),
+      factoryAutopilot: vi.fn(async (req: { action: string; projectKey: string; tracked?: boolean }) => {
+        if (req.action === "set_project_tracking") {
+          if (req.tracked === false) {
+            tracked = tracked.map((p) => (p.key === req.projectKey ? { ...p, tracked: false } : p));
+          }
+          return { ok: true };
+        }
+        return makeAutopilotSnapshot(req.projectKey === docsProject.key ? docsProject : pwrAgntProject);
+      }),
+      openFactoryThread: vi.fn(async () => undefined),
+    });
+
+    render(<FactoryWindow />);
+    await screen.findByRole("button", { name: /Docs-only unpushed branch/i });
+
+    // Open scope popover and untrack docs.pwragent.ai while PwrAgnt stays tracked (with 0 pre-PR items).
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Stop tracking docs.pwragent.ai" }));
+    });
+
+    // After untracking Docs and failing the refresh for PwrAgnt, the banner must NOT falsely
+    // claim cached pre-PR rows are being shown from Docs.
+    const banner = await screen.findByTestId("factory-prepr-read-error");
+    expect(banner.textContent).not.toMatch(/Showing cached pre-PR rows/i);
+  });
+
+  it("Audit 4 [Scaling]: window focus with metadata-only project list updates does not double-fire readFactoryLocalItems", async () => {
+    const readLocalSpy = vi.fn(async () => []);
+    const projectionsByKey: Record<string, FactoryProjectProjection> = {
+      [pwrAgntProject.key]: makeProjection(pwrAgntProject, [makePr({ number: 811, title: "PwrAgnt PR" })]),
+      [docsProject.key]: makeProjection(docsProject, []),
+    };
+    let listCall = 0;
+
+    vi.stubGlobal("pwragent", {
+      // Simulate peer status metadata changing on each relist while tracked project keys stay identical.
+      listFactoryProjects: vi.fn(async () => {
+        listCall += 1;
+        return [
+          {
+            ...pwrAgntProject,
+            peers: [{ instanceId: "peer-1", instanceLabel: `Peer ${listCall}`, status: "connected" as const }],
+          },
+          { ...docsProject },
+        ];
+      }),
+      readFactoryProject: vi.fn(async (req: { projectKey: string }) => projectionsByKey[req.projectKey]!),
+      readFactoryLocalItems: readLocalSpy,
+      openFactoryThread: vi.fn(async () => undefined),
+    });
+
+    render(<FactoryWindow />);
+    await waitFor(() => expect(readLocalSpy).toHaveBeenCalledTimes(1));
+
+    // Trigger 3 window focus events; each should fire at most 1 pre-PR read (not 2x via relist).
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    }
+    await waitFor(() => expect(readLocalSpy.mock.calls.length).toBeGreaterThanOrEqual(4));
+    expect(readLocalSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it("Audit 5 [Parity]: Timeline dwell summary, Kanban badge, and Queue fallback never mislabel federated pre-PR rows as local", () => {
+    const peerItem = makeLocalItem({
+      key: "thread:peer-lab:codex:parity-1",
+      projectKey: harborRemoteProject.key,
+      projectLabel: harborRemoteProject.label,
+      title: "Federated parity task",
+      branch: undefined,
+      detached: true,
+      peer: { instanceId: "peer-lab", instanceLabel: "Lab Outpost" },
+      disposition: {
+        lane: "pre_pr",
+        reasonRank: 2,
+        pill: "",
+        pillKind: "decision",
+        reasonLine: "Idle",
+        auto: false,
+      },
+    });
+    const peerRow = localItemToFactoryRow(peerItem);
+    const { unmount } = render(
+      <FactoryTimelineView
+        rows={[peerRow]}
+        observedAt={NOW}
+        onSelect={() => undefined}
+        onOpenThread={() => undefined}
+      />,
+    );
+    expect(screen.getByText(/Where the last/i).closest("section")?.textContent?.toLowerCase()).not.toContain("local thread");
+    unmount();
+
+    const branchedPeerItem = makeLocalItem({
+      key: "thread:peer-lab:codex:parity-2",
+      projectKey: harborRemoteProject.key,
+      projectLabel: harborRemoteProject.label,
+      title: "Federated branched task",
+      branch: "feat/remote-parity",
+      peer: { instanceId: "peer-lab", instanceLabel: "Lab Outpost" },
+    });
+    const { unmount: unmountKanban } = render(
+      <FactoryKanbanView
+        rows={[localItemToFactoryRow(branchedPeerItem)]}
+        remoteOnlyHostLabel="Lab Outpost"
+        isRemoteOnly={true}
+        onSelect={() => undefined}
+      />,
+    );
+    expect(screen.queryByText("Local branch")).toBeNull();
+    unmountKanban();
+
+    const queueItem = buildFactoryQueueItem({
+      projectKey: harborRemoteProject.key,
+      projectLabel: harborRemoteProject.label,
+      row: peerRow,
+    });
+    const queuePartition = partitionFactoryQueue([queueItem], {}, undefined, NOW);
+    render(
+      <FactoryQueueRail
+        partition={queuePartition}
+        needsGroups={{ visibleNeeds: [], quietNeeds: [], botNeedsCount: 0 }}
+        showQuiet={false}
+        onToggleQuiet={() => undefined}
+        selectedId={queueItem.id}
+        showRepo={false}
+        runtime={{}}
+        rowRefs={{ current: {} }}
+        onSelect={() => undefined}
+        onMergeAll={() => undefined}
+        onJumpBoard={() => undefined}
+      />,
+    );
+    const rowBtn = screen.getByRole("button", { name: /Federated parity task/i });
+    expect(rowBtn.getAttribute("aria-label")?.toLowerCase()).not.toContain("local");
+    expect(rowBtn.textContent?.toLowerCase()).not.toContain("local");
   });
 });

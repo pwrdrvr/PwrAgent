@@ -12,7 +12,10 @@ import { BranchIcon, CloseIcon, ThreadIcon } from "../../icons";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
 import { FactoryRepoPill } from "./FactoryQueueView";
-import { resolveFactoryLocalDrawerOwnerCopy } from "./factory-prepr-state";
+import {
+  resolveFactoryLocalDrawerOwnerCopy,
+  resolveFactoryPrePrItemHostLabel,
+} from "./factory-prepr-state";
 
 export function FactoryLocalDrawer(props: {
   item: FactoryLocalItem;
@@ -201,7 +204,9 @@ export function FactoryLocalDrawer(props: {
     <aside
       ref={drawerRef}
       className="factory-drawer factory-local-drawer"
-      aria-label={item.peer ? `Pre-PR thread ${item.title} on ${item.peer.instanceLabel}` : `Local thread ${item.title}`}
+      aria-label={resolveFactoryPrePrItemHostLabel(item)
+        ? `Pre-PR thread ${item.title} on ${resolveFactoryPrePrItemHostLabel(item)}`
+        : `Local thread ${item.title}`}
       data-testid="factory-local-drawer"
     >
       <header className="factory-drawer__header factory-local-drawer__header">

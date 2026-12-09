@@ -358,9 +358,17 @@ export function useFactoryDeliveryLoops(options: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const fetchedSignatureByKeyRef = useRef<Map<string, string>>(new Map());
+  const projectSeqRef = useRef<Map<string, number>>(new Map());
+  const inFlightCommandsRef = useRef(0);
   const sessionRef = useRef(0);
   const linearTeamByProjectRef = useRef(linearTeamByProject);
   linearTeamByProjectRef.current = linearTeamByProject;
+
+  const nextProjectSeq = useCallback((projectKey: string): number => {
+    const next = (projectSeqRef.current.get(projectKey) ?? 0) + 1;
+    projectSeqRef.current.set(projectKey, next);
+    return next;
+  }, []);
 
   const projectKeysSignature = projectKeys.join("\0");
   const stableProjectKeys = useMemo(
@@ -379,21 +387,42 @@ export function useFactoryDeliveryLoops(options: {
   useEffect(() => {
     if (!command || stableProjectKeys.length === 0) {
       fetchedSignatureByKeyRef.current.clear();
+      for (const key of projectSeqRef.current.keys()) {
+        nextProjectSeq(key);
+      }
       setSnapshotsByProject({});
       setError(undefined);
       return;
     }
     const activeSet = new Set(stableProjectKeys);
     for (const cachedKey of fetchedSignatureByKeyRef.current.keys()) {
-      if (!activeSet.has(cachedKey)) fetchedSignatureByKeyRef.current.delete(cachedKey);
+      if (!activeSet.has(cachedKey)) {
+        fetchedSignatureByKeyRef.current.delete(cachedKey);
+        nextProjectSeq(cachedKey);
+      }
     }
-    const pending: Array<{ projectKey: string; linearTeamKey?: string; signature: string }> = [];
+    setSnapshotsByProject((prev) => {
+      let pruned = false;
+      for (const key of Object.keys(prev)) {
+        if (!activeSet.has(key)) {
+          pruned = true;
+          break;
+        }
+      }
+      if (!pruned) return prev;
+      const next: Record<string, FactoryDeliveryLoopSnapshot | undefined> = {};
+      for (const key of stableProjectKeys) {
+        if (prev[key] !== undefined) next[key] = prev[key];
+      }
+      return next;
+    });
+    const pending: Array<{ projectKey: string; linearTeamKey?: string; signature: string; seq: number }> = [];
     for (const projectKey of stableProjectKeys) {
       const linearTeamKey = linearTeamByProjectRef.current?.[projectKey];
       const signature = `${refreshNonce}:${refreshOnSync ? "sync" : "cache"}:${linearTeamKey ?? ""}`;
       if (fetchedSignatureByKeyRef.current.get(projectKey) === signature) continue;
       fetchedSignatureByKeyRef.current.set(projectKey, signature);
-      pending.push({ projectKey, linearTeamKey, signature });
+      pending.push({ projectKey, linearTeamKey, signature, seq: nextProjectSeq(projectKey) });
     }
     if (pending.length === 0) return;
 
@@ -414,6 +443,10 @@ export function useFactoryDeliveryLoops(options: {
             ...(refreshOnSync ? { refresh: true } : {}),
           });
           if (!active || sessionRef.current !== session) return;
+          if (projectSeqRef.current.get(entry.projectKey) !== entry.seq) {
+            committedKeys.add(entry.projectKey);
+            continue;
+          }
           committedKeys.add(entry.projectKey);
           setSnapshotsByProject((prev) => ({ ...prev, [entry.projectKey]: result }));
           setError(undefined);
@@ -437,13 +470,15 @@ export function useFactoryDeliveryLoops(options: {
         }
       }
     };
-  }, [command, refreshNonce, refreshOnSync, stableProjectKeys, teamSignature]);
+  }, [command, nextProjectSeq, refreshNonce, refreshOnSync, stableProjectKeys, teamSignature]);
 
   const runCommandResult = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopCommandOutcome> => {
     if (!command || !cmd.projectKey) {
       return { ok: false, error: "Delivery loop is not available for this project." };
     }
     const requestedKey = cmd.projectKey;
+    const seq = nextProjectSeq(requestedKey);
+    inFlightCommandsRef.current += 1;
     setBusy(true);
     setError(undefined);
     try {
@@ -466,16 +501,23 @@ export function useFactoryDeliveryLoops(options: {
           // Keep the saved tracker configuration snapshot if read-only refresh fails.
         }
       }
-      setSnapshotsByProject((prev) => ({ ...prev, [requestedKey]: next }));
+      if (projectSeqRef.current.get(requestedKey) === seq) {
+        setSnapshotsByProject((prev) => ({ ...prev, [requestedKey]: next }));
+      }
       return { ok: true, snapshot: next };
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Could not update delivery loop.";
-      setError(message);
+      if (projectSeqRef.current.get(requestedKey) === seq) {
+        setError(message);
+      }
       return { ok: false, error: message };
     } finally {
-      setBusy(false);
+      inFlightCommandsRef.current = Math.max(0, inFlightCommandsRef.current - 1);
+      if (inFlightCommandsRef.current === 0) {
+        setBusy(false);
+      }
     }
-  }, [command, refreshOnSync]);
+  }, [command, nextProjectSeq, refreshOnSync]);
 
   const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
     const result = await runCommandResult(cmd);

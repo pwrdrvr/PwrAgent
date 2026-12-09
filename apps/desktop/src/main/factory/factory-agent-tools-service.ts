@@ -156,10 +156,13 @@ export async function handleFactoryProjectSetup(
     if (linearReady) readySources.push("linear");
 
     const anyTrackerReady = readySources.length > 0;
-    const primaryProvider = readySources.length > 1
+    const readyProviders = new Set<"local" | "github" | "linear">(
+      readySources.map((source) => (source === "red_main" ? "github" : source)),
+    );
+    const primaryProvider = readyProviders.size > 1
       ? (linearReady ? "linear" : "multi")
-      : readySources.length === 1
-        ? (readySources[0] === "red_main" ? "github" : readySources[0]!)
+      : readyProviders.size === 1
+        ? [...readyProviders][0]!
         : enabledTrackers.length === 1
           ? enabledTrackers[0]!
           : enabledTrackers.includes("linear")
