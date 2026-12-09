@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.15 - 2026-12-08
+
+- Factory Setup - Follow guided setup, review dry-run results, check fleet health, and recover stalled work. Go-live confirmation targets the selected project, and receipts link to the corresponding work.
+- Factory Scheduling - Place work across eligible hosts within capacity limits. Use leases to coordinate ownership and cap work in progress by state.
+- Navigation - Find Settings entries in the jump palette. Open the extra pull request list beside the sidebar, and keep a dismissed reference picker closed while continuing to type.
+- Reliability - Improve review Auto-fix and thread dependency coordination, tighten transcript image handling, and keep overlays and notices usable in narrow windows.
+
 ## v1.6.14 - 2026-12-08
 
 - Settings and MCP - Search for pages, cards, and individual settings. Add MCP servers from an inline card, connect multiple accounts to the same server URL, and use GitHub Enterprise hosts with GitHub MCP.
