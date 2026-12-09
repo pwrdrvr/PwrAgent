@@ -25,6 +25,8 @@ import {
   useThreadLinks,
   type ResolvedThreadLink,
 } from "../../lib/thread-links";
+import { messagingCardFact } from "../../lib/messaging-binding-display";
+import { MESSAGING_PLATFORM_ICONS } from "../../lib/messaging-platform-branding";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { prStatusLabel, resolveChipState, resolveLifecycleState } from "../pr-status/pr-chip-state";
 import {
@@ -433,11 +435,20 @@ function ThreadInfoRowLayout(props: {
         </span>
         {props.since ? <span className="pr-status-card__phase">{props.since}</span> : null}
       </div>
-      <div className="pr-status-card__title">{props.title}</div>
+      {/* The full title when its two-line clamp cuts it. */}
+      <div
+        className="pr-status-card__title tooltip-target"
+        data-tooltip={props.title}
+        data-tooltip-if-clipped=""
+        data-tooltip-clip=""
+      >
+        {props.title}
+      </div>
       <div className="thread-info-card__facts">
         {primary ? (
           <FactTarget
             {...fact("folder")}
+            tooltip={{ text: row.folders.map((folder) => folder.path).join("\n") }}
             shows={`${primary.label}${attached.length ? ` + ${attached[0].label}` : ""}, ${
               copied === "folder"
                 ? "Copied"
@@ -467,20 +478,23 @@ function ThreadInfoRowLayout(props: {
             </span>
           </FactTarget>
         ) : null}
-        <FactRow {...fact("machine")}>
+        <FactRow {...fact("machine")} tooltip={{ text: row.machine.label, clipped: true }}>
           <ServerIcon aria-hidden="true" size={13} />
-          <span className="thread-info-card__fact-value">{row.machine.label}</span>
+          <span className="thread-info-card__fact-value" data-tooltip-clip="">{row.machine.label}</span>
           <span className="thread-info-card__fact-meta">{row.machine.local ? "this machine" : "peer"}</span>
         </FactRow>
         {row.branch ? (
           <FactTarget
             {...fact("branch")}
+            tooltip={{ text: row.branch.name, clipped: true }}
             shows={`${row.branch.name}, ${copied === "branch" ? "Copied" : row.branch.kind}`}
             action="Copy branch name"
             onActivate={copyFrom("branch", props.onCopyBranch)}
           >
             <BranchIcon aria-hidden="true" size={13} />
-            <span className="thread-info-card__fact-value thread-info-card__fact-value--mono">{row.branch.name}</span>
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--mono" data-tooltip-clip="">
+              {row.branch.name}
+            </span>
             {FACT_TEXT_GAP}
             <span className="thread-info-card__fact-meta">
               {copied === "branch" ? "Copied" : (
@@ -524,6 +538,7 @@ function ThreadInfoRowLayout(props: {
         {row.todos ? (
           <FactTarget
             {...fact("todos")}
+            tooltip={{ text: row.todos.lead, clipped: true }}
             shows={`${row.todos.lead}, ${formatOpenItemCount(row.todos)}`}
             action={`Show ${row.todos.noun}s${
               row.todos.unread > 0 ? `, ${row.todos.unread.toLocaleString()} unread` : ""
@@ -531,7 +546,7 @@ function ThreadInfoRowLayout(props: {
             onActivate={props.onShowTodos}
           >
             <TodoIcon aria-hidden="true" size={13} />
-            <span className="thread-info-card__fact-value thread-info-card__fact-value--clamp">
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--clamp" data-tooltip-clip="">
               {row.todos.lead}
             </span>
             {FACT_TEXT_GAP}
@@ -568,10 +583,30 @@ function ThreadInfoRowLayout(props: {
             <span className="thread-info-card__fact-meta">{prState}</span>
           </FactTarget>
         ) : null}
+        {row.messaging?.map((binding) => {
+          const PlatformIcon = MESSAGING_PLATFORM_ICONS[binding.platform];
+          return (
+            <FactRow
+              key={binding.bindingId}
+              {...fact(messagingCardFact(binding.bindingId))}
+              tooltip={{ text: binding.details }}
+            >
+              {PlatformIcon ? <PlatformIcon size={13} /> : (
+                <span aria-hidden="true" className="thread-info-card__platform">{binding.platform.slice(0, 2)}</span>
+              )}
+              <span className="thread-info-card__fact-value thread-info-card__fact-value--clamp">
+                {binding.within ? <span className="thread-info-card__aside">{binding.within} / </span> : null}
+                {binding.leaf}
+              </span>
+              {FACT_TEXT_GAP}
+              <span className="thread-info-card__fact-meta">{binding.kind}</span>
+            </FactRow>
+          );
+        })}
         {row.model ? (
-          <FactRow {...fact("model")}>
+          <FactRow {...fact("model")} tooltip={{ text: row.model, clipped: true }}>
             <PricingIcon aria-hidden="true" size={13} />
-            <span className="thread-info-card__fact-value">{row.model}</span>
+            <span className="thread-info-card__fact-value" data-tooltip-clip="">{row.model}</span>
             <span className="thread-info-card__fact-meta">
               {cost.state === "loading" ? <span className="thread-info-card__skeleton thread-info-card__skeleton--small" /> : costLabel}
             </span>
@@ -620,19 +655,21 @@ const FACT_TEXT_GAP = " ";
 function FactTarget(props: {
   fact: ThreadInfoFact;
   pointed?: "odd" | "even";
+  tooltip?: FactTooltip;
   shows: string;
   action: string;
   onActivate?: () => void;
   children: ReactNode;
 }) {
   if (!props.onActivate) {
-    return <FactRow fact={props.fact} pointed={props.pointed}>{props.children}</FactRow>;
+    return <FactRow fact={props.fact} pointed={props.pointed} tooltip={props.tooltip}>{props.children}</FactRow>;
   }
   return (
     <button
       aria-label={`${props.shows}. ${props.action}`}
-      className={factClassName(props.pointed, "thread-info-card__fact thread-info-card__fact--target")}
+      className={factClassName(props.pointed, "thread-info-card__fact thread-info-card__fact--target", props.tooltip)}
       data-fact={props.fact}
+      {...factTooltipAttributes(props.tooltip)}
       tabIndex={-1}
       type="button"
       onClick={props.onActivate}
@@ -642,16 +679,42 @@ function FactTarget(props: {
   );
 }
 
-function FactRow(props: { fact: ThreadInfoFact; pointed?: "odd" | "even"; children: ReactNode }) {
+function FactRow(props: {
+  fact: ThreadInfoFact;
+  pointed?: "odd" | "even";
+  tooltip?: FactTooltip;
+  children: ReactNode;
+}) {
   return (
-    <div className={factClassName(props.pointed, "thread-info-card__fact")} data-fact={props.fact}>
+    <div
+      className={factClassName(props.pointed, "thread-info-card__fact", props.tooltip)}
+      data-fact={props.fact}
+      {...factTooltipAttributes(props.tooltip)}
+    >
       {props.children}
     </div>
   );
 }
 
-function factClassName(pointed: "odd" | "even" | undefined, base: string): string {
+/**
+ * What a row holds that the card does not show: a folder's path, a
+ * binding's full names. `clipped` shows it only while the row's
+ * `data-tooltip-clip` text is cut short, so a tooltip never repeats what
+ * the row already says.
+ */
+type FactTooltip = { text: string; clipped?: boolean };
+
+function factTooltipAttributes(tooltip: FactTooltip | undefined): Record<string, string> {
+  if (!tooltip?.text) return {};
+  return {
+    "data-tooltip": tooltip.text,
+    ...(tooltip.clipped ? { "data-tooltip-if-clipped": "" } : {}),
+  };
+}
+
+function factClassName(pointed: "odd" | "even" | undefined, base: string, tooltip?: FactTooltip): string {
+  const withTooltip = tooltip?.text ? `${base} tooltip-target` : base;
   return pointed
-    ? `${base} thread-info-card__fact--pointed thread-info-card__fact--pointed-${pointed}`
-    : base;
+    ? `${withTooltip} thread-info-card__fact--pointed thread-info-card__fact--pointed-${pointed}`
+    : withTooltip;
 }

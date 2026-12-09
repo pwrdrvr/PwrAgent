@@ -16,7 +16,6 @@ import {
   type NavigationThreadSummary,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
-import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import { isKeptAtTopThread } from "@pwragent/shared/thread-pins";
 import { DraftIcon, LockIcon, MoreVerticalIcon, PinIcon, SmileyIcon } from "../../icons";
 import { InstanceGlyph } from "../federation/InstanceGlyph";
@@ -25,6 +24,11 @@ import {
   formatMessagingPlatformName,
   MESSAGING_PLATFORM_ICONS,
 } from "../../lib/messaging-platform-branding";
+import {
+  formatBindingDetails,
+  formatBindingLabel,
+  messagingCardFact,
+} from "../../lib/messaging-binding-display";
 import { useEventCallback } from "../../lib/useEventCallback";
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
@@ -1002,7 +1006,7 @@ function BindingChip(props: {
   const Icon = MESSAGING_PLATFORM_ICONS[binding.platform];
   const platformLabel = formatMessagingPlatformName(binding.platform);
   const label = formatBindingLabel(binding);
-  const tooltip = formatBindingTooltip(binding);
+  const tooltip = formatBindingDetails(binding);
   // aria-label needs to be a single line (screen readers), so flatten
   // the multi-line tooltip into a comma-separated form.
   const ariaTooltip = tooltip.replace(/\n/g, ", ");
@@ -1041,18 +1045,20 @@ function BindingChip(props: {
   };
 
   return (
-    // Portal-rendered tooltip via useViewportTooltip — escapes the
-    // sidebar scroll container's overflow clip and clamps to viewport
-    // bounds. CSS-pseudo tooltip-target wouldn't work here: the
-    // sidebar scroll region clips ::after pseudo-elements.
+    // The pointer gets the row's thread card, whose binding row this chip
+    // marks (`data-card-fact`). Keyboard focus closes that card, so a
+    // visible focus still gets the details as a portal tooltip.
     <span ref={wrapRef} className="thread-row__chip-wrap">
       <span
         role="button"
         tabIndex={onUnbind ? 0 : -1}
         className="thread-row__chip thread-row__chip--binding"
-        onMouseEnter={(event) => tooltipController.show(event.currentTarget, tooltip)}
-        onMouseLeave={tooltipController.hide}
-        onFocus={(event) => tooltipController.show(event.currentTarget, tooltip)}
+        data-card-fact={messagingCardFact(binding.bindingId)}
+        onFocus={(event) => {
+          if (event.currentTarget.matches(":focus-visible")) {
+            tooltipController.show(event.currentTarget, tooltip);
+          }
+        }}
         onBlur={tooltipController.hide}
         aria-label={ariaLabel}
         aria-haspopup={onUnbind ? "menu" : undefined}
@@ -1111,200 +1117,6 @@ function BindingChip(props: {
       {tooltipController.tooltipNode}
     </span>
   );
-}
-
-const CHIP_LEAF_MAX_CHARS = 20;
-
-export function elide(value: string, max = CHIP_LEAF_MAX_CHARS): string {
-  const trimmed = value.trim();
-  if (trimmed.length <= max) return trimmed;
-  return `${graphemePrefix(trimmed, max - 1).trimEnd()}…`;
-}
-
-/**
- * Chip label: pure ancestry breadcrumb. The leaf segment is elided to
- * ~20 chars so a long topic/thread name doesn't blow up the row width.
- * Earlier ancestors stay full-length (they're typically short — server
- * names, channel names) and are critical for context.
- *
- *   DM       →  <peer>            (or "Direct message" if no peer)
- *   topic    →  <supergroup>/<topic-elided>
- *                or <supergroup>/Topic        when topic name unknown
- *                or Topic                      when neither is known
- *   channel  →  Telegram: <group>            (or "Group")
- *               Discord:  <server>/#<channel>
- *   thread   →  Discord: <server>/#<channel>/<thread-elided>
- */
-/**
- * A Slack multi-person DM (mpim) is stored as conversationKind "channel"
- * (the routing key can't distinguish it), but its resolved title is always
- * Slack's reserved `mpdm-…` name — so the display can classify it as a group
- * DM rather than mislabelling it "Channel" / "Server channel".
- */
-function isSlackGroupDmBinding(
-  binding: MessagingThreadBindingSummary,
-): boolean {
-  return (
-    binding.platform === "slack"
-    && binding.conversationKind === "channel"
-    && (binding.conversationTitle?.trim().toLowerCase().startsWith("mpdm") ?? false)
-  );
-}
-
-/** Best-effort member list from an mpdm title (`mpdm-a--b--c-1` → "a, b, c"). */
-function slackGroupDmMembers(title: string): string {
-  return title
-    .trim()
-    .replace(/^mpdm-/i, "")
-    .replace(/-\d+$/, "")
-    .split("--")
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .join(", ");
-}
-
-function formatBindingLabel(binding: MessagingThreadBindingSummary): string {
-  const title = binding.conversationTitle?.trim();
-  const parent = binding.parentTitle?.trim();
-  const ancestor = binding.ancestorTitle?.trim();
-  const platform = binding.platform;
-
-  if (isSlackGroupDmBinding(binding)) {
-    const members = title ? slackGroupDmMembers(title) : "";
-    return members ? `Group DM: ${elide(members, 22)}` : "Group DM";
-  }
-
-  switch (binding.conversationKind) {
-    case "dm":
-      return title ? elide(title) : "Direct message";
-    case "topic":
-      // Topic name alone is usually our own desktop thread title —
-      // redundant with the row title shown directly above the chip.
-      // Only show topic name when we ALSO have the supergroup parent
-      // so the breadcrumb actually carries the supergroup context.
-      // Without parent, fall back to literal "Topic".
-      if (parent) {
-        return title ? `${parent}/${elide(title)}` : `${parent}/Topic`;
-      }
-      return "Topic";
-    case "thread":
-      if (ancestor && parent) {
-        return title
-          ? `${ancestor}/#${parent}/${elide(title)}`
-          : `${ancestor}/#${parent}/Thread`;
-      }
-      if (parent) {
-        return title ? `#${parent}/${elide(title)}` : `#${parent}/Thread`;
-      }
-      return "Thread";
-    case "channel":
-      if (platform === "telegram") {
-        // For Telegram non-topic chats, the title IS the
-        // (super)group name — that's the breadcrumb itself.
-        return title ? elide(title, 28) : "Group";
-      }
-      if (platform === "slack") {
-        return title ? `#${elide(title, 28)}` : "Channel";
-      }
-      // Discord. Thread messages are still kind="channel" (kind drives
-      // binding lookup, can't change), so we distinguish by data
-      // shape: ancestorTitle populated → it's a thread (3-level).
-      // Layout:
-      //   thread:  <server>/#<channel>/<thread-elided>
-      //   channel: <server>/#<channel>
-      //   bare:    Channel
-      if (ancestor && parent && title) {
-        return `${ancestor}/#${parent}/${elide(title)}`;
-      }
-      if (parent && title) return `${parent}/#${elide(title, 22)}`;
-      if (parent) return `${parent}/Channel`;
-      return "Channel";
-    default:
-      // Pre-kind legacy bindings — best effort.
-      return title ? elide(title) : binding.platform;
-  }
-}
-
-/**
- * Tooltip is multi-line: platform first, then conversation type, then
- * each available ancestry segment labelled by its role on that
- * platform. Renders nothing for fields the adapter hasn't populated.
- * `\n` is honored by browser native title-attribute tooltips.
- */
-function formatBindingTooltip(binding: MessagingThreadBindingSummary): string {
-  const lines: string[] = [];
-  lines.push(formatMessagingPlatformName(binding.platform));
-  lines.push(`Type: ${formatConversationType(binding)}`);
-
-  const title = binding.conversationTitle?.trim();
-  const parent = binding.parentTitle?.trim();
-  const ancestor = binding.ancestorTitle?.trim();
-  const platform = binding.platform;
-
-  switch (binding.conversationKind) {
-    case "dm":
-      if (title) lines.push(`Peer: ${title}`);
-      break;
-    case "topic":
-      if (parent) lines.push(`SuperGroup: ${parent}`);
-      if (title) lines.push(`Topic: ${title}`);
-      break;
-    case "thread":
-      if (ancestor) lines.push(`Server: ${ancestor}`);
-      if (parent) lines.push(`Channel: #${parent}`);
-      if (title) lines.push(`Thread: ${title}`);
-      break;
-    case "channel":
-      if (isSlackGroupDmBinding(binding)) {
-        const members = title ? slackGroupDmMembers(title) : "";
-        if (members) lines.push(`With: ${members}`);
-      } else if (platform === "telegram") {
-        if (title) lines.push(`Group: ${title}`);
-      } else if (ancestor) {
-        // Discord thread — 3 levels: server / channel / thread.
-        // The kind stays "channel" for routing; thread is inferred from
-        // ancestorTitle being populated.
-        lines.push(`Server: ${ancestor}`);
-        if (parent) lines.push(`Channel: #${parent}`);
-        if (title) lines.push(`Thread: ${title}`);
-      } else {
-        // Discord regular guild channel — 2 levels: server / channel.
-        if (parent) lines.push(`Server: ${parent}`);
-        if (title) lines.push(`Channel: #${title}`);
-      }
-      break;
-    default:
-      if (title) lines.push(`Title: ${title}`);
-      break;
-  }
-  return lines.join("\n");
-}
-
-function formatConversationType(binding: MessagingThreadBindingSummary): string {
-  if (isSlackGroupDmBinding(binding)) return "Group DM";
-  const platform = binding.platform;
-  switch (binding.conversationKind) {
-    case "dm":
-      return "Direct message";
-    case "topic":
-      return "SuperGroup topic";
-    case "thread":
-      return "Server thread";
-    case "channel":
-      // Telegram lumps Group + SuperGroup into kind="channel" today
-      // (we don't yet propagate chat.type). Topic-bound chats are
-      // reported as kind="topic" — and topics imply a SuperGroup —
-      // so when we see kind="channel" on Telegram we can't tell
-      // which. Render the honest "Group or SuperGroup" until the
-      // adapter starts forwarding chat.type explicitly.
-      if (platform === "telegram") return "Group or SuperGroup";
-      // Discord thread is also kind="channel" (the binding key
-      // depends on it, can't change). Distinguish by ancestorTitle
-      // being populated — see Discord adapter channelFromDiscord.
-      return binding.ancestorTitle ? "Server thread" : "Server channel";
-    default:
-      return "Conversation";
-  }
 }
 
 /** Whether a PR's chip names its repository (`org/repo#12`), not just `#12`. */

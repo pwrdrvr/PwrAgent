@@ -24,6 +24,19 @@ function tooltipTargetAt(node: EventTarget | null): HTMLElement | null {
     : null;
 }
 
+/**
+ * `data-tooltip-if-clipped` opens the tooltip only while text it names is cut
+ * short: the target itself, or its `data-tooltip-clip` descendants, by an
+ * ellipsis or a line clamp. A tooltip that repeats the visible text is noise.
+ */
+export function isTooltipTextClipped(element: HTMLElement): boolean {
+  const measured = element.hasAttribute("data-tooltip-clip")
+    ? [element]
+    : Array.from(element.querySelectorAll<HTMLElement>("[data-tooltip-clip]"));
+  return measured.some((node) =>
+    node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight);
+}
+
 function isFocusVisible(element: Element): boolean {
   try {
     return element.matches(":focus-visible");
@@ -86,6 +99,9 @@ export function DataTooltipLayer() {
     const open = (element: HTMLElement, via: Anchor["via"]): void => {
       let content = element.getAttribute("data-tooltip");
       if (!content) {
+        return;
+      }
+      if (element.hasAttribute("data-tooltip-if-clipped") && !isTooltipTextClipped(element)) {
         return;
       }
       release();

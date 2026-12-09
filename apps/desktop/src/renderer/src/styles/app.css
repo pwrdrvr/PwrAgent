@@ -11402,6 +11402,14 @@ button.stack-display__thread,
   color: var(--text-muted);
 }
 
+/* A messaging platform with no mark: its first letters, as the row chip draws it. */
+.thread-info-card__platform {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
 .thread-info-card__fact--target {
   cursor: pointer;
 }

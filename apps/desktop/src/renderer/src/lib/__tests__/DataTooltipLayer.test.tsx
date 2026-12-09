@@ -242,4 +242,36 @@ describe("DataTooltipLayer", () => {
       expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     });
   });
+  it("opens a clipped-only tooltip only while its text is cut short", () => {
+    let clipped = false;
+    const scrollWidth = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.hasAttribute("data-tooltip-clip") && clipped ? 240 : 120;
+      });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(120);
+    render(
+      <>
+        <DataTooltipLayer />
+        <div
+          data-testid="row"
+          className="tooltip-target"
+          data-tooltip="feat/a-branch-name-longer-than-its-row"
+          data-tooltip-if-clipped=""
+        >
+          <span data-tooltip-clip="">feat/a-branch-name-longer-than-its-row</span>
+        </div>
+      </>,
+    );
+    const row = screen.getByTestId("row");
+
+    // Whole on screen: the tooltip would only repeat it.
+    enter(row);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    leave(row);
+
+    clipped = true;
+    enter(row);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("feat/a-branch-name-longer-than-its-row");
+    expect(scrollWidth).toHaveBeenCalled();
+  });
 });

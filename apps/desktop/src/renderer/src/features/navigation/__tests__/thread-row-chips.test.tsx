@@ -297,6 +297,16 @@ describe("ThreadRow chip flow", () => {
     ).toBeNull();
   });
 
+  it("hands a pointed-at binding chip to the row's card, not a tooltip of its own", () => {
+    const { container } = renderRow();
+    const chip = container.querySelector<HTMLElement>(".thread-row__chip--binding")!;
+    // The card marks the matching binding row (`messaging:<bindingId>`).
+    expect(chip).toHaveAttribute("data-card-fact", `messaging:${telegramBinding.bindingId}`);
+    fireEvent.mouseEnter(chip);
+    fireEvent.mouseOver(chip);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
   it("uses span[role=button] for the binding chip (not nested <button>)", () => {
     const { container } = renderRow();
     const bindingChip = container.querySelector(".thread-row__chip--binding");
