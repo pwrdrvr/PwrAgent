@@ -6,6 +6,7 @@ import {
 import { mergeGithubEnterpriseHosts } from "@pwragent/shared/github-enterprise-hosts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { getMainLogger } from "../log";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { readEnterpriseGithubToken } from "./github-enterprise-auth";
@@ -27,6 +28,35 @@ export const FACTORY_BOARD_TOKEN_BUCKET_REFILL_PER_MINUTE = 128;
 export const PROJECT_CARD_TOKEN_BUCKET_CAPACITY = 24;
 export const PROJECT_CARD_TOKEN_BUCKET_REFILL_PER_MINUTE = 24;
 
+const forgeCiLog = getMainLogger("pwragent:forge-ci");
+const MAX_CONDITIONAL_CACHE_ENTRIES = 256;
+
+type HostCooldownState = {
+  /** Deadline for background/shared requests (rate limit or transient outage). */
+  until: number;
+  /** Deadline for explicit provider rate limits (429 / 403 rate-limit headers). */
+  rateLimitedUntil: number;
+};
+type CooldownKind = "rate_limit" | "outage";
+type CooldownDetails = {
+  provider: ForgeRepository["provider"];
+  host: string;
+  source: ForgeRequestSource;
+  kind: CooldownKind;
+  status?: number;
+  code?: string;
+  retryAfter?: string;
+  rateLimitRemaining?: string;
+  rateLimitResetAt?: string;
+  path?: string;
+  error?: string;
+};
+type AnnotatedForgeError = ForgeReadError & {
+  providerReported?: boolean;
+  cooldownHandled?: boolean;
+  httpStatus?: number;
+};
+
 type Payload = Record<string, unknown>;
 type Artifact = { id?: number; jobId?: number; name?: string; sizeBytes?: number; expired?: boolean; expiresAt?: string; createdAt?: string; fileType?: string; url: string };
 type Read = (repo: ForgeRepository, endpoint: string, signal?: AbortSignal, raw?: boolean) => Promise<unknown>;
@@ -47,6 +77,8 @@ export type GithubRequest = {
   downloadArtifact?: string;
   /** Apply a profile’s enterprise account selection for Continue After. */
   enterpriseCi?: boolean;
+  /** Send If-None-Match and reuse cached JSON GET bodies on HTTP 304 Not Modified. */
+  conditional?: boolean;
   /** Last synchronous check after admission and authentication, before sending a write. */
   prepareDispatch?: () => Promise<void>;
   beforeDispatch?: () => void;
@@ -132,7 +164,8 @@ async function readGithubErrorReason(response: Response): Promise<string | undef
 
 export class ForgeCiClient {
   private readonly slotsByHost = new Map<string, ForgeRequestSlots>();
-  private readonly cooldowns = new Map<string, number>();
+  private readonly cooldowns = new Map<string, HostCooldownState>();
+  private readonly conditionalCache = new Map<string, { etag: string; value: unknown }>();
   private readonly operatorMergePreflightBudgets = new ForgeHostTokenBuckets();
   private readonly factoryBoardBudgets = new ForgeHostTokenBuckets({
     capacity: FACTORY_BOARD_TOKEN_BUCKET_CAPACITY,
@@ -149,6 +182,7 @@ export class ForgeCiClient {
     read?: Read;
     fetch?: typeof fetch;
     githubToken?: (host: string) => Promise<string | null>;
+    logger?: { warn(message: string, details?: Record<string, unknown>): void };
   }) {}
 
   private slotsFor(key: string): ForgeRequestSlots {
@@ -297,7 +331,7 @@ export class ForgeCiClient {
     r: ForgeRepository, request: GithubRequest, signal: AbortSignal | undefined, source: ForgeRequestSource,
   ): Promise<unknown> {
     if (r.provider !== "github") throw new ForgeReadError("unsupported_provider", "This tool supports GitHub repositories only.");
-    return this.admit(r, signal, () => this.github(r, request, signal), source);
+    return this.admit(r, signal, () => this.github(r, request, signal, undefined, source), source, request.graphql ? "graphql" : request.path);
   }
 
   /** Bind the preflight and approval to one credential for the life of a card action. */
@@ -317,8 +351,8 @@ export class ForgeCiClient {
             throw new ForgeReadError("unauthenticated", "The GitHub account changed during approval. Review the deployment again.");
           }
           return await credential.token;
-        },
-      ));
+        }, "shared",
+      ), "shared", request.graphql ? "graphql" : request.path);
     });
   }
 
@@ -330,7 +364,7 @@ export class ForgeCiClient {
 
   /** Run other work for a host (a gh subprocess) under the same admission. */
   async withGithubAdmission<T>(r: ForgeRepository, signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
-    return this.admit(r, signal, work);
+    return this.admit(r, signal, work, "shared", "gh-cli");
   }
 
   private async read(
@@ -339,19 +373,19 @@ export class ForgeCiClient {
     return this.admit(r, signal, async () => {
       if (this.options.read) return await this.options.read(r, endpoint, signal, raw);
       if (r.provider === "gitlab") return await this.options.gitlab.readApi(r.host, endpoint, signal, raw);
-      return await this.github(r, { path: endpoint, raw }, signal);
-    }, source);
+      return await this.github(r, { path: endpoint, raw }, signal, undefined, source);
+    }, source, endpoint);
   }
 
   private async admit<T>(
-    r: ForgeRepository, signal: AbortSignal | undefined, work: () => Promise<T>, source: ForgeRequestSource = "shared",
+    r: ForgeRepository, signal: AbortSignal | undefined, work: () => Promise<T>, source: ForgeRequestSource = "shared", path?: string,
   ): Promise<T> {
     signal?.throwIfAborted();
     const key = forgeHostBucketKey(r.provider, r.host);
-    this.assertAvailable(r.provider, r.host, key);
+    this.assertAvailable(r.provider, r.host, key, source);
     try {
       return await this.slotsFor(key).run(signal, async () => {
-        this.assertAvailable(r.provider, r.host, key);
+        this.assertAvailable(r.provider, r.host, key, source);
         // GitLab's existing transport owns its own admission token.
         if (r.provider === "github") {
           const reserved = source === "operator_merge_preflight"
@@ -370,7 +404,7 @@ export class ForgeCiClient {
           return await work();
         } catch (error) {
           if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
-          throw this.requestError(r, key, error);
+          throw this.requestError(r, key, error, source, path);
         }
       });
     } catch (error) {
@@ -380,28 +414,96 @@ export class ForgeCiClient {
     }
   }
 
-  private assertAvailable(provider: ForgeRepository["provider"], host: string, key: string): void {
+  private assertAvailable(provider: ForgeRepository["provider"], host: string, key: string, source: ForgeRequestSource): void {
     if (!this.options.enabled(provider)) throw new ForgeReadError("provider_disabled", `${provider} is disabled in Settings → Git.`);
     if (!getForgeHostRegistry().isHostEnabled(provider, host)) {
       throw new ForgeReadError("provider_disabled", `${host} is disabled in Settings → Git.`);
     }
-    const retryAt = this.cooldowns.get(key) ?? 0;
-    if (retryAt > Date.now()) throw new ForgeReadError("rate_limited", `Provider cooldown is active; retry after ${new Date(retryAt).toISOString()}.`);
+    const state = this.cooldowns.get(key);
+    // An operator-clicked merge preflight honors explicit rate limits, but a single
+    // transient 5xx/timeout on a background poll never locks out a manual Merge click.
+    const retryAt = source === "operator_merge_preflight" ? state?.rateLimitedUntil ?? 0 : state?.until ?? 0;
+    if (retryAt > Date.now()) {
+      const rateLimited = source === "operator_merge_preflight" || (state?.rateLimitedUntil ?? 0) >= retryAt;
+      throw new ForgeReadError(
+        "rate_limited",
+        `Provider cooldown is active (${rateLimited ? "rate limited" : "provider error"}); retry after ${new Date(retryAt).toISOString()}.`,
+      );
+    }
   }
 
-  private extendCooldown(key: string, deadline: number): void {
-    this.cooldowns.set(key, Math.max(this.cooldowns.get(key) ?? 0, deadline));
+  private extendCooldown(key: string, deadline: number, details: CooldownDetails): void {
+    const prev = this.cooldowns.get(key);
+    const prevUntil = prev?.until ?? 0;
+    const prevRateLimitedUntil = prev?.rateLimitedUntil ?? 0;
+    const nextUntil = Math.max(prevUntil, deadline);
+    const nextRateLimitedUntil = details.kind === "rate_limit"
+      ? Math.max(prevRateLimitedUntil, deadline)
+      : prevRateLimitedUntil;
+    this.cooldowns.set(key, { until: nextUntil, rateLimitedUntil: nextRateLimitedUntil });
+    if (nextUntil > prevUntil || nextRateLimitedUntil > prevRateLimitedUntil) {
+      const effectiveDeadline = details.kind === "rate_limit" ? nextRateLimitedUntil : nextUntil;
+      const now = Date.now();
+      (this.options.logger ?? forgeCiLog).warn("forge provider cooldown armed", {
+        hostKey: key,
+        provider: details.provider,
+        host: details.host,
+        source: details.source,
+        kind: details.kind,
+        ...(details.status !== undefined ? { status: details.status } : {}),
+        ...(details.code ? { code: details.code } : {}),
+        ...(details.retryAfter ? { retryAfter: details.retryAfter } : {}),
+        ...(details.rateLimitRemaining ? { rateLimitRemaining: details.rateLimitRemaining } : {}),
+        ...(details.rateLimitResetAt ? { rateLimitResetAt: details.rateLimitResetAt } : {}),
+        ...(details.path ? { path: redactForgeLog(details.path.split("?")[0] ?? "").slice(0, 160) } : {}),
+        retryAt: new Date(effectiveDeadline).toISOString(),
+        durationMs: Math.max(0, effectiveDeadline - now),
+        ...(details.error ? { error: redactForgeLog(details.error).slice(0, 200) } : {}),
+      });
+    }
   }
 
-  private requestError(r: ForgeRepository, key: string, error: unknown): ForgeReadError {
+  private writeConditionalCache(key: string, entry: { etag: string; value: unknown }): void {
+    this.conditionalCache.delete(key);
+    this.conditionalCache.set(key, entry);
+    while (this.conditionalCache.size > MAX_CONDITIONAL_CACHE_ENTRIES) {
+      const oldest = this.conditionalCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.conditionalCache.delete(oldest);
+    }
+  }
+
+  private requestError(
+    r: ForgeRepository, key: string, error: unknown, source: ForgeRequestSource, path?: string,
+  ): ForgeReadError {
     if (error instanceof ForgeRequestQueueFull) return new ForgeReadError("busy", error.message);
     if (error instanceof GitLabBudgetDeferred) return new ForgeReadError("rate_limited", error.message);
     if (error instanceof GitLabReadError) {
-      if (error.retryAt || error.status >= 500) this.extendCooldown(key, error.retryAt ?? Date.now() + 60_000);
+      if (error.retryAt || error.status >= 500) {
+        this.extendCooldown(key, error.retryAt ?? Date.now() + 60_000, {
+          provider: r.provider,
+          host: r.host,
+          source,
+          kind: error.status === 429 ? "rate_limit" : "outage",
+          status: error.status,
+          path,
+          error: error.message,
+        });
+      }
       return new ForgeReadError(error.status === 429 ? "rate_limited" : error.status === 401 ? "unauthenticated" : error.status === 403 ? "forbidden" : error.status === 404 ? "not_found" : error.status === 413 ? "response_too_large" : "provider_error", error.message);
     }
-    if (!(error instanceof ForgeReadError) || ["rate_limited", "provider_error"].includes(error.code) && !(error as ForgeReadError & { providerReported?: boolean }).providerReported) {
-      this.extendCooldown(key, Date.now() + 60_000);
+    const annotated = error instanceof ForgeReadError ? error as AnnotatedForgeError : undefined;
+    if (!annotated || ["rate_limited", "provider_error"].includes(annotated.code) && !annotated.providerReported && !annotated.cooldownHandled) {
+      this.extendCooldown(key, Date.now() + 60_000, {
+        provider: r.provider,
+        host: r.host,
+        source,
+        kind: annotated?.code === "rate_limited" ? "rate_limit" : "outage",
+        ...(annotated?.httpStatus !== undefined ? { status: annotated.httpStatus } : {}),
+        ...(annotated ? { code: annotated.code } : {}),
+        path,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
     if (error instanceof ForgeReadError) return error;
     return new ForgeReadError("provider_error", `${r.provider} request failed on ${r.host}. Check CLI login for this host, read permissions, connectivity, and response size (16 MiB logs, 2 MiB metadata).`);
@@ -412,6 +514,7 @@ export class ForgeCiClient {
     request: GithubRequest,
     signal?: AbortSignal,
     readToken: () => Promise<string | null> = () => this.readToken(r.host, request.enterpriseCi),
+    source: ForgeRequestSource = "shared",
   ): Promise<unknown> {
     const raw = request.raw === true;
     const checkHost = request.enterpriseCi && r.host !== "github.com";
@@ -428,11 +531,23 @@ export class ForgeCiClient {
     const root = githubRestApiRoot(r.host);
     const url = request.graphql ? githubGraphqlApiUrl(r.host) : `${root}/${request.path}`;
     const method = request.graphql ? "POST" : request.method ?? "GET";
-    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: request.accept ?? "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+    const accept = request.accept ?? "application/vnd.github+json";
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: accept, "X-GitHub-Api-Version": "2022-11-28" };
     if (request.body !== undefined) headers["Content-Type"] = "application/json";
+    const useConditional = request.conditional === true && method === "GET" && !request.graphql && !raw && !request.downloadArtifact;
+    const conditionalKey = useConditional
+      ? `${forgeHostBucketKey("github", r.host)}|${createHash("sha256").update(token).digest("hex").slice(0, 16)}|${accept}|${request.path}`
+      : undefined;
+    const cachedConditional = conditionalKey ? this.conditionalCache.get(conditionalKey) : undefined;
+    if (cachedConditional) headers["If-None-Match"] = cachedConditional.etag;
     const requestBody = request.body === undefined ? undefined : JSON.stringify(request.body);
     request.beforeDispatch?.();
     let response = await fetcher(url, { method, signal: requestSignal, redirect: "manual", headers, ...(requestBody !== undefined ? { body: requestBody } : {}) });
+    if (response.status === 304 && conditionalKey && cachedConditional) {
+      const nextEtag = response.headers.get("etag") ?? cachedConditional.etag;
+      this.writeConditionalCache(conditionalKey, { etag: nextEtag, value: cachedConditional.value });
+      return cachedConditional.value;
+    }
     if ((raw || request.downloadArtifact) && response.status === 302) {
       const location = response.headers.get("location");
       let url: URL;
@@ -452,8 +567,21 @@ export class ForgeCiClient {
         const retryHeader = response.headers.get("retry-after");
         const retry = retryHeader && Number.isFinite(Number(retryHeader)) ? Date.now() + Number(retryHeader) * 1000 : Date.parse(retryHeader ?? "");
         const reset = Number(response.headers.get("x-ratelimit-reset")) * 1000;
-        this.extendCooldown(`github:${r.host}`, Math.max(Date.now() + 60_000, reset || 0, retry || 0));
-        throw new ForgeReadError("rate_limited", "GitHub rate limit reached. Respect the provider cooldown before retrying.");
+        const deadline = Math.max(Date.now() + 60_000, reset || 0, retry || 0);
+        this.extendCooldown(forgeHostBucketKey(r.provider, r.host), deadline, {
+          provider: r.provider,
+          host: r.host,
+          source,
+          kind: "rate_limit",
+          status: response.status,
+          code: "rate_limited",
+          ...(retryHeader ? { retryAfter: retryHeader } : {}),
+          ...(response.headers.get("x-ratelimit-remaining") !== null ? { rateLimitRemaining: response.headers.get("x-ratelimit-remaining")! } : {}),
+          ...(Number.isFinite(reset) && reset > 0 ? { rateLimitResetAt: new Date(reset).toISOString() } : {}),
+          path: request.graphql ? "graphql" : request.path,
+        });
+        const error = new ForgeReadError("rate_limited", "GitHub rate limit reached. Respect the provider cooldown before retrying.");
+        throw Object.assign(error, { cooldownHandled: true });
       }
       const reason = method === "GET" ? undefined : await readGithubErrorReason(response);
       const code = response.status === 401 ? "unauthenticated" : response.status === 403 ? "forbidden" : response.status === 404 ? "not_found" : response.status === 410 && request.downloadArtifact ? "artifact_expired" : response.status === 409 ? "conflict" : response.status === 422 ? "rejected" : "provider_error";
@@ -463,7 +591,7 @@ export class ForgeCiClient {
           ? `GitHub returned HTTP ${response.status}. Check ${r.host} login, required read permissions (Actions, Checks or commit statuses) and repository access; expired logs may be unavailable.`
           : `GitHub returned HTTP ${response.status}. Check ${r.host} login and that your account can write to this repository.`);
       // A refusal GitHub explained is an answer, not an outage: no cooldown.
-      if (reason) Object.assign(error, { providerReported: true });
+      Object.assign(error, { httpStatus: response.status, ...(reason ? { providerReported: true } : {}) });
       throw error;
     }
     if (request.downloadArtifact) {
@@ -510,6 +638,10 @@ export class ForgeCiClient {
         const error = new ForgeReadError("rejected", `GitHub GraphQL refused the request: ${redactForgeLog(String(errors[0]?.message ?? "unknown error")).slice(0, 600)}`);
         throw Object.assign(error, { providerReported: true });
       }
+    }
+    if (conditionalKey) {
+      const etag = response.headers.get("etag");
+      if (etag) this.writeConditionalCache(conditionalKey, { etag, value: parsed });
     }
     return parsed;
   }

@@ -270,7 +270,7 @@ import { approveGithubCiDeployment, CiDeploymentReviewRefusal } from "../thread-
 import { FORGE_AGENT_TOOL_GROUP_LABELS, resolveForgeAgentToolAccess } from "@pwragent/shared/contracts/forge-agent-tools";
 import type { ReviewThreadTodoCiDeploymentRequest } from "@pwragent/shared/contracts/thread-todos";
 import type { ThreadDependencyCiRunObservation } from "@pwragent/shared/contracts/thread-dependencies";
-import { mergeCommitOf, readMergeBuild } from "../app-server/thread-dependency-merge-builds";
+import { MergeBuildReadCache, mergeBuildPollDelay, mergeCommitOf, readMergeBuild } from "../app-server/thread-dependency-merge-builds";
 import {
   getProjectForgeAutomationIndex,
   summarizeProjectHeldWakeup,
@@ -1738,6 +1738,7 @@ class DesktopAppServerService {
   private unsubscribeResourceCheckouts?: () => void;
   private threadDependencyCiRunPoller: ThreadDependencyCiRunPoller | undefined;
   private threadDependencyMergeBuildPoller: ThreadDependencyCiRunPoller<ThreadDependencyMergeBuildObservation> | undefined;
+  private readonly mergeBuildReadCache = new MergeBuildReadCache();
   /** Open CI approval cards' runs, read until GitHub no longer holds their gates. */
   private ciApprovalPoller: ThreadDependencyCiRunPoller | undefined;
   /** The latest check of each run an approval card waits on. Memory only. */
@@ -14547,6 +14548,7 @@ class DesktopAppServerService {
     this.threadDependencyCiRunPoller = undefined;
     this.threadDependencyMergeBuildPoller?.dispose();
     this.threadDependencyMergeBuildPoller = undefined;
+    this.mergeBuildReadCache.clear();
     this.ciApprovalPoller?.dispose();
     this.ciApprovalPoller = undefined;
     this.ciApprovalRuns.clear();
@@ -15169,6 +15171,7 @@ class DesktopAppServerService {
       read: async (prUrl) => await this.readDependencyMergeBuild(prUrl),
       failed: (_prUrl, error, code, now) => ({ status: "unknown", error, ...code ? { errorCode: code } : {}, checkedAt: now }),
       observe: async (prUrl, observation) => await this.getThreadDependencyCoordinator().handleMergeBuildObservation(prUrl, observation),
+      pollDelay: mergeBuildPollDelay,
     });
     return this.threadDependencyMergeBuildPoller;
   }
@@ -15182,9 +15185,10 @@ class DesktopAppServerService {
     const mergeCommitSha = mergeCommitOf(details);
     const mergedAt = details?.mergedAt ? Date.parse(details.mergedAt) : pr.mergedAt ?? Number.NaN;
     const client = this.getForgeCiClient();
-    return await readMergeBuild(async (target, path) => target.provider === "gitlab"
+    const get = this.mergeBuildReadCache.wrap(async (target, path) => target.provider === "gitlab"
       ? await client.readGitlab(target, path)
-      : await client.requestGithub(target, { path }), {
+      : await client.requestGithub(target, { path, conditional: true }));
+    return await readMergeBuild(get, {
       repository, mergeCommitSha,
       ...details?.baseBranch ?? pr.baseRefName ? { baseBranch: details?.baseBranch ?? pr.baseRefName } : {},
       ...Number.isFinite(mergedAt) ? { mergedAt } : {},
@@ -15229,7 +15233,7 @@ class DesktopAppServerService {
     const ref = parseCiRunUrl(url, this.ciRunUrlOptions());
     if (!ref || ref.repository.provider !== "github") throw new Error(`Not a GitHub Actions run PwrAgent may read: ${CI_RUN_URL_FORMS}.`);
     const client = this.getForgeCiClient();
-    return await readGithubRunGates(async (repository, path) => await client.requestGithub(repository, { path, enterpriseCi: true }), ref, Date.now());
+    return await readGithubRunGates(async (repository, path) => await client.requestGithub(repository, { path, enterpriseCi: true, conditional: true }), ref, Date.now());
   }
 
   /** Lets CI approval cards approve their gates on this owner's GitHub sign-in. */
@@ -15284,7 +15288,7 @@ class DesktopAppServerService {
     const client = this.getForgeCiClient();
     return await readCiRun(async (repository, path) => repository.provider === "gitlab"
       ? await client.readGitlab(repository, path)
-      : await client.requestGithub(repository, { path, enterpriseCi: true }), ref, Date.now());
+      : await client.requestGithub(repository, { path, enterpriseCi: true, conditional: true }), ref, Date.now());
   }
 
   private ciRunUrlOptions(): CiRunUrlOptions {

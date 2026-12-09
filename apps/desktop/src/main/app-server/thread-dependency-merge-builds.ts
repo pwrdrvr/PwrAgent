@@ -43,6 +43,89 @@ export const MERGE_BUILD_NO_CHECKS_MS = 20 * 60_000;
 export const MERGE_BUILD_GONE_CHECKS = 3;
 /** Any failure that lasts this long ends the wait, so no wait polls forever. */
 export const MERGE_BUILD_UNREADABLE_MS = 24 * 60 * 60_000;
+/** Post-merge builds cannot decide within the first minute, so poll every 60 s for ten minutes, then every 2 min. */
+export const MERGE_BUILD_POLL_FAST_MS = 60_000;
+export const MERGE_BUILD_POLL_SLOW_MS = 120_000;
+export const MERGE_BUILD_READ_CACHE_TTL_MS = 55_000;
+const MERGE_BUILD_READ_CACHE_MAX_ENTRIES = 256;
+
+export function mergeBuildPollDelay(firstCheckedAt: number, now: number): number {
+  return now - firstCheckedAt < 10 * 60_000 ? MERGE_BUILD_POLL_FAST_MS : MERGE_BUILD_POLL_SLOW_MS;
+}
+
+const IMMUTABLE_GITHUB_COMPARE_PATTERN = /\/compare\/[0-9a-f]{40}(?:[0-9a-f]{24})?\.\.\.[0-9a-f]{40}(?:[0-9a-f]{24})?(?:\?|$)/i;
+const IMMUTABLE_GITLAB_MERGE_BASE_PATTERN = /\/repository\/merge_base\?refs%5B%5D=[0-9a-f]{40}(?:[0-9a-f]{24})?&refs%5B%5D=[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+function isImmutableAncestryPath(path: string): boolean {
+  return IMMUTABLE_GITHUB_COMPARE_PATTERN.test(path) || IMMUTABLE_GITLAB_MERGE_BASE_PATTERN.test(path);
+}
+
+/**
+ * Coalesces duplicate merge-build reads across concurrent or back-to-back
+ * merged PRs watching the same `(repository, sha)` or branch head. Mutable
+ * check/branch reads stay cached just under one poll interval so a single
+ * watch still refreshes every tick; SHA-to-SHA ancestry checks are immutable.
+ * Rejected reads are never cached.
+ */
+export class MergeBuildReadCache {
+  private readonly entries = new Map<string, { value: unknown; expiresAt: number }>();
+  private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly now: () => number;
+
+  constructor(options: { ttlMs?: number; maxEntries?: number; now?: () => number } = {}) {
+    this.ttlMs = options.ttlMs ?? MERGE_BUILD_READ_CACHE_TTL_MS;
+    this.maxEntries = options.maxEntries ?? MERGE_BUILD_READ_CACHE_MAX_ENTRIES;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  wrap(get: MergeBuildGet): MergeBuildGet {
+    return (repository, path) => this.read(repository, path, get);
+  }
+
+  read(repository: ForgeRepository, path: string, get: MergeBuildGet): Promise<unknown> {
+    const key = `${repository.provider}:${repository.host.toLowerCase()}/${repository.owner.toLowerCase()}/${repository.repo.toLowerCase()}:${path}`;
+    const now = this.now();
+    const cached = this.entries.get(key);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        this.entries.delete(key);
+        this.entries.set(key, cached);
+        return Promise.resolve(cached.value);
+      }
+      this.entries.delete(key);
+    }
+    const existing = this.inFlight.get(key);
+    if (existing) return existing;
+    const immutable = isImmutableAncestryPath(path);
+    const pending = Promise.resolve().then(() => get(repository, path)).then((value) => {
+      this.inFlight.delete(key);
+      this.entries.delete(key);
+      this.entries.set(key, {
+        value,
+        expiresAt: immutable ? Number.POSITIVE_INFINITY : this.now() + this.ttlMs,
+      });
+      while (this.entries.size > this.maxEntries) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined) break;
+        this.entries.delete(oldest);
+      }
+      return value;
+    }, (error) => {
+      this.inFlight.delete(key);
+      throw error;
+    });
+    this.inFlight.set(key, pending);
+    return pending;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.inFlight.clear();
+  }
+}
+
 /** Checks run at most 2 min apart; a longer gap starts a new failure streak. */
 const STREAK_GAP_MS = 15 * 60_000;
 /** Up to 300 check runs on one commit. */
@@ -188,6 +271,11 @@ async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sh
       });
     }
     if (rows.length < 100 || typeof body.total_count !== "number" || checks.length >= body.total_count) break;
+  }
+  // A merge build never decides while any check run is still queued or running,
+  // so defer the combined commit-status read until check runs finish.
+  if (checks.some((check) => check.state === "running" || check.state === "queued")) {
+    return checks;
   }
   // Commit statuses from other CI systems. The combined endpoint lists the
   // latest status per context.
