@@ -1095,8 +1095,14 @@ export function summarizeLiveActivity(details: AppServerThreadActivityDetail[]):
     && !(directDetail.kind === "read" && /(?:^|[/.])search_\w+$/.test(directDetail.command.rawCommand ?? ""))
     && (
       directDetail.kind === "read"
+      // A replayed displayCommand is already cut to 72 characters, so a label
+      // made without its leading cd must be compared with the whole command.
       || directDetail.label.trim().toLowerCase()
-        !== formatCommandLabel(directDetail.command.displayCommand).toLowerCase()
+        !== formatCommandLabel(
+          directDetail.command.source === "tool"
+            ? directDetail.command.displayCommand
+            : directDetail.command.rawCommand ?? directDetail.command.displayCommand,
+        ).toLowerCase()
     )
   ) {
     return directDetail.label;

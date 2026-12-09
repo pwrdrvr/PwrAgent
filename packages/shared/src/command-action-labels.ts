@@ -283,26 +283,28 @@ export function commandTitleMatchesInvocation(title: string, command: string): b
     || (scriptEchoes?.some((echo) => candidate === oneLine(echo)) ?? false);
 }
 
-// `cd <one shell word>` followed by `&&`, `;` or a newline. A word with `$(`,
-// a pipe or a redirect does not match, so the label keeps that `cd`.
-const LEADING_CD_STEP_RE =
-  /^\s*cd(?:[ \t]+(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^\s'"\\;&|<>()])+)?[ \t]*(?:&&|;|\n)\s*/;
+// `cd`, its `-L`/`-P`/`-e`/`-@` options and `--`, and at most one shell word.
+// A word with `$(`, a pipe or a redirect does not match, so the label keeps
+// that `cd`.
+const CD_HEAD =
+  "\\s*cd(?:[ \\t]+-[LPe@]+)*(?:[ \\t]+--)?"
+  + "(?:[ \\t]+(?:'[^']*'|\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|\\\\[\\s\\S]|[^\\s'\"\\\\;&|<>()])+)?[ \\t]*";
+// A cd step followed by `&&`, `;` or a newline.
+const LEADING_CD_STEP_RE = new RegExp(`^${CD_HEAD}(?:&&|;|\\n)\\s*`);
+// A cd step with nothing after it.
+const LONE_CD_STEP_RE = new RegExp(`^${CD_HEAD};?\\s*$`);
 
 /**
  * A command without its leading `cd <directory> &&` steps, for a row label.
  * The step only moves the shell, and a long path would push the command
- * itself out of the label. A command that is only a `cd` is kept whole.
+ * itself out of the label. A command made only of `cd` steps is kept whole.
  */
 export function stripLeadingCdSteps(command: string): string {
   let rest = command;
   for (let match = LEADING_CD_STEP_RE.exec(rest); match; match = LEADING_CD_STEP_RE.exec(rest)) {
-    const next = rest.slice(match[0].length);
-    if (!next.trim()) {
-      break;
-    }
-    rest = next;
+    rest = rest.slice(match[0].length);
   }
-  return rest;
+  return rest === command || !rest.trim() || LONE_CD_STEP_RE.test(rest) ? command : rest;
 }
 
 /**

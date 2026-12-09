@@ -29,8 +29,9 @@ operator's `0` wins.
 Without `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`, a `cd` inside the working
 directories carries into later Bash calls, and the model is never told where
 the shell is. Once it has moved, it guards every later command with an
-absolute `cd <thread directory>; …`. The transcript row then shows that `cd`
-instead of the command. With the variable set, Claude Code's Bash tool
+absolute `cd <thread directory>; …`, spending tokens on a move that changes
+nothing. (Command row labels skip leading `cd` steps for every backend, so
+the row still names the command.) With the variable set, Claude Code's Bash tool
 description says "Every call starts in the start folder: a `cd` does not
 carry over", and the shell does start there.
 

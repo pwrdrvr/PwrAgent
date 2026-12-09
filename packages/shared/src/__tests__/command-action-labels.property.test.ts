@@ -128,8 +128,9 @@ describe("formatCommandLabel leading cd steps", () => {
     fc.constant("-"),
   );
   const separator = fc.constantFrom(" && ", "&&", "; ", ";", "\n", " ;\n  ");
-  const cdStep = fc.tuple(fc.option(directory, { nil: undefined }), separator)
-    .map(([path, joiner]) => `cd${path === undefined ? "" : ` ${path}`}${joiner}`);
+  const options = fc.constantFrom("", " -P", " -L", " --", " -P --");
+  const cdStep = fc.tuple(options, fc.option(directory, { nil: undefined }), separator)
+    .map(([flags, path, joiner]) => `cd${flags}${path === undefined ? "" : ` ${path}`}${joiner}`);
   const body = fc.constantFrom("git status --short", "grep -n token file.html", "pnpm test", "ls -la");
 
   it("labels a command by what runs after its cd steps", () => {
@@ -154,5 +155,13 @@ describe("formatCommandLabel leading cd steps", () => {
       },
     ));
     expect(formatCommandLabel("cd $(git rev-parse --show-toplevel) && ls")).toMatch(/^cd /);
+  });
+
+  it("keeps a command made only of cd steps whole", () => {
+    fc.assert(fc.property(fc.array(cdStep, { minLength: 1, maxLength: 3 }), directory, (steps, last) => {
+      const command = `${steps.join("")}cd ${last}`;
+      const whole = command.replace(/\s+/g, " ").trim();
+      expect(formatCommandLabel(command)).toBe(whole.length > 72 ? `${whole.slice(0, 69)}...` : whole);
+    }));
   });
 });

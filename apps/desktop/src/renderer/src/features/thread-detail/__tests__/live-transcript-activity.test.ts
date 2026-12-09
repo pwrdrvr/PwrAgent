@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
+import { formatCommandLabel } from "@pwragent/shared/command-action-labels";
 import {
   appendCommandOutputDelta,
   buildFileChangePatchDetails,
@@ -1586,4 +1587,18 @@ it("keeps file indexes isolated when a late completion branches from an earlier 
   expect(mergeActivityDetails(left, [extra("right"), extra("left")])[0]?.outputFiles?.map((file) => file.name))
     .toEqual(["report.pdf", "common", "left", "right"]);
   expect(base[0]?.outputFiles?.map((file) => file.name)).toEqual(["report.pdf", "common"]);
+});
+
+describe("summarizeLiveActivity for cd-prefixed commands", () => {
+  it("summarizes a long cd-prefixed command the same live and after replay", () => {
+    // Replay keeps the whole command in rawCommand but cuts displayCommand to
+    // 72 characters, while its label skips the leading cd.
+    const command = "cd /Users/alex/projects/acme-web/apps/storefront/src && grep -rn \"TODO: remove\" components";
+    const live = buildLiveToolDetails({ id: "command-1", type: "commandExecution", command, status: "completed" });
+    const replay: AppServerThreadActivityDetail = {
+      id: "command-1", kind: "command", label: formatCommandLabel(command), status: "completed",
+      command: { displayCommand: `${command.slice(0, 69)}...`, rawCommand: command },
+    };
+    expect(summarizeLiveActivity([replay])).toBe(summarizeLiveActivity(live));
+  });
 });
