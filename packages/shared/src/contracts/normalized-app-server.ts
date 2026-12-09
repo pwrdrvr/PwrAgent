@@ -900,7 +900,7 @@ export type AppServerThreadMessageOrigin = {
   kind: AppServerThreadMessageOriginKind;
   /** Host-owned causal source. A continuation keeps its own kind; this is not a new human message. */
   causalMessagingSource?: MessagingCausalSourceRef;
-  /** Grouped inputs with different sources must never acquire last-writer attachment authority. */
+  /** Messaging caused the turn, but no single transferable source is established. */
   causalMessagingAmbiguous?: boolean;
   /** Durable cross-thread prerequisite admission. */
   dependencyId?: string;

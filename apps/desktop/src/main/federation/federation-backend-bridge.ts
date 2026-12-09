@@ -1030,9 +1030,11 @@ export function additionalFederationBackendCapabilities(
   envelope: FederationRequestEnvelope,
 ): readonly FederationCapability[] {
   const required: FederationCapability[] = [];
-  const payload = envelope.params as { messageOrigin?: { kind?: string; causalMessagingSource?: unknown }; request?: { messageOrigin?: { kind?: string; causalMessagingSource?: unknown } } } | undefined;
+  type PlacementOrigin = Pick<AppServerThreadMessageOrigin, "kind" | "causalMessagingSource" | "causalMessagingAmbiguous">;
+  const payload = envelope.params as { messageOrigin?: PlacementOrigin; request?: { messageOrigin?: PlacementOrigin } } | undefined;
   const origin = envelope.method === FEDERATION_BACKEND_METHODS.submitTurnRequest ? payload?.request?.messageOrigin : payload?.messageOrigin;
   if (origin?.kind === "messaging" || origin?.causalMessagingSource
+    || (envelope.method === FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad && origin?.causalMessagingAmbiguous)
     || envelope.method === FEDERATION_BACKEND_METHODS.startMessagingClaudeReview) required.push("messaging_route");
   if (envelope.method === FEDERATION_BACKEND_METHODS.updateSubthreadOrder
     && (envelope.params as UpdateSubthreadOrderRequest | undefined)?.archivePromotion) required.push("archive_subthread_promotion_v1");

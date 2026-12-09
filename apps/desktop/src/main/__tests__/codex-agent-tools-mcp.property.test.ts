@@ -90,7 +90,7 @@ it.each([
     });
     if (row.bridge) {
       expect(registerClient).toHaveBeenCalledWith(expect.objectContaining({ ...identity, federationPlacementOnly: true }));
-      expect(codexClient.lastStartTurnParams).toMatchObject({ requireThreadResume: true,
+      expect(codexClient.lastStartTurnParams).toMatchObject({ reloadThreadForMcpConfig: true,
         additionalContext: { pwragent_capabilities: { value: expect.stringContaining("create_instance_thread") } } });
       expect(codexClient.lastStartTurnParams?.dynamicTools).toBeUndefined();
     } else {

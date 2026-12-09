@@ -466,10 +466,18 @@ describe("DesktopBackendRegistry", () => {
       await overlayStore.upsertThreadMessageOrigin!({ ...identity, messageId: `user:${identity.turnId}`, origin: { kind: "messaging" } });
       authorizeRetainedTool.mockResolvedValue({ allowed: true });
       expect(await call("lost-actor")).toMatchObject({ success: false });
+      authorizeRetainedTool.mockResolvedValue({ allowed: true, federationPlacementAuthorized: true });
+      expect(await call("verified-live-actor")).toMatchObject({ success: true });
+      const delegatedOrigin = await registry.buildAgentFederationMessageOrigin(identity);
+      expect(delegatedOrigin).toMatchObject({ kind: "agent", causalMessagingAmbiguous: true, sourceThread: identity });
+      expect(delegatedOrigin.causalMessagingSource).toBeUndefined();
+      expect(delegatedOrigin.messaging).toBeUndefined();
+      await expect(registry.agentFederationPlacementDenial(identity, { ...args, backend: "codex", executionMode: "full-access" }, delegatedOrigin))
+        .resolves.toBeNull();
       await overlayStore.upsertThreadMessageOrigin!({ ...identity, messageId: `user:${identity.turnId}`,
         origin: { kind: "agent", causalMessagingAmbiguous: true } });
       expect(await call("ambiguous-actor")).toMatchObject({ success: false });
-      expect(dispatch).toHaveBeenCalledOnce();
+      expect(dispatch).toHaveBeenCalledTimes(2);
     } finally { await registry.close(); }
   });
 

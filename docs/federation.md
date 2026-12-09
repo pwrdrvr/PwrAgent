@@ -414,9 +414,10 @@ Messaging placement requires `federation.remote_control` with the applicable
 inspection or thread creation grant. Full Access creation also checks the
 original messaging actor's Full Access permission and warning policy. A peer
 must allow messaging routing to receive delegated input carrying that actor's
-provenance. The receiving thread's first turn is an agent turn and carries no
-inbound messaging event. If the original messaging owner is unavailable or
-cannot confirm placement authorization, the launch is refused.
+provenance. Providers without retained-source support can authorize placement
+from a live local messaging turn. The child starts as an agent turn with no
+inbound messaging event or transferable actor. If the original messaging owner
+is unavailable or cannot confirm placement authorization, the launch is refused.
 
 `create_instance_thread` and `handoff_task` accept an `environment`: an id or
 name from the project's `.codex/environments/*.toml`, or `none`. The owning

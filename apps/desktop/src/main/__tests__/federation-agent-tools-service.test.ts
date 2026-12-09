@@ -140,6 +140,38 @@ it("admission checks the actual project mode and deduplicates accepted creation 
   expect(launch).toHaveBeenCalledOnce();
 });
 
+it.each(["native mode", "steer", "lowered ceiling"] as const)("refuses placement after checking %s at admission", async (scenario) => {
+  const projectKey = "dir:/repo";
+  const backend = scenario === "native mode" ? "acp:qwen" : "codex";
+  const executionMode = scenario === "native mode" ? "default" : "full-access";
+  let requestId = "initial";
+  let callerMode: "default" | "full-access" = scenario === "native mode" ? "default" : "full-access";
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({ backend, executionMode, threadId: "child", workMode: "local" as const }));
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => callerMode,
+    resolveMessageOrigin: () => ({ kind: "agent", causalMessagingSource: { ownerId: "profile", requestId } }),
+    placementDenial: async (_caller, _args, origin) => {
+      if (scenario === "lowered ceiling") callerMode = "default";
+      return origin.causalMessagingSource?.requestId !== requestId ? "The requester changed" : null;
+    },
+    runtime: buildRuntime({ health: async () => {
+      if (scenario === "steer") requestId = "steer";
+      return buildHealth();
+    }, localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [{ key: projectKey, kind: "directory", label: "Repo", path: "/repo",
+        threadKeys: [], needsAttentionCount: 0, launchpad: { backend, executionMode, workMode: "local", directoryKey: projectKey,
+          directoryKind: "directory", directoryLabel: "Repo", prompt: "", createdAt: 1, updatedAt: 1,
+          ...(scenario === "native mode" ? { acpRuntime: { currentModeId: "yolo", updatedAt: 1 } } : {}),
+        } }], launchpadDefaults: { backend, executionMode, workMode: "local" } }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  await expect(handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey, executionMode } })).resolves.toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+});
+
 function buildRuntime(overrides: Partial<DesktopFederationRuntime>): () =>
   DesktopFederationRuntime {
   const wrap = (backend: FederationBackendOperations & { readPopulation?: () => Promise<NavigationSnapshot> }): FederationBackendOperations => ({

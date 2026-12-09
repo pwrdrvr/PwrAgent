@@ -13243,13 +13243,13 @@ export class CodexAppServerClient {
   }
 
   /** Drop this connection's subscription so the next resume loads the thread again. */
-  private async unsubscribeThreadForReload(threadId: string, changed = "Agent instructions"): Promise<boolean> {
-    let willUnload = false;
+  private async unsubscribeThreadForReload(threadId: string, changed = "Agent instructions"): Promise<CodexThreadUnsubscribeResponse["status"] | undefined> {
+    let releaseStatus: CodexThreadUnsubscribeResponse["status"] | undefined;
     if (!this.threadUnsubscribeUnsupported) {
       try {
         const reply = await this.connection.request("thread/unsubscribe", { threadId },
           this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
-        willUnload = asRecord(reply)?.status === "unsubscribed";
+        releaseStatus = asRecord(reply)?.status as typeof releaseStatus;
       } catch (error) {
         if (!isMethodUnavailableError(error, "thread/unsubscribe")) throw error;
         this.threadUnsubscribeUnsupported = true;
@@ -13261,11 +13261,11 @@ export class CodexAppServerClient {
       this.host.logger.warn(`thread/unsubscribe is unavailable; changes to ${changed} need a Codex session reload`, {
         threadId,
       });
-      return false;
+      return undefined;
     }
     this.subscribedThreads.delete(threadId);
     this.noteThreadUnloaded(threadId);
-    return willUnload;
+    return releaseStatus;
   }
 
   /** A subscribed stock Codex thread ignores config overrides on resume. */
@@ -13281,6 +13281,11 @@ export class CodexAppServerClient {
       return typeof enabled === "boolean" && enabled !== hook.enabled;
     }))) return false;
 
+    await this.waitForThreadReload(threadId, "hook state", false);
+    return true;
+  }
+
+  private async waitForThreadReload(threadId: string, changed: string, requireUnload: boolean): Promise<void> {
     // Unsubscribe acknowledges before the server drops the loaded session. A
     // resume in that gap is refused, so wait for the observed unload event.
     let timer: NodeJS.Timeout | undefined;
@@ -13289,14 +13294,17 @@ export class CodexAppServerClient {
       timer = setTimeout(() => resolve(false), 5000);
     });
     try {
-      if (await this.unsubscribeThreadForReload(threadId, "hook state") && !await unloaded) {
-        throw new Error("Codex is still reloading this thread's hook settings. Send again once the thread is idle.");
+      const status = await this.unsubscribeThreadForReload(threadId, changed);
+      if (status === "unsubscribed" && !await unloaded) {
+        throw new Error(`Codex is still reloading this thread's ${changed}. Send again once the thread is idle.`);
+      }
+      if (requireUnload && status !== "unsubscribed" && status !== "notLoaded") {
+        throw new Error(`Codex could not confirm a session reload for ${changed}.`);
       }
     } finally {
       clearTimeout(timer);
       this.hookStateUnloadWaiters.delete(threadId);
     }
-    return true;
   }
 
   async injectThreadItems(params: {
@@ -13626,6 +13634,8 @@ export class CodexAppServerClient {
     dynamicTools?: CodexDynamicToolSpec[];
     /** Await successful admission of the thread's required MCP configuration on resume. */
     requireThreadResume?: boolean;
+    /** Confirm unload before resuming an existing thread with a new MCP catalog. */
+    reloadThreadForMcpConfig?: true;
     pwrdrvrTokenMiser?: CodexPwrdrvrTokenMiserActivation | null;
   }): Promise<{
     threadId: string;
@@ -13654,6 +13664,10 @@ export class CodexAppServerClient {
       : undefined);
 
     const pendingFirstTurnResult = this.pendingFirstTurnThreadResults.get(params.threadId);
+    if (params.reloadThreadForMcpConfig) {
+      if (pendingFirstTurnResult || restoreFactoryConfig) throw new Error("Codex cannot reload MCP tools for this session yet.");
+      await this.waitForThreadReload(params.threadId, "MCP tools", true);
+    }
     // thread/resume primes the per-thread permission profile in codex
     // before later turn/start calls. A just-created thread has no rollout
     // yet, so stock Codex cannot resume it before the first turn. The
@@ -13698,7 +13712,7 @@ export class CodexAppServerClient {
       reloadDeveloperInstructions =
         (await this.threadDeveloperInstructionsResolver?.(params.threadId))?.trim() ?? "";
       try {
-        if (!restoreFactoryConfig) await this.unsubscribeThreadForReload(params.threadId);
+        if (!restoreFactoryConfig && !params.reloadThreadForMcpConfig) await this.unsubscribeThreadForReload(params.threadId);
       } catch (error) {
         this.staleDeveloperInstructionThreads.add(params.threadId);
         throw error;
@@ -13706,7 +13720,7 @@ export class CodexAppServerClient {
     }
     // A fork already has a rollout and can reload even before its first reply.
     const refreshHookState = !this.threadsAwaitingFirstTurn.has(params.threadId)
-      && !restoreFactoryConfig && reloadDeveloperInstructions === undefined
+      && !restoreFactoryConfig && !params.reloadThreadForMcpConfig && reloadDeveloperInstructions === undefined
       && await this.reloadThreadForHookStateChange(params.threadId, params.config);
     let resumeResult = pendingFirstTurnResult;
     if (!pendingFirstTurnResult || refreshPendingFirstTurn || refreshHookState) {
@@ -13752,7 +13766,7 @@ export class CodexAppServerClient {
       });
       // Environment overrides are applied by resume; continuing after a
       // failure would silently run the turn with the previous toolchain.
-      resumeResult = params.requireThreadResume
+      resumeResult = params.requireThreadResume || params.reloadThreadForMcpConfig
         || restoreFactoryConfig
         || params.dynamicTools !== undefined
         || params.codexEnvironmentRuntime?.shellEnvironment !== undefined

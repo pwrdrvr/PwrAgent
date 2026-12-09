@@ -69,6 +69,8 @@ import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federati
 import { normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { describeCreatedThreadEnvironment } from "../app-server/created-thread-environment";
+import { acpRuntimeStateRequiresFullAccess, acpRuntimeModeDefaultsFromCapabilities } from "../app-server/thread-model-options";
+import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
 import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
@@ -252,6 +254,9 @@ export function createFederationAgentToolsHandler(
       }
       if (request.operation === "create_instance_thread") {
         const { context: caller, args } = request;
+        const messageOrigin: AppServerThreadMessageOrigin = options.resolveMessageOrigin
+          ? await options.resolveMessageOrigin(caller)
+          : { kind: "agent", sourceThread: { backend: caller.backend, threadId: caller.threadId } };
         const checkAccess = async (executionMode: ThreadExecutionMode) => options.operatorApproved
           ? undefined
           : checkAgentAccessRequest(await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
@@ -267,14 +272,14 @@ export function createFederationAgentToolsHandler(
           options.onRemoteChildMounted,
           options.onLaunchedThreadRecorded,
           options.resolveSourceTurnAttachments,
-          options.resolveMessageOrigin,
+          messageOrigin,
           options.operatorApproved === true,
           async (effectiveArgs, origin) => {
             const usesOperatorDefaults = options.operatorProjectDefaults && args.executionMode === undefined;
-            const accessRefusal = !usesOperatorDefaults && effectiveArgs.executionMode && await checkAccess(effectiveArgs.executionMode);
-            if (accessRefusal) return failure(accessRefusal.code, accessRefusal.message);
             const denial = options.operatorApproved ? undefined : await options.placementDenial?.(caller, effectiveArgs, origin);
-            return denial ? failure("forbidden", denial) : undefined;
+            if (denial) return failure("forbidden", denial);
+            const accessRefusal = !usesOperatorDefaults && effectiveArgs.executionMode && await checkAccess(effectiveArgs.executionMode);
+            return accessRefusal ? failure(accessRefusal.code, accessRefusal.message) : undefined;
           },
         );
       }
@@ -670,9 +675,7 @@ async function createInstanceThread(
   resolveSourceTurnAttachments: ((
     context: PwrAgentFederationContext,
   ) => AppServerTurnInputItem[] | Promise<AppServerTurnInputItem[]>) | undefined,
-  resolveMessageOrigin: ((
-    context: PwrAgentFederationContext,
-  ) => AppServerThreadMessageOrigin | Promise<AppServerThreadMessageOrigin>) | undefined,
+  messageOrigin: AppServerThreadMessageOrigin,
   operatorApproved: boolean,
   validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
@@ -759,15 +762,19 @@ async function createInstanceThread(
     readCallerDetail,
   });
   const draft = environment.draft;
-  const messageOrigin: AppServerThreadMessageOrigin = resolveMessageOrigin
-    ? await resolveMessageOrigin(context)
-    : {
-        kind: "agent",
-        sourceThread: {
-          backend: context.backend,
-          threadId: context.threadId,
-        },
-      };
+  if (!operatorApproved && messageOrigin.kind === "agent" && draft.backend === "acp:qwen" && draft.executionMode === "default") {
+    const refusal = "The selected Qwen runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.";
+    // Also check the destination menu for native mode keys and project defaults.
+    // A peer without that menu cannot prove a Default Access request stays there.
+    if (acpRuntimeStateRequiresFullAccess({ runtime: draft.acpRuntime })) return failure("forbidden", refusal);
+    const listed = await backend.listBackends({}).catch(() => undefined);
+    const summary = listed?.backends.find((entry) => entry.kind === draft.backend)?.acp;
+    const capabilities = summary?.runtime;
+    if (!capabilities || acpRuntimeStateRequiresFullAccess({
+      runtime: mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(capabilities, 0), draft.acpRuntime),
+      runtimeCapabilities: capabilities,
+    })) return failure("forbidden", refusal);
+  }
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)
     : [];

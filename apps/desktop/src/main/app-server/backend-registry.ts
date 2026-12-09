@@ -3413,13 +3413,12 @@ export class DesktopBackendRegistry {
   ): Promise<string | null> {
     if (!this.isLiveDynamicToolCall(context.backend, context)) return "The requesting turn is no longer active.";
     const tool = "create_instance_thread";
-    const denied = await this.dynamicToolPermissionDenied(context.backend, "federation_placement", { ...context, tool, arguments: args });
+    const denied = await this.dynamicToolPermissionDenied(
+      context.backend, "federation_placement", { ...context, tool, arguments: args }, messageOrigin,
+    );
     if (denied) return agentToolPermissionDeniedMessage(tool, denied);
     const current = await this.readCausalMessagingContext(context);
-    const source = messageOrigin.causalMessagingSource;
-    if (current.causalMessagingAmbiguous || messageOrigin.causalMessagingAmbiguous
-      || (source ? !sameCausalMessagingSource(source, current.causalMessagingSource)
-        || source.requestId !== current.causalMessagingSource?.requestId : current.causalMessagingSource !== undefined)) {
+    if (!sameFederationPlacementRequest(messageOrigin, current)) {
       return "The original messaging request changed during placement. Start again from the requesting conversation.";
     }
     return this.isLiveDynamicToolCall(context.backend, context) ? null : "The requesting turn is no longer active.";
@@ -10983,6 +10982,7 @@ export class DesktopBackendRegistry {
   async startThread(params: {
     backend: AppServerBackendKind;
     executionMode?: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     cwd?: string;
     directoryKey?: string;
     model?: string;
@@ -11212,6 +11212,7 @@ export class DesktopBackendRegistry {
     const {
       backend,
       executionMode: requestedExecutionMode = "default",
+      rejectExecutionModePromotion,
       directoryKey,
       linkedDirectories,
       workMode,
@@ -11353,6 +11354,9 @@ export class DesktopBackendRegistry {
       })
         ? "full-access"
         : executionMode;
+    if (rejectExecutionModePromotion && effectiveExecutionMode !== executionMode) {
+      throw new Error("The destination's native mode requires Full Access. Operator authorization is required for that launch.");
+    }
     const modeSettings = executionModeSettings(effectiveExecutionMode);
     const acpRuntime = sanitizeAcpRuntimeForExecutionMode({
       backend,
@@ -15351,7 +15355,8 @@ export class DesktopBackendRegistry {
             defaultModeRequestUserInput:
               this.resolveCodexDefaultModeRequestUserInputFn(),
             ...(dynamicTools !== undefined ? { dynamicTools } : {}),
-            ...(overlay?.codexAgentToolsMcp || placementRegistration ? { requireThreadResume: true } : {}),
+            ...(overlay?.codexAgentToolsMcp ? { requireThreadResume: true } : {}),
+            ...(placementRegistration ? { reloadThreadForMcpConfig: true } : {}),
             ...(pwrdrvrTokenMiser !== undefined
               ? { pwrdrvrTokenMiser }
               : {}),
@@ -25619,6 +25624,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     category: MessagingDynamicToolCategory,
     call: { threadId: string; turnId?: string; tool: string; arguments?: unknown },
+    placementOrigin?: AppServerThreadMessageOrigin,
   ): Promise<string | null> {
     // Profile settings enforce a stricter retained-actor gate inside their
     // handler, including when there is no controller or no attributed turn.
@@ -25630,10 +25636,13 @@ export class DesktopBackendRegistry {
     const service = this.messagingAgentToolService;
     const caller = { backend, ...call };
     const causalContext = await this.readCausalMessagingContext(caller);
-    if (category === "federation_placement" && (causalContext.causalMessagingAmbiguous
-      || (!causalContext.causalMessagingSource && (this.currentTurnInputSource(caller) === "messaging"
-        || (await this.readTurnCausalMessagingOrigin(caller))?.kind === "messaging")))) return "the original messaging actor";
-    if (!service) return isCausalMessagingContext(causalContext) ? "message.reply" : null;
+    const placement = category === "federation_placement";
+    if (placement && causalContext.causalMessagingAmbiguous) return "the original messaging actor";
+    const needsLiveActor = placement && !causalContext.causalMessagingSource
+      && (this.currentTurnInputSource(caller) === "messaging" || (await this.readTurnCausalMessagingOrigin(caller))?.kind === "messaging");
+    if (placementOrigin && (!sameFederationPlacementRequest(placementOrigin, causalContext)
+      || (placementOrigin.causalMessagingAmbiguous && !needsLiveActor))) return "the original messaging request";
+    if (!service) return isCausalMessagingContext(causalContext) || needsLiveActor ? "message.reply" : null;
     const args =
       call.arguments && typeof call.arguments === "object"
         ? (call.arguments as Record<string, unknown>)
@@ -25646,11 +25655,11 @@ export class DesktopBackendRegistry {
       tool: call.tool,
       arguments: args,
     };
-    const result = isCausalMessagingContext(causalContext)
+    const result = needsLiveActor || isCausalMessagingContext(causalContext)
       ? await service.authorizeRetainedTool?.({ backend, ...call, ...causalContext }, permissionCheck)
         ?? { allowed: false, permission: "message.reply" }
       : service.checkDynamicToolPermission(permissionCheck);
-    if (result.allowed) return null;
+    if (result.allowed) return needsLiveActor && result.federationPlacementAuthorized !== true ? "the original messaging actor" : null;
     backendRegistryLog.warn("denying dynamic tool call: messaging RBAC", {
       backend,
       category,
@@ -25842,12 +25851,23 @@ export class DesktopBackendRegistry {
     return { parentTurnId: turnId, ...(rootTurnId ? { rootTurnId } : {}) };
   }
 
-  async buildAgentMessageOrigin(params: {
+  async buildAgentFederationMessageOrigin(params: PwrAgentFederationContext): Promise<AppServerThreadMessageOrigin> {
+    const origin = await this.readTurnCausalMessagingOrigin(params);
+    const liveMessaging = origin?.kind === "messaging" || this.currentTurnInputSource(params) === "messaging";
+    // Live-only providers authorize the caller on its owner. Leave a durable
+    // denial marker on the child rather than transferring an unverified actor.
+    return this.buildAgentMessageOrigin(params, {
+      ...(origin?.causalMessagingSource ? { causalMessagingSource: origin.causalMessagingSource } : {}),
+      ...(origin?.causalMessagingAmbiguous || (liveMessaging && !origin?.causalMessagingSource) ? { causalMessagingAmbiguous: true } : {}),
+    });
+  }
+
+  private async buildAgentMessageOrigin(params: {
     backend: AppServerBackendKind;
     threadId: string;
     turnId?: string;
-  }): Promise<AppServerThreadMessageOrigin> {
-    const causalContext = await this.readCausalMessagingContext(params);
+  }, capturedCausality?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">): Promise<AppServerThreadMessageOrigin> {
+    const causalContext = capturedCausality ?? await this.readCausalMessagingContext(params);
     const sourceThread = await this.resolveThread(params).catch(() => undefined);
     const sourceTitle = sourceThread?.title.trim();
     const ancestry = await this.readDelegatedTurnAncestry(params);
@@ -29087,6 +29107,17 @@ export class DesktopBackendRegistry {
 }
 
 let registry: DesktopBackendRegistry | null = null;
+
+function sameFederationPlacementRequest(
+  captured: AppServerThreadMessageOrigin,
+  current: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
+): boolean {
+  if (current.causalMessagingAmbiguous) return false;
+  const source = captured.causalMessagingSource;
+  const latest = current.causalMessagingSource;
+  return source ? sameCausalMessagingSource(source, latest) && source.requestId === latest?.requestId
+    && source.instanceId === latest?.instanceId : latest === undefined;
+}
 
 function allCodexDynamicToolNames(catalog: readonly CodexDynamicToolSpec[]): string[] {
   return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE

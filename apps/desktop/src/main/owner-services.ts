@@ -1780,7 +1780,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     resolveCallerExecutionMode: async (context: PwrAgentFederationContext) =>
       await getDesktopBackendRegistry().resolveAgentCallerExecutionMode(context),
     resolveMessageOrigin: (context: PwrAgentFederationContext) =>
-      getDesktopBackendRegistry().buildAgentMessageOrigin(context),
+      getDesktopBackendRegistry().buildAgentFederationMessageOrigin(context),
     placementDenial: (context: PwrAgentFederationContext, args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) =>
       getDesktopBackendRegistry().agentFederationPlacementDenial(context, args, origin),
     resolveSourceTurnAttachments: (context: PwrAgentFederationContext) => {

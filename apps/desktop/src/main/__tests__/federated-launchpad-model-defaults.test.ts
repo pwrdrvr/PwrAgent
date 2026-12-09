@@ -1,6 +1,7 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
 import { applyNavigationLaunchpadProviderSettingsPatch, type NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
+import type { AppServerPendingThreadStartReport } from "@pwragent/shared/contracts/normalized-app-server";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
 import {
   FederationRemoteBackendClient,
@@ -107,13 +108,30 @@ async function setup(options?: { directoryPath?: string }) {
   };
   const edit = async (patch: Parameters<typeof viewer.updateDirectoryLaunchpad>[0]["patch"], sticky = true, explicit = sticky) =>
     (await viewer.updateDirectoryLaunchpad({ directoryKey: launchpad.directoryKey, patch, stickySettingsChanged: sticky, explicitModelSelection: explicit }, { owner: target })).launchpad;
-  const submit = (draft: NavigationLaunchpadDraft, operationId: string = crypto.randomUUID()) =>
+  const submit = (draft: NavigationLaunchpadDraft, operationId: string = crypto.randomUUID(), agent = false) =>
     remote.materializeDirectoryLaunchpad({
       directoryKey: draft.directoryKey, launchpad: draft, operationId,
-    });
+    }, agent ? { messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: "source" } } } : undefined);
+  const reported: AppServerPendingThreadStartReport[] = [];
+  owner.onEvent(({ notification }) => {
+    if (notification.method === "thread/start/pending") reported.push(notification.params as AppServerPendingThreadStartReport);
+  });
   await open(terra, "low");
-  return { start, store, viewer, viewerStore, read, open, edit, submit };
+  return { start, store, viewer, viewerStore, read, open, edit, submit, reported };
 }
+
+it.each([true, false])("reports one owner starting row only for a deduplicated agent launch (agent=%s)", async (agent) => {
+  const { submit, start, reported } = await setup({ directoryPath: "/fixture/project" });
+  const draft = { ...launchpad, directoryPath: "/fixture/project", workMode: "worktree" as const };
+  const [first, second] = await Promise.all([submit(draft, "same-operation", agent), submit(draft, "same-operation", agent)]);
+  expect(first.threadId).toBe(second.threadId);
+  expect(start).toHaveBeenCalledOnce();
+  expect(new Set(reported.map(({ start }) => start.startId)).size).toBe(agent ? 1 : 0);
+  if (agent) {
+    expect(reported[0]?.phase).toBe("starting");
+    expect(reported.at(-1)).toMatchObject({ phase: "ended", createdThreadId: first.threadId });
+  }
+});
 
 function pick(model: string, reasoningEffort: string) {
   return { model, reasoningEffort };

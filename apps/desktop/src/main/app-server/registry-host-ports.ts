@@ -97,6 +97,7 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind,
     category: MessagingDynamicToolCategory,
     call: { threadId: string; turnId?: string; tool: string; arguments?: unknown },
+    placementOrigin?: AppServerThreadMessageOrigin,
   ): Promise<string | null>;
   findHeadlessAutomationTurnForRequest(
     backend: AppServerBackendKind,
@@ -225,6 +226,7 @@ export interface RegistryHostPorts {
   startThread(params: {
     backend: AppServerBackendKind;
     executionMode?: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     cwd?: string;
     directoryKey?: string;
     model?: string;
