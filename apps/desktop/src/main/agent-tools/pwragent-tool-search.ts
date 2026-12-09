@@ -84,6 +84,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   notify_operator: "notify notification alert remind reminder ping tell operator user human attention toast desktop banner message later blocked approval finished done render complete scheduled at time cancel list",
   schedule_follow_up: "schedule later remind reminder wake timer time delay follow up check back again in minutes hours tomorrow sleep wait until cron loop one-shot survive restart cancel list",
   mutate_thread: "close closing archive restore rename pin lock unlock settle settled supersede park freeze model fast priority mode settings",
+  mutate_threads: "bulk batch multiple many close closing archive restore pin unpin lock unlock settle settled unread read cleanup worktrees async wave",
   rename_current_thread: "rename name title this thread conversation self",
   mark_project_read: "bulk batch clear dismiss unread read project folder directory repository all",
   // A single-thread archive stays with mutate_thread; these cover bulk cleanup.

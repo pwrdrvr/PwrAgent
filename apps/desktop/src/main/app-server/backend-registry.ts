@@ -2799,6 +2799,7 @@ export class DesktopBackendRegistry {
       scheduleThreadTitleGeneration: (...args: Parameters<typeof this.scheduleThreadTitleGeneration>) => this.scheduleThreadTitleGeneration(...args),
       setThreadExecutionMode: (...args: Parameters<typeof this.setThreadExecutionMode>) => this.setThreadExecutionMode(...args),
       setThreadLock: (...args: Parameters<typeof this.setThreadLock>) => this.setThreadLock(...args),
+      setThreadsLock: (...args: Parameters<typeof this.setThreadsLock>) => this.setThreadsLock(...args),
       setThreadModelSettings: (...args: Parameters<typeof this.setThreadModelSettings>) => this.setThreadModelSettings(...args),
       get shutdownRequested() { return current().shutdownRequested; },
       get spendAlertPolicy() { return current().spendAlertPolicy; },
@@ -2872,6 +2873,7 @@ export class DesktopBackendRegistry {
       get unsubscribers() { return current().unsubscribers; },
       updateThreadGitBranchMetadata: (...args: Parameters<typeof this.updateThreadGitBranchMetadata>) => this.updateThreadGitBranchMetadata(...args),
       usageAccountForTurn: (...args: Parameters<ThreadUsageLedger["usageAccountForTurn"]>) => this.threadUsageLedger.usageAccountForTurn(...args),
+      withArchiveCleanupBatch: <T>(...args: Parameters<typeof this.threadArchiveCoordinator.withArchiveCleanupBatch<T>>) => this.threadArchiveCoordinator.withArchiveCleanupBatch<T>(...args),
       withArchiveWorkspaceWrite: <T>(...args: Parameters<typeof this.threadArchiveCoordinator.withArchiveWorkspaceWrite<T>>) => this.threadArchiveCoordinator.withArchiveWorkspaceWrite<T>(...args),
       withCodexThreadClient: <T>(...args: Parameters<typeof this.withCodexThreadClient<T>>) => this.withCodexThreadClient<T>(...args),
       withPendingStartedThreads: (...args: Parameters<typeof this.withPendingStartedThreads>) => this.withPendingStartedThreads(...args),
@@ -19067,6 +19069,205 @@ export class DesktopBackendRegistry {
       ...identity,
       ...(lock ? { lock } : { previousLock: current }),
     };
+  }
+
+  /**
+   * Batched lock/unlock for multiple local threads in one SQLite commit.
+   * Preserves per-thread lock metadata, notifications, auto-fix lock updates,
+   * and turn-queue unlock resumption.
+   */
+  async setThreadsLock(
+    request: {
+      threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+      locked: boolean;
+      note?: string;
+    },
+    origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
+    options: { resumeQueue?: boolean } = {},
+  ): Promise<Array<SetThreadLockResponse & { changed: boolean; error?: string }>> {
+    if (!request.threads.length) return [];
+    const uniqueThreads: Array<{ backend: AppServerBackendKind; threadId: string; key: string }> = [];
+    const seenKeys = new Set<string>();
+    for (const thread of request.threads) {
+      const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      uniqueThreads.push({ ...thread, key });
+    }
+
+    const readOverlays = async (
+      targets: readonly { backend: AppServerBackendKind; threadId: string }[],
+    ): Promise<Map<string, ThreadOverlayState | undefined>> => {
+      const byBackend = new Map<AppServerBackendKind, string[]>();
+      for (const thread of targets) {
+        const ids = byBackend.get(thread.backend) ?? [];
+        ids.push(thread.threadId);
+        byBackend.set(thread.backend, ids);
+      }
+      const overlaysByKey = new Map<string, ThreadOverlayState | undefined>();
+      for (const [backend, threadIds] of byBackend) {
+        const states = await this.overlayStore.getThreadOverlayStates({ backend, threadIds });
+        for (const threadId of threadIds) {
+          overlaysByKey.set(buildThreadIdentityKey(backend, threadId), states[threadId]);
+        }
+      }
+      return overlaysByKey;
+    };
+
+    const planForOverlays = (
+      targets: readonly { backend: AppServerBackendKind; threadId: string; key: string }[],
+      overlaysByKey: ReadonlyMap<string, ThreadOverlayState | undefined>,
+      now: number,
+    ) => targets.map((identity) => {
+      const current = overlaysByKey.get(identity.key)?.lock;
+      if (request.locked) {
+        const note = request.note === undefined
+          ? current?.note
+          : normalizeThreadLockNote(request.note);
+        const lock: ThreadLock = {
+          ...(note ? { note } : {}),
+          lockedAt: current?.lockedAt ?? now,
+          source: current?.source ?? origin.source,
+          ...(current
+            ? current.sourceInstanceId ? { sourceInstanceId: current.sourceInstanceId } : {}
+            : origin.sourceInstanceId ? { sourceInstanceId: origin.sourceInstanceId } : {}),
+          ...(current?.continuation ? { continuation: current.continuation } : {}),
+        };
+        if (current && current.note === lock.note) {
+          return { identity, current, lock: current, changed: false };
+        }
+        return { identity, current, lock, changed: true };
+      }
+      if (!current) {
+        return { identity, current: undefined, lock: undefined, changed: false };
+      }
+      return { identity, current, lock: undefined, changed: true };
+    });
+
+    const initialPlanned = planForOverlays(uniqueThreads, await readOverlays(uniqueThreads), Date.now());
+    const initialToWrite = initialPlanned.filter((entry) => entry.changed);
+    const errorsByKey = new Map<string, string>();
+    const committedByKey = new Map<string, { identity: { backend: AppServerBackendKind; threadId: string; key: string }; current?: ThreadLock; lock?: ThreadLock }>();
+    const finalPlanByKey = new Map(initialPlanned.map((entry) => [entry.identity.key, entry]));
+
+    if (initialToWrite.length > 0) {
+      const codexLockIds = initialToWrite
+        .filter((entry) => entry.lock && entry.identity.backend === "codex")
+        .map((entry) => entry.identity.threadId);
+
+      const commitAdmitted = async (admittedCodexIds: ReadonlySet<string>, recheckOverlays: boolean) => {
+        const admittedEntries = initialToWrite.filter((entry) =>
+          !(entry.lock && entry.identity.backend === "codex")
+          || admittedCodexIds.has(entry.identity.threadId),
+        );
+        if (!admittedEntries.length) return;
+        // Re-read overlays after awaiting async Codex goal pauses so a concurrent
+        // lock/handoff update arriving during the pause is never clobbered.
+        const freshPlanned = recheckOverlays
+          ? planForOverlays(
+              admittedEntries.map((entry) => entry.identity),
+              await readOverlays(admittedEntries.map((entry) => entry.identity)),
+              Date.now(),
+            )
+          : admittedEntries;
+        for (const entry of freshPlanned) {
+          finalPlanByKey.set(entry.identity.key, entry);
+        }
+        const eligible = freshPlanned.filter((entry) => entry.changed);
+        if (!eligible.length) return;
+        if (this.overlayStore.setThreadsLock) {
+          const outcomes = this.overlayStore.setThreadsLock(eligible.map((entry) => ({
+            backend: entry.identity.backend,
+            threadId: entry.identity.threadId,
+            lock: entry.lock,
+          })));
+          for (let i = 0; i < eligible.length; i += 1) {
+            if (outcomes[i]?.changed !== false) {
+              const entry = eligible[i]!;
+              committedByKey.set(entry.identity.key, entry);
+            }
+          }
+        } else {
+          for (const entry of eligible) {
+            try {
+              await this.overlayStore.setThreadLock({
+                backend: entry.identity.backend,
+                threadId: entry.identity.threadId,
+                lock: entry.lock,
+              });
+              committedByKey.set(entry.identity.key, entry);
+            } catch (error) {
+              errorsByKey.set(
+                entry.identity.key,
+                error instanceof Error ? error.message : String(error),
+              );
+            }
+          }
+        }
+      };
+
+      if (codexLockIds.length > 0) {
+        const { errorsByThreadId } = await this.threadGoals.withBatchLockGates(
+          codexLockIds,
+          async (admittedCodexIds) => await commitAdmitted(admittedCodexIds, true),
+        );
+        for (const [threadId, error] of errorsByThreadId) {
+          errorsByKey.set(buildThreadIdentityKey("codex", threadId), error.message);
+        }
+      } else {
+        await commitAdmitted(new Set(), false);
+      }
+
+      // Always publish events and side effects for every lock already committed
+      // to SQLite, even when another thread failed goal-gate preparation.
+      for (const entry of committedByKey.values()) {
+        await this.emit({
+          backend: entry.identity.backend,
+          notification: {
+            method: "thread/lock/updated",
+            params: {
+              threadId: entry.identity.threadId,
+              ...(entry.lock ? { lock: entry.lock } : {}),
+            },
+          },
+        });
+        await this.threadPrAutoDispatchHandler?.lockChanged?.({
+          backend: entry.identity.backend,
+          threadId: entry.identity.threadId,
+          locked: Boolean(entry.lock),
+        });
+        if (!entry.lock && options.resumeQueue !== false) {
+          await this.threadTurnQueue.releaseHold(
+            { backend: entry.identity.backend, threadId: entry.identity.threadId },
+            isThreadLockRefusal,
+          );
+        }
+      }
+    }
+
+    const reportedChangedKeys = new Set<string>();
+    return request.threads.map((identity) => {
+      const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+      const entry = finalPlanByKey.get(key);
+      const error = errorsByKey.get(key);
+      if (error) {
+        return {
+          ...identity,
+          ...(entry?.current ? { lock: entry.current } : {}),
+          changed: false,
+          error,
+        };
+      }
+      const didChange = committedByKey.has(key) && !reportedChangedKeys.has(key);
+      if (didChange) reportedChangedKeys.add(key);
+      const lock = entry?.lock;
+      const current = entry?.current;
+      return {
+        ...identity,
+        ...(lock ? { lock } : current ? { previousLock: current } : {}),
+        changed: didChange,
+      };
+    });
   }
 
   /** Stores a lock as given, or clears it, and publishes the change. */

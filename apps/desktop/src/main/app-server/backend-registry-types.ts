@@ -1363,6 +1363,33 @@ export type AgentThreadActions = {
   setThreadSettled?: (
     request: SetThreadSettledRequest,
   ) => Promise<SetThreadSettledResponse>;
+  /** Batched local settle/unsettle in one SQLite commit. */
+  setThreadsSettled?: (request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }[];
+    settled: boolean;
+  }) => Promise<Array<{
+    backend: AppServerBackendKind;
+    threadId: string;
+    settledAt?: number;
+    refusal?: SetThreadSettledResponse["refusal"];
+    changed: boolean;
+    error?: string;
+  }>>;
+  /** Batched local pin/unpin in one SQLite commit. */
+  setThreadsPin?: (request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+    pinned: boolean;
+  }) => Promise<Array<{
+    backend: AppServerBackendKind;
+    threadId: string;
+    pinnedRank?: string;
+    changed: boolean;
+    error?: string;
+  }>>;
+  /** Batched local seen/unread watermark update in one SQLite commit. */
+  markThreadsSeen?: (request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenAt?: number; seenUpdatedAt?: number }[];
+  }) => Promise<Array<MarkThreadSeenResponse & { changed: boolean; error?: string }>>;
 };
 
 /** The app-level Thread maintenance service, injected so the registry never

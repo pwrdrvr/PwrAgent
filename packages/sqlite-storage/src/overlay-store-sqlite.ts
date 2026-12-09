@@ -2150,6 +2150,71 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     })();
   }
 
+  /**
+   * Updates seen watermarks for multiple threads in one SQLite commit. Supports
+   * both marking read and explicit marking unread (moving the watermark back).
+   * Makes zero commits when every target is already up to date, and recomputes
+   * write necessity against the fresh row inside the IMMEDIATE transaction.
+   */
+  markThreadsSeen(threads: readonly {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    seenAt?: number;
+    seenUpdatedAt?: number;
+  }[]): Array<MarkThreadSeenResponse & { changed: boolean }> {
+    if (!threads.length) return [];
+    const defaultSeenAt = Date.now();
+    const seenNeedsWrite = (
+      current: ThreadOverlayState | undefined,
+      seenAt: number,
+      seenUpdatedAt: number | undefined,
+    ): boolean => {
+      const lastSeenUpdatedAt = seenUpdatedAt ?? current?.lastSeenUpdatedAt;
+      return !current
+        || current.lastSeenUpdatedAt !== lastSeenUpdatedAt
+        || !isStampFresh(current.lastSeenAt, seenAt)
+        || (current.snoozedUntil !== undefined
+          && seenAt >= current.snoozedUntil
+          && (current.lastSeenAt ?? 0) < current.snoozedUntil);
+    };
+    const prechecked = threads.map((thread) => {
+      const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
+      const current = this.getThread(threadKey);
+      const seenAt = thread.seenAt ?? defaultSeenAt;
+      return {
+        thread,
+        threadKey,
+        seenAt,
+        needsWrite: seenNeedsWrite(current, seenAt, thread.seenUpdatedAt),
+      };
+    });
+    if (!prechecked.some((entry) => entry.needsWrite)) {
+      return prechecked.map(({ thread, seenAt }) => ({
+        backend: thread.backend,
+        threadId: thread.threadId,
+        seenAt,
+        seenUpdatedAt: thread.seenUpdatedAt,
+        changed: false,
+      }));
+    }
+    return this.stateDb.raw.transaction(() => prechecked.map(({ thread, threadKey, seenAt }) => {
+      const current = this.getThread(threadKey);
+      if (!seenNeedsWrite(current, seenAt, thread.seenUpdatedAt)) {
+        return {
+          backend: thread.backend,
+          threadId: thread.threadId,
+          seenAt,
+          seenUpdatedAt: thread.seenUpdatedAt,
+          changed: false,
+        };
+      }
+      return {
+        ...this.putThreadSeen({ ...thread, seenAt }),
+        changed: true,
+      };
+    })).immediate();
+  }
+
   private putThreadSeen(params: {
     backend: ThreadOverlayState["backend"];
     seenAt?: number;
@@ -6264,6 +6329,58 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return nextState;
   }
 
+  /**
+   * Sets or clears locks for multiple threads in one SQLite commit. Unchanged
+   * rows are left untouched, so an all-no-op batch makes zero commits, and
+   * equality is always re-checked against the fresh row inside the IMMEDIATE
+   * transaction.
+   */
+  setThreadsLock(entries: readonly {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    lock: ThreadLock | undefined;
+  }[]): Array<{ state: ThreadOverlayState; changed: boolean }> {
+    if (!entries.length) return [];
+    const isLockUnchanged = (
+      currentLock: ThreadLock | undefined,
+      nextLock: ThreadLock | undefined,
+    ): boolean => (!nextLock && !currentLock)
+      || (Boolean(nextLock && currentLock)
+        && currentLock?.note === nextLock?.note
+        && currentLock?.lockedAt === nextLock?.lockedAt
+        && currentLock?.source === nextLock?.source
+        && currentLock?.sourceInstanceId === nextLock?.sourceInstanceId
+        && currentLock?.continuation?.handoffId === nextLock?.continuation?.handoffId);
+    const prechecked = entries.map((entry) => {
+      const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
+      const current = this.getThread(threadKey) ?? {
+        backend: entry.backend,
+        threadId: entry.threadId,
+        executionMode: "default" as const,
+        extraLinkedDirectories: [],
+      };
+      return { entry, threadKey, current, unchanged: isLockUnchanged(current.lock, entry.lock) };
+    });
+    if (prechecked.every((item) => item.unchanged)) {
+      return prechecked.map(({ current }) => ({ state: current, changed: false }));
+    }
+    return this.stateDb.raw.transaction(() => prechecked.map(({ entry, threadKey }) => {
+      const current = this.getThread(threadKey) ?? {
+        backend: entry.backend,
+        threadId: entry.threadId,
+        executionMode: "default" as const,
+        extraLinkedDirectories: [],
+      };
+      if (isLockUnchanged(current.lock, entry.lock)) {
+        return { state: current, changed: false };
+      }
+      const { lock: _previousLock, ...rest } = current;
+      const nextState: ThreadOverlayState = entry.lock ? { ...rest, lock: entry.lock } : rest;
+      this.putThread(threadKey, nextState);
+      return { state: nextState, changed: true };
+    })).immediate();
+  }
+
   /** The PR URLs attached to a thread, read synchronously for a merge check. */
   readThreadPullRequestUrls(params: { backend: AppServerBackendKind; threadId: string }): string[] {
     const [prs] = this.readNavigationPullRequests([params]);
@@ -6664,6 +6781,60 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       });
       this.putThread(threadKey, nextState);
       return nextState;
+    }).immediate();
+  }
+
+  /**
+   * Pins or unpins multiple threads in one SQLite commit. Rows already in the
+   * requested pin state are untouched, so an all-no-op batch makes zero commits.
+   */
+  setThreadsPin(params: {
+    threads: readonly { backend: ThreadOverlayState["backend"]; threadId: string }[];
+    pinned: boolean;
+  }): Array<{ state: ThreadOverlayState; changed: boolean }> {
+    if (!params.threads.length) return [];
+    const planned = params.threads.map((thread) => {
+      const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
+      const current = this.getThread(threadKey) ?? {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        executionMode: "default" as const,
+        extraLinkedDirectories: [],
+      };
+      const needsWrite = params.pinned ? !current.pinnedRank : Boolean(current.pinnedRank);
+      return { thread, threadKey, current, needsWrite };
+    });
+    if (!planned.some((item) => item.needsWrite)) {
+      return planned.map(({ current }) => ({ state: current, changed: false }));
+    }
+    return this.stateDb.raw.transaction(() => {
+      // Read existing pin ranks once under the IMMEDIATE write lock and append
+      // each newly allocated rank in memory to avoid O(N) full-table scans.
+      const pinRanks = params.pinned ? this.readThreadPinRanks() : [];
+      return planned.map(({ thread, threadKey }) => {
+        const current = this.getThread(threadKey) ?? {
+          backend: thread.backend,
+          threadId: thread.threadId,
+          executionMode: "default" as const,
+          extraLinkedDirectories: [],
+        };
+        const needsWrite = params.pinned ? !current.pinnedRank : Boolean(current.pinnedRank);
+        if (!needsWrite) {
+          return { state: current, changed: false };
+        }
+        const pinnedRank = params.pinned
+          ? buildPrependPinRank(pinRanks)
+          : undefined;
+        if (pinnedRank) pinRanks.push(pinnedRank);
+        const nextState = withPlacementRevision(current, {
+          ...current,
+          pinnedRank: pinnedRank || undefined,
+          // A pin and Settle never hold together: pinning un-settles.
+          settledAt: pinnedRank ? undefined : current.settledAt,
+        });
+        this.putThread(threadKey, nextState);
+        return { state: nextState, changed: true };
+      });
     }).immediate();
   }
 
@@ -15739,6 +15910,9 @@ export type OverlayStoreLike = Pick<
   readLocalThreadAttachmentsForPr?: SqliteOverlayStore["readLocalThreadAttachmentsForPr"];
   listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
   readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
+  markThreadsSeen?: SqliteOverlayStore["markThreadsSeen"];
+  setThreadsPin?: SqliteOverlayStore["setThreadsPin"];
+  setThreadsLock?: SqliteOverlayStore["setThreadsLock"];
 };
 
 function reliableSubAgentCompletionBoundary(

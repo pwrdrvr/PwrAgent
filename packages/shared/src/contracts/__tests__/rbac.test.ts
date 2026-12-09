@@ -443,6 +443,13 @@ describe("action → permission lookup tables", () => {
       "thread.control.archive",
     ]);
     expect(
+      permissionForDynamicTool("thread_inspection", "mutate_threads"),
+    ).toBeUndefined();
+    expect(permissionsForThreadMutation({ archive: true, waitForCleanup: true })).toEqual([
+      "thread.control.archive",
+    ]);
+    expect(permissionsForThreadMutation({ waitForCleanup: false } as never)).toEqual([]);
+    expect(
       permissionsForThreadMutation({ pinned: true, unread: false }),
     ).toEqual(["thread.control.organize"]);
   });
@@ -501,7 +508,19 @@ describe("federation scope", () => {
   it("detects explicit remote targeting in tool args", () => {
     expect(toolArgsTargetRemoteInstance({ instanceId: "peer-1" })).toBe(true);
     expect(toolArgsTargetRemoteInstance({ includeRemote: true })).toBe(true);
+    expect(toolArgsTargetRemoteInstance({
+      targets: [
+        { backend: "codex", threadId: "t1" },
+        { backend: "codex", threadId: "t2", instanceId: "peer-1" },
+      ],
+    })).toBe(true);
     // Local-only and unspecified calls are not *explicit* remote targeting.
+    expect(toolArgsTargetRemoteInstance({
+      targets: [
+        { backend: "codex", threadId: "t1" },
+        { backend: "codex", threadId: "t2", instanceId: "  " },
+      ],
+    })).toBe(false);
     expect(toolArgsTargetRemoteInstance({ includeRemote: false })).toBe(false);
     expect(toolArgsTargetRemoteInstance({ threadId: "t1" })).toBe(false);
     expect(toolArgsTargetRemoteInstance({ instanceId: "  " })).toBe(false);

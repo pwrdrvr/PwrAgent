@@ -2903,8 +2903,14 @@ describe("DesktopBackendRegistry", () => {
           ? { parentThreadId: request.parentThreadId, parentThreadBackend: request.parentThreadBackend ?? "codex" }
           : {}),
       }));
-      const archiver = vi.fn(async (request: ArchiveThreadRequest) => ({
-        backend: request.backend,
+      const archiver = vi.fn(async (request: ArchiveThreadRequest): Promise<{
+        backend: ArchiveThreadRequest["backend"];
+        threadId: string;
+        archivedAt: number;
+        cleanup: ArchiveThreadCleanupResult[];
+        cleanupPending?: boolean;
+      }> => ({
+        backend: request.backend ?? "codex",
         threadId: request.threadId,
         archivedAt: 1,
         cleanup: [] as ArchiveThreadCleanupResult[],
@@ -3207,8 +3213,15 @@ describe("DesktopBackendRegistry", () => {
       await registry.close();
     });
 
-    it("archives a local thread through the app's own archive path", async () => {
+    it("archives a local thread through the app's own archive path with async background cleanup by default", async () => {
       const { archiver, call, registry } = await setup();
+      archiver.mockResolvedValueOnce({
+        backend: "codex",
+        threadId: "target-thread",
+        archivedAt: 1,
+        cleanup: [],
+        cleanupPending: true,
+      });
 
       const result = await call({ archive: true });
 
@@ -3216,12 +3229,27 @@ describe("DesktopBackendRegistry", () => {
       expect(result.payload.mutation.changes).toEqual([
         { field: "archive", status: "applied", to: true },
       ]);
+      expect(result.payload.mutation.cleanupPending).toBe(true);
       // The installed path, not the registry's own: only the app's archive
       // also ungroups the thread's children on other instances.
       expect(archiver).toHaveBeenCalledWith({
         backend: "codex",
         threadId: "target-thread",
+        backgroundCleanup: true,
       });
+
+      // waitForCleanup: true waits synchronously for worktree removal.
+      const syncResult = await call({ archive: true, waitForCleanup: true });
+      expect(syncResult.success).toBe(true);
+      expect(syncResult.payload.mutation.cleanupPending).toBeUndefined();
+      expect(archiver).toHaveBeenNthCalledWith(2, {
+        backend: "codex",
+        threadId: "target-thread",
+      });
+
+      const badWait = await call({ settled: true, waitForCleanup: true });
+      expect(badWait.success).toBe(false);
+      expect(badWait.payload.code).toBe("invalid_arguments");
       await registry.close();
     });
 
@@ -3233,7 +3261,7 @@ describe("DesktopBackendRegistry", () => {
         cleanup: [{ worktreePath: kept.worktreePath, removedWorktree: false, deletedBranch: false, skippedReason: "Locked worktree", kept }],
       });
 
-      const result = await call({ archive: true });
+      const result = await call({ archive: true, waitForCleanup: true });
 
       expect(result.success).toBe(true);
       expect(result.payload.mutation.keptWorktrees).toEqual([kept]);
@@ -3582,6 +3610,7 @@ describe("DesktopBackendRegistry", () => {
         backend: "codex",
         threadId: "remote-thread",
         archive: true,
+        backgroundCleanup: true,
         dryRun: false,
       });
       expect(mutationHandler).toHaveBeenNthCalledWith(2, {

@@ -608,10 +608,11 @@ import {
   type SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
 import { archiveLocalThreadUnlessBusy } from "./thread-archive-refusal";
-import { afterLocalThreadParentChanged, setLocalThreadSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
+import { withIsolatedThreadsLifecycleMutations } from "./batch-thread-lifecycle-mutation";
+import { afterLocalThreadParentChanged, setLocalThreadSettled, setLocalThreadsSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
 import { setLocalThreadSnooze } from "./thread-snooze-service";
 import { undoLocalThreadPlacement } from "./thread-placement-undo";
-import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
+import { markLocalThreadSeen, markLocalThreadsSeen } from "../app-server/mark-local-thread-seen";
 import { createThreadReviewStorage, createThreadTodoStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
   SandboxerPrCleanupService,
@@ -12659,6 +12660,117 @@ class DesktopAppServerService {
       threadId: request.threadId,
       pinnedRank: overlay.pinnedRank,
     };
+  }
+
+  async markThreadsSeen(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenAt?: number; seenUpdatedAt?: number }[];
+  }): Promise<Array<MarkThreadSeenResponse & { changed: boolean; error?: string }>> {
+    const responses = await markLocalThreadsSeen(request.threads);
+    logDebug("markThreadsSeen", {
+      count: request.threads.length,
+      changedCount: responses.filter((response) => response.changed).length,
+      failedCount: responses.filter((response) => response.error).length,
+    });
+    return responses;
+  }
+
+  async setThreadsPin(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+    pinned: boolean;
+  }): Promise<Array<{ backend: AppServerBackendKind; threadId: string; pinnedRank?: string; changed: boolean; error?: string }>> {
+    if (!request.threads.length) return [];
+    const overlayStore = this.getOverlayStore();
+    const registry = getExistingDesktopBackendRegistry();
+    const admittedIndices: number[] = [];
+    const { result: committed, errorsByKey } = await withIsolatedThreadsLifecycleMutations(
+      registry,
+      request.threads,
+      async (admittedKeys) => {
+        admittedIndices.length = 0;
+        const admitted: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+        for (let i = 0; i < request.threads.length; i += 1) {
+          const thread = request.threads[i]!;
+          if (!admittedKeys.has(buildThreadIdentityKey(thread.backend, thread.threadId))) continue;
+          admittedIndices.push(i);
+          admitted.push(thread);
+        }
+        if (!admitted.length) return [];
+        if (overlayStore.setThreadsPin) {
+          return overlayStore.setThreadsPin({ threads: admitted, pinned: request.pinned });
+        }
+        const fallback: Array<{ state: { backend: AppServerBackendKind; threadId: string; pinnedRank?: string }; changed: boolean }> = [];
+        for (const thread of admitted) {
+          const state = await overlayStore.setThreadPin({ ...thread, pinned: request.pinned });
+          fallback.push({ state, changed: true });
+        }
+        return fallback;
+      },
+    );
+    const committedByIndex = new Map<number, { state: { backend: AppServerBackendKind; threadId: string; pinnedRank?: string }; changed: boolean }>();
+    for (let i = 0; i < admittedIndices.length; i += 1) {
+      const entry = committed[i];
+      if (entry) committedByIndex.set(admittedIndices[i]!, entry);
+    }
+    const eventRegistry = getDesktopBackendRegistry();
+    for (const entry of committed) {
+      if (!entry.changed) continue;
+      await eventRegistry.publishLocalEvent({
+        backend: entry.state.backend,
+        notification: entry.state.pinnedRank
+          ? {
+              method: "thread/pin/added",
+              params: {
+                threadId: entry.state.threadId,
+                pinnedRank: entry.state.pinnedRank,
+              },
+            }
+          : {
+              method: "thread/pin/removed",
+              params: {
+                threadId: entry.state.threadId,
+              },
+            },
+      });
+    }
+    logDebug("setThreadsPin", {
+      count: request.threads.length,
+      pinned: request.pinned,
+      changedCount: committed.filter((entry) => entry.changed).length,
+      failedCount: errorsByKey.size,
+    });
+    return request.threads.map((thread, index) => {
+      const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+      const error = errorsByKey.get(key);
+      if (error) {
+        return {
+          backend: thread.backend,
+          threadId: thread.threadId,
+          changed: false,
+          error: error.message,
+        };
+      }
+      const entry = committedByIndex.get(index);
+      return {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        ...(entry?.state.pinnedRank ? { pinnedRank: entry.state.pinnedRank } : {}),
+        changed: entry?.changed === true,
+      };
+    });
+  }
+
+  async setThreadsSettled(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }[];
+    settled: boolean;
+  }) {
+    const responses = await setLocalThreadsSettled(request);
+    logDebug("setThreadsSettled", {
+      count: request.threads.length,
+      settled: request.settled,
+      changedCount: responses.filter((entry) => entry.changed).length,
+      refusedCount: responses.filter((entry) => entry.refusal).length,
+    });
+    return responses;
   }
 
   /**

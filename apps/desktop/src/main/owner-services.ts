@@ -1911,6 +1911,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       await appServerService.setThreadParent(request),
     setThreadSettled: async (request) =>
       await appServerService.setThreadSettled(request),
+    setThreadsSettled: async (request) =>
+      await appServerService.setThreadsSettled(request),
+    setThreadsPin: async (request) =>
+      await appServerService.setThreadsPin(request),
+    markThreadsSeen: async (request) =>
+      await appServerService.markThreadsSeen(request),
   });
 
 wireAppServerOwnerServices();
