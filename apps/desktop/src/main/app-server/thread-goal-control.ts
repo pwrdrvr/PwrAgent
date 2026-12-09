@@ -325,6 +325,11 @@ export class ThreadGoalControl {
           if (control.goal === undefined) await this.refresh(threadId, control);
           if (control.goal?.status === "active") {
             control.goal = await this.ports.set(threadId, "paused");
+            if (control.activation) {
+              this.ports.cancel(control.activation.entryId);
+              control.activation = undefined;
+              control.holdingReplacement = false;
+            }
             control.pausedForMessage = false;
             await this.publish(threadId, control);
           } else if (control.activation || control.pausedForMessage) {

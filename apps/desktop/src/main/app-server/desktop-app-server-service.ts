@@ -12474,13 +12474,19 @@ class DesktopAppServerService {
     if (!request.threads.length) return [];
     const overlayStore = this.getOverlayStore();
     const registry = getExistingDesktopBackendRegistry();
+    const admittedIndices: number[] = [];
     const { result: committed, errorsByKey } = await withIsolatedThreadsLifecycleMutations(
       registry,
       request.threads,
       async (admittedKeys) => {
-        const admitted = request.threads.filter((thread) =>
-          admittedKeys.has(buildThreadIdentityKey(thread.backend, thread.threadId)),
-        );
+        admittedIndices.length = 0;
+        const admitted: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+        for (let i = 0; i < request.threads.length; i += 1) {
+          const thread = request.threads[i]!;
+          if (!admittedKeys.has(buildThreadIdentityKey(thread.backend, thread.threadId))) continue;
+          admittedIndices.push(i);
+          admitted.push(thread);
+        }
         if (!admitted.length) return [];
         if (overlayStore.setThreadsPin) {
           return overlayStore.setThreadsPin({ threads: admitted, pinned: request.pinned });
@@ -12493,9 +12499,11 @@ class DesktopAppServerService {
         return fallback;
       },
     );
-    const committedByKey = new Map(
-      committed.map((entry) => [buildThreadIdentityKey(entry.state.backend, entry.state.threadId), entry]),
-    );
+    const committedByIndex = new Map<number, { state: { backend: AppServerBackendKind; threadId: string; pinnedRank?: string }; changed: boolean }>();
+    for (let i = 0; i < admittedIndices.length; i += 1) {
+      const entry = committed[i];
+      if (entry) committedByIndex.set(admittedIndices[i]!, entry);
+    }
     const eventRegistry = getDesktopBackendRegistry();
     for (const entry of committed) {
       if (!entry.changed) continue;
@@ -12523,7 +12531,7 @@ class DesktopAppServerService {
       changedCount: committed.filter((entry) => entry.changed).length,
       failedCount: errorsByKey.size,
     });
-    return request.threads.map((thread) => {
+    return request.threads.map((thread, index) => {
       const key = buildThreadIdentityKey(thread.backend, thread.threadId);
       const error = errorsByKey.get(key);
       if (error) {
@@ -12534,7 +12542,7 @@ class DesktopAppServerService {
           error: error.message,
         };
       }
-      const entry = committedByKey.get(key);
+      const entry = committedByIndex.get(index);
       return {
         backend: thread.backend,
         threadId: thread.threadId,

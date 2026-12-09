@@ -1953,19 +1953,19 @@ export class ThreadInspectionTools {
     if (!args || typeof args !== "object" || Array.isArray(args)) {
       return threadInspectionFailure("invalid_arguments", "Arguments must be an object.");
     }
-    const allowedKeys = new Set([
-      "targets",
-      "includeRemote",
-      "archive",
-      "waitForCleanup",
-      "settled",
-      "unread",
-      "pinned",
-      "locked",
-      "lockNote",
-      "dryRun",
-    ]);
-    const unsupportedKey = Object.keys(args).find((key) => !allowedKeys.has(key));
+    const allowedKeys: Record<keyof MutateThreadsToolArgs, true> = {
+      targets: true,
+      includeRemote: true,
+      archive: true,
+      waitForCleanup: true,
+      settled: true,
+      unread: true,
+      pinned: true,
+      locked: true,
+      lockNote: true,
+      dryRun: true,
+    };
+    const unsupportedKey = Object.keys(args).find((key) => !Object.hasOwn(allowedKeys, key));
     if (unsupportedKey) {
       return threadInspectionFailure(
         "invalid_arguments",
@@ -2056,6 +2056,12 @@ export class ThreadInspectionTools {
       return threadInspectionFailure(
         "invalid_arguments",
         "archive cannot be combined with other changes. Archive or restore threads in a call of their own.",
+      );
+    }
+    if (settled === true && pinned === true) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        "settled true and pinned true cannot be combined: pinning a thread un-settles it.",
       );
     }
 
@@ -2295,6 +2301,24 @@ export class ThreadInspectionTools {
 
     // Pre-flight validation & idempotent skip detection for local targets.
     const host = this.host();
+    const preflightNow = Date.now();
+    const UNCHANGED_SEEN_REFRESH_MS = 5 * 60_000;
+    const lockOnly = changes.every((change) => change.field === "locked" || change.field === "lock_note");
+    const alreadyInStateReason = (threadLabel: string): string => {
+      if (settled !== undefined && changes.length === 1) {
+        return settled ? `${threadLabel} is already settled.` : `${threadLabel} is not settled.`;
+      }
+      if (pinned !== undefined && changes.length === 1) {
+        return pinned ? `${threadLabel} is already pinned.` : `${threadLabel} is not pinned.`;
+      }
+      if (unread !== undefined && changes.length === 1) {
+        return unread ? `${threadLabel} is already unread.` : `${threadLabel} is already read.`;
+      }
+      if (locked !== undefined && lockOnly) {
+        return locked ? `${threadLabel} is already locked.` : `${threadLabel} is already unlocked.`;
+      }
+      return `${threadLabel} is already in the requested state.`;
+    };
     const readyLocalTargets: ResolvedLocalTarget[] = [];
     for (const target of localTargets) {
       const threadLabel = `Thread ${target.backend}:${target.threadId}`;
@@ -2375,68 +2399,37 @@ export class ThreadInspectionTools {
         }
       }
 
-      // Single-mutation idempotency skips (saves writes and reports skipped cleanly).
-      if (settled !== undefined && changes.length === 1 && target.overlay !== undefined) {
-        const isSettled = target.overlay.settledAt !== undefined;
-        if (isSettled === settled) {
-          results[target.index] = {
-            backend: target.backend,
-            threadId: target.threadId,
-            status: "skipped",
-            code: "already_in_state",
-            reason: settled ? `${threadLabel} is already settled.` : `${threadLabel} is not settled.`,
-          };
-          continue;
-        }
-      } else if (settled === false && changes.length === 1 && target.overlay === undefined) {
-        results[target.index] = {
-          backend: target.backend,
-          threadId: target.threadId,
-          status: "skipped",
-          code: "already_in_state",
-          reason: `${threadLabel} is not settled.`,
-        };
-        continue;
-      }
-      if (pinned !== undefined && changes.length === 1) {
-        const isPinned = Boolean(target.overlay?.pinnedRank);
-        if (isPinned === pinned) {
-          results[target.index] = {
-            backend: target.backend,
-            threadId: target.threadId,
-            status: "skipped",
-            code: "already_in_state",
-            reason: pinned ? `${threadLabel} is already pinned.` : `${threadLabel} is not pinned.`,
-          };
-          continue;
-        }
-      }
-      if (
-        locked !== undefined
-        && changes.every((change) => change.field === "locked" || change.field === "lock_note")
-      ) {
+      // Idempotency skip detection for single- and multi-field non-archive requests
+      // (keeps dryRun and live execution aligned and avoids needless commits).
+      if (archive === undefined) {
+        const settledAlreadyInState = settled === undefined
+          || (settled ? target.overlay?.settledAt !== undefined : target.overlay?.settledAt === undefined);
+        const pinnedAlreadyInState = pinned === undefined
+          || Boolean(target.overlay?.pinnedRank) === pinned;
+        const unreadAlreadyInState = unread === undefined
+          || (() => {
+            if (!target.overlay) return false;
+            const watermark = threadSeenWatermark(target.summary?.updatedAt, unread);
+            const expectedSeenUpdatedAt = watermark.seenUpdatedAt ?? target.overlay.lastSeenUpdatedAt;
+            return target.overlay.lastSeenUpdatedAt === expectedSeenUpdatedAt
+              && target.overlay.lastSeenAt !== undefined
+              && preflightNow - target.overlay.lastSeenAt < UNCHANGED_SEEN_REFRESH_MS
+              && !(target.overlay.snoozedUntil !== undefined
+                && preflightNow >= target.overlay.snoozedUntil
+                && target.overlay.lastSeenAt < target.overlay.snoozedUntil);
+          })();
         const currentLock = target.overlay?.lock;
-        if (locked === false && !currentLock) {
+        const lockedAlreadyInState = locked === undefined
+          || (locked
+            ? Boolean(currentLock) && (lockNote === undefined || (currentLock?.note ?? "") === lockNote)
+            : !currentLock);
+        if (settledAlreadyInState && pinnedAlreadyInState && unreadAlreadyInState && lockedAlreadyInState) {
           results[target.index] = {
             backend: target.backend,
             threadId: target.threadId,
             status: "skipped",
             code: "already_in_state",
-            reason: `${threadLabel} is already unlocked.`,
-          };
-          continue;
-        }
-        if (
-          locked === true
-          && currentLock
-          && (lockNote === undefined || (currentLock.note ?? "") === lockNote)
-        ) {
-          results[target.index] = {
-            backend: target.backend,
-            threadId: target.threadId,
-            status: "skipped",
-            code: "already_in_state",
-            reason: `${threadLabel} is already locked.`,
+            reason: alreadyInStateReason(threadLabel),
           };
           continue;
         }
@@ -2538,8 +2531,85 @@ export class ThreadInspectionTools {
           }
         }
       } else {
-        // Non-archive local mutations: batch SQLite commits per field.
+        // Non-archive local mutations: batch SQLite commits per field in the same
+        // order as mutate_thread and federated-thread-mutation-service (unlock ->
+        // settled -> pinned -> unread -> lock).
         let activeTargets = [...readyLocalTargets];
+        const changedIndices = new Set<number>();
+
+        const applyLockStage = async (lockValue: boolean): Promise<void> => {
+          if (activeTargets.length === 0) return;
+          const nextActive: ResolvedLocalTarget[] = [];
+          if (host.setThreadsLock) {
+            try {
+              const outcomes = await host.setThreadsLock(
+                {
+                  threads: activeTargets.map((target) => ({ backend: target.backend, threadId: target.threadId })),
+                  locked: lockValue,
+                  ...(lockValue && lockNote !== undefined ? { note: lockNote } : {}),
+                },
+                { source: "agent_tool" },
+              );
+              for (let i = 0; i < activeTargets.length; i += 1) {
+                const target = activeTargets[i]!;
+                const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
+                if (outcome?.changed !== false) changedIndices.add(target.index);
+                nextActive.push(target);
+              }
+            } catch (error) {
+              const failure = federatedThreadInspectionFailure(error);
+              for (const target of activeTargets) {
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          } else {
+            for (const target of activeTargets) {
+              try {
+                await host.setThreadLock(
+                  {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    locked: lockValue,
+                    ...(lockValue && lockNote !== undefined ? { note: lockNote } : {}),
+                  },
+                  { source: "agent_tool" },
+                );
+                changedIndices.add(target.index);
+                nextActive.push(target);
+              } catch (error) {
+                const failure = federatedThreadInspectionFailure(error);
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          }
+          activeTargets = nextActive;
+        };
+
+        if (locked === false) {
+          await applyLockStage(false);
+        }
 
         if (settled !== undefined && activeTargets.length > 0) {
           const nextActive: ResolvedLocalTarget[] = [];
@@ -2576,18 +2646,7 @@ export class ThreadInspectionTools {
                   };
                   continue;
                 }
-                if (outcome && !outcome.changed && changes.length === 1) {
-                  results[target.index] = {
-                    backend: target.backend,
-                    threadId: target.threadId,
-                    status: "skipped",
-                    code: "already_in_state",
-                    reason: settled
-                      ? `Thread ${target.backend}:${target.threadId} is already settled.`
-                      : `Thread ${target.backend}:${target.threadId} is not settled.`,
-                  };
-                  continue;
-                }
+                if (outcome?.changed !== false) changedIndices.add(target.index);
                 nextActive.push(target);
               }
             } catch (error) {
@@ -2620,6 +2679,7 @@ export class ThreadInspectionTools {
                   };
                   continue;
                 }
+                changedIndices.add(target.index);
                 nextActive.push(target);
               } catch (error) {
                 const failure = federatedThreadInspectionFailure(error);
@@ -2657,18 +2717,7 @@ export class ThreadInspectionTools {
                   };
                   continue;
                 }
-                if (outcome && !outcome.changed && changes.length === 1) {
-                  results[target.index] = {
-                    backend: target.backend,
-                    threadId: target.threadId,
-                    status: "skipped",
-                    code: "already_in_state",
-                    reason: pinned
-                      ? `Thread ${target.backend}:${target.threadId} is already pinned.`
-                      : `Thread ${target.backend}:${target.threadId} is not pinned.`,
-                  };
-                  continue;
-                }
+                if (outcome?.changed !== false) changedIndices.add(target.index);
                 nextActive.push(target);
               }
             } catch (error) {
@@ -2691,6 +2740,7 @@ export class ThreadInspectionTools {
                   threadId: target.threadId,
                   pinned,
                 });
+                changedIndices.add(target.index);
                 nextActive.push(target);
               } catch (error) {
                 const failure = federatedThreadInspectionFailure(error);
@@ -2731,18 +2781,7 @@ export class ThreadInspectionTools {
                   };
                   continue;
                 }
-                if (outcome && !outcome.changed && changes.length === 1) {
-                  results[target.index] = {
-                    backend: target.backend,
-                    threadId: target.threadId,
-                    status: "skipped",
-                    code: "already_in_state",
-                    reason: unread
-                      ? `Thread ${target.backend}:${target.threadId} is already unread.`
-                      : `Thread ${target.backend}:${target.threadId} is already read.`,
-                  };
-                  continue;
-                }
+                if (outcome?.changed !== false) changedIndices.add(target.index);
                 nextActive.push(target);
               }
             } catch (error) {
@@ -2765,6 +2804,7 @@ export class ThreadInspectionTools {
                   threadId: target.threadId,
                   ...threadSeenWatermark(target.summary?.updatedAt, unread),
                 });
+                changedIndices.add(target.index);
                 nextActive.push(target);
               } catch (error) {
                 const failure = federatedThreadInspectionFailure(error);
@@ -2781,87 +2821,22 @@ export class ThreadInspectionTools {
           activeTargets = nextActive;
         }
 
-        if (locked !== undefined && activeTargets.length > 0) {
-          const nextActive: ResolvedLocalTarget[] = [];
-          if (host.setThreadsLock) {
-            try {
-              const outcomes = await host.setThreadsLock(
-                {
-                  threads: activeTargets.map((target) => ({ backend: target.backend, threadId: target.threadId })),
-                  locked,
-                  ...(locked && lockNote !== undefined ? { note: lockNote } : {}),
-                },
-                { source: "agent_tool" },
-              );
-              const lockOnly = changes.every((change) => change.field === "locked" || change.field === "lock_note");
-              for (let i = 0; i < activeTargets.length; i += 1) {
-                const target = activeTargets[i]!;
-                const outcome = outcomes[i];
-                if (outcome?.error) {
-                  results[target.index] = {
-                    backend: target.backend,
-                    threadId: target.threadId,
-                    status: "failed",
-                    code: "internal_error",
-                    reason: outcome.error,
-                  };
-                  continue;
-                }
-                if (outcome && !outcome.changed && lockOnly) {
-                  results[target.index] = {
-                    backend: target.backend,
-                    threadId: target.threadId,
-                    status: "skipped",
-                    code: "already_in_state",
-                    reason: locked
-                      ? `Thread ${target.backend}:${target.threadId} is already locked.`
-                      : `Thread ${target.backend}:${target.threadId} is already unlocked.`,
-                  };
-                  continue;
-                }
-                nextActive.push(target);
-              }
-            } catch (error) {
-              const failure = federatedThreadInspectionFailure(error);
-              for (const target of activeTargets) {
-                results[target.index] = {
-                  backend: target.backend,
-                  threadId: target.threadId,
-                  status: "failed",
-                  code: failure.ok ? "internal_error" : failure.error.code,
-                  reason: failure.ok ? String(error) : failure.error.message,
-                };
-              }
-            }
-          } else {
-            for (const target of activeTargets) {
-              try {
-                await host.setThreadLock(
-                  {
-                    backend: target.backend,
-                    threadId: target.threadId,
-                    locked,
-                    ...(locked && lockNote !== undefined ? { note: lockNote } : {}),
-                  },
-                  { source: "agent_tool" },
-                );
-                nextActive.push(target);
-              } catch (error) {
-                const failure = federatedThreadInspectionFailure(error);
-                results[target.index] = {
-                  backend: target.backend,
-                  threadId: target.threadId,
-                  status: "failed",
-                  code: failure.ok ? "internal_error" : failure.error.code,
-                  reason: failure.ok ? String(error) : failure.error.message,
-                };
-              }
-            }
-          }
-          activeTargets = nextActive;
+        if (locked === true) {
+          await applyLockStage(true);
         }
 
         for (const target of activeTargets) {
+          if (!changedIndices.has(target.index)) {
+            const threadLabel = `Thread ${target.backend}:${target.threadId}`;
+            results[target.index] = {
+              backend: target.backend,
+              threadId: target.threadId,
+              status: "skipped",
+              code: "already_in_state",
+              reason: alreadyInStateReason(threadLabel),
+            };
+            continue;
+          }
           results[target.index] = {
             backend: target.backend,
             threadId: target.threadId,

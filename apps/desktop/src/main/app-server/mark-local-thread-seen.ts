@@ -43,13 +43,19 @@ export async function markLocalThreadsSeen(
   if (!threads.length) return [];
   const overlayStore = getDesktopOverlayStore();
   const registry = getExistingDesktopBackendRegistry();
+  const admittedIndices: number[] = [];
   const { result: committed, errorsByKey } = await withIsolatedThreadsLifecycleMutations(
     registry,
     threads.map((thread) => ({ backend: thread.backend, threadId: thread.threadId })),
     async (admittedKeys): Promise<Array<MarkThreadSeenResponse & { changed: boolean }>> => {
-      const admitted = threads.filter((thread) =>
-        admittedKeys.has(buildThreadIdentityKey(thread.backend, thread.threadId)),
-      );
+      admittedIndices.length = 0;
+      const admitted: Array<{ backend: AppServerBackendKind; threadId: string; seenAt?: number; seenUpdatedAt?: number }> = [];
+      for (let i = 0; i < threads.length; i += 1) {
+        const thread = threads[i]!;
+        if (!admittedKeys.has(buildThreadIdentityKey(thread.backend, thread.threadId))) continue;
+        admittedIndices.push(i);
+        admitted.push(thread);
+      }
       if (!admitted.length) return [];
       if (overlayStore.markThreadsSeen) {
         return overlayStore.markThreadsSeen(admitted);
@@ -61,9 +67,11 @@ export async function markLocalThreadsSeen(
       return results;
     },
   );
-  const committedByKey = new Map(
-    committed.map((entry) => [buildThreadIdentityKey(entry.backend, entry.threadId), entry]),
-  );
+  const committedByIndex = new Map<number, MarkThreadSeenResponse & { changed: boolean }>();
+  for (let i = 0; i < admittedIndices.length; i += 1) {
+    const entry = committed[i];
+    if (entry) committedByIndex.set(admittedIndices[i]!, entry);
+  }
   const eventRegistry = getDesktopBackendRegistry();
   for (const response of committed) {
     if (!response.changed) continue;
@@ -72,7 +80,7 @@ export async function markLocalThreadsSeen(
     } });
   }
   const fallbackSeenAt = Date.now();
-  return threads.map((thread) => {
+  return threads.map((thread, index) => {
     const key = buildThreadIdentityKey(thread.backend, thread.threadId);
     const error = errorsByKey.get(key);
     if (error) {
@@ -85,7 +93,7 @@ export async function markLocalThreadsSeen(
         error: error.message,
       };
     }
-    return committedByKey.get(key) ?? {
+    return committedByIndex.get(index) ?? {
       backend: thread.backend,
       threadId: thread.threadId,
       seenAt: thread.seenAt ?? fallbackSeenAt,

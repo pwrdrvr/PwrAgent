@@ -19086,22 +19086,40 @@ export class DesktopBackendRegistry {
     options: { resumeQueue?: boolean } = {},
   ): Promise<Array<SetThreadLockResponse & { changed: boolean; error?: string }>> {
     if (!request.threads.length) return [];
-    const byBackend = new Map<AppServerBackendKind, string[]>();
+    const uniqueThreads: Array<{ backend: AppServerBackendKind; threadId: string; key: string }> = [];
+    const seenKeys = new Set<string>();
     for (const thread of request.threads) {
-      const ids = byBackend.get(thread.backend) ?? [];
-      ids.push(thread.threadId);
-      byBackend.set(thread.backend, ids);
+      const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      uniqueThreads.push({ ...thread, key });
     }
-    const overlaysByKey = new Map<string, ThreadOverlayState | undefined>();
-    for (const [backend, threadIds] of byBackend) {
-      const states = await this.overlayStore.getThreadOverlayStates({ backend, threadIds });
-      for (const threadId of threadIds) {
-        overlaysByKey.set(buildThreadIdentityKey(backend, threadId), states[threadId]);
+
+    const readOverlays = async (
+      targets: readonly { backend: AppServerBackendKind; threadId: string }[],
+    ): Promise<Map<string, ThreadOverlayState | undefined>> => {
+      const byBackend = new Map<AppServerBackendKind, string[]>();
+      for (const thread of targets) {
+        const ids = byBackend.get(thread.backend) ?? [];
+        ids.push(thread.threadId);
+        byBackend.set(thread.backend, ids);
       }
-    }
-    const now = Date.now();
-    const planned = request.threads.map((identity) => {
-      const current = overlaysByKey.get(buildThreadIdentityKey(identity.backend, identity.threadId))?.lock;
+      const overlaysByKey = new Map<string, ThreadOverlayState | undefined>();
+      for (const [backend, threadIds] of byBackend) {
+        const states = await this.overlayStore.getThreadOverlayStates({ backend, threadIds });
+        for (const threadId of threadIds) {
+          overlaysByKey.set(buildThreadIdentityKey(backend, threadId), states[threadId]);
+        }
+      }
+      return overlaysByKey;
+    };
+
+    const planForOverlays = (
+      targets: readonly { backend: AppServerBackendKind; threadId: string; key: string }[],
+      overlaysByKey: ReadonlyMap<string, ThreadOverlayState | undefined>,
+      now: number,
+    ) => targets.map((identity) => {
+      const current = overlaysByKey.get(identity.key)?.lock;
       if (request.locked) {
         const note = request.note === undefined
           ? current?.note
@@ -19126,37 +19144,61 @@ export class DesktopBackendRegistry {
       return { identity, current, lock: undefined, changed: true };
     });
 
-    const toWrite = planned.filter((entry) => entry.changed);
+    const initialPlanned = planForOverlays(uniqueThreads, await readOverlays(uniqueThreads), Date.now());
+    const initialToWrite = initialPlanned.filter((entry) => entry.changed);
     const errorsByKey = new Map<string, string>();
-    const committed: typeof toWrite = [];
+    const committedByKey = new Map<string, { identity: { backend: AppServerBackendKind; threadId: string; key: string }; current?: ThreadLock; lock?: ThreadLock }>();
+    const finalPlanByKey = new Map(initialPlanned.map((entry) => [entry.identity.key, entry]));
 
-    if (toWrite.length > 0) {
-      const codexLockIds = toWrite
+    if (initialToWrite.length > 0) {
+      const codexLockIds = initialToWrite
         .filter((entry) => entry.lock && entry.identity.backend === "codex")
         .map((entry) => entry.identity.threadId);
 
-      const commitAdmitted = async (admittedCodexIds: ReadonlySet<string>) => {
-        const eligible = toWrite.filter((entry) =>
+      const commitAdmitted = async (admittedCodexIds: ReadonlySet<string>, recheckOverlays: boolean) => {
+        const admittedEntries = initialToWrite.filter((entry) =>
           !(entry.lock && entry.identity.backend === "codex")
           || admittedCodexIds.has(entry.identity.threadId),
         );
+        if (!admittedEntries.length) return;
+        // Re-read overlays after awaiting async Codex goal pauses so a concurrent
+        // lock/handoff update arriving during the pause is never clobbered.
+        const freshPlanned = recheckOverlays
+          ? planForOverlays(
+              admittedEntries.map((entry) => entry.identity),
+              await readOverlays(admittedEntries.map((entry) => entry.identity)),
+              Date.now(),
+            )
+          : admittedEntries;
+        for (const entry of freshPlanned) {
+          finalPlanByKey.set(entry.identity.key, entry);
+        }
+        const eligible = freshPlanned.filter((entry) => entry.changed);
         if (!eligible.length) return;
         if (this.overlayStore.setThreadsLock) {
           const outcomes = this.overlayStore.setThreadsLock(eligible.map((entry) => ({
-            ...entry.identity,
+            backend: entry.identity.backend,
+            threadId: entry.identity.threadId,
             lock: entry.lock,
           })));
           for (let i = 0; i < eligible.length; i += 1) {
-            if (outcomes[i]?.changed !== false) committed.push(eligible[i]!);
+            if (outcomes[i]?.changed !== false) {
+              const entry = eligible[i]!;
+              committedByKey.set(entry.identity.key, entry);
+            }
           }
         } else {
           for (const entry of eligible) {
             try {
-              await this.overlayStore.setThreadLock({ ...entry.identity, lock: entry.lock });
-              committed.push(entry);
+              await this.overlayStore.setThreadLock({
+                backend: entry.identity.backend,
+                threadId: entry.identity.threadId,
+                lock: entry.lock,
+              });
+              committedByKey.set(entry.identity.key, entry);
             } catch (error) {
               errorsByKey.set(
-                buildThreadIdentityKey(entry.identity.backend, entry.identity.threadId),
+                entry.identity.key,
                 error instanceof Error ? error.message : String(error),
               );
             }
@@ -19165,17 +19207,20 @@ export class DesktopBackendRegistry {
       };
 
       if (codexLockIds.length > 0) {
-        const { errorsByThreadId } = await this.threadGoals.withBatchLockGates(codexLockIds, commitAdmitted);
+        const { errorsByThreadId } = await this.threadGoals.withBatchLockGates(
+          codexLockIds,
+          async (admittedCodexIds) => await commitAdmitted(admittedCodexIds, true),
+        );
         for (const [threadId, error] of errorsByThreadId) {
           errorsByKey.set(buildThreadIdentityKey("codex", threadId), error.message);
         }
       } else {
-        await commitAdmitted(new Set());
+        await commitAdmitted(new Set(), false);
       }
 
       // Always publish events and side effects for every lock already committed
       // to SQLite, even when another thread failed goal-gate preparation.
-      for (const entry of committed) {
+      for (const entry of committedByKey.values()) {
         await this.emit({
           backend: entry.identity.backend,
           notification: {
@@ -19187,33 +19232,39 @@ export class DesktopBackendRegistry {
           },
         });
         await this.threadPrAutoDispatchHandler?.lockChanged?.({
-          ...entry.identity,
+          backend: entry.identity.backend,
+          threadId: entry.identity.threadId,
           locked: Boolean(entry.lock),
         });
         if (!entry.lock && options.resumeQueue !== false) {
-          await this.threadTurnQueue.releaseHold(entry.identity, isThreadLockRefusal);
+          await this.threadTurnQueue.releaseHold(
+            { backend: entry.identity.backend, threadId: entry.identity.threadId },
+            isThreadLockRefusal,
+          );
         }
       }
     }
 
-    const committedKeys = new Set(
-      committed.map((entry) => buildThreadIdentityKey(entry.identity.backend, entry.identity.threadId)),
-    );
-    return planned.map((entry) => {
-      const key = buildThreadIdentityKey(entry.identity.backend, entry.identity.threadId);
+    const reportedChangedKeys = new Set<string>();
+    return request.threads.map((identity) => {
+      const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+      const entry = finalPlanByKey.get(key);
       const error = errorsByKey.get(key);
       if (error) {
         return {
-          ...entry.identity,
-          ...(entry.current ? { lock: entry.current } : {}),
+          ...identity,
+          ...(entry?.current ? { lock: entry.current } : {}),
           changed: false,
           error,
         };
       }
-      const didChange = committedKeys.has(key);
+      const didChange = committedByKey.has(key) && !reportedChangedKeys.has(key);
+      if (didChange) reportedChangedKeys.add(key);
+      const lock = entry?.lock;
+      const current = entry?.current;
       return {
-        ...entry.identity,
-        ...(entry.lock ? { lock: entry.lock } : entry.current ? { previousLock: entry.current } : {}),
+        ...identity,
+        ...(lock ? { lock } : current ? { previousLock: current } : {}),
         changed: didChange,
       };
     });

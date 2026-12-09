@@ -123,8 +123,10 @@ export async function setLocalThreadsSettled(request: {
       )
     : undefined;
 
+  const seenCandidateKeys = new Set<string>();
   for (const thread of request.threads) {
     const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+    if (seenCandidateKeys.has(key) || results.has(key)) continue;
     if (request.settled) {
       const busy = registry.threadSettleBusy(thread);
       if (busy) {
@@ -143,6 +145,7 @@ export async function setLocalThreadsSettled(request: {
       }
       traysByKey.set(key, tray);
     }
+    seenCandidateKeys.add(key);
     candidates.push({ ...thread, key });
   }
 
@@ -188,8 +191,9 @@ export async function setLocalThreadsSettled(request: {
       },
     );
     changed = result;
+    const candidateByKey = new Map(candidates.map((entry) => [entry.key, entry]));
     for (const [key, error] of errorsByKey) {
-      const candidate = candidates.find((entry) => entry.key === key);
+      const candidate = candidateByKey.get(key);
       if (candidate) {
         results.set(key, {
           backend: candidate.backend,
@@ -223,12 +227,14 @@ export async function setLocalThreadsSettled(request: {
     }
   }
 
+  const reportedChangedKeys = new Set<string>();
   return request.threads.map((thread) => {
     const key = buildThreadIdentityKey(thread.backend, thread.threadId);
     const refused = results.get(key);
     if (refused) return refused;
     const updated = changedByKey.get(key);
-    if (updated) {
+    if (updated && !reportedChangedKeys.has(key)) {
+      reportedChangedKeys.add(key);
       return {
         backend: thread.backend,
         threadId: thread.threadId,
@@ -239,6 +245,7 @@ export async function setLocalThreadsSettled(request: {
     return {
       backend: thread.backend,
       threadId: thread.threadId,
+      ...(updated?.settledAt !== undefined ? { settledAt: updated.settledAt } : {}),
       changed: false,
     };
   });
@@ -355,8 +362,13 @@ async function announceBulkSettleChanges(
       } });
     }
   }
-  for (const backend of new Set(changed.map((thread) => thread.backend))) {
-    const threads = changed.filter((thread) => thread.backend === backend);
+  const byBackend = new Map<AppServerBackendKind, Array<ThreadRef & { settledAt?: number; unpinned: boolean }>>();
+  for (const thread of changed) {
+    const list = byBackend.get(thread.backend) ?? [];
+    list.push(thread);
+    byBackend.set(thread.backend, list);
+  }
+  for (const [backend, threads] of byBackend) {
     await registry.publishLocalEvent({ backend, notification: {
       method: "thread/settled/updated",
       params: {

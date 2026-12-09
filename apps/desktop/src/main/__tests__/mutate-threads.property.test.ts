@@ -19,10 +19,13 @@ import { ARCHIVE_CLEANUP_PAUSE_MS } from "../app-server/archive-cleanup-queue";
 import { withIsolatedThreadsLifecycleMutations } from "../app-server/batch-thread-lifecycle-mutation";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { ThreadGoalControl } from "../app-server/thread-goal-control";
+import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { PwrAgentFederatedThreadInspectionError } from "../agent-tools/pwragent-thread-agent-tools";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { CountingBackendClient, codexThread } from "./fixtures/thread-read-harness";
 import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const registryLog = vi.hoisted(() => ({ debug() {}, info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock("../log", () => ({ getMainLogger: () => registryLog }));
@@ -963,5 +966,522 @@ describe("mutate_threads bulk tool", () => {
       { threadId: "fresh-unread", status: "applied" },
       { threadId: "reserved-thread", status: "failed", reason: "Workspace is reserved." },
     ]);
+  });
+
+  it("DST: ThreadGoalControl.withBatchLockGates is deadlock-free, cancels simultaneous queued activations, and isolates pause failures under arbitrary async schedules", async () => {
+    const THREADS = ["t-a", "t-b", "t-c", "t-d"] as const;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.uniqueArray(fc.constantFrom(...THREADS), { minLength: 1, maxLength: 4 }),
+        fc.uniqueArray(fc.constantFrom(...THREADS), { minLength: 1, maxLength: 4 }),
+        fc.subarray([...THREADS]),
+        fc.subarray([...THREADS]),
+        fc.boolean(),
+        async (scheduler, batchA, batchB, failingPauseIds, queuedActivationIds, throwInCommitB) => {
+          const failPause = new Set<string>(failingPauseIds);
+          const withActivation = new Set<string>(queuedActivationIds);
+          const goalStatus = new Map<string, "active" | "paused">();
+          const cancelledEntries = new Set<string>();
+          const published = new Map<string, { status?: string; activationQueued?: boolean; pausedForMessage?: boolean }>();
+
+          for (const id of THREADS) {
+            goalStatus.set(id, "active");
+          }
+
+          const scheduledSet = scheduler.scheduleFunction(async (threadId: string, status: "paused" | "active") => {
+            if (status === "paused" && failPause.has(threadId)) {
+              return { ok: false as const, error: `pause failed for ${threadId}` };
+            }
+            goalStatus.set(threadId, status);
+            return {
+              ok: true as const,
+              view: {
+                threadId,
+                objective: `Goal ${threadId}`,
+                status,
+                tokenBudget: 100_000,
+                tokensUsed: 0,
+                timeUsedSeconds: 0,
+                createdAt: 1,
+                updatedAt: 3,
+              },
+            };
+          });
+
+          const control = new ThreadGoalControl({
+            read: scheduler.scheduleFunction(async (threadId: string) => ({
+              threadId,
+              objective: `Goal ${threadId}`,
+              status: goalStatus.get(threadId) ?? "paused",
+              tokenBudget: 100_000,
+              tokensUsed: 0,
+              timeUsedSeconds: 0,
+              createdAt: 1,
+              updatedAt: 2,
+            })),
+            set: async (threadId: string, status: "paused" | "active") => {
+              const res = await scheduledSet(threadId, status);
+              if (!res.ok) throw new Error(res.error);
+              return res.view;
+            },
+            clear: async () => true,
+            submit: async () => true,
+            cancel: (entryId: string) => { cancelledEntries.add(entryId); },
+            retry: async () => ({ disposition: "released" } as never),
+            hasWaitingMessages: () => false,
+            assertCanActivate: async () => {},
+            isAdmissionRefusal: () => false,
+            publish: async (threadId, state) => {
+              published.set(threadId, {
+                status: state.goal?.status,
+                activationQueued: state.activationQueued,
+                pausedForMessage: state.pausedForMessage,
+              });
+            },
+            warn: () => {},
+          });
+
+          // Seed threads that simultaneously have a queued activation AND an observed active goal.
+          for (const id of withActivation) {
+            const internal = control as unknown as {
+              controls: Map<string, {
+                goal?: { threadId: string; objective: string; status: "active" | "paused"; tokenBudget: number; tokensUsed: number; timeUsedSeconds: number; createdAt: number; updatedAt: number };
+                activation?: { entryId: string; queued: boolean; clearOnCancel: boolean };
+                holdingReplacement?: boolean;
+                pausedForMessage?: boolean;
+              }>;
+            };
+            internal.controls.set(id, {
+              goal: {
+                threadId: id,
+                objective: `Goal ${id}`,
+                status: "active",
+                tokenBudget: 100_000,
+                tokensUsed: 0,
+                timeUsedSeconds: 0,
+                createdAt: 1,
+                updatedAt: 2,
+              },
+              activation: { entryId: `codex-goal:${id}`, queued: true, clearOnCancel: false },
+              holdingReplacement: false,
+              pausedForMessage: false,
+            });
+          }
+
+          let doneA = false;
+          let doneB = false;
+          let outcomeA: { result: string[]; errorsByThreadId: Map<string, Error> } | undefined;
+          let outcomeB: { result: string[]; errorsByThreadId: Map<string, Error> } | undefined;
+          let errorB: unknown;
+
+          const pA = control.withBatchLockGates(batchA, async (admitted) => {
+            for (const id of admitted) {
+              // Invariant: at commit time, every admitted thread must be paused with no dangling activation.
+              expect(goalStatus.get(id)).toBe("paused");
+              const latest = published.get(id);
+              expect(latest?.activationQueued).not.toBe(true);
+              expect(latest?.pausedForMessage).not.toBe(true);
+              if (withActivation.has(id)) {
+                expect(cancelledEntries.has(`codex-goal:${id}`)).toBe(true);
+              }
+            }
+            return [...admitted].sort();
+          }).then((res) => { outcomeA = res; }).finally(() => { doneA = true; });
+
+          const pB = control.withBatchLockGates([...batchB].reverse(), async (admitted) => {
+            if (throwInCommitB) throw new Error("simulated commit failure");
+            for (const id of admitted) {
+              expect(goalStatus.get(id)).toBe("paused");
+            }
+            return [...admitted].sort();
+          }).then((res) => { outcomeB = res; }).catch((err) => { errorB = err; }).finally(() => { doneB = true; });
+
+          await drainSchedulerUntil(scheduler, () => doneA && doneB);
+          await Promise.all([pA, pB]);
+
+          const expectedAdmittedA = [...new Set(batchA)].filter((id) => !failPause.has(id)).sort();
+          const expectedFailedA = [...new Set(batchA)].filter((id) => failPause.has(id)).sort();
+          expect(outcomeA?.result).toEqual(expectedAdmittedA);
+          expect([...(outcomeA?.errorsByThreadId.keys() ?? [])].sort()).toEqual(expectedFailedA);
+
+          if (throwInCommitB) {
+            expect(errorB).toBeInstanceOf(Error);
+            expect((errorB as Error).message).toBe("simulated commit failure");
+          } else {
+            const expectedAdmittedB = [...new Set(batchB)].filter((id) => !failPause.has(id)).sort();
+            expect(outcomeB?.result).toEqual(expectedAdmittedB);
+          }
+        },
+      ),
+      { numRuns: dstRunCount(30) },
+    );
+  });
+
+  it("DST: withIsolatedThreadsLifecycleMutations is deadlock-free, mutually exclusive per key, and isolates admission errors under arbitrary schedules", async () => {
+    const THREADS = ["t-1", "t-2", "t-3", "t-4"] as const;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.uniqueArray(fc.constantFrom(...THREADS), { minLength: 1, maxLength: 4 }),
+        fc.uniqueArray(fc.constantFrom(...THREADS), { minLength: 1, maxLength: 4 }),
+        fc.subarray([...THREADS]),
+        fc.boolean(),
+        async (scheduler, batchA, batchB, reservedIds, throwInWorkB) => {
+          const reserved = new Set<string>(reservedIds);
+          const locks = new PerKeyAsyncLock();
+          const activeHolders = new Map<string, number>();
+          let overlapViolations = 0;
+
+          const tick = scheduler.scheduleFunction(async () => undefined);
+          const fakeRegistry = {
+            withThreadLifecycleMutation: async <T>(
+              identity: { backend: AppServerBackendKind; threadId: string },
+              work: () => Promise<T>,
+            ): Promise<T> => {
+              const key = `${identity.backend}:${identity.threadId}`;
+              return await locks.run(key, async () => {
+                await tick();
+                if (reserved.has(identity.threadId)) {
+                  throw new Error(`reserved:${identity.threadId}`);
+                }
+                const next = (activeHolders.get(key) ?? 0) + 1;
+                activeHolders.set(key, next);
+                if (next > 1) overlapViolations += 1;
+                try {
+                  return await work();
+                } finally {
+                  activeHolders.set(key, (activeHolders.get(key) ?? 1) - 1);
+                }
+              });
+            },
+          };
+
+          let doneA = false;
+          let doneB = false;
+          let resA: { result: string[]; errorsByKey: Map<string, Error> } | undefined;
+          let resB: { result: string[]; errorsByKey: Map<string, Error> } | undefined;
+          let errB: unknown;
+
+          const pA = withIsolatedThreadsLifecycleMutations(
+            fakeRegistry,
+            batchA.map((threadId) => ({ backend: "codex" as const, threadId })),
+            async (admitted) => {
+              await tick();
+              return [...admitted].sort();
+            },
+          ).then((res) => { resA = res; }).finally(() => { doneA = true; });
+
+          const pB = withIsolatedThreadsLifecycleMutations(
+            fakeRegistry,
+            [...batchB].reverse().map((threadId) => ({ backend: "codex" as const, threadId })),
+            async (admitted) => {
+              await tick();
+              if (throwInWorkB) throw new Error("work boom");
+              return [...admitted].sort();
+            },
+          ).then((res) => { resB = res; }).catch((err) => { errB = err; }).finally(() => { doneB = true; });
+
+          await drainSchedulerUntil(scheduler, () => doneA && doneB);
+          await Promise.all([pA, pB]);
+
+          expect(overlapViolations).toBe(0);
+          const expectedAdmittedA = batchA.filter((id) => !reserved.has(id)).map((id) => `codex:${id}`).sort();
+          const expectedErrorsA = batchA.filter((id) => reserved.has(id)).map((id) => `codex:${id}`).sort();
+          expect(resA?.result).toEqual(expectedAdmittedA);
+          expect([...(resA?.errorsByKey.keys() ?? [])].sort()).toEqual(expectedErrorsA);
+
+          if (throwInWorkB) {
+            expect(errB).toBeInstanceOf(Error);
+            expect((errB as Error).message).toBe("work boom");
+          } else {
+            const expectedAdmittedB = batchB.filter((id) => !reserved.has(id)).map((id) => `codex:${id}`).sort();
+            expect(resB?.result).toEqual(expectedAdmittedB);
+          }
+        },
+      ),
+      { numRuns: dstRunCount(30) },
+    );
+  });
+
+  it("re-reads fresh lock overlays after Codex goal pauses so concurrent handoff locks are never clobbered", async () => {
+    const activeThreads = [
+      makeThreadSummary("caller-thread"),
+      makeThreadSummary("goal-thread"),
+      makeThreadSummary("sibling-thread"),
+    ];
+    const { store } = createInMemoryOverlayStore();
+    const pauseGate = createDeferred<void>();
+    const codexClient = Object.assign(new MockBackendClient({ threads: activeThreads }), {
+      readThreadGoal: vi.fn(async ({ threadId }: { threadId: string }) => (
+        threadId === "goal-thread"
+          ? {
+              threadId,
+              objective: "Work",
+              status: "active" as const,
+              tokenBudget: 100_000,
+              tokensUsed: 0,
+              timeUsedSeconds: 0,
+              createdAt: 1,
+              updatedAt: 2,
+            }
+          : null
+      )),
+      setThreadGoal: vi.fn(async ({ threadId }: { threadId: string }) => {
+        await pauseGate.promise;
+        return {
+          threadId,
+          objective: "Work",
+          status: "paused" as const,
+          tokenBudget: 100_000,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: 1,
+          updatedAt: 3,
+        };
+      }),
+    });
+    const claudeStore = new ClaudeSessionStore("/contrived/claude");
+    vi.spyOn(claudeStore, "list").mockResolvedValue([]);
+    const registry = createDesktopBackendRegistry({
+      codexClient: codexClient as never,
+      overlayStore: store as never,
+      claudeBackendOptions: { store: claudeStore },
+    });
+    openRegistries.push(registry);
+
+    const bulkLockPromise = registry.setThreadsLock(
+      {
+        threads: [
+          { backend: "codex", threadId: "goal-thread" },
+          { backend: "codex", threadId: "sibling-thread" },
+        ],
+        locked: true,
+        note: "Bulk note",
+      },
+      { source: "agent_tool" },
+    );
+
+    // Wait until setThreadGoal is in flight, then simulate a concurrent handoff lock on sibling-thread.
+    await vi.waitFor(() => {
+      expect(codexClient.setThreadGoal).toHaveBeenCalledTimes(1);
+    });
+    await store.setThreadLock({
+      backend: "codex",
+      threadId: "sibling-thread",
+      lock: {
+        note: "Moved to peer",
+        lockedAt: 12_345,
+        source: "handoff",
+        continuation: {
+          handoffId: "handoff-42",
+          instanceId: "peer-1",
+          backend: "codex",
+          threadId: "remote-sibling",
+          movedAt: 12_345,
+        },
+      },
+    });
+
+    pauseGate.resolve();
+    await bulkLockPromise;
+
+    const siblingLock = (await store.getThreadOverlayState({
+      backend: "codex",
+      threadId: "sibling-thread",
+    }))?.lock;
+    expect(siblingLock).toMatchObject({
+      note: "Bulk note",
+      lockedAt: 12_345,
+      source: "handoff",
+      continuation: { handoffId: "handoff-42" },
+    });
+  });
+
+  it("enforces multi-field parity: rejects settled+pinned contradiction, aligns dryRun with live already_in_state, and orders unlock-before-mutate / lock-after-mutate", async () => {
+    const now = Date.now();
+    const activeThreads = [
+      makeThreadSummary("caller-thread"),
+      makeThreadSummary("t-already", { updatedAt: 5_000 }),
+      makeThreadSummary("t-mutated", { updatedAt: 5_000 }),
+    ];
+    const { store } = createInMemoryOverlayStore({
+      "codex:t-already": {
+        backend: "codex",
+        threadId: "t-already",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        lastSeenUpdatedAt: 5_000,
+        lastSeenAt: now,
+      },
+      "codex:t-mutated": {
+        backend: "codex",
+        threadId: "t-mutated",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        lock: { lockedAt: 1, source: "operator", note: "Old" },
+      },
+    });
+    const codexClient = new CountingBackendClient(activeThreads);
+    const claudeStore = new ClaudeSessionStore("/contrived/claude");
+    vi.spyOn(claudeStore, "list").mockResolvedValue([]);
+    const registry = createDesktopBackendRegistry({
+      codexClient: codexClient as never,
+      overlayStore: store as never,
+      claudeBackendOptions: { store: claudeStore },
+    });
+    openRegistries.push(registry);
+
+    const callOrder: string[] = [];
+    const origSetThreadsLock = registry.setThreadsLock.bind(registry);
+    vi.spyOn(registry, "setThreadsLock").mockImplementation(async (req, origin, options) => {
+      callOrder.push(req.locked ? "lock" : "unlock");
+      return await origSetThreadsLock(req, origin, options);
+    });
+    registry.setAgentThreadActions({
+      archiveThread: vi.fn(),
+      setThreadPin: vi.fn(),
+      markThreadSeen: vi.fn(),
+      setThreadsSettled: vi.fn(async ({ threads, settled }: { threads: readonly { backend: AppServerBackendKind; threadId: string }[]; settled: boolean }) => {
+        callOrder.push(`settled:${settled}`);
+        return threads.map((t) => ({ backend: t.backend, threadId: t.threadId, changed: true }));
+      }),
+      setThreadsPin: vi.fn(async ({ threads, pinned }: { threads: readonly { backend: AppServerBackendKind; threadId: string }[]; pinned: boolean }) => {
+        callOrder.push(`pinned:${pinned}`);
+        return threads.map((t) => ({ backend: t.backend, threadId: t.threadId, changed: true }));
+      }),
+      markThreadsSeen: vi.fn(async ({ threads }: { threads: readonly { backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }[] }) => {
+        callOrder.push("seen");
+        return threads.map((t) => ({
+          backend: t.backend,
+          threadId: t.threadId,
+          seenAt: now,
+          seenUpdatedAt: t.seenUpdatedAt,
+          changed: t.threadId !== "t-already",
+        }));
+      }),
+    });
+
+    const callBulk = async (args: Record<string, unknown>) =>
+      await registryModules(registry).threadInspectionTools.handleThreadInspectionRequest({
+        operation: "mutate_threads",
+        context: { backend: "codex", threadId: "caller-thread" },
+        args: args as never,
+      });
+
+    // 1. Contradictory settled: true + pinned: true rejected cleanly.
+    const invalidCombo = await callBulk({
+      targets: [{ backend: "codex", threadId: "t-mutated" }],
+      settled: true,
+      pinned: true,
+    });
+    expect(invalidCombo.ok).toBe(false);
+    if (!invalidCombo.ok) expect(invalidCombo.error.code).toBe("invalid_arguments");
+
+    // 2. dryRun and live execution both skip multi-field all-unchanged targets (including unread: false).
+    const multiDry = await callBulk({
+      targets: [{ backend: "codex", threadId: "t-already" }],
+      settled: false,
+      pinned: false,
+      unread: false,
+      locked: false,
+      dryRun: true,
+    });
+    const multiLive = await callBulk({
+      targets: [{ backend: "codex", threadId: "t-already" }],
+      settled: false,
+      pinned: false,
+      unread: false,
+      locked: false,
+      dryRun: false,
+    });
+    expect(multiDry.ok && "bulkMutation" in multiDry.data && multiDry.data.bulkMutation.results[0]).toMatchObject({
+      status: "skipped",
+      code: "already_in_state",
+    });
+    expect(multiLive.ok && "bulkMutation" in multiLive.data && multiLive.data.bulkMutation.results[0]).toMatchObject({
+      status: "skipped",
+      code: "already_in_state",
+    });
+
+    // 3. Execution order parity: unlock -> settled -> pinned -> unread.
+    callOrder.length = 0;
+    const unlockCombo = await callBulk({
+      targets: [{ backend: "codex", threadId: "t-mutated" }],
+      locked: false,
+      settled: true,
+      pinned: false,
+      unread: false,
+    });
+    expect(unlockCombo.ok && "bulkMutation" in unlockCombo.data && unlockCombo.data.bulkMutation.summary.applied).toBe(1);
+    expect(callOrder).toEqual(["unlock", "settled:true", "pinned:false", "seen"]);
+
+    // 4. Execution order parity: settled -> pinned -> unread -> lock.
+    callOrder.length = 0;
+    const lockCombo = await callBulk({
+      targets: [{ backend: "codex", threadId: "t-mutated" }],
+      settled: false,
+      pinned: true,
+      unread: true,
+      locked: true,
+      lockNote: "Re-locked",
+    });
+    expect(lockCombo.ok && "bulkMutation" in lockCombo.data && lockCombo.data.bulkMutation.summary.applied).toBe(1);
+    expect(callOrder).toEqual(["settled:false", "pinned:true", "seen", "lock"]);
+  });
+
+  it("scales O(1) in provider listings, overlay reads, and bulk action calls across n = 10, 25, 50 targets", async () => {
+    const countsByN: Array<{ n: number; lists: number; overlayReads: number; bulkSettles: number }> = [];
+    for (const n of [10, 25, 50]) {
+      const threadIds = Array.from({ length: n }, (_, i) => `scale-${n}-${i + 1}`);
+      const activeThreads = [
+        makeThreadSummary("caller-thread"),
+        ...threadIds.map((id) => makeThreadSummary(id, { updatedAt: 5_000 })),
+      ];
+      const { store } = createInMemoryOverlayStore();
+      const codexClient = new CountingBackendClient(activeThreads);
+      const claudeStore = new ClaudeSessionStore("/contrived/claude");
+      vi.spyOn(claudeStore, "list").mockResolvedValue([]);
+      const registry = createDesktopBackendRegistry({
+        codexClient: codexClient as never,
+        overlayStore: store as never,
+        claudeBackendOptions: { store: claudeStore },
+      });
+      openRegistries.push(registry);
+
+      const listSpy = vi.spyOn(registry, "listThreads");
+      const overlayReadSpy = vi.spyOn(store, "getThreadOverlayStates");
+      const setThreadsSettled = vi.fn(async ({ threads }: { threads: readonly { backend: AppServerBackendKind; threadId: string }[] }) =>
+        threads.map((t) => ({ backend: t.backend, threadId: t.threadId, settledAt: 100, changed: true })));
+      registry.setAgentThreadActions({
+        archiveThread: vi.fn(),
+        setThreadPin: vi.fn(),
+        markThreadSeen: vi.fn(),
+        setThreadsSettled,
+      });
+
+      const res = await registryModules(registry).threadInspectionTools.handleThreadInspectionRequest({
+        operation: "mutate_threads",
+        context: { backend: "codex", threadId: "caller-thread" },
+        args: {
+          targets: threadIds.map((threadId) => ({ backend: "codex" as const, threadId })),
+          settled: true,
+        },
+      });
+      expect(res.ok && "bulkMutation" in res.data && res.data.bulkMutation.summary.applied).toBe(n);
+      countsByN.push({
+        n,
+        lists: listSpy.mock.calls.length,
+        overlayReads: overlayReadSpy.mock.calls.length,
+        bulkSettles: setThreadsSettled.mock.calls.length,
+      });
+    }
+    // Constant O(1) work across n = 10, 25, 50 targets (zero per-target growth).
+    for (const sample of countsByN) {
+      expect(sample.lists).toBe(1);
+      expect(sample.bulkSettles).toBe(1);
+      expect(sample.overlayReads).toBe(countsByN[0]!.overlayReads);
+      expect(sample.overlayReads).toBeLessThanOrEqual(3);
+    }
   });
 });

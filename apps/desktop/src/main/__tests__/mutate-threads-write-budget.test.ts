@@ -315,5 +315,44 @@ describe("mutate_threads SQLite write budget", () => {
     ]);
     expect(events.filter((e) => e.notification.method === "navigation/thread/seen").map((e) => e.notification.params))
       .toEqual([{ threadId: "idle-plain", seenUpdatedAt: 8_999 }]);
+
+    // 4. Direct duplicate-input calls report exact per-index changed flags:
+    // index 0 changed=true, duplicate index 1 changed=false (never clobbered).
+    const dupPin = await appServerService.setThreadsPin({
+      threads: [
+        { backend: "codex", threadId: "idle-pinned" },
+        { backend: "codex", threadId: "idle-pinned" },
+      ],
+      pinned: true,
+    });
+    expect(dupPin.map((o) => o.changed)).toEqual([true, false]);
+
+    const dupSettle = await setLocalThreadsSettled({
+      threads: [
+        { backend: "codex", threadId: "idle-pinned", seenUpdatedAt: 9_000 },
+        { backend: "codex", threadId: "idle-pinned", seenUpdatedAt: 9_000 },
+      ],
+      settled: true,
+    });
+    expect(dupSettle.map((o) => o.changed)).toEqual([true, false]);
+
+    const dupSeen = await markLocalThreadsSeen([
+      { backend: "codex", threadId: "idle-pinned", seenUpdatedAt: 8_999 },
+      { backend: "codex", threadId: "idle-pinned", seenUpdatedAt: 8_999 },
+    ]);
+    expect(dupSeen.map((o) => o.changed)).toEqual([true, false]);
+
+    const dupLock = await registry.setThreadsLock(
+      {
+        threads: [
+          { backend: "codex", threadId: "idle-pinned" },
+          { backend: "codex", threadId: "idle-pinned" },
+        ],
+        locked: true,
+        note: "Dup lock",
+      },
+      { source: "agent_tool" },
+    );
+    expect(dupLock.map((o) => o.changed)).toEqual([true, false]);
   });
 });

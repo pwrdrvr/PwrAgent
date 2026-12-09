@@ -963,6 +963,21 @@ export type ThreadMutationFields = Omit<
   "backend" | "threadId" | "dryRun" | "waitForCleanup" | "instanceId" | "includeRemote"
 >;
 
+/**
+ * Compile-time exhaustiveness guard: every mutable field accepted by
+ * `mutate_threads` must exist in `ThreadMutationFields` so RBAC per-field
+ * permission checks can never silently miss a newly added bulk mutation field.
+ */
+type BulkThreadMutationFields = Omit<
+  import("./thread-tools").MutateThreadsToolArgs,
+  "targets" | "dryRun" | "waitForCleanup" | "includeRemote"
+>;
+type AssertBulkFieldsSubsetOfSingle = keyof BulkThreadMutationFields extends keyof ThreadMutationFields
+  ? true
+  : never;
+const _assertBulkThreadMutationFieldsMapped: AssertBulkFieldsSubsetOfSingle = true;
+void _assertBulkThreadMutationFieldsMapped;
+
 type ThreadMutationFieldRule = (value: unknown) => MessagingPermissionId[];
 
 /**
