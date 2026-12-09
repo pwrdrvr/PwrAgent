@@ -80,30 +80,43 @@ it("names a non-Codex job from the window's archive context", async () => {
 // Caught: archiving one thread from the list showed its Undo card and a
 // "Cleaning up archived worktrees · 0 of 1" card naming the same thread. The
 // card is for batches; a lone cleanup this window started is the Undo card's.
-// Oracle over every small batch shape: shown unless the batch is exactly one
-// job, running, for a thread this window archived.
+// Oracle over every small batch shape, before and after this window archives
+// a Claude thread: shown unless the batch is exactly one job that is ours
+// running, or one unnamed queued job while an archive of ours is pending.
 it("leaves a lone cleanup this window started to the archive's own card", async () => {
   const f = await mount();
   const { result } = f.hook;
-  await act(async () => {
-    await result.current.archiveThread(result.current.threads.find((thread) => thread.id === "a")!);
-  });
+  // The owner sends every event as "codex"; job "a" is a Claude thread.
+  const job = (id: string) => ({ backend: (id === "a" ? "claude" : "codex") as AppServerBackendKind, threadId: id,
+    worktreePath: `/contrived/worktrees/${id}/PwrAgnt` });
   const shapes = [[], ["a"], ["b"], ["a", "b"]];
   let batch = 0;
-  for (const active of shapes) {
-    for (const queued of [0, 1]) {
-      for (const completed of [0, 1]) {
-        const total = active.length + queued + completed;
-        const batchId = `lone-${batch++}`;
-        act(() => f.emit(progressEvent({ batchId, queued, completed, total,
-          active: active.map((job) => ({ backend: "codex", threadId: job, worktreePath: `/contrived/worktrees/${job}/PwrAgnt` })) })));
-        const expected = active.length + queued > 0 && !(total === 1 && active[0] === "a");
-        const label = JSON.stringify({ active, queued, completed });
-        expect({ label, shown: result.current.archiveCleanupProgressNotice?.id })
-          .toEqual({ label, shown: expected ? `archive-cleanup:${batchId}` : undefined });
+  for (const pending of [false, true]) {
+    if (pending) {
+      await act(async () => {
+        await result.current.archiveThread({ ...result.current.threads.find((thread) => thread.id === "a")!, source: "claude" });
+      });
+    }
+    for (const active of shapes) {
+      for (const queued of [0, 1]) {
+        for (const completed of [0, 1]) {
+          const total = active.length + queued + completed;
+          const batchId = `lone-${batch++}`;
+          act(() => f.emit(progressEvent({ batchId, queued, completed, total, active: active.map(job) })));
+          const ours = pending && total === 1 && (active.length ? active[0] === "a" : queued === 1);
+          const expected = active.length + queued > 0 && !ours;
+          const label = JSON.stringify({ pending, active, queued, completed });
+          expect({ label, shown: result.current.archiveCleanupProgressNotice?.id })
+            .toEqual({ label, shown: expected ? `archive-cleanup:${batchId}` : undefined });
+        }
       }
     }
   }
+  // A second archive joining the lone batch makes it a batch: the card shows.
+  act(() => f.emit(progressEvent({ batchId: "growing", queued: 0, completed: 0, total: 1, active: [job("a")] })));
+  expect(result.current.archiveCleanupProgressNotice).toBeUndefined();
+  act(() => f.emit(progressEvent({ batchId: "growing", queued: 1, completed: 0, total: 2, active: [job("a")] })));
+  expect(result.current.archiveCleanupProgressNotice?.id).toBe("archive-cleanup:growing");
 });
 
 type Command =

@@ -5727,9 +5727,16 @@ export function useThreadNavigation(
           agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
         // A lone cleanup for a thread this window archived already has that
         // archive's Undo card naming it; a second card would repeat it. A
-        // failure still reports through the archive notice.
+        // failure still reports through the archive notice. The owner's queue
+        // also paces audits and repair, so a lone job can wait unnamed; while
+        // this window has its own archive pending, it waits without a card
+        // and shows once it starts if it turns out not to be ours.
         const [onlyJob] = progress.active;
-        if (progress.total === 1 && onlyJob && archiveCleanupContexts.current.has(jobKey(onlyJob))) {
+        const pendingStandaloneArchive = () => [...archiveCleanupContexts.current.keys()]
+          .some((key) => !archiveBatchReporters.current.has(key));
+        if (progress.total === 1 && (onlyJob
+          ? archiveCleanupContexts.current.has(jobKey(onlyJob))
+          : pendingStandaloneArchive())) {
           setArchiveCleanupProgress(undefined);
           return;
         }
