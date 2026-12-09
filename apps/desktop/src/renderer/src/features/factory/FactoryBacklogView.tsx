@@ -25,6 +25,7 @@ import {
   deriveFactoryAuthoritySummary,
   deriveFactoryDryRunPlan,
   deriveFactoryLandingGates,
+  resolveFactoryRefineryDescriptor,
   type FactoryDryRunPlanRow,
   type FactoryHostRef,
   type FactoryItemAttempt,
@@ -557,11 +558,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
   const loopLandingGates = useMemo(() => {
     if (!deliveryLoopSnapshot) return undefined;
-    const assignment = federationPolicySummary?.assignment;
-    const refEnabled = Boolean(assignment && assignment.mode !== "disabled" && federationPolicySummary?.authority.role !== "disabled");
-    const refHost = federationPolicySummary?.hosts.find(
-      (h) => h.instanceId === (assignment?.hostInstanceId ?? federationPolicySummary.authority.activeHostInstanceId),
-    );
+    const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicySummary, localHostRef);
     const isRepo = Boolean(autopilotSnapshot?.repoPolicyFound || autopilotSnapshot?.policy.source.found);
     return deriveFactoryLandingGates({
       requiredCheckCount: deliveryLoopSnapshot.config.requiredChecks.length || undefined,
@@ -569,12 +566,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       requiredHumanApprovals: autopilotSnapshot?.policy.riskRouting?.allowGithubApprovedReady !== false ? 1 : 0,
       policySource: isRepo ? "factory-md" : "defaults",
       refinery: {
-        enabled: refEnabled,
-        hostLabel: refHost?.instanceLabel ?? assignment?.hostLabel,
-        online: refHost ? (refHost.isLocal || refHost.status === "connected") : true,
+        enabled: refineryDesc.enabled,
+        hostLabel: refineryDesc.hostLabel,
+        online: refineryDesc.healthy,
       },
     });
-  }, [autopilotSnapshot, deliveryLoopSnapshot, federationPolicySummary]);
+  }, [autopilotSnapshot, deliveryLoopSnapshot, federationPolicySummary, localHostRef]);
   const trackerAvailability = useMemo(
     () => (deliveryLoopSnapshot ? resolveTrackerAvailability(deliveryLoopSnapshot) : undefined),
     [deliveryLoopSnapshot],

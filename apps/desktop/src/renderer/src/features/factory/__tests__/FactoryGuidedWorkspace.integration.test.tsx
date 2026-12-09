@@ -741,4 +741,228 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     // Opening Start fix thread on a background PR opens the Brief overlay pre-filled for PR #88.
     expect(await screen.findByRole("dialog")).toHaveTextContent(/Fix failing CI checks on PR #88/i);
   });
+
+  it("MBT/DST regression: preserves monotonic attempt numbering across dismiss, guards non-failed retry, and prevents same-ms receipt ID collisions", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+
+    const { result } = renderHook(() => useFactoryActionReceipts());
+    const handler = vi.fn();
+
+    let first!: ReturnType<typeof result.current.begin>;
+    let concurrent!: ReturnType<typeof result.current.begin>;
+    act(() => {
+      result.current.registerRetryHandler("open_pr:thr-1", handler);
+      first = result.current.begin({ actionKey: "open_pr:thr-1", verb: "Open PR", itemTitle: "Add checksum", itemId: "item-1" });
+      concurrent = result.current.begin({ actionKey: "open_pr:thr-1", verb: "Open PR", itemTitle: "Add checksum", itemId: "item-1" });
+    });
+
+    // Two begins in the same millisecond must never collide on ID.
+    expect(first.id).not.toBe(concurrent.id);
+
+    // Calling retryAndExecute on a non-failed (requested) receipt must be a no-op and not fire handler.
+    let invalidRetry: unknown;
+    act(() => {
+      invalidRetry = result.current.retryAndExecute(first.id);
+    });
+    expect(invalidRetry).toBeUndefined();
+    expect(handler).not.toHaveBeenCalled();
+
+    // Fail attempt 1, dismiss it, then begin again -> MUST be attempt 2+ and keep both attempts in history.
+    act(() => {
+      result.current.fail({
+        id: first.id,
+        failedAt: 1,
+        code: "timeout",
+        reason: "Timed out",
+        createdNothing: true,
+      });
+    });
+    act(() => {
+      result.current.dismiss(first.id);
+      result.current.dismiss(concurrent.id);
+    });
+
+    let afterDismiss!: ReturnType<typeof result.current.begin>;
+    act(() => {
+      afterDismiss = result.current.begin({ actionKey: "open_pr:thr-1", verb: "Open PR", itemTitle: "Add checksum", itemId: "item-1" });
+      result.current.materialize(afterDismiss.id, { label: "PR #12 opened" });
+    });
+    expect(afterDismiss.attempt).toBeGreaterThanOrEqual(2);
+    expect(result.current.attemptsForItem("item-1")).toHaveLength(2);
+  });
+
+  it("DST/scaling regression: fences stale out-of-order read health updates and preserves object identity on unchanged entries", () => {
+    const { result } = renderHook(() => useFactoryReadHealth());
+
+    act(() => {
+      result.current.recordSuccess({
+        id: "inventory:directory:/acme",
+        label: "Pull requests",
+        scopeLabel: "acme",
+        observedAt: NOW,
+      });
+    });
+    const afterSuccess = result.current.sourcesById;
+
+    // Out-of-order stale failure (earlier timestamp) MUST NOT overwrite newer success.
+    act(() => {
+      result.current.recordFailure({
+        id: "inventory:directory:/acme",
+        label: "Pull requests",
+        scopeLabel: "acme",
+        error: "Stale timeout",
+        attemptedAt: NOW - 5_000,
+      });
+    });
+    expect(result.current.sourcesById["inventory:directory:/acme"]?.ok).toBe(true);
+    expect(result.current.sourcesById).toBe(afterSuccess);
+
+    // Identical repeated success MUST preserve sourcesById reference (O(1) no-op on unchanged projects).
+    act(() => {
+      result.current.recordSuccess({
+        id: "inventory:directory:/acme",
+        label: "Pull requests",
+        scopeLabel: "acme",
+        observedAt: NOW,
+      });
+    });
+    expect(result.current.sourcesById).toBe(afterSuccess);
+  });
+
+  it("Parity & isolation regression: online remote pinned Refinery is active in fleetHealth and PR numbers never collide across projects", () => {
+    const onlineRemotePolicy = {
+      ...makeOfflineRefineryPolicy("github.com/acme/app"),
+      hosts: [
+        {
+          instanceId: "local",
+          instanceLabel: "This Mac",
+          isLocal: true,
+          status: "connected" as const,
+          supportsRemotePolicy: true,
+          canTogglePolicy: true,
+          refineryEligible: true,
+          hasCheckout: true,
+        },
+        {
+          instanceId: "peer-mini",
+          instanceLabel: "Mac Mini",
+          isLocal: false,
+          status: "connected" as const,
+          supportsRemotePolicy: true,
+          canTogglePolicy: true,
+          refineryEligible: true,
+          hasCheckout: true,
+        },
+      ],
+      authority: {
+        repositoryKey: "github.com/acme/app",
+        role: "standby" as const,
+        authorized: false,
+        mode: "pinned" as const,
+        activeHostInstanceId: "peer-mini",
+        activeHostLabel: "Mac Mini",
+        epoch: 2,
+        reason: "pinned_remote" as const,
+        detail: "Pinned to Mac Mini",
+      },
+    };
+
+    const otherRepoFailedPr = {
+      id: "other:pr:88",
+      projectKey: "directory:/other-repo",
+      section: "needs_you",
+      hasOwningThread: false,
+      row: {
+        title: "Unrelated repo PR #88",
+        pr: {
+          number: 88,
+          activity: { checks: "failed", updatedAt: NOW - 10 * 60_000 },
+          localState: { agentRunning: false },
+        },
+      },
+    } as unknown as Parameters<typeof useFactoryGuidedWorkspace>[0]["queueItems"][number];
+
+    const { result } = renderHook(() => useFactoryGuidedWorkspace({
+      primaryProject: LOCAL_PROJECT,
+      localMachineLabel: "This Mac",
+      autopilotSnapshot: makeAutopilotSnapshot(LOCAL_PROJECT.key, "semi_auto", [
+        {
+          id: "run-88",
+          projectKey: LOCAL_PROJECT.key,
+          prNumber: 88,
+          repository: "acme/app",
+          repositoryId: "github.com/acme/app",
+          status: "waiting",
+          stage: "verify",
+          source: { kind: "manual_pr", repository: "acme/app", repositoryId: "github.com/acme/app", prNumber: 88, url: "https://github.com/acme/app/pull/88" },
+          spec: { required: false, approved: false },
+          review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+          approvals: [],
+          policy: makeAutopilotSnapshot(LOCAL_PROJECT.key, "semi_auto").policy,
+          threads: {},
+          steps: [],
+          createdAt: NOW - 30 * 60_000,
+          updatedAt: NOW - 25 * 60_000,
+        } as unknown as FactoryAutopilotProjectSnapshot["runs"][number],
+      ]),
+      federationPolicy: onlineRemotePolicy,
+      fleetEntry: { projectKey: LOCAL_PROJECT.key, label: LOCAL_PROJECT.label, inventory: makeEmptyProjection(LOCAL_PROJECT.key), details: new Map() },
+      localItems: [],
+      queueItems: [otherRepoFailedPr],
+      readHealth: { sources: [] },
+      readHealthBySource: {},
+      attemptsByItem: {},
+    }));
+
+    // Parity: Authority summary land row, Merge gate, and Fleet health refinery MUST ALL agree online remote Refinery is active!
+    expect(result.current.setupAuthority?.rows.find((r) => r.id === "land")?.health).toBe("ok");
+    expect(result.current.setupGates.find((g) => g.id === "merge")?.autonomousMerge).toBe("on");
+    expect(result.current.fleetHealth.refinery.state).toBe("active");
+
+    // Project isolation: PR #88 in /other-repo MUST NOT match Project A's run #88!
+    expect(result.current.problems.some((p) => p.subjectItemId === "other:pr:88")).toBe(false);
+  });
+
+  it("DST async-race regression: fences stale mount readFactoryLocalItems rejection arriving after a newer focus read succeeded", async () => {
+    let rejectFirst!: (err: Error) => void;
+    const firstRead = new Promise<FactoryLocalItem[]>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    const freshItem = makeLocalPrePrItem({ title: "Fresh focus-read item" });
+    let callCount = 0;
+    const readFactoryLocalItems = vi.fn(() => {
+      callCount += 1;
+      return callCount === 1 ? firstRead : Promise.resolve([freshItem]);
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+      readFactoryProject: vi.fn(async () => makeEmptyProjection(LOCAL_PROJECT.key)),
+      readFactoryLocalItems,
+      factoryAutopilot: vi.fn(async () => makeAutopilotSnapshot(LOCAL_PROJECT.key, "off")),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      openFactoryThread: vi.fn(async () => undefined),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    // Wait for initial mount read (#1) to start, then trigger a newer focus read (#2) that succeeds first.
+    await waitFor(() => expect(readFactoryLocalItems).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    expect((await screen.findAllByText("Fresh focus-read item")).length).toBeGreaterThan(0);
+
+    // Now the stale initial mount read (#1) rejects late -> MUST NOT flip read health to failed or overwrite rows!
+    await act(async () => {
+      rejectFirst(new Error("Stale mount timeout"));
+      await Promise.resolve();
+    });
+
+    expect(screen.getAllByText("Fresh focus-read item").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("factory-read-health-trigger")).toBeNull();
+  });
 });

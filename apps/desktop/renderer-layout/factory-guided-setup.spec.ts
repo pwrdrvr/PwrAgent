@@ -95,26 +95,42 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
       expect(mid.tabsLeft, `center tabs x shift at ${vp.label}`).toBeCloseTo(before.tabsLeft, 1);
       expect(after.fleetTop, `fleet strip y shift at ${vp.label}`).toBeCloseTo(before.fleetTop, 1);
 
-      // Open Fleet health popover and verify viewport bounds + Escape dismissal.
-      await page.getByTestId("factory-fleet-health").click();
+      // Open Fleet health popover and verify viewport bounds, Escape dismissal + focus restoration, and outside pointerdown dismissal.
+      const fleetTrigger = page.getByTestId("factory-fleet-health");
+      await fleetTrigger.click();
       await expect(page.getByTestId("factory-fleet-popover")).toBeVisible();
       const fleetPopoverViolations = await page.evaluate(
         (label) => window.guidedSetupInvariants!.checkPopover('[data-testid="factory-fleet-popover"]', label),
         `fleet-popover:${vp.label}`,
       );
       expect(fleetPopoverViolations, `fleet popover bounds at ${vp.label}`).toEqual([]);
+      // Focus inside popover, press Escape -> must close AND restore focus to trigger (UI Law 8).
+      await page.locator('[data-testid="factory-fleet-popover"] button').first().focus();
       await page.keyboard.press("Escape");
       await expect(page.getByTestId("factory-fleet-popover")).toHaveCount(0);
+      await expect(fleetTrigger).toBeFocused();
+      // Re-open and dismiss via outside pointerdown.
+      await fleetTrigger.click();
+      await expect(page.getByTestId("factory-fleet-popover")).toBeVisible();
+      await page.locator('[data-testid="factory-window"]').click({ position: { x: 8, y: 8 } });
+      await expect(page.getByTestId("factory-fleet-popover")).toHaveCount(0);
 
-      // Open Read health popover and verify viewport bounds + Escape dismissal.
-      await page.getByTestId("factory-read-health-trigger").click();
+      // Open Read health popover and verify viewport bounds, Escape dismissal + focus restoration, and outside pointerdown dismissal.
+      const readTrigger = page.getByTestId("factory-read-health-trigger");
+      await readTrigger.click();
       await expect(page.getByTestId("factory-read-health-popover")).toBeVisible();
       const readPopoverViolations = await page.evaluate(
         (label) => window.guidedSetupInvariants!.checkPopover('[data-testid="factory-read-health-popover"]', label),
         `read-popover:${vp.label}`,
       );
       expect(readPopoverViolations, `read popover bounds at ${vp.label}`).toEqual([]);
+      await page.locator('[data-testid="factory-read-health-popover"] button').first().focus();
       await page.keyboard.press("Escape");
+      await expect(page.getByTestId("factory-read-health-popover")).toHaveCount(0);
+      await expect(readTrigger).toBeFocused();
+      await readTrigger.click();
+      await expect(page.getByTestId("factory-read-health-popover")).toBeVisible();
+      await page.locator('[data-testid="factory-window"]').click({ position: { x: 8, y: 8 } });
       await expect(page.getByTestId("factory-read-health-popover")).toHaveCount(0);
     }
   });

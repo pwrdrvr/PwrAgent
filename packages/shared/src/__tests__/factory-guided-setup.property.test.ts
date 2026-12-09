@@ -723,4 +723,93 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
       { numRuns: 20 },
     );
   });
+
+  it("dry-run plan reports the MOST RECENT failed attempt and next attempt number (never stale Attempt 1)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 2, max: 6 }),
+        (failedCount) => {
+          const attempts = Array.from({ length: failedCount }, (_, idx) => ({
+            actionKey: "dispatch:iss-9",
+            attempt: idx + 1,
+            at: NOW - (failedCount - idx) * 60_000,
+            state: "failed" as const,
+            summary: `error ${idx + 1}`,
+          }));
+          const plan = deriveFactoryDryRunPlan({
+            projectKey: "directory:/acme",
+            ownerLabel: "This Mac",
+            now: NOW,
+            attemptsByItemKey: { "iss-9": attempts },
+            snapshot: {
+              projectKey: "directory:/acme",
+              config: {
+                ...defaultFactoryDeliveryLoopConfig("directory:/acme"),
+                enrolled: true,
+                mode: "dry_run",
+              },
+              issues: [
+                {
+                  id: "iss-9",
+                  key: "#9",
+                  title: "Stabilize upload retry",
+                  source: "github",
+                  state: "ready",
+                  blockedBy: [],
+                  createdAt: NOW - 600_000,
+                  updatedAt: NOW - 60_000,
+                },
+              ],
+              attempts: createEmptyDeliveryLoopAttempts(),
+              lastTick: {
+                evaluatedAt: NOW - 5_000,
+                actions: [
+                  {
+                    action: "dispatch_implement",
+                    issueId: "iss-9",
+                    issueKey: "#9",
+                    reason: "Oldest ready",
+                  },
+                ],
+                idleReason: undefined,
+                openPrCount: 0,
+              },
+              liveExecutionAvailable: true,
+              githubConnected: true,
+              linearConnected: false,
+            } as unknown as Parameters<typeof deriveFactoryDryRunPlan>[0]["snapshot"],
+          });
+          const row = plan.rows.find((r) => r.key === "iss-9");
+          expect(row?.attempt?.n).toBe(failedCount + 1);
+          expect(row?.attempt?.previous).toContain(`attempt ${failedCount} `);
+        },
+      ),
+      { numRuns: 20 },
+    );
+  });
+
+  it("read failure problem never claims 'Showing rows from' when no read has ever succeeded", () => {
+    const { problems } = deriveFactoryFleetHealthAndProblems({
+      workers: [],
+      refinery: { state: "none" },
+      readHealth: {
+        sources: [
+          {
+            id: "inventory:directory:/acme",
+            label: "Pull requests",
+            scopeLabel: "acme",
+            ok: false,
+            lastAttemptAt: NOW - 10_000,
+            failingSince: NOW - 6 * 60_000,
+            error: "403 Forbidden",
+          },
+        ],
+      },
+      now: NOW,
+    });
+    const readProblem = problems.find((p) => p.kind === "read");
+    expect(readProblem).toBeDefined();
+    expect(readProblem!.reason).not.toMatch(/Showing rows from/i);
+    expect(readProblem!.reason).toContain("403 Forbidden");
+  });
 });

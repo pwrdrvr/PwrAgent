@@ -11,8 +11,9 @@ import {
   deriveFactoryLandingGates,
   deriveFactorySetupProgress,
   deriveFactorySetupReceipt,
+  resolveFactoryRefineryDescriptor,
+  selectFactoryBlockedCiItems,
   type FactoryAuthoritySummary,
-  type FactoryBlockedItemInput,
   type FactoryDryRunPlan,
   type FactoryFleetHealth,
   type FactoryFleetRefineryStatus,
@@ -196,11 +197,7 @@ export function useFactoryGuidedWorkspace(
   }, [actingOwner.label, attemptsByItem, deliveryLoopSnapshot, primaryProject, readHealthBySource]);
 
   const setupGates = useMemo<FactoryLandingGate[]>(() => {
-    const assignment = federationPolicy?.assignment;
-    const refEnabled = Boolean(assignment && assignment.mode !== "disabled" && federationPolicy?.authority.role !== "disabled");
-    const refHost = federationPolicy?.hosts.find(
-      (h) => h.instanceId === (assignment?.hostInstanceId ?? federationPolicy.authority.activeHostInstanceId),
-    );
+    const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicy, actingOwner);
     const isRepo = Boolean(autopilotSnapshot?.repoPolicyFound || autopilotSnapshot?.policy.source.found);
     return deriveFactoryLandingGates({
       requiredCheckCount: deliveryLoopSnapshot?.config.requiredChecks.length || undefined,
@@ -208,12 +205,12 @@ export function useFactoryGuidedWorkspace(
       requiredHumanApprovals: autopilotSnapshot?.policy.riskRouting?.allowGithubApprovedReady !== false ? 1 : 0,
       policySource: isRepo ? "factory-md" : "defaults",
       refinery: {
-        enabled: refEnabled,
-        hostLabel: refHost?.instanceLabel ?? assignment?.hostLabel,
-        online: refHost ? (refHost.isLocal || refHost.status === "connected") : true,
+        enabled: refineryDesc.enabled,
+        hostLabel: refineryDesc.hostLabel,
+        online: refineryDesc.healthy,
       },
     });
-  }, [autopilotSnapshot, deliveryLoopSnapshot?.config.requiredChecks.length, federationPolicy]);
+  }, [actingOwner, autopilotSnapshot, deliveryLoopSnapshot?.config.requiredChecks.length, federationPolicy]);
 
   const setupAuthority = useMemo<FactoryAuthoritySummary | undefined>(() => {
     if (!primaryProject) return undefined;
@@ -439,60 +436,44 @@ export function useFactoryGuidedWorkspace(
       });
     }
 
-    const blockedItems: FactoryBlockedItemInput[] = [];
     const automationActive = (
       autopilotSnapshot?.policy.autopilot.mode === "semi_auto"
       || autopilotSnapshot?.policy.autopilot.mode === "enforce"
       || deliveryLoopSnapshot?.config.mode === "live"
     );
-    if (automationActive) {
-      for (const qItem of queueItems) {
-        const pr = qItem.row.pr;
-        if (!pr) continue;
-        const factoryOwnsRun = Boolean(
-          autopilotSnapshot?.runs?.some((r) => r.prNumber === pr.number)
-          || (qItem.hasOwningThread && qItem.section === "background"),
-        );
-        if (factoryOwnsRun && pr.activity?.checks === "failed" && !pr.localState?.agentRunning) {
-          blockedItems.push({
-            id: qItem.id,
-            title: `#${pr.number} ${qItem.row.title}`,
-            owner: localHost,
-            ciFailedAt: pr.activity.updatedAt ?? now,
-            hasRunningThread: Boolean(pr.localState?.agentRunning),
-            subjectItemId: qItem.id,
-          });
-        }
-      }
-    }
+    const blockedItems = automationActive
+      ? selectFactoryBlockedCiItems({
+        primaryProjectKey: primaryProject?.key,
+        primaryOwner: actingOwner,
+        localHost,
+        autopilotRunPrNumbers: (autopilotSnapshot?.runs ?? [])
+          .map((r) => r.prNumber)
+          .filter((n): n is number => typeof n === "number"),
+        queueItems: queueItems.map((qItem) => ({
+          id: qItem.id,
+          projectKey: qItem.projectKey,
+          section: qItem.section,
+          hasOwningThread: qItem.hasOwningThread,
+          prNumber: qItem.row.pr?.number,
+          title: qItem.row.title,
+          checksFailed: qItem.row.pr?.activity?.checks === "failed",
+          agentRunning: Boolean(qItem.row.pr?.localState?.agentRunning),
+          updatedAt: qItem.row.pr?.activity?.updatedAt,
+        })),
+        now,
+      })
+      : [];
 
-    const assignment = federationPolicy?.assignment;
-    let refinery: FactoryFleetRefineryStatus = { state: "none" };
-    if (assignment && assignment.mode !== "disabled" && federationPolicy?.authority.role !== "disabled") {
-      const refHost = federationPolicy?.hosts.find(
-        (h) => h.instanceId === (assignment.hostInstanceId ?? federationPolicy.authority.activeHostInstanceId),
-      );
-      const refOnline = refHost ? (refHost.isLocal || refHost.status === "connected") : true;
-      const refHostRef: FactoryHostRef | undefined = refHost
-        ? {
-          hostId: refHost.instanceId,
-          label: refHost.instanceLabel,
-          local: refHost.isLocal,
-          online: refOnline,
-        }
-        : undefined;
-      refinery = {
-        state: !refOnline
-          ? "offline"
-          : federationPolicy?.authority.authorized
-            ? "active"
-            : "paused",
-        host: refHostRef,
+    const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicy, actingOwner);
+    const refinery: FactoryFleetRefineryStatus = refineryDesc.enabled
+      ? {
+        state: refineryDesc.state,
+        host: refineryDesc.owner,
         repoLabel: primaryProject?.label,
-        epoch: assignment.epoch,
-        note: `Pinned · epoch ${assignment.epoch} · ${refOnline ? "active" : "merges paused"}`,
-      };
-    }
+        epoch: refineryDesc.epoch,
+        note: `${refineryDesc.mode === "pinned" ? "Pinned" : "Auto"} · epoch ${refineryDesc.epoch ?? 0} · ${refineryDesc.healthy ? "active" : "merges paused"}`,
+      }
+      : { state: "none" };
 
     return deriveFactoryFleetHealthAndProblems({
       workers,
@@ -502,6 +483,7 @@ export function useFactoryGuidedWorkspace(
       now,
     });
   }, [
+    actingOwner,
     autopilotSnapshot?.runs,
     autopilotSnapshot?.policy.autopilot.mode,
     clockNow,
@@ -509,6 +491,7 @@ export function useFactoryGuidedWorkspace(
     federationPolicy,
     localHost,
     localItems,
+    primaryProject?.key,
     primaryProject?.label,
     queueItems,
     readHealth,

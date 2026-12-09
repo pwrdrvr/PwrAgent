@@ -4,7 +4,12 @@
  * session-scoped action receipts & attempt history.
  */
 
-import type { FactoryActionReceipt, FactoryItemAttempt } from "@pwragent/shared/factory-guided-setup";
+import {
+  capFactoryAttemptsMap,
+  FACTORY_ACTION_RECEIPTS_MAX,
+  type FactoryActionReceipt,
+  type FactoryItemAttempt,
+} from "@pwragent/shared/factory-guided-setup";
 
 const SETUP_STATE_KEY = "pwragent.factory.guidedSetupState.v1";
 const RECEIPTS_SESSION_KEY = "pwragent.factory.actionReceipts.v1";
@@ -69,7 +74,10 @@ export function readSessionActionReceipts(): FactoryActionReceipt[] {
 export function writeSessionActionReceipts(receipts: readonly FactoryActionReceipt[]): void {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.setItem(RECEIPTS_SESSION_KEY, JSON.stringify(receipts.slice(0, 20)));
+    window.sessionStorage.setItem(
+      RECEIPTS_SESSION_KEY,
+      JSON.stringify(receipts.slice(0, FACTORY_ACTION_RECEIPTS_MAX)),
+    );
   } catch {
     // Disposable session state.
   }
@@ -93,7 +101,7 @@ export function readFactoryItemAttempts(): FactoryAttemptsByItemMap {
 export function writeFactoryItemAttempts(map: FactoryAttemptsByItemMap): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(ATTEMPTS_STORAGE_KEY, JSON.stringify(map));
+    window.localStorage.setItem(ATTEMPTS_STORAGE_KEY, JSON.stringify(capFactoryAttemptsMap(map)));
   } catch {
     // Disposable local history cache.
   }

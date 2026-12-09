@@ -242,6 +242,8 @@ export interface FactoryReadHealthAggregate {
   state: FactoryReadHealthState;
   failedCount: number;
   oldestStaleAt?: number;
+  /** Oldest `lastSuccessAt` strictly among failing sources that previously succeeded. */
+  oldestFailedSuccessAt?: number;
   latestSuccessAt?: number;
   /** True only when state === "ok" (every read in scope succeeded). */
   canShowUpdated: boolean;
@@ -585,8 +587,84 @@ export function deriveFactorySetupReceipt(input: FactorySetupReceiptInput): Fact
 }
 
 // ---------------------------------------------------------------------------
-// 3. Authority summary derivation (§4.1, §4.2)
+// 3. Canonical Refinery descriptor & Authority summary (§4.1, §4.2)
 // ---------------------------------------------------------------------------
+
+export interface FactoryRefineryDescriptor {
+  enabled: boolean;
+  state: "none" | "active" | "paused" | "offline";
+  owner: FactoryHostRef;
+  hostLabel: string;
+  online: boolean;
+  healthy: boolean;
+  epoch?: number;
+  mode?: "pinned" | "auto";
+}
+
+/**
+ * Single source of truth for Refinery status shared across Authority Summary
+ * (`refinery` and `land` rows), Landing Gates (`merge`), and Fleet Health (`refinery`).
+ */
+export function resolveFactoryRefineryDescriptor(
+  federationPolicy: FactoryFederationRepositoryPolicySummary | undefined,
+  fallbackOwner: FactoryHostRef,
+): FactoryRefineryDescriptor {
+  const assignment = federationPolicy?.assignment;
+  const authority = federationPolicy?.authority;
+  const disabled = !assignment || assignment.mode === "disabled" || authority?.role === "disabled";
+  if (disabled || !assignment) {
+    return {
+      enabled: false,
+      state: "none",
+      owner: fallbackOwner,
+      hostLabel: fallbackOwner.label,
+      online: fallbackOwner.online,
+      healthy: false,
+    };
+  }
+  const targetHostId = assignment.hostInstanceId ?? authority?.activeHostInstanceId;
+  const refHostEntry = federationPolicy?.hosts.find((h) => h.instanceId === targetHostId);
+  const hostOnline = refHostEntry
+    ? (refHostEntry.isLocal || refHostEntry.status === "connected")
+    : (authority?.reason !== "peer_offline_in_auto" && authority?.reason !== "local_ineligible" && fallbackOwner.online);
+  const owner: FactoryHostRef = refHostEntry
+    ? {
+      hostId: refHostEntry.instanceId,
+      label: refHostEntry.instanceLabel,
+      local: refHostEntry.isLocal,
+      online: hostOnline,
+    }
+    : {
+      ...fallbackOwner,
+      ...(assignment.hostLabel ? { label: assignment.hostLabel } : {}),
+      online: hostOnline,
+    };
+  const hostLabel = assignment.hostLabel ?? authority?.activeHostLabel ?? owner.label;
+  const healthy = Boolean(
+    owner.online
+    && (
+      authority?.authorized
+      || authority?.role === "primary"
+      || authority?.reason === "pinned_remote"
+      || authority?.reason === "elected_remote"
+    ),
+  );
+  const state: FactoryRefineryDescriptor["state"] = !owner.online
+    ? "offline"
+    : healthy
+      ? "active"
+      : "paused";
+  return {
+    enabled: true,
+    state,
+    owner,
+    hostLabel,
+    online: owner.online,
+    healthy,
+    epoch: assignment.epoch,
+    mode: assignment.mode === "pinned" ? "pinned" : "auto",
+  };
+}
 
 export interface FactoryAuthoritySummaryInput {
   projectKey: string;
@@ -718,28 +796,11 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
     });
   }
 
-  // Refinery row
+  // Refinery row (single source of truth via resolveFactoryRefineryDescriptor)
   const assignment = input.federationPolicy?.assignment;
   const authority = input.federationPolicy?.authority;
-  const refineryDisabled = !assignment || assignment.mode === "disabled" || authority?.role === "disabled";
-  let refOwner: FactoryHostRef = actingOwner;
-  let refHealthy = false;
-  if (!refineryDisabled && assignment) {
-    const refHostEntry = input.federationPolicy?.hosts.find(
-      (h) => h.instanceId === (assignment.hostInstanceId ?? authority?.activeHostInstanceId),
-    );
-    refOwner = refHostEntry
-      ? {
-        hostId: refHostEntry.instanceId,
-        label: refHostEntry.instanceLabel,
-        local: refHostEntry.isLocal,
-        online: refHostEntry.isLocal || refHostEntry.status === "connected",
-      }
-      : actingOwner;
-    refHealthy = Boolean(
-      refOwner.online
-      && (authority?.authorized || authority?.role === "primary" || authority?.reason === "pinned_remote" || authority?.reason === "elected_remote"),
-    );
+  const refineryDesc = resolveFactoryRefineryDescriptor(input.federationPolicy, actingOwner);
+  if (refineryDesc.enabled && assignment) {
     const refModeLabel = assignment.mode === "pinned"
       ? `Pinned · ${authority?.role === "standby" ? "Standby " : ""}epoch ${assignment.epoch}`
       : `Auto · epoch ${assignment.epoch}`;
@@ -748,12 +809,12 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       id: "refinery",
       label: "Refinery",
       value: refModeLabel,
-      owner: refOwner,
-      health: refHealthy ? "ok" : "paused",
-      note: refHealthy
-        ? `Merges approved pull requests on ${refOwner.label}.`
+      owner: refineryDesc.owner,
+      health: refineryDesc.healthy ? "ok" : "paused",
+      note: refineryDesc.healthy
+        ? `Merges approved pull requests on ${refineryDesc.owner.label}.`
         : "Autonomous merges are paused. You can still land by hand.",
-      action: !refOwner.local
+      action: !refineryDesc.owner.local
         ? { id: "move_refinery_local", label: "Move to this Mac" }
         : undefined,
     });
@@ -769,16 +830,14 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
   }
 
   // Landing row
-  const refineryActive = !refineryDisabled;
-  const refHostLabel = assignment?.hostLabel ?? authority?.activeHostLabel ?? refOwner.label;
   rows.push({
     id: "land",
     label: "Landing",
-    value: refineryActive ? `Refinery on ${refHostLabel}` : "Always you",
-    owner: refineryActive ? refOwner : input.localHost,
-    health: refineryActive ? (refHealthy ? "ok" : "paused") : "ok",
-    note: refineryActive
-      ? (refHealthy ? "Refinery merges when checks and review pass." : "Paused while offline · you can land by hand.")
+    value: refineryDesc.enabled ? `Refinery on ${refineryDesc.hostLabel}` : "Always you",
+    owner: refineryDesc.enabled ? refineryDesc.owner : input.localHost,
+    health: refineryDesc.enabled ? (refineryDesc.healthy ? "ok" : "paused") : "ok",
+    note: refineryDesc.enabled
+      ? (refineryDesc.healthy ? "Refinery merges when checks and review pass." : "Paused while offline · you can land by hand.")
       : "Refinery is off. Nothing merges without you.",
   });
 
@@ -1041,10 +1100,17 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
     const source = mapIssueSource(issue);
     const ref = formatIssueRef(issue);
     const attempts = input.attemptsByItemKey?.[issue.id] ?? input.attemptsByItemKey?.[issue.key];
-    const lastFailed = attempts?.find((a) => a.state === "failed");
+    let lastFailed: FactoryItemAttempt | undefined;
+    let maxAttempt = 0;
+    if (attempts) {
+      for (const entry of attempts) {
+        if (entry.attempt > maxAttempt) maxAttempt = entry.attempt;
+        if (entry.state === "failed") lastFailed = entry;
+      }
+    }
     const attemptInfo = lastFailed
       ? {
-        n: (attempts?.length ?? 1) + 1,
+        n: Math.max(maxAttempt, attempts?.length ?? 1) + 1,
         previous: `attempt ${lastFailed.attempt} ${lastFailed.summary.toLowerCase()} at ${formatFactoryClockTime(lastFailed.at)}`,
       }
       : undefined;
@@ -1261,6 +1327,11 @@ export function aggregateFactoryReadHealth(
     return oldest === undefined || ts < oldest ? ts : oldest;
   }, undefined);
 
+  const oldestFailedSuccessAt = failed.reduce<number | undefined>((oldest, source) => {
+    if (source.lastSuccessAt === undefined) return oldest;
+    return oldest === undefined || source.lastSuccessAt < oldest ? source.lastSuccessAt : oldest;
+  }, undefined);
+
   const latestSuccessAt = succeeded.reduce<number | undefined>((latest, source) => {
     const ts = source.lastSuccessAt!;
     return latest === undefined || ts > latest ? ts : latest;
@@ -1271,6 +1342,7 @@ export function aggregateFactoryReadHealth(
       state: "refreshing",
       failedCount: failed.length,
       ...(oldestStaleAt !== undefined ? { oldestStaleAt } : {}),
+      ...(oldestFailedSuccessAt !== undefined ? { oldestFailedSuccessAt } : {}),
       ...(latestSuccessAt !== undefined ? { latestSuccessAt } : {}),
       canShowUpdated: false,
     };
@@ -1290,6 +1362,7 @@ export function aggregateFactoryReadHealth(
     state: allFailed ? "offline" : "partial",
     failedCount: failed.length,
     ...(oldestStaleAt !== undefined ? { oldestStaleAt } : {}),
+    ...(oldestFailedSuccessAt !== undefined ? { oldestFailedSuccessAt } : {}),
     ...(latestSuccessAt !== undefined ? { latestSuccessAt } : {}),
     canShowUpdated: false,
   };
@@ -1775,7 +1848,10 @@ export function deriveFactoryFleetHealthAndProblems(
     if (now - failedSince < FACTORY_HEALTH_THRESHOLDS_MS.readProblemMs) continue;
     const spec = primaryActionForFailure("read_failed");
     const key = `read:${source.id}`;
-    const shownTime = source.lastSuccessAt ? formatFactoryClockTime(source.lastSuccessAt) : formatFactoryClockTime(source.lastAttemptAt);
+    const errorLead = source.error ? `Read failed (${source.error}).` : "The last read timed out.";
+    const rowsSentence = source.lastSuccessAt !== undefined
+      ? ` Showing rows from ${formatFactoryClockTime(source.lastSuccessAt)}.`
+      : " No rows have loaded yet.";
     problemsByKey.set(key, {
       key,
       kind: "read",
@@ -1786,7 +1862,7 @@ export function deriveFactoryFleetHealthAndProblems(
         local: source.scopeLabel === "This Mac" || source.scopeLabel === "Local",
         online: true,
       },
-      reason: `The last read timed out. Showing rows from ${shownTime}.`,
+      reason: `${errorLead}${rowsSentence}`,
       since: failedSince,
       action: { id: spec.primary.id, label: spec.primary.label },
       code: "read_failed",
@@ -1831,4 +1907,493 @@ export function deriveFactoryFleetHealthAndProblems(
   };
 
   return { fleetHealth, problems };
+}
+
+// ---------------------------------------------------------------------------
+// 11. Pure Action Receipt Store Reducers (DST-verifiable, bounded memory)
+// ---------------------------------------------------------------------------
+
+export const FACTORY_ACTION_RECEIPTS_MAX = 20;
+export const FACTORY_ITEM_ATTEMPTS_MAX_PER_ITEM = 20;
+export const FACTORY_ITEM_ATTEMPTS_MAX_ITEMS = 200;
+
+export interface FactoryActionReceiptStoreState {
+  receipts: FactoryActionReceipt[];
+  attemptsByItem: Record<string, FactoryItemAttempt[]>;
+  nextSeq: number;
+}
+
+export function capFactoryItemAttempts(
+  entries: readonly FactoryItemAttempt[],
+  maxPerItem = FACTORY_ITEM_ATTEMPTS_MAX_PER_ITEM,
+): FactoryItemAttempt[] {
+  if (entries.length <= maxPerItem) return [...entries];
+  // Preserve the earliest failed attempt (if outside the tail window) plus the newest attempts.
+  const tail = entries.slice(entries.length - maxPerItem);
+  const firstFailed = entries.find((e) => e.state === "failed");
+  if (firstFailed && !tail.includes(firstFailed) && maxPerItem >= 2) {
+    return [firstFailed, ...entries.slice(entries.length - (maxPerItem - 1))];
+  }
+  return tail;
+}
+
+export function capFactoryAttemptsMap(
+  map: Readonly<Record<string, readonly FactoryItemAttempt[]>>,
+  maxItems = FACTORY_ITEM_ATTEMPTS_MAX_ITEMS,
+  maxPerItem = FACTORY_ITEM_ATTEMPTS_MAX_PER_ITEM,
+): Record<string, FactoryItemAttempt[]> {
+  const keys = Object.keys(map);
+  const capped: Record<string, FactoryItemAttempt[]> = {};
+  if (keys.length <= maxItems) {
+    for (const key of keys) {
+      capped[key] = capFactoryItemAttempts(map[key] ?? [], maxPerItem);
+    }
+    return capped;
+  }
+  // Evict least-recently-updated item buckets beyond maxItems.
+  const ranked = keys
+    .map((key) => {
+      const list = map[key] ?? [];
+      const latestAt = list.reduce((max, e) => (e.at > max ? e.at : max), 0);
+      return { key, latestAt };
+    })
+    .sort((a, b) => b.latestAt - a.latestAt)
+    .slice(0, maxItems);
+  for (const { key } of ranked) {
+    capped[key] = capFactoryItemAttempts(map[key] ?? [], maxPerItem);
+  }
+  return capped;
+}
+
+function capReceiptList(receipts: readonly FactoryActionReceipt[]): FactoryActionReceipt[] {
+  if (receipts.length <= FACTORY_ACTION_RECEIPTS_MAX) return [...receipts];
+  const active: FactoryActionReceipt[] = [];
+  const terminal: FactoryActionReceipt[] = [];
+  for (const receipt of receipts) {
+    if (receipt.state === "materialized" || receipt.state === "failed") {
+      terminal.push(receipt);
+    } else {
+      active.push(receipt);
+    }
+  }
+  const remainingSlots = Math.max(0, FACTORY_ACTION_RECEIPTS_MAX - active.length);
+  return [...active, ...terminal.slice(0, remainingSlots)];
+}
+
+function highestKnownAttemptForAction(
+  state: FactoryActionReceiptStoreState,
+  actionKey: string,
+  itemId?: string,
+): number {
+  let maxAttempt = 0;
+  for (const receipt of state.receipts) {
+    if (receipt.actionKey === actionKey && receipt.attempt > maxAttempt) {
+      maxAttempt = receipt.attempt;
+    }
+  }
+  const itemKey = itemId ?? actionKey;
+  const checkBuckets = itemId && itemId !== actionKey
+    ? [state.attemptsByItem[itemKey], state.attemptsByItem[actionKey]]
+    : [state.attemptsByItem[itemKey]];
+  for (const bucket of checkBuckets) {
+    if (!bucket) continue;
+    for (const entry of bucket) {
+      if (entry.actionKey === actionKey && entry.attempt > maxAttempt) {
+        maxAttempt = entry.attempt;
+      }
+    }
+  }
+  return maxAttempt;
+}
+
+function recordTerminalAttemptInMap(
+  prevMap: Record<string, FactoryItemAttempt[]>,
+  receipt: FactoryActionReceipt,
+): Record<string, FactoryItemAttempt[]> {
+  if (receipt.state !== "materialized" && receipt.state !== "failed") return prevMap;
+  const itemKey = receipt.itemId ?? receipt.actionKey;
+  const existing = prevMap[itemKey] ?? [];
+  const appended = appendFactoryItemAttempt(existing, receipt);
+  if (appended.length === existing.length) return prevMap;
+  const cappedList = capFactoryItemAttempts(appended);
+  const nextMap: Record<string, FactoryItemAttempt[]> = {
+    ...prevMap,
+    [itemKey]: cappedList,
+  };
+  return Object.keys(nextMap).length > FACTORY_ITEM_ATTEMPTS_MAX_ITEMS
+    ? capFactoryAttemptsMap(nextMap)
+    : nextMap;
+}
+
+export function createFactoryActionReceiptStoreState(
+  initial?: Partial<Pick<FactoryActionReceiptStoreState, "receipts" | "attemptsByItem">>,
+): FactoryActionReceiptStoreState {
+  return {
+    receipts: capReceiptList(initial?.receipts ?? []),
+    attemptsByItem: capFactoryAttemptsMap(initial?.attemptsByItem ?? {}),
+    nextSeq: 1,
+  };
+}
+
+export function beginFactoryActionReceipt(
+  state: FactoryActionReceiptStoreState,
+  params: {
+    id?: string;
+    actionKey: string;
+    verb: string;
+    itemTitle: string;
+    itemId?: string;
+    at: number;
+  },
+): { state: FactoryActionReceiptStoreState; receipt: FactoryActionReceipt } {
+  const attempt = highestKnownAttemptForAction(state, params.actionKey, params.itemId) + 1;
+  const seq = state.nextSeq;
+  const id = params.id ?? `rcpt_${params.actionKey}_${attempt}_${params.at}_${seq}`;
+  const receipt: FactoryActionReceipt = {
+    id,
+    actionKey: params.actionKey,
+    attempt,
+    verb: params.verb,
+    itemTitle: params.itemTitle,
+    ...(params.itemId ? { itemId: params.itemId } : {}),
+    state: "requested",
+    requestedAt: params.at,
+    updatedAt: params.at,
+  };
+  const nextReceipts = capReceiptList([
+    receipt,
+    ...state.receipts.filter((r) => r.id !== id),
+  ]);
+  return {
+    receipt,
+    state: {
+      receipts: nextReceipts,
+      attemptsByItem: state.attemptsByItem,
+      nextSeq: seq + 1,
+    },
+  };
+}
+
+export function applyFactoryReceiptTransition(
+  state: FactoryActionReceiptStoreState,
+  id: string,
+  event: FactoryActionReceiptEvent,
+): { state: FactoryActionReceiptStoreState; changed: boolean; receipt?: FactoryActionReceipt } {
+  let changed = false;
+  let updatedReceipt: FactoryActionReceipt | undefined;
+  const nextReceipts = state.receipts.map((r) => {
+    if (r.id !== id) return r;
+    const next = transitionFactoryActionReceipt(r, event);
+    if (next === r) return r;
+    changed = true;
+    updatedReceipt = next;
+    return next;
+  });
+  if (!changed || !updatedReceipt) {
+    return { state, changed: false };
+  }
+  const nextAttempts = recordTerminalAttemptInMap(state.attemptsByItem, updatedReceipt);
+  return {
+    changed: true,
+    receipt: updatedReceipt,
+    state: {
+      receipts: nextReceipts,
+      attemptsByItem: nextAttempts,
+      nextSeq: state.nextSeq,
+    },
+  };
+}
+
+export function retryFactoryActionReceipt(
+  state: FactoryActionReceiptStoreState,
+  previousId: string,
+  params: { newId?: string; at: number },
+): { state: FactoryActionReceiptStoreState; receipt?: FactoryActionReceipt } {
+  const previous = state.receipts.find((r) => r.id === previousId);
+  if (!previous || previous.state !== "failed") {
+    return { state };
+  }
+  const nextAttempt = Math.max(
+    previous.attempt,
+    highestKnownAttemptForAction(state, previous.actionKey, previous.itemId),
+  ) + 1;
+  const seq = state.nextSeq;
+  const nextId = params.newId ?? `rcpt_${previous.actionKey}_${nextAttempt}_${params.at}_${seq}`;
+  const retryReceipt = createRetryFactoryActionReceipt({
+    previous: { ...previous, attempt: nextAttempt - 1 },
+    newId: nextId,
+    at: params.at,
+  });
+  const nextReceipts = capReceiptList([
+    retryReceipt,
+    ...state.receipts.filter((r) => r.id !== previousId),
+  ]);
+  return {
+    receipt: retryReceipt,
+    state: {
+      receipts: nextReceipts,
+      attemptsByItem: state.attemptsByItem,
+      nextSeq: seq + 1,
+    },
+  };
+}
+
+export function dismissFactoryActionReceipt(
+  state: FactoryActionReceiptStoreState,
+  id: string,
+): FactoryActionReceiptStoreState {
+  let removed = false;
+  const nextReceipts = state.receipts.filter((r) => {
+    if (r.id !== id) return true;
+    // Only terminal receipts may be dismissed (§6.2).
+    if (r.state === "materialized" || r.state === "failed") {
+      removed = true;
+      return false;
+    }
+    return true;
+  });
+  if (!removed) return state;
+  return {
+    receipts: nextReceipts,
+    attemptsByItem: state.attemptsByItem,
+    nextSeq: state.nextSeq,
+  };
+}
+
+export function sweepFactoryActionReceiptTimeouts(
+  state: FactoryActionReceiptStoreState,
+  now: number,
+): { state: FactoryActionReceiptStoreState; changed: boolean } {
+  let changed = false;
+  let nextAttempts = state.attemptsByItem;
+  const nextReceipts = state.receipts.map((r) => {
+    if (r.state === "requested" && now - r.requestedAt >= FACTORY_HEALTH_THRESHOLDS_MS.receiptAckTimeoutMs) {
+      changed = true;
+      const failedReceipt = transitionFactoryActionReceipt(r, {
+        type: "fail",
+        failedAt: 1,
+        code: "timeout",
+        reason: "The host did not acknowledge the action within 10s.",
+        createdNothing: true,
+        at: now,
+      });
+      nextAttempts = recordTerminalAttemptInMap(nextAttempts, failedReceipt);
+      return failedReceipt;
+    }
+    if (r.state === "accepted" && now - r.updatedAt >= FACTORY_HEALTH_THRESHOLDS_MS.receiptSlowMs) {
+      changed = true;
+      return transitionFactoryActionReceipt(r, { type: "slow", at: now });
+    }
+    return r;
+  });
+  if (!changed) return { state, changed: false };
+  return {
+    changed: true,
+    state: {
+      receipts: nextReceipts,
+      attemptsByItem: nextAttempts,
+      nextSeq: state.nextSeq,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 12. Pure Read Health Reducers (stale-fenced, O(1) identity-preserving)
+// ---------------------------------------------------------------------------
+
+export type FactoryReadHealthMap = Readonly<Record<string, FactoryReadSourceStatus>>;
+
+export function recordFactoryReadSuccess(
+  prev: FactoryReadHealthMap,
+  params: {
+    id: FactoryReadSourceId;
+    label: string;
+    scopeLabel: string;
+    observedAt: number;
+  },
+): FactoryReadHealthMap {
+  const existing = prev[params.id];
+  // Fence stale out-of-order responses whose timestamp predates the latest attempt.
+  if (existing && params.observedAt < existing.lastAttemptAt) {
+    return prev;
+  }
+  const nextSuccessAt = existing?.lastSuccessAt !== undefined
+    ? Math.max(existing.lastSuccessAt, params.observedAt)
+    : params.observedAt;
+  if (
+    existing
+    && existing.ok
+    && existing.label === params.label
+    && existing.scopeLabel === params.scopeLabel
+    && existing.lastSuccessAt === nextSuccessAt
+    && existing.lastAttemptAt === params.observedAt
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    [params.id]: {
+      id: params.id,
+      label: params.label,
+      scopeLabel: params.scopeLabel,
+      ok: true,
+      lastSuccessAt: nextSuccessAt,
+      lastAttemptAt: params.observedAt,
+    },
+  };
+}
+
+export function recordFactoryReadFailure(
+  prev: FactoryReadHealthMap,
+  params: {
+    id: FactoryReadSourceId;
+    label: string;
+    scopeLabel: string;
+    error: string;
+    attemptedAt: number;
+  },
+): FactoryReadHealthMap {
+  const existing = prev[params.id];
+  // Fence stale out-of-order failures whose timestamp predates a newer attempt/success.
+  if (existing && params.attemptedAt < existing.lastAttemptAt) {
+    return prev;
+  }
+  const failingSince = existing && !existing.ok && existing.failingSince !== undefined
+    ? Math.min(existing.failingSince, params.attemptedAt)
+    : params.attemptedAt;
+  if (
+    existing
+    && !existing.ok
+    && existing.label === params.label
+    && existing.scopeLabel === params.scopeLabel
+    && existing.error === params.error
+    && existing.failingSince === failingSince
+    && existing.lastAttemptAt === params.attemptedAt
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    [params.id]: {
+      id: params.id,
+      label: params.label,
+      scopeLabel: params.scopeLabel,
+      ok: false,
+      ...(existing?.lastSuccessAt !== undefined ? { lastSuccessAt: existing.lastSuccessAt } : {}),
+      lastAttemptAt: params.attemptedAt,
+      failingSince,
+      error: params.error,
+    },
+  };
+}
+
+export function pruneFactoryReadHealthProjects(
+  prev: FactoryReadHealthMap,
+  activeProjectKeys: ReadonlySet<string>,
+): FactoryReadHealthMap {
+  let changed = false;
+  const next: Record<string, FactoryReadSourceStatus> = {};
+  for (const [id, status] of Object.entries(prev)) {
+    if (id.startsWith("inventory:") || id.startsWith("policy:")) {
+      const projectKey = id.slice(id.indexOf(":") + 1);
+      if (!activeProjectKeys.has(projectKey)) {
+        changed = true;
+        continue;
+      }
+    }
+    next[id] = status;
+  }
+  return changed ? next : prev;
+}
+
+export interface FactoryInventoryHealthSyncItem {
+  projectKey: string;
+  label: string;
+  error?: string;
+  observedAt?: number;
+}
+
+/**
+ * Batch-sync changed project inventory read entries in O(changed) without
+ * rewriting unchanged project keys or bumping failure timestamps on unrelated errors.
+ */
+export function syncFactoryInventoryReadHealth(
+  prev: FactoryReadHealthMap,
+  changedEntries: readonly FactoryInventoryHealthSyncItem[],
+  now: number,
+): FactoryReadHealthMap {
+  let current = prev;
+  for (const entry of changedEntries) {
+    const sourceId: FactoryReadSourceId = `inventory:${entry.projectKey}`;
+    if (entry.error) {
+      const existing = current[sourceId];
+      // Preserve lastAttemptAt if this exact failure is already recorded to avoid churn.
+      const attemptedAt = existing && !existing.ok && existing.error === entry.error
+        ? existing.lastAttemptAt
+        : now;
+      current = recordFactoryReadFailure(current, {
+        id: sourceId,
+        label: "Pull requests",
+        scopeLabel: entry.label,
+        error: entry.error,
+        attemptedAt,
+      });
+    } else if (entry.observedAt !== undefined) {
+      current = recordFactoryReadSuccess(current, {
+        id: sourceId,
+        label: "Pull requests",
+        scopeLabel: entry.label,
+        observedAt: entry.observedAt,
+      });
+    }
+  }
+  return current;
+}
+
+// ---------------------------------------------------------------------------
+// 13. Indexed Blocked-CI Selector (O(Q + R), project-scoped)
+// ---------------------------------------------------------------------------
+
+export interface FactoryBlockedCiQueueCandidate {
+  id: string;
+  projectKey: string;
+  section: string;
+  hasOwningThread: boolean;
+  prNumber?: number;
+  title: string;
+  checksFailed: boolean;
+  agentRunning: boolean;
+  updatedAt?: number;
+}
+
+export function selectFactoryBlockedCiItems(params: {
+  primaryProjectKey?: string;
+  primaryOwner: FactoryHostRef;
+  localHost: FactoryHostRef;
+  autopilotRunPrNumbers: readonly number[];
+  queueItems: readonly FactoryBlockedCiQueueCandidate[];
+  now: number;
+}): FactoryBlockedItemInput[] {
+  const { primaryProjectKey, primaryOwner, localHost, autopilotRunPrNumbers, queueItems, now } = params;
+  const runPrSet = new Set<number>(autopilotRunPrNumbers);
+  const blocked: FactoryBlockedItemInput[] = [];
+  for (const qItem of queueItems) {
+    if (qItem.prNumber === undefined || !qItem.checksFailed || qItem.agentRunning) continue;
+    const ownedByPrimaryRun = Boolean(
+      primaryProjectKey
+      && qItem.projectKey === primaryProjectKey
+      && runPrSet.has(qItem.prNumber),
+    );
+    const factoryOwnsRun = ownedByPrimaryRun || (qItem.hasOwningThread && qItem.section === "background");
+    if (!factoryOwnsRun) continue;
+    blocked.push({
+      id: qItem.id,
+      title: `#${qItem.prNumber} ${qItem.title}`,
+      owner: primaryProjectKey && qItem.projectKey === primaryProjectKey ? primaryOwner : localHost,
+      ciFailedAt: qItem.updatedAt ?? now,
+      hasRunningThread: false,
+      subjectItemId: qItem.id,
+    });
+  }
+  return blocked;
 }

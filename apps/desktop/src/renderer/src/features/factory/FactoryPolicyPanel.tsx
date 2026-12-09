@@ -15,6 +15,7 @@ import {
 import {
   deriveFactoryAuthoritySummary,
   deriveFactoryLandingGates,
+  resolveFactoryRefineryDescriptor,
   type FactoryHostRef,
 } from "@pwragent/shared/factory-guided-setup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
@@ -464,11 +465,7 @@ export function FactoryLocalAutopilotPanel(props: {
   }), [deliveryLoopSnapshot, federationPolicySummary, localHostRef, rawMode, remoteOwnerRef, selectedProject.key]);
 
   const landingGates = useMemo(() => {
-    const assignment = federationPolicySummary?.assignment;
-    const refEnabled = Boolean(assignment && assignment.mode !== "disabled" && federationPolicySummary?.authority.role !== "disabled");
-    const refHost = federationPolicySummary?.hosts.find(
-      (h) => h.instanceId === (assignment?.hostInstanceId ?? federationPolicySummary.authority.activeHostInstanceId),
-    );
+    const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicySummary, remoteOwnerRef ?? localHostRef);
     const managedReviewEnabled = (snapshot?.policy.review.maxRounds ?? 3) > 0;
     const requiredApprovals = allowGithubApproved ? 1 : 0;
     return deriveFactoryLandingGates({
@@ -477,12 +474,12 @@ export function FactoryLocalAutopilotPanel(props: {
       requiredHumanApprovals: requiredApprovals,
       policySource: isRepoOverride ? "factory-md" : "defaults",
       refinery: {
-        enabled: refEnabled,
-        hostLabel: refHost?.instanceLabel ?? assignment?.hostLabel ?? federationPolicySummary?.authority.activeHostLabel,
-        online: refHost ? (refHost.isLocal || refHost.status === "connected") : true,
+        enabled: refineryDesc.enabled,
+        hostLabel: refineryDesc.hostLabel,
+        online: refineryDesc.healthy,
       },
     });
-  }, [allowGithubApproved, deliveryLoopSnapshot?.config.requiredChecks.length, federationPolicySummary, isRepoOverride, snapshot?.policy.review.maxRounds]);
+  }, [allowGithubApproved, deliveryLoopSnapshot?.config.requiredChecks.length, federationPolicySummary, isRepoOverride, localHostRef, remoteOwnerRef, snapshot?.policy.review.maxRounds]);
 
   const handleAuthorityAction = (actionId: string) => {
     if (actionId === "review_plan") {

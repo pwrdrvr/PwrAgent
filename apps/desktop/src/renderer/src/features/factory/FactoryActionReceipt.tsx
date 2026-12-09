@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  appendFactoryItemAttempt,
-  createRetryFactoryActionReceipt,
-  FACTORY_HEALTH_THRESHOLDS_MS,
+  applyFactoryReceiptTransition,
+  beginFactoryActionReceipt,
+  createFactoryActionReceiptStoreState,
+  dismissFactoryActionReceipt,
   formatFactoryAgeCompact,
   formatFailureReasonWithSafety,
   primaryActionForFailure,
-  transitionFactoryActionReceipt,
+  retryFactoryActionReceipt,
+  sweepFactoryActionReceiptTimeouts,
   type FactoryActionReceipt as FactoryActionReceiptModel,
+  type FactoryActionReceiptStoreState,
   type FactoryDiagnostics as FactoryDiagnosticsModel,
   type FactoryFailureCode,
   type FactoryItemAttempt,
@@ -25,7 +28,6 @@ import {
   readSessionActionReceipts,
   writeFactoryItemAttempts,
   writeSessionActionReceipts,
-  type FactoryAttemptsByItemMap,
 } from "./factory-guided-setup-storage";
 
 // ---------------------------------------------------------------------------
@@ -33,13 +35,33 @@ import {
 // ---------------------------------------------------------------------------
 
 export function useFactoryActionReceipts() {
-  const [receipts, setReceipts] = useState<FactoryActionReceiptModel[]>(() => readSessionActionReceipts());
-  const [attemptsByItem, setAttemptsByItem] = useState<FactoryAttemptsByItemMap>(() => readFactoryItemAttempts());
-  const receiptsRef = useRef(receipts);
-  receiptsRef.current = receipts;
+  const [store, setStore] = useState<FactoryActionReceiptStoreState>(() =>
+    createFactoryActionReceiptStoreState({
+      receipts: readSessionActionReceipts(),
+      attemptsByItem: readFactoryItemAttempts(),
+    }),
+  );
+  const storeRef = useRef(store);
+  storeRef.current = store;
   const retryHandlersRef = useRef(
     new Map<string, (receipt: FactoryActionReceiptModel) => Promise<void> | void>(),
   );
+
+  const pruneRetryHandlers = useCallback((nextReceipts: readonly FactoryActionReceiptModel[]) => {
+    if (retryHandlersRef.current.size === 0) return;
+    const activeKeys = new Set(nextReceipts.map((r) => r.actionKey));
+    for (const key of retryHandlersRef.current.keys()) {
+      if (!activeKeys.has(key)) {
+        retryHandlersRef.current.delete(key);
+      }
+    }
+  }, []);
+
+  const commitStore = useCallback((next: FactoryActionReceiptStoreState) => {
+    if (next === storeRef.current) return;
+    storeRef.current = next;
+    setStore(next);
+  }, []);
 
   const registerRetryHandler = useCallback((
     actionKey: string,
@@ -49,22 +71,12 @@ export function useFactoryActionReceipts() {
   }, []);
 
   useEffect(() => {
-    writeSessionActionReceipts(receipts);
-  }, [receipts]);
+    writeSessionActionReceipts(store.receipts);
+  }, [store.receipts]);
 
   useEffect(() => {
-    writeFactoryItemAttempts(attemptsByItem);
-  }, [attemptsByItem]);
-
-  const recordTerminalAttempt = useCallback((receipt: FactoryActionReceiptModel) => {
-    if (receipt.state !== "materialized" && receipt.state !== "failed") return;
-    const itemKey = receipt.itemId ?? receipt.actionKey;
-    setAttemptsByItem((prev) => {
-      const existing = prev[itemKey] ?? [];
-      const updated = appendFactoryItemAttempt(existing, receipt);
-      return { ...prev, [itemKey]: updated };
-    });
-  }, []);
+    writeFactoryItemAttempts(store.attemptsByItem);
+  }, [store.attemptsByItem]);
 
   const begin = useCallback((params: {
     id?: string;
@@ -75,58 +87,45 @@ export function useFactoryActionReceipts() {
     at?: number;
   }): FactoryActionReceiptModel => {
     const at = params.at ?? Date.now();
-    const id = params.id ?? `rcpt_${params.actionKey}_${at}`;
-    const existingForKey = receiptsRef.current.find((r) => r.actionKey === params.actionKey);
-    const attempt = existingForKey ? existingForKey.attempt + 1 : 1;
-    const next: FactoryActionReceiptModel = {
-      id,
-      actionKey: params.actionKey,
-      attempt,
-      verb: params.verb,
-      itemTitle: params.itemTitle,
-      ...(params.itemId ? { itemId: params.itemId } : {}),
-      state: "requested",
-      requestedAt: at,
-      updatedAt: at,
-    };
-    const updatedList = [next, ...receiptsRef.current.filter((r) => r.id !== id)];
-    receiptsRef.current = updatedList;
-    setReceipts(updatedList);
-    return next;
-  }, []);
+    const { state: nextState, receipt } = beginFactoryActionReceipt(storeRef.current, {
+      ...params,
+      at,
+    });
+    commitStore(nextState);
+    pruneRetryHandlers(nextState.receipts);
+    return receipt;
+  }, [commitStore, pruneRetryHandlers]);
 
   const ack = useCallback((id: string, ownerLabel: string, at = Date.now()) => {
-    const updatedList = receiptsRef.current.map((r) =>
-      r.id === id ? transitionFactoryActionReceipt(r, { type: "ack", ownerLabel, at }) : r,
-    );
-    receiptsRef.current = updatedList;
-    setReceipts(updatedList);
-  }, []);
+    const { state: nextState, changed } = applyFactoryReceiptTransition(storeRef.current, id, {
+      type: "ack",
+      ownerLabel,
+      at,
+    });
+    if (changed) commitStore(nextState);
+  }, [commitStore]);
 
   const markSlow = useCallback((id: string, message?: string, at = Date.now()) => {
-    const updatedList = receiptsRef.current.map((r) =>
-      r.id === id ? transitionFactoryActionReceipt(r, { type: "slow", message, at }) : r,
-    );
-    receiptsRef.current = updatedList;
-    setReceipts(updatedList);
-  }, []);
+    const { state: nextState, changed } = applyFactoryReceiptTransition(storeRef.current, id, {
+      type: "slow",
+      message,
+      at,
+    });
+    if (changed) commitStore(nextState);
+  }, [commitStore]);
 
   const materialize = useCallback((
     id: string,
     result: { label: string; itemId?: string },
     at = Date.now(),
   ) => {
-    let terminal: FactoryActionReceiptModel | undefined;
-    const updatedList = receiptsRef.current.map((r) => {
-      if (r.id !== id) return r;
-      const updated = transitionFactoryActionReceipt(r, { type: "materialize", result, at });
-      terminal = updated;
-      return updated;
+    const { state: nextState, changed } = applyFactoryReceiptTransition(storeRef.current, id, {
+      type: "materialize",
+      result,
+      at,
     });
-    receiptsRef.current = updatedList;
-    setReceipts(updatedList);
-    if (terminal) recordTerminalAttempt(terminal);
-  }, [recordTerminalAttempt]);
+    if (changed) commitStore(nextState);
+  }, [commitStore]);
 
   const fail = useCallback((params: {
     id: string;
@@ -138,43 +137,31 @@ export function useFactoryActionReceipts() {
     at?: number;
   }) => {
     const at = params.at ?? Date.now();
-    let terminal: FactoryActionReceiptModel | undefined;
-    const updatedList = receiptsRef.current.map((r) => {
-      if (r.id !== params.id) return r;
-      const updated = transitionFactoryActionReceipt(r, {
-        type: "fail",
-        failedAt: params.failedAt,
-        code: params.code,
-        reason: params.reason,
-        createdNothing: params.createdNothing,
-        diagnostics: params.diagnostics,
-        at,
-      });
-      terminal = updated;
-      return updated;
-    });
-    receiptsRef.current = updatedList;
-    setReceipts(updatedList);
-    if (terminal) recordTerminalAttempt(terminal);
-  }, [recordTerminalAttempt]);
-
-  const retry = useCallback((previousId: string, newId?: string, at = Date.now()): FactoryActionReceiptModel | undefined => {
-    const previous = receiptsRef.current.find((r) => r.id === previousId);
-    if (!previous) return undefined;
-    const next = createRetryFactoryActionReceipt({
-      previous,
-      newId: newId ?? `rcpt_${previous.actionKey}_${previous.attempt + 1}_${at}`,
+    const { state: nextState, changed } = applyFactoryReceiptTransition(storeRef.current, params.id, {
+      type: "fail",
+      failedAt: params.failedAt,
+      code: params.code,
+      reason: params.reason,
+      createdNothing: params.createdNothing,
+      diagnostics: params.diagnostics,
       at,
     });
-    const updatedList = [next, ...receiptsRef.current.filter((r) => r.id !== previousId)];
-    receiptsRef.current = updatedList;
-    setReceipts(updatedList);
-    return next;
-  }, []);
+    if (changed) commitStore(nextState);
+  }, [commitStore]);
+
+  const retry = useCallback((previousId: string, newId?: string, at = Date.now()): FactoryActionReceiptModel | undefined => {
+    const { state: nextState, receipt } = retryFactoryActionReceipt(storeRef.current, previousId, {
+      newId,
+      at,
+    });
+    if (!receipt) return undefined;
+    commitStore(nextState);
+    return receipt;
+  }, [commitStore]);
 
   const retryAndExecute = useCallback((previousId: string): FactoryActionReceiptModel | undefined => {
-    const previous = receiptsRef.current.find((r) => r.id === previousId);
-    if (!previous) return undefined;
+    const previous = storeRef.current.receipts.find((r) => r.id === previousId);
+    if (!previous || previous.state !== "failed") return undefined;
     const handler = retryHandlersRef.current.get(previous.actionKey);
     const next = retry(previousId);
     if (!next) return undefined;
@@ -202,62 +189,31 @@ export function useFactoryActionReceipts() {
   }, [fail, retry]);
 
   const dismiss = useCallback((id: string) => {
-    const updatedList = receiptsRef.current.filter((r) => {
-      if (r.id !== id) return true;
-      // Only terminal receipts may be dismissed (§6.2).
-      return r.state !== "materialized" && r.state !== "failed";
-    });
-    receiptsRef.current = updatedList;
-    setReceipts(updatedList);
-  }, []);
+    const nextState = dismissFactoryActionReceipt(storeRef.current, id);
+    if (nextState === storeRef.current) return;
+    commitStore(nextState);
+    pruneRetryHandlers(nextState.receipts);
+  }, [commitStore, pruneRetryHandlers]);
 
   // Auto-transition requested receipts past receiptAckTimeoutMs (10s) to `failed`
   // and accepted receipts past receiptSlowMs (60s) to `slow` while mounted (§6.2).
   useEffect(() => {
-    const hasPending = receipts.some((r) => r.state === "requested" || r.state === "accepted");
+    const hasPending = store.receipts.some((r) => r.state === "requested" || r.state === "accepted");
     if (!hasPending) return undefined;
     const timer = window.setInterval(() => {
-      const now = Date.now();
-      const timedOut: FactoryActionReceiptModel[] = [];
-      let changed = false;
-      const updatedList = receiptsRef.current.map((r) => {
-        if (r.state === "requested" && now - r.requestedAt >= FACTORY_HEALTH_THRESHOLDS_MS.receiptAckTimeoutMs) {
-          changed = true;
-          const failedReceipt = transitionFactoryActionReceipt(r, {
-            type: "fail",
-            failedAt: 1,
-            code: "timeout",
-            reason: "The host did not acknowledge the action within 10s.",
-            createdNothing: true,
-            at: now,
-          });
-          timedOut.push(failedReceipt);
-          return failedReceipt;
-        }
-        if (r.state === "accepted" && now - r.updatedAt >= FACTORY_HEALTH_THRESHOLDS_MS.receiptSlowMs) {
-          changed = true;
-          return transitionFactoryActionReceipt(r, { type: "slow", at: now });
-        }
-        return r;
-      });
-      if (changed) {
-        receiptsRef.current = updatedList;
-        setReceipts(updatedList);
-      }
-      for (const receipt of timedOut) {
-        recordTerminalAttempt(receipt);
-      }
+      const { state: nextState, changed } = sweepFactoryActionReceiptTimeouts(storeRef.current, Date.now());
+      if (changed) commitStore(nextState);
     }, 2_000);
     return () => window.clearInterval(timer);
-  }, [receipts, recordTerminalAttempt]);
+  }, [commitStore, store.receipts]);
 
   const attemptsForItem = useCallback((itemId: string): FactoryItemAttempt[] => {
-    return attemptsByItem[itemId] ?? [];
-  }, [attemptsByItem]);
+    return store.attemptsByItem[itemId] ?? [];
+  }, [store.attemptsByItem]);
 
   return {
-    receipts,
-    attemptsByItem,
+    receipts: store.receipts,
+    attemptsByItem: store.attemptsByItem,
     attemptsForItem,
     begin,
     ack,

@@ -4,11 +4,16 @@ import {
   formatFactoryAgeCompact,
   formatFactoryClockTime,
   primaryActionForFailure,
+  pruneFactoryReadHealthProjects,
+  recordFactoryReadFailure,
+  recordFactoryReadSuccess,
+  syncFactoryInventoryReadHealth,
+  type FactoryInventoryHealthSyncItem,
   type FactoryProblem,
   type FactoryProblemKind,
   type FactoryReadHealth,
+  type FactoryReadHealthMap,
   type FactoryReadSourceId,
-  type FactoryReadSourceStatus,
 } from "@pwragent/shared/factory-guided-setup";
 import { CheckIcon, ClockIcon, PauseIcon, PlugIcon, RefreshIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
@@ -21,7 +26,7 @@ import { FactoryDiagnostics, FactoryOwnerChip, FactoryStatusMark } from "./Facto
 // ---------------------------------------------------------------------------
 
 export function useFactoryReadHealth() {
-  const [sourcesById, setSourcesById] = useState<Readonly<Record<string, FactoryReadSourceStatus>>>({});
+  const [sourcesById, setSourcesById] = useState<FactoryReadHealthMap>({});
 
   const recordSuccess = useCallback((params: {
     id: FactoryReadSourceId;
@@ -29,17 +34,12 @@ export function useFactoryReadHealth() {
     scopeLabel: string;
     observedAt?: number;
   }) => {
-    const at = params.observedAt ?? Date.now();
-    setSourcesById((prev) => ({
-      ...prev,
-      [params.id]: {
-        id: params.id,
-        label: params.label,
-        scopeLabel: params.scopeLabel,
-        ok: true,
-        lastSuccessAt: at,
-        lastAttemptAt: at,
-      },
+    const observedAt = params.observedAt ?? Date.now();
+    setSourcesById((prev) => recordFactoryReadSuccess(prev, {
+      id: params.id,
+      label: params.label,
+      scopeLabel: params.scopeLabel,
+      observedAt,
     }));
   }, []);
 
@@ -50,43 +50,24 @@ export function useFactoryReadHealth() {
     error: string;
     attemptedAt?: number;
   }) => {
-    const at = params.attemptedAt ?? Date.now();
-    setSourcesById((prev) => {
-      const existing = prev[params.id];
-      return {
-        ...prev,
-        [params.id]: {
-          id: params.id,
-          label: params.label,
-          scopeLabel: params.scopeLabel,
-          ok: false,
-          ...(existing?.lastSuccessAt !== undefined ? { lastSuccessAt: existing.lastSuccessAt } : {}),
-          lastAttemptAt: at,
-          failingSince: existing && !existing.ok && existing.failingSince !== undefined
-            ? existing.failingSince
-            : at,
-          error: params.error,
-        },
-      };
-    });
+    const attemptedAt = params.attemptedAt ?? Date.now();
+    setSourcesById((prev) => recordFactoryReadFailure(prev, {
+      id: params.id,
+      label: params.label,
+      scopeLabel: params.scopeLabel,
+      error: params.error,
+      attemptedAt,
+    }));
+  }, []);
+
+  const syncInventoryEntries = useCallback((entries: readonly FactoryInventoryHealthSyncItem[], now?: number) => {
+    if (entries.length === 0) return;
+    const at = now ?? Date.now();
+    setSourcesById((prev) => syncFactoryInventoryReadHealth(prev, entries, at));
   }, []);
 
   const pruneProjects = useCallback((activeProjectKeys: ReadonlySet<string>) => {
-    setSourcesById((prev) => {
-      let changed = false;
-      const next: Record<string, FactoryReadSourceStatus> = {};
-      for (const [id, status] of Object.entries(prev)) {
-        if (id.startsWith("inventory:") || id.startsWith("policy:")) {
-          const projectKey = id.slice(id.indexOf(":") + 1);
-          if (!activeProjectKeys.has(projectKey)) {
-            changed = true;
-            continue;
-          }
-        }
-        next[id] = status;
-      }
-      return changed ? next : prev;
-    });
+    setSourcesById((prev) => pruneFactoryReadHealthProjects(prev, activeProjectKeys));
   }, []);
 
   const health = useMemo<FactoryReadHealth>(
@@ -99,6 +80,7 @@ export function useFactoryReadHealth() {
     sourcesById,
     recordSuccess,
     recordFailure,
+    syncInventoryEntries,
     pruneProjects,
   };
 }
@@ -171,8 +153,8 @@ export function FactoryReadHealthStatus(props: FactoryReadHealthStatusProps) {
         : "";
     }
     if (aggregate.state === "offline") {
-      const clock = aggregate.oldestStaleAt !== undefined
-        ? formatFactoryClockTime(aggregate.oldestStaleAt)
+      const clock = aggregate.oldestFailedSuccessAt !== undefined
+        ? formatFactoryClockTime(aggregate.oldestFailedSuccessAt)
         : undefined;
       return clock ? `Offline · showing ${clock}` : "Offline";
     }

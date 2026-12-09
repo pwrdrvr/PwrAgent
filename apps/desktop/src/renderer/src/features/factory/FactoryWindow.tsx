@@ -1012,27 +1012,31 @@ function FactoryWorkspace(props: {
   }, [api?.readFactoryWorkflowLibrary, readHealth.recordFailure, readHealth.recordSuccess, workflowLibraryRefreshNonce]);
 
   // Read local & federated pre-PR threads across tracked projects (owner-computed git state + workflow runs).
-  // Preserves previous `localItems` on rejection and reports read health (§5.2, §5.3).
+  // Preserves previous `localItems` on rejection, fences stale overlapping mount/focus reads, and reports read health (§5.2, §5.3).
+  const localItemsRequestSeqRef = useRef(0);
   useEffect(() => {
     const readLocals = api?.readFactoryLocalItems;
     if (!readLocals || props.projects.length === 0) return undefined;
     let active = true;
     const scopeLabel = "This Mac";
     const load = () => {
+      const requestSeq = ++localItemsRequestSeqRef.current;
+      const startedAt = Date.now();
       setLocalItemsRetrying(true);
       void readLocals({ projectKeys: props.projects.map((p) => p.key) }).then(
         (items) => {
-          if (!active) return;
+          if (!active || requestSeq !== localItemsRequestSeqRef.current) return;
           setLocalItems(items);
           setLocalItemsRetrying(false);
           readHealth.recordSuccess({
             id: "local-items",
             label: "Pre-PR work",
             scopeLabel,
+            observedAt: Math.max(startedAt, Date.now()),
           });
         },
         (cause) => {
-          if (!active) return;
+          if (!active || requestSeq !== localItemsRequestSeqRef.current) return;
           // Never clear `localItems` on failure: preserve last good rows as stale (§5.2).
           setLocalItemsRetrying(false);
           readHealth.recordFailure({
@@ -1040,6 +1044,7 @@ function FactoryWorkspace(props: {
             label: "Pre-PR work",
             scopeLabel,
             error: cause instanceof Error ? cause.message : "Timed out reading pre-PR work.",
+            attemptedAt: Math.max(startedAt, Date.now()),
           });
         },
       );
@@ -1146,20 +1151,24 @@ function FactoryWorkspace(props: {
           repository: repo,
         }).then(
           (result) => {
-            readHealth.recordSuccess({
-              id: `policy:${project.key}`,
-              label: "Policy",
-              scopeLabel: project.label,
-            });
+            if (autopilotSessionRef.current === session) {
+              readHealth.recordSuccess({
+                id: `policy:${project.key}`,
+                label: "Policy",
+                scopeLabel: project.label,
+              });
+            }
             return result as FactoryAutopilotProjectSnapshot;
           },
           (cause) => {
-            readHealth.recordFailure({
-              id: `policy:${project.key}`,
-              label: "Policy",
-              scopeLabel: project.label,
-              error: cause instanceof Error ? cause.message : "Could not read Autopilot policy.",
-            });
+            if (autopilotSessionRef.current === session) {
+              readHealth.recordFailure({
+                id: `policy:${project.key}`,
+                label: "Policy",
+                scopeLabel: project.label,
+                error: cause instanceof Error ? cause.message : "Could not read Autopilot policy.",
+              });
+            }
             return undefined;
           },
         );
@@ -1340,27 +1349,27 @@ function FactoryWorkspace(props: {
     },
   });
 
-  // Sync fleet inventory read health into the unified ReadHealth registry (§5.3).
+  // Sync only changed fleet inventory read entries into ReadHealth in O(changed) (§5.3).
+  const prevFleetEntriesRef = useRef<Map<string, unknown>>(new Map());
   useEffect(() => {
+    const prevEntries = prevFleetEntriesRef.current;
+    const changedEntries: Array<{ projectKey: string; label: string; error?: string; observedAt?: number }> = [];
     for (const [projectKey, entry] of fleet.entriesByProject) {
-      const sourceId = `inventory:${projectKey}`;
-      if (entry.error) {
-        readHealth.recordFailure({
-          id: sourceId,
-          label: "Pull requests",
-          scopeLabel: entry.label,
-          error: entry.error,
-        });
-      } else if (entry.inventory) {
-        readHealth.recordSuccess({
-          id: sourceId,
-          label: "Pull requests",
-          scopeLabel: entry.label,
-          observedAt: entry.inventory.authority.observedAt,
+      if (prevEntries.get(projectKey) === entry) continue;
+      if (entry.error || entry.inventory) {
+        changedEntries.push({
+          projectKey,
+          label: entry.label,
+          ...(entry.error ? { error: entry.error } : {}),
+          ...(entry.inventory ? { observedAt: entry.inventory.authority.observedAt } : {}),
         });
       }
     }
-  }, [fleet.entriesByProject, readHealth.recordFailure, readHealth.recordSuccess]);
+    prevFleetEntriesRef.current = new Map(fleet.entriesByProject);
+    if (changedEntries.length > 0) {
+      readHealth.syncInventoryEntries(changedEntries);
+    }
+  }, [fleet.entriesByProject, readHealth.syncInventoryEntries]);
 
   // Build rows & queue items across all loaded projects with per-project memoization
   // so updating one project's PR detail or policy rebuilds only that project (O(M), not O(P * M)).
@@ -1790,6 +1799,8 @@ function FactoryWorkspace(props: {
   }, [primaryProject, workflowLibrary]);
 
   const [setupSaving, setSetupSaving] = useState(false);
+  const primaryProjectKeyRef = useRef(primaryProjectKey);
+  primaryProjectKeyRef.current = primaryProjectKey;
 
   // Prune read-health entries for removed or untracked projects so toolbar never sticks in failed state.
   useEffect(() => {
@@ -3804,7 +3815,9 @@ function FactoryWorkspace(props: {
                             }
                             if (allOk) {
                               guided.markWorkflowSaved(primaryProject.key);
-                              setSelectedSetupStep("dry-run");
+                              if (primaryProjectKeyRef.current === primaryProject.key) {
+                                setSelectedSetupStep("dry-run");
+                              }
                             }
                           } finally {
                             setSetupSaving(false);
@@ -3891,7 +3904,9 @@ function FactoryWorkspace(props: {
                                 }
                               }
                             }
-                            setSelectedSetupStep(undefined);
+                            if (primaryProjectKeyRef.current === primaryProject.key) {
+                              setSelectedSetupStep(undefined);
+                            }
                             if (mode !== "off") {
                               const modeText = mode === "semi_auto" ? "Semi-auto" : "Observe";
                               const targetLabel = guided.setupReceipt?.owner.label ?? primaryProject.label;
