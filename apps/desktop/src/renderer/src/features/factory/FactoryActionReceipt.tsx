@@ -37,6 +37,16 @@ export function useFactoryActionReceipts() {
   const [attemptsByItem, setAttemptsByItem] = useState<FactoryAttemptsByItemMap>(() => readFactoryItemAttempts());
   const receiptsRef = useRef(receipts);
   receiptsRef.current = receipts;
+  const retryHandlersRef = useRef(
+    new Map<string, (receipt: FactoryActionReceiptModel) => Promise<void> | void>(),
+  );
+
+  const registerRetryHandler = useCallback((
+    actionKey: string,
+    handler: (receipt: FactoryActionReceiptModel) => Promise<void> | void,
+  ) => {
+    retryHandlersRef.current.set(actionKey, handler);
+  }, []);
 
   useEffect(() => {
     writeSessionActionReceipts(receipts);
@@ -79,34 +89,42 @@ export function useFactoryActionReceipts() {
       requestedAt: at,
       updatedAt: at,
     };
-    setReceipts((prev) => [next, ...prev.filter((r) => r.id !== id)]);
+    const updatedList = [next, ...receiptsRef.current.filter((r) => r.id !== id)];
+    receiptsRef.current = updatedList;
+    setReceipts(updatedList);
     return next;
   }, []);
 
   const ack = useCallback((id: string, ownerLabel: string, at = Date.now()) => {
-    setReceipts((prev) => prev.map((r) =>
+    const updatedList = receiptsRef.current.map((r) =>
       r.id === id ? transitionFactoryActionReceipt(r, { type: "ack", ownerLabel, at }) : r,
-    ));
+    );
+    receiptsRef.current = updatedList;
+    setReceipts(updatedList);
   }, []);
 
   const markSlow = useCallback((id: string, message?: string, at = Date.now()) => {
-    setReceipts((prev) => prev.map((r) =>
+    const updatedList = receiptsRef.current.map((r) =>
       r.id === id ? transitionFactoryActionReceipt(r, { type: "slow", message, at }) : r,
-    ));
+    );
+    receiptsRef.current = updatedList;
+    setReceipts(updatedList);
   }, []);
 
   const materialize = useCallback((
     id: string,
-    result: { label: string; itemId: string },
+    result: { label: string; itemId?: string },
     at = Date.now(),
   ) => {
     let terminal: FactoryActionReceiptModel | undefined;
-    setReceipts((prev) => prev.map((r) => {
+    const updatedList = receiptsRef.current.map((r) => {
       if (r.id !== id) return r;
       const updated = transitionFactoryActionReceipt(r, { type: "materialize", result, at });
       terminal = updated;
       return updated;
-    }));
+    });
+    receiptsRef.current = updatedList;
+    setReceipts(updatedList);
     if (terminal) recordTerminalAttempt(terminal);
   }, [recordTerminalAttempt]);
 
@@ -121,7 +139,7 @@ export function useFactoryActionReceipts() {
   }) => {
     const at = params.at ?? Date.now();
     let terminal: FactoryActionReceiptModel | undefined;
-    setReceipts((prev) => prev.map((r) => {
+    const updatedList = receiptsRef.current.map((r) => {
       if (r.id !== params.id) return r;
       const updated = transitionFactoryActionReceipt(r, {
         type: "fail",
@@ -134,7 +152,9 @@ export function useFactoryActionReceipts() {
       });
       terminal = updated;
       return updated;
-    }));
+    });
+    receiptsRef.current = updatedList;
+    setReceipts(updatedList);
     if (terminal) recordTerminalAttempt(terminal);
   }, [recordTerminalAttempt]);
 
@@ -146,32 +166,90 @@ export function useFactoryActionReceipts() {
       newId: newId ?? `rcpt_${previous.actionKey}_${previous.attempt + 1}_${at}`,
       at,
     });
-    setReceipts((prev) => [next, ...prev.filter((r) => r.id !== previousId)]);
+    const updatedList = [next, ...receiptsRef.current.filter((r) => r.id !== previousId)];
+    receiptsRef.current = updatedList;
+    setReceipts(updatedList);
     return next;
   }, []);
 
+  const retryAndExecute = useCallback((previousId: string): FactoryActionReceiptModel | undefined => {
+    const previous = receiptsRef.current.find((r) => r.id === previousId);
+    if (!previous) return undefined;
+    const handler = retryHandlersRef.current.get(previous.actionKey);
+    const next = retry(previousId);
+    if (!next) return undefined;
+    if (handler) {
+      void Promise.resolve(handler(next)).catch((cause) => {
+        const message = cause instanceof Error ? cause.message : "Retry failed.";
+        fail({
+          id: next.id,
+          failedAt: 1,
+          code: /timed? ?out/i.test(message) ? "timeout" : "transient",
+          reason: message,
+          createdNothing: true,
+        });
+      });
+    } else {
+      fail({
+        id: next.id,
+        failedAt: 1,
+        code: "transient",
+        reason: "Action context expired after reload. Re-run the action from its item.",
+        createdNothing: true,
+      });
+    }
+    return next;
+  }, [fail, retry]);
+
   const dismiss = useCallback((id: string) => {
-    setReceipts((prev) => prev.filter((r) => {
+    const updatedList = receiptsRef.current.filter((r) => {
       if (r.id !== id) return true;
       // Only terminal receipts may be dismissed (§6.2).
       return r.state !== "materialized" && r.state !== "failed";
-    }));
+    });
+    receiptsRef.current = updatedList;
+    setReceipts(updatedList);
   }, []);
 
-  // Auto-transition accepted receipts older than 60s to `slow` while mounted.
+  // Auto-transition requested receipts past receiptAckTimeoutMs (10s) to `failed`
+  // and accepted receipts past receiptSlowMs (60s) to `slow` while mounted (§6.2).
   useEffect(() => {
-    const hasAccepted = receipts.some((r) => r.state === "accepted");
-    if (!hasAccepted) return undefined;
+    const hasPending = receipts.some((r) => r.state === "requested" || r.state === "accepted");
+    if (!hasPending) return undefined;
     const timer = window.setInterval(() => {
       const now = Date.now();
-      setReceipts((prev) => prev.map((r) =>
-        r.state === "accepted" && now - r.updatedAt >= FACTORY_HEALTH_THRESHOLDS_MS.receiptSlowMs
-          ? transitionFactoryActionReceipt(r, { type: "slow", at: now })
-          : r,
-      ));
-    }, 5_000);
+      const timedOut: FactoryActionReceiptModel[] = [];
+      let changed = false;
+      const updatedList = receiptsRef.current.map((r) => {
+        if (r.state === "requested" && now - r.requestedAt >= FACTORY_HEALTH_THRESHOLDS_MS.receiptAckTimeoutMs) {
+          changed = true;
+          const failedReceipt = transitionFactoryActionReceipt(r, {
+            type: "fail",
+            failedAt: 1,
+            code: "timeout",
+            reason: "The host did not acknowledge the action within 10s.",
+            createdNothing: true,
+            at: now,
+          });
+          timedOut.push(failedReceipt);
+          return failedReceipt;
+        }
+        if (r.state === "accepted" && now - r.updatedAt >= FACTORY_HEALTH_THRESHOLDS_MS.receiptSlowMs) {
+          changed = true;
+          return transitionFactoryActionReceipt(r, { type: "slow", at: now });
+        }
+        return r;
+      });
+      if (changed) {
+        receiptsRef.current = updatedList;
+        setReceipts(updatedList);
+      }
+      for (const receipt of timedOut) {
+        recordTerminalAttempt(receipt);
+      }
+    }, 2_000);
     return () => window.clearInterval(timer);
-  }, [receipts]);
+  }, [receipts, recordTerminalAttempt]);
 
   const attemptsForItem = useCallback((itemId: string): FactoryItemAttempt[] => {
     return attemptsByItem[itemId] ?? [];
@@ -187,6 +265,8 @@ export function useFactoryActionReceipts() {
     materialize,
     fail,
     retry,
+    retryAndExecute,
+    registerRetryHandler,
     dismiss,
   };
 }
@@ -344,14 +424,14 @@ export function FactoryActionReceipt(props: FactoryActionReceiptProps) {
         </>
       );
     }
-    if (receipt.state === "materialized" && receipt.result && onGoToResult) {
+    if (receipt.state === "materialized" && receipt.result?.itemId && onGoToResult) {
       return (
         <button
           type="button"
           className={pane ? "button button--primary" : "button button--secondary factory-btn--sm"}
           onClick={(e) => {
             e.stopPropagation();
-            onGoToResult(receipt.result!.itemId, receipt);
+            onGoToResult(receipt.result!.itemId!, receipt);
           }}
         >
           {receipt.replaces ? `Open ${receipt.result.label.toLowerCase()}` : `Go to ${receipt.result.label}`}

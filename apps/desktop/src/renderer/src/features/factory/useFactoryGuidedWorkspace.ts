@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
@@ -48,6 +48,7 @@ export interface UseFactoryGuidedWorkspaceInput {
   readHealth: FactoryReadHealth;
   readHealthBySource: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
   attemptsByItem: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
+  prTiming?: "early" | "late";
   trackingError?: string;
 }
 
@@ -82,12 +83,14 @@ export function useFactoryGuidedWorkspace(
     readHealth,
     readHealthBySource,
     attemptsByItem,
+    prTiming = "early",
     trackingError,
   } = input;
 
   const [setupStateByProject, setSetupStateByProject] = useState<
     Record<string, FactoryProjectSetupLocalState>
   >(() => readFactorySetupLocalState());
+  const [clockNow, setClockNow] = useState<number>(() => Date.now());
 
   const localHost = useMemo<FactoryHostRef>(() => ({
     hostId: "local",
@@ -239,7 +242,7 @@ export function useFactoryGuidedWorkspace(
       ? `${primaryProject.origin.owner}/${primaryProject.origin.repository}`
       : primaryProject.label;
     const firstReadError = trackingError ?? fleetEntry?.error;
-    const firstReadSucceeded = Boolean(fleetEntry?.inventory || (!firstReadError && primaryProject.tracked));
+    const firstReadSucceeded = Boolean(fleetEntry?.inventory);
     const enabledCount = setupIntakeSources.filter((s) => s.connected && s.enabled).length;
     const workflowConfigured = Boolean(
       localState?.workflowSavedAt
@@ -249,6 +252,7 @@ export function useFactoryGuidedWorkspace(
     const dispatchCount = setupPlan?.rows.filter((r) => r.decision === "dispatch").length ?? 0;
     const mode = autopilotSnapshot?.policy.autopilot.mode ?? "off";
     const modeLabel = mode === "semi_auto" ? "Semi-auto" : mode === "observe" ? "Observe" : mode === "enforce" ? "Enforce" : "Off";
+    const timingLabel = prTiming === "late" ? "PR Late" : "PR Early";
 
     return deriveFactorySetupProgress({
       projectKey: primaryProject.key,
@@ -259,7 +263,7 @@ export function useFactoryGuidedWorkspace(
         ? `${repoSlug} · ${actingOwner.label}`
         : `${repoSlug} · main`,
       workflowConfigured,
-      workflowSummary: `PR Early · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
+      workflowSummary: `${timingLabel} · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
       enabledIntakeCount: enabledCount,
       workflowSavedAt: localState?.workflowSavedAt,
       planComputedAt: setupPlan?.computedAt,
@@ -277,12 +281,31 @@ export function useFactoryGuidedWorkspace(
     deliveryLoopSnapshot?.config.enrolled,
     fleetEntry?.error,
     fleetEntry?.inventory,
+    prTiming,
     primaryProject,
     setupIntakeSources,
     setupPlan,
     setupStateByProject,
     trackingError,
   ]);
+
+  // Persist lastDoneCount so regressions clear any prior setup dismissal (§3.4).
+  useEffect(() => {
+    if (!primaryProject || !setupProgress) return;
+    const projectKey = primaryProject.key;
+    const current = setupStateByProject[projectKey];
+    const nextDone = setupProgress.doneCount;
+    const regressed = current?.lastDoneCount !== undefined && nextDone < current.lastDoneCount;
+    if (current?.lastDoneCount === nextDone && (!regressed || current?.dismissedAt === undefined)) {
+      return;
+    }
+    setSetupStateByProject(
+      writeFactorySetupLocalState(projectKey, {
+        lastDoneCount: nextDone,
+        ...(regressed ? { dismissedAt: undefined } : {}),
+      }),
+    );
+  }, [primaryProject, setupProgress, setupStateByProject]);
 
   const setupReceipt = useMemo<FactorySetupReceipt | undefined>(() => {
     if (!primaryProject) return undefined;
@@ -294,7 +317,7 @@ export function useFactoryGuidedWorkspace(
       ? "failed"
       : fleetEntry?.inventory
         ? "ok"
-        : "ok";
+        : "reading";
     const openPrs = fleetEntry?.inventory?.pullRequests.length ?? 0;
     const projectPrePr = localItems.filter((item) => item.projectKey === primaryProject.key).length;
     const waitingOnYou = queueItems.filter(
@@ -354,9 +377,44 @@ export function useFactoryGuidedWorkspace(
     trackingError,
   ]);
 
+  // Tick clock every 30s while any worker is active, any read source is failing,
+  // or automation is watching a failed-CI PR so 5m/15m thresholds fire while idle.
+  const hasTimeSensitiveHealth = useMemo(() => {
+    if (localItems.some((item) => item.agentRunning || item.disposition.nextStep?.status === "running")) {
+      return true;
+    }
+    if (readHealth.sources.some((src) => !src.ok)) {
+      return true;
+    }
+    const automationActive = (
+      autopilotSnapshot?.policy.autopilot.mode === "semi_auto"
+      || autopilotSnapshot?.policy.autopilot.mode === "enforce"
+      || deliveryLoopSnapshot?.config.mode === "live"
+    );
+    if (automationActive) {
+      return queueItems.some((q) => Boolean(q.row.pr?.activity?.checks === "failed" && !q.row.pr?.localState?.agentRunning));
+    }
+    return false;
+  }, [
+    autopilotSnapshot?.policy.autopilot.mode,
+    deliveryLoopSnapshot?.config.mode,
+    localItems,
+    queueItems,
+    readHealth.sources,
+  ]);
+
+  useEffect(() => {
+    if (!hasTimeSensitiveHealth) return undefined;
+    setClockNow(Date.now());
+    const timer = window.setInterval(() => {
+      setClockNow(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasTimeSensitiveHealth]);
+
   // Single shared derivation of FleetHealth + Stuck problems (§7.2–7.4).
   const { fleetHealth, problems } = useMemo(() => {
-    const now = Date.now();
+    const now = Math.max(clockNow, Date.now());
     const workers: FactoryFleetWorkerInput[] = [];
 
     for (const item of localItems) {
@@ -446,6 +504,7 @@ export function useFactoryGuidedWorkspace(
   }, [
     autopilotSnapshot?.runs,
     autopilotSnapshot?.policy.autopilot.mode,
+    clockNow,
     deliveryLoopSnapshot?.config.mode,
     federationPolicy,
     localHost,

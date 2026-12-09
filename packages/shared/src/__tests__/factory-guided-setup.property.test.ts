@@ -654,4 +654,73 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
     expect(receipt.intake[0]!.state).toBe("ready");
     expect(receipt.intake[1]!.state).toBe("missing");
   });
+
+  it("authority summary Landing row reflects offline remote Refinery host health even when local checkout is online", () => {
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.constantFrom("off" as const, "observe" as const, "semi_auto" as const),
+        (refOnline, autopilotMode) => {
+          const summary = deriveFactoryAuthoritySummary({
+            projectKey: "directory:/repo",
+            localHost: { hostId: "local", label: "This Mac", local: true, online: true },
+            autopilotMode,
+            federationPolicy: {
+              repositoryKey: "github.com/acme/repo",
+              hosts: [
+                {
+                  instanceId: "local",
+                  instanceLabel: "This Mac",
+                  isLocal: true,
+                  status: "connected",
+                  supportsRemotePolicy: true,
+                  canTogglePolicy: true,
+                  refineryEligible: true,
+                  hasCheckout: true,
+                },
+                {
+                  instanceId: "peer-mini",
+                  instanceLabel: "Mac Mini",
+                  isLocal: false,
+                  status: refOnline ? "connected" : "disconnected",
+                  supportsRemotePolicy: true,
+                  canTogglePolicy: true,
+                  refineryEligible: true,
+                  hasCheckout: true,
+                },
+              ],
+              assignment: {
+                repositoryKey: "github.com/acme/repo",
+                mode: "pinned",
+                hostInstanceId: "peer-mini",
+                hostLabel: "Mac Mini",
+                epoch: 2,
+                updatedAt: NOW - 60_000,
+              },
+              authority: {
+                repositoryKey: "github.com/acme/repo",
+                role: "standby",
+                authorized: false,
+                mode: "pinned",
+                activeHostInstanceId: "peer-mini",
+                activeHostLabel: "Mac Mini",
+                epoch: 2,
+                reason: "pinned_remote",
+                detail: "Pinned to Mac Mini",
+              },
+            },
+            now: NOW,
+          });
+          const landRow = summary.rows.find((r) => r.id === "land");
+          expect(landRow).toBeDefined();
+          expect(landRow!.owner?.hostId).toBe("peer-mini");
+          expect(landRow!.health).toBe(refOnline ? "ok" : "paused");
+          if (!refOnline) {
+            expect(landRow!.note).toContain("Paused");
+          }
+        },
+      ),
+      { numRuns: 20 },
+    );
+  });
 });

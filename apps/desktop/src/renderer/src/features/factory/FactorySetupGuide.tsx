@@ -1,4 +1,4 @@
-import { useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
 import {
   formatFactoryAgeCompact,
@@ -388,6 +388,7 @@ export interface FactorySetupStepPaneProps {
   plan: FactoryDryRunPlanModel;
   gates: readonly FactoryLandingGate[];
   planBusy?: boolean;
+  saving?: boolean;
   autopilotMode: FactoryAutopilotMode;
   loopLive: boolean;
   wipCap: number;
@@ -429,6 +430,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     plan,
     gates,
     planBusy,
+    saving = false,
     wipCap,
     inFlightCount,
     now,
@@ -455,6 +457,30 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   );
   const [loopLive, setLoopLive] = useState<boolean>(props.loopLive);
   const grantsTitleId = useId();
+
+  // Keep form controls synchronized when async policy/loop snapshots resolve or project changes.
+  useEffect(() => {
+    setTiming(props.prTiming);
+  }, [props.prTiming]);
+
+  const intakeSignature = intakeSources.map((s) => `${s.id}:${s.connected ? 1 : 0}:${s.enabled ? 1 : 0}`).join("|");
+  useEffect(() => {
+    const map: Record<string, boolean> = {};
+    for (const entry of intakeSignature.split("|")) {
+      if (!entry) continue;
+      const [id, , enabled] = entry.split(":");
+      if (id) map[id] = enabled === "1";
+    }
+    setEnabledMap(map);
+  }, [intakeSignature]);
+
+  useEffect(() => {
+    setSelectedMode(props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode);
+  }, [props.autopilotMode]);
+
+  useEffect(() => {
+    setLoopLive(props.loopLive);
+  }, [props.loopLive]);
 
   const handleLadderKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     const idx = LADDER_RUNGS.findIndex((r) => r.id === selectedMode);
@@ -600,15 +626,15 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
           <button
             type="button"
             className="button button--primary"
+            disabled={saving}
             onClick={() => {
               const enabledIds = intakeSources
                 .filter((s) => s.connected && (enabledMap[s.id] ?? s.enabled))
                 .map((s) => s.id);
               onSaveWorkflowAndIntake({ prTiming: timing, enabledSourceIds: enabledIds });
-              onAdvanceStep("dry-run");
             }}
           >
-            Save and preview a dry run
+            {saving ? "Saving…" : "Save and preview a dry run"}
           </button>
           <span className="factory-setup-step__hint">You can change both later in Autopilot.</span>
         </div>
@@ -743,9 +769,10 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         <button
           type="button"
           className="button button--primary"
+          disabled={saving}
           onClick={() => onSaveAuthority({ mode: selectedMode, loopLive })}
         >
-          {ctaLabel}
+          {saving ? "Saving…" : ctaLabel}
         </button>
         <span className="factory-setup-step__hint">Scope: this repo, {ownerLabel}.</span>
       </div>

@@ -71,6 +71,24 @@ export function useFactoryReadHealth() {
     });
   }, []);
 
+  const pruneProjects = useCallback((activeProjectKeys: ReadonlySet<string>) => {
+    setSourcesById((prev) => {
+      let changed = false;
+      const next: Record<string, FactoryReadSourceStatus> = {};
+      for (const [id, status] of Object.entries(prev)) {
+        if (id.startsWith("inventory:") || id.startsWith("policy:")) {
+          const projectKey = id.slice(id.indexOf(":") + 1);
+          if (!activeProjectKeys.has(projectKey)) {
+            changed = true;
+            continue;
+          }
+        }
+        next[id] = status;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
   const health = useMemo<FactoryReadHealth>(
     () => ({ sources: Object.values(sourcesById) }),
     [sourcesById],
@@ -81,6 +99,7 @@ export function useFactoryReadHealth() {
     sourcesById,
     recordSuccess,
     recordFailure,
+    pruneProjects,
   };
 }
 
@@ -322,9 +341,9 @@ export function FactoryStaleNotice(props: {
       </span>
       <button
         type="button"
-        className="factory-link-btn"
+        className={error ? "factory-link-btn tooltip-target" : "factory-link-btn"}
         disabled={retrying}
-        title={error}
+        data-tooltip={error || undefined}
         onClick={onRetry}
       >
         Retry

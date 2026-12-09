@@ -331,11 +331,11 @@ export function FactoryAttemptHistory(props: {
                 </b>
                 <span>{attempt.summary}</span>
               </span>
-              {attempt.result && onOpenResult ? (
+              {attempt.result?.itemId && onOpenResult ? (
                 <button
                   type="button"
                   className="button button--secondary factory-btn--sm factory-btn--icon"
-                  onClick={() => onOpenResult(attempt.result!.itemId)}
+                  onClick={() => onOpenResult(attempt.result!.itemId!)}
                 >
                   <ThreadIcon size={12} />
                   {attempt.result.label}

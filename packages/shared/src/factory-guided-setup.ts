@@ -302,7 +302,7 @@ export interface FactoryActionReceipt {
   message?: string;
   result?: {
     label: string;
-    itemId: string;
+    itemId?: string;
   };
   replaces?: {
     attempt: number;
@@ -318,7 +318,7 @@ export interface FactoryItemAttempt {
   at: number;
   state: "done" | "failed";
   summary: string;
-  result?: { label: string; itemId: string };
+  result?: { label: string; itemId?: string };
   diagnostics?: FactoryDiagnostics;
 }
 
@@ -722,11 +722,13 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
   const assignment = input.federationPolicy?.assignment;
   const authority = input.federationPolicy?.authority;
   const refineryDisabled = !assignment || assignment.mode === "disabled" || authority?.role === "disabled";
+  let refOwner: FactoryHostRef = actingOwner;
+  let refHealthy = false;
   if (!refineryDisabled && assignment) {
     const refHostEntry = input.federationPolicy?.hosts.find(
       (h) => h.instanceId === (assignment.hostInstanceId ?? authority?.activeHostInstanceId),
     );
-    const refOwner: FactoryHostRef = refHostEntry
+    refOwner = refHostEntry
       ? {
         hostId: refHostEntry.instanceId,
         label: refHostEntry.instanceLabel,
@@ -734,7 +736,10 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
         online: refHostEntry.isLocal || refHostEntry.status === "connected",
       }
       : actingOwner;
-    const refHealthy = refOwner.online && (authority?.authorized || authority?.role === "primary" || authority?.reason === "pinned_remote" || authority?.reason === "elected_remote");
+    refHealthy = Boolean(
+      refOwner.online
+      && (authority?.authorized || authority?.role === "primary" || authority?.reason === "pinned_remote" || authority?.reason === "elected_remote"),
+    );
     const refModeLabel = assignment.mode === "pinned"
       ? `Pinned · ${authority?.role === "standby" ? "Standby " : ""}epoch ${assignment.epoch}`
       : `Auto · epoch ${assignment.epoch}`;
@@ -765,15 +770,15 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
 
   // Landing row
   const refineryActive = !refineryDisabled;
-  const refHostLabel = assignment?.hostLabel ?? authority?.activeHostLabel ?? actingOwner.label;
+  const refHostLabel = assignment?.hostLabel ?? authority?.activeHostLabel ?? refOwner.label;
   rows.push({
     id: "land",
     label: "Landing",
     value: refineryActive ? `Refinery on ${refHostLabel}` : "Always you",
-    owner: input.localHost,
-    health: refineryActive && !actingOwner.online ? "paused" : "ok",
+    owner: refineryActive ? refOwner : input.localHost,
+    health: refineryActive ? (refHealthy ? "ok" : "paused") : "ok",
     note: refineryActive
-      ? (actingOwner.online ? "Refinery merges when checks and review pass." : "Paused while offline · you can land by hand.")
+      ? (refHealthy ? "Refinery merges when checks and review pass." : "Paused while offline · you can land by hand.")
       : "Refinery is off. Nothing merges without you.",
   });
 
@@ -1324,7 +1329,7 @@ export type FactoryActionReceiptEvent =
   | { type: "slow"; message?: string; at: number }
   | {
     type: "materialize";
-    result: { label: string; itemId: string };
+    result: { label: string; itemId?: string };
     at: number;
   }
   | {
@@ -1509,7 +1514,7 @@ export function resolveFactoryQueueSelection(
   if (explicitSelection.kind === "receipt") {
     const receipt = pinnedReceipts.find((r) => r.id === explicitSelection.receiptId);
     if (receipt) {
-      if (receipt.state === "materialized" && receipt.result && availableItemIds.has(receipt.result.itemId)) {
+      if (receipt.state === "materialized" && receipt.result?.itemId && availableItemIds.has(receipt.result.itemId)) {
         return { kind: "item", itemId: receipt.result.itemId };
       }
       return explicitSelection;

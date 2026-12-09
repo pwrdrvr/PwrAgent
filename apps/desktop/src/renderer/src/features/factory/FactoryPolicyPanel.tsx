@@ -265,16 +265,16 @@ export function FactoryLocalAutopilotPanel(props: {
   localMachineLabel?: string;
   backendOptions?: readonly SelectOption<string>[];
   onSelectProject: (projectKey: string) => void;
-  onUpdateLocalPolicy: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<void> | void;
+  onUpdateLocalPolicy: (projectKey: string, patch: FactoryLocalProjectPolicy) => Promise<unknown> | void;
   onOpenBacklog: () => void;
   workflowLibrary?: FactoryWorkflowLibrarySnapshot;
-  onSaveWorkflowLibrary?: (next: FactoryWorkflowLibrarySnapshot) => Promise<void> | void;
+  onSaveWorkflowLibrary?: (next: FactoryWorkflowLibrarySnapshot) => Promise<unknown> | void;
   projectSkills?: readonly FactoryProjectSkill[];
   configuredHarnesses?: readonly string[];
   federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
   federationPolicyBusy?: boolean;
   deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
-  onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<void> | void;
+  onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<unknown> | void;
   onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
   onReconnectPeer?: (hostId: string) => void;
 }) {
@@ -507,7 +507,9 @@ export function FactoryLocalAutopilotPanel(props: {
         library={workflowLibrary}
         skills={projectSkills}
         configuredHarnesses={configuredHarnesses}
-        onSaveLibrary={onSaveWorkflowLibrary}
+        onSaveLibrary={async (next) => {
+          await onSaveWorkflowLibrary(next);
+        }}
         onBack={() => setLibraryOpen(false)}
       />
     );
@@ -653,7 +655,9 @@ export function FactoryLocalAutopilotPanel(props: {
             skills={projectSkills}
             configuredHarnesses={configuredHarnesses}
             disabled={Boolean(busy)}
-            onSaveLibrary={onSaveWorkflowLibrary}
+            onSaveLibrary={async (next) => {
+              await onSaveWorkflowLibrary(next);
+            }}
             onOpenLibrary={() => setLibraryOpen(true)}
           />
         </div>

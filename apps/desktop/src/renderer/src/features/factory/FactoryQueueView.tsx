@@ -206,8 +206,8 @@ function QueueRailRow(props: {
         ) : null}
         {staleAt !== undefined ? (
           <span
-            className="factory-rail-row__age factory-rail-row__stale"
-            title={`As of ${formatFactoryClockTime(staleAt)}`}
+            className="factory-rail-row__age factory-rail-row__stale tooltip-target"
+            data-tooltip={`As of ${formatFactoryClockTime(staleAt)}`}
             data-testid="factory-row-stale-time"
           >
             <ClockIcon size={11} />

@@ -245,7 +245,10 @@ export interface FactoryBacklogViewProps {
   federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
   attemptsByItem?: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
   readHealthBySource?: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
-  onGoLiveConfirmed?: (dispatchedRows: readonly FactoryDryRunPlanRow[]) => void;
+  onGoLive?: (params: {
+    dispatchedRows: readonly FactoryDryRunPlanRow[];
+    linearTeamKey?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 function formatPipelineStage(issue: FactoryDeliveryLoopIssueInput): string {
@@ -391,7 +394,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     federationPolicySummary,
     attemptsByItem,
     readHealthBySource,
-    onGoLiveConfirmed,
+    onGoLive,
   } = props;
 
   const [filter, setFilter] = useState<BacklogSourceFilter>("all");
@@ -400,6 +403,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [selectedHostByTodoId, setSelectedHostByTodoId] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
+  const [goLiveSubmitting, setGoLiveSubmitting] = useState(false);
   const [staleBusy, setStaleBusy] = useState(false);
   const [staleError, setStaleError] = useState<string>();
   const { keepActiveIds, markKeepActive } = useStaleTodoKeepActiveIds();
@@ -1399,20 +1403,66 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           plan={dryRunPlan}
           gates={loopLandingGates}
           ownerLabel={localHostRef.label}
-          busy={deliveryLoopBusy}
-          onClose={() => setGoLiveDialogOpen(false)}
+          busy={Boolean(deliveryLoopBusy || goLiveSubmitting)}
+          onClose={() => {
+            if (!goLiveSubmitting) setGoLiveDialogOpen(false);
+          }}
           onConfirm={(dispatchedRows) => {
-            setGoLiveDialogOpen(false);
-            if (!loopEnrolled && onDeliveryLoopCommand && deliveryLoopSnapshot) {
-              void onDeliveryLoopCommand({
-                action: "enroll",
-                projectKey: deliveryLoopSnapshot.projectKey,
-                ...(activeTeamKey ? { linearTeamKey: activeTeamKey } : {}),
-              }).then(() => handleSetMode("live"));
-            } else {
-              handleSetMode("live");
-            }
-            onGoLiveConfirmed?.(dispatchedRows);
+            if (goLiveSubmitting) return;
+            setGoLiveSubmitting(true);
+            setActionError("");
+            void (async () => {
+              try {
+                if (onGoLive) {
+                  const res = await onGoLive({ dispatchedRows, linearTeamKey: activeTeamKey });
+                  setGoLiveDialogOpen(false);
+                  if (!res.ok) {
+                    setActionError(res.error || "Could not switch delivery loop to Live.");
+                  }
+                  return;
+                }
+                if (!onDeliveryLoopCommand || !deliveryLoopSnapshot) {
+                  setGoLiveDialogOpen(false);
+                  return;
+                }
+                if (!loopEnrolled) {
+                  const enrollOutcome = await onDeliveryLoopCommand({
+                    action: "enroll",
+                    projectKey: deliveryLoopSnapshot.projectKey,
+                    ...(activeTeamKey ? { linearTeamKey: activeTeamKey } : {}),
+                  });
+                  const enrollFailed = enrollOutcome === false
+                    || (typeof enrollOutcome === "object" && enrollOutcome !== null && "ok" in enrollOutcome && !enrollOutcome.ok);
+                  if (enrollFailed) {
+                    const errText = typeof enrollOutcome === "object" && enrollOutcome !== null && "error" in enrollOutcome && typeof enrollOutcome.error === "string"
+                      ? enrollOutcome.error
+                      : "Could not enroll the delivery loop.";
+                    setActionError(errText);
+                    setGoLiveDialogOpen(false);
+                    return;
+                  }
+                }
+                const liveOutcome = await onDeliveryLoopCommand({
+                  action: "set_mode",
+                  projectKey: deliveryLoopSnapshot.projectKey,
+                  mode: "live",
+                });
+                const liveFailed = liveOutcome === false
+                  || (typeof liveOutcome === "object" && liveOutcome !== null && "ok" in liveOutcome && !liveOutcome.ok);
+                if (liveFailed) {
+                  const errText = typeof liveOutcome === "object" && liveOutcome !== null && "error" in liveOutcome && typeof liveOutcome.error === "string"
+                    ? liveOutcome.error
+                    : "Could not switch delivery loop to Live.";
+                  setActionError(errText);
+                }
+                setGoLiveDialogOpen(false);
+              } catch (cause) {
+                setActionError(cause instanceof Error ? cause.message : "Could not switch delivery loop to Live.");
+                setGoLiveDialogOpen(false);
+              } finally {
+                setGoLiveSubmitting(false);
+              }
+            })();
           }}
         />
       ) : null}
