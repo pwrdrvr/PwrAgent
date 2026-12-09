@@ -48,6 +48,7 @@ function mountIndex(projectRows: Row[], { gap = 8, height = 145, scrollTop = 0 }
   };
   let target = createRef<HTMLDivElement>();
   let regionVersion = 0;
+  let selectedKey: string | undefined;
   let projects = entriesOf(projectRows);
   const onJump = vi.fn();
   const onWidthChange = vi.fn();
@@ -209,7 +210,12 @@ function mountIndex(projectRows: Row[], { gap = 8, height = 145, scrollTop = 0 }
     const nav = view.container.querySelector("nav")!;
     expect(Array.from(nav.querySelectorAll<HTMLElement>(".is-current, .is-in-view"), (item) =>
       item.dataset["projectKey"]).sort()).toEqual([...expected].sort());
-    expect(nav.querySelector("[aria-current=location]")?.getAttribute("data-project-key")).toBe(expected[0]);
+    // The accent marks one project: the selected one while it is on screen,
+    // else the one at the top of the list.
+    const located = expected.find((key) => key === selectedKey) ?? expected[0];
+    expect(nav.querySelector("[aria-current=location]")?.getAttribute("data-project-key")).toBe(located);
+    expect(Array.from(nav.querySelectorAll<HTMLElement>(".is-current"), (item) =>
+      item.dataset["projectKey"])).toEqual(located === undefined ? [] : [located]);
     return expected;
   };
 
@@ -246,10 +252,16 @@ function mountIndex(projectRows: Row[], { gap = 8, height = 145, scrollTop = 0 }
       if (replaceList) listVersion += 1;
       view.rerender(tree());
     },
-    replaceProjects(next: Row[], selectedKey?: string) {
-      projects = entriesOf(next, selectedKey);
+    replaceProjects(next: Row[], selected?: string) {
+      selectedKey = selected;
+      projects = entriesOf(next, selected);
       rows = next;
       layOut();
+      view.rerender(tree());
+    },
+    select(next: string | undefined) {
+      selectedKey = next;
+      projects = entriesOf(rows, next);
       view.rerender(tree());
     },
     tabStops: () => Array.from(
@@ -480,6 +492,42 @@ describe("Project Index scroll work", () => {
       expect(fixture.matchOracle()).toEqual(["project-1", "project-2"]);
       expect(fixture.work).toMatchObject({ queries: 0, mutationPublications: 0, resizePublications: 1, frames: 0 });
       expect(children).not.toHaveBeenCalled();
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  // Reported: jump to dormer, scroll until riser shows below dormer's tail,
+  // open a riser thread. Dormer kept the accent rail as "the project at the
+  // top" while riser wore the selection tint, which read as two selections.
+  it("moves the accent rail to the selected project while it is on screen", () => {
+    const rows: Row[] = [
+      { key: "pwrsnap", height: 100 },
+      { key: "dormer", height: 300 },
+      { key: "riser", height: 400 },
+      { key: "agent-swarm", height: 100 },
+    ];
+    const fixture = mountIndex(rows, { gap: 0, height: 200 });
+    const current = () => Array.from(
+      document.querySelectorAll<HTMLElement>("nav .is-current"),
+      (item) => item.dataset["projectKey"],
+    );
+    try {
+      fixture.scroll(300);
+      fixture.paint();
+      expect(fixture.matchOracle()).toEqual(["dormer", "riser"]);
+      expect(current()).toEqual(["dormer"]);
+
+      fixture.select("riser");
+      fixture.paint();
+      expect(fixture.matchOracle()).toEqual(["dormer", "riser"]);
+      expect(current()).toEqual(["riser"]);
+
+      // Off screen, the selection no longer says where the list is.
+      fixture.scroll(0);
+      fixture.paint();
+      expect(fixture.matchOracle()).toEqual(["pwrsnap", "dormer"]);
+      expect(current()).toEqual(["pwrsnap"]);
     } finally {
       fixture.dispose();
     }

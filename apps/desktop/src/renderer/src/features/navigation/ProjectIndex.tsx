@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -25,6 +26,7 @@ import {
   clampProjectIndexWidth,
   NO_PROJECT_SPY,
   PROJECT_INDEX_KEYBOARD_STEP,
+  projectIndexLocation,
   projectTypeaheadIndex,
   sameProjectSpy,
   spyProjects,
@@ -327,7 +329,11 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
   const [measuredSpy, setMeasuredSpy] = useState<ProjectSpy>(NO_PROJECT_SPY);
   const lastSpy = useRef(NO_PROJECT_SPY);
   const spy = spyEnabled ? measuredSpy : NO_PROJECT_SPY;
-  const currentProjectKey = spy.current;
+  const selectedKeys = useMemo(
+    () => new Set(props.projects.filter((project) => project.containsSelection).map((project) => project.key)),
+    [props.projects],
+  );
+  const currentProjectKey = projectIndexLocation(spy, selectedKeys);
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   // A name moved by ⌘⇧↑/↓, until its new place renders. React reorders by
   // moving <li>s, and Chromium drops focus from a node it moves, so ⌘⇧↓

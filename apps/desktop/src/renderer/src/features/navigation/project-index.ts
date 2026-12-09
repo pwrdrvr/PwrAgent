@@ -93,6 +93,24 @@ export function spyProjects(
   return { current: inView[0] ?? null, inView };
 }
 
+/**
+ * The one project the index marks with the accent rail: where the operator
+ * is. That is the selected thread's project while its section is on screen,
+ * and otherwise the project at the top of the list (`spy.current`).
+ *
+ * The accent once always went to the top project. Scrolled so the selected
+ * project sat below another project's tail, the index then lit the top
+ * project's rail and the selected project's tint, both in the accent, which
+ * read as two selections. The on-screen run still starts at the top
+ * project, so the grey rail keeps showing where the list is.
+ */
+export function projectIndexLocation(
+  spy: ProjectSpy,
+  selectedKeys: ReadonlySet<string>,
+): string | null {
+  return spy.inView.find((key) => selectedKeys.has(key)) ?? spy.current;
+}
+
 export function sameProjectSpy(a: ProjectSpy, b: ProjectSpy): boolean {
   return (
     a.current === b.current
