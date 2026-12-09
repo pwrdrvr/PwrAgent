@@ -160,6 +160,7 @@ import { readyDecisionProviders } from "@pwragent/shared/decision-models";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { createPwrAgentAppManagementHandler } from "./agent-tools/pwragent-app-management-service";
 import type {
+  CreateInstanceThreadToolArgs,
   CreateInstanceThreadResult,
   PwrAgentFederationContext,
 } from "@pwragent/shared/contracts/federation-tools";
@@ -1778,6 +1779,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     targetStore: getDesktopOverlayStore(),
     resolveCallerExecutionMode: async (context: PwrAgentFederationContext) =>
       await getDesktopBackendRegistry().resolveAgentCallerExecutionMode(context),
+    resolveMessageOrigin: (context: PwrAgentFederationContext) =>
+      getDesktopBackendRegistry().buildAgentMessageOrigin(context),
+    placementDenial: (context: PwrAgentFederationContext, args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) =>
+      getDesktopBackendRegistry().agentFederationPlacementDenial(context, args, origin),
     resolveSourceTurnAttachments: (context: PwrAgentFederationContext) => {
       const turnId = context.turnId?.trim();
       return turnId
@@ -1863,13 +1868,15 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   //   never reach the thread they described. The intake's staged
   //   attachments are handed in directly instead.
   // - `resolveCallerExecutionMode`: the helper turn has no thread whose
-  //   access it could pass on. The intake agent may name Default Access;
-  //   without a mode the thread takes the project's own.
+  //   access it could pass on. The intake agent may name Default Access.
+  //   If it leaves the choice to the operator's launch defaults, use those.
   getDesktopBackendRegistry().setStarMapIntakeFederationHandlerFactory(
     (attachments) =>
       createFederationAgentToolsHandler({
         ...federationAgentToolOptions,
         resolveMessageOrigin: () => ({ kind: "pwragent" }),
+        placementDenial: undefined,
+        operatorProjectDefaults: true,
         resolveSourceTurnAttachments: () => attachments,
         resolveCallerExecutionMode: () => "default",
       }),

@@ -1354,7 +1354,7 @@ it("resolves Director proposals with a point lookup on the exact instance", asyn
   await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).rejects.toThrow("unavailable");
 });
 
-async function dispatchDirectorCard(pages: number, targetPage: number, wrongInstance = false) {
+async function dispatchDirectorCard(pages: number, targetPage: number, wrongInstance = false, unexpectedlyLocal = false) {
   const registry = {
     readThreadHandoffSettings: vi.fn(async () => FULL_ACCESS_SOL),
     buildThreadTodoMessageOrigin: buildThreadTodoMessageOrigin(),
@@ -1369,7 +1369,7 @@ async function dispatchDirectorCard(pages: number, targetPage: number, wrongInst
       const keyed = projectKey !== undefined;
       return {
         ok: true, data: {
-          instanceId: wrongInstance ? "wrong" : "win", instanceLabel: "Studio", isLocal: false,
+          instanceId: wrongInstance ? "wrong" : "win", instanceLabel: "Studio", isLocal: unexpectedlyLocal,
           complete: keyed || page === pages, ...(!keyed && page < pages ? { nextCursor: String(page + 1) } : {}),
           projects: keyed ? (projectKey === project.key && targetPage <= pages ? [directory] : []) : [
             { key: `other-${page}`, label: "Repo", path: "/other", kind: "directory" as const, hasLaunchpad: true },
@@ -1397,7 +1397,7 @@ async function dispatchDirectorCard(pages: number, targetPage: number, wrongInst
       directorDestination: { instanceId: "win", instanceLabel: "Studio", isLocal: false },
     },
   });
-  if (targetPage > pages || wrongInstance) {
+  if (targetPage > pages || wrongInstance || unexpectedlyLocal) {
     await expect(running).rejects.toThrow("The named project is unavailable on that machine.");
     expect(origin).not.toHaveBeenCalled();
   } else {
@@ -1426,6 +1426,10 @@ it("dispatches a Director card with one peer lookup and no local inventory reads
 
 it("refuses a Director project returned by the wrong instance", async () => {
   expect(await dispatchDirectorCard(2, 1, true)).toEqual({ peerPages: 1, localListings: 0 });
+});
+
+it("does not dispatch a peer proposal to the local owner even if it reports the same ID and project", async () => {
+  expect(await dispatchDirectorCard(2, 1, false, true)).toEqual({ peerPages: 1, localListings: 0 });
 });
 
 it("uses one lookup regardless of where the requested Director project sits in the peer inventory", async () => {

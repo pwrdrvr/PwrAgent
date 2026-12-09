@@ -792,7 +792,9 @@ export function installThreadTodoRuntime(params: {
           project, destination, input: rawInput, action: { ...proposal, backend: action.backend ?? backend },
         });
       }
-      if (rawInput.instanceId) throw new ThreadTodoError("invalid_arguments", "instanceId is only available for Director access proposals.");
+      if (rawInput.instanceId) {
+        throw new ThreadTodoError("invalid_arguments", "Only Director can propose a machine-pinned start card. Report the blocked launch in the requesting thread so the operator can select the named machine and project.");
+      }
       let input = await settleAddInput(context, rawInput);
       if (input.action?.type === "merge_pull_request" && mergeOfferGate) {
         // A gate that cannot read the PR does not block the card.
@@ -992,6 +994,10 @@ export function createThreadTodoRunners(params: {
     startThread: async ({
       sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, plan,
     }) => {
+      if (action.directorDestination && (!action.directorDestination.isLocal
+        || !isLocalInstance?.(action.directorDestination.instanceId))) {
+        throw new ThreadTodoError("not_found", "The Director proposal's machine is unavailable here.");
+      }
       const source = action.directorDestination
         ? { executionMode: "default" as const }
         : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
@@ -1201,7 +1207,13 @@ export function createThreadTodoRunners(params: {
             let peerProjectBackend: AppServerBackendKind | undefined;
             let peerBackends: ListInstanceProjectsResult["backends"];
             if (action.directorDestination) {
+              if (action.directorDestination.isLocal || action.directorDestination.instanceId !== instanceId) {
+                throw new ThreadTodoError("invalid_arguments", "Start this Director proposal on its named project and machine.");
+              }
               const exact = await resolveDirectorTodoProject(federation, context, instanceId, project.key);
+              if (exact.destination.isLocal) {
+                throw new ThreadTodoError("not_found", "The named project is unavailable on that machine.");
+              }
               counterpartKey = exact.project.key;
               peerProjectBackend = exact.backend;
               peerBackends = exact.backends;

@@ -634,6 +634,8 @@ import {
   type PwrAgentThreadOrchestrationHandler,
 } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools";
+import type { CreateInstanceThreadToolArgs, PwrAgentFederationContext } from "@pwragent/shared/contracts/federation-tools";
+import { sameCausalMessagingSource } from "@pwragent/shared/messaging-causal-context";
 import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-agent-tools";
 import {
   type PwrAgentThreadTodoHandler,
@@ -3402,6 +3404,25 @@ export class DesktopBackendRegistry {
     handler: PwrAgentFederationHandler | null | undefined,
   ): void {
     this.federationHandler = handler ?? undefined;
+  }
+
+  async agentFederationPlacementDenial(
+    context: PwrAgentFederationContext,
+    args: CreateInstanceThreadToolArgs,
+    messageOrigin: AppServerThreadMessageOrigin,
+  ): Promise<string | null> {
+    if (!this.isLiveDynamicToolCall(context.backend, context)) return "The requesting turn is no longer active.";
+    const tool = "create_instance_thread";
+    const denied = await this.dynamicToolPermissionDenied(context.backend, "federation_placement", { ...context, tool, arguments: args });
+    if (denied) return agentToolPermissionDeniedMessage(tool, denied);
+    const current = await this.readCausalMessagingContext(context);
+    const source = messageOrigin.causalMessagingSource;
+    if (current.causalMessagingAmbiguous || messageOrigin.causalMessagingAmbiguous
+      || (source ? !sameCausalMessagingSource(source, current.causalMessagingSource)
+        || source.requestId !== current.causalMessagingSource?.requestId : current.causalMessagingSource !== undefined)) {
+      return "The original messaging request changed during placement. Start again from the requesting conversation.";
+    }
+    return this.isLiveDynamicToolCall(context.backend, context) ? null : "The requesting turn is no longer active.";
   }
 
   /**
@@ -14579,6 +14600,7 @@ export class DesktopBackendRegistry {
   private async registerCodexAgentToolsMcp(params: {
     threadId?: string;
     tokenMiserEnabled: boolean;
+    federationPlacementOnly?: true;
   }): Promise<AgentToolMcpRegistration> {
     if (!this.agentToolMcpServer) {
       throw new Error("PwrAgent tools via MCP are unavailable on this instance.");
@@ -15267,7 +15289,17 @@ export class DesktopBackendRegistry {
               tokenMiserEnabled: tokenMiserEnabledForThread,
               turnId: syntheticStartedTurnId,
               codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
+              messagingTurn: resolveTurnInputSource(params) === "messaging",
             });
+          // Stock Codex keeps an older thread's native declarations. Give an
+          // existing messaging Agent just the placement tools via owner MCP.
+          const placementRegistration = dynamicTools === undefined && !overlay?.codexAgentToolsMcp
+            && overlay?.agent && !overlay.codexCapabilityToolNames?.includes(PWRAGENT_TOOL_SEARCH)
+            && this.federationHandler && this.agentToolMcpServer
+            && isAgentToolAdvertisedLocally("create_instance_thread")
+            && resolveTurnInputSource(params) === "messaging"
+            ? await this.registerCodexAgentToolsMcp({ threadId: params.threadId, tokenMiserEnabled: false, federationPlacementOnly: true })
+            : undefined;
           const pwrdrvrTokenMiser =
             await this.buildSupportedPwrdrvrTokenMiserActivation({
               client,
@@ -15276,9 +15308,13 @@ export class DesktopBackendRegistry {
           const supportedCodexThreadConfig = mergeCodexThreadConfigs(
             codexThreadConfig,
             tokenMiserConfig,
+            placementRegistration ? buildCodexAgentToolsMcpConfig(placementRegistration) : undefined,
           );
           const agentMemoryContext = await this.readAgentMemoryContext(params);
-          const orientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools);
+          const generalOrientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools);
+          const orientation = placementRegistration
+            ? [generalOrientation, "For work on another machine, call the PwrAgent MCP tools list_federation_instances, list_instance_projects and create_instance_thread. Report refusals in this thread."].filter(Boolean).join(" ")
+            : generalOrientation;
           const start = () => listingDiagnostics.trace("workflow", { query: "provider-turn-start" }, () => client.startTurn({
             threadId: params.threadId,
             ...(builderRun ? { onFactoryBuilderConfigReplaced: () => {
@@ -15315,7 +15351,7 @@ export class DesktopBackendRegistry {
             defaultModeRequestUserInput:
               this.resolveCodexDefaultModeRequestUserInputFn(),
             ...(dynamicTools !== undefined ? { dynamicTools } : {}),
-            ...(overlay?.codexAgentToolsMcp ? { requireThreadResume: true } : {}),
+            ...(overlay?.codexAgentToolsMcp || placementRegistration ? { requireThreadResume: true } : {}),
             ...(pwrdrvrTokenMiser !== undefined
               ? { pwrdrvrTokenMiser }
               : {}),
@@ -21015,13 +21051,14 @@ export class DesktopBackendRegistry {
     tokenMiserEnabled: boolean;
     turnId?: string;
     codexAgentToolsMcp?: true;
+    messagingTurn?: boolean;
   }): Promise<CodexDynamicToolSpec[] | undefined> {
     if (params.codexAgentToolsMcp) return undefined;
     if (!(await this.supportsTokenMiserDynamicToolsResume(params.client))) {
       return undefined;
     }
     return this.buildCodexParentDynamicTools(params.tokenMiserEnabled, {
-      eagerTools: await this.resolveEagerPwrAgentTools(params.threadId),
+      eagerTools: params.messagingTurn ? MESSAGING_EAGER_TOOLS : await this.resolveEagerPwrAgentTools(params.threadId),
       caller: { backend: "codex", threadId: params.threadId },
       jobMonitorCreationEnabled: await this.isJobMonitorCreationEnabled({ backend: "codex", threadId: params.threadId, turnId: params.turnId }),
     });
@@ -25156,7 +25193,7 @@ export class DesktopBackendRegistry {
         }
         const isHostContextTool = isTurnInputSourceTool || (hostToolCall.namespace === PWRAGENT_TOOL_NAMESPACE
           && hostToolCall.tool === "read_tool_guide");
-        const category = isHostContextTool ? undefined : messagingDynamicToolCategoryForCatalog(route.id);
+        const category = isHostContextTool ? undefined : messagingDynamicToolCategoryForCatalog(route.id, hostToolCall.tool);
         const denied = category && await this.dynamicToolPermissionDenied(backend, category, hostToolCall);
         if (denied) {
           return toDynamicToolResponse({
@@ -25591,7 +25628,11 @@ export class DesktopBackendRegistry {
       if (denial) return denial;
     }
     const service = this.messagingAgentToolService;
-    const causalContext = await this.readCausalMessagingContext({ backend, ...call });
+    const caller = { backend, ...call };
+    const causalContext = await this.readCausalMessagingContext(caller);
+    if (category === "federation_placement" && (causalContext.causalMessagingAmbiguous
+      || (!causalContext.causalMessagingSource && (this.currentTurnInputSource(caller) === "messaging"
+        || (await this.readTurnCausalMessagingOrigin(caller))?.kind === "messaging")))) return "the original messaging actor";
     if (!service) return isCausalMessagingContext(causalContext) ? "message.reply" : null;
     const args =
       call.arguments && typeof call.arguments === "object"
@@ -25638,7 +25679,7 @@ export class DesktopBackendRegistry {
         ? null
         : "an active managed code review turn";
     }
-    const category = messagingDynamicToolCategoryForCatalog(params.catalogId);
+    const category = messagingDynamicToolCategoryForCatalog(params.catalogId, params.tool);
     if (!category) {
       return null;
     }
@@ -25801,7 +25842,7 @@ export class DesktopBackendRegistry {
     return { parentTurnId: turnId, ...(rootTurnId ? { rootTurnId } : {}) };
   }
 
-  private async buildAgentMessageOrigin(params: {
+  async buildAgentMessageOrigin(params: {
     backend: AppServerBackendKind;
     threadId: string;
     turnId?: string;

@@ -408,8 +408,21 @@ export class MessagingAccessControl {
       }
     }
     if (!this.retainedRequestCanCrossInstance(context, source)) return { owns: true, allowed: false, permission: "federation.remote_control" };
-    if (!await this.retainedSourceIsAuthorized(source, false)) return { owns: true, allowed: false, permission: "message.reply" };
-    return this.checkDynamicToolPermission(check, source);
+    if (!await this.retainedSourceIsAuthorized(source, check.category === "federation_placement")) {
+      return { owns: true, allowed: false, permission: "message.reply" };
+    }
+    const decision = this.checkDynamicToolPermission(check, source);
+    if (decision.allowed && check.category === "federation_placement"
+      && check.tool === "create_instance_thread" && check.arguments?.executionMode === "full-access") {
+      const controls = await this.resolveFullAccessControls();
+      if (!controls.allowEscalation) return { owns: true, allowed: false, permission: "Full Access launches enabled in messaging Settings" };
+      if ((await this.resolveFullAccessWarning(controls, source.event)).shouldWarn) {
+        return { owns: true, allowed: false, permission: "Full Access confirmation through the thread picker or desktop" };
+      }
+      // The policy lookup can await a contact dismissal. Recheck current grants.
+      return this.checkDynamicToolPermission(check, source);
+    }
+    return decision;
   }
 
   isAuthorized(platformUserId: string): boolean {
@@ -702,9 +715,11 @@ export class MessagingAccessControl {
     // permission on top of the tool's own — and it applies even to otherwise
     // ungated tools, because "benign here" is not benign on someone else's
     // machine.
-    if (toolArgsTargetRemoteInstance(params.arguments)) {
+    if (params.category === "federation_placement" || toolArgsTargetRemoteInstance(params.arguments)) {
       required.push("federation.remote_control");
     }
+    if (params.category === "federation_placement" && params.tool === "create_instance_thread"
+      && params.arguments?.executionMode === "full-access") required.push("thread.execution.full_access");
     if (params.tool === "manage_pwragent") required.push("tools.instance_lifecycle");
     if (required.length === 0) {
       // Benign tool (e.g. get_current_messaging_surface, or a no-op mutation).

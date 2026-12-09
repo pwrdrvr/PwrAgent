@@ -755,6 +755,10 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     if (sourceOwner && sourceOwner !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
       try {
         const result = await getDesktopFederationRuntime().requestMessagingDestination(sourceOwner, { kind: "authorize", context, check });
+        if (check.category === "federation_placement" && "allowed" in result
+          && result.allowed && result.federationPlacementAuthorized !== true) {
+          return { allowed: false, permission: "placement authorization from the original messaging owner" };
+        }
         return "allowed" in result ? result : { allowed: false, permission: "federation.remote_control" };
       } catch {
         return { allowed: false, permission: "federation.remote_control" };
@@ -762,7 +766,9 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
     for (const controller of this.controllersForTurn(context)) {
       const result = await controller.authorizeRetainedTool(context, check);
-      if (result.owns) return result;
+      if (result.owns) return check.category === "federation_placement" && result.allowed
+        ? { ...result, federationPlacementAuthorized: true }
+        : result;
     }
     // Messaging attribution survives controller shutdown/restart. Missing
     // owners and unsupported providers never become desktop authority.

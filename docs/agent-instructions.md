@@ -210,9 +210,12 @@ Codex registers the discovery catalog at thread creation and replaces it on
 resume when the runtime advertises `dynamicToolsResumeField`. Older runtimes
 keep their creation-time catalog, including any declarations it loaded
 eagerly. Messaging-bound Codex threads with tool refresh intentionally load
-`handoff_task` eagerly as part of their messaging working set. The Voice
-manager has its own eager working set. Threads whose catalog is unknown
-receive no orientation unless the PwrAgent MCP registration is confirmed.
+`handoff_task` and the three Federation placement tools eagerly as part of
+their messaging working set. When a saved messaging Agent has no recorded
+native search tool and Codex cannot refresh its declarations, a messaging
+turn uses a thread-bound owner MCP registration for the placement tools. The
+registration does not require a selected MCP connection or change the
+thread's saved transport. The Voice manager has its own eager working set.
 
 The ACP fallback skips provider slash commands. A successful prompt records
 the guidance and persona receipts in the existing terminal write. Live

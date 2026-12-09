@@ -90,6 +90,33 @@ describe("observable messaging access protocol", () => {
     }), { numRuns: 25 });
   });
 
+  it("requires current create, remote scope and Full Access grants independently", async () => {
+    const f = await fixture();
+    try {
+      const context = { backend: "codex" as const, threadId: "fixture-thread", turnId: "fixture-turn",
+        causalMessagingSource: f.source.ref };
+      f.controllerOptions.adapter.retainedSourceConnectionId = () => "fixture-connection";
+      f.controllerOptions.adapter.authorizeRetainedSource = async () => true;
+      const required = ["thread.new", "federation.remote_control", "thread.execution.full_access"] as const;
+      for (const warningPolicy of ["never", "always"] as const) {
+        for (const allowEscalation of [true, false]) {
+          f.controllerOptions.fullAccessControls = { allowThreadResume: true, allowEscalation, warningPolicy };
+          for (let mask = 0; mask < 2 ** required.length; mask++) {
+            f.policy.named = new Set(["message.reply", "tools.thread_inspection", ...required.filter((_, i) => mask & (1 << i))]);
+            const check = { ...context, category: "federation_placement" as const };
+            const discovery = await f.controller.authorizeRetainedTool(context, { ...check, tool: "list_federation_instances" });
+            const create = await f.controller.authorizeRetainedTool(context, { ...check, tool: "create_instance_thread",
+              arguments: { instanceId: "peer", executionMode: "full-access" } });
+            expect({ mask, warningPolicy, allowEscalation, discovery: discovery.allowed, create: create.allowed }).toEqual({
+              mask, warningPolicy, allowEscalation, discovery: Boolean(mask & 2),
+              create: mask === 7 && allowEscalation && warningPolicy === "never",
+            });
+          }
+        }
+      }
+    } finally { await f.close(); }
+  });
+
   it("verifies retained connection and current binding after provider authorization yields", async () => {
     await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom("valid", "revoked", "rebound", "provider-denied", "unknown", "connection"), async (scheduler, outcome) => {
       const f = await fixture();

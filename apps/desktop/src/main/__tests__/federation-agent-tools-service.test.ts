@@ -41,6 +41,7 @@ import { createFederationAgentToolsHandler } from "../federation/federation-agen
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
+import { LaunchpadCreationOperations } from "../app-server/launchpad-creation-operations";
 
 const localHostInfo: FederationHostInfo = {
   platform: "darwin",
@@ -102,6 +103,42 @@ function buildSnapshot(
     ...overrides,
   } as NavigationSnapshot;
 }
+
+it("admission checks the actual project mode and deduplicates accepted creation on the owner", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const operations = new LaunchpadCreationOperations();
+  const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "child",
+    workMode: "worktree" as const, executionMode: "full-access" as const }));
+  const materializeDirectoryLaunchpad = vi.fn((request: MaterializeDirectoryLaunchpadRequest) => request.operationId
+    ? operations.run(request, undefined, launch) : launch());
+  const checkPlacement = vi.fn(async () => null);
+  let mode: "auto" | "full-access" = "auto";
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => mode,
+    placementDenial: checkPlacement,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
+        backend: "codex", executionMode: "full-access", workMode: "worktree",
+      } }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const request = { operation: "create_instance_thread" as const, context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, backend: "codex" as const, model: "gpt-6.2-sol",
+      reasoningEffort: "high", input: "Set up the lab" } };
+  const refused = await handler(request);
+  expect(refused).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+  mode = "full-access";
+  const results = await Promise.all([handler(request), handler(request)]);
+  expect(results).toEqual([expect.objectContaining({ ok: true }), expect.objectContaining({ ok: true })]);
+  expect(checkPlacement).toHaveBeenCalledWith(context, expect.objectContaining({
+    instanceId: "pwr_local", executionMode: "full-access", model: "gpt-6.2-sol", reasoningEffort: "high",
+  }), { kind: "agent", sourceThread: { backend: "codex", threadId: context.threadId } });
+  expect(launch).toHaveBeenCalledOnce();
+});
 
 function buildRuntime(overrides: Partial<DesktopFederationRuntime>): () =>
   DesktopFederationRuntime {
@@ -984,6 +1021,7 @@ describe("federation agent tools service", () => {
 
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(
       {
+        operationId: expect.stringMatching(/^create-instance-thread:/),
         directoryKey: "dir:/Users/op/pwragent",
         launchpad: expect.objectContaining({
           backend: "codex",
@@ -1403,6 +1441,7 @@ describe("federation agent tools service", () => {
         projectKey: "dir:/repo",
         backend: "codex",
         model: "gpt-6-astra",
+        executionMode: "default",
         tokenMiserEnabled: false,
       },
     });
@@ -2628,16 +2667,14 @@ describe("create_instance_thread access ceiling", () => {
     },
   );
 
-  it("keeps the project's own mode when the request names none", async () => {
-    const { create, materializeDirectoryLaunchpad, resolver } = buildCase(() => "default");
-
-    const response = await create();
-
-    expect(response).toMatchObject({ ok: true });
-    expect(resolver).not.toHaveBeenCalled();
-    expect(materializeDirectoryLaunchpad.mock.calls[0][0].launchpad).toMatchObject({
-      executionMode: "full-access",
-    });
+  it("inherits the project's mode only when the caller has that access", async () => {
+    for (const caller of THREAD_EXECUTION_MODES_BY_ACCESS) {
+      const { create, materializeDirectoryLaunchpad } = buildCase(() => caller);
+      const canInherit = caller === "full-access";
+      expect(await create()).toMatchObject(canInherit ? { ok: true, data: { executionMode: "full-access" } }
+        : { ok: false, error: { code: "forbidden" } });
+      expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(canInherit ? 1 : 0);
+    }
   });
 
   // Model: an agent's request is refused exactly when it ranks above the

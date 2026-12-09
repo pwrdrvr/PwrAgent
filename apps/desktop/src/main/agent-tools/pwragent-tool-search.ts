@@ -1,4 +1,5 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/federation-tools";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { agentToolFailure, agentToolSuccess, type AgentToolDefinition } from "./agent-tool-definition";
 import { AgentToolRouter, type AgentMcpTool } from "./agent-tool-router";
@@ -349,6 +350,7 @@ export const MESSAGING_EAGER_TOOLS: ReadonlySet<string> = new Set([
   "attach_thread_here",
   // Messaging-bound Codex threads intentionally receive the handoff declaration eagerly.
   "handoff_task",
+  ...FEDERATION_THREAD_PLACEMENT_TOOLS,
   "read_thread",
   "get_thread_status",
   "check_thread_pull_request_status",

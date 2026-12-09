@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
@@ -141,10 +141,8 @@ type FederationAgentThreadStore = RemoteThreadTargetStore & {
  *
  * Everything remote rides the existing capability-gated federation RPCs
  * (`thread_navigation`, `environment_actions`, `federated_search`), so
- * agent-originated control is authorized exactly like operator-originated
- * control: enrollment is the trust boundary, per the PR #1202 capability
- * model. No agent-specific capability or allowlist exists by design. See the
- * agent tool catalog in docs/federation.md.
+ * the receiving owner enforces its peer grants. Agent placement also checks
+ * caller access and, for messaging requests, the original actor's authority.
  */
 export function createFederationAgentToolsHandler(
   options: {
@@ -179,7 +177,12 @@ export function createFederationAgentToolsHandler(
      */
     resolveMessageOrigin?: (
       context: PwrAgentFederationContext,
-    ) => AppServerThreadMessageOrigin;
+    ) => AppServerThreadMessageOrigin | Promise<AppServerThreadMessageOrigin>;
+    placementDenial?: (
+      context: PwrAgentFederationContext,
+      args: CreateInstanceThreadToolArgs,
+      origin: AppServerThreadMessageOrigin,
+    ) => Promise<string | null>;
     /**
      * The calling thread's own access mode: the most `create_instance_thread`
      * may ask for. Checked here, on the instance running the tool, because
@@ -194,6 +197,8 @@ export function createFederationAgentToolsHandler(
      * card that shows the mode is the approval, so no caller ceiling applies.
      */
     operatorApproved?: boolean;
+    /** The operator opened Star Map intake with the project's launch defaults. */
+    operatorProjectDefaults?: true;
   } = {},
 ): PwrAgentFederationHandler {
   const runtime = options.runtime ?? getDesktopFederationRuntime;
@@ -246,17 +251,17 @@ export function createFederationAgentToolsHandler(
         return await listAttentionThreads(runtime(), request.args, collectHostInfo);
       }
       if (request.operation === "create_instance_thread") {
-        if (request.args.executionMode !== undefined && !options.operatorApproved) {
-          const accessRefusal = checkAgentAccessRequest(
-            await options.resolveCallerExecutionMode?.(request.context) ?? "default",
-            { executionMode: request.args.executionMode },
-          );
-          if (accessRefusal) return failure(accessRefusal.code, accessRefusal.message);
-        }
+        const { context: caller, args } = request;
+        const checkAccess = async (executionMode: ThreadExecutionMode) => options.operatorApproved
+          ? undefined
+          : checkAgentAccessRequest(await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
+              "Report the refusal in the requesting thread. Ask the operator to start the thread on the named machine and project at the requested access, or authorize a lower mode for the task.");
+        const explicitRefusal = args.executionMode && await checkAccess(args.executionMode);
+        if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
         return await createInstanceThread(
           runtime(),
-          request.args,
-          request.context,
+          args,
+          caller,
           collectHostInfo,
           options.targetStore,
           options.onRemoteChildMounted,
@@ -264,6 +269,13 @@ export function createFederationAgentToolsHandler(
           options.resolveSourceTurnAttachments,
           options.resolveMessageOrigin,
           options.operatorApproved === true,
+          async (effectiveArgs, origin) => {
+            const usesOperatorDefaults = options.operatorProjectDefaults && args.executionMode === undefined;
+            const accessRefusal = !usesOperatorDefaults && effectiveArgs.executionMode && await checkAccess(effectiveArgs.executionMode);
+            if (accessRefusal) return failure(accessRefusal.code, accessRefusal.message);
+            const denial = options.operatorApproved ? undefined : await options.placementDenial?.(caller, effectiveArgs, origin);
+            return denial ? failure("forbidden", denial) : undefined;
+          },
         );
       }
       return await searchFederationThreads(
@@ -280,7 +292,7 @@ export function createFederationAgentToolsHandler(
           .replace(/^provider_automation_restricted:\s*/, "");
         return failure(
           "forbidden",
-          `${message} Raise a start_thread to-do card so the operator can dispatch it directly, or select an unrestricted provider.`,
+          `${message} Ask the operator to start the thread on the named machine and project, or select an unrestricted provider.`,
         );
       }
       return failure(
@@ -660,8 +672,9 @@ async function createInstanceThread(
   ) => AppServerTurnInputItem[] | Promise<AppServerTurnInputItem[]>) | undefined,
   resolveMessageOrigin: ((
     context: PwrAgentFederationContext,
-  ) => AppServerThreadMessageOrigin) | undefined,
+  ) => AppServerThreadMessageOrigin | Promise<AppServerThreadMessageOrigin>) | undefined,
   operatorApproved: boolean,
+  validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
   if (!resolved.ok) {
@@ -747,7 +760,7 @@ async function createInstanceThread(
   });
   const draft = environment.draft;
   const messageOrigin: AppServerThreadMessageOrigin = resolveMessageOrigin
-    ? resolveMessageOrigin(context)
+    ? await resolveMessageOrigin(context)
     : {
         kind: "agent",
         sourceThread: {
@@ -762,8 +775,18 @@ async function createInstanceThread(
     ...(args.input ? [{ type: "text" as const, text: args.input }] : []),
     ...attachmentInput,
   ];
+  const denied = await validatePlacement({ ...args, executionMode: draft.executionMode }, messageOrigin);
+  if (denied) return denied;
+  // The owner can return the same creation if the provider redelivers the
+  // tool call or the connection drops after the owner accepted it.
+  const operationId = context.turnId && context.callId
+    ? `create-instance-thread:${createHash("sha256").update(JSON.stringify([
+        context.backend, context.threadId, context.turnId, context.callId,
+      ])).digest("hex")}`
+    : undefined;
   const response = await backend.materializeDirectoryLaunchpad(
     {
+      ...(operationId ? { operationId } : {}),
       directoryKey: args.projectKey,
       launchpad: draft,
       ...(groupingParent
