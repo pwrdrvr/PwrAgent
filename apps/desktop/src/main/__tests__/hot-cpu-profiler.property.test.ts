@@ -216,7 +216,7 @@ it("uses application CPU over the actual sample interval across recorder rotatio
 });
 
 it.each(["written", "start fails", "stop fails", "write fails"] as const)(
-  "keeps the attempt cap and allows one rearm after a final capture (%s)", async (outcome) => {
+  "keeps the attempt cap, stops sample writes, and allows one rearm (%s)", async (outcome) => {
   vi.useFakeTimers();
   const samples: HotCpuProfileSample[] = [];
   const events: HotCpuProfileEvent[] = [];
@@ -317,6 +317,7 @@ it.each(["written", "start fails", "stop fails", "write fails"] as const)(
     expect(profiler.rearmableCapture).toMatchObject(expectedOffer);
     await Promise.resolve();
     expect(events.filter((event) => event.type === "profile-written")).toHaveLength(firstWrittenCount);
+    const samplesAtCap = samples.length;
 
     // Baseline sample after profile completion resets the delta window.
     await vi.advanceTimersByTimeAsync(SAMPLE_MS);
@@ -337,7 +338,7 @@ it.each(["written", "start fails", "stop fails", "write fails"] as const)(
     await vi.advanceTimersByTimeAsync(SAMPLE_MS);
     expect(onPostCapHotCpu).toHaveBeenCalledExactlyOnceWith({
       captureCount: 1,
-      capturedAt: samples.at(-1)?.capturedAt,
+      capturedAt: events.find((event) => event.type === "profile-cap-warning")?.capturedAt,
       sessionId: "cap-warn",
       target: "main",
       // The post-cap notice carries the batch's Rearm offer, so it can rearm on its own.
@@ -363,6 +364,7 @@ it.each(["written", "start fails", "stop fails", "write fails"] as const)(
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(events.filter((event) => event.type === "profile-cap-warning")).toHaveLength(1);
     expect(events.filter((event) => event.type === "profile-written")).toHaveLength(firstWrittenCount);
+    expect(samples).toHaveLength(samplesAtCap);
     expect(profiler.rearmableCapture).toMatchObject({
       ...expectedOffer,
       postCapWarning: onPostCapHotCpu.mock.calls[0][0],
@@ -381,12 +383,15 @@ it.each(["written", "start fails", "stop fails", "write fails"] as const)(
       captureLimit: 1,
       profileFilename: "profile-2.cpuprofile",
     });
+    expect(samples.length).toBeGreaterThan(samplesAtCap);
+    const samplesAtSecondCap = samples.length;
     expect(profiler.rearmableCapture).not.toHaveProperty("postCapWarning");
     await vi.advanceTimersByTimeAsync(60_000);
     processCpuMs += 1_800;
     await vi.advanceTimersByTimeAsync(SAMPLE_MS);
     expect(events.filter((event) => event.type === "profile-written")).toHaveLength(firstWrittenCount + 1);
     expect(events.filter((event) => event.type === "profile-cap-rearmed")).toHaveLength(1);
+    expect(samples).toHaveLength(samplesAtSecondCap);
     expect(onPostCapHotCpu).toHaveBeenCalledTimes(2);
     expect(onPostCapHotCpu).toHaveBeenLastCalledWith(expect.objectContaining({
       captureCount: 2,
