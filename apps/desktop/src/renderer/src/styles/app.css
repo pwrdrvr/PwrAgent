@@ -48474,6 +48474,43 @@ div.composer-error-row__toggle {
   overflow-wrap: anywhere;
 }
 
+/* A branch or path tooltip (`data-tooltip-format="identifier"`,
+   lib/identifier-tooltip-text.tsx). Mono glyphs share one advance, so
+   `layoutIdentifierTooltip` decides each line in columns
+   (IDENTIFIER_TOOLTIP_COLUMNS, 56ch, about 386px at this size, inside the
+   box's 420px cap) and every line is its own block. The browser only wraps a
+   line again when the window leaves the box narrower than that. The label is
+   the whole value for a screen reader; the lines are aria-hidden. */
+.identifier-tooltip {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.identifier-tooltip__values {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.identifier-tooltip__value,
+.identifier-tooltip__line {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.identifier-tooltip__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
 /* Messaging appears inside full-window Settings/Automations surfaces whose
    overlay layer is 120. Its portal tooltip escapes that DOM subtree, so give
    this one title-bar tooltip an explicit layer above the overlay and Windows

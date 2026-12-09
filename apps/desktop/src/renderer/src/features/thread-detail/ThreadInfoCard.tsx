@@ -19,6 +19,7 @@ import { getDesktopApi } from "../../lib/desktop-api";
 import { formatExecutionModeLabel } from "../../lib/execution-mode";
 import { useFederationInstanceNameLookup } from "../../lib/federation-display-label";
 import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
+import { tildifyPath } from "../../lib/tildify-path";
 import {
   threadLinkNamesThisMachine,
   threadLinkReadScope,
@@ -448,7 +449,10 @@ function ThreadInfoRowLayout(props: {
         {primary ? (
           <FactTarget
             {...fact("folder")}
-            tooltip={{ text: row.folders.map((folder) => folder.path).join("\n") }}
+            tooltip={{
+              text: row.folders.map((folder) => tildifyPath(folder.path)).join("\n"),
+              format: "identifier",
+            }}
             shows={`${primary.label}${attached.length ? ` + ${attached[0].label}` : ""}, ${
               copied === "folder"
                 ? "Copied"
@@ -486,7 +490,7 @@ function ThreadInfoRowLayout(props: {
         {row.branch ? (
           <FactTarget
             {...fact("branch")}
-            tooltip={{ text: row.branch.name, clipped: true }}
+            tooltip={{ text: row.branch.name, clipped: true, format: "identifier" }}
             shows={`${row.branch.name}, ${copied === "branch" ? "Copied" : row.branch.kind}`}
             action="Copy branch name"
             onActivate={copyFrom("branch", props.onCopyBranch)}
@@ -700,15 +704,17 @@ function FactRow(props: {
  * What a row holds that the card does not show: a folder's path, a
  * binding's full names. `clipped` shows it only while the row's
  * `data-tooltip-clip` text is cut short, so a tooltip never repeats what
- * the row already says.
+ * the row already says. `format: "identifier"` draws a branch or paths mono,
+ * wrapped between segments (`data-tooltip-format`, `IdentifierTooltipText`).
  */
-type FactTooltip = { text: string; clipped?: boolean };
+type FactTooltip = { text: string; clipped?: boolean; format?: "identifier" };
 
 function factTooltipAttributes(tooltip: FactTooltip | undefined): Record<string, string> {
   if (!tooltip?.text) return {};
   return {
     "data-tooltip": tooltip.text,
     ...(tooltip.clipped ? { "data-tooltip-if-clipped": "" } : {}),
+    ...(tooltip.format ? { "data-tooltip-format": tooltip.format } : {}),
   };
 }
 

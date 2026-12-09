@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, type ReactNode } from "react";
+import { IdentifierTooltipText } from "./identifier-tooltip-text";
 import { useViewportTooltip } from "./useViewportTooltip";
 
 /**
@@ -8,6 +9,21 @@ import { useViewportTooltip } from "./useViewportTooltip";
 export const DATA_TOOLTIP_SELECTOR = ".tooltip-target[data-tooltip]";
 
 const DESCRIBED_BY = "aria-describedby";
+
+/**
+ * `data-tooltip-format="identifier"` marks a tooltip whose text is a branch
+ * name or a path (one per line). It is drawn mono and laid out by
+ * `IdentifierTooltipText`: lines end between path segments, never on a lone
+ * first segment, and a very long value is elided in the middle. Any other
+ * tooltip keeps the prose rules.
+ */
+const FORMAT_ATTRIBUTE = "data-tooltip-format";
+
+function tooltipContent(element: HTMLElement, text: string): ReactNode {
+  return element.getAttribute(FORMAT_ATTRIBUTE) === "identifier"
+    ? <IdentifierTooltipText text={text} />
+    : text;
+}
 
 type Anchor = {
   element: HTMLElement;
@@ -100,6 +116,7 @@ export function DataTooltipLayer() {
     // whose text fits, opens nothing and leaves the current tooltip alone.
     const open = (element: HTMLElement, via: Anchor["via"]): boolean => {
       let content = element.getAttribute("data-tooltip");
+      let format = element.getAttribute(FORMAT_ATTRIBUTE);
       if (!content) {
         return false;
       }
@@ -127,23 +144,25 @@ export function DataTooltipLayer() {
         const next = element.matches(DATA_TOOLTIP_SELECTOR)
           ? element.getAttribute("data-tooltip")
           : null;
+        const nextFormat = element.getAttribute(FORMAT_ATTRIBUTE);
         // A clipped-only tooltip whose text now fits would repeat the row.
         if (
           !next
           || (element.hasAttribute("data-tooltip-if-clipped") && !isTooltipTextClipped(element))
         ) {
           close();
-        } else if (next !== content) {
+        } else if (next !== content || nextFormat !== format) {
           content = next;
-          update(next);
+          format = nextFormat;
+          update(tooltipContent(element, next));
         }
       });
       observer.observe(element, {
         attributes: true,
-        attributeFilter: ["class", "data-tooltip"],
+        attributeFilter: ["class", "data-tooltip", FORMAT_ATTRIBUTE],
       });
       contentObserverRef.current = observer;
-      show(element, content);
+      show(element, tooltipContent(element, content));
       return true;
     };
 
