@@ -1,3 +1,4 @@
+import type { FactoryRepoThread } from "./factory-delivery-loop";
 import type { FederationCapability } from "./contracts/federation";
 import type { AppServerBackendKind, ThreadGitWorkingState } from "./contracts/normalized-app-server";
 import type { FactoryAutopilotMode } from "./factory-autopilot";
@@ -338,11 +339,15 @@ export interface FactoryReadLocalItemsRequest {
 export interface FactoryPeerLocalItemsRequest {
   /** Canonical `host/owner/repo` repository keys to match on the owning peer. */
   repositoryKeys: string[];
+  /** Read active thread ownership for these repositories without building pre-PR workflow rows. */
+  deliveryOwnership?: true;
 }
 
 export interface FactoryPeerLocalItemsResponse {
   items: FactoryLocalItem[];
   truncated?: boolean;
+  /** Present when the owner completed an authoritative ownership read. */
+  deliveryOwnership?: Record<string, FactoryRepoThread[]>;
 }
 
 export interface FactoryAdvanceLocalStepRequestPayload {

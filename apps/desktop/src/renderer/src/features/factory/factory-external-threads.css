@@ -117,6 +117,10 @@
   gap: 6px;
 }
 
+.factory-adopt:focus {
+  outline: none;
+}
+
 .factory-adopt__head h2,
 .factory-adopt__keep {
   margin: 0;

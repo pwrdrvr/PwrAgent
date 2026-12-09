@@ -1420,3 +1420,80 @@ describe("factory-delivery-loop-runtime", () => {
     expect(stringifyCalls).toBe(0);
   });
 });
+
+it("uses fresh PR evidence when a coordinator registers an unlinked tracker issue", async () => {
+  const projectKey = "directory:/example/aster";
+  const threadRef = "pwragent://thread/coordinator?backend=codex";
+  let prOpen = true;
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", state: "in_progress", labels: [],
+    updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store: createMemoryStore(), leaseHeld: () => true,
+    syncProjectIssues: async () => ({
+      issues: [issue],
+      openPullRequests: prOpen ? [{ number: 9, title: "Closes AST-25" }] : [],
+    }),
+    readRepoThreads: async () => [{
+      title: "Coordinator", threadRef, hostLabel: "Local", status: "active",
+      branches: [], issueReferences: [], pullRequests: [],
+    }],
+  });
+  const first = await runtime.command({ action: "snapshot", projectKey, refresh: true });
+  expect(first.dispatchHoldsByIssueId?.[issue.id]?.kind).toBe("open_pr");
+  prOpen = false;
+  const adopted = await runtime.adoptCoordinatorThread({ projectKey, threadRef, issueKeys: [issue.key] });
+  expect(adopted.issues[0]).toMatchObject({ adoptedThread: true, owningThreadId: threadRef });
+});
+
+it("keeps external ownership visible across settings changes, including switching to Live", async () => {
+  const projectKey = "directory:/example/aster";
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", state: "todo", labels: [],
+    updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store: createMemoryStore(), leaseHeld: () => true, ports: { dispatchTask: async () => undefined },
+    syncProjectIssues: async () => ({ issues: [issue] }),
+    readRepoThreads: async () => [{
+      title: "Coordinator AST-25", threadRef: "pwragent://thread/coordinator?backend=codex",
+      hostLabel: "Local", status: "active", branches: [], issueReferences: [], pullRequests: [],
+    }],
+  });
+  await runtime.command({ action: "enroll", projectKey });
+  const read = await runtime.command({ action: "snapshot", projectKey, refresh: true });
+  const live = await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  expect(live.externalThreads).toEqual(read.externalThreads);
+  expect(live.dispatchHoldsByIssueId?.[issue.id]).toMatchObject({ kind: "external_thread" });
+  expect(live.lastTick?.actions[0]).toMatchObject({ action: "hold" });
+});
+
+it("requires complete inventory and reports only accepted turns in manual dispatch receipts", async () => {
+  const projectKey = "directory:/example/aster";
+  let incomplete = true;
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", state: "todo", labels: [],
+    updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  const dispatchTask = vi.fn(async () => ({ taskId: "accepted-archive-turn" }));
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store: createMemoryStore(), leaseHeld: () => true, ports: { dispatchTask },
+    syncProjectIssues: async () => ({ issues: [issue] }),
+    readRepoThreads: async () => {
+      if (incomplete) throw new Error("Provider listing incomplete");
+      return [];
+    },
+  });
+  await runtime.command({ action: "enroll", projectKey });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  const run = () => runtime.command({ action: "evaluate_tick", projectKey, issueIds: [issue.id] });
+  const blocked = await run();
+  expect(blocked.lastTick?.controls).toMatchObject({ ok: false });
+  expect(blocked.lastTick?.dispatchedIssueIds ?? []).toEqual([]);
+  expect(dispatchTask).not.toHaveBeenCalled();
+  incomplete = false;
+  const accepted = await run();
+  expect(accepted.lastTick?.dispatchedIssueIds).toEqual([issue.id]);
+  expect(dispatchTask).toHaveBeenCalledOnce();
+});

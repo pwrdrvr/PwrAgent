@@ -10,6 +10,8 @@ import {
 import {
   advanceFactoryLocalStep,
   collectFactoryLocalItems,
+  indexFactoryOwnershipThreads,
+  projectFactoryRepoThreads,
   openFactoryLocalPullRequest,
   reconcileSettledWorkflowRun,
   settleFactoryWorkflowRun,
@@ -558,4 +560,37 @@ describe("factory-local-threads main-process orchestration", () => {
     expect(githubBody).toContain("Audited");
     expect(attachPullRequest).toHaveBeenCalledTimes(1);
   });
+});
+
+it("offers adoption only in the effective workspace, even when another repo is linked", () => {
+  const thread = {
+    ...makeThread({
+      linkedDirectories: [
+        { id: "a", path: "/work/aster", label: "Aster", kind: "worktree", worktreePath: "/worktrees/aster" },
+        { id: "b", path: "/work/birch", label: "Birch", kind: "worktree", worktreePath: "/worktrees/birch" },
+      ],
+      projectKey: "directory:/work/aster",
+    }),
+    factoryTurnCwd: "/worktrees/aster",
+  };
+  const read = (projectKey: string) => projectFactoryRepoThreads({
+    projectKey, threads: [thread], localHostLabel: "Local", hasActiveTurn: () => false,
+  });
+  expect(read("directory:/work/aster")[0]).toMatchObject({ adoptionAllowed: true, worktreePath: "/worktrees/aster" });
+  expect(read("directory:/work/birch")[0]).toMatchObject({ adoptionAllowed: false });
+  expect(read("directory:/work/birch")[0]?.worktreePath).toBeUndefined();
+});
+
+it("indexes every thread workspace once for a fleet of distinct projects", () => {
+  const projects = Array.from({ length: 40 }, (_, index) => `/work/project-${index}`);
+  let visits = 0;
+  const lookup = indexFactoryOwnershipThreads(projects.map((path, n) => ({
+    ...makeThread({ id: `thread-${n}`, projectKey: `directory:${path}` }),
+    get linkedDirectories() {
+      visits += 1;
+      return [{ id: path, kind: "local" as const, path, label: path }];
+    },
+  })));
+  expect(projects.map((path) => lookup(`directory:${path}`).length)).toEqual(projects.map(() => 1));
+  expect(visits).toBe(projects.length);
 });

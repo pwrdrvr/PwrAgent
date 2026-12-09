@@ -4,10 +4,11 @@ import {
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueInput,
+  type FactoryDeliveryLoopPullRequest,
 } from "@pwragent/shared/factory-delivery-loop";
 import { deriveFactoryDryRunPlan } from "@pwragent/shared/factory-guided-setup";
 import { projectFactoryDeliveryOwnership, type FactoryRepoThread } from "../factory-delivery-ownership";
-import { evaluateDeliveryLoopTick } from "../factory-delivery-loop";
+import { createPullRequestMatcher, evaluateDeliveryLoopTick } from "../factory-delivery-loop";
 
 const projectKey = "directory:/mock/aster";
 
@@ -81,5 +82,105 @@ it("projects the same exact issue-key holds in owner dispatch and the Backlog dr
     expect(planned?.why).toBe(decision?.reason);
     expect(planned?.dispatchHold).toEqual(decision?.dispatchHold);
     expect(tick.actions.find((action) => action.issueId === different.id)?.action).toBe("dispatch_implement");
+  }), { numRuns: 5 });
+});
+
+const adoptedThreadRef = "pwragent://thread/owner?backend=codex";
+
+function linkedPr(issueKey: string, number = 7): FactoryDeliveryLoopPullRequest {
+  return {
+    number, title: "Ship the archive", url: `https://github.com/fixture/aster/pull/${number}`,
+    repositoryKey: "github.com/fixture/aster", state: "open", headBranch: `feature/pr-${number}`,
+    headOid: "b".repeat(40), issueReferences: [issueKey], autoMergeArmed: true,
+    mergeableState: "clean", checks: [], reviews: [], reviewThreads: [],
+  };
+}
+
+it("still reconciles an unreviewed approved head while the adopted checkout is busy or offline", () => {
+  fc.assert(fc.property(fc.constantFrom("active", "offline"), (status) => {
+    const issue = {
+      ...makeIssue(1), state: "approved" as const, adoptedThread: true as const,
+      owningThreadId: adoptedThreadRef, agentReviewedHeadOid: "a".repeat(40),
+      agentReviewVerdict: "approve" as const, pr: linkedPr("AST-1"),
+    };
+    const config = { ...defaultFactoryDeliveryLoopConfig(projectKey), enrolled: true, reviewGateEnabled: true };
+    const ownership = projectFactoryDeliveryOwnership({
+      issues: [issue],
+      threads: [{ threadRef: adoptedThreadRef, title: "Owner", hostLabel: "Peer", status, branches: [], issueReferences: [], pullRequests: [] }],
+      openPullRequests: [issue.pr], trackUnownedInProgress: true,
+    });
+    const action = evaluateDeliveryLoopTick({ config, issues: [issue], now: 1, dispatchHolds: ownership.holds }).actions[0];
+    expect(action).toMatchObject({ action: "transition_state", nextState: "pending_ci", disarmAutoMerge: true });
+  }), { numRuns: 4 });
+});
+
+it("advances an adopted issue with one explicitly linked PR and holds ambiguous links", () => {
+  fc.assert(fc.property(fc.constantFrom("AST-1", "#1"), fc.boolean(), (issueKey, ambiguous) => {
+    const prs = [linkedPr(issueKey), ...(ambiguous ? [linkedPr(issueKey, 8)] : [])];
+    const pr = createPullRequestMatcher(prs)({ key: issueKey });
+    expect(pr?.number).toBe(ambiguous ? undefined : 7);
+    const issue = {
+      ...makeIssue(1), key: issueKey, adoptedThread: true as const, owningThreadId: adoptedThreadRef, pr,
+    };
+    const ownership = projectFactoryDeliveryOwnership({
+      issues: [issue],
+      threads: [{ threadRef: adoptedThreadRef, title: "Owner", hostLabel: "Peer", status: "idle", branches: [], issueReferences: [], pullRequests: [] }],
+      openPullRequests: prs, trackUnownedInProgress: true,
+    });
+    const config = { ...defaultFactoryDeliveryLoopConfig(projectKey), enrolled: true };
+    const action = evaluateDeliveryLoopTick({ config, issues: [issue], now: 1, dispatchHolds: ownership.holds }).actions[0];
+    expect(action).toMatchObject(ambiguous
+      ? { action: "hold", dispatchHold: { kind: "adopted_thread" } }
+      : { action: "transition_state", nextState: "pending_ci" });
+  }), { numRuns: 6 });
+});
+
+it("holds a linked PR when another open PR names the same issue in its branch", () => {
+  const prs = [linkedPr("AST-1"), { ...linkedPr("AST-1", 8), headBranch: "work/ast-1-fix", issueReferences: [] }];
+  expect(createPullRequestMatcher(prs)({ key: "AST-1" })).toBeUndefined();
+});
+
+it("enriches an attached PR with closing references only from the same repository and number", () => {
+  const issue = makeIssue(1);
+  const forgePr = linkedPr(issue.key);
+  const thread: FactoryRepoThread = {
+    threadRef: adoptedThreadRef, title: "Owner", hostLabel: "Mac", status: "active",
+    branches: [], issueReferences: [], pullRequests: [{ repositoryKey: forgePr.repositoryKey, number: forgePr.number }],
+  };
+  for (const candidate of [forgePr.repositoryKey, "github.com/fixture/another-repo"]) {
+    const result = projectFactoryDeliveryOwnership({
+      issues: [issue],
+      threads: [{ ...thread, pullRequests: [{ ...thread.pullRequests[0]!, repositoryKey: candidate }] }],
+      openPullRequests: [forgePr], trackUnownedInProgress: true,
+    });
+    const matched = candidate === forgePr.repositoryKey;
+    expect(result.holds.get(issue.id)?.kind).toBe(matched ? "external_thread" : "open_pr");
+    expect(result.threads[0]?.adoptableIssueKeys).toEqual(matched ? [issue.key] : []);
+  }
+});
+
+it("charges one shared adopted turn against WIP, with or without a Factory task record", () => {
+  fc.assert(fc.property(fc.integer({ min: 2, max: 10 }), fc.boolean(), (adoptedCount, runningTask) => {
+    const adopted = Array.from({ length: adoptedCount }, (_, n): FactoryDeliveryLoopIssueInput => ({
+      ...makeIssue(n + 2), adoptedThread: true, owningThreadId: adoptedThreadRef, state: "in_progress",
+      ...(n === 0 && runningTask ? {
+        liveTask: { taskId: "owner", role: "builder", category: "implement", status: "running", startedAt: 1, lastUpdatedAt: 1 },
+      } : {}),
+    }));
+    const issues = [makeIssue(1), ...adopted];
+    const ownership = projectFactoryDeliveryOwnership({
+      issues,
+      threads: [{ threadRef: adoptedThreadRef, title: "Owner", hostLabel: "Local", status: "active", branches: [], issueReferences: [], pullRequests: [] }],
+      openPullRequests: [], trackUnownedInProgress: true,
+    });
+    const defaults = defaultFactoryDeliveryLoopConfig(projectKey);
+    const config = {
+      ...defaults, enrolled: true, caps: {
+        ...defaults.caps, stageWip: { implement: 2, fix: 2, review: 2, preflight: 2, reservedReviewSlots: 0 },
+      },
+    };
+    const tick = evaluateDeliveryLoopTick({ config, issues, now: 2, dispatchHolds: ownership.holds });
+    expect(tick.wipOccupancy?.active).toMatchObject({ implement: 1, total: 1 });
+    expect(tick.actions[0]?.action).toBe("dispatch_implement");
   }), { numRuns: 5 });
 });

@@ -38,3 +38,34 @@ test("external thread actions, focus, and hold reasons remain visible across the
     }
   }
 });
+
+test("keeps focus inside the adoption dialog while the owner saves", async ({ page }) => {
+  await page.goto("/factory-v3-1.html?outside=busy");
+  await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
+  const section = page.getByRole("region", { name: "Managed outside Factory" });
+  await section.getByRole("button", { name: "Adopt 2…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Adopt into Factory" });
+  await dialog.getByRole("button", { name: "Adopt into Factory" }).click();
+  await expect(dialog.getByRole("button", { name: "Adopting…" })).toBeDisabled();
+  await page.keyboard.press("Tab");
+  await expect(dialog).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeVisible();
+});
+
+test("keeps the last external thread and Backlog action reachable in a short fleet popover", async ({ page }) => {
+  await page.setViewportSize({ width: 950, height: 560 });
+  await page.goto("/factory-v3-1.html?outside=overflow");
+  await page.getByTestId("factory-fleet-health").click();
+  const popover = page.getByTestId("factory-fleet-popover");
+  const bounds = await popover.boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(560);
+  expect(await popover.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
+  const lastThread = popover.getByRole("listitem").filter({ hasText: "Audit archive batch 40" });
+  await lastThread.getByRole("button", { name: "Open thread" }).scrollIntoViewIfNeeded();
+  await expect(lastThread.getByRole("button", { name: "Open thread" })).toBeInViewport();
+  const backlog = popover.getByRole("button", { name: "View in Backlog" });
+  await backlog.scrollIntoViewIfNeeded();
+  await expect(backlog).toBeInViewport();
+});

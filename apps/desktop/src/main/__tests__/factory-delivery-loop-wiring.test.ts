@@ -2446,6 +2446,12 @@ it("reads every open PR page and retains only linked tracker identifiers from PR
     requestGithub: async (_repo, req) => {
       const { variables } = req.body as { variables: { after?: string; includeMerged?: boolean } };
       cursors.push(variables.after);
+      if (variables.after === "extra-references") {
+        return { data: { repository: { pullRequest: { closingIssuesReferences: {
+          nodes: [{ number: 80, repository: { nameWithOwner: "example/aster" } }],
+          pageInfo: { hasNextPage: false },
+        } } } } };
+      }
       const nextPage = variables.after === "more";
       expect(variables.includeMerged).toBe(!nextPage);
       return { data: { repository: { openPullRequests: {
@@ -2461,14 +2467,16 @@ it("reads every open PR page and retains only linked tracker identifiers from PR
           closingIssuesReferences: { nodes: nextPage ? [
             { number: 53, repository: { nameWithOwner: "example/Aster" } },
             { number: 55, repository: { nameWithOwner: "example/sibling" } },
-          ] : [] },
+          ] : [], pageInfo: { hasNextPage: nextPage, endCursor: nextPage ? "extra-references" : null } },
         }],
         pageInfo: { hasNextPage: !nextPage, endCursor: nextPage ? null : "more" },
       } } } };
     },
   });
   const result = await client.fetchPullRequests({ projectKey: "directory:/example/aster" });
-  expect(cursors).toEqual([null, "more"]);
+  expect(cursors).toEqual([null, "more", "extra-references"]);
   expect(result).toHaveLength(2);
-  expect(result[1]).toMatchObject({ number: 42, issueReferences: ["AST-42", "#53", "example/sibling#55"] });
+  expect(result[1]).toMatchObject({
+    number: 42, repositoryKey: "github.com/example/aster", issueReferences: ["AST-42", "#53", "example/sibling#55", "#80"],
+  });
 });

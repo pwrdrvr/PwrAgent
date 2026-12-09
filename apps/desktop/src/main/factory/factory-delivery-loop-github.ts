@@ -4,6 +4,7 @@ import {
   extractAndValidateTaskDisposition,
 } from "@pwragent/owner-core/factory-delivery-loop";
 import { extractLinearIssueReferences } from "@pwragent/owner-core/factory-delivery-ownership";
+import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import {
   computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
@@ -38,6 +39,7 @@ const DELIVERY_LOOP_PR_FIELDS = `
   baseRepository { nameWithOwner }
   closingIssuesReferences(first: 20) {
     nodes { number repository { nameWithOwner } }
+    pageInfo { hasNextPage endCursor }
   }
   state
   isDraft
@@ -140,6 +142,17 @@ const FETCH_PR_NODE_ID_QUERY = `query($owner: String!, $name: String!, $number: 
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       id
+    }
+  }
+}`;
+
+const FETCH_PR_CLOSING_ISSUES_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      closingIssuesReferences(first: 100, after: $after) {
+        nodes { number repository { nameWithOwner } }
+        pageInfo { hasNextPage endCursor }
+      }
     }
   }
 }`;
@@ -416,14 +429,7 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
   const isCrossRepository = node.isCrossRepository === true;
   const issueReferences = extractLinearIssueReferences(nonEmptyString(node.body));
   const baseRepository = nonEmptyString(asRecord(node.baseRepository)?.nameWithOwner)?.toLowerCase();
-  const closingIssues = asRecord(node.closingIssuesReferences)?.nodes;
-  for (const rawIssue of Array.isArray(closingIssues) ? closingIssues : []) {
-    const issue = asRecord(rawIssue);
-    const repository = nonEmptyString(asRecord(issue?.repository)?.nameWithOwner);
-    const number = issue?.number;
-    if (!repository || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) continue;
-    issueReferences.push(repository.toLowerCase() === baseRepository ? `#${number}` : `${repository}#${number}`);
-  }
+  issueReferences.push(...closingIssueKeys(asRecord(node.closingIssuesReferences), baseRepository));
 
   return {
     nodeId: nonEmptyString(node.id),
@@ -450,6 +456,18 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
       ...(isCrossRepository ? { isCrossRepository: true } : {}),
     },
   };
+}
+
+function closingIssueKeys(connection: Record<string, unknown> | undefined, baseRepository: string | undefined): string[] {
+  const keys: string[] = [];
+  for (const node of Array.isArray(connection?.nodes) ? connection.nodes : []) {
+    const issue = asRecord(node);
+    const repository = nonEmptyString(asRecord(issue?.repository)?.nameWithOwner);
+    const number = issue?.number;
+    if (!repository || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) continue;
+    keys.push(repository.toLowerCase() === baseRepository ? `#${number}` : `${repository}#${number}`);
+  }
+  return keys;
 }
 
 export function parseDeliveryLoopPullRequests(raw: unknown): {
@@ -1333,6 +1351,38 @@ export function createFactoryDeliveryLoopGithubClient(
     return id;
   }
 
+  async function completeClosingIssues(
+    repo: ForgeRepository, pr: FactoryDeliveryLoopPullRequest, firstPage: Record<string, unknown> | undefined,
+    signal?: AbortSignal,
+  ): Promise<FactoryDeliveryLoopPullRequest> {
+    let pageInfo = asRecord(firstPage?.pageInfo);
+    if (pageInfo?.hasNextPage !== true) return pr;
+    const keys = new Set(pr.issueReferences);
+    const cursors = new Set<string>();
+    while (pageInfo?.hasNextPage === true) {
+      signal?.throwIfAborted();
+      const after = nonEmptyString(pageInfo.endCursor);
+      if (!after || cursors.has(after)) throw new Error(`Closing issue pagination for PR #${pr.number} did not advance.`);
+      cursors.add(after);
+      const raw = await options.requestGithub(repo, {
+        graphql: true, path: "",
+        body: {
+          query: FETCH_PR_CLOSING_ISSUES_QUERY,
+          variables: { owner: repo.owner, name: repo.repo, number: pr.number, after },
+        },
+      }, signal);
+      assertGraphqlSuccess(raw, "pullRequest closing issue hydration");
+      const repository = asRecord(asRecord(asRecord(raw)?.data)?.repository);
+      const connection = asRecord(asRecord(repository?.pullRequest)?.closingIssuesReferences);
+      pageInfo = asRecord(connection?.pageInfo);
+      if (!connection || typeof pageInfo?.hasNextPage !== "boolean" || !Array.isArray(connection.nodes)) {
+        throw new Error(`Closing issue inventory for PR #${pr.number} was incomplete.`);
+      }
+      for (const key of closingIssueKeys(connection, `${repo.owner}/${repo.repo}`.toLowerCase())) keys.add(key);
+    }
+    return { ...pr, issueReferences: [...keys] };
+  }
+
   return {
     async fetchPullRequests({ projectKey, signal }): Promise<FactoryDeliveryLoopPullRequest[]> {
       const repo = await options.resolveRepository(projectKey);
@@ -1355,11 +1405,21 @@ export function createFactoryDeliveryLoopGithubClient(
           signal,
         );
         assertGraphqlSuccess(raw, "pullRequests hydration");
-        const { pullRequests, nodeIdsByNumber } = parseDeliveryLoopPullRequests(raw);
-        for (const pr of pullRequests) byNumber.set(pr.number, pr);
-        for (const [prNumber, nodeId] of nodeIdsByNumber) rememberPrNodeId(projectKey, prNumber, nodeId);
         const repository = asRecord(asRecord(asRecord(raw)?.data)?.repository);
-        const pageInfo = asRecord(asRecord(repository?.openPullRequests)?.pageInfo);
+        const open = asRecord(repository?.openPullRequests);
+        const closingByPrNumber = new Map<unknown, Record<string, unknown> | undefined>();
+        for (const node of Array.isArray(open?.nodes) ? open.nodes : []) {
+          const entry = asRecord(node);
+          closingByPrNumber.set(entry?.number, asRecord(entry?.closingIssuesReferences));
+        }
+        const repositoryKey = normalizeCanonicalRepositoryKey(`${repo.host}/${repo.owner}/${repo.repo}`);
+        const { pullRequests, nodeIdsByNumber } = parseDeliveryLoopPullRequests(raw);
+        for (const pr of pullRequests) {
+          const complete = await completeClosingIssues(repo, pr, closingByPrNumber.get(pr.number), signal);
+          byNumber.set(pr.number, { ...complete, ...(repositoryKey ? { repositoryKey } : {}) });
+        }
+        for (const [prNumber, nodeId] of nodeIdsByNumber) rememberPrNodeId(projectKey, prNumber, nodeId);
+        const pageInfo = asRecord(open?.pageInfo);
         if (pageInfo?.hasNextPage !== true) break;
         after = nonEmptyString(pageInfo.endCursor);
         if (!after || openedCursors.has(after)) throw new Error("GitHub open pull request pagination did not advance.");

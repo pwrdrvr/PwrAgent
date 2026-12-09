@@ -258,7 +258,7 @@ export interface FactoryBacklogViewProps {
   deliveryLoopProject?: FactoryProjectOption;
   linearTeamKey?: string;
   linearTeamByProject?: Readonly<Record<string, string | undefined>>;
-  onJumpToPr?: (prNumber: number, projectKey?: string) => void;
+  onJumpToPr?: (prNumber: number, projectKey?: string, prUrl?: string) => void;
   onDeliveryLoopCommand?: (
     command: FactoryDeliveryLoopCommand,
   ) => Promise<FactoryDeliveryLoopCommandOutcome | boolean | void>;
@@ -1106,7 +1106,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         projectKey: targetProjectKey,
         issueIds: [row.issue.id],
       });
-      if (outcome === false) {
+      if (!outcome) {
         setActionError(`Could not dispatch ${row.issue.key}.`);
         return;
       }
@@ -1116,16 +1116,13 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           return;
         }
         const snap = outcome.snapshot;
-        const updatedIssue = snap.issues.find((entry) => entry.id === row.issue!.id);
         const plannedAction = snap.lastTick?.actions.find((entry) => entry.issueId === row.issue!.id);
-        const actuallyDispatched = !snap.lastTick?.dryRun && !plannedAction?.dispatchHold && Boolean(
-          updatedIssue?.liveTask?.status === "running"
-          || updatedIssue?.state === "in_progress"
-          || plannedAction?.action.startsWith("dispatch_"),
-        );
+        const actuallyDispatched = snap.lastTick?.dispatchedIssueIds?.includes(row.issue.id);
         if (!actuallyDispatched) {
           if (snap.lastTick?.dryRun || snap.config.mode === "dry_run") {
             setActionError(`${row.issue.key} wasn't dispatched because the Delivery loop is in dry run. Switch the loop to Live above.`);
+          } else if (snap.lastTick?.controls.errors[0]) {
+            setActionError(snap.lastTick.controls.errors[0]);
           } else if (plannedAction?.reason) {
             setActionError(`${row.issue.key} was not dispatched: ${plannedAction.reason}`);
           } else {

@@ -6,6 +6,7 @@ import type {
 } from "@pwragent/shared/factory-delivery-loop";
 import { ChevronDownIcon, HandoffIcon, JumpToIcon, LightningIcon, ThreadIcon } from "../../icons";
 import { useModalDialog } from "../../lib/useModalDialog";
+import { openExternalUrl } from "../../lib/open-external-url";
 import { FactoryChip } from "./FactoryPrimitives";
 import "./factory-external-threads.css";
 
@@ -46,7 +47,7 @@ export function FactoryExternalThreads(props: {
   disabled?: boolean;
   onOpenThread: (reference: string) => void;
   onAdopt?: (target: FactoryAdoptTarget) => void;
-  onJumpToPr?: (prNumber: number, projectKey: string) => void;
+  onJumpToPr?: (prNumber: number, projectKey: string, prUrl?: string) => void;
 }) {
   const { snapshots, projectLabels, disabled, onOpenThread, onAdopt, onJumpToPr } = props;
   const headingId = useId();
@@ -140,9 +141,12 @@ export function FactoryExternalThreads(props: {
                     <div className="factory-brow__title">{issue.title}</div>
                     <div className="factory-brow__owner"><HandoffIcon size={12} /> <span>{hold?.reason}</span></div>
                   </div>
-                  {hold?.kind === "open_pr" && onJumpToPr ? (
+                  {hold?.kind === "open_pr" && (onJumpToPr || hold.prUrl) ? (
                     <div className="factory-brow__act">
-                      <button type="button" className="button button--secondary factory-btn--sm" onClick={() => onJumpToPr(hold.prNumber, snapshot.projectKey)}>
+                      <button type="button" className="button button--secondary factory-btn--sm" onClick={() => {
+                        if (onJumpToPr) onJumpToPr(hold.prNumber, snapshot.projectKey, hold.prUrl);
+                        else if (hold.prUrl) openExternalUrl(hold.prUrl);
+                      }}>
                         <JumpToIcon size={12} /> Open PR
                       </button>
                     </div>
@@ -182,6 +186,7 @@ export function FactoryAdoptThreadDialog(props: {
 
   async function submit() {
     if (!selectedKeys.length || busy) return;
+    dialogRef.current?.focus();
     setBusy(true);
     setError("");
     try {
@@ -199,7 +204,7 @@ export function FactoryAdoptThreadDialog(props: {
     <div className="factory-scrim" onPointerDown={(event) => {
       if (event.target === event.currentTarget && !busy) onClose();
     }}>
-      <div ref={dialogRef} className="factory-adopt" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div ref={dialogRef} className="factory-adopt" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <header className="factory-adopt__head">
           <h2 id={titleId}>Adopt into Factory</h2>
           <strong>{thread.title}</strong>

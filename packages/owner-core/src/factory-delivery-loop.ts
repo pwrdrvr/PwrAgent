@@ -28,6 +28,7 @@ import {
   type FactoryGitHubAuthorAssociation,
   type FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
+import { factoryOwnershipThreadKey } from "./factory-delivery-ownership";
 import { resolveEffectivePlacementRequirement } from "./factory-placement";
 
 const EARLY_CRASH_WINDOW_MS = 3 * 60_000;
@@ -580,6 +581,7 @@ export function createPullRequestMatcher(
 ): (issue: Pick<FactoryDeliveryLoopIssueInput, "key" | "branchName">) => FactoryDeliveryLoopPullRequest | undefined {
   const active: Array<{ pr: FactoryDeliveryLoopPullRequest; branch: string }> = [];
   const byExactBranch = new Map<string, IndexedPrEntry>();
+  const byLinkedIssue = new Map<string, IndexedPrEntry>();
   const byTokenLower = new Map<string, IndexedPrEntry>();
   const byHyphenPairLower = new Map<string, IndexedPrEntry>();
 
@@ -588,6 +590,9 @@ export function createPullRequestMatcher(
     const branch = pr.headBranch;
     active.push({ pr, branch });
     recordIndexedPr(byExactBranch, branch, pr);
+    if (pr.state === "open") {
+      for (const key of pr.issueReferences ?? []) recordIndexedPr(byLinkedIssue, key.toLowerCase(), pr);
+    }
 
     let prevToken: { lower: string; end: number } | undefined;
     ALNUM_SPAN_RE.lastIndex = 0;
@@ -605,22 +610,25 @@ export function createPullRequestMatcher(
   }
 
   return (issue) => {
+    const key = issue.key;
+    const linked = byLinkedIssue.get(key.toLowerCase());
+    if (linked === AMBIGUOUS_PR_MATCH) return undefined;
+    const branchIndex = HYPHEN_PAIR_KEY_RE.test(key) ? byHyphenPairLower
+      : SIMPLE_ALNUM_KEY_RE.test(key) ? byTokenLower : undefined;
+    const branchMatch = branchIndex?.get(key.toLowerCase());
+    if (linked && (branchMatch === AMBIGUOUS_PR_MATCH || (branchMatch?.state === "open" && branchMatch !== linked))) {
+      return undefined;
+    }
     const targetBranch = issue.branchName?.trim();
     if (targetBranch) {
       const exact = byExactBranch.get(targetBranch);
       if (exact === AMBIGUOUS_PR_MATCH) return undefined;
-      if (exact !== undefined) return exact;
+      if (exact?.state === "open" && linked && exact !== linked) return undefined;
+      if (exact !== undefined) return linked ?? exact;
     }
 
-    const key = issue.key;
-    if (HYPHEN_PAIR_KEY_RE.test(key)) {
-      const matched = byHyphenPairLower.get(key.toLowerCase());
-      return matched === AMBIGUOUS_PR_MATCH ? undefined : matched;
-    }
-    if (SIMPLE_ALNUM_KEY_RE.test(key)) {
-      const matched = byTokenLower.get(key.toLowerCase());
-      return matched === AMBIGUOUS_PR_MATCH ? undefined : matched;
-    }
+    if (linked) return linked;
+    if (branchIndex) return branchMatch === AMBIGUOUS_PR_MATCH ? undefined : branchMatch;
 
     const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const wholeWord = new RegExp(`(?<![A-Za-z0-9])${escapedKey}(?![A-Za-z0-9])`, "i");
@@ -977,6 +985,34 @@ export interface EvaluateDeliveryLoopTickInput {
   onlyIssueIds?: ReadonlySet<string>;
   /** Optional repo-sourced placement policy (merged with profile-local policy via one-way isolation ratchet). */
   repoPlacementPolicy?: FactoryPlacementPolicy;
+}
+
+export function measureFactoryActiveWip(
+  issues: readonly FactoryDeliveryLoopIssueInput[],
+  holds?: EvaluateDeliveryLoopTickInput["dispatchHolds"],
+): Record<FactoryDeliveryLoopWipStage, number> & { total: number } {
+  const counts = { implement: 0, fix: 0, review: 0, preflight: 0, total: 0 };
+  const adoptedKeys = new Set(issues.flatMap((issue) => issue.adoptedThread && issue.owningThreadId
+    ? [factoryOwnershipThreadKey(issue.owningThreadId)] : []));
+  const counted = new Set<string>();
+  for (const issue of issues) {
+    if (issue.liveTask?.status !== "running") continue;
+    const key = factoryOwnershipThreadKey(issue.liveTask.taskId);
+    if (adoptedKeys.has(key) && counted.has(key)) continue;
+    counted.add(key);
+    counts[wipStageForLiveTask(issue.liveTask)] += 1;
+    counts.total += 1;
+  }
+  for (const issue of issues) {
+    const hold = holds?.get(issue.id);
+    if (hold?.kind !== "adopted_thread" || !hold.active || !issue.owningThreadId || isTerminalState(issue.state)) continue;
+    const key = factoryOwnershipThreadKey(issue.owningThreadId);
+    if (counted.has(key)) continue;
+    counted.add(key);
+    counts.implement += 1;
+    counts.total += 1;
+  }
+  return counts;
 }
 
 export interface FactoryDeliveryLoopStore {
@@ -1502,38 +1538,17 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     preflight: 0,
     notifications: 0,
   };
-  const actualWipByStage: Record<FactoryDeliveryLoopWipStage, number> = {
-    implement: 0,
-    fix: 0,
-    review: 0,
-    preflight: 0,
-  };
-  for (const issue of input.wipIssues ?? issues) {
-    if (issue.liveTask && issue.liveTask.status === "running") {
-      const stage = wipStageForLiveTask(issue.liveTask);
-      actualWipByStage[stage] += 1;
-    } else {
-      const hold = input.dispatchHolds?.get(issue.id);
-      if (hold?.kind === "adopted_thread" && hold.active && !isTerminalState(issue.state)) actualWipByStage.implement += 1;
-    }
-  }
+  const { total: actualTotal, ...actualWipByStage } = measureFactoryActiveWip(input.wipIssues ?? issues, input.dispatchHolds);
   const reservedAdoptedThreads = new Set<string>();
   const plannedWipByStage: Record<FactoryDeliveryLoopWipStage, number> = { ...actualWipByStage };
   const stageWipCaps = config.caps.stageWip;
   const buildWipOccupancy = () => {
-    const activeTotal = actualWipByStage.implement
-      + actualWipByStage.fix
-      + actualWipByStage.review
-      + actualWipByStage.preflight;
     const plannedTotal = plannedWipByStage.implement
       + plannedWipByStage.fix
       + plannedWipByStage.review
       + plannedWipByStage.preflight;
     return {
-      active: {
-        ...actualWipByStage,
-        total: activeTotal,
-      },
+      active: { ...actualWipByStage, total: actualTotal },
       planned: {
         ...plannedWipByStage,
         total: plannedTotal,
@@ -1671,15 +1686,20 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       ...(evaluatedReviews?.quotedUntrustedComments ?? []),
     ];
 
+    const dispatchHold = input.dispatchHolds?.get(issue.id);
     const finalize = (proposed: DeliveryLoopDecisionDraft): FactoryDeliveryLoopPlannedAction => {
       const adoptedThread = issue.adoptedThread && isWorktreeBackedDeliveryLoopAction(proposed.action)
-        ? issue.owningThreadId
+        ? factoryOwnershipThreadKey(issue.owningThreadId ?? "")
         : undefined;
-      const decision = adoptedThread && reservedAdoptedThreads.has(adoptedThread)
+      const waitingForAdoptedThread = adoptedThread !== undefined && dispatchHold?.kind === "adopted_thread";
+      const decision = waitingForAdoptedThread || (adoptedThread && reservedAdoptedThreads.has(adoptedThread))
         ? {
           action: "hold" as const,
           nextState: issue.state,
-          reason: "Another work item is scheduled to use this adopted thread.",
+          reason: waitingForAdoptedThread ? dispatchHold.reason : "Another work item is scheduled to use this adopted thread.",
+          ...(waitingForAdoptedThread ? { dispatchHold } : {}),
+          disarmAutoMerge: proposed.disarmAutoMerge,
+          autoMergeDisarmed: proposed.autoMergeDisarmed,
         }
         : proposed;
       let action = decision.action;
@@ -2022,8 +2042,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       continue;
     }
 
-    const dispatchHold = input.dispatchHolds?.get(issue.id);
-    if (dispatchHold) {
+    if (dispatchHold && dispatchHold.kind !== "adopted_thread") {
       actions.push(finalize({
         action: "hold",
         nextState: issue.state,

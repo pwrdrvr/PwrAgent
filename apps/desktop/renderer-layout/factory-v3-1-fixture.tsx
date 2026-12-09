@@ -118,7 +118,10 @@ function externalThreadSnapshot(projectKey: string, showOutside: boolean): Facto
       }, {
         title: "Audit release notes", threadRef: "pwragent://thread/aster-notes?backend=claude",
         hostLabel: "Build Mac", status: "idle" as const, issueKeys: [], adoptableIssueKeys: [],
-      }],
+      }, ...Array.from({ length: params.get("outside") === "overflow" ? 40 : 0 }, (_, index) => ({
+        title: `Audit archive batch ${index + 1}`, threadRef: `pwragent://thread/batch-${index}?backend=codex`,
+        hostLabel: "Build Mac", status: "idle" as const, issueKeys: [], adoptableIssueKeys: [],
+      }))],
       dispatchHoldsByIssueId: {
         export: { kind: "external_thread", reason: "Active in thread Coordinate the Aster archive rollout (managed outside Factory)", threadRef },
         retry: { kind: "external_thread", reason: "Active in thread Coordinate the Aster archive rollout (managed outside Factory)", threadRef },
@@ -662,6 +665,9 @@ const api: Partial<DesktopApi> = {
       };
     }
     if (params.has("outside") && req.projectKey === pwrAgnt.key) {
+      if (req.action === "adopt_thread" && params.get("outside") === "busy") {
+        return new Promise<FactoryDeliveryLoopSnapshot>(() => undefined);
+      }
       return externalThreadSnapshot(req.projectKey, params.get("outside") !== "before");
     }
     const baseCfg = defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "PWR" });

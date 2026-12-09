@@ -784,6 +784,15 @@ describe("factory-federation-peer", () => {
   });
 
   describe("wire payload validation & anti-recursion guards", () => {
+    it("forwards ownership mode with canonical repository scope", () => {
+      expect(validateFactoryPeerLocalItemsRequest({
+        repositoryKeys: ["github.com/Fixture/Aster", "github.com/fixture/aster"],
+        deliveryOwnership: true,
+      })).toEqual({ repositoryKeys: ["github.com/fixture/aster"], deliveryOwnership: true });
+      expect(() => validateFactoryPeerLocalItemsRequest({ repositoryKeys: [], deliveryOwnership: "true" }))
+        .toThrow("deliveryOwnership");
+    });
+
     it("rejects recursive federationTarget and instanceId on every peer RPC", () => {
       expect(() =>
         validateFactoryPeerLocalItemsRequest({

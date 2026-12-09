@@ -9,6 +9,7 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import { extractLinearIssueReferences, type FactoryRepoThread } from "@pwragent/owner-core/factory-delivery-ownership";
+import { normalizeWorktreePathForComparison } from "../app-server/linked-directory-identity";
 import {
   evaluateFactoryPostMergeContinuation,
   selectLatestMergedContinuationPr,
@@ -528,15 +529,43 @@ export function normalizeFactoryLocalProjectKey(thread: NavigationThreadSummary)
   return undefined;
 }
 
+export type FactoryOwnershipThreadSummary = NavigationThreadSummary & { factoryTurnCwd?: string };
+
+export function indexFactoryOwnershipThreads(threads: readonly FactoryOwnershipThreadSummary[]) {
+  const byProject = new Map<string, Set<FactoryOwnershipThreadSummary>>();
+  const byRepository = new Map<string, Set<FactoryOwnershipThreadSummary>>();
+  const add = (index: typeof byProject, key: string | undefined, thread: FactoryOwnershipThreadSummary) => {
+    if (!key) return;
+    const bucket = index.get(key) ?? new Set<FactoryOwnershipThreadSummary>();
+    bucket.add(thread);
+    index.set(key, bucket);
+  };
+  const addRepo = (key: string | undefined, thread: FactoryOwnershipThreadSummary) =>
+    add(byRepository, normalizeCanonicalRepositoryKey(key), thread);
+  for (const thread of threads) {
+    add(byProject, normalizeFactoryLocalProjectKey(thread), thread);
+    addRepo(thread.primaryGitRepository, thread);
+    addRepo(thread.gitOriginUrl, thread);
+    for (const directory of thread.linkedDirectories) {
+      add(byProject, `directory:${directory.path}`, thread);
+      addRepo(directory.repositoryKey, thread);
+      for (const key of directory.repositoryKeys ?? []) addRepo(key, thread);
+    }
+  }
+  return (projectKey: string, repositoryKey?: string): FactoryOwnershipThreadSummary[] => [
+    ...new Set([...(byProject.get(projectKey) ?? []), ...(repositoryKey ? byRepository.get(repositoryKey) ?? [] : [])]),
+  ];
+}
+
 export function projectFactoryRepoThreads(input: {
   projectKey: string;
   repositoryKey?: string;
   localHostLabel: string;
-  threads: readonly NavigationThreadSummary[];
+  threads: readonly FactoryOwnershipThreadSummary[];
   hasActiveTurn: FactoryLocalItemsPorts["hasActiveTurn"];
 }): FactoryRepoThread[] {
   const projected: FactoryRepoThread[] = [];
-  const projectPath = input.projectKey.slice("directory:".length);
+  const projectPath = input.projectKey.startsWith("directory:") ? input.projectKey.slice("directory:".length) : undefined;
   const matchesRepo = (key: string | undefined) => Boolean(input.repositoryKey
     && normalizeCanonicalRepositoryKey(key) === input.repositoryKey);
   for (const thread of input.threads) {
@@ -545,11 +574,18 @@ export function projectFactoryRepoThreads(input: {
     const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
     const primary = thread.linkedDirectories[0];
     const belongsToLocalProject = !instanceId && normalizeFactoryLocalProjectKey(thread) === input.projectKey;
-    const directory = (belongsToLocalProject ? primary : undefined) ?? thread.linkedDirectories.find((dir) => (
-      (!instanceId && dir.path === projectPath) || matchesRepo(dir.repositoryKey) || dir.repositoryKeys?.some(matchesRepo)
-    ));
+    const directory = (!instanceId ? thread.linkedDirectories.find((dir) => dir.path === projectPath) : undefined)
+      ?? (belongsToLocalProject ? primary : undefined)
+      ?? thread.linkedDirectories.find((dir) => matchesRepo(dir.repositoryKey) || dir.repositoryKeys?.some(matchesRepo));
     if (!belongsToLocalProject && !directory
       && !matchesRepo(thread.primaryGitRepository) && !matchesRepo(thread.gitOriginUrl)) continue;
+    // A linked directory is only ownership evidence. Adoption needs the same
+    // checkout that the backend's next turn will actually use.
+    const effectivePath = thread.factoryTurnCwd;
+    const adoptionAllowed = Boolean(projectPath && !instanceId && effectivePath && thread.linkedDirectories.some((dir) =>
+      dir.path === projectPath
+      && normalizeWorktreePathForComparison(dir.worktreePath ?? dir.path) === normalizeWorktreePathForComparison(effectivePath)
+    ));
 
     const isPrimary = directory === undefined || directory === primary;
     const branches = [directory?.gitBranch, ...(isPrimary ? [thread.observedGitBranch, thread.gitBranch] : [])]
@@ -566,10 +602,14 @@ export function projectFactoryRepoThreads(input: {
       title: thread.title.trim() || branches[0] || "Untitled thread",
       hostLabel: thread.federation?.instanceLabel || input.localHostLabel,
       status: offline ? "offline" : active ? "active" : "idle",
-      ...(directory?.worktreePath ? { worktreePath: directory.worktreePath } : {}),
+      adoptionAllowed,
+      ...(adoptionAllowed && effectivePath ? { worktreePath: normalizeWorktreePathForComparison(effectivePath) } : {}),
       branches: [...new Set(branches)],
       issueReferences: extractLinearIssueReferences(thread.summary),
-      pullRequests: prs.map((pr) => ({ number: pr.number, title: pr.title, headBranch: pr.headRefName })),
+      pullRequests: prs.map((pr) => ({
+        number: pr.number, title: pr.title, headBranch: pr.headRefName, url: pr.url,
+        repositoryKey: normalizeCanonicalRepositoryKey(`${pr.provider}/${pr.org}/${pr.repo}`),
+      })),
     });
   }
   return projected;

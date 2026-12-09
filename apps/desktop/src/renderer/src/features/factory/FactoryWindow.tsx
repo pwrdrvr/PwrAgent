@@ -4662,13 +4662,16 @@ function FactoryWorkspace(props: {
               deliveryLoopProject={primaryProject}
               linearTeamKey={autopilotSnapshots[primaryProjectKey ?? ""]?.policy.intake.linearTeam}
               linearTeamByProject={linearTeamByProject}
-              onJumpToPr={(prNumber, projectKey) => {
+              onJumpToPr={(prNumber, projectKey, prUrl) => {
                 const targetProjectKey = projectKey ?? primaryProjectKey;
                 const match = allQueueItems.find((entry) => (
                   entry.row.pr?.number === prNumber
                   && (!targetProjectKey || entry.projectKey === targetProjectKey)
                 ));
-                if (!match) return;
+                if (!match) {
+                  if (prUrl) openExternalUrl(prUrl);
+                  return;
+                }
                 if (activeSelectedKeys && !activeSelectedKeys.has(match.projectKey)) {
                   applyScopeFilter(revealFactoryScopeProject(scopeFilter, match.projectKey, projectKeys));
                 }

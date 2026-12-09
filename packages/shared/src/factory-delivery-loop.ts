@@ -436,6 +436,7 @@ export interface FactoryDeliveryLoopPullRequest {
   headOid: string;
   /** Tracker identifiers explicitly linked by the PR or its closing-issue relationships. */
   issueReferences?: string[];
+  repositoryKey?: string;
   headCommittedAt?: number;
   mergeableState: "clean" | "dirty" | "conflicting" | "blocked" | "unknown";
   autoMergeArmed: boolean;
@@ -702,6 +703,8 @@ export interface FactoryDeliveryLoopTickResult {
   evaluatedAt: number;
   controls: FactoryDeliveryLoopTickControls;
   actions: FactoryDeliveryLoopPlannedAction[];
+  /** Issue IDs whose dispatch port accepted a turn during this live tick. */
+  dispatchedIssueIds?: string[];
   tickBudgetUsed: FactoryDeliveryLoopPerTickCaps;
   /** Per-stage active WIP occupancy and effective caps evaluated during this tick. */
   wipOccupancy?: {
@@ -736,9 +739,31 @@ export interface FactoryDeliveryLoopExternalThread {
   adoptableIssueKeys: string[];
 }
 
+/** Repository-scoped ownership evidence from the thread's owner. */
+export interface FactoryRepoPullRequest {
+  number: number;
+  repositoryKey?: string;
+  url?: string;
+  title?: string;
+  headBranch?: string;
+  issueReferences?: readonly string[];
+}
+
+export interface FactoryRepoThread {
+  threadRef: string;
+  title: string;
+  hostLabel: string;
+  status: FactoryDeliveryLoopExternalThread["status"];
+  worktreePath?: string;
+  adoptionAllowed?: boolean;
+  branches: readonly string[];
+  issueReferences: readonly string[];
+  pullRequests: readonly FactoryRepoPullRequest[];
+}
+
 export type FactoryDeliveryLoopDispatchHold =
   | { kind: "external_thread"; reason: string; threadRef: string }
-  | { kind: "open_pr"; reason: string; prNumber: number }
+  | { kind: "open_pr"; reason: string; prNumber: number; prUrl?: string }
   | { kind: "tracker_in_progress"; reason: string }
   | { kind: "adopted_thread"; reason: string; active?: boolean };
 

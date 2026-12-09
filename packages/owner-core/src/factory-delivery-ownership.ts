@@ -3,26 +3,11 @@ import type {
   FactoryDeliveryLoopDispatchHold,
   FactoryDeliveryLoopExternalThread,
   FactoryDeliveryLoopIssueInput,
+  FactoryRepoPullRequest,
+  FactoryRepoThread,
 } from "@pwragent/shared/factory-delivery-loop";
 
-export interface FactoryRepoPullRequest {
-  number: number;
-  title?: string;
-  headBranch?: string;
-  issueReferences?: readonly string[];
-}
-
-/** Owner inventory. Workspace paths and match evidence stay on the owner. */
-export interface FactoryRepoThread {
-  threadRef: string;
-  title: string;
-  hostLabel: string;
-  status: FactoryDeliveryLoopExternalThread["status"];
-  worktreePath?: string;
-  branches: readonly string[];
-  issueReferences: readonly string[];
-  pullRequests: readonly FactoryRepoPullRequest[];
-}
+export type { FactoryRepoPullRequest, FactoryRepoThread } from "@pwragent/shared/factory-delivery-loop";
 
 export function extractLinearIssueReferences(text: string | undefined): string[] {
   if (!text) return [];
@@ -101,6 +86,10 @@ export function projectFactoryDeliveryOwnership(input: {
   }
 
   const byThreadKey = new Map<string, FactoryRepoThread>();
+  const forgePrByRef = new Map<string, FactoryRepoPullRequest>();
+  for (const pr of input.openPullRequests) {
+    if (pr.repositoryKey) forgePrByRef.set(`${pr.repositoryKey}#${pr.number}`, pr);
+  }
   const threadByIssueKey = new Map<string, FactoryRepoThread>();
   const threadByBranch = new Map<string, FactoryRepoThread>();
   const displayByRef = new Map<string, { thread: FactoryRepoThread; keys: Set<string>; adoptable: Set<string> }>();
@@ -114,6 +103,8 @@ export function projectFactoryDeliveryOwnership(input: {
     for (const branch of thread.branches) addIssueKeys(keys, branch);
     for (const pr of thread.pullRequests) {
       for (const key of pullRequestIssueKeys(pr)) keys.add(key);
+      const forgePr = pr.repositoryKey ? forgePrByRef.get(`${pr.repositoryKey}#${pr.number}`) : undefined;
+      if (forgePr) for (const key of pullRequestIssueKeys(forgePr)) keys.add(key);
     }
     const adopted = adoptedKeys.get(threadKey);
     for (const key of adopted ?? []) keys.delete(key);
@@ -134,20 +125,34 @@ export function projectFactoryDeliveryOwnership(input: {
 
   const holds = new Map<string, FactoryDeliveryLoopDispatchHold>();
   for (const issue of input.issues) {
-    if (issue.adoptedThread && !issue.liveTask) {
+    if (issue.adoptedThread && issue.liveTask?.status !== "running") {
       const thread = issue.owningThreadId ? byThreadKey.get(factoryOwnershipThreadKey(issue.owningThreadId)) : undefined;
-      const reason = !thread || thread.status === "offline"
+      const workspaceChanged = thread?.adoptionAllowed === false
+        || Boolean(thread?.worktreePath && issue.owningWorktreePath && thread.worktreePath !== issue.owningWorktreePath);
+      const reason = workspaceChanged
+        ? "Waiting for the adopted thread to return to its Factory checkout."
+        : !thread || thread.status === "offline"
         ? "Waiting for the adopted thread to be available."
         : thread.status === "active"
           ? `Waiting for the active turn in ${thread.title}.`
           : undefined;
-      if (reason) holds.set(issue.id, { kind: "adopted_thread", reason, ...(thread?.status === "active" ? { active: true } : {}) });
+      if (reason) holds.set(issue.id, {
+        kind: "adopted_thread", reason,
+        ...(thread?.status === "active" && !workspaceChanged ? { active: true } : {}),
+      });
     }
     const key = issue.key.toUpperCase();
     const branch = issue.branchName?.trim();
     const pr = (issue.pr?.state === "open" ? issue.pr : undefined)
       ?? (branch ? prByBranch.get(branch) : undefined) ?? prByIssueKey.get(key);
     if (!canAdoptFactoryIssue(issue)) {
+      if (pr && issue.adoptedThread && issue.pr?.state !== "open" && !holds.has(issue.id)
+        && (issue.state === "todo" || issue.state === "in_progress")) {
+        holds.set(issue.id, {
+          kind: "adopted_thread",
+          reason: "Waiting for an unambiguous open pull request match for the adopted work item.",
+        });
+      }
       if (pr && issue.state === "todo" && !issue.adoptedThread && issue.liveTask?.status !== "running") {
         holds.set(issue.id, openPrHold(issue, pr));
       }
@@ -157,7 +162,7 @@ export function projectFactoryDeliveryOwnership(input: {
     if (thread) {
       const display = displayByRef.get(thread.threadRef)!;
       display.keys.add(key);
-      if (thread.status !== "offline") display.adoptable.add(key);
+      if (thread.status !== "offline" && thread.adoptionAllowed !== false) display.adoptable.add(key);
       holds.set(issue.id, {
         kind: "external_thread",
         threadRef: thread.threadRef,
@@ -195,6 +200,7 @@ function openPrHold(issue: FactoryDeliveryLoopIssueInput, pr: FactoryRepoPullReq
   return {
     kind: "open_pr",
     prNumber: pr.number,
+    ...(pr.url ? { prUrl: pr.url } : {}),
     reason: `Open PR #${pr.number} already owns ${issue.key} (managed outside Factory)`,
   };
 }

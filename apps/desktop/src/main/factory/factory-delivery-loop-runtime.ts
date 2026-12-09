@@ -1,5 +1,6 @@
 import {
   evaluateDeliveryLoopTick,
+  measureFactoryActiveWip,
   isLocalDeliveryLoopIssue,
   isWorktreeBackedDeliveryLoopAction,
   type FactoryDeliveryLoopStore,
@@ -2027,6 +2028,7 @@ export function createFactoryDeliveryLoopRuntime(
   const leaseTtlMs = Math.max(1_000, options.leaseTtlMs ?? DEFAULT_FACTORY_LEASE_TTL_MS);
   const leaseGraceMs = Math.max(0, options.leaseGraceMs ?? DEFAULT_FACTORY_LEASE_GRACE_MS);
   const inFlightByProject = new Set<string>();
+  const lastRepoThreadsByProject = new Map<string, readonly FactoryRepoThread[]>();
   let dispatchRunSeq = 0;
   let schedulerTimer: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
@@ -2226,6 +2228,12 @@ export function createFactoryDeliveryLoopRuntime(
     };
   }
 
+  async function observeRepoThreads(projectKey: string): Promise<readonly FactoryRepoThread[]> {
+    const threads = await options.readRepoThreads?.(projectKey) ?? [];
+    lastRepoThreadsByProject.set(projectKey, threads);
+    return threads;
+  }
+
   function projectOwnership(
     projectKey: string,
     issues: readonly FactoryDeliveryLoopIssueInput[],
@@ -2379,7 +2387,14 @@ export function createFactoryDeliveryLoopRuntime(
       syncedReadyFrontIds = projected.readyFrontIds;
     }
 
-    const threads = await options.readRepoThreads?.(input.projectKey) ?? [];
+    let threads: readonly FactoryRepoThread[];
+    try {
+      threads = await observeRepoThreads(input.projectKey);
+    } catch (error) {
+      runSignal.throwIfAborted();
+      threads = lastRepoThreadsByProject.get(input.projectKey) ?? [];
+      syncWarnings.push(`Factory thread ownership could not be verified: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const ownership = projectOwnership(input.projectKey, currentIssues, threads, openPullRequests);
     const onlyIssueIds = input.issueIds ? new Set(input.issueIds) : undefined;
 
@@ -2661,7 +2676,7 @@ export function createFactoryDeliveryLoopRuntime(
       // Authority and lease reconciliation can await other owners. Refresh
       // the thread inventory once after those waits, before any dispatch port.
       const latestThreads = mayDispatch && options.readRepoThreads
-        ? await options.readRepoThreads(input.projectKey)
+        ? await observeRepoThreads(input.projectKey)
         : threads;
       runSignal.throwIfAborted();
       requireLease();
@@ -2720,6 +2735,7 @@ export function createFactoryDeliveryLoopRuntime(
 
     const ports = options.ports;
     const appliedByIssueId = new Map<string, FactoryDeliveryLoopIssueInput>();
+    const dispatchedIssueIds: string[] = [];
     const mutatedIssuesById = new Map<string, FactoryDeliveryLoopIssueInput>();
     const recordMutatedIssue = (item: FactoryDeliveryLoopIssueInput): void => {
       mutatedIssuesById.set(item.id, item);
@@ -3117,6 +3133,7 @@ export function createFactoryDeliveryLoopRuntime(
           }
         }
 
+        if (dispatchSucceeded) dispatchedIssueIds.push(issue.id);
         // Acquire a fresh monotonic execution lease on successful dispatch.
         const liveTaskSpec = !planned.deferredByTickCap && !placementBlocked
           ? liveTaskSpecForAction(planned.action)
@@ -3209,28 +3226,17 @@ export function createFactoryDeliveryLoopRuntime(
       })()
       : currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
 
-    // Recompute wipOccupancy.active strictly from actual post-execution running tasks
-    // so placement-blocked or failed dispatches never inflate displayed active slots.
+    // Keep active adopted turns in WIP and exclude dispatches that never started.
     if (tick.wipOccupancy) {
-      const actualActive = { implement: 0, fix: 0, review: 0, preflight: 0 };
-      for (const item of updatedIssues) {
-        if (item.liveTask?.status !== "running") continue;
-        if (item.liveTask.role === "reviewer") actualActive.review += 1;
-        else if (item.liveTask.role === "researcher" || item.liveTask.category === "preflight") actualActive.preflight += 1;
-        else if (item.liveTask.role === "fixer") actualActive.fix += 1;
-        else actualActive.implement += 1;
-      }
       tick = {
         ...tick,
         wipOccupancy: {
           ...tick.wipOccupancy,
-          active: {
-            ...actualActive,
-            total: actualActive.implement + actualActive.fix + actualActive.review + actualActive.preflight,
-          },
+          active: measureFactoryActiveWip(updatedIssues, trackerMeta.ownership.holds),
         },
       };
     }
+    tick = { ...tick, dispatchedIssueIds };
 
     lastTickByProject.set(input.projectKey, tick);
     lastSyncedIssuesByProject.delete(input.projectKey);
@@ -3384,14 +3390,15 @@ export function createFactoryDeliveryLoopRuntime(
       if (synced?.warnings?.length) {
         throw new Error(`Factory could not verify the tracker issues. ${synced.warnings.join(" ")}`);
       }
-      const threads = await options.readRepoThreads?.(projectKey) ?? [];
+      const threads = await observeRepoThreads(projectKey);
       signal.throwIfAborted();
       requireLease();
       const thread = threads.find((row) => row.threadRef === threadRef);
       if (!thread || thread.status === "offline") throw new Error("The selected thread is no longer available for adoption.");
+      if (thread.adoptionAllowed === false) throw new Error("The selected project's checkout is not the thread's active workspace.");
 
       const issues = synced?.issues ?? persistedIssues;
-      const ownership = projectOwnership(projectKey, issues, threads);
+      const ownership = projectOwnership(projectKey, issues, threads, synced?.openPullRequests);
       const row = ownership.threads.find((entry) => entry.threadRef === threadRef);
       const adoptable = new Set(row?.adoptableIssueKeys);
       const selectedKeys = new Set(issueKeys.map((key) => key.trim().toUpperCase()));
@@ -3485,7 +3492,7 @@ export function createFactoryDeliveryLoopRuntime(
       const projected = readyFrontIdsOverride !== undefined
         ? { issues: scoped, readyFrontIds: readyFrontIdsOverride }
         : projectIssuesWithDag(cmd.projectKey, scoped);
-      const threads = await options.readRepoThreads?.(cmd.projectKey) ?? [];
+      const threads = await observeRepoThreads(cmd.projectKey);
       const ownership = projectOwnership(cmd.projectKey, projected.issues, threads);
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
         config.enrolled && projected.issues.length > 0
@@ -4037,19 +4044,19 @@ export function createFactoryDeliveryLoopRuntime(
       enrollmentChanged(cmd.projectKey, nextConfig.enrolled);
     }
     const storedIssues = store.listIssues(cmd.projectKey);
-    const baseIssues = nextConfig.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
-      ? lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues
-      : storedIssues;
+    const baseIssues = lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues;
     const observed = lastLinearObservationByProject.get(cmd.projectKey);
     const projected = projectIssuesWithDag(cmd.projectKey, restrictLinearIntake(
       nextConfig, baseIssues, observed?.scope === linearScopeKey(nextConfig) ? observed.ids : undefined,
     ));
+    const ownership = projectOwnership(cmd.projectKey, projected.issues, lastRepoThreadsByProject.get(cmd.projectKey) ?? []);
     const tick = nextConfig.enrolled && projected.issues.length > 0
       ? evaluateDeliveryLoopTick({
         config: nextConfig,
         issues: projected.issues,
         now: updatedAt,
         dryRunOverride: true,
+        dispatchHolds: ownership.holds,
         ...(currentPolicy?.repoPlacement ? { repoPlacementPolicy: currentPolicy.repoPlacement } : {}),
       })
       : undefined;
@@ -4063,7 +4070,7 @@ export function createFactoryDeliveryLoopRuntime(
       projected.issues,
       tick,
       projected.readyFrontIds,
-      { githubConnected, availableTrackers, configSources: nextSources },
+      { githubConnected, availableTrackers, configSources: nextSources, ownership },
     );
   }
 
