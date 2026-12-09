@@ -160,6 +160,9 @@ const info: ThreadInfo = {
 const scenario = (params.get("scenario") ?? "committed") as ThreadInfoCardScenario;
 // `?pointed=base`: the row a pointed-at sidebar chip answers for.
 const pointed = (params.get("pointed") ?? undefined) as ThreadInfoFact | undefined;
+// `?pointedEach=folder,branch`: one card per listed row, each with that row
+// marked, so a spec audits every marked state in one page load.
+const pointedEach = (params.get("pointedEach")?.split(",") ?? []) as ThreadInfoFact[];
 // `?hosted=1`: mount the real `SidebarThreadCardHost` beside a sidebar with a
 // macOS stoplight gutter and full settle/snooze actions to exercise viewport
 // placement, clamping, scrolling, and the hover bridge.
@@ -256,30 +259,40 @@ function HostedSidebarThreadCardFixture() {
   );
 }
 
+function FixtureCard(props: { testId: string; pointedFact?: ThreadInfoFact }) {
+  return (
+    <div
+      className="pr-status-card thread-info-card sidebar-thread-card"
+      data-testid={props.testId}
+      style={{ position: "static", pointerEvents: "auto" }}
+    >
+      <ThreadInfoCard
+        link={link}
+        label="Managing Multi-Threaded Factory Workflows"
+        info={info}
+        now={now}
+        row={threadInfoCardScenarios[scenario]}
+        onCopyBranch={() => undefined}
+        onCopyFolder={() => undefined}
+        onOpenPullRequest={() => undefined}
+        onShowTodos={() => undefined}
+        pointedFact={props.pointedFact}
+        pointedPulse="odd"
+      />
+    </div>
+  );
+}
+
 createRoot(document.getElementById("root")!).render(
   hosted ? (
     <HostedSidebarThreadCardFixture />
+  ) : pointedEach.length > 0 ? (
+    <div data-testid="cards" style={{ display: "flex", flexWrap: "wrap", gap: 16, padding: 24 }}>
+      {pointedEach.map((fact) => <FixtureCard key={fact} testId={`card-${fact}`} pointedFact={fact} />)}
+    </div>
   ) : (
     <div style={{ padding: 24 }}>
-      <div
-        className="pr-status-card thread-info-card sidebar-thread-card"
-        data-testid="card"
-        style={{ position: "static", pointerEvents: "auto" }}
-      >
-        <ThreadInfoCard
-          link={link}
-          label="Managing Multi-Threaded Factory Workflows"
-          info={info}
-          now={now}
-          row={threadInfoCardScenarios[scenario]}
-          onCopyBranch={() => undefined}
-          onCopyFolder={() => undefined}
-          onOpenPullRequest={() => undefined}
-          onShowTodos={() => undefined}
-          pointedFact={pointed}
-          pointedPulse="odd"
-        />
-      </div>
+      <FixtureCard testId="card" pointedFact={pointed} />
     </div>
   ),
 );

@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 import { runAxeAudit } from "./axe-audit";
 import type { ThreadInfoCardScenario } from "./thread-info-card-fixture";
@@ -77,18 +78,25 @@ for (const theme of ["dark", "light"]) {
 
 // A marked row sits on the accent-soft wash, and its muted text (a folder's
 // "+ docs", a binding's supergroup, every row's right-hand meta) read 4.36:1
-// there in the light theme. Point each row in turn and audit the card.
+// there in the light theme. One page per theme draws a card per marked row,
+// and one contrast-only pass audits them all: the layout job runs close to its
+// 10-minute limit, so this avoids a reload and a full audit per row.
 const POINTABLE_ROWS = ["folder", "branch", "base", "todos", "messaging:tg", "messaging:dc"] as const;
 for (const theme of ["dark", "light"]) {
   test(`thread card keeps AA contrast on every marked row: ${theme}`, async ({ page }) => {
+    await page.goto(
+      `/thread-info-card.html?theme=${theme}&scenario=messaging&pointedEach=${encodeURIComponent(POINTABLE_ROWS.join(","))}`,
+    );
     for (const fact of POINTABLE_ROWS) {
-      await page.goto(`/thread-info-card.html?theme=${theme}&scenario=messaging&pointed=${encodeURIComponent(fact)}`);
-      const marked = page.locator(`[data-testid=card] [data-fact="${fact}"]`);
-      await expect(marked).toHaveClass(/thread-info-card__fact--pointed/);
-      const results = await runAxeAudit(page, "[data-testid=card]");
-      expect({ fact, violations: results.violations.map((violation) => violation.id) })
-        .toEqual({ fact, violations: [] });
+      await expect(page.locator(`[data-testid="card-${fact}"] [data-fact="${fact}"]`))
+        .toHaveClass(/thread-info-card__fact--pointed/);
     }
+    const results = await new AxeBuilder({ page }).include("[data-testid=cards]").withRules(["color-contrast"]).analyze();
+    // Every marked row's muted text was measured, not skipped.
+    expect(results.passes.find((rule) => rule.id === "color-contrast")?.nodes.length ?? 0)
+      .toBeGreaterThan(POINTABLE_ROWS.length);
+    expect(results.violations.flatMap((violation) => violation.nodes.map((node) => node.target.join(" "))))
+      .toEqual([]);
   });
 }
 
