@@ -1,11 +1,12 @@
 import { createRoot, type Root } from "react-dom/client";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
-import type {
-  FederationHealthStatus,
-  FederationPairCandidate,
-  FederationPairingSessionSnapshot,
-  FederationRouteProbeResult,
-  FederationTailscaleStatus,
+import {
+  FEDERATION_CAPABILITIES,
+  type FederationHealthStatus,
+  type FederationPairCandidate,
+  type FederationPairingSessionSnapshot,
+  type FederationRouteProbeResult,
+  type FederationTailscaleStatus,
 } from "@pwragent/shared/contracts/federation";
 import { FederationSettings } from "../src/renderer/src/features/settings/FederationSettings";
 import { GuidedSetupDialog } from "../src/renderer/src/features/settings/guided-setup/GuidedSetupDialog";
@@ -16,6 +17,7 @@ import {
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import {
+  checkFocusRingContainment,
   checkInteractiveHitTests,
   checkNoHorizontalOverflow,
   type InvariantViolation,
@@ -35,6 +37,7 @@ export type TailscaleFixtureScenario =
   | "pairing-join"
   | "pairing-join-prefill"
   | "outpost-policy"
+  | "peer-capabilities"
   | "sticky-jump";
 
 export type TailscaleFixtureConfig = {
@@ -51,6 +54,10 @@ declare global {
         violations: InvariantViolation[];
         checkedControls: number;
         hitTestedControls: number;
+      };
+      checkFocusRing: (selector: string) => {
+        violations: InvariantViolation[];
+        clipRoot: string;
       };
     };
   }
@@ -429,6 +436,23 @@ window.tailscaleAuditFixture = {
               capabilities: ["remote_window"], permissionRole: "full", host: { outpost: {
                 kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
               } } },
+          ] : config.scenario === "peer-capabilities" ? [
+            // A current Outpost advertises every capability this build knows.
+            { id: "pwr_example_outpost", label: "Juniper build runner", role: "client", status: "connected",
+              capabilities: [...FEDERATION_CAPABILITIES], canRevoke: true, permissionRole: "full", protocolVersion: 1,
+              lastConnectedAt: Date.now() - 90_000,
+              receiverPermissions: { remoteShells: true, portForwarding: false, filePush: true },
+              transfer: { bytesSent: 48_213, bytesReceived: 1_204_331, envelopesSent: 212, envelopesReceived: 640,
+                since: Date.now() - 90_000, lastActivityAt: Date.now() - 5_000 },
+              host: { outpost: {
+                kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+              } } },
+            // An older peer: a short list, no receiver permissions, no remote window.
+            { id: "pwr_example_legacy", label: "Cedar archive runner", role: "client", status: "connected",
+              capabilities: ["thread_navigation", "thread_detail"], canRevoke: true, permissionRole: "contained" },
+            // Negotiation-only capabilities grant no remote action.
+            { id: "pwr_example_bare", label: "Birch relay", role: "client", status: "disconnected",
+              capabilities: ["transport_brotli"], canRevoke: true },
           ] : [],
       activeConnections:
         config.scenario === "verified-and-connected"
@@ -453,6 +477,9 @@ window.tailscaleAuditFixture = {
     let failPolicyRead = config.failFirstPolicyRead;
     const desktopApi = {
       readFederationHealth: async () => ({ health }),
+      setFederationPeerRole: async () => ({}),
+      openFederationWindow: async () => ({}),
+      revokeFederationPeer: async () => ({}),
       readOutpostHostPolicy: async ({ instanceId }: { instanceId: string }) => {
         if (failPolicyRead) {
           failPolicyRead = false;
@@ -614,6 +641,27 @@ window.tailscaleAuditFixture = {
       violations: [...overflow.violations, ...hitTests.violations],
       checkedControls: overflow.checkedControls,
       hitTestedControls: hitTests.checked,
+    };
+  },
+
+  /** Measures the focused element's ring against its nearest clipping ancestor. */
+  checkFocusRing(selector: string) {
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) throw new Error(`Focus target not found (${selector})`);
+    let clipRoot: Element = document.documentElement;
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+        clipRoot = node;
+        break;
+      }
+    }
+    return {
+      violations: checkFocusRingContainment(element, clipRoot, {
+        surface: "federation-peer-capabilities",
+        alreadyFocused: true,
+      }),
+      clipRoot: clipRoot.className || clipRoot.tagName,
     };
   },
 };

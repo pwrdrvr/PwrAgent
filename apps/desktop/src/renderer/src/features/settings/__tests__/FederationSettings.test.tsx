@@ -704,10 +704,17 @@ describe("FederationSettings", () => {
       "Choose Browse remote threads to open a separate window for a connected instance. Threads, prompts, approvals, environments, and files stay on that machine.",
     )).toBeInTheDocument();
     expect(screen.getByText(/Current session 1m 5s/)).toBeInTheDocument();
-    expect(screen.getByText(
-      /Available: open a remote workspace · browse and create threads/,
-    )).toBeInTheDocument();
-    expect(screen.getByText(/schedule and manage messages/)).toBeInTheDocument();
+    // The remote actions sit behind a closed disclosure after the peer's
+    // actions.
+    const capabilities = screen.getByRole("button", {
+      name: "Capabilities 5 remote actions",
+    });
+    expect(capabilities).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(capabilities);
+    const actions = screen.getByRole("list", { name: "Capabilities of Mac Mini" });
+    expect(within(actions).getByText("Open a remote workspace")).toBeInTheDocument();
+    expect(within(actions).getByText("Browse and create threads")).toBeInTheDocument();
+    expect(within(actions).getByText("Schedule and manage messages")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", {
       name: "Browse remote threads",
@@ -2527,6 +2534,194 @@ function federationHealthApi(): DesktopApi {
     })),
   } as DesktopApi;
 }
+
+// Requests for different peers overlap. Each peer's control must stay
+// pending exactly while its own request is in flight, whatever order the
+// requests settle in. With two peers and both requests started before
+// either settles, the two finish orders are the whole space.
+describe("FederationSettings per-peer pending state", () => {
+  type Deferred = { promise: Promise<void>; resolve: () => void };
+  function deferred(): Deferred {
+    let resolve: () => void = () => undefined;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+  const PEERS = [
+    { id: "peer_alder", label: "Alder relay" },
+    { id: "peer_birch", label: "Birch relay" },
+  ] as const;
+  const health = {
+    enabled: true,
+    role: "gateway" as const,
+    status: "listening" as const,
+    peers: PEERS.map(({ id, label }) => ({ id, label, role: "client" as const,
+      status: "connected" as const, permissionRole: "contained" as const,
+      capabilities: [], canRevoke: true })),
+  };
+
+  function renderSettings(desktopApi: DesktopApi) {
+    render(<FederationSettings desktopApi={{
+      readFederationHealth: vi.fn(async () => ({ health })), ...desktopApi,
+    }} snapshot={settingsSnapshot()} saving={false} onSettingsChanged={vi.fn(async () => {})}
+      onClearSecret={vi.fn(async () => true)} onReplaceSecret={vi.fn(async () => true)}
+      onWriteConfig={vi.fn(async () => true)} />);
+  }
+
+  function peerCard(label: string): HTMLElement {
+    const card = screen.getByText(label, { selector: "dt" }).closest("div");
+    if (!card) throw new Error(`No card for ${label}`);
+    return card;
+  }
+
+  const actions = {
+    role: {
+      control: (label: string) => screen.getByRole("combobox", { name: `Peer access for ${label}` }),
+      start: (label: string) => chooseSelectOption(actions.role.control(label), "Full"),
+    },
+    icon: {
+      control: (label: string) => screen.getByLabelText(`Celestial icon for ${label}`),
+      start: (label: string) => fireEvent.change(actions.icon.control(label), { target: { value: "moon" } }),
+    },
+  };
+
+  it.each([
+    ["role", [0, 1]],
+    ["role", [1, 0]],
+    ["icon", [0, 1]],
+    ["icon", [1, 0]],
+  ] as const)("keeps each peer's %s change pending until its own request settles (finish order %j)",
+    async (kind, finishOrder) => {
+      const requests = new Map<string, Deferred>();
+      const begin = (peerId: string) => {
+        const request = deferred();
+        requests.set(peerId, request);
+        return request.promise;
+      };
+      renderSettings({
+        setFederationPeerRole: vi.fn(async ({ peerId }: { peerId: string }) => {
+          await begin(peerId);
+          return { peer: health.peers.find((peer) => peer.id === peerId)! };
+        }),
+        setCelestialIcon: vi.fn(async ({ instanceId }: { instanceId: string }) => {
+          await begin(instanceId);
+          return { assignments: [] };
+        }),
+      } as unknown as DesktopApi);
+      const action = actions[kind];
+      await screen.findByText(PEERS[1].label, { selector: "dt" });
+
+      const inFlight = new Set<string>();
+      const expectPending = (step: string) => {
+        for (const peer of PEERS) {
+          expect({ step, peer: peer.label, pending: (action.control(peer.label) as HTMLButtonElement).disabled })
+            .toEqual({ step, peer: peer.label, pending: inFlight.has(peer.id) });
+        }
+      };
+      for (const peer of PEERS) {
+        action.start(peer.label);
+        inFlight.add(peer.id);
+        await waitFor(() => expect(requests.has(peer.id)).toBe(true));
+        expectPending(`started ${peer.label}`);
+      }
+      for (const index of finishOrder) {
+        const peer = PEERS[index];
+        await act(async () => {
+          requests.get(peer.id)!.resolve();
+        });
+        inFlight.delete(peer.id);
+        await waitFor(() => expectPending(`settled ${peer.label}`));
+      }
+    });
+
+  it.each([
+    ["while the next peer's confirm is open", false],
+    ["while the next peer's revoke is running", true],
+  ] as const)("keeps another peer's revoke when an earlier revoke finishes %s", async (_when, confirmNext) => {
+    const requests = new Map<string, Deferred>();
+    renderSettings({
+      revokeFederationPeer: vi.fn(async ({ peerId }: { peerId: string }) => {
+        const request = deferred();
+        requests.set(peerId, request);
+        await request.promise;
+        return { revoked: true };
+      }),
+    } as unknown as DesktopApi);
+    await screen.findByText(PEERS[1].label, { selector: "dt" });
+    const [alder, birch] = PEERS;
+    const inBirch = () => within(peerCard(birch.label));
+
+    fireEvent.click(within(peerCard(alder.label)).getByRole("button", { name: "Revoke" }));
+    fireEvent.click(await within(peerCard(alder.label)).findByRole("button", { name: "Confirm revoke" }));
+    await waitFor(() => expect(requests.has(alder.id)).toBe(true));
+
+    // The operator moves on to the next peer while the first revoke runs.
+    fireEvent.click(inBirch().getByRole("button", { name: "Revoke" }));
+    const birchConfirm = await inBirch().findByRole("button", { name: "Confirm revoke" });
+    if (confirmNext) {
+      fireEvent.click(birchConfirm);
+      await waitFor(() => expect(requests.has(birch.id)).toBe(true));
+    }
+    const birchState = () => confirmNext
+      ? inBirch().getByRole("button", { name: "Revoking..." })
+      : inBirch().getByRole("button", { name: "Confirm revoke" });
+    const before = birchState();
+
+    await act(async () => {
+      requests.get(alder.id)!.resolve();
+    });
+    // Alder settling must leave Birch's confirm, and its progress, alone.
+    expect(birchState()).toBe(before);
+    if (confirmNext) expect(before).toBeDisabled();
+    else expect(before).toBeEnabled();
+  });
+});
+
+describe("FederationSettings peer capability disclosure across refreshes", () => {
+  it("keeps each peer's disclosure with that peer as the list reorders, grows, and drops it", async () => {
+    type Peer = FederationHealthStatus["peers"][number];
+    const peer = (id: string, label: string): Peer => ({ id, label, role: "client", status: "connected",
+      capabilities: ["remote_window", "thread_detail"] });
+    const alder = peer("peer_alder", "Alder relay");
+    const birch = peer("peer_birch", "Birch relay");
+    const cedar = peer("peer_cedar", "Cedar relay");
+    let peers: Peer[] = [alder, birch];
+    render(<FederationSettings desktopApi={{
+      readFederationHealth: vi.fn(async () => ({ health: {
+        enabled: true, role: "gateway" as const, status: "listening" as const, peers } })),
+    }} snapshot={settingsSnapshot()} saving={false} onSettingsChanged={vi.fn(async () => {})}
+      onClearSecret={vi.fn(async () => true)} onReplaceSecret={vi.fn(async () => true)}
+      onWriteConfig={vi.fn(async () => true)} />);
+
+    const toggle = (label: string) => within(screen.getByText(label, { selector: "dt" }).closest("div")!)
+      .getByRole("button", { name: /^Capabilities/ });
+    const expectOpen = async (open: Record<string, boolean>) => {
+      await waitFor(() => {
+        const shown = Object.fromEntries(Object.keys(open).map((label) =>
+          [label, toggle(label).getAttribute("aria-expanded") === "true"]));
+        expect(shown).toEqual(open);
+      });
+    };
+    const refreshWith = async (next: Peer[], open: Record<string, boolean>) => {
+      peers = next;
+      await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(screen.queryAllByText(/ relay$/, { selector: "dt" }).map((term) => term.textContent))
+        .toEqual(next.map((entry) => entry.label)));
+      await expectOpen(open);
+    };
+
+    await screen.findByText(birch.label, { selector: "dt" });
+    fireEvent.click(toggle(alder.label));
+    await expectOpen({ [alder.label]: true, [birch.label]: false });
+    // A new peer ahead of it and a reorder must not move the open state.
+    await refreshWith([cedar, birch, alder], { [alder.label]: true, [birch.label]: false, [cedar.label]: false });
+    // A peer that leaves and comes back starts closed again.
+    await refreshWith([cedar, birch], { [birch.label]: false, [cedar.label]: false });
+    await refreshWith([alder, cedar, birch], { [alder.label]: false, [birch.label]: false, [cedar.label]: false });
+  });
+});
 
 function settingsSnapshot(): DesktopSettingsSnapshot {
   return {

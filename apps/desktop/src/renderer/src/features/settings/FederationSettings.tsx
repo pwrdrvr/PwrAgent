@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Select } from "../../components/Select";
 import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
+import { FederationPeerCapabilities } from "./FederationPeerCapabilities";
+import { usePendingIds } from "./usePendingIds";
 import { FederationTailscaleSection } from "./FederationTailscaleSection";
 import {
   isLoopbackListenHost,
@@ -21,7 +23,6 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import type {
   FederationConnectionState,
-  FederationCapability,
   FederationDiagnosticEvent,
   FederationEndpointStatus,
   FederationHealthStatus,
@@ -112,9 +113,11 @@ export function FederationSettings(props: FederationSettingsProps) {
   );
   const fullInvitesPanelId = useId();
   const launchGuidedSetup = useGuidedSetupLauncher();
-  const [revokingPeerId, setRevokingPeerId] = useState<string>();
-  const [settingRoleFor, setSettingRoleFor] = useState<string>();
-  const [settingIconFor, setSettingIconFor] = useState<string>();
+  // Keyed per instance: requests for different peers overlap, and each must
+  // keep its own pending state until it settles.
+  const revoking = usePendingIds();
+  const settingRole = usePendingIds();
+  const settingIcon = usePendingIds();
   const [confirmingForget, setConfirmingForget] = useState(false);
   // Save asks once more when the save would change this instance's own
   // containment, because peers may keep a contained declaration.
@@ -361,14 +364,14 @@ export function FederationSettings(props: FederationSettingsProps) {
     if (value !== "" && !isCelestialIconId(value)) return;
     if (!props.desktopApi?.setCelestialIcon) return;
     setActionError(undefined);
-    setSettingIconFor(instanceId);
+    settingIcon.start(instanceId);
     props.desktopApi
       .setCelestialIcon({ instanceId, icon: value === "" ? null : value })
       .then(() => loadHealth())
       .catch((err: unknown) =>
         setActionError(err instanceof Error ? err.message : String(err)),
       )
-      .finally(() => setSettingIconFor(undefined));
+      .finally(() => settingIcon.settle(instanceId));
   };
   /**
    * Read how many pinned threads a teardown would affect. A missing API
@@ -406,16 +409,20 @@ export function FederationSettings(props: FederationSettingsProps) {
     pinDisposition: FederationPinDisposition,
   ) => {
     setActionError(undefined);
-    setRevokingPeerId(peerId);
+    revoking.start(peerId);
     props.desktopApi?.revokeFederationPeer?.({ peerId, pinDisposition })
       .then(() => {
-        setRevokeConfirm(undefined);
+        // Close only this peer's confirm: the operator may have opened
+        // another peer's while this revoke was in flight.
+        setRevokeConfirm((current) =>
+          current?.peerId === peerId ? undefined : current,
+        );
         return loadHealth();
       })
       .catch((err: unknown) =>
         setActionError(err instanceof Error ? err.message : String(err)),
       )
-      .finally(() => setRevokingPeerId(undefined));
+      .finally(() => revoking.settle(peerId));
   };
 
   const beginForgetGateway = () => {
@@ -1063,7 +1070,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                   disabled={
                     !effectiveHealth.instanceId
                     || !props.desktopApi?.setCelestialIcon
-                    || settingIconFor === effectiveHealth.instanceId
+                    || settingIcon.has(effectiveHealth.instanceId)
                   }
                   onChange={(event) => {
                     if (!effectiveHealth.instanceId) return;
@@ -1673,27 +1680,33 @@ export function FederationSettings(props: FederationSettingsProps) {
                     {roleLabel(peer.role)} · {statusLabel(peer.status)}
                   </span>
                   <span>
-                    Protocol {peer.protocolVersion ?? "unknown"} ·{" "}
-                    {peer.capabilities.length} capabilities · Instance{" "}
+                    Protocol {peer.protocolVersion ?? "unknown"} · Instance{" "}
                     <code>{peer.id}</code>
                   </span>
                   {peer.canRevoke && props.desktopApi?.setFederationPeerRole ? (
-                    <SettingsField label="Peer access" pending={settingRoleFor === peer.id}
+                    <SettingsField label="Peer access" pending={settingRole.has(peer.id)}
                       help="Contained peers can reply to their users. Requests to operate other instances are blocked."
                       control={<Select value={peer.permissionRole ?? "full"}
                         aria-label={`Peer access for ${peer.label}`}
-                        disabled={settingRoleFor === peer.id}
+                        disabled={settingRole.has(peer.id)}
                         options={[{ value: "full", label: "Full" }, { value: "contained", label: "Contained" }]}
                         onChange={(role) => {
                           if (role !== "full" && role !== "contained") return;
-                          setSettingRoleFor(peer.id);
+                          settingRole.start(peer.id);
                           setActionError(undefined);
                           void props.desktopApi!.setFederationPeerRole!({ peerId: peer.id, role })
                             .then(() => loadHealth())
                             .catch((cause: unknown) => setActionError(cause instanceof Error ? cause.message : String(cause)))
-                            .finally(() => setSettingRoleFor(undefined));
+                            .finally(() => settingRole.settle(peer.id));
                         }} />} />
                   ) : <span>Peer access: {peer.permissionRole === "contained" ? "Contained" : "Full"}</span>}
+                  {peer.receiverPermissions && (
+                    <span>
+                      Remote shells: {peer.receiverPermissions.remoteShells ? "allowed" : "blocked"}
+                      {" · "}Port forwarding: {peer.receiverPermissions.portForwarding === undefined ? "unknown" : peer.receiverPermissions.portForwarding ? "allowed" : "blocked"}
+                      {" · "}Incoming files: {peer.receiverPermissions.filePush ? "allowed" : "blocked"}
+                    </span>
+                  )}
                   {(isOutpost || policy) && peer.status !== "revoked" ? <OutpostHostPolicy label={peer.label}
                     policy={policy} pending={pending} connected={connected} supported={supported} authorized={authorized} reportedAt={reportedAt} /> : null}
                   {peer.assignsLocalRole ? (
@@ -1738,16 +1751,6 @@ export function FederationSettings(props: FederationSettingsProps) {
                       ↓ {formatByteCount(peer.transfer.bytesReceived)}
                     </span>
                   ) : null}
-                  <span>
-                    Available: {formatFederationCapabilities(peer.capabilities)}
-                  </span>
-                  {peer.receiverPermissions && (
-                    <span>
-                      Remote shells: {peer.receiverPermissions.remoteShells ? "allowed" : "blocked"}
-                      {" · "}Port forwarding: {peer.receiverPermissions.portForwarding === undefined ? "unknown" : peer.receiverPermissions.portForwarding ? "allowed" : "blocked"}
-                      {" · "}Incoming files: {peer.receiverPermissions.filePush ? "allowed" : "blocked"}
-                    </span>
-                  )}
                   {peer.unavailableReason ? (
                     <span>{peer.unavailableReason}</span>
                   ) : null}
@@ -1761,7 +1764,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                       value={peer.celestialIcon ?? ""}
                       disabled={
                         !props.desktopApi?.setCelestialIcon
-                        || settingIconFor === peer.id
+                        || settingIcon.has(peer.id)
                       }
                       onChange={(event) =>
                         changeCelestialIcon(peer.id, event.target.value)
@@ -1788,76 +1791,82 @@ export function FederationSettings(props: FederationSettingsProps) {
                       onError={setActionError}
                     />
                   ) : null}
-                  <button
-                    className="button button--secondary"
-                    type="button"
-                    disabled={
-                      peer.status !== "connected" ||
-                      !peer.capabilities.includes("remote_window") ||
-                      !props.desktopApi?.openFederationWindow
-                    }
-                    onClick={() => {
-                      void props.desktopApi?.openFederationWindow?.({
-                        target: { scope: "remote", instanceId: peer.id },
-                      });
-                    }}
-                  >
-                    Browse remote threads
-                  </button>
-                  {peer.canRevoke ? (
-                    revokeConfirm?.peerId === peer.id ? (
-                      <>
-                        <button
-                          className="button button--primary"
-                          type="button"
-                          disabled={revokingPeerId === peer.id}
-                          onClick={() => revokePeer(peer.id, "remember")}
-                        >
-                          {revokingPeerId === peer.id
-                            ? "Revoking..."
-                            : revokeConfirm.impact
-                              ? "Revoke, keep my threads"
-                              : "Confirm revoke"}
-                        </button>
-                        {revokeConfirm.impact ? (
+                  <div className="federation-peer-actions">
+                    <button
+                      className="button button--secondary"
+                      type="button"
+                      disabled={
+                        peer.status !== "connected" ||
+                        !peer.capabilities.includes("remote_window") ||
+                        !props.desktopApi?.openFederationWindow
+                      }
+                      onClick={() => {
+                        void props.desktopApi?.openFederationWindow?.({
+                          target: { scope: "remote", instanceId: peer.id },
+                        });
+                      }}
+                    >
+                      Browse remote threads
+                    </button>
+                    {peer.canRevoke ? (
+                      revokeConfirm?.peerId === peer.id ? (
+                        <>
+                          <button
+                            className="button button--primary"
+                            type="button"
+                            disabled={revoking.has(peer.id)}
+                            onClick={() => revokePeer(peer.id, "remember")}
+                          >
+                            {revoking.has(peer.id)
+                              ? "Revoking..."
+                              : revokeConfirm.impact
+                                ? "Revoke, keep my threads"
+                                : "Confirm revoke"}
+                          </button>
+                          {revokeConfirm.impact ? (
+                            <button
+                              className="button button--ghost"
+                              type="button"
+                              disabled={revoking.has(peer.id)}
+                              onClick={() => revokePeer(peer.id, "forget")}
+                            >
+                              Revoke and forget threads
+                            </button>
+                          ) : null}
                           <button
                             className="button button--ghost"
                             type="button"
-                            disabled={revokingPeerId === peer.id}
-                            onClick={() => revokePeer(peer.id, "forget")}
+                            disabled={revoking.has(peer.id)}
+                            onClick={() => setRevokeConfirm(undefined)}
                           >
-                            Revoke and forget threads
+                            Cancel
                           </button>
-                        ) : null}
+                        </>
+                      ) : (
                         <button
                           className="button button--ghost"
                           type="button"
-                          disabled={revokingPeerId === peer.id}
-                          onClick={() => setRevokeConfirm(undefined)}
+                          disabled={
+                            peer.status === "revoked" ||
+                            revoking.has(peer.id) ||
+                            !props.desktopApi?.revokeFederationPeer
+                          }
+                          onClick={() => beginRevokePeer(peer.id)}
                         >
-                          Cancel
+                          Revoke
                         </button>
-                      </>
-                    ) : (
-                      <button
-                        className="button button--ghost"
-                        type="button"
-                        disabled={
-                          peer.status === "revoked" ||
-                          revokingPeerId === peer.id ||
-                          !props.desktopApi?.revokeFederationPeer
-                        }
-                        onClick={() => beginRevokePeer(peer.id)}
-                      >
-                        Revoke
-                      </button>
-                    )
-                  ) : null}
+                      )
+                    ) : null}
+                  </div>
                   {revokeConfirm?.peerId === peer.id && revokeConfirm.impact ? (
                     <p className="federation-security-note">
                       {describePinImpact(revokeConfirm.impact, peer.label)}
                     </p>
                   ) : null}
+                  <FederationPeerCapabilities
+                    peerLabel={peer.label}
+                    capabilities={peer.capabilities}
+                  />
                 </dd>
               </div>}
               </OutpostHostPolicyRead>;
@@ -2217,105 +2226,6 @@ function formatTransferDetail(transfer: FederationTransferStats): string {
   return `Sent ${formatByteCount(transfer.bytesSent)}, received ${formatByteCount(
     transfer.bytesReceived,
   )} across ${envelopes} envelopes since ${formatTimestamp(transfer.since)}`;
-}
-
-const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
-  peer_roles_v1: "receiver-enforced peer access",
-  member_role_declaration_v1: "declare its own containment",
-  outpost_host_policy_v1: "show Outpost host policy",
-  contained_messaging_upload_v1: "send scoped messaging attachments",
-  remote_window: "open a remote workspace",
-  thread_navigation: "browse and create threads",
-  navigation_snapshot_deltas: "exchange compact navigation updates",
-  navigation_page_deltas_v1: "", // Wire encoding for an existing navigation grant.
-  navigation_group_invalidations: "receive thread group membership changes",
-  thread_grouping: "reorder and collapse sub-threads",
-  // Owner-validated grouping negotiation; thread_grouping grants the action.
-  thread_parent_mutation_v1: "",
-  // Archive promotion negotiation; thread_grouping grants the action.
-  archive_subthread_promotion_v1: "",
-  thread_detail: "read transcripts",
-  turn_control: "prompt, steer, and interrupt",
-  durable_turn_requests_v1: "reconcile durable prompt receipts",
-  durable_steer_requests_v1: "reconcile durable steering receipts",
-  scheduled_actions: "schedule and manage messages",
-  pending_request_control: "handle approvals and questions",
-  environment_actions: "run environments and scripts",
-  remote_project_management_v1: "request project management on an owner",
-  launchpad_metadata: "read launchpad Git metadata",
-  federated_search: "search remote threads",
-  messaging_route: "route messaging threads",
-  messaging_destinations: "retain messaging destinations",
-  messaging_files: "use messaging file and PDF tools",
-  messaging_original_attachments_v1: "export original messaging attachments",
-  pwrsnap_connection: "read PwrSnap availability",
-  gateway_relay: "reach sibling instances",
-  remote_pty: "remote terminal protocol",
-  service_forward_v1: "port forwarding",
-  service_forward_v2: "fast port forwarding",
-  file_push: "file push protocol",
-  thread_handoff: "transfer existing threads",
-  thread_handoff_continuation_v1: "continue threads from a handoff summary",
-  file_pull: "File pull",
-  event_subscriptions: "stream explicitly subscribed events",
-  turn_input_blobs: "transfer turn attachments",
-  resumable_blobs: "resume binary file transfers",
-  // Transport negotiation is informational, not a remote action.
-  transport_brotli: "",
-  shutdown_notice: "receive shutdown notices",
-  navigation_directory_set_events: "announce directory changes",
-  thread_todos: "To-dos and tracked reviews",
-  thread_todo_feed: "stream To-do changes",
-  // Handoff dispatch fields are negotiation, not a remote action.
-  thread_todo_dispatch_target: "",
-  thread_todo_message: "",
-  thread_todo_start_from_message: "",
-  // Plan cards for handoffs ride on turn_control, which the operator grants.
-  thread_todo_plan: "",
-  // Placement of a handoff's thread is negotiation, not a remote action.
-  thread_todo_placement: "",
-  thread_todo_placement_sibling: "",
-  // Storing an Access pick rides on turn_control, which the operator grants.
-  thread_todo_access: "",
-  operator_requests: "operator request queue",
-  operator_questions: "dismiss async questions",
-  thread_mcp_connections: "Thread MCP connections",
-  thread_job_monitor_control: "Change thread Job Monitor settings",
-  turn_queue_reorder: "reorder queued messages",
-  turn_queue_pause: "pause queued messages",
-  // Negotiated support for a dismissal authorized by turn_control.
-  sub_agent_failure_dismissal: "",
-  // Display read sizes are negotiation, not a remote action.
-  thread_display_bulk_reads: "",
-  turn_assistant_reply: "read a turn's reply images",
-  thread_pr_watch_control_v1: "stop and start PR watches",
-  thread_pull_request_merge_v1: "merge pull requests",
-  thread_dependencies_v1: "manage Continue After waits",
-  thread_settle_snooze: "settle threads",
-  thread_git_actions_v1: "switch branches and commit & push",
-  // Keeping a contact's attribution is negotiation, not a remote action.
-  thread_dependency_provenance_v1: "",
-  project_forge_automation: "pause project forge activity",
-  thread_pull_request_auto_fix_v1: "switch Auto-fix for one pull request",
-  thread_research: "view and control Research runs",
-  // Reading and dismissing notices is authorized by thread_detail and
-  // turn_control.
-  agent_notifications: "",
-  // Screenshots on an answer ride on pending_request_control.
-  questionnaire_answer_images_v1: "",
-  // Federated Factory reads and actions ride on thread_navigation and turn_control.
-  factory_federation_v1: "",
-  factory_federation_v2: "",
-};
-
-function formatFederationCapabilities(
-  capabilities: FederationCapability[],
-): string {
-  const labels = capabilities
-    .map((capability) => FEDERATION_CAPABILITY_LABELS[capability])
-    .filter(Boolean);
-  if (labels.length === 0) return "no remote actions advertised";
-  return labels.join(" · ");
 }
 
 /**

@@ -27987,6 +27987,88 @@ button.stack-display__thread,
   line-height: 1.5;
 }
 
+/* A peer's primary actions share one row and wrap rather than stacking. */
+.federation-peer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* A peer's advertised remote actions: a closed disclosure at the end of the
+   peer, so opening it never moves the peer's access or actions. */
+.federation-peer-capabilities {
+  align-self: stretch;
+  min-width: 0;
+}
+
+.federation-peer-capabilities__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  /* 24px for WCAG 2.2 target-size. */
+  min-height: 24px;
+  margin-left: -4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-secondary);
+  /* The `dd` around it is mono; the control is not. */
+  font: 600 12px var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.federation-peer-capabilities__toggle:hover {
+  color: var(--text-primary);
+}
+
+.federation-peer-capabilities__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.federation-peer-capabilities__chevron {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+
+.federation-peer-capabilities__toggle[aria-expanded="true"] .federation-peer-capabilities__chevron {
+  transform: rotate(45deg);
+}
+
+.federation-peer-capabilities__count {
+  color: var(--text-muted);
+  font: 400 11px var(--font-mono);
+}
+
+.federation-peer-capabilities__list {
+  display: grid;
+  /* Two columns fit a peer card in the two-column grid. */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 170px), 1fr));
+  gap: 4px 16px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-secondary);
+  font: 400 12px/1.4 var(--font-sans);
+}
+
+.federation-peer-capabilities__list[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .federation-peer-capabilities__chevron {
+    transition: none;
+  }
+}
+
 /* Celestial identity icon picker: 16px preview + select, in both the
    Configuration card (local instance) and each peer row. */
 .federation-celestial-picker {
