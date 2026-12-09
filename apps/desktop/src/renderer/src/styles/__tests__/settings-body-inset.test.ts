@@ -14,8 +14,10 @@ import { cssRuleBody } from "./css-rule-body";
  */
 describe("Settings card body inset contract", () => {
   it("insets direct text, status, help, sub, and error rows inside settings bodies and top-level field stacks", () => {
+    // `.settings-row__error` is Federation Connection's unreachable-gateway
+    // summary; `.pairing-task` holds the Instances card's empty state.
     const rule = cssRuleBody(
-      ":where(.settings-section__body, .settings-section__body > .settings-fields) > :is(.settings-empty, .settings-field__help, .settings-field__sub, .settings-error)",
+      ":where(.settings-section__body, .settings-section__body > .settings-fields) > :is( .settings-empty, .settings-field__help, .settings-field__sub, .settings-error, .settings-row__error, .pairing-task )",
     );
     expect(rule).toMatch(/\bpadding:\s*12px\s+18px\s*[;}]?/);
     expect(rule).toMatch(/\bmax-width:\s*none\s*[;}]?/);
