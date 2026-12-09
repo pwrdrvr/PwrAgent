@@ -283,4 +283,36 @@ describe("DataTooltipLayer", () => {
       expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     });
   });
+
+  it("lays out an identifier tooltip only when the control opts in", async () => {
+    const branch = "fix/nightly-zig-0-15-linker-flags-for-cross-compiled-macos-arm64-targets";
+    render(<>
+      <span className="tooltip-target" data-testid="prose" data-tooltip="Copy the branch name">Copy</span>
+      <span className="tooltip-target" data-testid="branch" data-tooltip={branch} data-tooltip-format="identifier">
+        fix/nightly…
+      </span>
+      <DataTooltipLayer />
+    </>);
+    const prose = screen.getByTestId("prose");
+    const identifier = screen.getByTestId("branch");
+
+    enter(prose);
+    expect(screen.getByRole("tooltip").querySelector(".identifier-tooltip")).toBeNull();
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Copy the branch name");
+
+    enter(identifier, prose);
+    const tooltip = screen.getByRole("tooltip");
+    // Drawn as filled lines; described as the whole value, once.
+    expect([...tooltip.querySelectorAll(".identifier-tooltip__line")].map((line) => line.textContent)).toEqual([
+      "fix/nightly-zig-0-15-linker-flags-for-cross-compiled-",
+      "macos-arm64-targets",
+    ]);
+    expect(identifier).toHaveAccessibleDescription(branch);
+
+    // Dropping the format while it shows goes back to the prose rules.
+    act(() => identifier.removeAttribute("data-tooltip-format"));
+    await waitFor(() => {
+      expect(screen.getByRole("tooltip").querySelector(".identifier-tooltip")).toBeNull();
+    });
+  });
 });

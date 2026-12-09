@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import "../src/renderer/src/styles/app.css";
+import { DataTooltipLayer } from "../src/renderer/src/lib/DataTooltipLayer";
 import {
   SidebarThreadCardHost,
   type SidebarThreadCardHandle,
@@ -123,6 +124,26 @@ export const threadInfoCardScenarios = {
         ancestorTitle: "PwrDrvr",
       }),
     ],
+  },
+  // A branch and worktree too long for the row: hovering each shows the
+  // whole value as an identifier tooltip. The second folder is long enough
+  // to be elided in the middle.
+  identifiers: {
+    ...common,
+    folders: [
+      {
+        label: "harbor-build",
+        path: "/Users/avery/.pwragent/worktrees/q7k2m9xp/harbor-build/packages/cross-toolchain/zig-linker-flags",
+        kind: "worktree",
+      },
+      {
+        label: "route-optimizer",
+        path: "/Volumes/Archive/clients/northwind-logistics/monorepo-snapshots/2026-11-30/services/route-optimizer/vendor/third_party/zig-cross-toolchain-patches/darwin-arm64/linker-scripts",
+        kind: "local",
+      },
+    ],
+    branch: { name: "fix/nightly-zig-0-15-linker-flags-for-cross-compiled-macos-arm64-targets", kind: "worktree" },
+    base: branchAhead,
   },
 } satisfies Record<string, ThreadInfoRowFacts>;
 
@@ -293,6 +314,7 @@ createRoot(document.getElementById("root")!).render(
   ) : (
     <div style={{ padding: 24 }}>
       <FixtureCard testId="card" pointedFact={pointed} />
+      <DataTooltipLayer />
     </div>
   ),
 );

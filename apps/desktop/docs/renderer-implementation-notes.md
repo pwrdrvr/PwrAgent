@@ -51,6 +51,16 @@ says when to read this document. Relative links were updated for this location.
     rewrite makes the text fit. The thread card uses it for its title and its
     branch, to-do, machine and model rows; a row whose value the card never
     shows, such as a folder's path, always has its tooltip.
+  - **A branch name or a path opts into `data-tooltip-format="identifier"`.**
+    The layer then draws it through `IdentifierTooltipText`: mono, lines
+    decided in columns by `layoutIdentifierTooltip` (end after a `/`, fill a
+    line rather than strand a short first segment such as `fix/`, cut a long
+    name after a `-`, `_` or `.`), and a value past three lines elided in the
+    middle.
+    Put several values on separate lines with `\n` (a thread's folders). The
+    hidden label gives a screen reader the whole value. Prose tooltips keep
+    `PathWrappingText`; never change every plain tooltip's text rules to fix
+    one kind of value.
   - **A window shows one plain tooltip at a time.** Every hook instance,
     including the one `DataTooltipLayer` owns, takes a module-level slot on
     `show`, which hides the instance that held it. Without the slot, a hovered
