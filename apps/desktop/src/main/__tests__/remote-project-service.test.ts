@@ -14,6 +14,11 @@ import { RemoteProjectService } from "../federation/remote-project-service";
 import { FEDERATION_COLLECTION_PAGE_BYTES } from "../federation/federation-collection-reads";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, realpath: vi.fn(fs.realpath) };
+});
+
 
 let home: string;
 let root: string;
@@ -23,6 +28,7 @@ beforeEach(async () => {
   await mkdir(root);
 });
 afterEach(async () => {
+  vi.mocked(realpath).mockReset();
   await rm(home, { recursive: true, force: true });
 });
 
@@ -145,6 +151,22 @@ it("never removes or registers an unrelated folder that replaced a clone's claim
   });
   await expect(service.handle("viewer", "clone", cloneRequest(root))).rejects.toThrow("could not safely clean up");
   expect((await stat(path.join(root, "sample", "keep"))).isFile()).toBe(true);
+  expect(register).not.toHaveBeenCalled();
+});
+
+it("refuses an escaping realpath even when the earlier directory check accepted the entry", async () => {
+  const entry = path.join(root, "changing");
+  await mkdir(entry);
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  vi.mocked(realpath).mockImplementation(async (candidate, options) => {
+    if (candidate === entry) return home;
+    return await actual.realpath(candidate, options);
+  });
+  const register = vi.fn(async () => {});
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register });
+  await expect(service.handle("viewer", "register", {
+    action: "register", location: { root, segments: ["changing"] },
+  })).rejects.toThrow("outside the allowed");
   expect(register).not.toHaveBeenCalled();
 });
 
