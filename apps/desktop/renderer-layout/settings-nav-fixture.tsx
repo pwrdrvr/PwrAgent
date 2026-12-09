@@ -5,6 +5,13 @@ import { SettingsScreen, type SettingsSection } from "../src/renderer/src/featur
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { createSettingsSnapshot } from "../src/renderer/src/test/settings-snapshot";
+import {
+  checkFocusRingContainment,
+  checkInteractiveHitTests,
+  checkNoHorizontalOverflow,
+  describeElement,
+  type InvariantViolation,
+} from "./ui-invariants";
 import "../src/renderer/src/styles/app.css";
 
 // The real Settings screen. By default it has no settings snapshot yet: the
@@ -20,6 +27,10 @@ document.documentElement.setAttribute("data-platform", "darwin");
 
 const pane = params.get("pane") as SettingsSection | null;
 const snapshot = pane ? createSettingsSnapshot() : undefined;
+// `?gateway=off`: the PwrAgent MCP gateway is switched off in config.
+if (snapshot && params.get("gateway") === "off") {
+  snapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as typeof snapshot.general.mcpGatewayEnabled;
+}
 
 const settings: DesktopSettingsState = {
   clearSecret: async () => true,
@@ -34,19 +45,140 @@ const settings: DesktopSettingsState = {
 };
 
 // One contrived Linear connection, so its paste switch exists to be found.
-const connections: McpConnectionStatus[] = params.get("linear") === "1"
-  ? [{
-      id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.example/mcp",
-      authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1,
-      configured: true, state: "ready", linearPasteImages: true,
-    }]
-  : [];
+const linear: McpConnectionStatus = {
+  id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.example/mcp",
+  authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1,
+  configured: true, state: "ready", linearPasteImages: true,
+};
+// `?mcp=rows`: managed connections in each placement the row draws: working
+// (actions in the drawer), a lapsed sign-in and a never-signed-in server
+// (actions on the row), not offered, a local command and a local IPC server.
+// Long names and addresses stress the narrow widths.
+const managedRows: McpConnectionStatus[] = [
+  { ...linear, selectForNewThreads: true, projectToolApprovals: [{ repository: "github.com/example/a-rather-long-repository-name", toolApproval: "approve" }] },
+  { id: "datadog", displayName: "Datadog observability for the platform team", serverUrl: "https://mcp.datadoghq.example/api/unstable/mcp-server/mcp", authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: true, state: "ready" },
+  { id: "sentry", displayName: "Sentry", serverUrl: "https://mcp.sentry.example/mcp", authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: true, state: "reauthorization_required" },
+  { id: "notion", displayName: "Notion", serverUrl: "https://mcp.notion.example/mcp", authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: false, state: "disconnected" },
+  { id: "cloudflare", displayName: "Cloudflare", serverUrl: "https://mcp.cloudflare.example/mcp", authMode: "oauth", kind: "remote", enabled: false, createdAt: 1, updatedAt: 1, configured: true, state: "ready" },
+  { id: "files", displayName: "Project files", serverUrl: "stdio:files", authMode: "none", kind: "stdio", enabled: true, createdAt: 1, updatedAt: 1, configured: true, state: "ready",
+    stdio: { command: "/usr/local/bin/project-files-mcp", args: ["--root", "/Users/operator/src/a-rather-long-project-folder"], env: [] } },
+  { id: "native", displayName: "Native app", serverUrl: "unix:///tmp/native-app/server.sock#/mcp", authMode: "none", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: true, state: "ready" },
+];
+const connections: McpConnectionStatus[] = params.get("mcp") === "rows"
+  ? managedRows
+  : params.get("linear") === "1" ? [linear] : [];
 const desktopApi: DesktopApi = {
   platform: "darwin",
   listMcpConnections: async () => ({ connections, linearPasteImages: true }),
+  listMcpConnectionTools: async (request: { connectionId: string }) => ({
+    connectionId: request.connectionId,
+    tools: ["list_issues", "get_issue", "save_issue", "list_projects", "save_comment"],
+    fetchedAt: 1,
+  }),
   listCodexMcpServers: async () => ({ codexHome: "/fixture/.codex", detail: "toolsAndAuthOnly", servers: [] }),
   setLinearPasteImages: async () => undefined,
-};
+  setMcpConnectionEnabled: async () => undefined,
+  setMcpConnectionSelectForNewThreads: async () => undefined,
+  setMcpConnectionToolApproval: async () => undefined,
+  setMcpConnectionProjectToolApproval: async () => undefined,
+  // The setters answer nothing the pane reads back; the rows re-read the list.
+} as unknown as DesktopApi;
+
+/**
+ * Settings → Plugins & MCPs → PwrAgent gateway: the status strip and the
+ * managed connection rows. Each switch, select or button that a row's policy
+ * or the strip pins to the end must end its row; nothing overflows or hides
+ * another control.
+ */
+function checkMcpGatewayInvariants() {
+  const section = document.querySelector<HTMLElement>(".mcp-gateway-status")?.closest<HTMLElement>(".settings-panel") ?? null;
+  if (!section) throw new Error("PwrAgent gateway section not found");
+  const overflow = checkNoHorizontalOverflow(section, { surface: "mcp-gateway" });
+  const hits = checkInteractiveHitTests(section, { surface: "mcp-gateway", clipElement: section, probeCorners: true });
+  const violations: Array<InvariantViolation | { invariant: "control-ends-row" | "row-name-readable"; surface: string; target: string; detail: string }> = [
+    ...overflow.violations,
+    ...hits.violations,
+  ];
+
+  // Controls that end their row: the strip's switch, and each drawer policy
+  // row's switch. A row lays out label-first in a grid, so its control's
+  // right edge is the row's content-box right edge.
+  let endChecks = 0;
+  const ends: Array<[HTMLElement, HTMLElement]> = [];
+  const strip = section.querySelector<HTMLElement>(".mcp-gateway-status");
+  const stripSwitch = strip?.querySelector<HTMLElement>(":scope > [role=switch]");
+  if (strip && stripSwitch) ends.push([strip, stripSwitch]);
+  for (const item of section.querySelectorAll<HTMLElement>(".settings-mcp-row__policy-item")) {
+    const control = item.querySelector<HTMLElement>(":scope > [role=switch]");
+    if (control) ends.push([item, control]);
+  }
+  for (const [row, control] of ends) {
+    const style = getComputedStyle(row);
+    const rowRight = row.getBoundingClientRect().right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
+    const controlRect = control.getBoundingClientRect();
+    endChecks += 1;
+    if (Math.abs(controlRect.right - rowRight) > 1) {
+      violations.push({
+        invariant: "control-ends-row",
+        surface: "mcp-gateway",
+        target: describeElement(control),
+        detail: `control right ${controlRect.right.toFixed(1)} vs row content right ${rowRight.toFixed(1)}`,
+      });
+    }
+  }
+
+  // Each row's name, the disclosure that opens it, stays readable: it once
+  // squeezed to 0px beside a lapsed sign-in's buttons. A name may ellipsize
+  // only after the tool count beside it has yielded, and keeps 120px.
+  let namesChecked = 0;
+  const shownWidth = (element: HTMLElement, clip: HTMLElement) => Math.max(0,
+    Math.min(element.getBoundingClientRect().right, clip.getBoundingClientRect().right)
+    - element.getBoundingClientRect().left);
+  for (const name of section.querySelectorAll<HTMLElement>("article.settings-mcp-row .settings-mcp-row__name")) {
+    const toggle = name.closest<HTMLElement>(".settings-mcp-row__toggle")!;
+    const meta = toggle.querySelector<HTMLElement>(".settings-mcp-row__meta");
+    namesChecked += 1;
+    const shown = shownWidth(name, toggle);
+    if (shown + 2 >= name.scrollWidth) continue;
+    const metaShown = meta ? shownWidth(meta, toggle) : 0;
+    if (shown < 120 || metaShown > 1) {
+      violations.push({
+        invariant: "row-name-readable",
+        surface: "mcp-gateway",
+        target: describeElement(name),
+        detail: `row name shows ${shown.toFixed(1)}px of ${name.scrollWidth}px while its tool count shows ${metaShown.toFixed(1)}px`,
+      });
+    }
+  }
+
+  // Keyboard focus on the strip's switch stays inside the section.
+  if (stripSwitch) {
+    stripSwitch.focus({ focusVisible: true } as FocusOptions);
+    violations.push(...checkFocusRingContainment(stripSwitch, section, {
+      surface: "mcp-gateway",
+      alreadyFocused: true,
+      requireFocusVisible: false,
+    }));
+    stripSwitch.blur();
+  }
+
+  return {
+    violations,
+    checkedControls: overflow.checkedControls,
+    hitTestedControls: hits.checked,
+    endChecks,
+    namesChecked,
+    policyRows: section.querySelectorAll(".settings-mcp-row__policy-item").length,
+    rows: section.querySelectorAll("article.settings-mcp-row").length,
+  };
+}
+
+declare global {
+  interface Window {
+    mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
+  }
+}
+window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
 
 // Settings fills a window-height flex parent in the app, which is what bounds
 // the nav's lane; without one the lane grows to its content and never scrolls.

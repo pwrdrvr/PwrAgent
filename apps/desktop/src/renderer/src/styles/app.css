@@ -24730,6 +24730,42 @@ button.stack-display__thread,
   border-top: 1px solid var(--border-subtle);
 }
 
+/* A managed row's header wraps: the name keeps room to be read and clicked,
+   and its chips, actions and Offer move to a line of their own, still at the
+   row's end, when they do not fit beside it. Without the wrap a row with a
+   lapsed sign-in squeezed its name to 0px at a 960px window. */
+.settings-mcp-row--managed .settings-mcp-row__main {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.settings-mcp-row--managed .settings-mcp-row__toggle {
+  flex: 1 1 240px;
+}
+
+/* In a narrow header the tool count yields before the name: both ellipsize,
+   and flex shrinks them by width, so the long name lost most. */
+.settings-mcp-row--managed .settings-mcp-row__meta {
+  flex-shrink: 1000;
+}
+
+.settings-mcp-row__controls {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+.settings-mcp-row__controls > .settings-mcp-row__actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 /* Offer, the policy switch flipped most, stays on the row itself. */
 .settings-mcp-row__offer {
   display: flex;

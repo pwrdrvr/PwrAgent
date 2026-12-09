@@ -3960,125 +3960,132 @@ function ManagedMcpConnectionRow(props: {
                   : toolsMeta}
           </span>
         </button>
-        <div className="settings-mcp-row__chips">
-          {AVAILABILITY_CHIP_STATES.has(setup.state)
-            || Boolean(githubSetupProblem)
-            || (sandboxer && sandboxerCannotStart(connection)) ? (
-            <span className={`settings-pathrow__chip${chipToneClass(setup.tone)}`}>
-              {setup.headline}
-            </span>
-          ) : null}
-          {couldNotStart ? (
-            <span className={`settings-pathrow__chip${chipToneClass("err")}`}>
-              Could not start
-            </span>
-          ) : runningIn > 0 ? (
-            <span
-              className={`settings-pathrow__chip${chipToneClass("ok")}`}
-              title={`${connection.displayName} has ${runningIn} live thread ${runningIn === 1 ? "session" : "sessions"} on this computer. Native MCP and tool search use separate sessions. Settings tests are excluded; a particular thread may still need reconnecting.`}
-            >
-              Running · {runningIn === 1 ? "1 session" : `${runningIn} sessions`}
-            </span>
-          ) : null}
-          {showAuthChip ? (
-            <span
-              className={`settings-pathrow__chip${chipToneClass(auth.tone)}`}
-              title={auth.description}
-            >
-              {auth.label}
-            </span>
-          ) : null}
-        </div>
-        <div className="settings-mcp-row__actions">
-          {/* Nothing to test until the CLI is signed in to a usable account. */}
-          {sandboxer && !listable ? null : (
-            <button
-              className="button button--secondary"
-              disabled={disabled || !listable || inventory?.status === "loading" || inventory?.status === "unavailable"}
-              title={listable
-                ? ipc ? `Open and close an MCP session to test ${connection.displayName}. This can consume a one-use ticket; approve a fresh ticket before connecting a thread.`
-                  : `Verify ${connection.displayName} by connecting and reading its available tools.`
-                : setup.detail}
-              type="button"
-              onClick={testConnection}
-            >
-              {testResult?.status === "testing" ? "Testing..." : "Test connection"}
-            </button>
-          )}
-          {/*
-            * The wait stands where the Authorize the operator clicked was,
-            * with its way out beside it. It used to be a disabled "Working..."
-            * here and a Stop waiting at the top of the card, which on a long
-            * list was a screen away from the row it stopped.
-            */}
-          {props.authorizing && !localSandboxer ? (
-            <SignInWait
-              name={connection.displayName}
-              title={`Stop waiting for ${connection.displayName}. The sign-in page already open in your browser stops working; start again for a fresh one.`}
-              onCancel={props.onCancelAuthorization}
-            />
-          ) : (
-            <>
-              {localSandboxer ? (
-                <>
-                  {!connection.configured && connectHosted ? (
-                    <button className="button button--secondary" disabled={disabled} type="button" onClick={connectHosted}>
-                      Connect Sandboxer
+        {/*
+          * Chips, actions and Offer move to their own line together when the
+          * row is too narrow for them beside the name. Kept in one row they
+          * squeezed the name (the row's disclosure) to nothing.
+          */}
+        <div className="settings-mcp-row__controls">
+          <div className="settings-mcp-row__chips">
+            {AVAILABILITY_CHIP_STATES.has(setup.state)
+              || Boolean(githubSetupProblem)
+              || (sandboxer && sandboxerCannotStart(connection)) ? (
+              <span className={`settings-pathrow__chip${chipToneClass(setup.tone)}`}>
+                {setup.headline}
+              </span>
+            ) : null}
+            {couldNotStart ? (
+              <span className={`settings-pathrow__chip${chipToneClass("err")}`}>
+                Could not start
+              </span>
+            ) : runningIn > 0 ? (
+              <span
+                className={`settings-pathrow__chip${chipToneClass("ok")}`}
+                title={`${connection.displayName} has ${runningIn} live thread ${runningIn === 1 ? "session" : "sessions"} on this computer. Native MCP and tool search use separate sessions. Settings tests are excluded; a particular thread may still need reconnecting.`}
+              >
+                Running · {runningIn === 1 ? "1 session" : `${runningIn} sessions`}
+              </span>
+            ) : null}
+            {showAuthChip ? (
+              <span
+                className={`settings-pathrow__chip${chipToneClass(auth.tone)}`}
+                title={auth.description}
+              >
+                {auth.label}
+              </span>
+            ) : null}
+          </div>
+          <div className="settings-mcp-row__actions">
+            {/* Nothing to test until the CLI is signed in to a usable account. */}
+            {sandboxer && !listable ? null : (
+              <button
+                className="button button--secondary"
+                disabled={disabled || !listable || inventory?.status === "loading" || inventory?.status === "unavailable"}
+                title={listable
+                  ? ipc ? `Open and close an MCP session to test ${connection.displayName}. This can consume a one-use ticket; approve a fresh ticket before connecting a thread.`
+                    : `Verify ${connection.displayName} by connecting and reading its available tools.`
+                  : setup.detail}
+                type="button"
+                onClick={testConnection}
+              >
+                {testResult?.status === "testing" ? "Testing..." : "Test connection"}
+              </button>
+            )}
+            {/*
+              * The wait stands where the Authorize the operator clicked was,
+              * with its way out beside it. It used to be a disabled "Working..."
+              * here and a Stop waiting at the top of the card, which on a long
+              * list was a screen away from the row it stopped.
+              */}
+            {props.authorizing && !localSandboxer ? (
+              <SignInWait
+                name={connection.displayName}
+                title={`Stop waiting for ${connection.displayName}. The sign-in page already open in your browser stops working; start again for a fresh one.`}
+                onCancel={props.onCancelAuthorization}
+              />
+            ) : (
+              <>
+                {localSandboxer ? (
+                  <>
+                    {!connection.configured && connectHosted ? (
+                      <button className="button button--secondary" disabled={disabled} type="button" onClick={connectHosted}>
+                        Connect Sandboxer
+                      </button>
+                    ) : null}
+                    <SandboxerSetupAction
+                      connection={connection}
+                      desktopApi={props.desktopApi}
+                      disabled={disabled}
+                      onNotice={props.onNotice}
+                    />
+                    <button
+                      className="button button--secondary"
+                      disabled={disabled}
+                      type="button"
+                      onClick={props.onAuthorize}
+                    >
+                      {props.authorizing ? "Checking status..." : "Refresh status"}
                     </button>
-                  ) : null}
-                  <SandboxerSetupAction
-                    connection={connection}
+                  </>
+                ) : app ? (
+                  <LocalConnectionActions
+                    app={app}
+                    busy={props.busy}
+                    configured={connection.configured}
                     desktopApi={props.desktopApi}
-                    disabled={disabled}
+                    disabled={props.disabled}
+                    status={localStatus}
+                    onChanged={refreshStatus}
                     onNotice={props.onNotice}
                   />
-                  <button
-                    className="button button--secondary"
-                    disabled={disabled}
-                    type="button"
-                    onClick={props.onAuthorize}
-                  >
-                    {props.authorizing ? "Checking status..." : "Refresh status"}
-                  </button>
-                </>
-              ) : app ? (
-                <LocalConnectionActions
-                  app={app}
-                  busy={props.busy}
-                  configured={connection.configured}
-                  desktopApi={props.desktopApi}
-                  disabled={props.disabled}
-                  status={localStatus}
-                  onChanged={refreshStatus}
-                  onNotice={props.onNotice}
-                />
-              ) : manageOnRow ? authorizeButton : null}
-              {manageOnRow ? disconnectButton : null}
-              {manageOnRow ? editAndRemoveButtons : null}
-            </>
-          )}
-        </div>
-        {/*
-          * The one policy switch an operator flips often, so it stays on the
-          * row while the rest waits in the drawer. Withheld until PwrAgent
-          * holds credentials, like the rest of the policy.
-          */}
-        {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
-          <div className="settings-mcp-row__offer">
-            <span aria-hidden="true" className="settings-mcp-row__offer-label">
-              Offer to threads
-            </span>
-            <SettingsSwitch
-              checked={connection.enabled}
-              // The gateway strip above already states the reason every
-              // connection is off, and the row's own state line repeats it, so
-              // this reads as a consequence rather than a dead control.
-              disabled={disabled || !props.gatewayEnabled}
-              label={`Offer ${connection.displayName} to threads`}
-              onChange={props.onAvailabilityChange}
-            />
+                ) : manageOnRow ? authorizeButton : null}
+                {manageOnRow ? disconnectButton : null}
+                {manageOnRow ? editAndRemoveButtons : null}
+              </>
+            )}
           </div>
-        ) : null}
+          {/*
+            * The one policy switch an operator flips often, so it stays on the
+            * row while the rest waits in the drawer. Withheld until PwrAgent
+            * holds credentials, like the rest of the policy.
+            */}
+          {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
+            <div className="settings-mcp-row__offer">
+              <span aria-hidden="true" className="settings-mcp-row__offer-label">
+                Offer to threads
+              </span>
+              <SettingsSwitch
+                checked={connection.enabled}
+                // The gateway strip above already states the reason every
+                // connection is off, and the row's own state line repeats it, so
+                // this reads as a consequence rather than a dead control.
+                disabled={disabled || !props.gatewayEnabled}
+                label={`Offer ${connection.displayName} to threads`}
+                onChange={props.onAvailabilityChange}
+              />
+            </div>
+          ) : null}
+        </div>
       </div>
       {props.authorizing && !localSandboxer ? (
         <McpSignInPanel
