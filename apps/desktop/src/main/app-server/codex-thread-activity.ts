@@ -57,6 +57,8 @@ type ActivityEvidence = {
   readonly statusWatermark: number;
   /** Advances only on lifecycle events, not read-only thread snapshots. */
   readonly lifecycleStatusWatermark: number;
+  /** List request order is tracked separately so listings cannot suppress lifecycle delivery. */
+  readonly listingStatusWatermark: number;
   readonly origins: readonly { readonly owner: StartingTurnOrigin; readonly value: StartingTurnOrigin; readonly order: number }[];
   readonly admissions: readonly ReviewAdmission[];
   readonly reviewStarts: readonly ReviewStartAttempt[];
@@ -99,8 +101,8 @@ export type CodexThreadActivityEvent =
   | { type: "retryUpdated"; owner: object; patch: CodexOperationPatch }
   | { type: "retryReleased"; owner: object }
   | { type: "observe"; observation: CodexStatusObservation; order: number; source?: "lifecycle" | "read" }
-  | { type: "seed"; status?: AppServerThreadStatus; order: number }
-  | { type: "acknowledgeObservation"; observation: CodexStatusObservation }
+  | { type: "seed"; status: AppServerThreadStatus; sequence: number; order: number }
+  | { type: "acknowledgeObservation"; observation: CodexStatusObservation; sequence: number }
   | { type: "restoreObservation"; sequence: number; previous?: CodexStatusObservation; order: number }
   | { type: "originAdded"; origin: StartingTurnOrigin; order: number }
   | { type: "originRemoved"; origin: StartingTurnOrigin }
@@ -115,7 +117,7 @@ export type CodexThreadActivityEvent =
   | { type: "reviewChildUnlinked"; key: string };
 
 export function idleCodexThreadActivity(): CodexThreadActivity {
-  return { phase: "idle", turns: [], operations: [], deliveries: [], statusWatermark: 0, lifecycleStatusWatermark: 0, origins: [], admissions: [], reviewStarts: [], liveReviews: [], reviewChildren: [] };
+  return { phase: "idle", turns: [], operations: [], deliveries: [], statusWatermark: 0, lifecycleStatusWatermark: 0, listingStatusWatermark: 0, origins: [], admissions: [], reviewStarts: [], liveReviews: [], reviewChildren: [] };
 }
 
 export function activeCodexOperation(state: Pick<CodexThreadActivity, "operations">): CodexOperationReceipt | undefined {
@@ -128,7 +130,7 @@ function classify(evidence: ActivityEvidence): CodexThreadActivity {
     turns: evidence.turns, operations: evidence.operations, deliveries: evidence.deliveries, reservation: evidence.reservation,
     providerStatus: evidence.providerStatus, providerOrder: evidence.providerOrder,
     observation: evidence.observation, statusWatermark: evidence.statusWatermark,
-    lifecycleStatusWatermark: evidence.lifecycleStatusWatermark, origins: evidence.origins,
+    lifecycleStatusWatermark: evidence.lifecycleStatusWatermark, listingStatusWatermark: evidence.listingStatusWatermark, origins: evidence.origins,
     admissions: evidence.admissions, reviewStarts: evidence.reviewStarts, liveReviews: evidence.liveReviews, reviewChildren: evidence.reviewChildren,
   };
   if (evidence.liveReviews.length) return { ...evidence, phase: "started", source: "review", review: evidence.liveReviews[0]!.record };
@@ -266,16 +268,14 @@ export function transition(
       });
     }
     case "seed":
-      // A matching list can acknowledge an observation while another list
-      // still carries an older active row. Only lifecycle evidence can reopen
-      // a thread whose provider status has already settled.
-      if (event.status === "active" && state.lifecycleStatusWatermark > 0
-        && state.providerStatus !== undefined && state.providerStatus !== "active") return state;
-      return event.status ? classify({ ...state, providerStatus: event.status,
+      if (event.sequence < Math.max(state.statusWatermark, state.listingStatusWatermark)) return state;
+      return classify({ ...state, providerStatus: event.status, listingStatusWatermark: event.sequence,
         providerOrder: event.status === "active" ? state.providerOrder ?? event.order : undefined,
-      }) : state;
+      });
     case "acknowledgeObservation":
-      return state.observation === event.observation ? classify({ ...state, observation: undefined }) : state;
+      if (state.observation !== event.observation
+        || event.sequence < Math.max(state.statusWatermark, state.listingStatusWatermark)) return state;
+      return classify({ ...state, observation: undefined, listingStatusWatermark: event.sequence });
     case "restoreObservation":
       return state.observation?.sequence !== event.sequence ? state : classify({ ...state,
         observation: event.previous, providerStatus: event.previous?.status,

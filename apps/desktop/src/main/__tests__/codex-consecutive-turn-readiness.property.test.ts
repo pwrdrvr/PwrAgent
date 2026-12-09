@@ -356,6 +356,57 @@ describe("Codex consecutive turn readiness", () => {
     }
   });
 
+  it("keeps provider-only activity busy when an older idle listing lands after acknowledgement", async () => {
+    const identity = { backend: "codex" as const, threadId: "workspace" };
+    const row: AppServerThreadSummary = {
+      id: identity.threadId, source: identity.backend, title: "Workspace", titleSource: "explicit",
+      linkedDirectories: [], updatedAt: 1, threadStatus: "idle",
+    };
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start", "thread/list"] } });
+    const staleListEntered = Promise.withResolvers<void>();
+    const releaseStaleList = Promise.withResolvers<void>();
+    const listThreads = codexClient.listThreads.bind(codexClient);
+    vi.spyOn(codexClient, "listThreads").mockImplementation(async (params, diagnostics) => {
+      if (params?.filter !== "Workspace") return listThreads(params, diagnostics);
+      staleListEntered.resolve();
+      await releaseStaleList.promise;
+      return [row];
+    });
+    const owner = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+
+    let staleList: Promise<AppServerThreadSummary[]> | undefined;
+    try {
+      staleList = owner.listThreads({ backend: "codex", filter: "Workspace", forceRefresh: true });
+      await staleListEntered.promise;
+      await codexClient.emit({
+        method: "thread/status/changed",
+        params: { threadId: row.id, status: { type: "active", activeFlags: [] } },
+      });
+      codexClient.setThreads([{ ...row, threadStatus: "active" }]);
+      await owner.listThreads({ backend: "codex", forceRefresh: true });
+
+      releaseStaleList.resolve();
+      const lateRows = await staleList;
+      const occupiedAfterLateList = owner.isThreadTurnOccupied(identity);
+      const freshRows = await owner.listThreads({ backend: "codex", forceRefresh: true });
+
+      expect({
+        lateStatus: lateRows[0]?.threadStatus, occupiedAfterLateList,
+        freshStatus: freshRows[0]?.threadStatus, occupiedAfterFreshList: owner.isThreadTurnOccupied(identity),
+      }).toEqual({
+        lateStatus: "active", occupiedAfterLateList: true,
+        freshStatus: "active", occupiedAfterFreshList: true,
+      });
+      await expect(owner.startTurn({ ...identity, input: [{ type: "text", text: "Follow-up" }] })).rejects.toThrow("already active");
+    } finally {
+      releaseStaleList.resolve();
+      await staleList?.catch(() => undefined);
+      await owner.close();
+    }
+  });
+
   it("waits for owner admission after a workspace turn completes", async () => {
     const identity = { backend: "codex" as const, threadId: "workspace" };
     const codexClient = new MockBackendClient({

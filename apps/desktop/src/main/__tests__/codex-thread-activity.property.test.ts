@@ -166,12 +166,18 @@ function exerciseSession(model: LegacyProjection, real: { state: CodexThreadActi
     if (session.staleRead) observe("active", real.order - 20);
     if (model.observation) {
       const acknowledged = model.observation;
+      const lateListSequence = ++real.order;
       model.observation = undefined;
-      send({ type: "acknowledgeObservation", observation: acknowledged });
+      send({ type: "acknowledgeObservation", observation: acknowledged, sequence: ++real.order });
       // A delayed read remains stale even after list acknowledges idle.
       observe("active", model.watermark - 1);
       // A second inventory can still carry the active row that preceded idle.
-      send({ type: "seed", status: "active", order: ++real.order });
+      send({ type: "seed", status: "active", sequence: lateListSequence, order: ++real.order });
+      model.providerActive = true;
+      send({ type: "seed", status: "active", sequence: ++real.order, order: ++real.order });
+      send({ type: "seed", status: "idle", sequence: lateListSequence, order: ++real.order });
+      model.providerActive = false;
+      send({ type: "seed", status: "idle", sequence: ++real.order, order: ++real.order });
     }
   }
   if (model.compact) {

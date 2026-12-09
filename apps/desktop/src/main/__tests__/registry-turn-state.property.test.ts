@@ -113,7 +113,10 @@ it("does not restore a synthetic start observation over a newer provider termina
   const terminal = state.statusObservation("thread")!;
   state.restoreObservation("thread", 2, previous);
   expect(state.statusObservation("thread")).toBe(terminal);
-  state.acknowledgeObservation("thread", terminal);
+  state.acknowledgeObservation("thread", terminal, 2);
+  expect(state.statusObservation("thread")).toBe(terminal);
+  state.acknowledgeObservation("thread", terminal, 4);
+  expect(state.statusObservation("thread")).toBeUndefined();
   state.observeStatus("thread", "active", 2);
   expect(state.hasActiveTurn("thread")).toBe(false);
   expect(state.statusWatermark("thread")).toBe(3);
