@@ -67,7 +67,7 @@ export class RemoteProjectService {
 
   abortClones(): void {
     for (const receipt of this.receipts.values()) {
-      if (receipt.cancellable) receipt.controller.abort(new Error("The owning instance is stopping."));
+      if (!receipt.done) receipt.controller.abort(new Error("The owning instance is stopping."));
     }
   }
 
@@ -243,7 +243,7 @@ export class RemoteProjectService {
       });
       const verifyStaging = await this.claimStagingFolder(root, staging);
       let cleanup = true;
-      let published: string;
+      let verifyPublished: () => Promise<string>;
       try {
         await (this.options.clone ?? runRemoteProjectClone)({
           cwd: staging, url: request.url, branch: request.branch, signal,
@@ -253,10 +253,10 @@ export class RemoteProjectService {
         this.assertGrant(source);
         await verifyStaging();
         signal.throwIfAborted();
-        // Once publication starts, keep the copy and registration joined to
-        // owner shutdown. Cancelling now could leave a fractional checkout.
+        // Only owner shutdown can cancel after publication starts. A failed
+        // publication can leave an incomplete checkout for the owner to inspect.
         finishCheckout();
-        published = await this.publishCheckout(source, staging, { root, segments: [name] });
+        verifyPublished = await this.publishCheckout(source, staging, { root, segments: [name] }, signal);
       } catch (error) {
         // An unjoined child can still be writing to staging.
         cleanup = !(error instanceof OwnedCommandCleanupError);
@@ -268,7 +268,7 @@ export class RemoteProjectService {
           });
         }
       }
-      return await this.register(source, published, true);
+      return await this.register(source, await verifyPublished(), true);
     } finally {
       this.pendingDestinations.delete(destinationKey);
     }
@@ -295,27 +295,46 @@ export class RemoteProjectService {
     return verify;
   }
 
-  private async publishCheckout(source: string, staging: string, location: RemoteProjectLocation): Promise<string> {
+  private async publishCheckout(source: string, staging: string, location: RemoteProjectLocation, signal: AbortSignal): Promise<() => Promise<string>> {
     const root = await this.folder({ root: location.root, segments: [] });
     const destination = path.join(root, ...location.segments);
     this.assertGrant(source);
+    signal.throwIfAborted();
     await mkdir(destination, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "EEXIST") throw new Error("A folder with that name already exists. Choose another name or add the existing folder.");
       throw new Error("The owning instance could not create the destination folder.");
     });
+    // On failure leave the public path alone. It may already belong to another writer.
+    const publicationError = new Error("The owner could not finish publishing the checkout. Check the destination folder before trying again.");
     try {
-      const canonical = await this.folder(location);
+      const reserved = await lstat(destination, { bigint: true });
+      const verify = async () => {
+        signal.throwIfAborted();
+        const canonical = await realpath(destination);
+        const current = await lstat(destination, { bigint: true });
+        if (!reserved.isDirectory() || !current.isDirectory() || !sameDirectory(reserved, current)
+          || path.relative(destination, canonical) !== "") throw publicationError;
+        signal.throwIfAborted();
+        return canonical;
+      };
+      await this.folder(location);
       for await (const entry of await opendir(staging)) {
-        await cp(path.join(staging, entry.name), path.join(canonical, entry.name), {
+        await cp(path.join(staging, entry.name), path.join(destination, entry.name), {
           recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true,
           mode: constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL,
+          filter: async () => { await verify(); return true; },
         });
       }
-      return await this.folder(location);
+      return async () => {
+        try {
+          await this.folder(location);
+          return await verify();
+        } catch {
+          throw publicationError;
+        }
+      };
     } catch {
-      // Once published, the path may belong to another writer. Never remove
-      // anything there on failure, even after an interrupted transfer.
-      throw new Error("The owner could not finish publishing the checkout. Check the destination folder before trying again.");
+      throw publicationError;
     }
   }
 }

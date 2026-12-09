@@ -132,6 +132,7 @@ const messagingRuntimeStartMock = vi.fn<() => Promise<void>>();
 const federationRuntimeRestartMock = vi.fn<() => Promise<void>>();
 const federationShutdownExitingMock = vi.fn();
 const disposeDesktopFederationRuntimeMock = vi.fn<() => Promise<void>>();
+const drainRemoteProjectClonesMock = vi.fn<() => Promise<void>>();
 const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
   target: { scope: "remote"; instanceId: string };
   label: string;
@@ -691,7 +692,7 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     setFactoryPeerHandler: vi.fn(),
     setRemoteProjectService: vi.fn(),
     abortRemoteProjectClones: vi.fn(),
-    drainRemoteProjectClones: vi.fn(),
+    drainRemoteProjectClones: drainRemoteProjectClonesMock,
     shutdown: { exiting: federationShutdownExitingMock },
     hydrateLiveThreadMessageOrigin: (event: AgentEvent) => event,
     restart: federationRuntimeRestartMock,
@@ -1261,6 +1262,7 @@ describe("bootstrapApp", async () => {
     federationRuntimeRestartMock.mockResolvedValue();
     federationShutdownExitingMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockReset();
+    drainRemoteProjectClonesMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockResolvedValue();
     connectedPeerTargetsMock.mockReset();
     connectedPeerTargetsMock.mockReturnValue([]);
@@ -3840,6 +3842,26 @@ describe("bootstrapApp", async () => {
     expect(federationLeaseShutdownSyncMock).toHaveBeenCalledTimes(1);
     expect(databaseOpen).toBe(false);
     expect(disposeAppStateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("quits within the shutdown deadline when remote clone publication stalls", async () => {
+    vi.useFakeTimers();
+    const publication = Promise.withResolvers<void>();
+    startupProfilerInstance.start.mockResolvedValue();
+    drainRemoteProjectClonesMock.mockReturnValue(publication.promise);
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    processEventHandlers.get("SIGTERM")?.("SIGTERM");
+    try {
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(drainRemoteProjectClonesMock).toHaveBeenCalledTimes(1);
+      expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledTimes(1);
+      expect(quitMock).toHaveBeenCalledTimes(1);
+    } finally {
+      publication.resolve();
+      await flushMicrotasks();
+    }
   });
 
   it("releases the federation lease from will-quit when the federation shutdown phase rejects", async () => {

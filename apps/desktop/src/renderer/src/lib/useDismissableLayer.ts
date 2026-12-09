@@ -102,9 +102,12 @@ function focusedLayer(): Layer | undefined {
 function onGlobalKeyDown(event: KeyboardEvent): void {
   if ((event.key !== "Escape" && event.key !== "Tab") || event.defaultPrevented || event.isComposing) return;
   if (event.key === "Tab" && !openLayers.some((layer) => layer.tabThrough)) return;
-  const owner = focusedLayer()
-    ?? (event.key === "Escape" ? openLayers.findLast((layer) => layer.dismissOnExternalFocus) : undefined);
-  if (owner === undefined) return;
+  const owner = focusedLayer();
+  if (owner === undefined) {
+    // Dismiss an unfocused hover preview without claiming the focused control's key.
+    if (event.key === "Escape") openLayers.findLast((layer) => layer.dismissOnExternalFocus)?.onDismiss.current();
+    return;
+  }
   if (event.key === "Tab") {
     // A non-modal portal sits at the end of the document. At either edge,
     // let the browser continue its native Tab from the trigger's DOM position.

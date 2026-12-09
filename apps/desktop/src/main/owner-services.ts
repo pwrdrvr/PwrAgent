@@ -464,21 +464,28 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     logger: mainLog,
     observer: options.shutdown?.observer,
     phases: [
-      {
-        // Ask each backend to stop its running turns while messaging and
-        // federation still listen, so chats and peers see those turns end as
-        // interrupted instead of never hearing that they ended.
-        name: "running-turns",
-        timeoutMs: RUNNING_TURNS_SHUTDOWN_TIMEOUT_MS,
-        run: async () => {
-          activeFactoryDeliveryLoop?.stop();
-          activeFactoryDeliveryLoop = undefined;
-          await closeResearchOwner();
-          await getExistingDesktopBackendRegistry()?.stopRunningTurnsForShutdown({
-            timeoutMs: RUNNING_TURNS_STOP_TIMEOUT_MS,
-          });
+      [
+        {
+          // Ask each backend to stop its running turns while messaging and
+          // federation still listen, so chats and peers see those turns end as
+          // interrupted instead of never hearing that they ended.
+          name: "running-turns",
+          timeoutMs: RUNNING_TURNS_SHUTDOWN_TIMEOUT_MS,
+          run: async () => {
+            activeFactoryDeliveryLoop?.stop();
+            activeFactoryDeliveryLoop = undefined;
+            await closeResearchOwner();
+            await getExistingDesktopBackendRegistry()?.stopRunningTurnsForShutdown({
+              timeoutMs: RUNNING_TURNS_STOP_TIMEOUT_MS,
+            });
+          },
         },
-      },
+        {
+          name: "remote-project-clones",
+          timeoutMs: FEDERATION_SHUTDOWN_TIMEOUT_MS,
+          run: () => getExistingDesktopFederationRuntime()?.drainRemoteProjectClones(),
+        },
+      ],
       {
         name: "integrated-terminal",
         timeoutMs: INTEGRATED_TERMINAL_SHUTDOWN_TIMEOUT_MS,
@@ -2836,8 +2843,6 @@ export async function disposeOwnerServices(source: string, remainingTimeoutMs?: 
   ownerShutdownStarted = true;
   mainProcessShutdownPromise ??= (async () => {
     prepareDesktopAutomationShutdown();
-    const cloneDrain = getExistingDesktopFederationRuntime()?.drainRemoteProjectClones();
-    if (cloneDrain) await cloneDrain;
     const checkoutShutdown = disposeResourceCheckouts(remainingTimeoutMs === undefined ? undefined : Math.min(2_000, remainingTimeoutMs))
       .catch((error: unknown) => mainLog.warn("checkout shutdown failed", { error: String(error) }));
     try {

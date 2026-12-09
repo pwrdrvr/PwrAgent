@@ -296,7 +296,13 @@ export function RemoteProjectDialog({ instanceId, machine, invoke, returnFocus, 
                   <div className="remote-project__folder-panel">
                     <nav className="remote-project__crumbs" aria-label="Folder path">
                       {rootSwitcher("Allowed project root")}
-                      {segments.length === 0 ? <code aria-current="location">{root}</code> : null}
+                      {segments.length === 0 ? <code aria-current="location">{root}</code> : (
+                        <button type="button" className="remote-project__text-button" disabled={busy}
+                          aria-label={`Back to ${folderLabel(root)}`} title={root} onClick={() => {
+                            list.current?.focus();
+                            changeLocation([], segments[0]);
+                          }}>{folderLabel(root)}</button>
+                      )}
                       {segments.map((segment, index) => (
                         <span key={index} className="remote-project__crumb">
                           <ChevronRightIcon size={12} />

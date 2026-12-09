@@ -240,6 +240,13 @@
   color: var(--text-primary);
 }
 
+.remote-project__crumbs > .remote-project__text-button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .remote-project__filter {
   margin: 8px 8px 2px;
   width: calc(100% - 16px);

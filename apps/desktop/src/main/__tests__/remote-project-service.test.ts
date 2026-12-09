@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -16,7 +16,7 @@ import { dstRunCount } from "./helpers/dst-kit";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, realpath: vi.fn(fs.realpath) };
+  return { ...fs, cp: vi.fn(fs.cp), realpath: vi.fn(fs.realpath), rm: vi.fn(fs.rm) };
 });
 
 
@@ -28,7 +28,9 @@ beforeEach(async () => {
   await mkdir(root);
 });
 afterEach(async () => {
+  vi.mocked(cp).mockReset();
   vi.mocked(realpath).mockReset();
+  vi.mocked(rm).mockReset();
   await rm(home, { recursive: true, force: true });
 });
 
@@ -136,7 +138,7 @@ it("refuses a configured root replaced by a symlink and roots that are files", a
   expect(register).not.toHaveBeenCalled();
 });
 
-it("never removes or registers an unrelated folder that replaced a clone's claimed destination", async () => {
+it("never removes an unrelated folder that replaced a clone's staging directory", async () => {
   const existing = path.join(root, "other");
   const previous = path.join(root, "previous");
   await mkdir(existing);
@@ -155,6 +157,91 @@ it("never removes or registers an unrelated folder that replaced a clone's claim
   const staged = entries.find((entry) => entry.startsWith(".pwragent-clone-"));
   expect(staged).toBeDefined();
   expect((await stat(path.join(root, staged!, "keep"))).isFile()).toBe(true);
+  expect(register).not.toHaveBeenCalled();
+});
+
+it.each(["before copy", "during copy", "before registration"] as const)("rejects a destination replaced %s", async (stage) => {
+  const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const existing = path.join(root, "other");
+  const destination = path.join(root, "sample");
+  await mkdir(existing);
+  await writeFile(path.join(existing, "keep"), "owner file");
+  const replaceDestination = async () => {
+    await rename(destination, path.join(root, "reserved"));
+    await rename(existing, destination);
+  };
+  if (stage === "before copy") {
+    vi.mocked(realpath).mockImplementation(async (folder, options) => {
+      if (folder === destination) {
+        vi.mocked(realpath).mockReset();
+        await replaceDestination();
+      }
+      return await fs.realpath(folder, options);
+    });
+  } else if (stage === "during copy") {
+    vi.mocked(cp).mockImplementationOnce(async (...args) => {
+      await replaceDestination();
+      await fs.cp(...args);
+    });
+  } else {
+    vi.mocked(rm).mockImplementationOnce(async (...args) => {
+      await fs.rm(...args);
+      await replaceDestination();
+    });
+  }
+  const register = vi.fn(async () => {});
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register,
+    clone: async ({ cwd }) => { await writeFile(path.join(cwd, "checkout"), "cloned file"); },
+  });
+  await expect(service.handle("viewer", "clone", cloneRequest(root))).rejects.toThrow("could not finish publishing");
+  expect(await readdir(destination)).toEqual(["keep"]);
+  expect((await readdir(root)).sort()).toEqual(["reserved", "sample"]);
+  expect(register).not.toHaveBeenCalled();
+});
+
+it("refuses a copy when the reserved directory resolves outside its destination", async () => {
+  const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  vi.mocked(cp).mockImplementationOnce(async (...args) => {
+    vi.mocked(realpath).mockResolvedValueOnce(home);
+    await fs.cp(...args);
+  });
+  const register = vi.fn(async () => {});
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register,
+    clone: async ({ cwd }) => { await writeFile(path.join(cwd, "checkout"), "cloned file"); },
+  });
+  await expect(service.handle("viewer", "clone", cloneRequest(root))).rejects.toThrow("could not finish publishing");
+  expect(await readdir(path.join(root, "sample"))).toEqual([]);
+  expect(register).not.toHaveBeenCalled();
+});
+
+it("publishes a nested checkout into the reserved directory before registering it", async () => {
+  const destination = path.join(root, "sample");
+  const register = vi.fn(async () => {
+    expect(await readdir(path.join(destination, "src"))).toEqual(["main.ts"]);
+  });
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register,
+    clone: async ({ cwd }) => {
+      await mkdir(path.join(cwd, "src"));
+      await writeFile(path.join(cwd, "src", "main.ts"), "cloned file");
+    },
+  });
+  await expect(service.handle("viewer", "clone", cloneRequest(root))).resolves.toMatchObject({ action: "clone" });
+  expect(register).toHaveBeenCalledTimes(1);
+  expect(await readdir(root)).toEqual(["sample"]);
+});
+
+it("leaves a file created by another writer in the reserved directory untouched", async () => {
+  const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  vi.mocked(cp).mockImplementationOnce(async (...args) => {
+    await writeFile(args[1], "owner file");
+    await fs.cp(...args);
+  });
+  const register = vi.fn(async () => {});
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register,
+    clone: async ({ cwd }) => { await writeFile(path.join(cwd, "checkout"), "cloned file"); },
+  });
+  await expect(service.handle("viewer", "clone", cloneRequest(root))).rejects.toThrow("could not finish publishing");
+  expect(await readFile(path.join(root, "sample", "checkout"), "utf8")).toBe("owner file");
   expect(register).not.toHaveBeenCalled();
 });
 
@@ -213,6 +300,38 @@ it("drains a cancelled checkout and its staging cleanup before owner shutdown co
   await drain;
   await failed;
   expect(await readdir(root)).toEqual([]);
+  expect(register).not.toHaveBeenCalled();
+});
+
+it.each(["before the copy", "during the path check"] as const)("stops publication when the owner shuts down %s", async (stage) => {
+  const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const copying = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  vi.mocked(cp).mockImplementationOnce(async (...args) => {
+    if (stage === "during the path check") {
+      vi.mocked(realpath).mockImplementationOnce(async (...realpathArgs) => {
+        copying.resolve();
+        await resume.promise;
+        return await fs.realpath(...realpathArgs);
+      });
+    } else {
+      copying.resolve();
+      await resume.promise;
+    }
+    await fs.cp(...args);
+  });
+  const register = vi.fn(async () => {});
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register,
+    clone: async ({ cwd }) => { await writeFile(path.join(cwd, "checkout"), "cloned file"); },
+  });
+  const failure = expect(service.handle("viewer", "clone", cloneRequest(root))).rejects.toThrow("could not finish publishing");
+  await copying.promise;
+  const drain = service.drainClones();
+  resume.resolve();
+  await drain;
+  await failure;
+  expect(await readdir(root)).toEqual(["sample"]);
+  expect(await readdir(path.join(root, "sample"))).toEqual([]);
   expect(register).not.toHaveBeenCalled();
 });
 

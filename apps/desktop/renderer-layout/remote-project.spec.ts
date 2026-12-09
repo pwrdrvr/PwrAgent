@@ -59,6 +59,8 @@ for (const theme of ["dark", "light"] as const) {
     await page.keyboard.press("Enter");
     await expect(dialog.getByRole("status")).toContainText("no subfolders");
     await expect(dialog.getByRole("group", { name: "Folder browser" })).toBeFocused();
+    await expect(dialog.getByRole("button", { name: "Back to workspace" })).toBeVisible();
+    expect((await runAxeAudit(page, ".remote-project")).violations).toEqual([]);
     await dialog.getByRole("button", { name: "Add orbit-web" }).click();
     await expect(dialog.getByRole("status")).toContainText("orbit-web is a project");
     await dialog.getByRole("button", { name: "Start chat in orbit-web" }).click();
@@ -80,14 +82,30 @@ test("opens an exact folder outside the bounded browse results", async ({ page }
   await expect(dialog.getByRole("status")).toContainText("deep-folder is a project");
 });
 
-test("Escape dismisses the hovered New thread preview without moving composer focus", async ({ page }) => {
+test("a pointer user can return to the only allowed root and open a sibling folder", async ({ page }) => {
+  await page.goto("/remote-project.html?one-root");
+  await page.getByRole("button", { name: "New thread" }).hover();
+  await page.getByRole("menuitem", { name: "Add project on Build box / studio…" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("radio", { name: /^Existing folder/ }).check();
+  await dialog.getByRole("option", { name: "orbit-web" }).dblclick();
+  await expect(dialog.getByRole("status")).toContainText("no subfolders");
+  await dialog.getByRole("navigation", { name: "Folder path" }).getByRole("button", { name: "Back to workspace" }).click();
+  await dialog.getByRole("option", { name: "docs" }).dblclick();
+  await expect(dialog.getByRole("button", { name: "Add docs" })).toBeEnabled();
+});
+
+test("Escape dismisses the hovered New thread preview and reaches the focused composer", async ({ page }) => {
   await page.goto("/remote-project.html?external-focus");
   const composer = page.getByRole("textbox", { name: "Compose message" });
   await composer.focus();
   await page.getByRole("button", { name: "New thread" }).hover();
   const menu = page.getByRole("menu", { name: "New thread options" });
+  const suggestions = page.getByText("Composer suggestions");
   await expect(menu).toBeVisible();
+  await expect(suggestions).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
+  await expect(suggestions).toBeHidden();
   await expect(composer).toBeFocused();
 });

@@ -13,7 +13,7 @@ const rootPath = "/home/outpost/workspace";
 const target = { instanceId: "fixture-linux", label: "Build box / studio", availability: "available" } as const;
 const invoke: InvokeRemoteProject = async (_instanceId, request) => {
   switch (request.action) {
-    case "listRoots": return { action: request.action, roots: [rootPath, "/srv/team"] };
+    case "listRoots": return { action: request.action, roots: params.has("one-root") ? [rootPath] : [rootPath, "/srv/team"] };
     case "browse": {
       if (request.location.segments[0] === "restricted") throw new Error("The folder is unavailable.");
       const folders = request.location.segments.length ? [] : ["docs", "orbit-web", "restricted"];
@@ -35,6 +35,7 @@ const invoke: InvokeRemoteProject = async (_instanceId, request) => {
 function Fixture() {
   const [opener, setOpener] = useState<{ current: HTMLElement | null }>();
   const [started, setStarted] = useState("");
+  const [suggestions, setSuggestions] = useState(true);
   return <main style={{ background: "var(--bg-sidebar)", minHeight: "100vh", padding: "24px 256px" }}>
     <NewThreadButton directoryLabel="orbit-web" remoteTargets={[target]} onCreateThread={() => {}}
       onAddProjectDirectory={() => {}} onCreateThreadWithoutDirectory={() => {}} onCreateThreadOnTarget={() => {}}
@@ -47,7 +48,12 @@ function Fixture() {
         setOpener(undefined);
       }} /> : null}
     <output>{started}</output>
-    {params.has("external-focus") ? <input aria-label="Compose message" /> : null}
+    {params.has("external-focus") ? <>
+      <input aria-label="Compose message" onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.defaultPrevented) setSuggestions(false);
+      }} />
+      {suggestions ? <p>Composer suggestions</p> : null}
+    </> : null}
   </main>;
 }
 
