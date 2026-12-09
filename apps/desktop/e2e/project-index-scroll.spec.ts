@@ -67,18 +67,23 @@ async function expectIndexMatchesViewport(
     const reserve = region.classList.contains("has-selected-thread-dock-top")
       ? parseFloat(getComputedStyle(region).getPropertyValue("--selected-thread-dock-reserve"))
       : 0;
-    const expected = [...list.querySelectorAll(":scope > section[data-directory-key]")].flatMap((section) => {
+    const onScreen = [...list.querySelectorAll(":scope > section[data-directory-key]")].filter((section) => {
       const { top: start, bottom: end } = section.getBoundingClientRect();
-      return end > top + reserve + 1 && start < bottom
-        ? [section.getAttribute("data-directory-key")!] : [];
+      return end > top + reserve + 1 && start < bottom;
     });
+    const expected = onScreen.map((section) => section.getAttribute("data-directory-key")!);
+    // The accent marks where the operator is: the selected thread's project
+    // while its section is on screen, else the project at the top. The
+    // selection is read from the list's own rows, not from the index.
+    const located = onScreen.find((section) => section.querySelector(".thread-row.is-selected"))
+      ?.getAttribute("data-directory-key") ?? expected[0];
     const current = nav.querySelector("[aria-current=location]")?.getAttribute("data-project-key");
     const visible = Array.from(nav.querySelectorAll(".is-current, .is-in-view"), (item) =>
       item.getAttribute("data-project-key")!).sort();
-    if (expected.length > 0 && current === expected[0] && JSON.stringify(visible) === JSON.stringify(expected.sort())) {
+    if (expected.length > 0 && current === located && JSON.stringify(visible) === JSON.stringify([...expected].sort())) {
       return "matched";
     }
-    return { expected, current, visible, reserve };
+    return { expected, located, current, visible, reserve };
   }, reactionChange)).toBe("matched");
 }
 
