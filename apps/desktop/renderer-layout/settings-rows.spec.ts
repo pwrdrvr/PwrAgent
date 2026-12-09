@@ -44,7 +44,8 @@ type CompactRow = {
 
 async function openPane(page: Page, pane: string, width: number) {
   await page.setViewportSize({ width, height: 1000 });
-  await page.goto(`/settings-nav.html?pane=${pane}`);
+  // `ghe=1` seeds GitHub Enterprise hosts, so Git draws its host rows too.
+  await page.goto(`/settings-nav.html?pane=${pane}&ghe=1`);
   // Not every pane is a section stack (Keyboard, About); its head is common.
   await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
   // Panes that list connections or probes fill in from the stub API.
@@ -59,7 +60,11 @@ async function measureCompactRows(page: Page, pane: string): Promise<CompactRow[
     const label = field.querySelector(":scope > .settings-field__label");
     const column = field.querySelector(":scope > .settings-field__control");
     if (!label || !column) return [];
+    // The control may be wrapped: in the pending row, or in an inline action
+    // group whose first item is the switch (a host row that once held its
+    // account picker and buttons beside the switch).
     const host = column.firstElementChild?.classList.contains("settings-control-row")
+      || column.firstElementChild?.classList.contains("settings-inline-actions")
       ? column.firstElementChild
       : column;
     const control = host?.firstElementChild;
@@ -154,6 +159,9 @@ test("every switch and segmented row ends at its control at each window width, a
     // and every rule below would pass on nothing.
     expect.soft(measured.filter((row) => row.kind === "switch").length, `switch rows at ${width}px`).toBeGreaterThan(40);
     expect.soft(measured.filter((row) => row.kind === "segmented").length, `segmented rows at ${width}px`).toBeGreaterThan(5);
+    // Git's GitHub Enterprise host rows: three saved, one discovered.
+    expect.soft(measured.filter((row) => row.pane === "git" && row.label.startsWith("ghe.")).map((row) => row.label).sort(), `enterprise host rows at ${width}px`)
+      .toEqual(["ghe.build.example", "ghe.design.example", "ghe.example.com", "ghe.port.example:8443"]);
     expect.soft(misplacedRows(measured), `misplaced rows at ${width}px`).toEqual([]);
   }
 });

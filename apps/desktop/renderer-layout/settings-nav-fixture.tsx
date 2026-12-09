@@ -26,11 +26,26 @@ document.documentElement.setAttribute("data-platform", "darwin");
 (window as Window & { pwragent?: DesktopApi }).pwragent = { platform: "darwin" };
 
 const pane = params.get("pane") as SettingsSection | null;
-const snapshot = pane ? createSettingsSnapshot() : undefined;
+// `?ghe=1` saves three contrived GitHub Enterprise hosts, so Git's host list
+// draws its rows: one signed in with an account picker, one allowed but not
+// signed in (Remove and the `gh auth login` hint), one with a port (Remove and
+// the GH_HOST environment hint), and one discovered but off.
+const enterpriseHosts = params.get("ghe") === "1";
+const baseSnapshot = pane ? createSettingsSnapshot() : undefined;
 // `?gateway=off`: the PwrAgent MCP gateway is switched off in config.
-if (snapshot && params.get("gateway") === "off") {
-  snapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as typeof snapshot.general.mcpGatewayEnabled;
+if (baseSnapshot && params.get("gateway") === "off") {
+  baseSnapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as typeof baseSnapshot.general.mcpGatewayEnabled;
 }
+const snapshot = baseSnapshot && enterpriseHosts
+  ? {
+      ...baseSnapshot,
+      git: {
+        ...baseSnapshot.git,
+        githubEnterpriseHosts: { value: ["ghe.example.com", "ghe.build.example", "ghe.port.example:8443"], source: "config" as const, revision: "fixture" },
+        githubEnterpriseAccounts: [],
+      },
+    }
+  : baseSnapshot;
 
 const settings: DesktopSettingsState = {
   clearSecret: async () => true,
@@ -82,6 +97,17 @@ const desktopApi: DesktopApi = {
   setMcpConnectionToolApproval: async () => undefined,
   setMcpConnectionProjectToolApproval: async () => undefined,
   // The setters answer nothing the pane reads back; the rows re-read the list.
+  ...(enterpriseHosts
+    ? {
+        discoverGithubEnterpriseAccounts: async () => ({
+          state: "ready" as const,
+          servers: [
+            { host: "ghe.example.com", accounts: ["alice", "build-bot"], activeLogin: "alice" },
+            { host: "ghe.design.example", accounts: ["dana"], activeLogin: "dana" },
+          ],
+        }),
+      }
+    : {}),
 } as unknown as DesktopApi;
 
 /**

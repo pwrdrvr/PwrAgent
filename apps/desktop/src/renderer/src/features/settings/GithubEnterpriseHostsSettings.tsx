@@ -254,8 +254,48 @@ function EnterpriseServerRow(props: {
   const tone = !props.discoveryReady ? "neutral" : connected ? "ok" : "warn";
   const activeOption = activeLogin ? `Active gh account (${activeLogin})` : "Active gh account";
   const locked = props.locked || props.atLimit;
+  const signInHint = allowed && props.discoveryReady && !activeLogin && !accounts.length;
+  const removable = allowed && (!props.discoveryReady || !activeLogin && !accounts.length);
+  const rowActions = showPicker || missingPin || removable ? (
+    <div className="settings-inline-actions">
+      {showPicker ? (
+        <Select
+          className="settings-select settings-select--chip"
+          aria-label={`GitHub account for ${host}`}
+          disabled={props.locked}
+          value={props.pin ?? ""}
+          placeholder="Choose a signed-in account"
+          options={[{ value: "", label: activeOption }, ...accounts.map((account) => ({ value: account, label: account }))]}
+          onChange={props.onAccountChange}
+        />
+      ) : null}
+      {missingPin ? (
+        <button type="button" className="button button--secondary" disabled={props.locked} onClick={() => props.onAccountChange("")}>
+          {activeLogin ? `Use active account (${activeLogin})` : "Use active account"}
+        </button>
+      ) : null}
+      {removable ? (
+        <button
+          type="button"
+          className="button button--secondary"
+          aria-label={`Remove ${host}`}
+          aria-disabled={props.locked || undefined}
+          onClick={(event) => {
+            const row = event.currentTarget.closest<HTMLElement>('[role="listitem"]');
+            if (!props.locked && row) props.onRemove(row);
+          }}
+        >
+          Remove
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+  // A trailing row, like the forge host rows above it: the switch ends the
+  // row, and the account picker, the limit note and the buttons take the
+  // line under it, where they have room instead of crowding the switch.
   return (
     <SettingsField
+      layout="trailing"
       label={host}
       sub={
         <>
@@ -268,66 +308,38 @@ function EnterpriseServerRow(props: {
         </>
       }
       control={
-        <div className="settings-inline-actions">
-          <label className={`settings-switch settings-enterprise-host-switch${allowed ? " is-on" : ""}${locked ? " is-locked" : ""}`}>
-            <input
-              type="checkbox"
-              role="switch"
-              checked={allowed}
-              aria-label={`Allow Continue After on ${host}`}
-              aria-disabled={locked || undefined}
-              aria-describedby={props.atLimit ? helpId : undefined}
-              onChange={(event) => {
-                if (!locked) props.onToggle(
-                  event.currentTarget.checked,
-                  event.currentTarget.closest<HTMLElement>('[role="listitem"]') ?? undefined,
-                );
-              }}
-            />
-            <span aria-hidden="true" className="settings-switch__track"><span className="settings-switch__thumb" /></span>
-            <span aria-hidden="true">{allowed ? "Allowed" : "Off"}</span>
-          </label>
-          {props.atLimit ? <span className="settings-field__sub" id={helpId}>Turn another host off first</span> : null}
-          {showPicker ? (
-            <Select
-              className="settings-select settings-select--chip"
-              aria-label={`GitHub account for ${host}`}
-              disabled={props.locked}
-              value={props.pin ?? ""}
-              placeholder="Choose a signed-in account"
-              options={[{ value: "", label: activeOption }, ...accounts.map((account) => ({ value: account, label: account }))]}
-              onChange={props.onAccountChange}
-            />
-          ) : null}
-          {missingPin ? (
-            <button type="button" className="button button--secondary" disabled={props.locked} onClick={() => props.onAccountChange("")}>
-              {activeLogin ? `Use active account (${activeLogin})` : "Use active account"}
-            </button>
-          ) : null}
-          {allowed && (!props.discoveryReady || !activeLogin && !accounts.length) ? (
-            <button
-              type="button"
-              className="button button--secondary"
-              aria-label={`Remove ${host}`}
-              aria-disabled={props.locked || undefined}
-              onClick={(event) => {
-                const row = event.currentTarget.closest<HTMLElement>('[role="listitem"]');
-                if (!props.locked && row) props.onRemove(row);
-              }}
-            >
-              Remove
-            </button>
-          ) : null}
-        </div>
+        <label className={`settings-switch settings-enterprise-host-switch${allowed ? " is-on" : ""}${locked ? " is-locked" : ""}`}>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={allowed}
+            aria-label={`Allow Continue After on ${host}`}
+            aria-disabled={locked || undefined}
+            aria-describedby={props.atLimit ? helpId : undefined}
+            onChange={(event) => {
+              if (!locked) props.onToggle(
+                event.currentTarget.checked,
+                event.currentTarget.closest<HTMLElement>('[role="listitem"]') ?? undefined,
+              );
+            }}
+          />
+          <span aria-hidden="true" className="settings-switch__track"><span className="settings-switch__thumb" /></span>
+        </label>
       }
-      actions={allowed && props.discoveryReady && !activeLogin && !accounts.length ? (
-        host.includes(":") ? (
-          <span className="settings-field__sub">
-            Set <code>GH_HOST={host}</code> and <code>GH_ENTERPRISE_TOKEN</code> in the environment that launches PwrAgent.
-          </span>
-        ) : (
-          <SettingsCopyValue desktopApi={props.desktopApi} label={`Sign in to ${host}`} value={`gh auth login --hostname ${host}`} compact />
-        )
+      actions={props.atLimit || rowActions || signInHint ? (
+        <>
+          {props.atLimit ? <span className="settings-field__sub" id={helpId}>Turn another host off first</span> : null}
+          {rowActions}
+          {signInHint ? (
+            host.includes(":") ? (
+              <span className="settings-field__sub">
+                Set <code>GH_HOST={host}</code> and <code>GH_ENTERPRISE_TOKEN</code> in the environment that launches PwrAgent.
+              </span>
+            ) : (
+              <SettingsCopyValue desktopApi={props.desktopApi} label={`Sign in to ${host}`} value={`gh auth login --hostname ${host}`} compact />
+            )
+          ) : null}
+        </>
       ) : undefined}
     />
   );
