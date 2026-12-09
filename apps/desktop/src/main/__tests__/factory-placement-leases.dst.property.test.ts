@@ -11,6 +11,7 @@ import {
 } from "@pwragent/owner-core/factory-leases";
 import {
   createEmptyDeliveryLoopAttempts,
+  defaultFactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueInput,
   type FactoryExecutionLease,
@@ -790,5 +791,332 @@ describe("PWR-301 DST: leases, clock jumps, CAS generations, and Refinery handof
     await runtime.evaluateTick({ projectKey: PROJECT_KEY });
     expect(releasedCheckouts).toEqual(["cpu-req-hydrated-1"]);
     expect(store.listIssues(PROJECT_KEY).find((i) => i.id === "iss-hydrated")?.executionLease).toBeUndefined();
+  });
+
+  it("bounds peer discovery/load probes to O(P), spreads same-tick multi-dispatches across hosts, and refuses over-subscribed capacity (Bugs C, E, F)", async () => {
+    const store = createMemoryStore();
+    const clock = { t: 3_000_000, now() { return this.t; } };
+    let discoverCalls = 0;
+    let loadProbeCalls = 0;
+    const remoteDispatches: Array<{ instanceId: string; issueKey: string }> = [];
+
+    const peers = Array.from({ length: 4 }, (_, idx) => ({
+      instanceId: `outpost-${idx + 1}`,
+      label: `outpost-${idx + 1}`,
+      status: "connected" as const,
+      capabilities: ["thread_navigation", "turn_control", "factory_federation_v2"] as const,
+      machineId: `hw-outpost-${idx + 1}`,
+      isOutpost: true,
+      effectiveRole: "contained" as const,
+      isContainedOutpost: true,
+      isAlwaysOn: true,
+      isInteractive: false,
+      cpuCount: 2, // 1 slot per outpost (`floor(2 / 2) = 1`)
+    }));
+
+    const placement = createFactoryFederationPlacementService({
+      localIdentity: () => ({
+        instanceId: "mac-local",
+        instanceLabel: "Dev Mac",
+        machineId: "hw-mac",
+        isOutpost: false,
+        effectiveRole: "full",
+        isContainedOutpost: false,
+        isAlwaysOn: false,
+        isInteractive: true,
+      }),
+      listPlacementPeers: () => peers.map((p) => ({ ...p, capabilities: [...p.capabilities] })),
+      discoverPeerProject: async (instanceId) => {
+        discoverCalls += 1;
+        return { ownerProjectKey: `directory:/srv/${instanceId}/PwrAgnt` };
+      },
+      probePeerLoadStatus: async () => {
+        loadProbeCalls += 1;
+        return { cpuCount: 2, activeTurnCount: 0 };
+      },
+      resolveRepositoryKey: async () => REPO_KEY,
+      readDeliveryLoopConfig: (pk) => store.readConfig(pk),
+      listPersistedIssues: (pk) => store.listIssues(pk),
+      evaluateRefineryAuthority: async () => ({
+        repositoryKey: REPO_KEY,
+        authorized: true,
+        role: "primary",
+        mode: "auto",
+        reason: "elected_auto",
+        epoch: 1,
+        activeHostInstanceId: "mac-local",
+        detail: "Primary",
+      }),
+      dispatchLocal: async () => ({ threadId: "local-should-not-run" }),
+      dispatchRemote: async (input) => {
+        remoteDispatches.push({ instanceId: input.instanceId, issueKey: input.issue.key });
+        return {
+          threadId: `pwragent://thread/t-${input.issue.id}?backend=codex&instanceId=${input.instanceId}`,
+          hostLabel: input.hostLabel,
+        };
+      },
+      readLocalTaskStatus: async () => undefined,
+      readRemoteTaskStatus: async () => undefined,
+      interruptLocalThread: async () => undefined,
+      interruptRemoteThread: async () => undefined,
+      cleanupLocalWorktree: async () => undefined,
+      cleanupRemoteWorktree: async () => undefined,
+      now: () => clock.now(),
+    });
+
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      githubClient: {
+        fetchPullRequests: async () => [],
+        armAutoMerge: async () => undefined,
+        disarmAutoMerge: async () => undefined,
+      },
+      dispatchThread: placement.dispatchThread,
+      interruptThread: placement.interruptThread,
+      cleanupThreadWorktree: placement.cleanupThreadWorktree,
+      readTaskStatus: placement.readTaskStatus,
+      now: () => clock.now(),
+    });
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      localInstanceId: "mac-local",
+      evaluateRefineryAuthority: async () => ({
+        repositoryKey: REPO_KEY,
+        authorized: true,
+        role: "primary",
+        mode: "auto",
+        reason: "elected_auto",
+        epoch: 1,
+        activeHostInstanceId: "mac-local",
+        detail: "Primary",
+      }),
+      checkLeaseReality: placement.checkLeaseReality,
+      ports: wiring.ports,
+      now: () => clock.now(),
+    });
+
+    await runtime.command({ action: "enroll", projectKey: PROJECT_KEY, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+    await runtime.command({
+      action: "set_placement_policy",
+      projectKey: PROJECT_KEY,
+      placement: { executionTarget: "outpost_contained", requireOutpostForExternalPrs: true },
+    });
+    await runtime.command({
+      action: "update_caps",
+      projectKey: PROJECT_KEY,
+      caps: {
+        perTick: { implement: 6, fix: 2, reviewer: 2, preflight: 2, notifications: 4 },
+        stageWip: { implement: 6, fix: 2, review: 2, preflight: 1, reservedReviewSlots: 0, maxTotalConcurrent: 6 },
+      },
+    });
+
+    // 6 ready issues, but only 4 outposts with 1 slot each -> exactly 4 placed across 4 distinct outposts,
+    // remaining 2 blocked fail-closed (no over-subscription, no piling onto outpost-1!),
+    // AND peer discovery + load probes execute O(P)=4 times instead of O(K×P)=24!
+    store.saveIssuesBatch(
+      PROJECT_KEY,
+      Array.from({ length: 6 }, (_, i) => makeIssue({ id: `iss-${i + 1}`, key: `PWR-${i + 1}`, state: "todo" })),
+    );
+
+    await runtime.evaluateTick({ projectKey: PROJECT_KEY });
+
+    expect(remoteDispatches).toHaveLength(4);
+    expect(new Set(remoteDispatches.map((d) => d.instanceId)).size).toBe(4);
+    expect(discoverCalls).toBe(4);
+    expect(loadProbeCalls).toBe(4);
+
+    const persisted = store.listIssues(PROJECT_KEY);
+    const blocked = persisted.filter((i) => i.placementBlockedReason === "no_contained_outpost_available");
+    expect(blocked).toHaveLength(2);
+  });
+
+  it("releases stale-deadline CPU grants cleanly, enforces Refinery re-election reconciliation, and serializes live reclaim_leases (Bugs A, D, H, P, R)", async () => {
+    const store = createMemoryStore();
+    const clock = { t: 4_000_000, now() { return this.t; } };
+    const cpuActions: Array<{ action: string; requestId: string }> = [];
+    let reserveMode: "ended" | "stale_grant" = "ended";
+
+    const placement = createFactoryFederationPlacementService({
+      localIdentity: () => ({
+        instanceId: "mac-local",
+        instanceLabel: "Dev Mac",
+        machineId: "hw-mac",
+        isOutpost: false,
+        effectiveRole: "full",
+        isContainedOutpost: false,
+        isAlwaysOn: false,
+        isInteractive: true,
+      }),
+      listPlacementPeers: () => [{
+        instanceId: "outpost-1",
+        label: "outpost-1",
+        status: "connected",
+        capabilities: ["thread_navigation", "turn_control", "factory_federation_v2"],
+        machineId: "hw-outpost-1",
+        isOutpost: true,
+        effectiveRole: "contained",
+        isContainedOutpost: true,
+        isAlwaysOn: true,
+        isInteractive: false,
+        cpuCount: 4,
+      }],
+      discoverPeerProject: async () => ({ ownerProjectKey: "directory:/srv/outpost/PwrAgnt" }),
+      resolveRepositoryKey: async () => REPO_KEY,
+      readDeliveryLoopConfig: (pk) => store.readConfig(pk),
+      listPersistedIssues: (pk) => store.listIssues(pk),
+      evaluateRefineryAuthority: async () => ({
+        repositoryKey: REPO_KEY,
+        authorized: true,
+        role: "primary",
+        mode: "auto",
+        reason: "elected_auto",
+        epoch: 1,
+        activeHostInstanceId: "mac-local",
+        detail: "Primary",
+      }),
+      factoryCpu: {
+        resource: (machineId) => `machine:${machineId}:cpu`,
+        perform: async (req) => {
+          cpuActions.push({ action: req.action, requestId: req.requestId });
+          if (req.action === "status") return null;
+          if (req.action === "reserve") {
+            return reserveMode === "ended"
+              ? { state: "ended", requestId: req.requestId, resourceId: req.resourceId }
+              : { state: "granted", requestId: req.requestId, resourceId: req.resourceId, allocationId: "alloc-stale", generation: 1, deadlineAt: clock.now() - 1 };
+          }
+          return { state: "ended", requestId: req.requestId, resourceId: req.resourceId };
+        },
+      },
+      dispatchLocal: async () => ({ threadId: "unused" }),
+      dispatchRemote: async () => ({ threadId: "unused" }),
+      readLocalTaskStatus: async () => undefined,
+      readRemoteTaskStatus: async () => undefined,
+      interruptLocalThread: async () => undefined,
+      interruptRemoteThread: async () => undefined,
+      cleanupLocalWorktree: async () => undefined,
+      cleanupRemoteWorktree: async () => undefined,
+      now: () => clock.now(),
+    });
+
+    // Bug R: refused reserve preserves fail-closed external_pr_requires_contained_outpost reason
+    const issue = makeIssue({ id: "iss-q", key: "PWR-Q", isExternalContributor: true });
+    const plannedDispatch = {
+      issueId: issue.id,
+      issueKey: issue.key,
+      state: "todo" as const,
+      nextState: "in_progress" as const,
+      action: "dispatch_implement" as const,
+      label: "Dispatch implement",
+      dryRunLabel: "Would dispatch implement",
+      reason: "test",
+      deferredByTickCap: false,
+      disarmAutoMerge: false,
+      nextAttempts: createEmptyDeliveryLoopAttempts(),
+      quotedUntrustedComments: [],
+      blockedByKeys: [],
+    };
+    store.saveConfig({
+      ...defaultFactoryDeliveryLoopConfig(PROJECT_KEY),
+      enrolled: true,
+      mode: "live",
+      placement: { executionTarget: "any", requireOutpostForExternalPrs: true },
+    });
+    const endedRes = await placement.dispatchThread({
+      projectKey: PROJECT_KEY,
+      projectDir: "/repos/PwrAgnt",
+      workMode: "worktree",
+      prompt: "test",
+      issue,
+      action: plannedDispatch,
+    });
+    expect(endedRes.placed).toBe(false);
+    if (!endedRes.placed) {
+      expect(endedRes.blockReason).toBe("external_pr_requires_contained_outpost");
+    }
+
+    // Bug D: stale-deadline grant releases immediately so it never leaks a CPU slot
+    cpuActions.length = 0;
+    reserveMode = "stale_grant";
+    const staleRes = await placement.dispatchThread({
+      projectKey: PROJECT_KEY,
+      projectDir: "/repos/PwrAgnt",
+      workMode: "worktree",
+      prompt: "test",
+      issue,
+      action: plannedDispatch,
+    });
+    expect(staleRes.placed).toBe(false);
+    const reservedStale = cpuActions.find((c) => c.action === "reserve");
+    expect(reservedStale).toBeDefined();
+    expect(cpuActions.some((c) => c.action === "release" && c.requestId === reservedStale!.requestId)).toBe(true);
+
+    // Bug H & P: Refinery authority drop clears reconciled epoch; re-election at SAME epoch reconciles leases!
+    // Also live reclaim_leases rejects when Refinery authority is not held.
+    let refineryAuthorized = true;
+    let realityChecks = 0;
+    const runtimeStore = createMemoryStore();
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: runtimeStore,
+      leaseHeld: () => true,
+      localInstanceId: "mac-local",
+      evaluateRefineryAuthority: async () => ({
+        repositoryKey: REPO_KEY,
+        authorized: refineryAuthorized,
+        role: refineryAuthorized ? "primary" : "standby",
+        mode: "auto",
+        reason: refineryAuthorized ? "elected_auto" : "elected_remote",
+        epoch: 1,
+        activeHostInstanceId: refineryAuthorized ? "mac-local" : "other-host",
+        detail: refineryAuthorized ? "Primary" : "Standby",
+      }),
+      checkLeaseReality: async () => {
+        realityChecks += 1;
+        return { kind: "thread_active" };
+      },
+      ports: { dispatchTask: async () => ({ placed: true, taskId: "t-new" }) },
+      now: () => clock.now(),
+    });
+    await runtime.command({ action: "enroll", projectKey: PROJECT_KEY, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+    runtimeStore.saveIssuesBatch(PROJECT_KEY, [
+      makeIssue({
+        id: "iss-h",
+        key: "PWR-H",
+        state: "in_progress",
+        executionLease: {
+          generation: 1,
+          hostInstanceId: "outpost-1",
+          threadRef: "pwragent://thread/t-1?backend=codex&instanceId=outpost-1",
+          role: "builder",
+          category: "implement",
+          refineryEpoch: 1,
+          acquiredAt: clock.now() - 10_000,
+          lastHeartbeatAt: clock.now() - 5_000,
+          leaseExpiresAt: clock.now() + 60_000,
+        },
+      }),
+    ]);
+
+    // Tick 1 reconciles epoch 1 (1 check)
+    await runtime.evaluateTick({ projectKey: PROJECT_KEY });
+    expect(realityChecks).toBe(1);
+
+    // Tick 2 at same epoch without losing authority skips handoff reconciliation (still 1 check)
+    await runtime.evaluateTick({ projectKey: PROJECT_KEY });
+    expect(realityChecks).toBe(1);
+
+    // Lose authority -> live reclaim_leases rejects; tick blocks and clears reconciled epoch
+    refineryAuthorized = false;
+    await expect(
+      runtime.command({ action: "reclaim_leases", projectKey: PROJECT_KEY, dryRun: false }),
+    ).rejects.toThrow(/Singleton Refinery authority is required/);
+    await runtime.evaluateTick({ projectKey: PROJECT_KEY });
+
+    // Regain authority at SAME epoch 1 -> MUST re-reconcile active lease (realityChecks -> 2)!
+    refineryAuthorized = true;
+    await runtime.evaluateTick({ projectKey: PROJECT_KEY });
+    expect(realityChecks).toBe(2);
   });
 });

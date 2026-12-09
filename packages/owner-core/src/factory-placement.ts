@@ -128,7 +128,7 @@ export function isUntrustedExternalWorkItem(
     }
   }
 
-  if (issue.authorAssociation !== undefined) {
+  if (issue.authorAssociation !== undefined || (ownerLogins.length > 0 && issue.authorLogin !== undefined)) {
     if (!isTrustedAuthor(issue.authorLogin, issue.authorAssociation, ownerLogins)) {
       return true;
     }
@@ -220,9 +220,11 @@ export function resolveEffectivePlacementRequirement(input: {
   const projectRequiresContained = projectPolicy.executionTarget === "outpost_contained";
   const override: FactoryItemPlacementOverride | undefined = input.issue.placementOverride;
 
+  const trimmedOverridePin = override?.pinnedInstanceId?.trim() || undefined;
+
   if (externalContributorTriggered) {
-    const pinnedInstanceId = override?.executionTarget === "outpost_contained" && override.pinnedInstanceId
-      ? override.pinnedInstanceId
+    const pinnedInstanceId = override?.executionTarget === "outpost_contained" && trimmedOverridePin
+      ? trimmedOverridePin
       : projectPolicy.executionTarget === "outpost_contained"
         ? projectPolicy.pinnedInstanceId
         : undefined;
@@ -236,8 +238,8 @@ export function resolveEffectivePlacementRequirement(input: {
   }
 
   if (projectRequiresContained) {
-    const pinnedInstanceId = override?.executionTarget === "outpost_contained" && override.pinnedInstanceId
-      ? override.pinnedInstanceId
+    const pinnedInstanceId = override?.executionTarget === "outpost_contained" && trimmedOverridePin
+      ? trimmedOverridePin
       : projectPolicy.executionTarget === "outpost_contained"
         ? projectPolicy.pinnedInstanceId
         : undefined;
@@ -254,7 +256,7 @@ export function resolveEffectivePlacementRequirement(input: {
     const target = override.executionTarget;
     const pinnedInstanceId = target === "local"
       ? undefined
-      : (override.pinnedInstanceId?.trim() || undefined);
+      : trimmedOverridePin;
     return {
       executionTarget: target,
       ...(pinnedInstanceId ? { pinnedInstanceId } : {}),

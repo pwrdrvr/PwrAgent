@@ -10,8 +10,70 @@ import type { FactoryPlacementHostSummary } from "@pwragent/shared/factory-place
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { FactoryBacklogView } from "../src/renderer/src/features/factory/FactoryBacklogView";
 import { FactoryLocalAutopilotPanel } from "../src/renderer/src/features/factory/FactoryPolicyPanel";
+import {
+  checkFocusRingContainment,
+  checkInteractiveHitTests,
+  checkNoHorizontalOverflow,
+  checkPopoverViewportBounds,
+  type InvariantViolation,
+} from "./ui-invariants";
 import "../src/renderer/src/styles/app.css";
 import "../src/renderer/src/features/factory/factory.css";
+
+declare global {
+  interface Window {
+    __factoryPlacementAudit?: {
+      checkSurface: (surfaceName: string) => {
+        violations: InvariantViolation[];
+        checkedLanes: number;
+        checkedControls: number;
+        hitTestedControls: number;
+      };
+      checkFocusRings: (surfaceName: string, selectors: string[]) => InvariantViolation[];
+      checkPopover: (selector: string, surfaceName: string) => InvariantViolation[];
+    };
+  }
+}
+
+window.__factoryPlacementAudit = {
+  checkSurface(surfaceName: string) {
+    const root = document.querySelector<HTMLElement>("main") ?? document.body;
+    const overflow = checkNoHorizontalOverflow(root, { surface: surfaceName });
+    const hits = checkInteractiveHitTests(root, { surface: surfaceName, probeCorners: true });
+    return {
+      violations: [...overflow.violations, ...hits.violations],
+      checkedLanes: overflow.checkedLanes,
+      checkedControls: overflow.checkedControls,
+      hitTestedControls: hits.checked,
+    };
+  },
+  checkFocusRings(surfaceName: string, selectors: string[]) {
+    const root = document.querySelector<HTMLElement>("main") ?? document.body;
+    const violations: InvariantViolation[] = [];
+    for (const selector of selectors) {
+      const target = document.querySelector<HTMLElement>(selector);
+      if (!target) continue;
+      violations.push(...checkFocusRingContainment(target, root, { surface: surfaceName }));
+    }
+    return violations;
+  },
+  checkPopover(selector: string, surfaceName: string) {
+    const popover = document.querySelector<HTMLElement>(selector);
+    if (!popover) {
+      return [{
+        invariant: "popover-viewport-bounds",
+        surface: surfaceName,
+        target: selector,
+        detail: `Expected popover ${selector} to be mounted`,
+      }];
+    }
+    return [
+      ...checkPopoverViewportBounds(popover, { surface: surfaceName }),
+      ...checkNoHorizontalOverflow(popover, { surface: surfaceName }).violations,
+      ...checkInteractiveHitTests(popover, { surface: surfaceName, clipElement: popover, probeCorners: true }).violations,
+    ];
+  },
+};
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
@@ -352,7 +414,17 @@ function FixtureApp() {
 
   if (surface === "policy") {
     return (
-      <main style={{ width: 520, margin: "0 auto", padding: 20, background: "var(--bg-panel-elevated)", minHeight: "100vh" }}>
+      <main
+        style={{
+          maxWidth: 520,
+          width: "100%",
+          boxSizing: "border-box",
+          margin: "0 auto",
+          padding: 20,
+          background: "var(--bg-panel-elevated)",
+          minHeight: "100vh",
+        }}
+      >
         <FactoryLocalAutopilotPanel
           projects={[PROJECT]}
           selectedProject={PROJECT}
@@ -368,7 +440,7 @@ function FixtureApp() {
   }
 
   return (
-    <main style={{ maxWidth: 1120, margin: "0 auto", padding: 20 }}>
+    <main style={{ maxWidth: 1120, width: "100%", boxSizing: "border-box", margin: "0 auto", padding: 20 }}>
       <FactoryBacklogView
         scope={PROJECT.key}
         projects={[PROJECT]}

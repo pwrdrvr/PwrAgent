@@ -2415,9 +2415,10 @@ export class DesktopFederationRuntime {
         const formatted = formatFederationPeerTargetLabels({ ...peer, shortLabel }, (label) => defaults.has(label));
         const host = peer.host;
         const isOutpost = host?.outpost?.kind === "outpost";
-        const effectiveRole: FederationPeerRole = peer.permissionRole === "contained"
-          ? "contained"
-          : "full";
+        const effectiveRole: FederationPeerRole =
+          this.assignedRoles.get(peer.id) === "contained" || peer.permissionRole === "contained"
+            ? "contained"
+            : "full";
         const isContainedOutpost = isOutpost && effectiveRole === "contained";
         const isAlwaysOn = isOutpost;
         const isInteractive = !isOutpost && (host?.platform === "darwin" || host?.platform === "win32");

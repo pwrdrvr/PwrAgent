@@ -180,6 +180,23 @@ export interface FactoryFederationPlacementService {
 }
 
 const PEER_DISCOVERY_CACHE_TTL_MS = 15_000;
+const PEER_LOAD_CACHE_TTL_MS = 5_000;
+const PENDING_LEASE_TTL_MS = 60_000;
+const MAX_PEER_PROJECT_CACHE_ENTRIES = 512;
+const MAX_PEER_LOAD_CACHE_ENTRIES = 256;
+const MAX_PENDING_DISPATCHED_LEASES = 512;
+
+function setBoundedCacheEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, value);
+}
 
 export function createFactoryFederationPlacementService(
   deps: FactoryFederationPlacementDeps,
@@ -189,20 +206,61 @@ export function createFactoryFederationPlacementService(
     string,
     { fetchedAt: number; project?: { ownerProjectKey: string; availableBackends?: readonly string[] } }
   >();
+  const inFlightPeerProjects = new Map<
+    string,
+    Promise<{ ownerProjectKey: string; availableBackends?: readonly string[] } | undefined>
+  >();
+  const peerLoadCache = new Map<
+    string,
+    { fetchedAt: number; load?: { cpuCount?: number; activeTurnCount?: number } }
+  >();
+  const inFlightPeerLoads = new Map<
+    string,
+    Promise<{ cpuCount?: number; activeTurnCount?: number } | undefined>
+  >();
+  /**
+   * Tracks leases dispatched earlier in the same tick (before `saveIssuesBatch` commits)
+   * so sequential multi-dispatch ticks spread across hosts instead of piling onto one host.
+   */
+  const pendingDispatchedLeases = new Map<
+    string,
+    { projectKey: string; issueId: string; hostInstanceId: string; machineId?: string; dispatchedAt: number }
+  >();
   let cpuReqSeq = 0;
 
-  function activeLeaseCounts(issues: readonly FactoryDeliveryLoopIssueInput[]): {
+  function activeLeaseCounts(
+    projectKey: string,
+    issues: readonly FactoryDeliveryLoopIssueInput[],
+  ): {
     byInstance: Map<string, number>;
     byMachine: Map<string, number>;
   } {
     const byInstance = new Map<string, number>();
     const byMachine = new Map<string, number>();
+    const persistedLeasedIssueIds = new Set<string>();
+    const currentNow = now();
     for (const issue of issues) {
       const lease = issue.executionLease;
       if (!lease) continue;
+      persistedLeasedIssueIds.add(issue.id);
       byInstance.set(lease.hostInstanceId, (byInstance.get(lease.hostInstanceId) ?? 0) + 1);
       if (lease.machineId) {
         byMachine.set(lease.machineId, (byMachine.get(lease.machineId) ?? 0) + 1);
+      }
+    }
+    for (const [key, pending] of pendingDispatchedLeases) {
+      if (currentNow - pending.dispatchedAt >= PENDING_LEASE_TTL_MS) {
+        pendingDispatchedLeases.delete(key);
+        continue;
+      }
+      if (pending.projectKey !== projectKey) continue;
+      if (persistedLeasedIssueIds.has(pending.issueId)) {
+        pendingDispatchedLeases.delete(key);
+        continue;
+      }
+      byInstance.set(pending.hostInstanceId, (byInstance.get(pending.hostInstanceId) ?? 0) + 1);
+      if (pending.machineId) {
+        byMachine.set(pending.machineId, (byMachine.get(pending.machineId) ?? 0) + 1);
       }
     }
     return { byInstance, byMachine };
@@ -218,13 +276,61 @@ export function createFactoryFederationPlacementService(
     if (cached && currentNow - cached.fetchedAt < PEER_DISCOVERY_CACHE_TTL_MS) {
       return cached.project;
     }
-    try {
-      const project = await deps.discoverPeerProject(instanceId, repositoryKey);
-      peerProjectCache.set(cacheKey, { fetchedAt: currentNow, project });
-      return project;
-    } catch {
-      return undefined;
+    const existingInFlight = inFlightPeerProjects.get(cacheKey);
+    if (existingInFlight) {
+      return await existingInFlight;
     }
+    const fetchPromise = (async () => {
+      try {
+        const project = await deps.discoverPeerProject(instanceId, repositoryKey);
+        setBoundedCacheEntry(
+          peerProjectCache,
+          cacheKey,
+          { fetchedAt: now(), project },
+          MAX_PEER_PROJECT_CACHE_ENTRIES,
+        );
+        return project;
+      } catch {
+        return undefined;
+      } finally {
+        inFlightPeerProjects.delete(cacheKey);
+      }
+    })();
+    inFlightPeerProjects.set(cacheKey, fetchPromise);
+    return await fetchPromise;
+  }
+
+  async function probePeerLoadCached(
+    instanceId: string,
+  ): Promise<{ cpuCount?: number; activeTurnCount?: number } | undefined> {
+    if (!deps.probePeerLoadStatus) return undefined;
+    const cached = peerLoadCache.get(instanceId);
+    const currentNow = now();
+    if (cached && currentNow - cached.fetchedAt < PEER_LOAD_CACHE_TTL_MS) {
+      return cached.load;
+    }
+    const existingInFlight = inFlightPeerLoads.get(instanceId);
+    if (existingInFlight) {
+      return await existingInFlight;
+    }
+    const probePromise = (async () => {
+      try {
+        const load = await deps.probePeerLoadStatus!(instanceId);
+        setBoundedCacheEntry(
+          peerLoadCache,
+          instanceId,
+          { fetchedAt: now(), load },
+          MAX_PEER_LOAD_CACHE_ENTRIES,
+        );
+        return load;
+      } catch {
+        return undefined;
+      } finally {
+        inFlightPeerLoads.delete(instanceId);
+      }
+    })();
+    inFlightPeerLoads.set(instanceId, probePromise);
+    return await probePromise;
   }
 
   async function probeCandidateCpuCapacity(input: {
@@ -249,9 +355,12 @@ export function createFactoryFederationPlacementService(
             // ResourceCheckoutAuthority.factoryCpu() returns `null` for an unknown synthetic
             // requestId (or `state: "ended"` on prior ended requests) when the authority is
             // reachable; actual slot reservation is enforced atomically on `action: "reserve"`.
+            const totalSlots = Math.max(1, input.cpuCount ?? 2);
+            const freeSlots = Math.max(0, totalSlots - input.machineActiveLeases);
             return {
-              status: "available",
-              freeSlots: Math.max(1, (input.cpuCount ?? 2) - input.machineActiveLeases),
+              status: freeSlots > 0 ? "available" : "busy",
+              freeSlots,
+              totalSlots,
               sampledAt,
             };
           }
@@ -266,27 +375,23 @@ export function createFactoryFederationPlacementService(
     }
 
     if (!input.isLocal && deps.probePeerLoadStatus) {
-      try {
-        const load = await deps.probePeerLoadStatus(input.instanceId);
-        if (load && typeof load.cpuCount === "number" && load.cpuCount > 0) {
-          const estimatedCapacity = Math.max(1, Math.floor(load.cpuCount / 2));
-          const active = Math.max(load.activeTurnCount ?? 0, input.machineActiveLeases);
-          const freeSlots = Math.max(0, estimatedCapacity - active);
-          return {
-            status: freeSlots > 0 ? "available" : "busy",
-            freeSlots,
-            totalSlots: estimatedCapacity,
-            sampledAt,
-          };
-        }
-      } catch {
-        // Fall back to lease-based capacity estimate if peer does not expose load telemetry.
+      const load = await probePeerLoadCached(input.instanceId);
+      if (load && typeof load.cpuCount === "number" && load.cpuCount > 0) {
+        const estimatedCapacity = Math.max(1, Math.floor(load.cpuCount / 2));
+        const active = Math.max(load.activeTurnCount ?? 0, input.machineActiveLeases);
+        const freeSlots = Math.max(0, estimatedCapacity - active);
+        return {
+          status: freeSlots > 0 ? "available" : "busy",
+          freeSlots,
+          totalSlots: estimatedCapacity,
+          sampledAt,
+        };
       }
     }
 
     const defaultSlots = Math.max(1, Math.floor((input.cpuCount ?? 4) / 2));
-    const freeSlots = Math.max(1, defaultSlots - input.machineActiveLeases);
-    return { status: "available", freeSlots, totalSlots: defaultSlots, sampledAt };
+    const freeSlots = Math.max(0, defaultSlots - input.machineActiveLeases);
+    return { status: freeSlots > 0 ? "available" : "busy", freeSlots, totalSlots: defaultSlots, sampledAt };
   }
 
   async function discoverCandidates(input: {
@@ -296,7 +401,7 @@ export function createFactoryFederationPlacementService(
   }): Promise<FactoryPlacementCandidateHost[]> {
     const local = deps.localIdentity();
     const issues = deps.listPersistedIssues(input.projectKey);
-    const { byInstance, byMachine } = activeLeaseCounts(issues);
+    const { byInstance, byMachine } = activeLeaseCounts(input.projectKey, issues);
     const normalizedRepoKey = normalizeCanonicalRepositoryKey(input.repositoryKey) ?? input.repositoryKey.toLowerCase();
 
     const localMachineLeases = local.machineId
@@ -431,6 +536,14 @@ export function createFactoryFederationPlacementService(
       ) {
         return { ok: true, requestId };
       }
+      if (reply && reply.state === "granted") {
+        // Release stale-deadline or mismatched grant immediately so it never leaks a CPU slot.
+        await deps.factoryCpu.perform({
+          action: "release",
+          resourceId,
+          requestId,
+        }).catch(() => undefined);
+      }
       return {
         ok: false,
         detail: `Physical-machine CPU checkout '${resourceId}' on ${host.instanceLabel} refused or returned stale capacity.`,
@@ -505,12 +618,34 @@ export function createFactoryFederationPlacementService(
     const chosen = selection.host;
     const cpuReservation = await reserveCpuCheckoutIfBound(chosen, input.issue.id);
     if (!cpuReservation.ok) {
+      const blockReason = selection.requirement.requiredContainedOutpost
+        ? (selection.requirement.externalContributorTriggered
+          ? "external_pr_requires_contained_outpost" as const
+          : "no_contained_outpost_available" as const)
+        : selection.requirement.pinnedInstanceId
+          ? "pinned_host_unavailable" as const
+          : "no_eligible_host_with_capacity" as const;
       return {
         placed: false,
-        blockReason: "no_eligible_host_with_capacity" as const,
+        blockReason,
         blockDetail: cpuReservation.detail,
       };
     }
+
+    const recordPendingDispatch = (): void => {
+      setBoundedCacheEntry(
+        pendingDispatchedLeases,
+        `${input.projectKey}\0${input.issue.id}`,
+        {
+          projectKey: input.projectKey,
+          issueId: input.issue.id,
+          hostInstanceId: chosen.instanceId,
+          ...(chosen.machineId ? { machineId: chosen.machineId } : {}),
+          dispatchedAt: now(),
+        },
+        MAX_PENDING_DISPATCHED_LEASES,
+      );
+    };
 
     try {
       const canReuseOnChosen = Boolean(
@@ -530,6 +665,7 @@ export function createFactoryFederationPlacementService(
             ? { existingWorktreePath: input.existingWorktreePath }
             : {}),
         });
+        recordPendingDispatch();
         return {
           placed: true,
           threadId: result.threadId,
@@ -567,6 +703,7 @@ export function createFactoryFederationPlacementService(
           threadId: parsedReturned?.threadId ?? remoteResult.threadId,
           instanceId: chosen.instanceId,
         });
+      recordPendingDispatch();
       return {
         placed: true,
         threadId: canonicalThreadRef,

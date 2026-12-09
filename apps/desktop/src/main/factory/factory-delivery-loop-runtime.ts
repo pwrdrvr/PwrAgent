@@ -2331,6 +2331,9 @@ export function createFactoryDeliveryLoopRuntime(
       const refineryDecision = await options.evaluateRefineryAuthority(input.projectKey);
       currentRefineryEpoch = refineryDecision.epoch ?? 0;
       if (!refineryDecision.authorized) {
+        // Clear reconciled epoch on authority loss so re-acquiring Refinery authority
+        // (even at the same epoch) always reconciles active leases before admission.
+        lastReconciledRefineryEpochByProject.delete(input.projectKey);
         const blockedTick: FactoryDeliveryLoopTickResult = {
           ...tick,
           controls: {
@@ -2400,6 +2403,7 @@ export function createFactoryDeliveryLoopRuntime(
         if (!handoff.readyForAdmission) {
           if (preTickLeaseMutations.size > 0) {
             store.saveIssuesBatch(input.projectKey, [...preTickLeaseMutations.values()]);
+            lastSyncedIssuesByProject.delete(input.projectKey);
           }
           const reconcilingTick: FactoryDeliveryLoopTickResult = {
             ...tick,
@@ -2505,16 +2509,9 @@ export function createFactoryDeliveryLoopRuntime(
 
     const ports = options.ports;
     const appliedByIssueId = new Map<string, FactoryDeliveryLoopIssueInput>();
-    const mutatedIssues: FactoryDeliveryLoopIssueInput[] = [];
-    const mutatedIssueIds = new Set<string>();
+    const mutatedIssuesById = new Map<string, FactoryDeliveryLoopIssueInput>();
     const recordMutatedIssue = (item: FactoryDeliveryLoopIssueInput): void => {
-      if (mutatedIssueIds.has(item.id)) {
-        const idx = mutatedIssues.findIndex((existing) => existing.id === item.id);
-        if (idx >= 0) mutatedIssues[idx] = item;
-      } else {
-        mutatedIssueIds.add(item.id);
-        mutatedIssues.push(item);
-      }
+      mutatedIssuesById.set(item.id, item);
     };
     let firstPortError: unknown;
     let portsCompletedCleanly = false;
@@ -2944,7 +2941,8 @@ export function createFactoryDeliveryLoopRuntime(
       }
       portsCompletedCleanly = firstPortError === undefined;
     } finally {
-      if (mutatedIssues.length > 0) {
+      if (mutatedIssuesById.size > 0) {
+        const mutatedIssues = [...mutatedIssuesById.values()];
         // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
         store.saveIssuesBatch(input.projectKey, mutatedIssues);
         if (dagStore) {
@@ -3169,7 +3167,7 @@ export function createFactoryDeliveryLoopRuntime(
             issues: projected.issues,
             now: now(),
             dryRunOverride: true,
-            ...(policy?.placement ? { repoPlacementPolicy: policy.placement } : {}),
+            ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
           })
           : undefined
       );
@@ -3196,77 +3194,95 @@ export function createFactoryDeliveryLoopRuntime(
       const dryRun = cmd.dryRun === true;
       if (!dryRun) {
         requireLease();
-      }
-      const {
-        config,
-        linearConnected,
-        githubConnected,
-        availableTrackers,
-        configSources,
-        policy,
-      } = await resolveConfig(cmd.projectKey);
-      if (!dryRun) {
-        requireLease();
-      }
-      const storedIssues = store.listIssues(cmd.projectKey);
-      const evaluatedAt = now();
-      const reclaimed = await reclaimStaleFactoryLeases({
-        projectKey: cmd.projectKey,
-        issues: storedIssues,
-        now: evaluatedAt,
-        ttlMs: leaseTtlMs,
-        graceMs: leaseGraceMs,
-        ...(cmd.maxReclaim !== undefined ? { maxReclaim: cmd.maxReclaim } : {}),
-        dryRun,
-        heartbeatTracker,
-        checkOwnerAndForgeReality: async (issue, lease) => {
-          if (options.checkLeaseReality) {
-            return await options.checkLeaseReality(cmd.projectKey, issue, lease);
-          }
-          return {
-            kind: "uncertain",
-            reason: "No owner/forge lease reality oracle is wired on this host.",
-          };
-        },
-        ...(options.releaseCpuCheckout ? { releaseCpuCheckout: options.releaseCpuCheckout } : {}),
-      });
-      if (!dryRun && reclaimed.mutatedIssues.length > 0) {
-        store.saveIssuesBatch(cmd.projectKey, reclaimed.mutatedIssues);
-        if (dagStore) {
-          syncMutatedDeliveryLoopIssuesToDag({
-            projectKey: cmd.projectKey,
-            dagStore,
-            issues: reclaimed.mutatedIssues,
-            now: evaluatedAt,
-          });
+        if (inFlightByProject.has(cmd.projectKey)) {
+          throw new Error(`A delivery loop operation is already running for project '${cmd.projectKey}'.`);
         }
-        lastSyncedIssuesByProject.delete(cmd.projectKey);
+        inFlightByProject.add(cmd.projectKey);
       }
-      lastReclaimByProject.set(cmd.projectKey, reclaimed.result);
-      const projected = projectIssuesWithDag(cmd.projectKey, reclaimed.issues);
-      const cachedTick = config.enrolled && projected.issues.length > 0
-        ? evaluateDeliveryLoopTick({
+      try {
+        const {
           config,
-          issues: projected.issues,
-          now: evaluatedAt,
-          dryRunOverride: true,
-          ...(policy?.placement ? { repoPlacementPolicy: policy.placement } : {}),
-        })
-        : undefined;
-      return buildSnapshot(
-        cmd.projectKey,
-        config,
-        linearConnected,
-        projected.issues,
-        cachedTick,
-        projected.readyFrontIds,
-        {
+          linearConnected,
           githubConnected,
           availableTrackers,
           configSources,
-          lastReclaim: reclaimed.result,
-        },
-      );
+          policy,
+        } = await resolveConfig(cmd.projectKey);
+        if (!dryRun) {
+          requireLease();
+          if (options.evaluateRefineryAuthority) {
+            const refineryDecision = await options.evaluateRefineryAuthority(cmd.projectKey);
+            if (!refineryDecision.authorized) {
+              throw new Error(
+                `Singleton Refinery authority is required to reclaim leases (${refineryDecision.reason}): ${refineryDecision.detail}`,
+              );
+            }
+          }
+        }
+        const storedIssues = store.listIssues(cmd.projectKey);
+        const evaluatedAt = now();
+        const reclaimed = await reclaimStaleFactoryLeases({
+          projectKey: cmd.projectKey,
+          issues: storedIssues,
+          now: evaluatedAt,
+          ttlMs: leaseTtlMs,
+          graceMs: leaseGraceMs,
+          ...(cmd.maxReclaim !== undefined ? { maxReclaim: cmd.maxReclaim } : {}),
+          dryRun,
+          heartbeatTracker,
+          checkOwnerAndForgeReality: async (issue, lease) => {
+            if (options.checkLeaseReality) {
+              return await options.checkLeaseReality(cmd.projectKey, issue, lease);
+            }
+            return {
+              kind: "uncertain",
+              reason: "No owner/forge lease reality oracle is wired on this host.",
+            };
+          },
+          ...(options.releaseCpuCheckout ? { releaseCpuCheckout: options.releaseCpuCheckout } : {}),
+        });
+        if (!dryRun && reclaimed.mutatedIssues.length > 0) {
+          store.saveIssuesBatch(cmd.projectKey, reclaimed.mutatedIssues);
+          if (dagStore) {
+            syncMutatedDeliveryLoopIssuesToDag({
+              projectKey: cmd.projectKey,
+              dagStore,
+              issues: reclaimed.mutatedIssues,
+              now: evaluatedAt,
+            });
+          }
+          lastSyncedIssuesByProject.delete(cmd.projectKey);
+        }
+        lastReclaimByProject.set(cmd.projectKey, reclaimed.result);
+        const projected = projectIssuesWithDag(cmd.projectKey, reclaimed.issues);
+        const cachedTick = config.enrolled && projected.issues.length > 0
+          ? evaluateDeliveryLoopTick({
+            config,
+            issues: projected.issues,
+            now: evaluatedAt,
+            dryRunOverride: true,
+            ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
+          })
+          : undefined;
+        return buildSnapshot(
+          cmd.projectKey,
+          config,
+          linearConnected,
+          projected.issues,
+          cachedTick,
+          projected.readyFrontIds,
+          {
+            githubConnected,
+            availableTrackers,
+            configSources,
+            lastReclaim: reclaimed.result,
+          },
+        );
+      } finally {
+        if (!dryRun) {
+          inFlightByProject.delete(cmd.projectKey);
+        }
+      }
     }
 
     if (cmd.action === "evaluate_tick") {
@@ -3687,7 +3703,7 @@ export function createFactoryDeliveryLoopRuntime(
         issues: projected.issues,
         now: updatedAt,
         dryRunOverride: true,
-        ...(currentPolicy?.placement ? { repoPlacementPolicy: currentPolicy.placement } : {}),
+        ...(currentPolicy?.repoPlacement ? { repoPlacementPolicy: currentPolicy.repoPlacement } : {}),
       })
       : undefined;
     if (tick) lastTickByProject.set(cmd.projectKey, tick);
