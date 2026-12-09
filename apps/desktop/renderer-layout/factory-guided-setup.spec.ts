@@ -57,13 +57,23 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
       // Measure toolbar vertical & horizontal stability while toggling read-health partial <-> ok <-> partial.
       const measureToolbar = () => page.evaluate(() => {
         const bar = document.querySelector<HTMLElement>('[data-testid="factory-viewbar"]')!;
+        const left = bar.querySelector<HTMLElement>(".factory-viewbar__left")!;
+        const right = bar.querySelector<HTMLElement>(".factory-viewbar__right")!;
         const fleet = document.querySelector<HTMLElement>('[data-testid="factory-fleet-health"]')!;
         const tabs = document.querySelector<HTMLElement>(".factory-segmented")!;
         const refresh = document.querySelector<HTMLElement>(".factory-refresh-btn")!;
         const barRect = bar.getBoundingClientRect();
+        const rightRect = right.getBoundingClientRect();
         const fleetRect = fleet.getBoundingClientRect();
         const tabsRect = tabs.getBoundingClientRect();
         const refreshRect = refresh.getBoundingClientRect();
+        const leftOverlapsRight = [...left.querySelectorAll<HTMLElement>("button")].some((btn) => {
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          const horizOverlap = r.right > rightRect.left + 0.5 && r.left < rightRect.right - 0.5;
+          const vertOverlap = r.bottom > rightRect.top + 0.5 && r.top < rightRect.bottom - 0.5;
+          return horizOverlap && vertOverlap;
+        });
         return {
           barHeight: barRect.height,
           tabsLeft: tabsRect.left,
@@ -71,10 +81,12 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
           fleetRight: fleetRect.right,
           fleetTop: fleetRect.top,
           refreshLeft: refreshRect.left,
+          leftOverlapsRight,
         };
       });
 
       const before = await measureToolbar();
+      expect(before.leftOverlapsRight, `left toolbar buttons overlap right health strip at ${vp.label}`).toBe(false);
 
       await page.getByTestId("toggle-read-health").click();
       const mid = await measureToolbar();

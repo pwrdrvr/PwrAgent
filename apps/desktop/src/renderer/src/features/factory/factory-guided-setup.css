@@ -2387,16 +2387,40 @@
   }
 }
 
+/* Below 560px, give the right-hand fleet/read-health strip its own row so it never overlaps left-hand controls across OS font metrics */
+@container (max-width: 560px) {
+  .factory-viewbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .factory-viewbar__left {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+
+  .factory-viewbar__right {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: flex-end;
+  }
+
+  .factory-viewbar > .factory-segmented {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-self: start;
+  }
+}
+
 /* Keep toolbar popovers strictly inside narrow viewports (e.g. 440px) */
 @media (max-width: 560px) {
   .factory-toolbar-popover {
     position: fixed;
-    top: 84px;
+    top: 116px;
     left: 12px;
     right: 12px;
     width: auto;
     max-width: calc(100vw - 24px);
-    max-height: calc(100vh - 104px);
+    max-height: calc(100vh - 132px);
     overflow-y: auto;
   }
 }
