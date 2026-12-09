@@ -116,6 +116,8 @@ signature check.
 Install the browser once with
 `pnpm --filter @pwragent/desktop exec playwright install --only-shell chromium`.
 Run `pnpm --filter @pwragent/desktop test:renderer-layout`.
+Each local run starts its own Vite server on an available loopback port.
+Playwright uses the URL that Vite reports at startup. CI uses port `5591`.
 The required Linux `Test` check includes this Playwright project on product
 changes. Vite serves the real renderer components and stylesheet to headless
 Chromium. The project runs without Electron. The terminal fixture supplies an
