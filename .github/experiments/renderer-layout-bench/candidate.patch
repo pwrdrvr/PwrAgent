@@ -1,0 +1,718 @@
+diff --git a/apps/desktop/renderer-layout/app-shell-invariants.spec.ts b/apps/desktop/renderer-layout/app-shell-invariants.spec.ts
+index 62dbb4b0d..07f208c53 100644
+--- a/apps/desktop/renderer-layout/app-shell-invariants.spec.ts
++++ b/apps/desktop/renderer-layout/app-shell-invariants.spec.ts
+@@ -1,5 +1,6 @@
+ import AxeBuilder from "@axe-core/playwright";
+ import { expect, test, type Page } from "@playwright/test";
++import { wcagWithExtraRules } from "./axe-audit";
+ 
+ async function settle(page: Page): Promise<void> {
+   await page.evaluate(async () => {
+@@ -23,7 +24,6 @@ async function openWorkbench(page: Page): Promise<void> {
+   await settle(page);
+ }
+ 
+-const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+ const AXE_EXTRA_RULE_IDS = [
+   "label-content-name-mismatch",
+   "aria-allowed-role",
+@@ -33,33 +33,24 @@ const AXE_EXTRA_RULE_IDS = [
+ ];
+ 
+ async function runAxeAudit(page: Page, include?: string) {
+-  const wcagBuilder = new AxeBuilder({ page }).withTags(AXE_TAGS);
+-  const extraBuilder = new AxeBuilder({ page }).withRules(AXE_EXTRA_RULE_IDS);
++  const builder = new AxeBuilder({ page }).withRules(wcagWithExtraRules(AXE_EXTRA_RULE_IDS));
+   if (include) {
+-    wcagBuilder.include(include);
+-    extraBuilder.include(include);
++    builder.include(include);
+   }
+-  const wcag = await wcagBuilder.analyze();
+-  const extra = await extraBuilder.analyze();
+-  const executedWcagRules = new Set([
+-    ...wcag.passes,
+-    ...wcag.violations,
+-    ...wcag.incomplete,
+-    ...wcag.inapplicable,
++  const results = await builder.analyze();
++  const executedRules = new Set([
++    ...results.passes,
++    ...results.violations,
++    ...results.incomplete,
++    ...results.inapplicable,
+   ].map((entry) => entry.id));
+-  const executedExtraRules = new Set([
+-    ...extra.passes,
+-    ...extra.violations,
+-    ...extra.incomplete,
+-    ...extra.inapplicable,
+-  ].map((entry) => entry.id));
+-  expect(executedWcagRules.has("target-size"), "WCAG 2.2 AA target-size rule must execute").toBe(true);
+-  expect(executedExtraRules.has("aria-allowed-role"), "aria-allowed-role rule must execute").toBe(true);
++  expect(executedRules.has("target-size"), "WCAG 2.2 AA target-size rule must execute").toBe(true);
++  expect(executedRules.has("aria-allowed-role"), "aria-allowed-role rule must execute").toBe(true);
+   expect(
+-    executedExtraRules.has("label-content-name-mismatch"),
++    executedRules.has("label-content-name-mismatch"),
+     "label-content-name-mismatch rule must execute",
+   ).toBe(true);
+-  return [...wcag.violations, ...extra.violations];
++  return results.violations;
+ }
+ 
+ test.describe("App shell responsive breakpoints, context rail, and overlay stacking invariants", () => {
+diff --git a/apps/desktop/renderer-layout/axe-audit.ts b/apps/desktop/renderer-layout/axe-audit.ts
+index c770681c2..0b454165d 100644
+--- a/apps/desktop/renderer-layout/axe-audit.ts
++++ b/apps/desktop/renderer-layout/axe-audit.ts
+@@ -1,6 +1,6 @@
+ import AxeBuilder from "@axe-core/playwright";
+ import { expect, type Page } from "@playwright/test";
+-import type { AxeResults } from "axe-core";
++import axe, { type AxeResults } from "axe-core";
+ 
+ const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+ const EXTRA_RULES = [
+@@ -12,7 +12,18 @@ const EXTRA_RULES = [
+   "landmark-unique",
+ ];
+ 
+-function expectRulesExecuted(results: AxeResults, rules: string[]) {
++// Match axe's default tag resolution (excluding experimental/deprecated rules
++// that are disabled by default) so WCAG tags and extra rules run in one pass.
++const WCAG_RULE_IDS = axe
++  .getRules(WCAG_TAGS)
++  .filter((rule) => !rule.tags.includes("experimental") && !rule.tags.includes("deprecated"))
++  .map((rule) => rule.ruleId);
++
++export function wcagWithExtraRules(extraRules: readonly string[] = EXTRA_RULES): string[] {
++  return [...new Set([...WCAG_RULE_IDS, ...extraRules])];
++}
++
++function expectRulesExecuted(results: AxeResults, rules: readonly string[]) {
+   // Inapplicable rules ran but found no matching elements in this scope.
+   const reportedRules = new Set([
+     ...results.passes,
+@@ -23,21 +34,19 @@ function expectRulesExecuted(results: AxeResults, rules: string[]) {
+   expect(rules.filter((rule) => !reportedRules.has(rule)), "axe rules missing from scan results").toEqual([]);
+ }
+ 
+-export async function runAxeAudit(page: Page, include?: string) {
+-  // options() replaces runOnly, and withTags() and withRules() each set it.
+-  // Separate builders let both rule sets run on the same scope.
+-  const wcagBuilder = new AxeBuilder({ page }).withTags(WCAG_TAGS);
+-  const extraBuilder = new AxeBuilder({ page }).withRules(EXTRA_RULES);
++export async function runAxeAudit(
++  page: Page,
++  include?: string,
++  extraRules: readonly string[] = EXTRA_RULES,
++) {
++  const builder = new AxeBuilder({ page }).withRules(wcagWithExtraRules(extraRules));
+   if (include) {
+-    wcagBuilder.include(include);
+-    extraBuilder.include(include);
++    builder.include(include);
+   }
+-  const wcag = await wcagBuilder.analyze();
+-  const extra = await extraBuilder.analyze();
+-  expectRulesExecuted(wcag, ["target-size"]);
+-  expectRulesExecuted(extra, EXTRA_RULES);
++  const results = await builder.analyze();
++  expectRulesExecuted(results, ["target-size", ...extraRules]);
+   return {
+-    violations: [...wcag.violations, ...extra.violations],
+-    incomplete: [...wcag.incomplete, ...extra.incomplete],
++    violations: results.violations,
++    incomplete: results.incomplete,
+   };
+ }
+diff --git a/apps/desktop/renderer-layout/factory-detail-insets.spec.ts b/apps/desktop/renderer-layout/factory-detail-insets.spec.ts
+index ee39d379e..f4dc0a82e 100644
+--- a/apps/desktop/renderer-layout/factory-detail-insets.spec.ts
++++ b/apps/desktop/renderer-layout/factory-detail-insets.spec.ts
+@@ -25,6 +25,12 @@ async function openFactory(page: Page, theme: "dark" | "light" = "dark"): Promis
+   await page.evaluate(() => window.factoryInvariants!.waitSettled());
+ }
+ 
++async function resetFactory(page: Page, theme: "dark" | "light"): Promise<void> {
++  await page.evaluate((nextTheme) => window.factoryInvariants!.reset(nextTheme), theme);
++  await expect(page.locator(LOCAL_ROW)).toHaveCount(1);
++  await expect(page.locator(SPEC_CHIP)).toHaveCount(1);
++}
++
+ async function settle(page: Page): Promise<void> {
+   await page.evaluate(() => window.factoryInvariants!.waitSettled());
+ }
+@@ -68,12 +74,14 @@ test.describe("Factory detail pane spacing", () => {
+     const pageErrors: string[] = [];
+     page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+ 
++    await openFactory(page, THEMES[0]);
++
+     for (const { vp, theme } of VIEWPORTS.flatMap((vp) => THEMES.map((theme) => ({ vp, theme })))) {
+       await test.step(`${vp.label} (${vp.width}x${vp.height}) ${theme}`, async () => {
+         await page.setViewportSize({ width: vp.width, height: vp.height });
+ 
+         // Queue rail marks, then the PR decision drawer.
+-        await openFactory(page, theme);
++        await resetFactory(page, theme);
+         const rail = await page.evaluate(() => window.factoryInvariants!.checkDetailPanes());
+         expect(rail.railMarks, `rail marks measured at ${vp.label} ${theme}`).toBeGreaterThan(2);
+         expect(
+@@ -85,7 +93,7 @@ test.describe("Factory detail pane spacing", () => {
+         await expectDetailPaneLaws(page, `${vp.label} ${theme} queue PR drawer`, "factory-decision-drawer");
+ 
+         // Queue split view with the pre-PR local drawer.
+-        await openFactory(page, theme);
++        await resetFactory(page, theme);
+         await page.locator(LOCAL_ROW).click();
+         await expect(page.getByTestId("factory-local-drawer")).toBeVisible();
+         await settle(page);
+@@ -94,7 +102,7 @@ test.describe("Factory detail pane spacing", () => {
+ 
+         // The guided setup step pane (production wraps it in the same drawer).
+         // Below 480px the Setup pill hides and setup opens from the rail strip.
+-        await openFactory(page, theme);
++        await resetFactory(page, theme);
+         if (vp.width > 480) {
+           await page.getByTestId("factory-setup-pill").click();
+         } else {
+@@ -105,7 +113,7 @@ test.describe("Factory detail pane spacing", () => {
+         await expectDetailPaneLaws(page, `${vp.label} ${theme} setup step pane`, "Factory setup", 0);
+ 
+         // The same drawers opened from the Board.
+-        await openFactory(page, theme);
++        await resetFactory(page, theme);
+         await page.locator(LOCAL_ROW).click();
+         await settle(page);
+         await page.getByTestId("factory-views").getByRole("tab", { name: /^Board/ }).click();
+diff --git a/apps/desktop/renderer-layout/factory-guided-setup.spec.ts b/apps/desktop/renderer-layout/factory-guided-setup.spec.ts
+index c02823ace..3e86f6874 100644
+--- a/apps/desktop/renderer-layout/factory-guided-setup.spec.ts
++++ b/apps/desktop/renderer-layout/factory-guided-setup.spec.ts
+@@ -103,6 +103,7 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
+       await page.setViewportSize({ width: vp.width, height: vp.height });
+       await page.goto("/factory-guided-setup.html?scene=read-failure&theme=dark");
+       await expect(page.getByTestId("factory-viewbar")).toBeVisible();
++      await page.evaluate(() => document.fonts.ready);
+ 
+       // Measure toolbar vertical & horizontal stability while toggling read-health partial <-> ok <-> partial.
+       const measureToolbar = () => page.evaluate(() => {
+diff --git a/apps/desktop/renderer-layout/factory-v3-1-fixture.tsx b/apps/desktop/renderer-layout/factory-v3-1-fixture.tsx
+index 001b113bf..3fffd464d 100644
+--- a/apps/desktop/renderer-layout/factory-v3-1-fixture.tsx
++++ b/apps/desktop/renderer-layout/factory-v3-1-fixture.tsx
+@@ -784,6 +784,7 @@ export type FactoryFaultInjectionKind =
+ export interface FactoryInvariantsHandle {
+   waitSettled: () => Promise<void>;
+   setTheme: (nextTheme: "dark" | "light") => Promise<void>;
++  reset: (nextTheme?: "dark" | "light") => Promise<void>;
+   injectFault: (fault: FactoryFaultInjectionKind) => Promise<void>;
+   checkSurface: (options?: {
+     surface?: string;
+@@ -854,12 +855,27 @@ const FAULT_CSS: Record<Exclude<FactoryFaultInjectionKind, "none">, string> = {
+   "rail-mark-gap-collapsed": ".factory-rail-row__branch-mark, .factory-rail-row__num, .factory-rail-row__title-wrap .factory-spec-chip { margin-right: 0 !important; }",
+ };
+ 
++const reactRoot = createRoot(document.getElementById("root")!);
++let mountGeneration = 0;
++function renderFactory() {
++  window.localStorage.clear();
++  mountGeneration += 1;
++  reactRoot.render(<FactoryWindow key={mountGeneration} />);
++}
++
+ host.factoryInvariants = {
+   waitSettled,
+   async setTheme(nextTheme) {
+     document.documentElement.setAttribute("data-theme", nextTheme);
+     await waitSettled();
+   },
++  async reset(nextTheme) {
++    if (nextTheme) {
++      document.documentElement.setAttribute("data-theme", nextTheme);
++    }
++    renderFactory();
++    await waitSettled();
++  },
+   async injectFault(fault) {
+     document.getElementById(FAULT_STYLE_ID)?.remove();
+     if (fault !== "none") {
+@@ -1007,4 +1023,4 @@ declare global {
+   }
+ }
+ 
+-createRoot(document.getElementById("root")!).render(<FactoryWindow />);
++renderFactory();
+diff --git a/apps/desktop/renderer-layout/federation-tailscale.spec.ts b/apps/desktop/renderer-layout/federation-tailscale.spec.ts
+index ca755c859..b37f75d59 100644
+--- a/apps/desktop/renderer-layout/federation-tailscale.spec.ts
++++ b/apps/desktop/renderer-layout/federation-tailscale.spec.ts
+@@ -1,5 +1,6 @@
+ import AxeBuilder from "@axe-core/playwright";
+ import { expect, test } from "@playwright/test";
++import { wcagWithExtraRules } from "./axe-audit";
+ import type { TailscaleFixtureScenario } from "./federation-tailscale-fixture";
+ 
+ const VIEWPORTS: ReadonlyArray<{ label: string; width: number; height: number }> = [
+@@ -183,15 +184,11 @@ test.describe("Federation Tailscale & Pairing geometric & accessibility invarian
+           const includeSelector = entry.axeRoot ?? ".settings-content";
+           const results = await new AxeBuilder({ page })
+             .include(includeSelector)
+-            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+-            .analyze();
+-          const extra = await new AxeBuilder({ page })
+-            .include(includeSelector)
+-            .withRules(A11Y_EXTRA_RULES)
++            .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
+             .analyze();
+ 
+           expect(
+-            [...results.violations, ...extra.violations].map((v) => ({
++            results.violations.map((v) => ({
+               id: v.id,
+               impact: v.impact,
+               targets: v.nodes.map((n) => n.target.join(" ")),
+diff --git a/apps/desktop/renderer-layout/files-window.spec.ts b/apps/desktop/renderer-layout/files-window.spec.ts
+index 07ef36a80..0e61fc849 100644
+--- a/apps/desktop/renderer-layout/files-window.spec.ts
++++ b/apps/desktop/renderer-layout/files-window.spec.ts
+@@ -1,5 +1,6 @@
+ import AxeBuilder from "@axe-core/playwright";
+ import { expect, test, type Page } from "@playwright/test";
++import { wcagWithExtraRules } from "./axe-audit";
+ 
+ // The real Files window (files-window-fixture.tsx) with a retained thread
+ // attachment selected: its folder is far longer than its name.
+@@ -29,16 +30,14 @@ for (const theme of ["dark", "light"] as const) {
+       id: violation.id,
+       targets: violation.nodes.map((node) => node.target.join(" ")),
+     }));
+-    const wcag = await new AxeBuilder({ page })
+-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
++    const results = await new AxeBuilder({ page })
++      .withRules(wcagWithExtraRules(WINDOW_RULES))
+       .analyze();
+-    expect(summarize(wcag.violations)).toEqual([]);
+-    const landmarks = await new AxeBuilder({ page }).withRules(WINDOW_RULES).analyze();
+-    expect(landmarks.passes.map((rule) => rule.id)).toEqual(expect.arrayContaining([
++    expect(results.passes.map((rule) => rule.id)).toEqual(expect.arrayContaining([
+       "label-content-name-mismatch",
+       "landmark-main-is-top-level",
+     ]));
+-    expect(summarize(landmarks.violations)).toEqual([]);
++    expect(summarize(results.violations)).toEqual([]);
+   });
+ }
+ 
+diff --git a/apps/desktop/renderer-layout/github-mcp-ghe.spec.ts b/apps/desktop/renderer-layout/github-mcp-ghe.spec.ts
+index 7ff0db2f2..e91109454 100644
+--- a/apps/desktop/renderer-layout/github-mcp-ghe.spec.ts
++++ b/apps/desktop/renderer-layout/github-mcp-ghe.spec.ts
+@@ -2,6 +2,7 @@ import fs from "node:fs";
+ import path from "node:path";
+ import AxeBuilder from "@axe-core/playwright";
+ import { expect, test } from "@playwright/test";
++import { wcagWithExtraRules } from "./axe-audit";
+ 
+ const A11Y_EXTRA_RULES = [
+   "label-content-name-mismatch",
+@@ -113,14 +114,10 @@ test.describe("GitHub MCP Enterprise geometric & accessibility invariants", () =
+       const runAxe = async (include: string) => {
+         const results = await new AxeBuilder({ page })
+           .include(include)
+-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+-          .analyze();
+-        const extra = await new AxeBuilder({ page })
+-          .include(include)
+-          .withRules(A11Y_EXTRA_RULES)
++          .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
+           .analyze();
+         expect(
+-          [...results.violations, ...extra.violations].map((v) => ({
++          results.violations.map((v) => ({
+             id: v.id,
+             impact: v.impact,
+             targets: v.nodes.map((n) => n.target.join(" ")),
+diff --git a/apps/desktop/renderer-layout/launchpad-access.spec.ts b/apps/desktop/renderer-layout/launchpad-access.spec.ts
+index 1e01b33b1..daed1b814 100644
+--- a/apps/desktop/renderer-layout/launchpad-access.spec.ts
++++ b/apps/desktop/renderer-layout/launchpad-access.spec.ts
+@@ -97,6 +97,8 @@ test("keyboard confirmation restores visible slider focus without scrolling the
+     await expect(action).toBeFocused();
+     expect(await panel.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+     await page.keyboard.press("Enter");
++    // Flush macrotasks so a delayed composer focus call cannot steal focus after assertion.
++    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 20)));
+     await expect(slider).toBeFocused();
+     const visibleInPanel = await slider.evaluate((element) => {
+       const panel = element.closest<HTMLElement>(".access-picker__panel")!;
+diff --git a/apps/desktop/renderer-layout/mcp-add-server-card.spec.ts b/apps/desktop/renderer-layout/mcp-add-server-card.spec.ts
+index 208e28095..e2637b50c 100644
+--- a/apps/desktop/renderer-layout/mcp-add-server-card.spec.ts
++++ b/apps/desktop/renderer-layout/mcp-add-server-card.spec.ts
+@@ -1,5 +1,6 @@
+ import AxeBuilder from "@axe-core/playwright";
+ import { expect, test, type Page } from "@playwright/test";
++import { wcagWithExtraRules } from "./axe-audit";
+ import type { McpAddCardScenario } from "./mcp-add-server-card-fixture";
+ 
+ const VIEWPORTS: ReadonlyArray<{ label: string; width: number; height: number }> = [
+@@ -192,14 +193,10 @@ test.describe("McpAddServerCard geometric, sticky & accessibility invariants", (
+ 
+           const results = await new AxeBuilder({ page })
+             .include(".settings-content")
+-            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+-            .analyze();
+-          const extra = await new AxeBuilder({ page })
+-            .include(".settings-content")
+-            .withRules(A11Y_EXTRA_RULES)
++            .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
+             .analyze();
+ 
+-          const violations = [...results.violations, ...extra.violations].map((violation) => ({
++          const violations = results.violations.map((violation) => ({
+             id: violation.id,
+             impact: violation.impact,
+             nodes: violation.nodes.map((node) => ({
+diff --git a/apps/desktop/renderer-layout/playwright.config.ts b/apps/desktop/renderer-layout/playwright.config.ts
+index 08c489a72..5e4211bd0 100644
+--- a/apps/desktop/renderer-layout/playwright.config.ts
++++ b/apps/desktop/renderer-layout/playwright.config.ts
+@@ -1,12 +1,13 @@
++import { availableParallelism } from "node:os";
+ import { defineConfig } from "@playwright/test";
+ 
+-const viteCommand = "pnpm exec vite --config vite.config.ts --host 127.0.0.1 --port 5591";
++const workers = process.env.CI ? 4 : Math.max(1, Math.min(4, availableParallelism()));
+ 
+ export default defineConfig({
+   testDir: ".",
+   testMatch: "**/*.spec.ts",
+   outputDir: "../test-results/renderer-layout",
+-  workers: 1,
++  workers,
+   projects: [{
+     name: "chromium",
+     use: {
+@@ -17,8 +18,9 @@ export default defineConfig({
+     },
+   }],
+   webServer: {
+-    // Locally Vite advances to the next port if a probe or bind finds a collision.
+-    command: process.env.CI ? `${viteCommand} --strictPort` : viteCommand,
++    // Build fixtures once and serve statically so each test context does not
++    // request hundreds of unbundled ES modules from Vite's dev server.
++    command: "node serve-fixtures.mjs",
+     // Playwright exports named captures as uppercase environment variables.
+     // Its baseURL fixture reads PLAYWRIGHT_TEST_BASE_URL in each worker.
+     wait: { stdout: /\bLocal:\s+(?<playwright_test_base_url>http:\/\/127\.0\.0\.1:\d+)\// },
+diff --git a/apps/desktop/renderer-layout/serve-fixtures.mjs b/apps/desktop/renderer-layout/serve-fixtures.mjs
+new file mode 100644
+index 000000000..b75e4bf0f
+--- /dev/null
++++ b/apps/desktop/renderer-layout/serve-fixtures.mjs
+@@ -0,0 +1,70 @@
++import { mkdtempSync, readdirSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join, resolve } from "node:path";
++import { build, preview } from "vite";
++
++const root = import.meta.dirname;
++const configFile = resolve(root, "vite.config.ts");
++const inputs = Object.fromEntries(
++  readdirSync(root)
++    .filter((file) => file.endsWith(".html"))
++    .map((file) => [file.replace(/\.html$/, ""), resolve(root, file)]),
++);
++
++const outDir = mkdtempSync(join(tmpdir(), "pwragent-renderer-layout-"));
++let cleaned = false;
++const cleanup = () => {
++  if (cleaned) return;
++  cleaned = true;
++  rmSync(outDir, { recursive: true, force: true });
++};
++
++process.on("exit", cleanup);
++
++let server;
++const shutdown = () => {
++  server?.httpServer.close(() => {
++    cleanup();
++    process.exit(0);
++  });
++  setTimeout(() => {
++    cleanup();
++    process.exit(0);
++  }, 1000).unref();
++};
++process.on("SIGINT", shutdown);
++process.on("SIGTERM", shutdown);
++
++try {
++  await build({
++    configFile,
++    logLevel: "warn",
++    build: {
++      outDir,
++      emptyOutDir: true,
++      minify: false,
++      rollupOptions: { input: inputs },
++    },
++  });
++
++  server = await preview({
++    configFile,
++    logLevel: "warn",
++    build: { outDir },
++    preview: {
++      host: "127.0.0.1",
++      port: 5591,
++      strictPort: Boolean(process.env.CI),
++    },
++  });
++
++  const localUrl = server.resolvedUrls?.local[0];
++  if (!localUrl) {
++    throw new Error("Vite preview server did not report a local URL");
++  }
++  console.log(`Local: ${localUrl}`);
++} catch (error) {
++  cleanup();
++  console.error(error);
++  process.exit(1);
++}
+diff --git a/apps/desktop/renderer-layout/settings-nav-fixture.tsx b/apps/desktop/renderer-layout/settings-nav-fixture.tsx
+index 5570e632f..91ad66370 100644
+--- a/apps/desktop/renderer-layout/settings-nav-fixture.tsx
++++ b/apps/desktop/renderer-layout/settings-nav-fixture.tsx
+@@ -202,6 +202,7 @@ function checkMcpGatewayInvariants() {
+ declare global {
+   interface Window {
+     mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
++    settingsNavFixture?: { selectSection: (section: SettingsSection) => void };
+   }
+ }
+ window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
+@@ -212,11 +213,21 @@ const root = document.getElementById("root")!;
+ root.style.cssText = "display: flex; height: 100vh;";
+ document.body.style.margin = "0";
+ 
+-createRoot(root).render(
+-  <SettingsScreen
+-    desktopApi={pane ? desktopApi : undefined}
+-    initialSection={pane ?? undefined}
+-    settings={settings}
+-    onClose={() => undefined}
+-  />,
+-);
++const reactRoot = createRoot(root);
++function renderSection(section: SettingsSection | null) {
++  reactRoot.render(
++    <SettingsScreen
++      key={section ?? "default"}
++      desktopApi={section ? desktopApi : undefined}
++      initialSection={section ?? undefined}
++      settings={settings}
++      onClose={() => undefined}
++    />,
++  );
++}
++window.settingsNavFixture = {
++  selectSection(section) {
++    renderSection(section);
++  },
++};
++renderSection(pane);
+diff --git a/apps/desktop/renderer-layout/settings-rows.spec.ts b/apps/desktop/renderer-layout/settings-rows.spec.ts
+index 690da215f..9669ec685 100644
+--- a/apps/desktop/renderer-layout/settings-rows.spec.ts
++++ b/apps/desktop/renderer-layout/settings-rows.spec.ts
+@@ -42,14 +42,17 @@ type CompactRow = {
+   columnGap: number;
+ };
+ 
++async function settle(page: Page) {
++  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
++}
++
+ async function openPane(page: Page, pane: string, width: number) {
+   await page.setViewportSize({ width, height: 1000 });
+   // `ghe=1` seeds GitHub Enterprise hosts, so Git draws its host rows too.
+   await page.goto(`/settings-nav.html?pane=${pane}&ghe=1`);
+   // Not every pane is a section stack (Keyboard, About); its head is common.
+   await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
+-  // Panes that list connections or probes fill in from the stub API.
+-  await page.waitForLoadState("networkidle");
++  await settle(page);
+ }
+ 
+ // Every visible field whose control is a switch or a segmented group, found by
+@@ -121,28 +124,42 @@ function misplacedRows(rows: CompactRow[]) {
+   });
+ }
+ 
+-// One load per pane, measured at every width by resizing it: loading all 22
+-// panes once per width made this the slowest file in the renderer-layout job
+-// and pushed that job past its 10-minute limit on main.
++// One SettingsScreen load, switching panes in-process instead of reloading the
++// page and waiting for networkidle 22 times.
+ test("every switch and segmented row ends at its control at each window width, and the column stops at 880px", async ({ page }) => {
+   test.setTimeout(150_000);
+   const widestFirst = [...WINDOW_WIDTHS].sort((a, b) => b - a);
+   const rows = new Map<number, CompactRow[]>(widestFirst.map((width) => [width, []]));
+   const wideColumns: Array<{ pane: string; width: number }> = [];
+-  for (const id of PANES) {
+-    await openPane(page, id, widestFirst[0]!);
+-    // The widest window is the one whose column the cap has to stop.
+-    for (const width of await page.locator(".settings-content > *").evaluateAll(
+-      (children) => children.map((child) => child.getBoundingClientRect().width),
+-    )) wideColumns.push({ pane: id, width });
+-    for (const width of widestFirst) {
+-      if (width !== widestFirst[0]) {
+-        await page.setViewportSize({ width, height: 1000 });
+-        // Let the resize lay out before measuring.
+-        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
++
++  await openPane(page, PANES[0], widestFirst[0]!);
++
++  const selectPane = async (id: (typeof PANES)[number]) => {
++    await page.evaluate((section) => window.settingsNavFixture!.selectSection(section), id);
++    await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
++    if (id === "git") {
++      // Wait for the async stub enterprise discovery to populate its row.
++      await expect(page.getByText("ghe.design.example")).toBeVisible();
++    }
++    await settle(page);
++  };
++
++  for (const width of widestFirst) {
++    if (width !== widestFirst[0]) {
++      await page.setViewportSize({ width, height: 1000 });
++      await settle(page);
++    }
++    // Measured at the width it claims, not the load's.
++    expect(await page.evaluate(() => window.innerWidth), `${width}px viewport`).toBe(width);
++
++    for (const id of PANES) {
++      await selectPane(id);
++      if (width === widestFirst[0]) {
++        // The widest window is the one whose column the cap has to stop.
++        for (const columnWidth of await page.locator(".settings-content > *").evaluateAll(
++          (children) => children.map((child) => child.getBoundingClientRect().width),
++        )) wideColumns.push({ pane: id, width: columnWidth });
+       }
+-      // Measured at the width it claims, not the load's.
+-      expect(await page.evaluate(() => window.innerWidth), `${id} viewport`).toBe(width);
+       rows.get(width)!.push(...await measureCompactRows(page, id));
+     }
+   }
+diff --git a/apps/desktop/renderer-layout/ui-invariants.spec.ts b/apps/desktop/renderer-layout/ui-invariants.spec.ts
+index 8018450f5..9acc09f3c 100644
+--- a/apps/desktop/renderer-layout/ui-invariants.spec.ts
++++ b/apps/desktop/renderer-layout/ui-invariants.spec.ts
+@@ -1,6 +1,6 @@
+ import AxeBuilder from "@axe-core/playwright";
+ import { expect, test } from "@playwright/test";
+-import { runAxeAudit } from "./axe-audit";
++import { runAxeAudit, wcagWithExtraRules } from "./axe-audit";
+ import type { FaultInjectionKind, WorkbenchConfig } from "./ui-invariants-workbench-fixture";
+ 
+ const VIEWPORT_MATRIX: ReadonlyArray<{
+@@ -49,6 +49,9 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
+         // scrollport while staying well above the bottom so both sticky headers
+         // and the jump-to-latest floating button are exercised regardless of OS font metrics.
+         await page.getByRole("button", { name: "Previous work" }).first().click();
++        // Move the pointer off the transcript before scrolling so an answer row
++        // cannot slide under the resting cursor mid-opacity-transition.
++        await page.mouse.move(0, 0);
+         const pinned = await page.evaluate(() => window.uiInvariantsWorkbench!.pinExpandedStickyHeader());
+         expect(pinned.ok, "found and pinned expanded work-phase sticky header").toBe(true);
+         expect(pinned.distanceFromBottom, "kept jump-to-latest button visible").toBeGreaterThan(120);
+@@ -330,26 +333,16 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
+           const axeScope = scenario.expectMcp
+             ? ".mcp-access-panel, [data-surface=\"composer\"]"
+             : "[data-surface=\"composer\"]";
+-          const wcag = await new AxeBuilder({ page })
++          const results = await new AxeBuilder({ page })
+             .include(axeScope)
+-            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
++            .withRules(wcagWithExtraRules(["label-content-name-mismatch"]))
+             .analyze();
+-          const summary = wcag.violations.map((v) => ({
++          const summary = results.violations.map((v) => ({
+             id: v.id,
+             impact: v.impact,
+             targets: v.nodes.map((n) => n.target.join(" ")),
+           }));
+-          expect(summary, `WCAG 2.2 AA violations in ${scenario.label}`).toEqual([]);
+-
+-          const extra = await new AxeBuilder({ page })
+-            .include(axeScope)
+-            .withRules(["label-content-name-mismatch"])
+-            .analyze();
+-          const extraSummary = extra.violations.map((v) => ({
+-            id: v.id,
+-            targets: v.nodes.map((n) => n.target.join(" ")),
+-          }));
+-          expect(extraSummary, `label-content-name-mismatch in ${scenario.label}`).toEqual([]);
++          expect(summary, `WCAG 2.2 AA + label-content-name-mismatch violations in ${scenario.label}`).toEqual([]);
+         }
+       });
+     }
+@@ -448,24 +441,15 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
+         await expect(page.locator("aside.sidebar")).toBeVisible();
+         await expect(page.locator(".transcript-list__items")).toBeVisible();
+         await expect(page.locator(".composer__input-wrap")).toBeVisible();
+-        const wcag = await new AxeBuilder({ page })
+-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
++        const results = await new AxeBuilder({ page })
++          .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
+           .analyze();
+-        const summary = wcag.violations.map((v) => ({
++        const summary = results.violations.map((v) => ({
+           id: v.id,
+           impact: v.impact,
+           targets: v.nodes.map((n) => n.target.join(" ")),
+         }));
+-        expect(summary, `WCAG 2.2 AA violations in ${theme}`).toEqual([]);
+-
+-        const extra = await new AxeBuilder({ page })
+-          .withRules(A11Y_EXTRA_RULES)
+-          .analyze();
+-        const extraSummary = extra.violations.map((v) => ({
+-          id: v.id,
+-          targets: v.nodes.map((n) => n.target.join(" ")),
+-        }));
+-        expect(extraSummary, `Extra landmark/name-match violations in ${theme}`).toEqual([]);
++        expect(summary, `WCAG 2.2 AA + landmark/name-match violations in ${theme}`).toEqual([]);
+       });
+     }
+   });
+diff --git a/apps/desktop/src/renderer/src/features/composer/Composer.tsx b/apps/desktop/src/renderer/src/features/composer/Composer.tsx
+index a1996c6ff..b4a417e2a 100644
+--- a/apps/desktop/src/renderer/src/features/composer/Composer.tsx
++++ b/apps/desktop/src/renderer/src/features/composer/Composer.tsx
+@@ -12192,9 +12192,10 @@ function useComposerController(props: ComposerProps) {
+             option: pendingOption,
+             currentAcpRuntime: props.launchpad.acpRuntime,
+           }),
++          { keepFocus: true },
+         );
+       } else if (props.launchpad.executionMode !== executionMode) {
+-        handleLaunchpadPatch({ executionMode });
++        handleLaunchpadPatch({ executionMode }, { keepFocus: true });
+       }
+       return;
+     }
+@@ -16954,6 +16955,7 @@ function useComposerController(props: ComposerProps) {
+                       option,
+                       currentAcpRuntime: props.launchpad.acpRuntime,
+                     }),
++                    { keepFocus: true },
+                   );
+                   return;
+                 }

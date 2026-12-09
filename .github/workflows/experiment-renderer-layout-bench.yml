@@ -1,0 +1,231 @@
+name: Experiment - Renderer Layout CI Benchmark
+
+on:
+  push:
+    branches:
+      - experiment/renderer-layout-ci-bench
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paired-ab:
+    name: Paired A/B (${{ matrix.order }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [baseline-first, candidate-first]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Record runner hardware metadata
+        env:
+          ORDER: ${{ matrix.order }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          node --input-type=module -e '
+            import os from "node:os";
+            import { writeFileSync } from "node:fs";
+            const info = {
+              job: "paired-ab",
+              order: process.env.ORDER,
+              model: os.cpus()[0]?.model ?? "unknown",
+              workers: os.availableParallelism(),
+              release: os.release(),
+              node: process.version,
+            };
+            console.log("Runner", JSON.stringify(info));
+            writeFileSync(process.argv[1], JSON.stringify(info, null, 2));
+          ' "$RUNNER_TEMP/bench/runner.json"
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+
+      - name: Resolve Playwright headless shell revisions
+        id: pw-key
+        run: |
+          revisions=$(pnpm --filter @pwragent/desktop exec node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { createRequire } from "node:module";
+            import { dirname, join } from "node:path";
+            const req = createRequire(join(process.cwd(), "package.json"));
+            const pwReq = createRequire(req.resolve("@playwright/test/package.json"));
+            const coreDir = dirname(pwReq.resolve("playwright-core/package.json"));
+            const data = JSON.parse(readFileSync(join(coreDir, "browsers.json"), "utf8"));
+            const relevant = data.browsers.filter((b) => ["chromium-headless-shell", "ffmpeg"].includes(b.name));
+            console.log(relevant.map((b) => `${b.name}-${b.revision}`).join("_"));
+          ')
+          echo "revisions=$revisions" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium headless shell
+        id: pw-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: exp-pw-chromium-shell-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-key.outputs.revisions }}
+
+      - name: Install Chromium headless shell on cache miss
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: pnpm --filter @pwragent/desktop exec playwright install --only-shell chromium
+
+      - name: Run paired same-runner A/B suite
+        env:
+          ORDER: ${{ matrix.order }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/bench"
+          patch=".github/experiments/renderer-layout-bench/candidate.patch"
+
+          run_variant() {
+            local name="$1"
+            local workers="$2"
+            echo "=== Running $name (workers=$workers) ==="
+            local t0 t1
+            t0=$(date +%s%3N)
+            pnpm --filter @pwragent/desktop exec playwright test -c renderer-layout/playwright.config.ts --workers="$workers" --reporter=json > "$out/$name.json"
+            t1=$(date +%s%3N)
+            echo "=== Finished $name in $((t1 - t0))ms ==="
+          }
+
+          apply_candidate() {
+            git apply "$patch"
+          }
+
+          reverse_candidate() {
+            git apply -R "$patch"
+            rm -f apps/desktop/renderer-layout/serve-fixtures.mjs
+            local dirty
+            dirty=$(git status --porcelain -- apps/desktop)
+            if [ -n "$dirty" ]; then
+              echo "Dirty tree after reverse:"
+              echo "$dirty"
+              exit 1
+            fi
+          }
+
+          if [ "$ORDER" = "baseline-first" ]; then
+            run_variant "baseline-w1" 1
+            run_variant "baseline-w4" 4
+            apply_candidate
+            node --test apps/desktop/renderer-layout/web-server-collision.test.mjs
+            run_variant "candidate-w2" 2
+            run_variant "candidate-w3" 3
+            run_variant "candidate-w4" 4
+          else
+            apply_candidate
+            node --test apps/desktop/renderer-layout/web-server-collision.test.mjs
+            run_variant "candidate-w4" 4
+            run_variant "candidate-w3" 3
+            run_variant "candidate-w2" 2
+            reverse_candidate
+            run_variant "baseline-w4" 4
+            run_variant "baseline-w1" 1
+          fi
+
+      - name: Analyze results and assert SHA-256 test inventory parity
+        run: |
+          node .github/experiments/renderer-layout-bench/analyze.mjs \
+            "$RUNNER_TEMP/bench" \
+            "$RUNNER_TEMP/bench/baseline-w1.json" \
+            "$RUNNER_TEMP/bench/baseline-w4.json" \
+            "$RUNNER_TEMP/bench/candidate-w2.json" \
+            "$RUNNER_TEMP/bench/candidate-w3.json" \
+            "$RUNNER_TEMP/bench/candidate-w4.json"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paired-ab-${{ matrix.order }}
+          path: ${{ runner.temp }}/bench/
+          retention-days: 7
+
+  shard-candidate:
+    name: Candidate Sharded (${{ matrix.shard }} of 2, w=3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Record runner hardware metadata
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          node --input-type=module -e '
+            import os from "node:os";
+            import { writeFileSync } from "node:fs";
+            const info = {
+              job: "shard-candidate",
+              shard: Number(process.env.SHARD),
+              model: os.cpus()[0]?.model ?? "unknown",
+              workers: os.availableParallelism(),
+              release: os.release(),
+              node: process.version,
+            };
+            console.log("Runner", JSON.stringify(info));
+            writeFileSync(process.argv[1], JSON.stringify(info, null, 2));
+          ' "$RUNNER_TEMP/bench/runner.json"
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+
+      - name: Resolve Playwright headless shell revisions
+        id: pw-key
+        run: |
+          revisions=$(pnpm --filter @pwragent/desktop exec node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { createRequire } from "node:module";
+            import { dirname, join } from "node:path";
+            const req = createRequire(join(process.cwd(), "package.json"));
+            const pwReq = createRequire(req.resolve("@playwright/test/package.json"));
+            const coreDir = dirname(pwReq.resolve("playwright-core/package.json"));
+            const data = JSON.parse(readFileSync(join(coreDir, "browsers.json"), "utf8"));
+            const relevant = data.browsers.filter((b) => ["chromium-headless-shell", "ffmpeg"].includes(b.name));
+            console.log(relevant.map((b) => `${b.name}-${b.revision}`).join("_"));
+          ')
+          echo "revisions=$revisions" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium headless shell
+        id: pw-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: exp-pw-chromium-shell-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-key.outputs.revisions }}
+
+      - name: Install Chromium headless shell on cache miss
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: pnpm --filter @pwragent/desktop exec playwright install --only-shell chromium
+
+      - name: Apply candidate patch
+        run: git apply .github/experiments/renderer-layout-bench/candidate.patch
+
+      - name: Run shard ${{ matrix.shard }}/2 (workers=3)
+        run: |
+          t0=$(date +%s%3N)
+          pnpm --filter @pwragent/desktop exec playwright test -c renderer-layout/playwright.config.ts --workers=3 --shard=${{ matrix.shard }}/2 --reporter=json > "$RUNNER_TEMP/bench/shard-${{ matrix.shard }}.json"
+          t1=$(date +%s%3N)
+          echo "Shard ${{ matrix.shard }}/2 finished in $((t1 - t0))ms"
+
+      - name: Upload shard artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-candidate-${{ matrix.shard }}
+          path: ${{ runner.temp }}/bench/
+          retention-days: 7
