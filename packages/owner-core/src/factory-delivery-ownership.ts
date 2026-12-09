@@ -15,16 +15,21 @@ export function extractLinearIssueReferences(text: string | undefined): string[]
     .map((match) => match[1]!.toUpperCase());
 }
 
+export function extractLocalGithubIssueReferences(text: string): string[] {
+  return text.match(/(?<![a-z0-9])#\d+(?![a-z0-9])/gi) ?? [];
+}
+
 export function factoryOwnershipThreadKey(ref: string): string {
   const parsed = parseThreadUrl(ref);
   return JSON.stringify([parsed?.instanceId ?? "", parsed?.backend ?? "codex", parsed?.threadId ?? ref]);
 }
 
-function addIssueKeys(keys: Set<string>, text: string | undefined): void {
+function addIssueKeys(keys: Set<string>, text: string | undefined, includeLocalGithub = true): void {
   if (!text) return;
   for (const match of text.matchAll(/(?<![a-z0-9])[a-z][a-z0-9]*-\d+(?![a-z0-9])/gi)) {
     keys.add(match[0].toUpperCase());
   }
+  if (includeLocalGithub) for (const key of extractLocalGithubIssueReferences(text)) keys.add(key);
 }
 
 function pullRequestIssueKeys(pr: FactoryRepoPullRequest): Set<string> {
@@ -38,13 +43,33 @@ function pullRequestIssueKeys(pr: FactoryRepoPullRequest): Set<string> {
   return keys;
 }
 
+type ThreadMatches = [FactoryRepoThread, FactoryRepoThread?];
+type ThreadMatchIndex = Map<string, ThreadMatches>;
+
+// Keep a second match so an adopted thread can exclude itself in O(1).
 function rememberThread(
-  index: Map<string, FactoryRepoThread>,
+  index: ThreadMatchIndex,
   key: string,
   thread: FactoryRepoThread,
 ): void {
-  const old = index.get(key);
-  if (!old || (thread.status === "active" && old.status !== "active")) index.set(key, thread);
+  const matches = index.get(key);
+  if (!matches) index.set(key, [thread]);
+  else if (thread.threadRef !== matches[0].threadRef) {
+    if (thread.status === "active" && matches[0].status !== "active") index.set(key, [thread, matches[0]]);
+    else matches[1] ??= thread;
+  }
+}
+
+function matchingThread(matches: ThreadMatches | undefined, owningThreadRef?: string): FactoryRepoThread | undefined {
+  return matches?.[0].threadRef === owningThreadRef ? matches?.[1] : matches?.[0];
+}
+
+function outsideThreadHold(thread: FactoryRepoThread): FactoryDeliveryLoopDispatchHold {
+  return {
+    kind: "external_thread",
+    threadRef: thread.threadRef,
+    reason: `Active in thread ${thread.title} (managed outside Factory)`,
+  };
 }
 
 export function canAdoptFactoryIssue(issue: FactoryDeliveryLoopIssueInput): boolean {
@@ -90,15 +115,16 @@ export function projectFactoryDeliveryOwnership(input: {
   for (const pr of input.openPullRequests) {
     if (pr.repositoryKey) forgePrByRef.set(`${pr.repositoryKey}#${pr.number}`, pr);
   }
-  const threadByIssueKey = new Map<string, FactoryRepoThread>();
-  const threadByBranch = new Map<string, FactoryRepoThread>();
+  const threadByIssueKey: ThreadMatchIndex = new Map();
+  const threadByBranch: ThreadMatchIndex = new Map();
   const displayByRef = new Map<string, { thread: FactoryRepoThread; keys: Set<string>; adoptable: Set<string> }>();
   for (const thread of input.threads) {
     const threadKey = factoryOwnershipThreadKey(thread.threadRef);
     byThreadKey.set(threadKey, thread);
     if (spawned.has(threadKey)) continue;
     const keys = new Set<string>();
-    addIssueKeys(keys, thread.title);
+    // The owner scopes title references like #17 before projecting them into issueReferences.
+    addIssueKeys(keys, thread.title, false);
     for (const ref of thread.issueReferences) addIssueKeys(keys, ref);
     for (const branch of thread.branches) addIssueKeys(keys, branch);
     for (const pr of thread.pullRequests) {
@@ -125,6 +151,8 @@ export function projectFactoryDeliveryOwnership(input: {
 
   const holds = new Map<string, FactoryDeliveryLoopDispatchHold>();
   for (const issue of input.issues) {
+    const key = issue.key.toUpperCase();
+    const branch = issue.branchName?.trim();
     if (issue.adoptedThread && issue.liveTask?.status !== "running") {
       const thread = issue.owningThreadId ? byThreadKey.get(factoryOwnershipThreadKey(issue.owningThreadId)) : undefined;
       const workspaceChanged = thread?.adoptionAllowed === false
@@ -140,9 +168,12 @@ export function projectFactoryDeliveryOwnership(input: {
         kind: "adopted_thread", reason,
         ...(thread?.status === "active" && !workspaceChanged ? { active: true } : {}),
       });
+      else {
+        const competingThread = matchingThread(threadByIssueKey.get(key), thread?.threadRef)
+          ?? (branch ? matchingThread(threadByBranch.get(branch), thread?.threadRef) : undefined);
+        if (competingThread) holds.set(issue.id, outsideThreadHold(competingThread));
+      }
     }
-    const key = issue.key.toUpperCase();
-    const branch = issue.branchName?.trim();
     const pr = (issue.pr?.state === "open" ? issue.pr : undefined)
       ?? (branch ? prByBranch.get(branch) : undefined) ?? prByIssueKey.get(key);
     if (!canAdoptFactoryIssue(issue)) {
@@ -158,16 +189,12 @@ export function projectFactoryDeliveryOwnership(input: {
       }
       continue;
     }
-    const thread = threadByIssueKey.get(key) ?? (branch ? threadByBranch.get(branch) : undefined);
+    const thread = threadByIssueKey.get(key)?.[0] ?? (branch ? threadByBranch.get(branch)?.[0] : undefined);
     if (thread) {
       const display = displayByRef.get(thread.threadRef)!;
       display.keys.add(key);
       if (thread.status !== "offline" && thread.adoptionAllowed !== false) display.adoptable.add(key);
-      holds.set(issue.id, {
-        kind: "external_thread",
-        threadRef: thread.threadRef,
-        reason: `Active in thread ${thread.title} (managed outside Factory)`,
-      });
+      holds.set(issue.id, outsideThreadHold(thread));
       continue;
     }
 

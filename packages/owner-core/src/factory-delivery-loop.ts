@@ -554,6 +554,7 @@ export function detectBlockingCycles(
 
 const SIMPLE_ALNUM_KEY_RE = /^[A-Za-z0-9]+$/;
 const HYPHEN_PAIR_KEY_RE = /^[A-Za-z0-9]+-[A-Za-z0-9]+$/;
+const LOCAL_GITHUB_ISSUE_KEY_RE = /^#\d+$/;
 const ALNUM_SPAN_RE = /[A-Za-z0-9]+/g;
 
 const AMBIGUOUS_PR_MATCH = Symbol("AMBIGUOUS_PR_MATCH");
@@ -584,6 +585,7 @@ export function createPullRequestMatcher(
   const byLinkedIssue = new Map<string, IndexedPrEntry>();
   const byTokenLower = new Map<string, IndexedPrEntry>();
   const byHyphenPairLower = new Map<string, IndexedPrEntry>();
+  const byLocalGithubIssueKey = new Map<string, IndexedPrEntry>();
 
   for (const pr of pullRequests) {
     if (pr.state !== "open" && pr.state !== "merged") continue;
@@ -605,6 +607,10 @@ export function createPullRequestMatcher(
       if (prevToken && start === prevToken.end + 1 && branch.charCodeAt(prevToken.end) === 45) {
         recordIndexedPr(byHyphenPairLower, `${prevToken.lower}-${lower}`, pr);
       }
+      if (branch.charCodeAt(start - 1) === 35 && prevToken?.end !== start - 1) {
+        const key = `#${lower}`;
+        if (LOCAL_GITHUB_ISSUE_KEY_RE.test(key)) recordIndexedPr(byLocalGithubIssueKey, key, pr);
+      }
       prevToken = { lower, end };
     }
   }
@@ -614,7 +620,8 @@ export function createPullRequestMatcher(
     const linked = byLinkedIssue.get(key.toLowerCase());
     if (linked === AMBIGUOUS_PR_MATCH) return undefined;
     const branchIndex = HYPHEN_PAIR_KEY_RE.test(key) ? byHyphenPairLower
-      : SIMPLE_ALNUM_KEY_RE.test(key) ? byTokenLower : undefined;
+      : SIMPLE_ALNUM_KEY_RE.test(key) ? byTokenLower
+      : LOCAL_GITHUB_ISSUE_KEY_RE.test(key) ? byLocalGithubIssueKey : undefined;
     const branchMatch = branchIndex?.get(key.toLowerCase());
     if (linked && (branchMatch === AMBIGUOUS_PR_MATCH || (branchMatch?.state === "open" && branchMatch !== linked))) {
       return undefined;
@@ -1691,7 +1698,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       const adoptedThread = issue.adoptedThread && isWorktreeBackedDeliveryLoopAction(proposed.action)
         ? factoryOwnershipThreadKey(issue.owningThreadId ?? "")
         : undefined;
-      const waitingForAdoptedThread = adoptedThread !== undefined && dispatchHold?.kind === "adopted_thread";
+      const waitingForAdoptedThread = adoptedThread !== undefined
+        && (dispatchHold?.kind === "adopted_thread" || dispatchHold?.kind === "external_thread");
       const decision = waitingForAdoptedThread || (adoptedThread && reservedAdoptedThreads.has(adoptedThread))
         ? {
           action: "hold" as const,
@@ -2042,7 +2050,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       continue;
     }
 
-    if (dispatchHold && dispatchHold.kind !== "adopted_thread") {
+    if (dispatchHold && dispatchHold.kind !== "adopted_thread" && !issue.adoptedThread) {
       actions.push(finalize({
         action: "hold",
         nextState: issue.state,

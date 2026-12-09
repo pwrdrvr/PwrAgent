@@ -3381,18 +3381,24 @@ export function createFactoryDeliveryLoopRuntime(
     }
     inFlightByProject.add(projectKey);
     try {
-      const { config, policy, linearConnected, githubConnected, availableTrackers, configSources } = await resolveConfig(projectKey);
+      const scopeRevision = linearScopeRevisionByProject.get(projectKey);
+      const { config, policy, policyTeamKey, linearConnected, githubConnected, availableTrackers } = await resolveConfig(projectKey);
       const persistedIssues = store.listIssues(projectKey);
       const signal = abortController.signal;
-      const synced = await options.syncProjectIssues?.({
+      const synced = options.syncProjectIssues ? await readProjectTrackers({
         projectKey, config, persistedIssues, ...(policy ? { policy } : {}), signal, persistToDag: false,
-      });
+      }, scopeRevision) : undefined;
       if (synced?.warnings?.length) {
         throw new Error(`Factory could not verify the tracker issues. ${synced.warnings.join(" ")}`);
       }
       const threads = await observeRepoThreads(projectKey);
       signal.throwIfAborted();
       requireLease();
+      const current = mergeStoredConfig(projectKey, store.readConfig(projectKey), policy, policyTeamKey);
+      if (linearScopeRevisionByProject.get(projectKey) !== scopeRevision
+        || linearScopeKey(current.config) !== linearScopeKey(config)) {
+        throw new Error("Linear scope changed while Factory was verifying this adoption. Refresh and try again.");
+      }
       const thread = threads.find((row) => row.threadRef === threadRef);
       if (!thread || thread.status === "offline") throw new Error("The selected thread is no longer available for adoption.");
       if (thread.adoptionAllowed === false) throw new Error("The selected project's checkout is not the thread's active workspace.");
@@ -3402,7 +3408,9 @@ export function createFactoryDeliveryLoopRuntime(
       const row = ownership.threads.find((entry) => entry.threadRef === threadRef);
       const adoptable = new Set(row?.adoptableIssueKeys);
       const selectedKeys = new Set(issueKeys.map((key) => key.trim().toUpperCase()));
-      const selected = issues.filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
+      const fetchedIds = synced?.fetchedLinearIssueIds;
+      const selected = restrictLinearIntake(config, issues, fetchedIds)
+        .filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
       if (selected.length !== selectedKeys.size
         || new Set(selected.map((issue) => issue.key.toUpperCase())).size !== selectedKeys.size) {
         throw new Error("Each selected issue must identify a unique work item in this Factory project.");
@@ -3430,13 +3438,19 @@ export function createFactoryDeliveryLoopRuntime(
       }
       if (adoptedById.size) store.saveIssuesBatch(projectKey, [...adoptedById.values()]);
       if (synced?.openPullRequests) lastOpenPullRequestsByProject.set(projectKey, synced.openPullRequests);
+      const observation = synced ? observeLinearScope(projectKey, current.config, synced) : undefined;
       const updated = issues.map((issue) => adoptedById.get(issue.id) ?? issue);
       lastSyncedIssuesByProject.set(projectKey, updated);
       lastTickByProject.delete(projectKey);
       const updatedOwnership = projectOwnership(projectKey, updated, threads);
-      return buildSnapshot(projectKey, config, linearConnected, updated, undefined, synced?.readyFrontIds, {
-        githubConnected, availableTrackers, configSources, ownership: updatedOwnership,
-      });
+      return buildSnapshot(
+        projectKey, current.config, linearConnected, restrictLinearIntake(current.config, updated, fetchedIds), undefined,
+        synced?.readyFrontIds,
+        {
+          githubConnected, availableTrackers, configSources: current.configSources, ownership: updatedOwnership,
+          linearIssueCounts: observation?.counts, linearReadFailed: observation?.failed,
+        },
+      );
     } finally {
       inFlightByProject.delete(projectKey);
     }

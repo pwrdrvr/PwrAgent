@@ -8,7 +8,11 @@ import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
-import { extractLinearIssueReferences, type FactoryRepoThread } from "@pwragent/owner-core/factory-delivery-ownership";
+import {
+  extractLinearIssueReferences,
+  extractLocalGithubIssueReferences,
+  type FactoryRepoThread,
+} from "@pwragent/owner-core/factory-delivery-ownership";
 import { normalizeWorktreePathForComparison } from "../app-server/linked-directory-identity";
 import {
   evaluateFactoryPostMergeContinuation,
@@ -581,13 +585,18 @@ export function projectFactoryRepoThreads(input: {
       && !matchesRepo(thread.primaryGitRepository) && !matchesRepo(thread.gitOriginUrl)) continue;
     // A linked directory is only ownership evidence. Adoption needs the same
     // checkout that the backend's next turn will actually use.
-    const effectivePath = thread.factoryTurnCwd;
-    const adoptionAllowed = Boolean(projectPath && !instanceId && effectivePath && thread.linkedDirectories.some((dir) =>
-      dir.path === projectPath
-      && normalizeWorktreePathForComparison(dir.worktreePath ?? dir.path) === normalizeWorktreePathForComparison(effectivePath)
-    ));
+    const effectivePath = thread.factoryTurnCwd && normalizeWorktreePathForComparison(thread.factoryTurnCwd);
+    const effectiveDirectory = effectivePath ? thread.linkedDirectories.find((dir) =>
+      normalizeWorktreePathForComparison(dir.worktreePath ?? dir.path) === effectivePath
+    ) : undefined;
+    const adoptionAllowed = Boolean(projectPath && !instanceId && effectiveDirectory?.path === projectPath);
 
     const isPrimary = directory === undefined || directory === primary;
+    const titleDirectory = effectivePath ? effectiveDirectory : primary;
+    const titleInRepo = titleDirectory
+      ? titleDirectory === directory || (directory === undefined && titleDirectory === primary)
+        || matchesRepo(titleDirectory.repositoryKey) || titleDirectory.repositoryKeys?.some(matchesRepo)
+      : !effectivePath && isPrimary;
     const branches = [directory?.gitBranch, ...(isPrimary ? [thread.observedGitBranch, thread.gitBranch] : [])]
       .filter((branch): branch is string => Boolean(branch));
     const prs = (thread.prs ?? []).filter((pr) => isOpenPr(pr) && (
@@ -603,9 +612,12 @@ export function projectFactoryRepoThreads(input: {
       hostLabel: thread.federation?.instanceLabel || input.localHostLabel,
       status: offline ? "offline" : active ? "active" : "idle",
       adoptionAllowed,
-      ...(adoptionAllowed && effectivePath ? { worktreePath: normalizeWorktreePathForComparison(effectivePath) } : {}),
+      ...(adoptionAllowed && effectivePath ? { worktreePath: effectivePath } : {}),
       branches: [...new Set(branches)],
-      issueReferences: extractLinearIssueReferences(thread.summary),
+      issueReferences: [
+        ...extractLinearIssueReferences(thread.summary),
+        ...(titleInRepo ? extractLocalGithubIssueReferences(thread.title) : []),
+      ],
       pullRequests: prs.map((pr) => ({
         number: pr.number, title: pr.title, headBranch: pr.headRefName, url: pr.url,
         repositoryKey: normalizeCanonicalRepositoryKey(`${pr.provider}/${pr.org}/${pr.repo}`),

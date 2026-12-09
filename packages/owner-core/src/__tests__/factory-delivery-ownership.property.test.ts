@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
@@ -95,6 +95,67 @@ function linkedPr(issueKey: string, number = 7): FactoryDeliveryLoopPullRequest 
     mergeableState: "clean", checks: [], reviews: [], reviewThreads: [],
   };
 }
+
+it.each(["branch", "link"] as const)("holds a repo-local GitHub issue named by thread %s", (signal) => {
+  const issue = { ...makeIssue(17), key: "#17", source: "github" as const };
+  const { holds } = projectFactoryDeliveryOwnership({
+    issues: [issue, { ...issue, id: "other-issue", key: "other/repo#17" }],
+    threads: [{
+      threadRef: adoptedThreadRef, hostLabel: "Local", status: "active",
+      title: "Implement GitHub issue",
+      branches: signal === "branch" ? ["fix/#17-routing"] : [],
+      issueReferences: signal === "link" ? ["#17"] : [], pullRequests: [],
+    }],
+    openPullRequests: [], trackUnownedInProgress: true,
+  });
+  expect(holds.get(issue.id)?.kind).toBe("external_thread");
+  expect(holds.has("other-issue")).toBe(false);
+});
+
+it("bounds branch pattern checks when both repo-local GitHub issues and PRs grow", () => {
+  const counts: number[] = [];
+  for (const size of [16, 32, 64]) {
+    let branchChecks = 0;
+    const test = RegExp.prototype.test;
+    const spy = vi.spyOn(RegExp.prototype, "test").mockImplementation(function (this: RegExp, value) {
+      if (value.startsWith("feature/probe-")) branchChecks += 1;
+      return test.call(this, value);
+    });
+    try {
+      const prs = Array.from({ length: size }, (_, n) => ({
+        ...linkedPr("unrelated", n + 1), headBranch: `feature/probe-#${n + 1}`,
+      }));
+      const matcher = createPullRequestMatcher(prs);
+      for (let n = 1; n <= size; n += 1) expect(matcher({ key: `#${n}` })?.number).toBe(n);
+    } finally {
+      spy.mockRestore();
+    }
+    counts.push(branchChecks);
+  }
+  expect(counts).toEqual([0, 0, 0]);
+});
+
+it("holds a GitHub PR link when another open branch names the same issue", () => {
+  const prs = [linkedPr("#17"), { ...linkedPr("#17", 8), headBranch: "work/#17-fix", issueReferences: [] }];
+  expect(createPullRequestMatcher(prs)({ key: "#17" })).toBeUndefined();
+});
+
+it("holds an idle adopted thread when another coordinator shares its issue branch", () => {
+  const branch = "work/shared-branch";
+  const issue = { ...makeIssue(1), branchName: branch, adoptedThread: true as const, owningThreadId: adoptedThreadRef };
+  const contenderRef = "pwragent://thread/other?backend=codex";
+  const { holds } = projectFactoryDeliveryOwnership({
+    issues: [issue],
+    threads: [adoptedThreadRef, contenderRef].map((threadRef) => ({
+      threadRef, hostLabel: "Local", status: "idle", title: "Coordinator", branches: [branch],
+      issueReferences: [], pullRequests: [],
+    })),
+    openPullRequests: [], trackUnownedInProgress: true,
+  });
+  const config = { ...defaultFactoryDeliveryLoopConfig(projectKey), enrolled: true };
+  const action = evaluateDeliveryLoopTick({ config, issues: [issue], now: 1, dispatchHolds: holds }).actions[0];
+  expect(action).toMatchObject({ action: "hold", dispatchHold: { kind: "external_thread", threadRef: contenderRef } });
+});
 
 it("still reconciles an unreviewed approved head while the adopted checkout is busy or offline", () => {
   fc.assert(fc.property(fc.constantFrom("active", "offline"), (status) => {

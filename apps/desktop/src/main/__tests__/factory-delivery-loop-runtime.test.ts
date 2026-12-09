@@ -7,7 +7,7 @@ import {
   type FactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
-import { drainSchedulerUntil } from "./helpers/dst-kit";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 
 function createMemoryStore(): FactoryDeliveryLoopStore {
@@ -1445,6 +1445,72 @@ it("uses fresh PR evidence when a coordinator registers an unlinked tracker issu
   prOpen = false;
   const adopted = await runtime.adoptCoordinatorThread({ projectKey, threadRef, issueKeys: [issue.key] });
   expect(adopted.issues[0]).toMatchObject({ adoptedThread: true, owningThreadId: threadRef });
+});
+
+async function replayAdoptionScopeChange(
+  scheduler: fc.Scheduler,
+  pendingRead: "tracker" | "threads",
+  operation: "stay" | "change" | "round_trip",
+) {
+  const projectKey = "directory:/example/aster";
+  const threadRef = "pwragent://thread/coordinator?backend=codex";
+  const clock = createSimulatedClock();
+  const store = createMemoryStore();
+  const issue: FactoryDeliveryLoopIssueInput = {
+    id: "25", key: "AST-25", title: "Ship archive", source: "linear", state: "in_progress", labels: [],
+    updatedAt: clock.now(), blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
+  };
+  let readStarted = false;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store, now: clock.now, leaseHeld: () => true,
+    syncProjectIssues: ({ config }) => {
+      if (pendingRead === "tracker") readStarted = true;
+      const issues = config.linearProjectId === "archive" ? [issue] : [];
+      return scheduler.schedule(Promise.resolve({ issues, fetchedLinearIssueIds: new Set(issues.map(({ id }) => id)) }), "tracker");
+    },
+    readRepoThreads: () => {
+      if (pendingRead === "threads") readStarted = true;
+      return scheduler.schedule(Promise.resolve([{
+        title: "Archive coordinator", threadRef, hostLabel: "Local", status: "active" as const,
+        branches: [], issueReferences: [], pullRequests: [],
+      }]), "threads");
+    },
+  });
+  try {
+    await runtime.enrollDryRun({ projectKey, linearTeamKey: "AST", linearProjectId: "archive" });
+    let settled = false;
+    const adoption = runtime.adoptCoordinatorThread({ projectKey, threadRef, issueKeys: [issue.key] })
+      .then(() => "accepted" as const, () => "rejected" as const).finally(() => { settled = true; });
+    await drainSchedulerUntil(scheduler, () => readStarted);
+    if (operation !== "stay") {
+      clock.advance(1);
+      await runtime.command({ action: "set_linear_scope", projectKey, linearProjectId: "other" });
+      if (operation === "round_trip") {
+        clock.jump(-1);
+        await runtime.command({ action: "set_linear_scope", projectKey, linearProjectId: "archive" });
+      }
+    }
+    await drainSchedulerUntil(scheduler, () => settled);
+    const canCommit = operation === "stay";
+    expect(await adoption).toBe(canCommit ? "accepted" : "rejected");
+    expect(store.listIssues(projectKey).some((row) => row.adoptedThread)).toBe(canCommit);
+  } finally {
+    runtime.stop();
+    clock.restore();
+  }
+}
+
+it("rejects coordinator adoption when a new Linear scope lands during the tracker read", () =>
+  replayAdoptionScopeChange(fc.schedulerFor([1, 2]), "tracker", "change"));
+
+it("rejects an old adoption even when Linear scope changes back during the thread read", () =>
+  replayAdoptionScopeChange(fc.schedulerFor([1, 2]), "threads", "round_trip"));
+
+it("commits adoption only against the scope revision used for its observations", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.scheduler(), fc.constantFrom("tracker", "threads"), fc.constantFrom("stay", "change", "round_trip"),
+    replayAdoptionScopeChange,
+  ), { numRuns: dstRunCount(5) });
 });
 
 it("keeps external ownership visible across settings changes, including switching to Live", async () => {
