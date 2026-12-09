@@ -245,13 +245,16 @@ describe("Factory Pass 3 invariants (property-based)", () => {
           );
           expect(resolvedCommit?.id).toBe(localQueueItem.id);
 
-          // 2. Open PR BEFORE projection arrives: must stay unresolved (undefined), NEVER matching rail[0] or another project's PR!
+          // 2. Open PR BEFORE projection arrives: must stay unresolved (undefined), NEVER matching rail[0], a stale local row, or another project's PR!
           const openTarget = {
             projectKey: projA,
             prNumber: openedPrNum,
             prUrl: `https://github.com/acme/${repoA}/pull/${openedPrNum}`,
           };
           expect(resolveFactoryReceiptTargetItem(openTarget, itemsBeforeOpen)).toBeUndefined();
+          expect(
+            resolveFactoryReceiptTargetItem({ ...openTarget, itemId: localQueueItem.id }, itemsBeforeOpen),
+          ).toBeUndefined();
 
           // 3. Open PR AFTER projection arrives: canonical PR ID matches buildFactoryQueueItem 1:1 and resolves strictly to openedPrNum in projA!
           const projAProjectionAfter = makeProjection({

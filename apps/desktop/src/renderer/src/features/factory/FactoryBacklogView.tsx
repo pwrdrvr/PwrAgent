@@ -55,6 +55,8 @@ import type { FactoryDeliveryLoopCommandOutcome } from "./FactoryDeliveryLoopPan
 import {
   computeProjectDeliveryLoopMeta,
   formatDeliveryLoopClockTime,
+  resolveFactoryProjectFederationPolicy,
+  resolveFactoryProjectOwnerHost,
   selectScopedDeliveryLoopSnapshots,
   type ProjectDeliveryLoopMeta,
 } from "./factory-backlog-aggregation";
@@ -591,6 +593,33 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [goLivePreviewSnapshot, setGoLivePreviewSnapshot] = useState<FactoryDeliveryLoopSnapshot | undefined>(undefined);
   const [goLivePreparing, setGoLivePreparing] = useState(false);
 
+  const scopeFenceKey = useMemo(() => {
+    const selected = selectedProjectKeys ? [...selectedProjectKeys].sort().join(",") : "";
+    return `${scope}::${selected}`;
+  }, [scope, selectedProjectKeys]);
+  const goLiveRequestSeqRef = useRef(0);
+  const activeLoopContextRef = useRef<{
+    projectKey: string | undefined;
+    scopeKey: string;
+    snapshotByProject: ReadonlyMap<string, FactoryDeliveryLoopSnapshot>;
+  }>({
+    projectKey: activeLoopSnapshot?.projectKey,
+    scopeKey: scopeFenceKey,
+    snapshotByProject,
+  });
+  activeLoopContextRef.current = {
+    projectKey: activeLoopSnapshot?.projectKey,
+    scopeKey: scopeFenceKey,
+    snapshotByProject,
+  };
+
+  useEffect(() => {
+    goLiveRequestSeqRef.current += 1;
+    setGoLiveTargetProjectKey(undefined);
+    setGoLivePreviewSnapshot(undefined);
+    setGoLivePreparing(false);
+  }, [scopeFenceKey, activeLoopSnapshot?.projectKey]);
+
   const localHostRef = useMemo<FactoryHostRef>(() => ({
     hostId: localInstanceId || "local",
     label: localMachineLabel || "This Mac",
@@ -605,44 +634,22 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     return projectKey === deliveryLoopProject?.key ? autopilotSnapshot : undefined;
   }, [autopilotSnapshot, autopilotSnapshotsByProject, deliveryLoopProject?.key]);
 
-  const resolveProjectFederationPolicy = useCallback((projectKey: string): FactoryFederationRepositoryPolicySummary | undefined => {
-    const project = projectByKey.get(projectKey);
-    if (federationPoliciesByRepo && project) {
-      const repoKey = project.repositoryKey?.toLowerCase()
-        ?? (project.origin ? `github.com/${project.origin.owner}/${project.origin.repository}`.toLowerCase() : undefined);
-      if (repoKey && repoKey in federationPoliciesByRepo) {
-        return federationPoliciesByRepo[repoKey];
-      }
-    }
-    return projectKey === deliveryLoopProject?.key ? federationPolicySummary : undefined;
-  }, [deliveryLoopProject?.key, federationPoliciesByRepo, federationPolicySummary, projectByKey]);
+  const resolveProjectFederationPolicy = useCallback((projectKey: string): FactoryFederationRepositoryPolicySummary | undefined => (
+    resolveFactoryProjectFederationPolicy({
+      project: projectByKey.get(projectKey),
+      federationPoliciesByRepo,
+      fallbackPolicy: projectKey === deliveryLoopProject?.key ? federationPolicySummary : undefined,
+    })
+  ), [deliveryLoopProject?.key, federationPoliciesByRepo, federationPolicySummary, projectByKey]);
 
-  const resolveProjectOwnerHost = useCallback((projectKey: string): FactoryHostRef => {
-    const project = projectByKey.get(projectKey);
-    if (project?.remoteOnly) {
-      const fed = resolveProjectFederationPolicy(projectKey);
-      const peerHost = fed?.hosts.find((h) => !h.isLocal && h.hasCheckout)
-        ?? fed?.hosts.find((h) => !h.isLocal);
-      if (peerHost) {
-        return {
-          hostId: peerHost.instanceId,
-          label: peerHost.instanceLabel,
-          local: false,
-          online: peerHost.status === "connected",
-        };
-      }
-      const peer = project.peers?.[0];
-      if (peer) {
-        return {
-          hostId: peer.instanceId,
-          label: peer.instanceLabel,
-          local: false,
-          online: true,
-        };
-      }
-    }
-    return localHostRef;
-  }, [localHostRef, projectByKey, resolveProjectFederationPolicy]);
+  const resolveProjectOwnerHost = useCallback((projectKey: string): FactoryHostRef => (
+    resolveFactoryProjectOwnerHost({
+      project: projectByKey.get(projectKey),
+      federationPoliciesByRepo,
+      fallbackPolicy: projectKey === deliveryLoopProject?.key ? federationPolicySummary : undefined,
+      localHost: localHostRef,
+    })
+  ), [deliveryLoopProject?.key, federationPoliciesByRepo, federationPolicySummary, localHostRef, projectByKey]);
 
   const dryRunPlanByProject = useMemo(() => {
     const map = new Map<string, ReturnType<typeof deriveFactoryDryRunPlan>>();
@@ -735,9 +742,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const goLiveTargetSnapshot = useMemo(() => {
     if (!goLiveTargetProjectKey) return undefined;
     const current = snapshotByProject.get(goLiveTargetProjectKey);
-    if (current?.lastTick) return current;
-    if (goLivePreviewSnapshot?.projectKey === goLiveTargetProjectKey) return goLivePreviewSnapshot;
-    return current;
+    if (!current) return undefined;
+    if (current.lastTick) return current;
+    if (goLivePreviewSnapshot?.projectKey === goLiveTargetProjectKey && goLivePreviewSnapshot.lastTick) {
+      return goLivePreviewSnapshot;
+    }
+    return undefined;
   }, [goLivePreviewSnapshot, goLiveTargetProjectKey, snapshotByProject]);
 
   const goLiveTargetProject = goLiveTargetProjectKey
@@ -1137,6 +1147,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       return;
     }
     const targetProjectKey = activeLoopSnapshot.projectKey;
+    const requestScopeKey = activeLoopContextRef.current.scopeKey;
+    const requestSeq = ++goLiveRequestSeqRef.current;
     setActionError("");
     if (activeLoopSnapshot.lastTick) {
       setGoLivePreviewSnapshot(undefined);
@@ -1150,6 +1162,15 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         projectKey: targetProjectKey,
         dryRunOverride: true,
       });
+      const currentContext = activeLoopContextRef.current;
+      if (
+        goLiveRequestSeqRef.current !== requestSeq
+        || currentContext.projectKey !== targetProjectKey
+        || currentContext.scopeKey !== requestScopeKey
+        || !currentContext.snapshotByProject.has(targetProjectKey)
+      ) {
+        return;
+      }
       if (outcome === false) {
         setActionError("Could not run delivery-loop dry run before going live.");
         return;
@@ -1163,13 +1184,24 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           setActionError("Dry-run preview returned a different repository. Re-run dry-run before going live.");
           return;
         }
+        if (!outcome.snapshot.lastTick) {
+          setActionError("Dry-run preview did not return a plan. Re-run dry-run before going live.");
+          return;
+        }
         setGoLivePreviewSnapshot(outcome.snapshot);
+      } else if (!currentContext.snapshotByProject.get(targetProjectKey)?.lastTick) {
+        setActionError("Dry-run preview did not return a plan. Re-run dry-run before going live.");
+        return;
       }
       setGoLiveTargetProjectKey(targetProjectKey);
     } catch (cause) {
-      setActionError(formatFactoryError(cause, "Could not run delivery-loop dry run before going live."));
+      if (goLiveRequestSeqRef.current === requestSeq) {
+        setActionError(formatFactoryError(cause, "Could not run delivery-loop dry run before going live."));
+      }
     } finally {
-      setGoLivePreparing(false);
+      if (goLiveRequestSeqRef.current === requestSeq) {
+        setGoLivePreparing(false);
+      }
     }
   };
 
@@ -1937,7 +1969,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       ) : null}
 
       {fullAccessGate.fullAccessRiskDialog}
-      {goLiveTargetProjectKey && goLiveTargetPlan && goLiveTargetSnapshot ? (
+      {goLiveTargetProjectKey && goLiveTargetPlan && goLiveTargetSnapshot?.lastTick ? (
         <FactoryGoLiveConfirm
           plan={goLiveTargetPlan}
           projectKey={goLiveTargetProjectKey}

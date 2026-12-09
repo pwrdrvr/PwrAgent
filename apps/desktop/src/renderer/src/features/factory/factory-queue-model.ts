@@ -195,11 +195,13 @@ export function resolveFactoryReceiptTargetItem<
     || Boolean(item.localItem?.agentRunning)
   );
 
+  const isPrQueueItem = (item: T) => !item.localItem && Boolean(item.row.pr || item.row.run?.prNumber);
+
   // Open PR receipts target a PR row (never a stale pre-PR local row or unrelated PR).
   if (target.prNumber !== undefined || target.prUrl) {
     const normalizedUrl = normalizeReceiptPrUrl(target.prUrl);
     const prMatch = items.find((item) => {
-      if (!matchesProject(item)) return false;
+      if (!matchesProject(item) || !isPrQueueItem(item)) return false;
       if (
         target.prNumber !== undefined
         && (item.row.pr?.number === target.prNumber || item.row.run?.prNumber === target.prNumber)
@@ -214,7 +216,7 @@ export function resolveFactoryReceiptTargetItem<
     });
     if (prMatch) return prMatch;
     if (target.itemId) {
-      return items.find((item) => matchesProject(item) && item.id === target.itemId);
+      return items.find((item) => matchesProject(item) && isPrQueueItem(item) && item.id === target.itemId);
     }
     return undefined;
   }

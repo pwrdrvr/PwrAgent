@@ -105,7 +105,11 @@ import { FactoryAttemptHistory } from "./FactoryAuthoritySummary";
 import { FactoryBacklogView } from "./FactoryBacklogView";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { useFactoryDeliveryLoops } from "./FactoryDeliveryLoopPanel";
-import { countOpenDeliveryLoopIssues, resolveConfirmedGoLiveTarget } from "./factory-backlog-aggregation";
+import {
+  countOpenDeliveryLoopIssues,
+  resolveConfirmedGoLiveTarget,
+  resolveFactoryProjectOwnerHost,
+} from "./factory-backlog-aggregation";
 import {
   buildNextChunkActionReceipt,
   buildOpenPrActionReceipt,
@@ -2310,34 +2314,53 @@ function FactoryWorkspace(props: {
       if (result.prUrl || result.prNumber !== undefined || result.action === "open_pr") {
         const resolvedPrNumber = result.prNumber ?? parsePrNumberFromUrl(result.prUrl);
         const resultLabel = resolvedPrNumber !== undefined ? `PR #${resolvedPrNumber} opened` : "PR opened";
-        const prTarget: FactoryReceiptTargetSpec = {
-          projectKey: localItem.projectKey,
-          ...(resolvedPrNumber !== undefined ? { prNumber: resolvedPrNumber } : {}),
-          ...(result.prUrl ? { prUrl: result.prUrl } : {}),
-        };
+        const hasPrIdentifier = resolvedPrNumber !== undefined || Boolean(result.prUrl);
         receiptMetaByIdRef.current.set(receipt.id, {
           projectKey: localItem.projectKey,
           threadRef: localItem.threadRef,
           ...(resolvedPrNumber !== undefined ? { prNumber: resolvedPrNumber } : {}),
           ...(result.prUrl ? { prUrl: result.prUrl } : {}),
         });
-        const matchedNow = resolveFactoryReceiptTargetItem(prTarget, allQueueItemsRef.current);
-        if (matchedNow) {
-          actionReceipts.ack(receipt.id, ownerLabel);
-          actionReceipts.materialize(receipt.id, { label: resultLabel, itemId: matchedNow.id });
+        let matchedNow: FactoryQueueItem | undefined;
+        if (hasPrIdentifier) {
+          const prTarget: FactoryReceiptTargetSpec = {
+            projectKey: localItem.projectKey,
+            ...(resolvedPrNumber !== undefined ? { prNumber: resolvedPrNumber } : {}),
+            ...(result.prUrl ? { prUrl: result.prUrl } : {}),
+          };
+          matchedNow = resolveFactoryReceiptTargetItem(prTarget, allQueueItemsRef.current);
+          if (matchedNow) {
+            actionReceipts.ack(receipt.id, ownerLabel);
+            actionReceipts.materialize(receipt.id, { label: resultLabel, itemId: matchedNow.id });
+          } else {
+            actionReceipts.ack(
+              receipt.id,
+              ownerLabel,
+              Date.now(),
+              resolvedPrNumber !== undefined
+                ? `PR #${resolvedPrNumber} opened · waiting for Queue projection.`
+                : "PR opened · waiting for Queue projection.",
+            );
+            setPendingReceiptTargets((prev) => ({
+              ...prev,
+              [receipt.id]: { receiptId: receipt.id, resultLabel, target: prTarget },
+            }));
+          }
         } else {
-          actionReceipts.ack(
-            receipt.id,
-            ownerLabel,
-            Date.now(),
-            resolvedPrNumber !== undefined
-              ? `PR #${resolvedPrNumber} opened · waiting for Queue projection.`
-              : "PR opened · waiting for Queue projection.",
-          );
-          setPendingReceiptTargets((prev) => ({
-            ...prev,
-            [receipt.id]: { receiptId: receipt.id, resultLabel, target: prTarget },
-          }));
+          // Bare `open_pr` without PR number or URL cannot match a future pending target;
+          // check for an already-projected linked PR row or materialize cleanly without itemId.
+          matchedNow = allQueueItemsRef.current.find((item) => (
+            item.projectKey === localItem.projectKey
+            && !item.localItem
+            && Boolean(item.row.pr || item.row.run?.prNumber)
+            && Boolean(localItem.threadRef)
+            && item.row.linkedThread?.threadRef === localItem.threadRef
+          ));
+          actionReceipts.ack(receipt.id, ownerLabel);
+          actionReceipts.materialize(receipt.id, {
+            label: resultLabel,
+            ...(matchedNow ? { itemId: matchedNow.id } : {}),
+          });
         }
         setAcceptedActionReceipt(buildOpenPrActionReceipt({
           localItem,
@@ -3772,9 +3795,11 @@ function FactoryWorkspace(props: {
       void handleGoLive(params, retriedReceipt);
     });
     setSelectedReceiptId(receipt.id);
-    const ownerLabel = targetProject.remoteOnly
-      ? (targetProject.peers?.[0]?.instanceLabel ?? guided.localHost.label)
-      : guided.localHost.label;
+    const ownerLabel = resolveFactoryProjectOwnerHost({
+      project: targetProject,
+      federationPoliciesByRepo,
+      localHost: guided.localHost,
+    }).label;
     try {
       const alreadyEnrolled = Boolean(targetSnapshot?.config.enrolled);
       if (!alreadyEnrolled) {
@@ -3828,7 +3853,7 @@ function FactoryWorkspace(props: {
       });
       return { ok: false, error: reason };
     }
-  }, [actionReceipts, deliveryLoopState, guided.localHost.label, projectByKey, props.deliveryLoop, props.projects, showToast]);
+  }, [actionReceipts, deliveryLoopState, federationPoliciesByRepo, guided.localHost, projectByKey, props.deliveryLoop, props.projects, showToast]);
 
   const handleGoToReceiptResult = useCallback((itemId: string, receipt?: FactoryActionReceiptModel) => {
     const meta = receipt ? receiptMetaByIdRef.current.get(receipt.id) : undefined;
@@ -3850,6 +3875,7 @@ function FactoryWorkspace(props: {
     if (activeSelectedKeys && !activeSelectedKeys.has(resolved.projectKey)) {
       applyScopeFilter(revealFactoryScopeProject(scopeFilter, resolved.projectKey, projectKeys));
     }
+    setAcceptedActionReceipt(undefined);
     setSelectedReceiptId(undefined);
     setSelectedProblemKey(undefined);
     setSelectedSetupStep(undefined);
@@ -4098,7 +4124,7 @@ function FactoryWorkspace(props: {
                       />
                       <FactoryAttemptHistory
                         attempts={actionReceipts.attemptsForItem(activeSelectedReceipt.itemId ?? activeSelectedReceipt.actionKey)}
-                        onOpenResult={(itemId) => handleGoToReceiptResult(itemId, activeSelectedReceipt)}
+                        onOpenResult={(itemId) => handleGoToReceiptResult(itemId)}
                         onCopyDiagnostics={(text) => {
                           void copyText(text).then(() => showToast("Diagnostics copied"), () => undefined);
                         }}

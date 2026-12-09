@@ -5,6 +5,8 @@ import {
   type FactoryDeliveryLoopPlannedAction,
   type FactoryDeliveryLoopSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryHostRef } from "@pwragent/shared/factory-guided-setup";
+import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 
 export function isIssueInDeliveryPipeline(issue: FactoryDeliveryLoopIssueInput): boolean {
@@ -156,4 +158,67 @@ export function resolveConfirmedGoLiveTarget(params: {
     projectKey: matched.key,
     projectLabel: matched.label || params.fallbackLabel || matched.key,
   };
+}
+
+/**
+ * Resolves the federation repository policy summary for a project using its
+ * normalized `repositoryKey` or GitHub origin slug, falling back to an optional
+ * single-project summary when provided.
+ */
+export function resolveFactoryProjectFederationPolicy(params: {
+  project: Pick<FactoryProjectOption, "repositoryKey" | "origin"> | undefined;
+  federationPoliciesByRepo?: Readonly<Record<string, FactoryFederationRepositoryPolicySummary | undefined>>;
+  fallbackPolicy?: FactoryFederationRepositoryPolicySummary;
+}): FactoryFederationRepositoryPolicySummary | undefined {
+  const { project, federationPoliciesByRepo, fallbackPolicy } = params;
+  if (federationPoliciesByRepo && project) {
+    const repoKey = project.repositoryKey?.toLowerCase()
+      ?? (project.origin ? `github.com/${project.origin.owner}/${project.origin.repository}`.toLowerCase() : undefined);
+    if (repoKey && repoKey in federationPoliciesByRepo) {
+      return federationPoliciesByRepo[repoKey];
+    }
+  }
+  return fallbackPolicy;
+}
+
+/**
+ * Resolves the executing owner host for a tracked project using the same
+ * `federationPoliciesByRepo` -> `project.peers[0]` -> `localHost` precedence
+ * across both `FactoryBacklogView` (Go-live preview/confirm) and `FactoryWindow`
+ * (Go-live ActionReceipt).
+ */
+export function resolveFactoryProjectOwnerHost(params: {
+  project: Pick<FactoryProjectOption, "remoteOnly" | "repositoryKey" | "origin" | "peers"> | undefined;
+  federationPoliciesByRepo?: Readonly<Record<string, FactoryFederationRepositoryPolicySummary | undefined>>;
+  fallbackPolicy?: FactoryFederationRepositoryPolicySummary;
+  localHost: FactoryHostRef;
+}): FactoryHostRef {
+  const { project, federationPoliciesByRepo, fallbackPolicy, localHost } = params;
+  if (project?.remoteOnly) {
+    const fed = resolveFactoryProjectFederationPolicy({
+      project,
+      federationPoliciesByRepo,
+      fallbackPolicy,
+    });
+    const peerHost = fed?.hosts.find((h) => !h.isLocal && h.hasCheckout)
+      ?? fed?.hosts.find((h) => !h.isLocal);
+    if (peerHost) {
+      return {
+        hostId: peerHost.instanceId,
+        label: peerHost.instanceLabel,
+        local: false,
+        online: peerHost.status === "connected",
+      };
+    }
+    const peer = project.peers?.[0];
+    if (peer) {
+      return {
+        hostId: peer.instanceId,
+        label: peer.instanceLabel,
+        local: false,
+        online: true,
+      };
+    }
+  }
+  return localHost;
 }

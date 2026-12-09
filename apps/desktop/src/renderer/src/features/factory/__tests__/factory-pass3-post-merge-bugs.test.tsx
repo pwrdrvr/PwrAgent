@@ -12,6 +12,7 @@ import type {
   FactoryProjectOption,
   FactoryProjectProjection,
 } from "@pwragent/shared/factory-projection";
+import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import { deriveFactoryDryRunPlan } from "@pwragent/shared/factory-guided-setup";
 import { FactoryGoLiveConfirm } from "../FactoryDryRunPlan";
@@ -791,5 +792,457 @@ describe("Factory Pass 3 post-merge bug regressions", () => {
     });
     expect(await screen.findByTestId("factory-local-drawer")).toHaveTextContent("Ship the remaining import recovery chunks");
     expect(screen.queryByRole("heading", { name: /Unrelated Ready-to-land PR/i })).toBeNull();
+  });
+
+  it("Review Finding 1 [P2]: fences in-flight Go-live dry-run preview when Factory scope changes before evaluate_tick resolves", async () => {
+    let resolveEval: ((snapshot: FactoryDeliveryLoopSnapshot) => void) | undefined;
+    const pwrSnapNoTick = makeDryRunSnapshot({
+      project: pwrAgntProject,
+      issueId: "pwr-1",
+      issueKey: "#1",
+      issueTitle: "PwrAgnt canary",
+      withLastTick: false,
+    });
+    const docsSnapNoTick = makeDryRunSnapshot({
+      project: docsProject,
+      issueId: "docs-1",
+      issueKey: "#2",
+      issueTitle: "Docs canary",
+      withLastTick: false,
+    });
+
+    const factoryDeliveryLoop = vi.fn(async (cmd: FactoryDeliveryLoopCommand) => {
+      if (cmd.action === "evaluate_tick" && cmd.projectKey === pwrAgntProject.key) {
+        return await new Promise<FactoryDeliveryLoopSnapshot>((resolve) => {
+          resolveEval = resolve;
+        });
+      }
+      return cmd.projectKey === docsProject.key ? docsSnapNoTick : pwrSnapNoTick;
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject, docsProject]),
+      readFactoryProject: vi.fn(async (req: { projectKey: string }) =>
+        req.projectKey === docsProject.key ? makeProjection(docsProject, []) : makeProjection(pwrAgntProject, [])),
+      readFactoryLocalItems: vi.fn(async () => []),
+      listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+      factoryDeliveryLoop,
+      factoryAutopilot: vi.fn(async (req: { projectKey: string }) =>
+        makeAutopilotSnapshot(req.projectKey === docsProject.key ? docsProject : pwrAgntProject)),
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    const viewbar = await screen.findByRole("navigation", { name: "Factory" });
+    await act(async () => {
+      fireEvent.click(within(viewbar).getByRole("tab", { name: /Backlog/i }));
+    });
+    const loopCard = await screen.findByTestId("factory-delivery-loop");
+    const modeGroup = within(loopCard).getByRole("group", { name: "Loop mode" });
+
+    // Start Go-live dry-run preview on PwrAgnt (in flight).
+    await act(async () => {
+      fireEvent.click(within(modeGroup).getByRole("button", { name: "Live" }));
+      await Promise.resolve();
+    });
+    expect(resolveEval).toBeDefined();
+
+    // Switch top-level scope to docs.pwragent.ai while PwrAgnt evaluate_tick is still in flight.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("factory-scope"));
+    });
+    const scopeMenu = await screen.findByTestId("factory-scope-menu");
+    await act(async () => {
+      fireEvent.click(within(scopeMenu).getByRole("button", { name: /docs\.pwragent\.ai.*Click to show only this project/i }));
+    });
+
+    // Resolve stale PwrAgnt dry-run preview -> must NOT pop up Go-live confirm for PwrAgnt!
+    await act(async () => {
+      resolveEval!(makeDryRunSnapshot({
+        project: pwrAgntProject,
+        issueId: "pwr-1",
+        issueKey: "#1",
+        issueTitle: "Stale PwrAgnt canary",
+        withLastTick: true,
+      }));
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("factory-go-live-confirm")).toBeNull();
+  });
+
+  it("Review Finding 2 [P2]: refuses to open FactoryGoLiveConfirm when evaluate_tick returns a snapshot without lastTick", async () => {
+    const pwrSnapNoTick = makeDryRunSnapshot({
+      project: pwrAgntProject,
+      issueId: "pwr-1",
+      issueKey: "#1",
+      issueTitle: "PwrAgnt canary",
+      withLastTick: false,
+    });
+    const factoryDeliveryLoop = vi.fn(async () => pwrSnapNoTick);
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject]),
+      readFactoryProject: vi.fn(async () => makeProjection(pwrAgntProject, [])),
+      readFactoryLocalItems: vi.fn(async () => []),
+      listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+      factoryDeliveryLoop,
+      factoryAutopilot: vi.fn(async () => makeAutopilotSnapshot(pwrAgntProject)),
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    const viewbar = await screen.findByRole("navigation", { name: "Factory" });
+    await act(async () => {
+      fireEvent.click(within(viewbar).getByRole("tab", { name: /Backlog/i }));
+    });
+    const loopCard = await screen.findByTestId("factory-delivery-loop");
+    const modeGroup = within(loopCard).getByRole("group", { name: "Loop mode" });
+
+    await act(async () => {
+      fireEvent.click(within(modeGroup).getByRole("button", { name: "Live" }));
+    });
+
+    await waitFor(() => {
+      expect(factoryDeliveryLoop).toHaveBeenCalledWith({
+        action: "evaluate_tick",
+        projectKey: pwrAgntProject.key,
+        dryRunOverride: true,
+      });
+    });
+    expect(screen.queryByTestId("factory-go-live-confirm")).toBeNull();
+    expect(screen.getByText(/Dry-run preview did not return a plan/i)).toBeVisible();
+  });
+
+  it("Review Finding 3 [P2]: AttemptHistory result button navigates to that attempt's itemId without hijacking via active Open PR receipt", async () => {
+    const unrelatedPr = makePr({ number: 5080, title: "Unrelated Ready-to-land PR" });
+    const commitLocalItem = makeLocalPrePrItem({
+      key: "thread:codex:thread-hist-1",
+      threadId: "thread-hist-1",
+      threadRef: "pwragent://thread/codex/thread-hist-1",
+      title: "Local item before PR",
+      plan: [
+        {
+          step: { id: "step-commit", kind: "commit", label: "Commit", gate: "ask", enabled: true },
+          phase: "pre_pr",
+          status: "current",
+        },
+        {
+          step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true },
+          phase: "pre_pr",
+          status: "pending",
+        },
+      ],
+      disposition: {
+        lane: "needs_you",
+        reasonRank: 1,
+        pill: "Commit",
+        pillKind: "decision",
+        reasonLine: "Ready to commit",
+        auto: false,
+        nextStep: {
+          step: { id: "step-commit", kind: "commit", label: "Commit", gate: "ask", enabled: true },
+          phase: "pre_pr",
+          status: "current",
+        },
+      },
+    });
+    const openPrLocalItem = makeLocalPrePrItem({
+      key: "thread:codex:thread-hist-1",
+      threadId: "thread-hist-1",
+      threadRef: "pwragent://thread/codex/thread-hist-1",
+      title: "Local item before PR",
+      plan: [
+        {
+          step: { id: "step-commit", kind: "commit", label: "Commit", gate: "ask", enabled: true },
+          phase: "pre_pr",
+          status: "done",
+        },
+        {
+          step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true },
+          phase: "pre_pr",
+          status: "current",
+        },
+      ],
+      disposition: {
+        lane: "needs_you",
+        reasonRank: 1,
+        pill: "Open PR",
+        pillKind: "decision",
+        reasonLine: "Ready to open PR",
+        auto: false,
+        nextStep: {
+          step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true },
+          phase: "pre_pr",
+          status: "current",
+        },
+      },
+    });
+    const prs: FactoryPullRequestProjection[] = [unrelatedPr];
+    let localItems: FactoryLocalItem[] = [commitLocalItem];
+
+    const advanceFactoryLocalStep = vi.fn()
+      .mockImplementationOnce(async () => {
+        localItems = [openPrLocalItem];
+        return { ok: true as const, action: "commit" as const, commitOid: "abc1234" };
+      })
+      .mockImplementationOnce(async () => ({
+        ok: true as const,
+        action: "open_pr" as const,
+        prNumber: 5282,
+        prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/5282",
+      }));
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject]),
+      readFactoryProject: vi.fn(async () => makeProjection(pwrAgntProject, prs)),
+      readFactoryLocalItems: vi.fn(async () => localItems),
+      advanceFactoryLocalStep,
+      factoryAutopilot: vi.fn(async () => makeAutopilotSnapshot(pwrAgntProject)),
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    const rail = await screen.findByTestId("factory-queue-rail");
+    const localRowBtn = await within(rail).findByRole("button", { name: /Local item before PR/i });
+    await act(async () => {
+      fireEvent.click(localRowBtn);
+    });
+
+    // Attempt 1: Commit (materializes to canonical local row ID and records attempt history).
+    const localDrawer1 = await screen.findByTestId("factory-local-drawer");
+    await act(async () => {
+      fireEvent.click(within(localDrawer1).getByRole("button", { name: /^Commit…$/i }));
+    });
+    const msgInput = within(localDrawer1).getByPlaceholderText("fix(desktop): describe changes");
+    await act(async () => {
+      fireEvent.change(msgInput, { target: { value: "feat: commit before PR" } });
+    });
+    await act(async () => {
+      fireEvent.click(within(localDrawer1).getByRole("button", { name: /^Commit locally$/i }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh pull requests" }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(screen.getByTestId("factory-local-drawer")).getByRole("button", { name: /^Open PR$/i })).toBeVisible();
+    });
+
+    // Attempt 2: Open PR #5282 while PR #5282 has not projected yet -> stays in receipt pane with Attempts history visible.
+    await act(async () => {
+      fireEvent.click(within(screen.getByTestId("factory-local-drawer")).getByRole("button", { name: /^Open PR$/i }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByTestId("factory-receipt-pane")).toHaveAttribute("data-state", "accepted");
+
+    const history = await screen.findByTestId("factory-attempts");
+    const commitHistoryLink = within(history).getByRole("button", { name: /commit/i });
+    await act(async () => {
+      fireEvent.click(commitHistoryLink);
+    });
+
+    // Clicking the earlier Commit attempt must resolve its own local itemId directly,
+    // without being blocked/hijacked by the active Open PR receipt's prNumber/prUrl metadata.
+    expect(await screen.findByTestId("factory-local-drawer")).toHaveTextContent("Local item before PR");
+    expect(screen.queryByRole("heading", { name: /Opened PR 5282/i })).toBeNull();
+  });
+
+  it("Review Finding 4 [P3]: open_pr without prNumber or prUrl materializes cleanly instead of staying permanently pending", async () => {
+    const unrelatedPr = makePr({ number: 5080, title: "Unrelated Ready-to-land PR" });
+    const localItem = makeLocalPrePrItem({
+      key: "thread:codex:thread-bare-pr",
+      threadId: "thread-bare-pr",
+      threadRef: "pwragent://thread/codex/thread-bare-pr",
+      title: "Bare open_pr item",
+      plan: [
+        {
+          step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true },
+          phase: "pre_pr",
+          status: "current",
+        },
+      ],
+      disposition: {
+        lane: "needs_you",
+        reasonRank: 1,
+        pill: "Open PR",
+        pillKind: "decision",
+        reasonLine: "Ready to open PR",
+        auto: false,
+        nextStep: {
+          step: { id: "step-open-pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true },
+          phase: "pre_pr",
+          status: "current",
+        },
+      },
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [pwrAgntProject]),
+      readFactoryProject: vi.fn(async () => makeProjection(pwrAgntProject, [unrelatedPr])),
+      readFactoryLocalItems: vi.fn(async () => [localItem]),
+      advanceFactoryLocalStep: vi.fn(async () => ({ ok: true as const, action: "open_pr" as const })),
+      factoryAutopilot: vi.fn(async () => makeAutopilotSnapshot(pwrAgntProject)),
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    const rail = await screen.findByTestId("factory-queue-rail");
+    await act(async () => {
+      fireEvent.click(await within(rail).findByRole("button", { name: /Bare open_pr item/i }));
+    });
+    const localDrawer = await screen.findByTestId("factory-local-drawer");
+    await act(async () => {
+      fireEvent.click(within(localDrawer).getByRole("button", { name: /^Open PR$/i }));
+      await Promise.resolve();
+    });
+
+    const receiptPane = await screen.findByTestId("factory-receipt-pane");
+    expect(receiptPane).toHaveAttribute("data-state", "materialized");
+    expect(receiptPane).toHaveTextContent("PR opened");
+  });
+
+  it("Review Finding 5 [P3]: handleGoLive receipt ownerLabel matches federationPoliciesByRepo checkout peer", async () => {
+    const remoteRepoKey = "github.com/pwrdrvr/remote-app";
+    const remoteProject: FactoryProjectOption = {
+      key: "remote:studio-outpost:/srv/remote-app",
+      label: "remote-app",
+      path: "/srv/remote-app",
+      repositoryKey: remoteRepoKey,
+      origin: { owner: "pwrdrvr", repository: "remote-app" },
+      tracked: true,
+      remoteOnly: true,
+      peers: [
+        { instanceId: "peer-idle", instanceLabel: "Idle Peer", ownerProjectKey: "directory:/idle" },
+      ],
+    };
+    const fedSummary: FactoryFederationRepositoryPolicySummary = {
+      repositoryKey: remoteRepoKey,
+      hosts: [
+        {
+          instanceId: "local-host",
+          instanceLabel: "This Mac",
+          isLocal: true,
+          status: "connected",
+          supportsRemotePolicy: true,
+          canTogglePolicy: true,
+          refineryEligible: false,
+          hasCheckout: false,
+          effectiveMode: "off",
+          policySource: "default",
+        },
+        {
+          instanceId: "peer-idle",
+          instanceLabel: "Idle Peer",
+          isLocal: false,
+          status: "connected",
+          supportsRemotePolicy: true,
+          canTogglePolicy: true,
+          refineryEligible: false,
+          hasCheckout: false,
+          effectiveMode: "off",
+          policySource: "default",
+        },
+        {
+          instanceId: "peer-studio",
+          instanceLabel: "Studio Outpost",
+          isLocal: false,
+          status: "connected",
+          supportsRemotePolicy: true,
+          canTogglePolicy: true,
+          refineryEligible: true,
+          hasCheckout: true,
+          effectiveMode: "semi_auto",
+          policySource: "repo",
+          refineryRole: "primary",
+          refineryAuthorized: true,
+        },
+      ],
+      authority: {
+        repositoryKey: remoteRepoKey,
+        authorized: false,
+        role: "standby",
+        reason: "pinned_remote",
+        mode: "pinned",
+        epoch: 2,
+        activeHostInstanceId: "peer-studio",
+        activeHostLabel: "Studio Outpost",
+        detail: "Pinned to Studio Outpost",
+      },
+    };
+    const remoteSnap = makeDryRunSnapshot({
+      project: remoteProject,
+      issueId: "rem-1",
+      issueKey: "#10",
+      issueTitle: "Remote canary",
+      withLastTick: true,
+    });
+    const factoryDeliveryLoop = vi.fn(async (cmd: FactoryDeliveryLoopCommand) => ({
+      ...remoteSnap,
+      config: { ...remoteSnap.config, mode: cmd.action === "set_mode" ? cmd.mode : remoteSnap.config.mode },
+    }));
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [remoteProject]),
+      readFactoryProject: vi.fn(async () => makeProjection(remoteProject, [])),
+      readFactoryLocalItems: vi.fn(async () => []),
+      listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+      factoryDeliveryLoop,
+      readFactoryFederationPolicies: vi.fn(async () => ({
+        repositories: { [remoteRepoKey]: fedSummary },
+      })),
+      factoryAutopilot: vi.fn(async () => makeAutopilotSnapshot(remoteProject)),
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+
+    render(<FactoryWindow />);
+
+    const viewbar = await screen.findByRole("navigation", { name: "Factory" });
+    await act(async () => {
+      fireEvent.click(within(viewbar).getByRole("tab", { name: /Backlog/i }));
+    });
+    const plan = await screen.findByTestId("factory-dry-run-plan");
+    await waitFor(() => {
+      expect(plan).toHaveTextContent("Studio Outpost");
+    });
+
+    await act(async () => {
+      fireEvent.click(within(plan).getByRole("button", { name: /Go live/i }));
+    });
+    const confirmDialog = await screen.findByRole("dialog", { name: /Switch remote-app to Live/i });
+    expect(confirmDialog).toHaveTextContent("Studio Outpost");
+
+    await act(async () => {
+      fireEvent.click(within(confirmDialog).getByTestId("factory-go-live-confirm"));
+    });
+    await waitFor(() => {
+      expect(factoryDeliveryLoop).toHaveBeenCalledWith({
+        action: "set_mode",
+        projectKey: remoteProject.key,
+        mode: "live",
+      });
+    });
+
+    // Switch to Queue to inspect the Go-live ActionReceipt: ownerLabel must also be "Studio Outpost"!
+    await act(async () => {
+      fireEvent.click(within(viewbar).getByRole("tab", { name: /Queue/i }));
+    });
+    const receiptPane = await screen.findByTestId("factory-receipt-pane");
+    expect(receiptPane).toHaveTextContent("Studio Outpost");
+    expect(receiptPane).not.toHaveTextContent("Idle Peer");
   });
 });
