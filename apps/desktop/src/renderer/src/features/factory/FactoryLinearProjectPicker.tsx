@@ -101,11 +101,15 @@ export function FactoryLinearProjectPicker(props: {
   useEffect(() => {
     if (!open) return;
     // Capture phase: the field sits in a scrolling pane, and its scroll does
-    // not bubble to window.
-    window.addEventListener("scroll", reposition, true);
+    // not bubble to window. The panel's own list scrolling moves nothing.
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
+      reposition();
+    };
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", reposition);
     return () => {
-      window.removeEventListener("scroll", reposition, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", reposition);
     };
   }, [open, reposition]);

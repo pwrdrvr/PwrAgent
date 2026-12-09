@@ -174,4 +174,15 @@ describe("FactoryLinearProjectPicker", () => {
     fireEvent.click(within(dialog).getByRole("option", { name: "Whole team" }));
     expect(onChange).toHaveBeenCalledWith({ linearTeamKey: "PWR", linearProjectId: null });
   });
+
+  it("re-places the panel when the page scrolls, not when its own list does", () => {
+    render(<Harness />);
+    const measure = vi.spyOn(projectTrigger(), "getBoundingClientRect");
+    const dialog = openPicker();
+    measure.mockClear();
+    fireEvent.scroll(within(dialog).getByRole("listbox"));
+    expect(measure).not.toHaveBeenCalled();
+    fireEvent.scroll(document.body);
+    expect(measure).toHaveBeenCalled();
+  });
 });

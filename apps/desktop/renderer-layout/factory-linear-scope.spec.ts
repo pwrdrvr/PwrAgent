@@ -81,5 +81,13 @@ test("past 30 projects, Choose project opens a fixed-size search popover that pa
     await expect(dialog).toHaveCount(0);
     await expect(project).toBeFocused();
     await expect(project).toHaveText("Aster Web");
+
+    // Typing on the closed field keeps going in the search: the opening key
+    // and the ones after it, in order.
+    await page.keyboard.type("ar");
+    await expect(search).toHaveValue("ar");
+    await expect(search).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
   }
 });
