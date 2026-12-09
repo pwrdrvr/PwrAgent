@@ -1138,4 +1138,287 @@ describe("Codex consecutive turn readiness", () => {
       await registry.close();
     }
   });
+
+  it("does not re-mark a completed thread active when an earlier parallel notification-context list finishes after idle acknowledgement", async () => {
+    const threadA = "thread-a";
+    const threadB = "thread-b";
+    let statusA: "active" | "idle" = "idle";
+    let statusB: "active" | "idle" = "idle";
+    let turnNumber = 0;
+
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "thread/list"] },
+    });
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      turnNumber += 1;
+      if (params.threadId === threadA) statusA = "active";
+      if (params.threadId === threadB) statusB = "active";
+      return { threadId: params.threadId, turnId: `turn-${turnNumber}` };
+    });
+    let listCallCount = 0;
+    vi.spyOn(codexClient, "listThreads").mockImplementation(async () => {
+      listCallCount += 1;
+      return [
+        {
+          id: threadA,
+          source: "codex",
+          title: "",
+          titleSource: "fallback",
+          linkedDirectories: [],
+          updatedAt: listCallCount,
+          threadStatus: statusA,
+        },
+        {
+          id: threadB,
+          source: "codex",
+          title: "",
+          titleSource: "fallback",
+          linkedDirectories: [],
+          updatedAt: listCallCount,
+          threadStatus: statusB,
+        },
+      ];
+    });
+
+    const firstListOverlayEntered = Promise.withResolvers<void>();
+    const releaseFirstListOverlay = Promise.withResolvers<void>();
+    const overlayStore = createOverlayStoreMock({ executionMode: "default" });
+    const baseGetOverlays = overlayStore.getThreadOverlayStates.bind(overlayStore);
+    let armed = false;
+    let overlayReadCount = 0;
+    overlayStore.getThreadOverlayStates = async (request) => {
+      const result = await baseGetOverlays(request);
+      if (armed) {
+        overlayReadCount += 1;
+        if (overlayReadCount === 1) {
+          firstListOverlayEntered.resolve();
+          await releaseFirstListOverlay.promise;
+        }
+      }
+      return result;
+    };
+
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore,
+      threadTitleGenerationService: null,
+    });
+    const terminal = new Map<string, string[]>();
+    registry.onEvent(({ backend, notification }) => {
+      if (backend === "codex" && notification.method === "turn/completed") {
+        const list = terminal.get(notification.params.threadId) ?? [];
+        list.push(notification.method);
+        terminal.set(notification.params.threadId, list);
+      }
+    });
+
+    let completeA: Promise<void> | undefined;
+    try {
+      const turnA = await registry.startTurn({
+        backend: "codex",
+        threadId: threadA,
+        input: [{ type: "text", text: "A first" }],
+      });
+      const turnB = await registry.startTurn({
+        backend: "codex",
+        threadId: threadB,
+        input: [{ type: "text", text: "B first" }],
+      });
+      armed = true;
+
+      // Thread A finishes while thread B is still active on Codex. Its
+      // notification-context listThreads captures [A: idle, B: active] and pauses.
+      statusA = "idle";
+      completeA = codexClient.emit({
+        method: "turn/completed",
+        params: {
+          threadId: threadA,
+          turnId: turnA.turnId,
+          turn: { id: turnA.turnId, status: "completed", output: [] },
+        },
+      });
+      await firstListOverlayEntered.promise;
+
+      // Thread B now finishes. Its notification-context listThreads captures
+      // [A: idle, B: idle], finishes first, and acknowledges B's idle observation.
+      statusB = "idle";
+      await codexClient.emit({
+        method: "turn/completed",
+        params: {
+          threadId: threadB,
+          turnId: turnB.turnId,
+          turn: { id: turnB.turnId, status: "completed", output: [] },
+        },
+      });
+      expect(terminal.get(threadB)).toEqual(["turn/completed"]);
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId: threadB })).toBe(false);
+
+      // Now thread A's earlier listThreads finishes with the stale B: active row.
+      releaseFirstListOverlay.resolve();
+      await completeA;
+
+      expect(registry.isThreadTurnOccupied({ backend: "codex", threadId: threadB })).toBe(false);
+      await waitForWorkspaceTurn(registry, { backend: "codex", threadId: threadB }, terminal, 0);
+      await expect(
+        registry.startTurn({
+          backend: "codex",
+          threadId: threadB,
+          input: [{ type: "text", text: "B follow-up" }],
+        }),
+      ).resolves.toMatchObject({ backend: "codex", threadId: threadB });
+    } finally {
+      releaseFirstListOverlay.resolve();
+      await completeA?.catch(() => undefined);
+      await registry.close();
+    }
+  });
+
+  it("never leaves parallel completed Codex threads occupied across arbitrary listThreads interleavings", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.record({
+          extraListDuringRun: fc.boolean(),
+          emitIdleStatus: fc.boolean(),
+          completeBFirst: fc.boolean(),
+        }),
+        fc.scheduler(),
+        async (scenario, s) => {
+          const threadA = "thread-a";
+          const threadB = "thread-b";
+          const status = new Map<string, "active" | "idle">([
+            [threadA, "idle"],
+            [threadB, "idle"],
+          ]);
+          let turnCounter = 0;
+          let armed = false;
+          let closing = false;
+          let inFollowUp = false;
+
+          const codexClient = new MockBackendClient({
+            initializeResult: { methods: ["turn/start", "thread/list"] },
+          });
+          vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+            turnCounter += 1;
+            status.set(params.threadId, "active");
+            return { threadId: params.threadId, turnId: `turn-${turnCounter}` };
+          });
+          vi.spyOn(codexClient, "listThreads").mockImplementation(async () => {
+            const snapA = status.get(threadA)!;
+            const snapB = status.get(threadB)!;
+            if (armed && !closing && !inFollowUp) {
+              await s.schedule(Promise.resolve(), `listThreads(${snapA},${snapB})`);
+            }
+            return [
+              {
+                id: threadA,
+                source: "codex",
+                title: "",
+                titleSource: "fallback",
+                linkedDirectories: [],
+                updatedAt: 1,
+                threadStatus: snapA,
+              },
+              {
+                id: threadB,
+                source: "codex",
+                title: "",
+                titleSource: "fallback",
+                linkedDirectories: [],
+                updatedAt: 1,
+                threadStatus: snapB,
+              },
+            ];
+          });
+
+          const overlayStore = createOverlayStoreMock({ executionMode: "default" });
+          const baseGetOverlays = overlayStore.getThreadOverlayStates.bind(overlayStore);
+          overlayStore.getThreadOverlayStates = async (request) => {
+            const result = await baseGetOverlays(request);
+            if (armed && !closing && !inFollowUp) {
+              await s.schedule(Promise.resolve(), "overlay:getThreadOverlayStates");
+            }
+            return result;
+          };
+
+          const registry = createDesktopBackendRegistry({
+            codexClient,
+            overlayStore,
+            threadTitleGenerationService: null,
+          });
+          const completed = new Set<string>();
+          registry.onEvent(({ backend, notification }) => {
+            if (backend === "codex" && notification.method === "turn/completed") {
+              completed.add(notification.params.threadId);
+            }
+          });
+
+          try {
+            const [turnA, turnB] = await Promise.all([
+              registry.startTurn({ backend: "codex", threadId: threadA, input: [{ type: "text", text: "A1" }] }),
+              registry.startTurn({ backend: "codex", threadId: threadB, input: [{ type: "text", text: "B1" }] }),
+            ]);
+            armed = true;
+
+            const pending: Promise<unknown>[] = [];
+            if (scenario.extraListDuringRun) {
+              pending.push(registry.listThreads({ backend: "codex", forceRefresh: true }));
+            }
+
+            const order = scenario.completeBFirst
+              ? [[threadB, turnB.turnId], [threadA, turnA.turnId]] as const
+              : [[threadA, turnA.turnId], [threadB, turnB.turnId]] as const;
+            for (const [tid, turnId] of order) {
+              pending.push((async () => {
+                await s.schedule(Promise.resolve(), `complete:${tid}`);
+                status.set(tid, "idle");
+                if (scenario.emitIdleStatus) {
+                  await codexClient.emit({
+                    method: "thread/status/changed",
+                    params: { threadId: tid, status: { type: "idle" } },
+                  });
+                }
+                await codexClient.emit({
+                  method: "turn/completed",
+                  params: {
+                    threadId: tid,
+                    turnId,
+                    turn: { id: turnId, status: "completed", output: [] },
+                  },
+                });
+              })());
+            }
+
+            const allDone = Promise.all(pending).then(() => true);
+            let done = false;
+            void allDone.then(() => { done = true; });
+            let guard = 0;
+            while ((!done || s.count() > 0) && guard < 200) {
+              guard += 1;
+              if (s.count() > 0) await s.waitOne();
+              else await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            }
+            await allDone;
+
+            expect(completed.has(threadA)).toBe(true);
+            expect(completed.has(threadB)).toBe(true);
+            expect(registry.isThreadTurnOccupied({ backend: "codex", threadId: threadA })).toBe(false);
+            expect(registry.isThreadTurnOccupied({ backend: "codex", threadId: threadB })).toBe(false);
+
+            inFollowUp = true;
+            await expect(
+              registry.startTurn({ backend: "codex", threadId: threadA, input: [{ type: "text", text: "A2" }] }),
+            ).resolves.toMatchObject({ backend: "codex", threadId: threadA });
+            await expect(
+              registry.startTurn({ backend: "codex", threadId: threadB, input: [{ type: "text", text: "B2" }] }),
+            ).resolves.toMatchObject({ backend: "codex", threadId: threadB });
+          } finally {
+            closing = true;
+            while (s.count() > 0) await s.waitOne();
+            await registry.close();
+          }
+        },
+      ),
+      { numRuns: RUNS },
+    );
+  });
 });
