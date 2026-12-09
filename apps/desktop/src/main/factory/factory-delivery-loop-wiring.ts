@@ -289,6 +289,7 @@ export interface DispatchOrReuseDeliveryLoopThreadInput {
   branchName?: string;
   existingThreadId?: string;
   existingWorktreePath?: string;
+  requireExistingThread?: boolean;
   hostLabel?: string;
   assertAutomationAllowed: (backend: AppServerBackendKind) => void;
   getThreadArchivedInMemory: (ref: { backend: AppServerBackendKind; threadId: string }) => boolean | undefined;
@@ -405,6 +406,9 @@ export async function dispatchOrReuseDeliveryLoopThread(
     }
   }
 
+  if (input.requireExistingThread) {
+    throw new Error("The adopted Factory thread's workspace is unavailable.");
+  }
   const backend = await input.resolveNewBackend();
   input.assertAutomationAllowed(backend);
   const started = await input.startThread({
@@ -1090,9 +1094,11 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       || githubTrackerItems.length > 0
       || linearTrackerItems.some((item) => Boolean(item.parent || (item.blocks && item.blocks.length > 0))),
     );
+    const openPullRequests = pullRequests.filter((pr) => pr.state === "open");
     if (!shouldHydrateDag) {
       return {
         issues: mergedIssues,
+        openPullRequests,
         warnings,
         fullLinearSync,
         githubFullSync,
@@ -1136,6 +1142,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
 
     return {
       issues: dagHydrated.issues,
+      openPullRequests,
       warnings,
       fullLinearSync,
       githubFullSync,

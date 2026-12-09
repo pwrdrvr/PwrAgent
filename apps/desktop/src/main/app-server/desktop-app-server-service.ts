@@ -113,6 +113,7 @@ import {
   FactoryWorkflowAuthorityChanged,
   normalizeFactoryLocalProjectKey,
   openFactoryLocalPullRequest,
+  projectFactoryRepoThreads,
   recordFactoryAutomaticWorkflowFailure,
   settleFactoryWorkflowRun,
 } from "../factory/factory-local-threads";
@@ -4752,6 +4753,21 @@ class DesktopAppServerService {
         ...(prs ? { prs } : {}),
         ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
       } as unknown as NavigationThreadSummary;
+    });
+  }
+
+  async readFactoryDeliveryRepoThreads(projectKey: string, localHostLabel: string) {
+    const registry = getDesktopBackendRegistry();
+    const [local, remote, repositoryKey] = await Promise.all([
+      registry.listThreads({ callerReason: "factory-delivery-ownership", enrichDirectories: true })
+        .then((threads) => this.hydrateFactoryLocalThreadSummaries(threads, registry)),
+      this.readFactoryFederatedThreads(),
+      this.resolveCanonicalRepositoryKeyForProject(projectKey),
+    ]);
+    return projectFactoryRepoThreads({
+      projectKey, repositoryKey, localHostLabel,
+      threads: [...local, ...remote],
+      hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
     });
   }
 

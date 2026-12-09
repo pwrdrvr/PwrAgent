@@ -4,6 +4,14 @@ import {
   isWorktreeBackedDeliveryLoopAction,
   type FactoryDeliveryLoopStore,
 } from "@pwragent/owner-core/factory-delivery-loop";
+import { isDeepStrictEqual } from "node:util";
+import {
+  canAdoptFactoryIssue,
+  factoryOwnershipThreadKey,
+  projectFactoryDeliveryOwnership,
+  type FactoryRepoPullRequest,
+  type FactoryRepoThread,
+} from "@pwragent/owner-core/factory-delivery-ownership";
 import {
   acquireFactoryExecutionLease,
   DEFAULT_FACTORY_LEASE_GRACE_MS,
@@ -143,6 +151,7 @@ export interface FactoryDeliveryLoopSyncResult {
   linearReadFailed?: boolean;
   /** Issue IDs observed in the current Linear list, excluding retained local history. */
   fetchedLinearIssueIds?: ReadonlySet<string>;
+  openPullRequests?: readonly FactoryRepoPullRequest[];
   warnings?: string[];
   /** True when the Linear sync returned the complete active issue set (not truncated or failed). */
   fullLinearSync?: boolean;
@@ -315,6 +324,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
   store?: FactoryDeliveryLoopStore;
   dagStore?: FactoryWorkItemDagStore;
   leaseHeld(): boolean;
+  readRepoThreads?: (projectKey: string) => Promise<readonly FactoryRepoThread[]>;
   readLinearTeamKey?: (projectKey: string) => Promise<string | undefined>;
   readLinearScopeOptions?: (teamKey: string | undefined, signal: AbortSignal) => Promise<FactoryLinearScopeOptions>;
   readRepoPolicy?: (projectKey: string) => Promise<ParsedFactoryPolicy | undefined>;
@@ -359,9 +369,11 @@ export interface FactoryDeliveryLoopRuntime {
   enrollDryRun(args: { projectKey: string; linearTeamKey?: string; linearProjectId?: string }): Promise<FactoryDeliveryLoopConfig>;
   command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot>;
   readLinearScopeOptions(rawTeamKey?: unknown): Promise<FactoryLinearScopeOptions>;
+  adoptCoordinatorThread(input: { projectKey: string; threadRef: string; issueKeys: string[] }): Promise<FactoryDeliveryLoopSnapshot>;
   evaluateTick(input: {
     projectKey: string;
     issues?: readonly FactoryDeliveryLoopIssueInput[];
+    issueIds?: readonly string[];
     dryRunOverride?: boolean;
   }): Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }>;
   start(): void;
@@ -1256,6 +1268,17 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
   const projectKey = requireText(input.projectKey, "projectKey", 512);
 
   switch (action) {
+    case "adopt_thread": {
+      if (!Array.isArray(input.issueKeys) || input.issueKeys.length === 0 || input.issueKeys.length > 100) {
+        throw new Error("Select between 1 and 100 issues to adopt.");
+      }
+      return {
+        action: "adopt_thread",
+        projectKey,
+        threadRef: requireText(input.threadRef, "threadRef", 2048),
+        issueKeys: [...new Set(input.issueKeys.map((key) => requireText(key, "issueKey", 128).toUpperCase()))],
+      };
+    }
     case "snapshot":
       return {
         action: "snapshot",
@@ -1381,13 +1404,18 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       }
       return { action, projectKey, login };
     }
-    case "evaluate_tick":
+    case "evaluate_tick": {
+      if (input.issueIds !== undefined && (!Array.isArray(input.issueIds) || input.issueIds.length > MAX_TICK_ISSUES)) {
+        throw new Error(`Factory delivery loop evaluate_tick accepts up to ${MAX_TICK_ISSUES} issueIds.`);
+      }
       return {
         action: "evaluate_tick",
         projectKey,
+        ...(Array.isArray(input.issueIds) ? { issueIds: input.issueIds.map((id) => requireText(id, "issueId", 256)) } : {}),
         ...(input.issues !== undefined ? { issues: parseIssueInputList(input.issues) } : {}),
         ...(typeof input.dryRunOverride === "boolean" ? { dryRunOverride: input.dryRunOverride } : {}),
       };
+    }
     case "upsert_local_item":
       return {
         action: "upsert_local_item",
@@ -1942,6 +1970,7 @@ function applyPlannedActionToIssue(
     ...(nextPr ? { pr: nextPr } : {}),
     ...(nextOwningThreadId ? { owningThreadId: nextOwningThreadId } : {}),
     ...(nextOwningWorktreePath ? { owningWorktreePath: nextOwningWorktreePath } : {}),
+    ...(issue.adoptedThread ? { adoptedThread: true } : {}),
     ...(nextWorktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: nextWorktreeCleanedUpAt } : {}),
     ...(nextLiveTask ? { liveTask: nextLiveTask } : {}),
     ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
@@ -1990,6 +2019,7 @@ export function createFactoryDeliveryLoopRuntime(
   }>();
   const pendingTrackerReads = new Map<string, Promise<FactoryDeliveryLoopSyncResult>>();
   const linearScopeRevisionByProject = new Map<string, number>();
+  const lastOpenPullRequestsByProject = new Map<string, readonly FactoryRepoPullRequest[]>();
   const lastScheduledAtByProject = new Map<string, number>();
   const lastReconciledRefineryEpochByProject = new Map<string, number>();
   const lastReclaimByProject = new Map<string, FactoryLeaseReclaimResult>();
@@ -2196,6 +2226,20 @@ export function createFactoryDeliveryLoopRuntime(
     };
   }
 
+  function projectOwnership(
+    projectKey: string,
+    issues: readonly FactoryDeliveryLoopIssueInput[],
+    threads: readonly FactoryRepoThread[],
+    openPullRequests = lastOpenPullRequestsByProject.get(projectKey) ?? [],
+  ) {
+    return projectFactoryDeliveryOwnership({
+      issues,
+      threads,
+      openPullRequests,
+      trackUnownedInProgress: Boolean(options.readRepoThreads),
+    });
+  }
+
   function buildSnapshot(
     projectKey: string,
     config: FactoryDeliveryLoopConfig,
@@ -2211,6 +2255,7 @@ export function createFactoryDeliveryLoopRuntime(
       placementHosts?: FactoryPlacementHostSummary[];
       linearIssueCounts?: FactoryLinearIssueCounts;
       linearReadFailed?: boolean;
+      ownership?: ReturnType<typeof projectFactoryDeliveryOwnership>;
     },
   ): FactoryDeliveryLoopSnapshot {
     let enrichedIssues = issues;
@@ -2232,10 +2277,14 @@ export function createFactoryDeliveryLoopRuntime(
       liveExecutionAvailable,
       config,
       issues: enrichedIssues,
+      ...(trackerMeta?.ownership ? {
+        externalThreads: trackerMeta.ownership.threads,
+        dispatchHoldsByIssueId: Object.fromEntries(trackerMeta.ownership.holds),
+      } : {}),
       ...(tick ? { lastTick: tick } : {}),
       ...(effectiveReclaim ? { lastReclaim: effectiveReclaim } : {}),
       ...(trackerMeta?.placementHosts ? { placementHosts: trackerMeta.placementHosts } : {}),
-      ...(readyFrontIds ? { readyFrontIds } : {}),
+      ...(readyFrontIds ? { readyFrontIds: readyFrontIds.filter((id) => !trackerMeta?.ownership?.holds.has(id)) } : {}),
     };
   }
 
@@ -2277,11 +2326,8 @@ export function createFactoryDeliveryLoopRuntime(
     return observation;
   }
 
-  async function evaluateTickInternal(input: {
-    projectKey: string;
-    issues?: readonly FactoryDeliveryLoopIssueInput[];
-    dryRunOverride?: boolean;
-  }): Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }> {
+  async function evaluateTickInternal(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0])
+    : Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }> {
     const runSignal = abortController.signal;
     const scopeRevision = linearScopeRevisionByProject.get(input.projectKey);
     const scopeChanged = () => linearScopeRevisionByProject.get(input.projectKey) !== scopeRevision;
@@ -2301,6 +2347,7 @@ export function createFactoryDeliveryLoopRuntime(
     let observedActiveTaskIdSet: Set<string> | undefined;
     let syncResult: FactoryDeliveryLoopSyncResult | undefined;
     let fetchedLinearIssueIds: ReadonlySet<string> | undefined;
+    let openPullRequests: readonly FactoryRepoPullRequest[] | undefined;
     if (input.issues) {
       currentIssues = [...input.issues];
     } else if (options.syncProjectIssues) {
@@ -2322,6 +2369,8 @@ export function createFactoryDeliveryLoopRuntime(
       githubFullSync = synced.githubFullSync === true;
       syncedReadyFrontIds = synced.readyFrontIds;
       commitDagSync = synced.commitDagSync;
+      openPullRequests = synced.openPullRequests;
+      if (openPullRequests) lastOpenPullRequestsByProject.set(input.projectKey, openPullRequests);
       observedActiveTaskIdSet = new Set(synced.observedActiveTaskIds ?? []);
       fetchedLinearIssueIds = synced.fetchedLinearIssueIds;
     } else {
@@ -2329,6 +2378,10 @@ export function createFactoryDeliveryLoopRuntime(
       currentIssues = projected.issues;
       syncedReadyFrontIds = projected.readyFrontIds;
     }
+
+    const threads = await options.readRepoThreads?.(input.projectKey) ?? [];
+    const ownership = projectOwnership(input.projectKey, currentIssues, threads, openPullRequests);
+    const onlyIssueIds = input.issueIds ? new Set(input.issueIds) : undefined;
 
     // Re-check abort/stop and re-read persisted config after async sync so stop(),
     // switching to dry_run, or unenrolling while sync was in flight cannot trigger
@@ -2359,6 +2412,7 @@ export function createFactoryDeliveryLoopRuntime(
       githubConnected, availableTrackers, configSources,
       linearIssueCounts: observation?.counts,
       linearReadFailed: observation?.failed,
+      ownership,
     };
     const effectiveDryRunOverride = input.dryRunOverride ?? (
       hydratedFromSync && (!config.enrolled || config.mode === "dry_run")
@@ -2399,6 +2453,8 @@ export function createFactoryDeliveryLoopRuntime(
       wipIssues: currentIssues,
       now: evaluatedAt,
       dryRunOverride: effectiveDryRunOverride,
+      dispatchHolds: ownership.holds,
+      onlyIssueIds,
       ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
     });
     let tick: FactoryDeliveryLoopTickResult = syncWarnings.length > 0
@@ -2600,14 +2656,32 @@ export function createFactoryDeliveryLoopRuntime(
 
     // Re-evaluate planned actions if Refinery handoff reconciliation or stale-lease
     // reclamation mutated issue lease/task state before port execution.
-    if (preTickLeaseMutations.size > 0) {
+    const mayDispatch = tick.actions.some((action) => !action.deferredByTickCap && action.action.startsWith("dispatch_"));
+    if (preTickLeaseMutations.size > 0 || (mayDispatch && options.readRepoThreads)) {
+      // Authority and lease reconciliation can await other owners. Refresh
+      // the thread inventory once after those waits, before any dispatch port.
+      const latestThreads = mayDispatch && options.readRepoThreads
+        ? await options.readRepoThreads(input.projectKey)
+        : threads;
+      runSignal.throwIfAborted();
+      requireLease();
+      if (hydratedFromSync) {
+        const latest = store.readConfig(input.projectKey);
+        if (!latest?.enrolled || latest.mode !== "live") {
+          return evaluateTickInternal({ ...input, dryRunOverride: true });
+        }
+      }
+      assertCurrentScope();
       eligibleIssues = scopedCandidates();
+      trackerMeta.ownership = projectOwnership(input.projectKey, currentIssues, latestThreads, openPullRequests);
       const refreshed = evaluateDeliveryLoopTick({
         config,
         issues: eligibleIssues,
         wipIssues: currentIssues,
         now: evaluatedAt,
         dryRunOverride: effectiveDryRunOverride,
+        dispatchHolds: trackerMeta.ownership.holds,
+        onlyIssueIds,
         ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
       });
       tick = {
@@ -2626,11 +2700,18 @@ export function createFactoryDeliveryLoopRuntime(
     // Build persisted JSON diff index lazily ONLY in live mode so dry-run and degraded
     // ticks perform zero issue serialization work.
     const persistedById = new Map<string, string>();
+    const persistedAdoptedById = new Map<string, FactoryDeliveryLoopIssueInput>();
     if (hydratedFromSync && persistedIssues) {
       for (const item of persistedIssues) {
-        persistedById.set(item.id, JSON.stringify(item));
+        if (item.adoptedThread) persistedAdoptedById.set(item.id, item);
+        else persistedById.set(item.id, JSON.stringify(item));
       }
     }
+    const changedAfterHydration = (issue: FactoryDeliveryLoopIssueInput) => hydratedFromSync && (
+      issue.adoptedThread
+        ? !isDeepStrictEqual(persistedAdoptedById.get(issue.id), issue)
+        : persistedById.get(issue.id) !== JSON.stringify(issue)
+    );
 
     const actionByIssueId = new Map<string, FactoryDeliveryLoopPlannedAction>();
     for (const action of tick.actions) {
@@ -2652,7 +2733,7 @@ export function createFactoryDeliveryLoopRuntime(
         if (!planned) {
           if (
             preTickLeaseMutations.has(issue.id)
-            || (hydratedFromSync && persistedById.get(issue.id) !== JSON.stringify(issue))
+            || changedAfterHydration(issue)
           ) {
             recordMutatedIssue(issue);
           }
@@ -3083,7 +3164,7 @@ export function createFactoryDeliveryLoopRuntime(
         const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq, mergedExtras);
         const changed = applied !== issue
           || preTickLeaseMutations.has(applied.id)
-          || (hydratedFromSync && persistedById.get(applied.id) !== JSON.stringify(applied));
+          || changedAfterHydration(applied);
         if (changed) recordMutatedIssue(applied);
         appliedByIssueId.set(issue.id, applied);
       }
@@ -3271,6 +3352,89 @@ export function createFactoryDeliveryLoopRuntime(
     return result.config;
   }
 
+  async function evaluateTick(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0]) {
+    if (inFlightByProject.has(input.projectKey)) {
+      throw new Error(`A delivery loop tick is already running for project '${input.projectKey}'.`);
+    }
+    inFlightByProject.add(input.projectKey);
+    try {
+      return await evaluateTickInternal(input);
+    } finally {
+      inFlightByProject.delete(input.projectKey);
+    }
+  }
+
+  async function adoptThread(
+    input: { projectKey: string; threadRef: string; issueKeys: string[] },
+    fromCoordinator = false,
+  ) {
+    const { projectKey, threadRef, issueKeys } = input;
+    requireLease();
+    if (inFlightByProject.has(projectKey)) {
+      throw new Error("Factory is updating this project's work items. Try adopting again once the update finishes.");
+    }
+    inFlightByProject.add(projectKey);
+    try {
+      const { config, policy, linearConnected, githubConnected, availableTrackers, configSources } = await resolveConfig(projectKey);
+      const persistedIssues = store.listIssues(projectKey);
+      const signal = abortController.signal;
+      const synced = await options.syncProjectIssues?.({
+        projectKey, config, persistedIssues, ...(policy ? { policy } : {}), signal, persistToDag: false,
+      });
+      if (synced?.warnings?.length) {
+        throw new Error(`Factory could not verify the tracker issues. ${synced.warnings.join(" ")}`);
+      }
+      const threads = await options.readRepoThreads?.(projectKey) ?? [];
+      signal.throwIfAborted();
+      requireLease();
+      const thread = threads.find((row) => row.threadRef === threadRef);
+      if (!thread || thread.status === "offline") throw new Error("The selected thread is no longer available for adoption.");
+
+      const issues = synced?.issues ?? persistedIssues;
+      const ownership = projectOwnership(projectKey, issues, threads);
+      const row = ownership.threads.find((entry) => entry.threadRef === threadRef);
+      const adoptable = new Set(row?.adoptableIssueKeys);
+      const selectedKeys = new Set(issueKeys.map((key) => key.trim().toUpperCase()));
+      const selected = issues.filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
+      if (selected.length !== selectedKeys.size
+        || new Set(selected.map((issue) => issue.key.toUpperCase())).size !== selectedKeys.size) {
+        throw new Error("Each selected issue must identify a unique work item in this Factory project.");
+      }
+
+      const latestById = new Map(store.listIssues(projectKey).map((issue) => [issue.id, issue]));
+      const initialById = new Map(persistedIssues.map((issue) => [issue.id, issue]));
+      const adoptedById = new Map<string, FactoryDeliveryLoopIssueInput>();
+      for (const issue of selected) {
+        const latest = latestById.get(issue.id);
+        if (latest?.adoptedThread && latest.owningThreadId
+          && factoryOwnershipThreadKey(latest.owningThreadId) === factoryOwnershipThreadKey(threadRef)) continue;
+        const canRegister = fromCoordinator && issue.state === "in_progress" && canAdoptFactoryIssue(issue)
+          && ownership.holds.get(issue.id)?.kind === "tracker_in_progress";
+        if ((!adoptable.has(issue.key.toUpperCase()) && !canRegister)
+          || JSON.stringify(latest) !== JSON.stringify(initialById.get(issue.id))) {
+          throw new Error(`${issue.key} is no longer available for adoption into this thread.`);
+        }
+        adoptedById.set(issue.id, {
+          ...issue,
+          owningThreadId: thread.threadRef,
+          ...(thread.worktreePath ? { owningWorktreePath: thread.worktreePath } : {}),
+          adoptedThread: true,
+        });
+      }
+      if (adoptedById.size) store.saveIssuesBatch(projectKey, [...adoptedById.values()]);
+      if (synced?.openPullRequests) lastOpenPullRequestsByProject.set(projectKey, synced.openPullRequests);
+      const updated = issues.map((issue) => adoptedById.get(issue.id) ?? issue);
+      lastSyncedIssuesByProject.set(projectKey, updated);
+      lastTickByProject.delete(projectKey);
+      const updatedOwnership = projectOwnership(projectKey, updated, threads);
+      return buildSnapshot(projectKey, config, linearConnected, updated, undefined, synced?.readyFrontIds, {
+        githubConnected, availableTrackers, configSources, ownership: updatedOwnership,
+      });
+    } finally {
+      inFlightByProject.delete(projectKey);
+    }
+  }
+
   async function command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot> {
     const cmd = parseCommand(rawRequest);
 
@@ -3308,6 +3472,7 @@ export function createFactoryDeliveryLoopRuntime(
           if (linearScopeKey(latest) === scope && linearScopeRevisionByProject.get(cmd.projectKey) === scopeRevision) {
             observed = observeLinearScope(cmd.projectKey, config, synced);
             baseIssues = synced.issues;
+            if (synced.openPullRequests) lastOpenPullRequestsByProject.set(cmd.projectKey, synced.openPullRequests);
             readyFrontIdsOverride = synced.readyFrontIds;
             lastSyncedIssuesByProject.set(cmd.projectKey, baseIssues);
           }
@@ -3320,6 +3485,8 @@ export function createFactoryDeliveryLoopRuntime(
       const projected = readyFrontIdsOverride !== undefined
         ? { issues: scoped, readyFrontIds: readyFrontIdsOverride }
         : projectIssuesWithDag(cmd.projectKey, scoped);
+      const threads = await options.readRepoThreads?.(cmd.projectKey) ?? [];
+      const ownership = projectOwnership(cmd.projectKey, projected.issues, threads);
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
         config.enrolled && projected.issues.length > 0
           ? evaluateDeliveryLoopTick({
@@ -3328,6 +3495,7 @@ export function createFactoryDeliveryLoopRuntime(
             wipIssues: baseIssues,
             now: now(),
             dryRunOverride: true,
+            dispatchHolds: ownership.holds,
             ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
           })
           : undefined
@@ -3348,9 +3516,14 @@ export function createFactoryDeliveryLoopRuntime(
           configSources,
           linearIssueCounts: linearConnected ? observed?.counts : undefined,
           linearReadFailed: observed?.failed,
+          ownership,
           ...(placementHosts ? { placementHosts } : {}),
         },
       );
+    }
+
+    if (cmd.action === "adopt_thread") {
+      return adoptThread(cmd);
     }
 
     if (cmd.action === "reclaim_leases") {
@@ -3449,20 +3622,14 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     if (cmd.action === "evaluate_tick") {
-      if (inFlightByProject.has(cmd.projectKey)) {
-        throw new Error(`A delivery loop tick is already running for project '${cmd.projectKey}'.`);
-      }
-      inFlightByProject.add(cmd.projectKey);
-      try {
-        const result = await evaluateTickInternal({
-          projectKey: cmd.projectKey,
-          issues: cmd.issues,
-          dryRunOverride: cmd.dryRunOverride,
-        });
-        return result.snapshot;
-      } finally {
-        inFlightByProject.delete(cmd.projectKey);
-      }
+      // The renderer may hold a stale Todo row. Resolve selections from fresh
+      // owner data instead of letting caller-supplied states override the tracker.
+      const selection = cmd.issueIds ?? cmd.issues?.map((issue) => issue.id);
+      return (await evaluateTick({
+        projectKey: cmd.projectKey,
+        dryRunOverride: cmd.dryRunOverride,
+        ...(options.syncProjectIssues ? { issueIds: selection } : { issues: cmd.issues, issueIds: cmd.issueIds }),
+      })).snapshot;
     }
 
     requireLease();
@@ -3906,8 +4073,9 @@ export function createFactoryDeliveryLoopRuntime(
       const teamKey = rawTeamKey === undefined ? undefined : requireText(rawTeamKey, "Linear team", 64);
       return await options.readLinearScopeOptions?.(teamKey, abortController.signal) ?? {};
     },
+    adoptCoordinatorThread: (input) => adoptThread(input, true),
     enrollDryRun,
-    evaluateTick: evaluateTickInternal,
+    evaluateTick,
     start,
     stop,
     runScheduledSweep,

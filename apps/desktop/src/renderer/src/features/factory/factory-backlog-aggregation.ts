@@ -55,7 +55,11 @@ export function computeProjectDeliveryLoopMeta(
   const enrolled = Boolean(snapshot.config.enrolled);
   const wipCap = Math.max(1, Math.min(9, snapshot.config.caps.perTick.implement ?? 2));
   const pipelineIssues = enrolled
-    ? snapshot.issues.filter(isIssueInDeliveryPipeline)
+    ? snapshot.issues.filter((issue) => {
+      if (issue.adoptedThread && issue.state === "todo") return true;
+      const hold = snapshot.dispatchHoldsByIssueId?.[issue.id];
+      return (!hold || hold.kind === "adopted_thread") && isIssueInDeliveryPipeline(issue);
+    })
     : [];
   const pipelineIssueIds = new Set(pipelineIssues.map((issue) => issue.id));
   const wipFull = enrolled && pipelineIssues.length >= wipCap;

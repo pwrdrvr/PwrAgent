@@ -1,4 +1,4 @@
-import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
 import type {
   AssessFactoryPrToolArgs,
@@ -18,7 +18,7 @@ import type {
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-risk";
 import {
@@ -116,6 +116,7 @@ export interface FactoryProjectSetupPorts {
   setLinearScope?(
     args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_linear_scope" }>,
   ): Promise<FactoryDeliveryLoopConfig>;
+  adoptCurrentThread?(args: { projectKey: string; threadRef: string; issueKeys: string[] }): Promise<FactoryDeliveryLoopConfig>;
   setItemPlacement?(
     args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_item_placement" }>,
   ): Promise<unknown>;
@@ -251,7 +252,10 @@ export async function handleFactoryProjectSetup(
   const args = parsed.data;
   if (args.action === "enroll_dry_run") {
     const deliveryLoop = await ports.enroll(args);
-    if (deliveryLoop.mode === "live") {
+    if (deliveryLoop.mode === "live" && (
+      (args.linearTeamKey && args.linearTeamKey !== deliveryLoop.linearTeamKey)
+      || (args.linearProjectId && args.linearProjectId !== deliveryLoop.linearProjectId)
+    )) {
       return { ok: false, error: { code: "policy_blocked", message: "Change live enrollment from the Factory operator controls." } };
     }
     return { ok: true, data: { projectKey, deliveryLoop } };
@@ -261,6 +265,15 @@ export async function handleFactoryProjectSetup(
       return { ok: false, error: { code: "provider_unavailable", message: "Linear scope configuration is unavailable." } };
     }
     return { ok: true, data: { projectKey, deliveryLoop: await ports.setLinearScope(args) } };
+  }
+  if (args.action === "adopt_current_thread") {
+    const caller = request.context?.caller;
+    if (!caller || !isAppServerBackendKind(caller.backend) || !ports.adoptCurrentThread) {
+      return { ok: false, error: { code: "policy_blocked", message: "Adoption requires an existing thread on the Factory owner." } };
+    }
+    const threadRef = buildThreadUrl({ backend: caller.backend, threadId: caller.threadId });
+    const deliveryLoop = await ports.adoptCurrentThread({ projectKey, threadRef, issueKeys: args.issueKeys });
+    return { ok: true, data: { projectKey, threadRef, issueKeys: args.issueKeys, deliveryLoop } };
   }
   if (args.action === "set_item_placement") {
     if (!ports.setItemPlacement) {

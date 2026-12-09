@@ -1,12 +1,14 @@
 import { readdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { isNavigationThreadRunning, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
+import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
+import { extractLinearIssueReferences, type FactoryRepoThread } from "@pwragent/owner-core/factory-delivery-ownership";
 import {
   evaluateFactoryPostMergeContinuation,
   selectLatestMergedContinuationPr,
@@ -507,9 +509,12 @@ function summarizeThreadReview(
   };
 }
 
+function isOpenPr(pr: PrSummary): boolean {
+  return pr.lifecycleState === "open" || (pr.lifecycleState === undefined && pr.state !== "merged" && pr.state !== "closed");
+}
+
 function threadHasOpenPr(thread: NavigationThreadSummary): boolean {
-  const prs = thread.prs ?? [];
-  return prs.some((pr) => pr.lifecycleState === "open" || (pr.lifecycleState === undefined && pr.state !== "merged" && pr.state !== "closed"));
+  return thread.prs?.some(isOpenPr) ?? false;
 }
 
 export function normalizeFactoryLocalProjectKey(thread: NavigationThreadSummary): string | undefined {
@@ -521,6 +526,53 @@ export function normalizeFactoryLocalProjectKey(thread: NavigationThreadSummary)
   const primary = thread.linkedDirectories[0];
   if (primary?.path) return `directory:${primary.path}`;
   return undefined;
+}
+
+export function projectFactoryRepoThreads(input: {
+  projectKey: string;
+  repositoryKey?: string;
+  localHostLabel: string;
+  threads: readonly NavigationThreadSummary[];
+  hasActiveTurn: FactoryLocalItemsPorts["hasActiveTurn"];
+}): FactoryRepoThread[] {
+  const projected: FactoryRepoThread[] = [];
+  const projectPath = input.projectKey.slice("directory:".length);
+  const matchesRepo = (key: string | undefined) => Boolean(input.repositoryKey
+    && normalizeCanonicalRepositoryKey(key) === input.repositoryKey);
+  for (const thread of input.threads) {
+    if (thread.archivedAt !== undefined || thread.settledAt !== undefined) continue;
+    const target = thread.federation?.ref.target;
+    const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
+    const primary = thread.linkedDirectories[0];
+    const belongsToLocalProject = !instanceId && normalizeFactoryLocalProjectKey(thread) === input.projectKey;
+    const directory = (belongsToLocalProject ? primary : undefined) ?? thread.linkedDirectories.find((dir) => (
+      (!instanceId && dir.path === projectPath) || matchesRepo(dir.repositoryKey) || dir.repositoryKeys?.some(matchesRepo)
+    ));
+    if (!belongsToLocalProject && !directory
+      && !matchesRepo(thread.primaryGitRepository) && !matchesRepo(thread.gitOriginUrl)) continue;
+
+    const isPrimary = directory === undefined || directory === primary;
+    const branches = [directory?.gitBranch, ...(isPrimary ? [thread.observedGitBranch, thread.gitBranch] : [])]
+      .filter((branch): branch is string => Boolean(branch));
+    const prs = (thread.prs ?? []).filter((pr) => isOpenPr(pr) && (
+      matchesRepo(`${pr.provider}/${pr.org}/${pr.repo}`)
+      || (!input.repositoryKey && isPrimary)
+    ));
+    const offline = Boolean(instanceId && thread.federation?.peerStatus !== "connected");
+    const active = isNavigationThreadRunning(thread)
+      || (!instanceId && input.hasActiveTurn({ backend: thread.source, threadId: thread.id }));
+    projected.push({
+      threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, ...(instanceId ? { instanceId } : {}) }),
+      title: thread.title.trim() || branches[0] || "Untitled thread",
+      hostLabel: thread.federation?.instanceLabel || input.localHostLabel,
+      status: offline ? "offline" : active ? "active" : "idle",
+      ...(directory?.worktreePath ? { worktreePath: directory.worktreePath } : {}),
+      branches: [...new Set(branches)],
+      issueReferences: extractLinearIssueReferences(thread.summary),
+      pullRequests: prs.map((pr) => ({ number: pr.number, title: pr.title, headBranch: pr.headRefName })),
+    });
+  }
+  return projected;
 }
 
 export async function collectFactoryLocalItems(

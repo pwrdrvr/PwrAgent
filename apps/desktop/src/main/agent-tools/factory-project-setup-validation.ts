@@ -70,9 +70,14 @@ const setItemPlacement = setupRead.extend({
   pinnedInstanceId: z.string().trim().min(1).max(256).optional(),
   pinnedHostLabel: z.string().trim().min(1).max(256).optional(),
 });
+const adoptCurrentThread = setupRead.extend({
+  action: z.literal("adopt_current_thread"),
+  issueKeys: z.array(stepId).min(1).max(100),
+});
 export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("action", [
   assignWorkflow,
   enrollDryRun,
   setLinearScope,
   setItemPlacement,
+  adoptCurrentThread,
 ]);

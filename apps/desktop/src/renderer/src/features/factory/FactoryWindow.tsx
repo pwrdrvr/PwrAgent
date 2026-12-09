@@ -3979,6 +3979,9 @@ function FactoryWorkspace(props: {
             }
           }}
           fleetHealth={guided.fleetHealth}
+          outsideThreads={[...new Map(scopedDeliveryLoopSnapshots.flatMap((snapshot) =>
+            (snapshot.externalThreads ?? []).map((thread) => [thread.threadRef, thread] as const))).values()]}
+          onOpenOutsideThread={(threadRef) => void props.openThread(threadRef)}
           onShowInStuck={() => {
             handleSelectHomeView("queue");
             const firstProblem = guided.problems[0];

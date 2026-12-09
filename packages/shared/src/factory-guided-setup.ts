@@ -10,6 +10,7 @@
 import type { FactoryAutopilotMode } from "./factory-autopilot";
 import { FACTORY_OPEN_PR_AUTHORITY_LABELS, type FactoryOpenPrAuthority } from "./factory-workflow";
 import type {
+  FactoryDeliveryLoopDispatchHold,
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopPlannedAction,
   FactoryDeliveryLoopSnapshot,
@@ -194,6 +195,7 @@ export interface FactoryDryRunPlanRow {
   runsOn?: string;
   stopsAt?: string;
   why: string;
+  dispatchHold?: FactoryDeliveryLoopDispatchHold;
   attempt?: { n: number; previous: string };
 }
 
@@ -1096,7 +1098,8 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
 
   const openIssues = snapshot.issues.filter((i) => i.state !== "done");
   const inFlightCount = openIssues.filter(
-    (i) => i.state === "in_progress" || i.liveTask?.status === "running",
+    (i) => (i.state === "in_progress" || i.liveTask?.status === "running")
+      && !snapshot.dispatchHoldsByIssueId?.[i.id],
   ).length;
   const wipCap = Math.max(1, input.wipCap ?? snapshot.config.caps.perTick.implement ?? 2);
 
@@ -1105,10 +1108,19 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
   const blockedRows: FactoryDryRunPlanRow[] = [];
 
   for (const issue of openIssues) {
-    if (issue.state === "in_progress" || issue.liveTask?.status === "running") continue;
     const planned = actionByIssueId.get(issue.id);
+    const dispatchHold = snapshot.dispatchHoldsByIssueId?.[issue.id]
+      ?? (snapshot.dispatchHoldsByIssueId ? undefined : planned?.dispatchHold);
+    if (!dispatchHold && (issue.state === "in_progress" || issue.liveTask?.status === "running")) continue;
     const source = mapIssueSource(issue);
     const ref = formatIssueRef(issue);
+    if (dispatchHold) {
+      holdRows.push({
+        key: issue.id, order: null, source, ref, title: issue.title,
+        decision: "hold", why: dispatchHold.reason, dispatchHold,
+      });
+      continue;
+    }
     const attempts = input.attemptsByItemKey?.[issue.id] ?? input.attemptsByItemKey?.[issue.key];
     let lastFailed: FactoryItemAttempt | undefined;
     let maxAttempt = 0;
@@ -1168,7 +1180,9 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
         ref,
         title: issue.title,
         decision: "dispatch",
-        runsOn: source === "github-ci"
+        runsOn: planned.reuseOwningThreadId
+          ? `Existing worktree · ${input.ownerLabel}`
+          : source === "github-ci"
           ? `Isolated fix worktree · ${input.ownerLabel}`
           : `New worktree · ${input.ownerLabel}`,
         stopsAt: humanGate,

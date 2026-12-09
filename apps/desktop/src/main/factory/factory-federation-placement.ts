@@ -616,6 +616,17 @@ export function createFactoryFederationPlacementService(
     }
 
     const chosen = selection.host;
+    const canReuseOnChosen = Boolean(
+      input.existingThreadId
+      && (existingOwningInstanceId === chosen.instanceId || (!existingParsed?.instanceId && chosen.isLocal)),
+    );
+    if (input.workMode === "worktree" && input.issue.adoptedThread && !canReuseOnChosen) {
+      return {
+        placed: false,
+        blockReason: "pinned_host_unavailable" as const,
+        blockDetail: "The adopted thread's host does not satisfy the current placement requirements.",
+      };
+    }
     const cpuReservation = await reserveCpuCheckoutIfBound(chosen, input.issue.id);
     if (!cpuReservation.ok) {
       const blockReason = selection.requirement.requiredContainedOutpost
@@ -648,10 +659,6 @@ export function createFactoryFederationPlacementService(
     };
 
     try {
-      const canReuseOnChosen = Boolean(
-        input.existingThreadId
-        && (existingOwningInstanceId === chosen.instanceId || (!existingParsed?.instanceId && chosen.isLocal)),
-      );
       if (chosen.isLocal) {
         const result = await deps.dispatchLocal({
           projectKey: input.projectKey,

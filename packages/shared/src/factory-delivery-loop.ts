@@ -434,6 +434,8 @@ export interface FactoryDeliveryLoopPullRequest {
   state: "open" | "closed" | "merged";
   headBranch: string;
   headOid: string;
+  /** Tracker identifiers explicitly linked by the PR or its closing-issue relationships. */
+  issueReferences?: string[];
   headCommittedAt?: number;
   mergeableState: "clean" | "dirty" | "conflicting" | "blocked" | "unknown";
   autoMergeArmed: boolean;
@@ -556,6 +558,8 @@ export interface FactoryDeliveryLoopIssueInput {
   owningThreadId?: string;
   /** Isolated worktree directory path bound to `owningThreadId`, when known. */
   owningWorktreePath?: string;
+  /** The operator handed off an existing workspace. Factory must never replace or clean it up. */
+  adoptedThread?: true;
   /** Timestamp when a terminal worktree was safely cleaned up (idempotency guard). */
   worktreeCleanedUpAt?: number;
   liveTask?: FactoryDeliveryLoopLiveTask;
@@ -640,6 +644,7 @@ export interface FactoryDeliveryLoopPlannedAction {
   label: string;
   dryRunLabel: string;
   reason: string;
+  dispatchHold?: FactoryDeliveryLoopDispatchHold;
   deferredByTickCap: boolean;
   /** True when deferred specifically by per-stage WIP caps or reserved review slots. */
   deferredByWipCap?: boolean;
@@ -722,6 +727,21 @@ export interface FactoryLinearScopeOptions {
   projects?: Array<{ id: string; name: string; identifier?: string; url?: string }>;
 }
 
+export interface FactoryDeliveryLoopExternalThread {
+  threadRef: string;
+  title: string;
+  hostLabel: string;
+  status: "active" | "idle" | "offline";
+  issueKeys: string[];
+  adoptableIssueKeys: string[];
+}
+
+export type FactoryDeliveryLoopDispatchHold =
+  | { kind: "external_thread"; reason: string; threadRef: string }
+  | { kind: "open_pr"; reason: string; prNumber: number }
+  | { kind: "tracker_in_progress"; reason: string }
+  | { kind: "adopted_thread"; reason: string; active?: boolean };
+
 export interface FactoryDeliveryLoopSnapshot {
   projectKey: string;
   linearConnected: boolean;
@@ -734,6 +754,8 @@ export interface FactoryDeliveryLoopSnapshot {
   liveExecutionAvailable: boolean;
   config: FactoryDeliveryLoopConfig;
   issues: FactoryDeliveryLoopIssueInput[];
+  externalThreads?: FactoryDeliveryLoopExternalThread[];
+  dispatchHoldsByIssueId?: Record<string, FactoryDeliveryLoopDispatchHold>;
   lastTick?: FactoryDeliveryLoopTickResult;
   /** Latest stale-lease reclaim / dry-run result, when available. */
   lastReclaim?: FactoryLeaseReclaimResult;
@@ -744,6 +766,7 @@ export interface FactoryDeliveryLoopSnapshot {
 }
 
 export type FactoryDeliveryLoopCommand =
+  | { action: "adopt_thread"; projectKey: string; threadRef: string; issueKeys: string[] }
   | {
     action: "snapshot";
     projectKey: string;
@@ -852,6 +875,8 @@ export type FactoryDeliveryLoopCommand =
   }
   | {
     action: "evaluate_tick";
+    /** Evaluate only these work items after refreshing the whole project's ownership evidence. */
+    issueIds?: string[];
     projectKey: string;
     issues?: FactoryDeliveryLoopIssueInput[];
     dryRunOverride?: boolean;

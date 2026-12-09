@@ -3,6 +3,7 @@ import {
   deliveryLoopTaskClassificationId,
   extractAndValidateTaskDisposition,
 } from "@pwragent/owner-core/factory-delivery-loop";
+import { extractLinearIssueReferences } from "@pwragent/owner-core/factory-delivery-ownership";
 import {
   computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
@@ -33,6 +34,11 @@ const DELIVERY_LOOP_PR_FIELDS = `
   number
   url
   title
+  body
+  baseRepository { nameWithOwner }
+  closingIssuesReferences(first: 20) {
+    nodes { number repository { nameWithOwner } }
+  }
   state
   isDraft
   isCrossRepository
@@ -118,12 +124,13 @@ const DELIVERY_LOOP_PR_FIELDS = `
   }
 `;
 
-const FETCH_DELIVERY_LOOP_PRS_QUERY = `query($owner: String!, $name: String!) {
+const FETCH_DELIVERY_LOOP_PRS_QUERY = `query($owner: String!, $name: String!, $after: String, $includeMerged: Boolean!) {
   repository(owner: $owner, name: $name) {
-    openPullRequests: pullRequests(first: 40, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    openPullRequests: pullRequests(first: 40, after: $after, states: [OPEN], orderBy: { field: CREATED_AT, direction: DESC }) {
       nodes {${DELIVERY_LOOP_PR_FIELDS}}
+      pageInfo { hasNextPage endCursor }
     }
-    mergedPullRequests: pullRequests(first: 20, states: [MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+    mergedPullRequests: pullRequests(first: 20, states: [MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) @include(if: $includeMerged) {
       nodes {${DELIVERY_LOOP_PR_FIELDS}}
     }
   }
@@ -407,6 +414,16 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
     ? parseAuthorAssociation(node.authorAssociation)
     : undefined;
   const isCrossRepository = node.isCrossRepository === true;
+  const issueReferences = extractLinearIssueReferences(nonEmptyString(node.body));
+  const baseRepository = nonEmptyString(asRecord(node.baseRepository)?.nameWithOwner)?.toLowerCase();
+  const closingIssues = asRecord(node.closingIssuesReferences)?.nodes;
+  for (const rawIssue of Array.isArray(closingIssues) ? closingIssues : []) {
+    const issue = asRecord(rawIssue);
+    const repository = nonEmptyString(asRecord(issue?.repository)?.nameWithOwner);
+    const number = issue?.number;
+    if (!repository || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) continue;
+    issueReferences.push(repository.toLowerCase() === baseRepository ? `#${number}` : `${repository}#${number}`);
+  }
 
   return {
     nodeId: nonEmptyString(node.id),
@@ -417,6 +434,7 @@ function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId
       state,
       headBranch,
       headOid,
+      ...(issueReferences.length ? { issueReferences: [...new Set(issueReferences)] } : {}),
       ...(headCommittedAt !== undefined ? { headCommittedAt } : {}),
       mergeableState: normalizeDeliveryLoopMergeableState(
         typeof node.mergeable === "string" ? node.mergeable : undefined,
@@ -937,6 +955,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
       ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
+      ...(prev?.adoptedThread ? { adoptedThread: true } : {}),
       ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
@@ -1038,6 +1057,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(prev?.owningThreadId ? { owningThreadId: prev.owningThreadId } : {}),
       ...(prev?.owningWorktreePath ? { owningWorktreePath: prev.owningWorktreePath } : {}),
+      ...(prev?.adoptedThread ? { adoptedThread: true } : {}),
       ...(prev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: prev.worktreeCleanedUpAt } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
@@ -1163,6 +1183,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(effectivePrev?.owningThreadId ? { owningThreadId: effectivePrev.owningThreadId } : {}),
       ...(effectivePrev?.owningWorktreePath ? { owningWorktreePath: effectivePrev.owningWorktreePath } : {}),
+      ...(effectivePrev?.adoptedThread ? { adoptedThread: true } : {}),
       ...(effectivePrev?.worktreeCleanedUpAt !== undefined ? { worktreeCleanedUpAt: effectivePrev.worktreeCleanedUpAt } : {}),
       ...(!redMainRecurred && reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
@@ -1316,24 +1337,35 @@ export function createFactoryDeliveryLoopGithubClient(
     async fetchPullRequests({ projectKey, signal }): Promise<FactoryDeliveryLoopPullRequest[]> {
       const repo = await options.resolveRepository(projectKey);
       if (!repo) return [];
-      const raw = await options.requestGithub(
-        repo,
-        {
-          graphql: true,
-          path: "",
-          body: {
-            query: FETCH_DELIVERY_LOOP_PRS_QUERY,
-            variables: { owner: repo.owner, name: repo.repo },
+      const byNumber = new Map<number, FactoryDeliveryLoopPullRequest>();
+      const openedCursors = new Set<string>();
+      let after: string | undefined;
+      for (;;) {
+        signal?.throwIfAborted();
+        const raw = await options.requestGithub(
+          repo,
+          {
+            graphql: true,
+            path: "",
+            body: {
+              query: FETCH_DELIVERY_LOOP_PRS_QUERY,
+              variables: { owner: repo.owner, name: repo.repo, after: after ?? null, includeMerged: !after },
+            },
           },
-        },
-        signal,
-      );
-      assertGraphqlSuccess(raw, "pullRequests hydration");
-      const { pullRequests, nodeIdsByNumber } = parseDeliveryLoopPullRequests(raw);
-      for (const [prNumber, nodeId] of nodeIdsByNumber) {
-        rememberPrNodeId(projectKey, prNumber, nodeId);
+          signal,
+        );
+        assertGraphqlSuccess(raw, "pullRequests hydration");
+        const { pullRequests, nodeIdsByNumber } = parseDeliveryLoopPullRequests(raw);
+        for (const pr of pullRequests) byNumber.set(pr.number, pr);
+        for (const [prNumber, nodeId] of nodeIdsByNumber) rememberPrNodeId(projectKey, prNumber, nodeId);
+        const repository = asRecord(asRecord(asRecord(raw)?.data)?.repository);
+        const pageInfo = asRecord(asRecord(repository?.openPullRequests)?.pageInfo);
+        if (pageInfo?.hasNextPage !== true) break;
+        after = nonEmptyString(pageInfo.endCursor);
+        if (!after || openedCursors.has(after)) throw new Error("GitHub open pull request pagination did not advance.");
+        openedCursors.add(after);
       }
-      return pullRequests;
+      return [...byNumber.values()];
     },
 
     async disarmAutoMerge({ projectKey, prNumber, signal }): Promise<void> {

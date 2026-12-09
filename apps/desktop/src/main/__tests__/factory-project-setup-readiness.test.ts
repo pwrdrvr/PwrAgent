@@ -242,3 +242,41 @@ describe("read_factory_project_setup multi-tracker readiness (Bug 4)", () => {
     expect(content).toMatch(/red[- ]main/i);
   });
 });
+
+it("keeps live enrollment during coordinator setup and adopts only the caller's thread", async () => {
+  const projectConfig = {
+    ...defaultFactoryDeliveryLoopConfig(PROJECT_KEY, { linearTeamKey: "AST" }),
+    enrolled: true,
+    mode: "live" as const,
+  };
+  await fc.assert(fc.asyncProperty(fc.boolean(), async (withTeam) => {
+    const calls: unknown[] = [];
+    const ports: FactoryProjectSetupPorts = {
+      readRegisteredPolicy: async () => parseFactoryPolicy("", { ref: "refs/heads/main", commitOid: BASE_SHA, found: false }),
+      readLibrary: () => ({ workflows: [], snippets: [], assignments: {} }),
+      saveAssignment: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      listSkills: async () => [],
+      readLoopConfig: () => projectConfig,
+      enroll: async () => projectConfig,
+      adoptCurrentThread: async (input) => { calls.push(input); return projectConfig; },
+      linearDiscovery: () => "ready",
+    };
+    const context = { caller: { backend: "claude" as const, threadId: "existing-coordinator" } };
+    const setup = await handleFactoryProjectSetup(ports, {
+      operation: "configure_factory_project_workflow",
+      context,
+      args: { action: "enroll_dry_run", projectKey: PROJECT_KEY, ...(withTeam ? { linearTeamKey: "AST" } : {}) },
+    });
+    expect(setup).toMatchObject({ ok: true, data: { deliveryLoop: { mode: "live" } } });
+
+    const response = await handleFactoryProjectSetup(ports, {
+      operation: "configure_factory_project_workflow",
+      context,
+      args: { action: "adopt_current_thread", projectKey: PROJECT_KEY, issueKeys: ["AST-1", "AST-2"] },
+    });
+    expect(response).toMatchObject({ ok: true, data: { deliveryLoop: { mode: "live" } } });
+    expect(calls).toEqual([{
+      projectKey: PROJECT_KEY, threadRef: "pwragent://thread/existing-coordinator?backend=claude", issueKeys: ["AST-1", "AST-2"],
+    }]);
+  }), { numRuns: 5 });
+});

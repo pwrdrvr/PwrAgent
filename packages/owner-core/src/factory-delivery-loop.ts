@@ -973,6 +973,8 @@ export interface EvaluateDeliveryLoopTickInput {
   wipIssues?: readonly FactoryDeliveryLoopIssueInput[];
   now: number;
   dryRunOverride?: boolean;
+  dispatchHolds?: ReadonlyMap<string, NonNullable<FactoryDeliveryLoopPlannedAction["dispatchHold"]>>;
+  onlyIssueIds?: ReadonlySet<string>;
   /** Optional repo-sourced placement policy (merged with profile-local policy via one-way isolation ratchet). */
   repoPlacementPolicy?: FactoryPlacementPolicy;
 }
@@ -1005,6 +1007,7 @@ interface DeliveryLoopDecisionDraft {
   action: FactoryDeliveryLoopActionKind;
   nextState: FactoryDeliveryLoopState;
   reason: string;
+  dispatchHold?: FactoryDeliveryLoopPlannedAction["dispatchHold"];
   disarmAutoMerge?: boolean;
   autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
   cancelTask?: FactoryDeliveryLoopCancelTaskIntent;
@@ -1509,8 +1512,12 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     if (issue.liveTask && issue.liveTask.status === "running") {
       const stage = wipStageForLiveTask(issue.liveTask);
       actualWipByStage[stage] += 1;
+    } else {
+      const hold = input.dispatchHolds?.get(issue.id);
+      if (hold?.kind === "adopted_thread" && hold.active && !isTerminalState(issue.state)) actualWipByStage.implement += 1;
     }
   }
+  const reservedAdoptedThreads = new Set<string>();
   const plannedWipByStage: Record<FactoryDeliveryLoopWipStage, number> = { ...actualWipByStage };
   const stageWipCaps = config.caps.stageWip;
   const buildWipOccupancy = () => {
@@ -1581,7 +1588,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
 
   if (!config.enrolled) {
     for (const issue of issues) {
+      if (input.onlyIssueIds && !input.onlyIssueIds.has(issue.id)) continue;
       const blockedInfo = getEffectiveBlockedInfo(issue);
+      const dispatchHold = input.dispatchHolds?.get(issue.id);
       actions.push({
         issueId: issue.id,
         issueKey: issue.key,
@@ -1590,7 +1599,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         action: "hold",
         label: "Hold",
         dryRunLabel: "Hold",
-        reason: "Project is not enrolled in the delivery loop.",
+        reason: dispatchHold?.reason ?? "Project is not enrolled in the delivery loop.",
+        ...(dispatchHold ? { dispatchHold } : {}),
         deferredByTickCap: false,
         disarmAutoMerge: false,
         nextAttempts: cloneAttempts(issue.attempts),
@@ -1625,6 +1635,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
   const precomputedChecks = { ignored: ignoredChecks, required: requiredChecks, requiredOriginalNames };
 
   for (const issue of issues) {
+    if (input.onlyIssueIds && !input.onlyIssueIds.has(issue.id)) continue;
     const blockedInfo = getEffectiveBlockedInfo(issue);
     const blockedByKeys = blockedInfo.blockedByKeys;
     const isBlocked = blockedInfo.isBlocked;
@@ -1660,7 +1671,17 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       ...(evaluatedReviews?.quotedUntrustedComments ?? []),
     ];
 
-    const finalize = (decision: DeliveryLoopDecisionDraft): FactoryDeliveryLoopPlannedAction => {
+    const finalize = (proposed: DeliveryLoopDecisionDraft): FactoryDeliveryLoopPlannedAction => {
+      const adoptedThread = issue.adoptedThread && isWorktreeBackedDeliveryLoopAction(proposed.action)
+        ? issue.owningThreadId
+        : undefined;
+      const decision = adoptedThread && reservedAdoptedThreads.has(adoptedThread)
+        ? {
+          action: "hold" as const,
+          nextState: issue.state,
+          reason: "Another work item is scheduled to use this adopted thread.",
+        }
+        : proposed;
       let action = decision.action;
       let nextState = decision.nextState;
       let reason = decision.reason;
@@ -1668,8 +1689,10 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       let deferredByWipCap = false;
       let disarmAutoMerge = decision.disarmAutoMerge === true;
       let autoMergeDisarmed = decision.autoMergeDisarmed;
-      const cancelTask = decision.cancelTask;
-      const cleanupWorktreeThreadId = decision.cleanupWorktreeThreadId;
+      const cancelTask = issue.adoptedThread && decision.cancelTask?.cleanupWorktree
+        ? { ...decision.cancelTask, cleanupWorktree: false }
+        : decision.cancelTask;
+      const cleanupWorktreeThreadId = issue.adoptedThread ? undefined : decision.cleanupWorktreeThreadId;
       const dispatchCategory = decision.dispatchCategory;
       const recordedDisposition = decision.recordedDisposition ?? pendingRecordedDisposition;
       let notifyEscalation: boolean | undefined;
@@ -1726,6 +1749,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           autoMergeDisarmed = undefined;
           reason = `Deferred to next tick: per-tick ${bucket} cap (${config.caps.perTick[bucket]}) reached.`;
         } else {
+          if (adoptedThread) reservedAdoptedThreads.add(adoptedThread);
           tickBudgetUsed[bucket] += 1;
           plannedWipByStage[stage] += 1;
           if (dispatchCategory && dispatchCategory !== "preflight") {
@@ -1785,6 +1809,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         label: labels.label,
         dryRunLabel: labels.dryRunLabel,
         reason,
+        ...(decision.dispatchHold ? { dispatchHold: decision.dispatchHold } : {}),
         deferredByTickCap,
         ...(deferredByWipCap ? { deferredByWipCap: true } : {}),
         ...(stage ? { wipStage: stage } : {}),
@@ -1929,7 +1954,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       if (issue.liveTask && issue.liveTask.status === "running") {
         const worktreeTask = issue.liveTask.role === "builder" || issue.liveTask.role === "fixer";
         const owningThreadId = issue.owningThreadId ?? (worktreeTask ? issue.liveTask.taskId : undefined);
-        const cleanupWorktree = Boolean(owningThreadId && !issue.worktreeCleanedUpAt);
+        const cleanupWorktree = Boolean(owningThreadId && !issue.adoptedThread && !issue.worktreeCleanedUpAt);
         const reason = cleanupWorktree
           ? `Issue moved to terminal state (${issue.state}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}) and cleaning up worktree.`
           : `Issue moved to terminal state (${issue.state}); interrupting active ${issue.liveTask.role} task (${issue.liveTask.taskId}).`;
@@ -1950,7 +1975,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         }));
         continue;
       }
-      if (issue.owningThreadId && !issue.worktreeCleanedUpAt) {
+      if (issue.owningThreadId && !issue.adoptedThread && !issue.worktreeCleanedUpAt) {
         actions.push(finalize({
           action: "wait",
           nextState: issue.state,
@@ -1993,6 +2018,18 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         nextState: "requires_human",
         reason: "Escalated to Requires human; ignored until moved back.",
         ...requiresHumanDisarm,
+      }));
+      continue;
+    }
+
+    const dispatchHold = input.dispatchHolds?.get(issue.id);
+    if (dispatchHold) {
+      actions.push(finalize({
+        action: "hold",
+        nextState: issue.state,
+        reason: dispatchHold.reason,
+        dispatchHold,
+        ...(isBlocked ? buildOpenPrDisarm(`Disarmed auto-merge while blocked (${dispatchHold.reason}).`) : {}),
       }));
       continue;
     }
@@ -2217,6 +2254,14 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           action: "hold",
           nextState: "todo",
           reason,
+        }));
+        continue;
+      }
+      if (issue.adoptedThread && issue.pr?.state === "open") {
+        actions.push(finalize({
+          action: "transition_state",
+          nextState: "pending_ci",
+          reason: `PR #${issue.pr.number} found for the adopted work item; moving to Pending CI.`,
         }));
         continue;
       }

@@ -21,6 +21,7 @@ import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
 import { FactoryFleetHealthStrip } from "./FactoryFleetHealthStrip";
+import type { FactoryDeliveryLoopExternalThread } from "@pwragent/shared/factory-delivery-loop";
 import { FactoryReadHealthStatus } from "./FactoryStallRecovery";
 import { factoryCheckoutPathHints, partitionFactoryScopeProjects } from "./factory-scope-projects";
 import {
@@ -127,6 +128,8 @@ export interface FactoryViewBarProps {
   readHealth?: FactoryReadHealth;
   onRetryReadSource?: (sourceId: FactoryReadSourceId) => void;
   fleetHealth?: FactoryFleetHealth;
+  outsideThreads?: readonly FactoryDeliveryLoopExternalThread[];
+  onOpenOutsideThread?: (threadRef: string) => void;
   onShowInStuck?: () => void;
   hasRefreshFailure?: boolean;
   refreshFailureText?: string;
@@ -168,6 +171,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     readHealth,
     onRetryReadSource,
     fleetHealth,
+    outsideThreads,
+    onOpenOutsideThread,
     onShowInStuck,
     hasRefreshFailure = false,
     refreshFailureText,
@@ -718,6 +723,9 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
         {fleetHealth ? (
           <FactoryFleetHealthStrip
             fleet={fleetHealth}
+            outsideThreads={outsideThreads}
+            onOpenThread={onOpenOutsideThread}
+            onReviewOutside={() => onSelectHomeView("backlog")}
             onShowInStuck={onShowInStuck}
           />
         ) : null}

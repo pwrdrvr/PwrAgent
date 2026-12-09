@@ -122,6 +122,7 @@ export type ConfigureFactoryProjectWorkflowArgs =
       openPrAuthority?: import("../factory-workflow").FactoryOpenPrAuthority }
   | { projectKey: string; action: "enroll_dry_run"; linearTeamKey?: string; linearProjectId?: string }
   | { projectKey: string; action: "set_linear_scope"; linearTeamKey?: string | null; linearProjectId?: string | null }
+  | { projectKey: string; action: "adopt_current_thread"; issueKeys: string[] }
   | {
     projectKey: string;
     action: "set_item_placement";

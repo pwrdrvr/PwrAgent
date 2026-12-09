@@ -2310,6 +2310,7 @@ wireOwnerRendererEvents();
         ...(issue.branchName ? { branchName: issue.branchName } : {}),
         ...(existingThreadId ? { existingThreadId } : {}),
         ...(existingWorktreePath ? { existingWorktreePath } : {}),
+        requireExistingThread: workMode === "worktree" && issue.adoptedThread === true,
         hostLabel: resolveDeliveryLoopHostLabel(),
         assertAutomationAllowed: (provider) => {
           assertDesktopProviderAutomationAllowed({
@@ -2418,6 +2419,9 @@ wireOwnerRendererEvents();
               throw error;
             }
           }
+        }
+        if (workMode === "worktree" && issue.adoptedThread) {
+          throw new Error("The adopted Factory thread's remote workspace is unavailable.");
         }
         const remoteCwd = projectDirFromKey(ownerProjectKey);
         if (!remoteCwd) {
@@ -2592,6 +2596,10 @@ wireOwnerRendererEvents();
       checkTrackerAvailability: deliveryLoopWiring.checkTrackerAvailability,
       readLinearScopeOptions: (team, signal) => linearClient.readScopeOptions?.(team, signal) ?? Promise.resolve({}),
       syncProjectIssues: deliveryLoopWiring.syncProjectIssues,
+      readRepoThreads: (projectKey) => service.readFactoryDeliveryRepoThreads(
+        projectKey,
+        config.read("federation").instanceLabel?.trim() || resolveDeliveryLoopHostLabel() || "This machine",
+      ),
       ports: {
         ...deliveryLoopWiring.ports,
         armAutoMerge: deliveryLoopWiring.ports.armAutoMerge

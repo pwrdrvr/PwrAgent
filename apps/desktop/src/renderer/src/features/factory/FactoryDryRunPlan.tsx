@@ -11,6 +11,7 @@ import {
   BanIcon,
   CloseIcon,
   GitHubIcon,
+  HandoffIcon,
   LightningIcon,
   PauseIcon,
   PlanIcon,
@@ -41,7 +42,7 @@ function SourceGlyph({ source }: { source: FactoryDryRunPlanRow["source"] }) {
 }
 
 export function FactoryPlanChip(props: {
-  row: Pick<FactoryDryRunPlanRow, "decision" | "order">;
+  row: Pick<FactoryDryRunPlanRow, "decision" | "order" | "dispatchHold">;
   className?: string;
 }) {
   const { row, className } = props;
@@ -50,12 +51,16 @@ export function FactoryPlanChip(props: {
     : row.decision === "blocked"
       ? "warning"
       : "quiet";
-  const label = row.decision === "dispatch"
+  const label = row.dispatchHold && row.dispatchHold.kind !== "adopted_thread"
+    ? "Skipped"
+    : row.decision === "dispatch"
     ? `Dispatch ${ordinal(row.order ?? 1)}`
     : row.decision === "blocked"
       ? "Blocked"
       : "Held";
-  const icon = row.decision === "dispatch"
+  const icon = row.dispatchHold && row.dispatchHold.kind !== "adopted_thread"
+    ? <HandoffIcon size={11} />
+    : row.decision === "dispatch"
     ? <PlayIcon size={11} />
     : row.decision === "blocked"
       ? (
@@ -127,6 +132,9 @@ export interface FactoryDryRunPlanProps {
   onGoLive?: () => void;
   onPauseLoop?: () => void;
   onInspectFailedRead?: (sourceId: string) => void;
+  onOpenThread?: (threadRef: string) => void;
+  onAdoptIssue?: (issueId: string) => void;
+  canAdoptIssue?: (issueId: string) => boolean;
 }
 
 export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
@@ -142,11 +150,15 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
     onGoLive,
     onPauseLoop,
     onInspectFailedRead,
+    onOpenThread,
+    onAdoptIssue,
+    canAdoptIssue,
   } = props;
   const headingId = useId();
   const effectiveNow = now ?? plan.computedAt;
   const dispatchRows = plan.rows.filter((r) => r.decision === "dispatch");
-  const heldRows = plan.rows.filter((r) => r.decision === "hold");
+  const heldRows = plan.rows.filter((r) => r.decision === "hold" && !r.dispatchHold);
+  const externalCount = plan.rows.filter((r) => r.dispatchHold && r.dispatchHold.kind !== "adopted_thread").length;
   const blockedRows = plan.rows.filter((r) => r.decision === "blocked");
   const computedAgo = effectiveNow - plan.computedAt < 60_000
     ? "just now"
@@ -193,6 +205,9 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
         <span className="factory-plan__stat" data-tone="warning">
           <b>{blockedRows.length}</b> blocked
         </span>
+        {externalCount > 0 ? (
+          <span className="factory-plan__stat"><b>{externalCount}</b> managed outside Factory</span>
+        ) : null}
         <span className="factory-plan__wip">
           WIP {plan.wip.afterDispatch}/{plan.wip.cap} after dispatch
         </span>
@@ -222,7 +237,9 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
               </tr>
             </thead>
             <tbody>
-              {plan.rows.map((row) => (
+              {plan.rows.map((row) => {
+                const threadRef = row.dispatchHold?.kind === "external_thread" ? row.dispatchHold.threadRef : undefined;
+                return (
                 <tr key={row.key} data-decision={row.decision}>
                   <th scope="row" className="factory-plan__item">
                     <span className="factory-plan__ref">
@@ -238,6 +255,20 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
                   {narrow ? null : <td className="factory-plan__muted">{row.stopsAt ?? "—"}</td>}
                   <td className="factory-plan__why">
                     <span>{row.why}</span>
+                    {threadRef ? (
+                      <div className="factory-outside__plan-actions">
+                        {onOpenThread ? (
+                          <button type="button" className="factory-link-btn" onClick={() => onOpenThread(threadRef)}>
+                            Open thread
+                          </button>
+                        ) : null}
+                        {onAdoptIssue && canAdoptIssue?.(row.key) ? (
+                          <button type="button" className="factory-link-btn" onClick={() => onAdoptIssue(row.key)}>
+                            Adopt…
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {row.attempt ? (
                       <span className="factory-plan__attempt">
                         <RefreshIcon size={11} />
@@ -246,7 +277,8 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
                     ) : null}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
