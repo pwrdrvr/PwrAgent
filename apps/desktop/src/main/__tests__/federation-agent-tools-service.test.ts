@@ -41,6 +41,7 @@ import { createFederationAgentToolsHandler } from "../federation/federation-agen
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
+import { mountCreatedThreadOnTurnViewers, TurnInputViewers } from "../federation/turn-input-viewers";
 import { LaunchpadCreationOperations } from "../app-server/launchpad-creation-operations";
 
 const localHostInfo: FederationHostInfo = {
@@ -1788,14 +1789,18 @@ describe("federation agent tools service", () => {
     }));
   });
 
-  it("mounts a locally created sibling once on its remote group-root owner", async () => {
+  it.each([false, true])("mounts a sibling on the remote grouping root with viewer fallback (first RPC fails=%s)", async (firstMountFails) => {
     const materializeDirectoryLaunchpad = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "local-sibling",
       executionMode: "default" as const,
       workMode: "local" as const,
     }));
-    const mountRemoteChild = vi.fn(async () => ({ mounted: true as const }));
+    const mountRemoteChild = vi.fn<FederationBackendOperations["mountRemoteChild"]>(async () => ({ mounted: true }));
+    if (firstMountFails) mountRemoteChild.mockRejectedValueOnce(new Error("Connection reset"));
+    const viewers = new TurnInputViewers();
+    viewers.accepted("pwr_root", context, { kind: "turn", turnId: context.turnId });
+    const viewerMounts: Promise<string[]>[] = [];
     const localSnapshot = buildSnapshot({
       directories: [{
         key: "dir:/repo",
@@ -1835,6 +1840,22 @@ describe("federation agent tools service", () => {
           materializeDirectoryLaunchpad,
         })) as never,
         remoteBackend: (() => ({ mountRemoteChild })) as never,
+        mountCreatedThreadOnTurnViewers: (params) => {
+          const pending = mountCreatedThreadOnTurnViewers({
+            ...params,
+            created: {
+              ...params.created,
+              instanceId: "pwr_local",
+              instanceLabel: "Local Mac",
+              parent: { backend: "codex", threadId: "group-root", instanceId: "pwr_root" },
+            },
+            localInstanceId: "pwr_local",
+            viewers,
+            mount: (_viewer, request) => mountRemoteChild(request),
+          });
+          viewerMounts.push(pending);
+          return pending;
+        },
       }),
     });
 
@@ -1849,6 +1870,7 @@ describe("federation agent tools service", () => {
       },
     } as const;
     const [response, replay] = await Promise.all([handler(request), handler(request)]);
+    await Promise.all(viewerMounts);
 
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1860,7 +1882,8 @@ describe("federation agent tools service", () => {
         messageOrigin: expect.objectContaining({ kind: "agent" }),
       }),
     );
-    expect(mountRemoteChild).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    expect(mountRemoteChild).toHaveBeenCalledTimes(firstMountFails ? 2 : 1);
+    expect(mountRemoteChild).toHaveBeenLastCalledWith(expect.objectContaining({
       ref: {
         backend: "codex",
         target: { scope: "remote", instanceId: "pwr_local" },

@@ -471,13 +471,19 @@ type RemoteThreadPinRow = {
   mount_token: string;
 };
 
-function savedRemoteThreadPin(row: RemoteThreadPinRow, includeMountToken = false): RemoteThreadPin {
-  let parsed: Pick<RemoteThreadPin, "instanceLabel" | "summary" | "pinnedVia" | "localPinnedRank"> | undefined;
+type RemoteThreadPinPayload = Pick<RemoteThreadPin, "instanceLabel" | "summary" | "pinnedVia" | "localPinnedRank">;
+
+function parseRemoteThreadPinPayload(payload: string): RemoteThreadPinPayload | undefined {
   try {
-    parsed = JSON.parse(row.payload) as typeof parsed;
+    return (JSON.parse(payload) as RemoteThreadPinPayload | null) ?? undefined;
   } catch {
     // The row still identifies the mount and can be hydrated by the next read.
+    return undefined;
   }
+}
+
+function savedRemoteThreadPin(row: RemoteThreadPinRow, includeMountToken = false): RemoteThreadPin {
+  const parsed = parseRemoteThreadPinPayload(row.payload);
   return {
     ref: buildFederatedThreadRef({ backend: row.backend, instanceId: row.instance_id, threadId: row.thread_id }),
     addedAt: row.added_at,
@@ -6998,7 +7004,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return this.writeRemoteThreadPin(params);
   }
 
-  /** Automatic mount delivery must leave an existing live pin intact. */
+  /** Automatic mounts hydrate link-only pins and preserve completed mounts. */
   async addRemoteChildMountOnce(params: Omit<WriteRemoteThreadPin, "pinnedVia">): Promise<boolean> {
     return this.writeRemoteThreadPin({ ...params, pinnedVia: "child" }, true) !== undefined;
   }
@@ -7009,11 +7015,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const instanceId = remotePinInstanceId(params.ref);
     const addedAt = params.addedAt ?? Date.now();
     const summary = params.summary ? stripFederationStamp(params.summary) : undefined;
-    const payload = JSON.stringify({
-      instanceLabel: params.instanceLabel,
-      summary,
-      pinnedVia: params.pinnedVia,
-    });
     const updatedParents: Array<{ backend: ThreadOverlayState["backend"]; parentThreadId: string }> = [];
     const writtenStorageKeys: string[] = [];
     const previousThreadChanges = this.navigationOverlayCache && !this.stateDb.raw.inTransaction
@@ -7031,9 +7032,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             | { payload: string; revoked_at: number | null }
             | undefined)
         : undefined;
-      // A previous mount can have committed before its response was lost.
-      // Keep the viewer's placement, title and pin preferences in that case.
-      if (onlyIfMissing && existingRow?.revoked_at === null) return undefined;
+      const livePin = existingRow?.revoked_at === null ? existingRow : undefined;
+      const existingPayload = livePin ? parseRemoteThreadPinPayload(livePin.payload) : undefined;
+      const completingPin = onlyIfMissing && !!livePin;
+      // A link may mount a placeholder before the automatic mount arrives.
+      // Once hydrated, further deliveries leave the viewer's state intact.
+      if (completingPin && (!summary || (existingPayload?.summary && typeof existingPayload.summary === "object"))) {
+        return undefined;
+      }
+      const pinnedVia = completingPin ? existingPayload?.pinnedVia : params.pinnedVia;
+      const localPinnedRank = completingPin ? existingPayload?.localPinnedRank : undefined;
+      const payload = JSON.stringify({ instanceLabel: params.instanceLabel, summary, pinnedVia, localPinnedRank });
       this.stateDb.raw
         .prepare(
           `INSERT INTO remote_thread_pins(
@@ -7053,13 +7062,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
              revoked_at = NULL`,
         )
         .run(instanceId, params.ref.backend, params.ref.threadId, addedAt, payload);
-      this.upsertRemoteThreadTarget({
-        instanceId,
-        instanceLabel: params.instanceLabel,
-        backend: params.ref.backend,
-        threadId: params.ref.threadId,
-        observedAt: addedAt,
-      });
+      if (!completingPin) {
+        this.upsertRemoteThreadTarget({
+          instanceId,
+          instanceLabel: params.instanceLabel,
+          backend: params.ref.backend,
+          threadId: params.ref.threadId,
+          observedAt: addedAt,
+        });
+      }
       if (localInstanceId && instanceId !== localInstanceId) {
         const resolveLocalParent = (
           candidate: Pick<
@@ -7079,15 +7090,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           const backend = candidate.parentThreadBackend ?? candidate.source;
           return { backend, parentThreadId, key: buildThreadIdentityKey(backend, parentThreadId) };
         };
-        let previousSummary: NavigationThreadSummary | undefined;
-        if (existingRow && existingRow.revoked_at === null) {
-          try {
-            previousSummary = (JSON.parse(existingRow.payload) as { summary?: NavigationThreadSummary }).summary;
-          } catch {
-            // Malformed legacy payload cannot supply a previous parent.
-          }
-        }
-        const previousParent = resolveLocalParent(previousSummary);
+        const previousParent = resolveLocalParent(existingPayload?.summary);
         const nextParent = resolveLocalParent(summary);
         if (previousParent && previousParent.key !== nextParent?.key) {
           const previous = this.getThread(previousParent.key);
@@ -7137,7 +7140,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         addedAt: row?.added_at ?? addedAt,
         instanceLabel: params.instanceLabel,
         ...(summary ? { summary } : {}),
-        ...(params.pinnedVia ? { pinnedVia: params.pinnedVia } : {}),
+        ...(pinnedVia ? { pinnedVia } : {}),
+        ...(localPinnedRank ? { localPinnedRank } : {}),
       };
     });
     const pin = onlyIfMissing ? write.immediate() : write();

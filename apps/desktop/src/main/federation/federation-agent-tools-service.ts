@@ -119,7 +119,11 @@ type GroupingParent = {
   instanceId: FederationInstanceId;
 };
 
-type LaunchPublication = { state: CreatedThreadPublication; parent: GroupingParent | undefined };
+type LaunchPublication = {
+  state: CreatedThreadPublication;
+  parent: GroupingParent | undefined;
+  recordedTranscript?: boolean;
+};
 
 type FederationAgentThreadStore = RemoteThreadTargetStore & {
   recordRemoteLaunchTargetOnce?: (params: Parameters<RemoteThreadTargetStore["rememberRemoteThreadTarget"]>[0]) => Promise<void>;
@@ -861,8 +865,7 @@ async function createInstanceThread(
       title: directory.label,
       ...(parent ? { parent } : {}),
     },
-    // The grouping-root path owns this viewer's attempt, even when offline.
-    ...(groupingRoot && localInstanceId ? { alreadyMountedOn: groupingRoot.instanceId } : {}),
+    ...(rootMounted && groupingRoot ? { alreadyMountedOn: groupingRoot.instanceId } : {}),
   });
   if (!instance.isLocal) {
     const remoteTarget = {
@@ -902,7 +905,7 @@ async function createInstanceThread(
         (titlePrefix ? shortenDerivedThreadTitle(titlePrefix) : undefined)
         || directory.label;
       try {
-        const recorded = await targetStore.recordLaunchedThreadOnce!({
+        published.recordedTranscript = await targetStore.recordLaunchedThreadOnce!({
           backend: sourceThread.backend,
           threadId: sourceThread.threadId,
           launch: {
@@ -931,11 +934,6 @@ async function createInstanceThread(
               : {}),
           },
         });
-        if (recorded) await onLaunchedThreadRecorded?.({
-          backend: sourceThread.backend,
-          threadId: sourceThread.threadId,
-          launchId,
-        });
         return true;
       } catch (error) {
         log.warn("failed to record create_instance_thread launched thread", {
@@ -947,6 +945,22 @@ async function createInstanceThread(
         return false;
       }
     });
+    if (published.recordedTranscript && onLaunchedThreadRecorded) {
+      await publication.publishOnce("transcript-notification", async () => {
+        try {
+          await onLaunchedThreadRecorded({ backend: sourceThread.backend, threadId: sourceThread.threadId, launchId });
+          return true;
+        } catch (error) {
+          log.warn("failed to publish create_instance_thread launched thread", {
+            backend: sourceThread.backend,
+            error: error instanceof Error ? error.message : String(error),
+            launchId,
+            threadId: sourceThread.threadId,
+          });
+          return false;
+        }
+      });
+    }
   }
   const result: CreateInstanceThreadResult = {
     instanceId: instance.instanceId,

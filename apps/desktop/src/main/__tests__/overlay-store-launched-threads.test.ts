@@ -136,7 +136,7 @@ describe("SqliteOverlayStore - launchedThreadLog", () => {
 });
 
 describe("create_instance_thread launchedThreadLog recording", () => {
-  it("retains the receiving viewer's pin and publishes no update for a lost mount acknowledgement", async () => {
+  it.each([false, true])("completes a child mount once and preserves viewer preferences (placeholder=%s)", async (placeholder) => {
     const request = {
       ref: { backend: "codex" as const, threadId: "new-child", target: { scope: "remote" as const, instanceId: "child-owner" } },
       instanceLabel: "Child owner", localInstanceId: "viewer",
@@ -145,12 +145,29 @@ describe("create_instance_thread launchedThreadLog recording", () => {
       onLocalParentSubthreadOrderUpdated: vi.fn(),
     };
     const mount = () => store.addRemoteChildMountOnce(request);
+    if (placeholder) {
+      await store.addRemoteThreadPin({ ref: request.ref, instanceLabel: request.instanceLabel });
+      await store.setRemoteThreadLocalPin({ ref: request.ref, pinned: true });
+    }
+    const priorPin = await store.readRemoteThreadPin(request.ref);
     const first = await measureSqliteWrites(mount);
-    await store.setRemoteThreadLocalPin({ ref: request.ref, pinned: true });
+    if (!placeholder) await store.setRemoteThreadLocalPin({ ref: request.ref, pinned: true });
     const initialPin = await store.readRemoteThreadPin(request.ref);
     const redelivery = await measureSqliteWrites(mount);
     expect(first.result).toBe(true);
     expect(first.writes.commits).toBe(1);
+    expect(initialPin?.summary).toEqual(request.summary);
+    if (placeholder) {
+      expectSqliteWriteBudget({ scenario: "federation-child-mount-complete-placeholder", writes: first.writes,
+        note: "Hydrate the existing link-only pin and add it to the parent's order in one commit." });
+      expect(priorPin?.localPinnedRank).toBeDefined();
+      expect(initialPin?.localPinnedRank).toBe(priorPin?.localPinnedRank);
+      expect(initialPin?.pinnedVia).toBe(priorPin?.pinnedVia);
+      expect(initialPin?.mountToken).toBe(priorPin?.mountToken);
+      expect(initialPin?.addedAt).toBe(priorPin?.addedAt);
+    }
+    expect(await store.getThreadOverlayState({ backend: "codex", threadId: "local-parent" }))
+      .toMatchObject({ subthreadOrder: ["new-child"] });
     expect(redelivery.result).toBe(false);
     expect(await store.readRemoteThreadPin(request.ref)).toEqual(initialPin);
     expect(request.onLocalParentSubthreadOrderUpdated).toHaveBeenCalledOnce();
@@ -305,6 +322,23 @@ describe("create_instance_thread launchedThreadLog recording", () => {
     expect(scenario.materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
     expect(scenario.mountCreatedThreadOnTurnViewers).toHaveBeenCalledOnce();
     expect(scenario.onLaunchedThreadRecorded).toHaveBeenCalledOnce();
+  });
+
+  it("retries a rejected transcript notification once across concurrent receipts with zero SQLite writes", async () => {
+    const scenario = buildFederationCase({ useRealStore: true });
+    scenario.onLaunchedThreadRecorded.mockRejectedValueOnce(new Error("Publication failed"));
+    const first = await scenario.invoke();
+    expect(first).toMatchObject({ ok: true });
+    const source = { backend: "codex" as const, threadId: "parent-thread-1" };
+    const original = await store.getThreadOverlayState(source);
+    const replay = await measureSqliteWrites(() => Promise.all([scenario.invoke(), scenario.invoke()]));
+    expect(replay.result).toEqual([first, first]);
+    expect(scenario.onLaunchedThreadRecorded).toHaveBeenCalledTimes(2);
+    expect(scenario.recordLaunchedThreadOnce).toHaveBeenCalledOnce();
+    expect(await store.getThreadOverlayState(source)).toEqual(original);
+    expect(replay.writes.commits).toBe(0);
+    expect(await scenario.invoke()).toEqual(first);
+    expect(scenario.onLaunchedThreadRecorded).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the exact remote link target without a second SQLite commit on cold replay", async () => {

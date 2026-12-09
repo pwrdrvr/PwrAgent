@@ -149,7 +149,7 @@ export class CreatedThreadPublication {
     return this.publishOnce(`mount:${viewer}`, mount);
   }
 
-  publishOnce(key: "target" | "transcript" | `mount:${string}`, publish: () => Promise<boolean>): Promise<boolean> {
+  publishOnce(key: "target" | "transcript" | "transcript-notification" | `mount:${string}`, publish: () => Promise<boolean>): Promise<boolean> {
     const existing = this.completedOrPending.get(key);
     if (existing) return existing;
     const attempt = Promise.resolve().then(publish).then((done) => {
