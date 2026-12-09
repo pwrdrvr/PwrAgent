@@ -828,6 +828,54 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(snapshot.lastTick?.wipOccupancy?.active.total).toBe(1);
   });
 
+  it.each([16, 32, 64])("reads replies only for current intake with %s retained Linear issues", async (retainedCount) => {
+    const projectKey = "directory:/example/aster";
+    const current: FactoryDeliveryLoopIssueInput = {
+      id: "current", key: "AST-100", title: "Current issue", source: "linear",
+      state: "input_required", owningThreadId: "current-thread", blockedBy: [], labels: [], updatedAt: 1000,
+      attempts: createEmptyDeliveryLoopAttempts(), preflightStatus: "none",
+    };
+    const retained = Array.from({ length: retainedCount }, (_, i): FactoryDeliveryLoopIssueInput => ({
+      ...current, id: `retained-${i}`, key: `AST-${200 + i}`, owningThreadId: `old-thread-${i}`,
+    }));
+    const checkOperatorReply = vi.fn(async () => undefined);
+    const readTaskStatus = vi.fn(async (taskId: string) => ({ taskId, status: "running" as const }));
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      linearClient: {
+        hasLinearConnection: async () => true,
+        fetchTeamIssues: async () => [current],
+        transitionIssueState: async () => undefined,
+        postIssueComment: async () => undefined,
+      },
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      dispatchThread: async () => ({ threadId: "unused" }),
+      checkOperatorReply, readTaskStatus,
+    });
+    const snapshot = await wiring.syncProjectIssues({
+      projectKey,
+      config: defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "AST", linearProjectId: "P-AST-1" }),
+      persistedIssues: [
+        current, ...retained,
+        {
+          ...current, id: "running", key: "AST-199", state: "in_progress", owningThreadId: "running-thread",
+          liveTask: {
+            taskId: "running-thread", runId: "running-1", role: "builder", category: "implement",
+            startedAt: 1000, lastUpdatedAt: 1000, status: "running",
+          },
+        },
+      ],
+      signal: new AbortController().signal,
+    });
+    expect(snapshot.issues).toHaveLength(retainedCount + 2);
+    expect(readTaskStatus).toHaveBeenCalledExactlyOnceWith("running-thread", {});
+    expect(checkOperatorReply).toHaveBeenCalledTimes(1);
+    expect(checkOperatorReply).toHaveBeenCalledWith({ threadId: "current-thread", sinceMs: 0 });
+  });
+
   it("keeps local intake available when the policy names a team and the profile has no Linear connection", async () => {
     const fetchTeamIssues = vi.fn<FactoryDeliveryLoopLinearClient["fetchTeamIssues"]>();
     const wiring = createFactoryDeliveryLoopOwnerWiring({

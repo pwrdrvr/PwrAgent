@@ -1038,8 +1038,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         if (persisted.state !== "input_required" || !persisted.owningThreadId) continue;
         const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
         const isPersistedGithub = persisted.source === "github" && !githubFullSync;
-        const isPersistedLinear = (persisted.source === undefined || persisted.source === "linear") && !fullLinearSync;
-        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub && !isPersistedLinear) continue;
+        // Retired Linear rows still preserve history and running-task accounting.
+        // A reply can only resume a Linear issue verified by the current intake read.
+        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub) continue;
         if (input.signal.aborted) {
           const abortError = new Error("Factory delivery loop sync aborted.");
           abortError.name = "AbortError";
