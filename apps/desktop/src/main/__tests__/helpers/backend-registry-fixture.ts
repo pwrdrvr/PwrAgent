@@ -385,8 +385,8 @@ afterAll(() => {
   rmSync(nonRepositoryCwd, { force: true, recursive: true });
 });
 
-export async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
+export async function git(cwd: string, args: string[], executable = "git"): Promise<string> {
+  const { stdout } = await execFileAsync(executable, ["-C", cwd, ...args], {
     encoding: "utf8",
     env: gitTestEnv,
     maxBuffer: 1024 * 1024 * 10,
