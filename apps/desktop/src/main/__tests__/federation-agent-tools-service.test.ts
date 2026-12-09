@@ -1613,7 +1613,7 @@ describe("federation agent tools service", () => {
       workMode: "local" as const,
       turnId: "remote-turn",
     }));
-    const addRemoteThreadPin = vi.fn(async () => undefined);
+    const addRemoteChildMountOnce = vi.fn(async () => true);
     const mountRemoteChild = vi.fn(async () => ({ mounted: true as const }));
     const onRemoteChildMounted = vi.fn(async () => undefined);
     const rememberRemoteThreadTarget = vi.fn(async (target) => ({
@@ -1625,7 +1625,7 @@ describe("federation agent tools service", () => {
       collectHostInfo: async () => localHostInfo,
       onRemoteChildMounted,
       targetStore: {
-        addRemoteThreadPin,
+        addRemoteChildMountOnce,
         rememberRemoteThreadTarget,
         listRemoteThreadTargets: vi.fn(async () => []),
       },
@@ -1719,7 +1719,7 @@ describe("federation agent tools service", () => {
         parentThreadInstanceId: "pwr_root",
       }),
     }));
-    expect(addRemoteThreadPin).not.toHaveBeenCalled();
+    expect(addRemoteChildMountOnce).not.toHaveBeenCalled();
     expect(onRemoteChildMounted).not.toHaveBeenCalled();
     expect(rememberRemoteThreadTarget).toHaveBeenCalledWith({
       instanceId: "pwr_studio",
@@ -1775,7 +1775,7 @@ describe("federation agent tools service", () => {
     });
 
     expect(response).toMatchObject({ ok: true, data: { isLocal: true, threadId: "created-child" } });
-    expect(mountCreatedThreadOnTurnViewers).toHaveBeenCalledWith({
+    expect(mountCreatedThreadOnTurnViewers).toHaveBeenCalledWith(expect.objectContaining({
       turn: context,
       created: {
         backend: "codex",
@@ -1785,10 +1785,10 @@ describe("federation agent tools service", () => {
         title: "PwrAgent",
         parent: { backend: "codex", threadId: "thread-1", instanceId: "pwr_local" },
       },
-    });
+    }));
   });
 
-  it("mounts a locally created sibling on its remote group-root owner", async () => {
+  it("mounts a locally created sibling once on its remote group-root owner", async () => {
     const materializeDirectoryLaunchpad = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "local-sibling",
@@ -1838,7 +1838,7 @@ describe("federation agent tools service", () => {
       }),
     });
 
-    const response = await handler({
+    const request = {
       operation: "create_instance_thread",
       context,
       args: {
@@ -1847,7 +1847,8 @@ describe("federation agent tools service", () => {
         groupingMode: "subthread",
         workMode: "local",
       },
-    });
+    } as const;
+    const [response, replay] = await Promise.all([handler(request), handler(request)]);
 
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1859,7 +1860,7 @@ describe("federation agent tools service", () => {
         messageOrigin: expect.objectContaining({ kind: "agent" }),
       }),
     );
-    expect(mountRemoteChild).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mountRemoteChild).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       ref: {
         backend: "codex",
         target: { scope: "remote", instanceId: "pwr_local" },
@@ -1878,6 +1879,7 @@ describe("federation agent tools service", () => {
         groupedUnderThreadId: "group-root",
       },
     });
+    expect(replay).toEqual(response);
   });
 
   it("merges local and peer results in search_federation_threads", async () => {

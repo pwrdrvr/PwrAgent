@@ -446,6 +446,21 @@ export type PrStatusWatchRegistrationResult = {
 };
 
 /** Committed retirement changes the registry publishes through the thread-state bus. */
+type WriteRemoteThreadPin = {
+  ref: FederatedThreadRef;
+  summary?: NavigationThreadSummary;
+  instanceLabel: string;
+  addedAt?: number;
+  pinnedVia?: RemoteThreadPin["pinnedVia"];
+  /** When supplied, prepend a new or reparented child to its live local parent's order. */
+  localInstanceId?: string;
+  /** Invoked after commit for each local parent whose `subthreadOrder` changed. */
+  onLocalParentSubthreadOrderUpdated?: (parent: {
+    backend: ThreadOverlayState["backend"];
+    parentThreadId: string;
+  }) => void;
+};
+
 type RemoteThreadPinRow = {
   instance_id: string;
   backend: FederatedThreadRef["backend"];
@@ -6979,26 +6994,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     })).immediate();
   }
 
-  async addRemoteThreadPin(params: {
-    ref: FederatedThreadRef;
-    summary?: NavigationThreadSummary;
-    instanceLabel: string;
-    addedAt?: number;
-    pinnedVia?: RemoteThreadPin["pinnedVia"];
-    /**
-     * This machine's federation instance ID. When supplied and the mounted
-     * thread names a live local parent on this machine, a newly mounted or
-     * reparented remote child is prepended into that local parent's
-     * `subthreadOrder` in the same transaction. Re-mounting an already-live
-     * pin under the same local parent leaves its existing rank untouched.
-     */
-    localInstanceId?: string;
-    /** Invoked after commit for each local parent whose `subthreadOrder` changed. */
-    onLocalParentSubthreadOrderUpdated?: (parent: {
-      backend: ThreadOverlayState["backend"];
-      parentThreadId: string;
-    }) => void;
-  }): Promise<RemoteThreadPin> {
+  async addRemoteThreadPin(params: WriteRemoteThreadPin): Promise<RemoteThreadPin> {
+    return this.writeRemoteThreadPin(params);
+  }
+
+  /** Automatic mount delivery must leave an existing live pin intact. */
+  async addRemoteChildMountOnce(params: Omit<WriteRemoteThreadPin, "pinnedVia">): Promise<boolean> {
+    return this.writeRemoteThreadPin({ ...params, pinnedVia: "child" }, true) !== undefined;
+  }
+
+  private writeRemoteThreadPin(params: WriteRemoteThreadPin): RemoteThreadPin;
+  private writeRemoteThreadPin(params: WriteRemoteThreadPin, onlyIfMissing: true): RemoteThreadPin | undefined;
+  private writeRemoteThreadPin(params: WriteRemoteThreadPin, onlyIfMissing = false): RemoteThreadPin | undefined {
     const instanceId = remotePinInstanceId(params.ref);
     const addedAt = params.addedAt ?? Date.now();
     const summary = params.summary ? stripFederationStamp(params.summary) : undefined;
@@ -7012,9 +7019,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const previousThreadChanges = this.navigationOverlayCache && !this.stateDb.raw.inTransaction
       ? sqliteThreadChangeVersion(this.stateDb.raw)
       : undefined;
-    const pin = this.stateDb.raw.transaction(() => {
+    const write = this.stateDb.raw.transaction(() => {
       const localInstanceId = params.localInstanceId?.trim() || undefined;
-      const existingRow = localInstanceId && instanceId !== localInstanceId
+      const existingRow = onlyIfMissing || (localInstanceId && instanceId !== localInstanceId)
         ? (this.stateDb.raw
             .prepare(
               `SELECT payload, revoked_at FROM remote_thread_pins
@@ -7024,6 +7031,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             | { payload: string; revoked_at: number | null }
             | undefined)
         : undefined;
+      // A previous mount can have committed before its response was lost.
+      // Keep the viewer's placement, title and pin preferences in that case.
+      if (onlyIfMissing && existingRow?.revoked_at === null) return undefined;
       this.stateDb.raw
         .prepare(
           `INSERT INTO remote_thread_pins(
@@ -7129,7 +7139,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ...(summary ? { summary } : {}),
         ...(params.pinnedVia ? { pinnedVia: params.pinnedVia } : {}),
       };
-    })();
+    });
+    const pin = onlyIfMissing ? write.immediate() : write();
     this.evictNavigationOverlayCacheKeys(writtenStorageKeys, previousThreadChanges);
     for (const parent of updatedParents) {
       params.onLocalParentSubthreadOrderUpdated?.(parent);
@@ -7193,6 +7204,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       )
       .get(instanceId, backend, threadId) as RemoteThreadTargetRow;
     return remoteThreadTargetFromRow(row);
+  }
+
+  /** A replayed launch receipt adds a route only if this exact owner is new. */
+  async recordRemoteLaunchTargetOnce(params: Parameters<SqliteOverlayStore["rememberRemoteThreadTarget"]>[0]): Promise<void> {
+    this.stateDb.raw.transaction(() => {
+      const exists = this.stateDb.raw.prepare(
+        `SELECT 1 FROM remote_thread_targets WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
+      ).get(params.instanceId.trim(), params.backend, params.threadId.trim());
+      if (!exists) this.upsertRemoteThreadTarget(params);
+    }).immediate();
   }
 
   async listRemoteThreadTargets(params: {
@@ -9545,6 +9566,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     threadId: string;
     launch: ThreadLaunchedThread;
   }): Promise<ThreadOverlayState> {
+    return this.writeLaunchedThread(params).state;
+  }
+
+  /** Atomically keep the original card if an accepted launch is redelivered. */
+  async recordLaunchedThreadOnce(params: Parameters<SqliteOverlayStore["appendLaunchedThread"]>[0]): Promise<boolean> {
+    return this.stateDb.raw.transaction(() => this.writeLaunchedThread(params, true).recorded).immediate();
+  }
+
+  private writeLaunchedThread(
+    params: Parameters<SqliteOverlayStore["appendLaunchedThread"]>[0],
+    onlyIfMissing = false,
+  ): { state: ThreadOverlayState; recorded: boolean } {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const current = this.getThread(threadKey) ?? {
       backend: params.backend,
@@ -9555,6 +9588,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const existing = Array.isArray(current.launchedThreadLog)
       ? current.launchedThreadLog
       : [];
+    if (onlyIfMissing && existing.some((entry) => entry.id === params.launch.id)) {
+      return { state: current, recorded: false };
+    }
     const withoutDup = existing.filter((entry) => entry.id !== params.launch.id);
     const nextLog = [
       ...withoutDup,
@@ -9569,12 +9605,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       nextLog.length > MAX_LAUNCHED_THREAD_LOG_ENTRIES
         ? nextLog.slice(nextLog.length - MAX_LAUNCHED_THREAD_LOG_ENTRIES)
         : nextLog;
+    if (onlyIfMissing && !trimmed.includes(params.launch)) return { state: current, recorded: false };
     const nextState: ThreadOverlayState = {
       ...current,
       launchedThreadLog: trimmed,
     };
     this.putThread(threadKey, nextState);
-    return nextState;
+    return { state: nextState, recorded: true };
   }
 
   async appendThreadRewind(params: {

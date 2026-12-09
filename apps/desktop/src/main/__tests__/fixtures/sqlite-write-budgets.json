@@ -1,4 +1,9 @@
 {
+  "federation-launch-remote-first": {"commits": 2, "note": "First remote launch writes its route and source transcript, about 2.89 MB/day at 100 starts/day.", "observedWalBytes": 28872, "rowsChanged": 2, "statements": 2},
+  "federation-launch-remote-cold-redelivery": {"commits": 0, "note": "Cold replay writes zero source commits, including the exact remote link target.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "federation-launch-record-redelivery": {"commits": 0, "note": "Concurrent redeliveries, including from a cold source handler, write zero source transcript commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "federation-launch-record-first": {"commits": 1, "note": "One source transcript commit for an accepted launch, about 1.65 MB/day at 100 starts/day.", "observedWalBytes": 16512, "rowsChanged": 1, "statements": 1},
+  "federation-child-mount-redelivery": {"commits": 0, "note": "A lost acknowledgement repeats the mount RPC, but the existing viewer pin costs zero writes.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "bulk-mutate-threads-25-batched": {"commits": 5, "note": "Five batched SQLite commits across 25 threads (settle, pin, unread, lock, unlock) plus two 25-thread idempotent repeats (0 commits); 125 row writes in 5 commits instead of 125.", "observedWalBytes": 119480, "rowsChanged": 125, "statements": 125},
   "factory-pool-read-idle": {"commits": 0, "note": "Ten indexed pool inspections and slot reads.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-pool-claim-recycle": {"commits": 7, "note": "Reserve, register, bind, reset, release and claim a warm slot.", "observedWalBytes": 115392, "rowsChanged": 6, "statements": 7},

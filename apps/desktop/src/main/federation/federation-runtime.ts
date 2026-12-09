@@ -545,6 +545,7 @@ import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
   TurnInputViewers,
   mountCreatedThreadOnTurnViewers,
+  type CreatedThreadPublication,
   startTurnInputOutcome,
   steerInputOutcome,
   type CreatedThread,
@@ -7113,6 +7114,7 @@ export class DesktopFederationRuntime {
       & Partial<Pick<CreatedThread, "instanceId" | "instanceLabel">>
       & { parent?: Omit<NonNullable<CreatedThread["parent"]>, "instanceId"> & { instanceId?: FederationInstanceId } };
     alreadyMountedOn?: FederationInstanceId;
+    publication?: CreatedThreadPublication;
   }): Promise<FederationInstanceId[]> {
     let localInstanceId: FederationInstanceId;
     let localLabel: string;
@@ -7135,6 +7137,7 @@ export class DesktopFederationRuntime {
       },
       localInstanceId,
       ...(params.alreadyMountedOn ? { alreadyMountedOn: params.alreadyMountedOn } : {}),
+      publication: params.publication,
       mount: (viewer, request) => this.remoteBackend({ scope: "remote", instanceId: viewer }).mountRemoteChild(request),
       onError: (viewer, error) => log.warn("failed to mount a created thread on the viewer that asked for it", {
         error: error instanceof Error ? error.message : String(error),
@@ -9426,14 +9429,14 @@ function localBackendOperations(
         // Without a federation identity no remote child can match a local parent.
       }
       const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
-      await getDesktopOverlayStore().addRemoteThreadPin({
+      const mounted = await getDesktopOverlayStore().addRemoteChildMountOnce({
         ref: request.ref,
         summary: request.summary,
         instanceLabel: request.instanceLabel,
-        pinnedVia: "child",
         localInstanceId,
         onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
       });
+      if (!mounted) return { mounted: true };
       for (const parent of updatedParentOrders) {
         await getDesktopBackendRegistry().publishLocalEvent({
           backend: parent.backend,
