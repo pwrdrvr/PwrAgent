@@ -1,5 +1,7 @@
 import { threadSeenWatermark } from "@pwragent/shared/inbox";
 import { type FederationCapability } from "@pwragent/shared/contracts/federation";
+import type { WorktreeLockedKept } from "@pwragent/shared/contracts/normalized-app-server";
+import { threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
 import {
   PwrAgentFederatedThreadInspectionError,
   type PwrAgentFederatedThreadMutationHandler,
@@ -160,11 +162,22 @@ export function createFederatedThreadMutationHandler(
         throw new PwrAgentFederatedThreadInspectionError(response.error.code, response.error.message);
       }
     }
+    let cleanupPending = false;
+    let keptWorktrees: WorktreeLockedKept[] = [];
     if (request.archive === true && !request.dryRun) {
-      await match.backend.archiveThread({
+      const archived = await match.backend.archiveThread({
         backend: request.backend,
         threadId: request.threadId,
+        ...(request.backgroundCleanup ? { backgroundCleanup: true } : {}),
       });
+      if (archived?.refusal) {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "forbidden",
+          `${threadLabel} was not archived: ${threadArchiveRefusalText(archived.refusal)}.`,
+        );
+      }
+      cleanupPending = archived?.cleanupPending === true;
+      keptWorktrees = (archived?.cleanup ?? []).flatMap((item) => item.kept ? [item.kept] : []);
     }
     if (request.archive === false && !request.dryRun) {
       try {
@@ -281,6 +294,8 @@ export function createFederatedThreadMutationHandler(
     return {
       instanceId: match.peer.target.instanceId,
       instanceLabel: match.peer.label,
+      ...(cleanupPending ? { cleanupPending: true } : {}),
+      ...(keptWorktrees.length ? { keptWorktrees } : {}),
     };
   };
 }

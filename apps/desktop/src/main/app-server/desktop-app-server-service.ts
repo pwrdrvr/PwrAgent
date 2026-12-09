@@ -601,10 +601,10 @@ import {
   type SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
 import { archiveLocalThreadUnlessBusy } from "./thread-archive-refusal";
-import { afterLocalThreadParentChanged, setLocalThreadSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
+import { afterLocalThreadParentChanged, setLocalThreadSettled, setLocalThreadsSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
 import { setLocalThreadSnooze } from "./thread-snooze-service";
 import { undoLocalThreadPlacement } from "./thread-placement-undo";
-import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
+import { markLocalThreadSeen, markLocalThreadsSeen } from "../app-server/mark-local-thread-seen";
 import { createThreadReviewStorage, createThreadTodoStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
   SandboxerPrCleanupService,
@@ -12452,6 +12452,97 @@ class DesktopAppServerService {
       threadId: request.threadId,
       pinnedRank: overlay.pinnedRank,
     };
+  }
+
+  async markThreadsSeen(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenAt?: number; seenUpdatedAt?: number }[];
+  }): Promise<Array<MarkThreadSeenResponse & { changed: boolean }>> {
+    const responses = await markLocalThreadsSeen(request.threads);
+    logDebug("markThreadsSeen", {
+      count: request.threads.length,
+      changedCount: responses.filter((response) => response.changed).length,
+    });
+    return responses;
+  }
+
+  async setThreadsPin(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+    pinned: boolean;
+  }): Promise<Array<{ backend: AppServerBackendKind; threadId: string; pinnedRank?: string; changed: boolean }>> {
+    if (!request.threads.length) return [];
+    const overlayStore = this.getOverlayStore();
+    const runBatch = async () => {
+      if (overlayStore.setThreadsPin) {
+        return overlayStore.setThreadsPin({ threads: request.threads, pinned: request.pinned });
+      }
+      const fallback: Array<{ state: { backend: AppServerBackendKind; threadId: string; pinnedRank?: string }; changed: boolean }> = [];
+      for (const thread of request.threads) {
+        const state = await overlayStore.setThreadPin({ ...thread, pinned: request.pinned });
+        fallback.push({ state, changed: true });
+      }
+      return fallback;
+    };
+    const registry = getExistingDesktopBackendRegistry();
+    let results: Array<{ state: { backend: AppServerBackendKind; threadId: string; pinnedRank?: string }; changed: boolean }>;
+    if (registry) {
+      const ordered = [...new Map(
+        request.threads.map((thread) => [buildThreadIdentityKey(thread.backend, thread.threadId), thread]),
+      ).entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([, thread]) => thread);
+      const runWithMutations = async (index: number): Promise<typeof results> => index >= ordered.length
+        ? await runBatch()
+        : await registry.withThreadLifecycleMutation(ordered[index]!, async () => await runWithMutations(index + 1));
+      results = await runWithMutations(0);
+    } else {
+      results = await runBatch();
+    }
+    const eventRegistry = getDesktopBackendRegistry();
+    for (const entry of results) {
+      if (!entry.changed) continue;
+      await eventRegistry.publishLocalEvent({
+        backend: entry.state.backend,
+        notification: entry.state.pinnedRank
+          ? {
+              method: "thread/pin/added",
+              params: {
+                threadId: entry.state.threadId,
+                pinnedRank: entry.state.pinnedRank,
+              },
+            }
+          : {
+              method: "thread/pin/removed",
+              params: {
+                threadId: entry.state.threadId,
+              },
+            },
+      });
+    }
+    logDebug("setThreadsPin", {
+      count: request.threads.length,
+      pinned: request.pinned,
+      changedCount: results.filter((entry) => entry.changed).length,
+    });
+    return results.map((entry) => ({
+      backend: entry.state.backend,
+      threadId: entry.state.threadId,
+      ...(entry.state.pinnedRank ? { pinnedRank: entry.state.pinnedRank } : {}),
+      changed: entry.changed,
+    }));
+  }
+
+  async setThreadsSettled(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }[];
+    settled: boolean;
+  }) {
+    const responses = await setLocalThreadsSettled(request);
+    logDebug("setThreadsSettled", {
+      count: request.threads.length,
+      settled: request.settled,
+      changedCount: responses.filter((entry) => entry.changed).length,
+      refusedCount: responses.filter((entry) => entry.refusal).length,
+    });
+    return responses;
   }
 
   /**

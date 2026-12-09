@@ -3,6 +3,7 @@ import type {
   AppServerReadThreadResponse,
   AppServerThreadSummary,
   ThreadExecutionMode,
+  WorktreeLockedKept,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationInstanceId } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -16,6 +17,7 @@ import type {
 } from "@pwragent/shared/contracts/thread-tools";
 import { AGENT_MEMORY_NOTE_ID_PATTERN } from "@pwragent/shared/contracts/agent-memory";
 import {
+  MAX_BULK_THREAD_MUTATION_TARGETS,
   PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES,
   PWRAGENT_THREAD_TOOL_NAMESPACE,
 } from "@pwragent/shared/contracts/thread-tools";
@@ -89,11 +91,14 @@ export type PwrAgentFederatedThreadMutationRequestV2 = PwrAgentFederatedThreadMu
   parentThreadId?: string;
   parentBackend?: AppServerBackendKind;
   detachFromParent?: boolean;
+  backgroundCleanup?: boolean;
 };
 
 export type PwrAgentFederatedThreadMutationResult = {
   instanceId: FederationInstanceId;
   instanceLabel: string;
+  cleanupPending?: boolean;
+  keptWorktrees?: WorktreeLockedKept[];
 };
 
 export type PwrAgentFederatedThreadMutationHandler = (
@@ -129,6 +134,7 @@ const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOpera
   "schedule_follow_up",
   "notify_operator",
   "agent_memory",
+  "mutate_threads",
   "scan_thread_maintenance",
   "apply_thread_maintenance",
   "open_thread_maintenance",
@@ -142,6 +148,7 @@ const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOpera
  */
 const TURN_SCOPED_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
   "mutate_thread",
+  "mutate_threads",
   "apply_thread_maintenance",
   "manage_thread_dependencies",
   "schedule_follow_up",
@@ -240,7 +247,9 @@ function descriptionForOperation(
     case "notify_operator":
       return "Get the operator's attention outside this thread, now or at a time. Use it for a reminder the operator asked for, a long job that finished, or work blocked on the operator. Do not use it for progress updates or anything the operator can read in this thread later. The notice shows in PwrAgent on this machine and on connected machines, and opens this thread. It also posts to this thread's messaging conversations. Action send needs title and body. The body must stand alone: say what happened and what the operator should do. urgency high is for work blocked on the operator. Omit delayMinutes and at to send now. A scheduled notice survives a PwrAgent restart. To wake this thread itself at a time, use schedule_follow_up instead. Optionally pass url or filePath for the notice to open. The operator bounds how many notices a thread and a profile send. Over a bound, send is refused. Then do not retry or work around it. Tell the operator in your reply instead. Action list returns this thread's waiting notices and those delivered in the last day. Action cancel takes the notificationId of a notice not yet delivered.";
     case "mutate_thread":
-      return "Change guarded PwrAgent thread settings: title, model, mode, project, pin, read, lock, settled, parent, or archive. Use rename_current_thread when the user asks to rename this thread. To mark a whole project read, use mark_project_read once instead of looping through threads. Pass instanceId for a known remote thread. Otherwise, PwrAgent resolves the owner. This tool does not rename a messaging topic or thread. For projectPath, use a path from list_instance_projects on the thread's own instance. Confirm an archive with the user first. archive false restores it. Lock a thread whose worktree you hand to another agent, with a lockNote saying why. A locked thread refuses every new turn until it is unlocked. Set settled true to settle a superseded or finished idle thread out of active views and Factory PR lists. parentThreadId groups threads sharing an owner, locally or on a connected peer. detachFromParent makes it top-level again. Grouping is sidebar-only and shares no transcript.";
+      return "Change guarded PwrAgent thread settings: title, model, mode, project, pin, read, lock, settled, parent, or archive. Use mutate_threads when archiving, restoring, settling, pinning, locking, or marking read/unread across multiple known threads in one call. Use rename_current_thread when the user asks to rename this thread. To mark a whole project read, use mark_project_read once instead of looping through threads. Pass instanceId for a known remote thread. Otherwise, PwrAgent resolves the owner. This tool does not rename a messaging topic or thread. For projectPath, use a path from list_instance_projects on the thread's own instance. Confirm an archive with the user first. Archiving marks the thread archived immediately and queues slow worktree removal asynchronously unless waitForCleanup is true. archive false restores it and cancels any pending worktree removal. Lock a thread whose worktree you hand to another agent, with a lockNote saying why. A locked thread refuses every new turn until it is unlocked. Set settled true to settle a superseded or finished idle thread out of active views and Factory PR lists. parentThreadId groups threads sharing an owner, locally or on a connected peer. detachFromParent makes it top-level again. Grouping is sidebar-only and shares no transcript.";
+    case "mutate_threads":
+      return "Apply one guarded mutation (archive, restore, settled, unread, pinned, locked, or lockNote) to up to 100 known threads in a single call. Prefer this over looping mutate_thread when cleaning up finished child threads or waves. Each target is validated independently with the same safety guards (running turns, self-archive, locks, and cross-instance Federation ownership); partial failures never abort other targets. Returns a per-target results array (applied, skipped, or failed with reason) plus aggregate summary counts. When archive is true, each thread is marked archived immediately and slow worktree teardown runs asynchronously in the bounded background cleanup queue (cleanupPending: true) unless waitForCleanup is true; restoring a thread before cleanup runs cancels pending removal. Non-archive local mutations batch their SQLite writes. Confirm archives with the user first. Use dryRun true to preview without changing state.";
     case "scan_thread_maintenance":
       return "Find idle threads that can be archived and archived checkouts still on disk. Use it when asked to clean up old threads, worktrees, or disk space. The scan changes nothing. checkouts.buildOutputs lists rebuildable Cargo profile folders independently of thread age, including primary checkouts. buildOutputCount and buildOutputSpace cover the complete list when displayed rows are capped. It applies the operator's archive rules from Settings unless you pass rules. Each idle thread reports whether its checkout is clean, has changes, or is over the 100 MB snapshot limit. Kept threads are counted by reason. Show the operator the summary before acting. Pass projectKey to limit it to one project. A large scan can take minutes. It keeps running in PwrAgent, and the call returns maintenanceScanPending with its scanId after about 40 seconds. Then call again with only that scanId to wait for the result. Repeating the same request joins the running scan. hibernate lists idle checkouts of threads not offered for archive. Hibernating saves changes, removes the checkout, and restores it on the next message. checkouts.unreferenced lists PwrAgent checkouts no thread refers to. Only the operator removes those, from the Thread maintenance dialog. The latest run's result is included when one exists.";
     case "apply_thread_maintenance":
@@ -852,7 +861,12 @@ function inputSchemaForOperation(
           archive: {
             type: "boolean",
             description:
-              "true archives the thread, removing the worktrees PwrAgent created for it. false restores an archived thread. Cannot be combined with other changes. An archive is refused while the thread has a turn running.",
+              "true archives the thread, queueing removal of PwrAgent-created worktrees asynchronously unless waitForCleanup is true. false restores an archived thread and cancels pending cleanup. Cannot be combined with other changes. Refused while the thread has a turn running.",
+          },
+          waitForCleanup: {
+            type: "boolean",
+            description:
+              "Only valid with archive true. Defaults to false (return as soon as the thread is archived while worktree teardown runs in the background cleanup queue). Set true to wait for worktree removal to finish before returning.",
           },
           pinned: {
             type: "boolean",
@@ -898,6 +912,80 @@ function inputSchemaForOperation(
             type: "boolean",
             description:
               "When true, validate and report requested mutations without applying them.",
+          },
+        },
+      };
+    case "mutate_threads":
+      return {
+        type: "object",
+        additionalProperties: false,
+        required: ["targets"],
+        properties: {
+          targets: {
+            type: "array",
+            minItems: 1,
+            maxItems: MAX_BULK_THREAD_MUTATION_TARGETS,
+            description:
+              `Threads to mutate (1 to ${MAX_BULK_THREAD_MUTATION_TARGETS}). Duplicate targets after the first occurrence are reported as skipped.`,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["backend", "threadId"],
+              properties: {
+                backend: { type: "string" },
+                threadId: { type: "string" },
+                instanceId: {
+                  type: "string",
+                  description:
+                    "Federation instance that owns this thread. Omit to check locally first, then connected peers unless includeRemote is false.",
+                },
+              },
+            },
+          },
+          includeRemote: {
+            type: "boolean",
+            description:
+              "Whether targets without instanceId may resolve across connected Federation peers after checking locally. Defaults to true.",
+          },
+          archive: {
+            type: "boolean",
+            description:
+              "true archives each target thread, queueing slow worktree removal asynchronously unless waitForCleanup is true. false restores each archived thread and cancels pending cleanup. Cannot be combined with other changes.",
+          },
+          waitForCleanup: {
+            type: "boolean",
+            description:
+              "Only valid with archive true. Defaults to false (return immediately after marking threads archived while worktree teardown runs asynchronously in the bounded cleanup queue). Set true to wait for cleanup to complete.",
+          },
+          settled: {
+            type: "boolean",
+            description:
+              "true settles each idle thread out of active views and Factory PR lists. false unsettles each thread.",
+          },
+          unread: {
+            type: "boolean",
+            description:
+              "false marks each thread read. true marks each thread unread.",
+          },
+          pinned: {
+            type: "boolean",
+            description:
+              "true pins each thread on its owning instance. false unpins each thread.",
+          },
+          locked: {
+            type: "boolean",
+            description:
+              "true locks each thread until unlocked. false unlocks each thread and drops its note.",
+          },
+          lockNote: {
+            type: "string",
+            description:
+              "Why each thread is locked. Locks when locked is omitted; cannot be combined with locked false.",
+          },
+          dryRun: {
+            type: "boolean",
+            description:
+              "When true, validate and report per-target outcomes without applying changes.",
           },
         },
       };

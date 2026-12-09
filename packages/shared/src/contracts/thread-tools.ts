@@ -63,6 +63,7 @@ export const PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES = [
   "notify_operator",
   "agent_memory",
   "mutate_thread",
+  "mutate_threads",
   "mark_project_read",
   "scan_thread_maintenance",
   "apply_thread_maintenance",
@@ -75,6 +76,7 @@ export type PwrAgentThreadInspectionOperationName =
 export const DEFAULT_THREAD_INSPECTION_SEARCH_LIMIT = 10;
 export const DEFAULT_THREAD_INSPECTION_RECENT_LIMIT = 100;
 export const MAX_THREAD_INSPECTION_SEARCH_LIMIT = 100;
+export const MAX_BULK_THREAD_MUTATION_TARGETS = 100;
 export const MAX_THREAD_READ_EVALUATION_PRICING_SUMMARIES = 16;
 
 export const PWRAGENT_THREAD_INSPECTION_ERROR_CODES = [
@@ -374,6 +376,13 @@ export type MutateThreadToolArgs = {
    * settings left to change, and a restore is worth confirming on its own.
    */
   archive?: boolean;
+  /**
+   * Only valid with `archive: true`. When false (the default), the thread is
+   * marked archived immediately and worktree removal runs asynchronously in the
+   * bounded background cleanup queue. Set true to wait for worktree removal to
+   * finish before returning.
+   */
+  waitForCleanup?: boolean;
   /** Pins or unpins the thread on the instance that owns it. */
   pinned?: boolean;
   /**
@@ -419,6 +428,54 @@ export type MutateThreadToolArgs = {
   /**
    * Validate and report the requested mutations without applying them.
    */
+  dryRun?: boolean;
+};
+
+export type BulkThreadMutationTarget = {
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  /**
+   * Federation instance that owns the thread. When omitted, PwrAgent first
+   * checks the local instance, then resolves a remembered or connected peer
+   * unless `includeRemote` is false.
+   */
+  instanceId?: FederationInstanceId;
+};
+
+export type MutateThreadsToolArgs = {
+  /**
+   * Threads to mutate in one call (1 to 100 targets). Duplicates after the
+   * first occurrence are reported as `skipped` (`duplicate_target`).
+   */
+  targets: BulkThreadMutationTarget[];
+  /** Defaults to true. Set false to restrict resolution to the local instance. */
+  includeRemote?: boolean;
+  /**
+   * `true` archives each thread, running slow worktree cleanup asynchronously
+   * by default (`waitForCleanup: false`). `false` restores each archived
+   * thread. Cannot be combined with other mutation fields.
+   */
+  archive?: boolean;
+  /**
+   * Only valid with `archive: true`. Defaults to false (mark archived
+   * immediately and run worktree teardown asynchronously in the bounded
+   * background cleanup queue). Set true to wait for cleanup to complete.
+   */
+  waitForCleanup?: boolean;
+  /** `true` settles each idle thread; `false` unsettles it. */
+  settled?: boolean;
+  /** `false` marks each thread read; `true` marks it unread. */
+  unread?: boolean;
+  /** `true` pins each thread; `false` unpins it. */
+  pinned?: boolean;
+  /** `true` locks each thread; `false` unlocks it. */
+  locked?: boolean;
+  /**
+   * Why each thread is locked. Locks when `locked` is omitted; cannot be
+   * combined with `locked: false`.
+   */
+  lockNote?: string;
+  /** Validate and report per-target outcomes without applying changes. */
   dryRun?: boolean;
 };
 
@@ -761,11 +818,54 @@ export type ThreadMutationResult = {
   dryRun: boolean;
   changes: ThreadMutationAppliedChange[];
   /**
+   * True when archive succeeded and worktree teardown was queued to run
+   * asynchronously in the background cleanup queue.
+   */
+  cleanupPending?: boolean;
+  /**
    * Archive kept these worktrees because Git has them locked by someone
    * else. Agents never unlock; the operator can from the archive notice.
    */
   keptWorktrees?: WorktreeLockedKept[];
   notes?: string[];
+};
+
+export type BulkThreadMutationTargetStatus =
+  | "applied"
+  | "skipped"
+  | "failed";
+
+export type BulkThreadMutationTargetCode =
+  | PwrAgentThreadInspectionErrorCode
+  | "already_in_state"
+  | "duplicate_target";
+
+export type BulkThreadMutationTargetResult = {
+  backend: AppServerBackendKind | string;
+  threadId: ThreadIdentifier;
+  instanceId?: FederationInstanceId;
+  instanceLabel?: string;
+  status: BulkThreadMutationTargetStatus;
+  code?: BulkThreadMutationTargetCode;
+  reason?: string;
+  changes?: ThreadMutationAppliedChange[];
+  cleanupPending?: boolean;
+  keptWorktrees?: WorktreeLockedKept[];
+  notes?: string[];
+};
+
+export type BulkThreadMutationSummary = {
+  total: number;
+  applied: number;
+  skipped: number;
+  failed: number;
+  cleanupPending: number;
+};
+
+export type BulkThreadMutationResult = {
+  dryRun: boolean;
+  summary: BulkThreadMutationSummary;
+  results: BulkThreadMutationTargetResult[];
 };
 
 export type ThreadInspectionSummary = {
@@ -1074,6 +1174,7 @@ export type PwrAgentThreadInspectionToolArgsByOperation = {
   watch_thread_pull_request: WatchThreadPullRequestToolArgs;
   rename_current_thread: RenameCurrentThreadToolArgs;
   mutate_thread: MutateThreadToolArgs;
+  mutate_threads: MutateThreadsToolArgs;
   mark_project_read: MarkProjectReadToolArgs;
   scan_thread_maintenance: ScanThreadMaintenanceToolArgs;
   apply_thread_maintenance: ApplyThreadMaintenanceToolArgs;
@@ -1147,6 +1248,9 @@ export type PwrAgentThreadInspectionResponse =
           }
         | {
             mutation: ThreadMutationResult;
+          }
+        | {
+            bulkMutation: BulkThreadMutationResult;
           }
         | {
             projectRead: MarkProjectReadResult;

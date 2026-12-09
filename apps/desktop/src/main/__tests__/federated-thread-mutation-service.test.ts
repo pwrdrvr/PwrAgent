@@ -256,6 +256,35 @@ describe("federated thread mutation service", () => {
       });
     });
 
+    it("forwards backgroundCleanup and reports cleanupPending on remote archive", async () => {
+      const { backend, handler } = peerOwning("idle");
+      backend.archiveThread.mockResolvedValueOnce({
+        backend: "codex",
+        threadId: "remote-thread",
+        archivedAt: 1,
+        cleanup: [],
+        cleanupPending: true,
+      } as never);
+
+      await expect(handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        archive: true,
+        backgroundCleanup: true,
+        dryRun: false,
+      })).resolves.toEqual({
+        instanceId: "pwr_owner",
+        instanceLabel: "Owner Mac",
+        cleanupPending: true,
+      });
+
+      expect(backend.archiveThread).toHaveBeenCalledWith({
+        backend: "codex",
+        threadId: "remote-thread",
+        backgroundCleanup: true,
+      });
+    });
+
     it("refuses a peer's thread with a turn running, as it does locally", async () => {
       const { backend, handler } = peerOwning("active");
 

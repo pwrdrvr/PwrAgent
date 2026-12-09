@@ -2799,6 +2799,7 @@ export class DesktopBackendRegistry {
       scheduleThreadTitleGeneration: (...args: Parameters<typeof this.scheduleThreadTitleGeneration>) => this.scheduleThreadTitleGeneration(...args),
       setThreadExecutionMode: (...args: Parameters<typeof this.setThreadExecutionMode>) => this.setThreadExecutionMode(...args),
       setThreadLock: (...args: Parameters<typeof this.setThreadLock>) => this.setThreadLock(...args),
+      setThreadsLock: (...args: Parameters<typeof this.setThreadsLock>) => this.setThreadsLock(...args),
       setThreadModelSettings: (...args: Parameters<typeof this.setThreadModelSettings>) => this.setThreadModelSettings(...args),
       get shutdownRequested() { return current().shutdownRequested; },
       get spendAlertPolicy() { return current().spendAlertPolicy; },
@@ -2872,6 +2873,7 @@ export class DesktopBackendRegistry {
       get unsubscribers() { return current().unsubscribers; },
       updateThreadGitBranchMetadata: (...args: Parameters<typeof this.updateThreadGitBranchMetadata>) => this.updateThreadGitBranchMetadata(...args),
       usageAccountForTurn: (...args: Parameters<ThreadUsageLedger["usageAccountForTurn"]>) => this.threadUsageLedger.usageAccountForTurn(...args),
+      withArchiveCleanupBatch: <T>(...args: Parameters<typeof this.threadArchiveCoordinator.withArchiveCleanupBatch<T>>) => this.threadArchiveCoordinator.withArchiveCleanupBatch<T>(...args),
       withArchiveWorkspaceWrite: <T>(...args: Parameters<typeof this.threadArchiveCoordinator.withArchiveWorkspaceWrite<T>>) => this.threadArchiveCoordinator.withArchiveWorkspaceWrite<T>(...args),
       withCodexThreadClient: <T>(...args: Parameters<typeof this.withCodexThreadClient<T>>) => this.withCodexThreadClient<T>(...args),
       withPendingStartedThreads: (...args: Parameters<typeof this.withPendingStartedThreads>) => this.withPendingStartedThreads(...args),
@@ -19067,6 +19069,126 @@ export class DesktopBackendRegistry {
       ...identity,
       ...(lock ? { lock } : { previousLock: current }),
     };
+  }
+
+  /**
+   * Batched lock/unlock for multiple local threads in one SQLite commit.
+   * Preserves per-thread lock metadata, notifications, auto-fix lock updates,
+   * and turn-queue unlock resumption.
+   */
+  async setThreadsLock(
+    request: {
+      threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+      locked: boolean;
+      note?: string;
+    },
+    origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
+    options: { resumeQueue?: boolean } = {},
+  ): Promise<Array<SetThreadLockResponse & { changed: boolean }>> {
+    if (!request.threads.length) return [];
+    const byBackend = new Map<AppServerBackendKind, string[]>();
+    for (const thread of request.threads) {
+      const ids = byBackend.get(thread.backend) ?? [];
+      ids.push(thread.threadId);
+      byBackend.set(thread.backend, ids);
+    }
+    const overlaysByKey = new Map<string, ThreadOverlayState | undefined>();
+    for (const [backend, threadIds] of byBackend) {
+      const states = await this.overlayStore.getThreadOverlayStates({ backend, threadIds });
+      for (const threadId of threadIds) {
+        overlaysByKey.set(buildThreadIdentityKey(backend, threadId), states[threadId]);
+      }
+    }
+    const now = Date.now();
+    const planned = request.threads.map((identity) => {
+      const current = overlaysByKey.get(buildThreadIdentityKey(identity.backend, identity.threadId))?.lock;
+      if (request.locked) {
+        const note = request.note === undefined
+          ? current?.note
+          : normalizeThreadLockNote(request.note);
+        const lock: ThreadLock = {
+          ...(note ? { note } : {}),
+          lockedAt: current?.lockedAt ?? now,
+          source: current?.source ?? origin.source,
+          ...(current
+            ? current.sourceInstanceId ? { sourceInstanceId: current.sourceInstanceId } : {}
+            : origin.sourceInstanceId ? { sourceInstanceId: origin.sourceInstanceId } : {}),
+          ...(current?.continuation ? { continuation: current.continuation } : {}),
+        };
+        if (current && current.note === lock.note) {
+          return { identity, current, lock: current, changed: false };
+        }
+        return { identity, current, lock, changed: true };
+      }
+      if (!current) {
+        return { identity, current: undefined, lock: undefined, changed: false };
+      }
+      return { identity, current, lock: undefined, changed: true };
+    });
+
+    const toWrite = planned.filter((entry) => entry.changed);
+    if (toWrite.length > 0) {
+      if (this.overlayStore.setThreadsLock) {
+        // Threads with an active Codex goal must still go through withGoalGate;
+        // ordinary threads batch into a single SQLite commit.
+        const activeGoalThreads = new Set(this.threadGoals.activeThreads());
+        const gated: typeof toWrite = [];
+        const batched: typeof toWrite = [];
+        for (const entry of toWrite) {
+          if (entry.lock && entry.identity.backend === "codex" && activeGoalThreads.has(entry.identity.threadId)) {
+            gated.push(entry);
+          } else {
+            batched.push(entry);
+          }
+        }
+        if (batched.length > 0) {
+          this.overlayStore.setThreadsLock(batched.map((entry) => ({
+            ...entry.identity,
+            lock: entry.lock,
+          })));
+        }
+        for (const entry of gated) {
+          await this.withGoalGate(entry.identity, "lock", () =>
+            this.overlayStore.setThreadLock({ ...entry.identity, lock: entry.lock }),
+          );
+        }
+      } else {
+        for (const entry of toWrite) {
+          if (entry.lock) {
+            await this.withGoalGate(entry.identity, "lock", () =>
+              this.overlayStore.setThreadLock({ ...entry.identity, lock: entry.lock }),
+            );
+          } else {
+            await this.overlayStore.setThreadLock({ ...entry.identity, lock: undefined });
+          }
+        }
+      }
+      for (const entry of toWrite) {
+        await this.emit({
+          backend: entry.identity.backend,
+          notification: {
+            method: "thread/lock/updated",
+            params: {
+              threadId: entry.identity.threadId,
+              ...(entry.lock ? { lock: entry.lock } : {}),
+            },
+          },
+        });
+        await this.threadPrAutoDispatchHandler?.lockChanged?.({
+          ...entry.identity,
+          locked: Boolean(entry.lock),
+        });
+        if (!entry.lock && options.resumeQueue !== false) {
+          await this.threadTurnQueue.releaseHold(entry.identity, isThreadLockRefusal);
+        }
+      }
+    }
+
+    return planned.map((entry) => ({
+      ...entry.identity,
+      ...(entry.lock ? { lock: entry.lock } : entry.current ? { previousLock: entry.current } : {}),
+      changed: entry.changed,
+    }));
   }
 
   /** Stores a lock as given, or clears it, and publishes the change. */

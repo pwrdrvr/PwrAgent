@@ -690,7 +690,8 @@ export class MessagingAccessControl {
     // mode) at parity with the status buttons, including the Full Access danger
     // gate; every other tool needs a single category permission.
     const required =
-      params.category === "thread_inspection" && params.tool === "mutate_thread"
+      params.category === "thread_inspection"
+        && (params.tool === "mutate_thread" || params.tool === "mutate_threads")
         ? permissionsForThreadMutation(params.arguments)
         : ((): MessagingPermissionId[] => {
             const permission = permissionForDynamicTool(params.category, params.tool);

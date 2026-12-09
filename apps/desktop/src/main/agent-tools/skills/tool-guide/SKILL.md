@@ -13,7 +13,7 @@ Use read_thread for transcript detail.
 To clean up old threads, worktrees, or disk space, call scan_thread_maintenance first.
 A large scan returns maintenanceScanPending while it runs. Call scan_thread_maintenance again with only its scanId.
 Show the operator its summary. Use open_thread_maintenance when they want to review and choose.
-Pass the chosen items and scanId to apply_thread_maintenance. Never loop mutate_thread archive for bulk cleanup.
+Pass the chosen items and scanId to apply_thread_maintenance. Never loop mutate_thread archive for bulk cleanup; for a known list of finished threads (such as a wave of child threads), use mutate_threads once (it archives with async background worktree cleanup by default and batches settled/pin/read/lock writes).
 Its hibernate list frees idle checkouts without archiving: each thread stays, and its checkout comes back on its next message.
 Use list_federation_instances to find a machine.
 Keep the returned instanceId for remote calls.

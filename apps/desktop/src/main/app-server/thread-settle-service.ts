@@ -86,6 +86,156 @@ export async function setLocalThreadSettled(
   return { ...ref, ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}), ...(undoToken ? { undoToken } : {}) };
 }
 
+export type BulkSetLocalThreadsSettledEntry = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  settledAt?: number;
+  refusal?: SetThreadSettledResponse["refusal"];
+  changed: boolean;
+};
+
+/**
+ * Settle or unsettle multiple local threads in one SQLite commit. Loads the
+ * navigation index once for the batch and reports per-thread busy refusals
+ * without aborting idle threads.
+ */
+export async function setLocalThreadsSettled(request: {
+  threads: readonly { backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }[];
+  settled: boolean;
+}): Promise<BulkSetLocalThreadsSettledEntry[]> {
+  if (request.threads.length === 0) return [];
+  const registry = getDesktopBackendRegistry();
+  const results = new Map<string, BulkSetLocalThreadsSettledEntry>();
+  const traysByKey = new Map<string, NavigationThreadSummary[]>();
+  const candidates: Array<{ backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number; key: string }> = [];
+
+  const index = request.settled
+    ? await loadLocalNavigationQueryIndex({ callerReason: "settle-thread", registry })
+    : undefined;
+  const descendantsOf = index ? navigationThreadDescendantsResolver(index) : undefined;
+  const localByKey = index
+    ? new Map(
+        index.threads
+          .filter((thread) => !thread.federation)
+          .map((thread) => [buildThreadIdentityKey(thread.source, thread.id), thread]),
+      )
+    : undefined;
+
+  for (const thread of request.threads) {
+    const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+    if (request.settled) {
+      const busy = registry.threadSettleBusy(thread);
+      if (busy) {
+        results.set(key, { backend: thread.backend, threadId: thread.threadId, refusal: busy, changed: false });
+        continue;
+      }
+      const self = localByKey?.get(key);
+      if (self && trayBusy([self])) {
+        results.set(key, { backend: thread.backend, threadId: thread.threadId, refusal: "running", changed: false });
+        continue;
+      }
+      const tray = descendantsOf?.(thread) ?? [];
+      if (trayBusy(tray)) {
+        results.set(key, { backend: thread.backend, threadId: thread.threadId, refusal: "subthread-working", changed: false });
+        continue;
+      }
+      traysByKey.set(key, tray);
+    }
+    candidates.push({ ...thread, key });
+  }
+
+  let changed: ReturnType<ReturnType<typeof getDesktopOverlayStore>["setThreadsSettled"]> = [];
+  if (candidates.length > 0) {
+    const write = async () => {
+      const ready: Array<{ backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }> = [];
+      for (const candidate of candidates) {
+        if (request.settled) {
+          const tray = traysByKey.get(candidate.key) ?? [];
+          const refusal = registry.threadSettleBusy(candidate)
+            ?? (tray.some((thread) => registry.threadSettleBusy({ backend: thread.source, threadId: thread.id }))
+              ? "subthread-working"
+              : undefined);
+          if (refusal) {
+            results.set(candidate.key, {
+              backend: candidate.backend,
+              threadId: candidate.threadId,
+              refusal,
+              changed: false,
+            });
+            continue;
+          }
+        }
+        ready.push({
+          backend: candidate.backend,
+          threadId: candidate.threadId,
+          ...(candidate.seenUpdatedAt !== undefined ? { seenUpdatedAt: candidate.seenUpdatedAt } : {}),
+        });
+      }
+      if (!ready.length) return [];
+      return getDesktopOverlayStore().setThreadsSettled({
+        threads: ready,
+        settled: request.settled,
+        at: Date.now(),
+        captureUndo: true,
+      });
+    };
+    const existing = getExistingDesktopBackendRegistry();
+    if (existing) {
+      const ordered = [...new Map(candidates.map((candidate) => [candidate.key, candidate])).entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([, candidate]) => ({ backend: candidate.backend, threadId: candidate.threadId }));
+      const runWithMutations = async (index: number): Promise<typeof changed> => index >= ordered.length
+        ? await write()
+        : await existing.withThreadLifecycleMutation(ordered[index]!, async () => await runWithMutations(index + 1));
+      changed = await runWithMutations(0);
+    } else {
+      changed = await write();
+    }
+  }
+
+  const changedByKey = new Map(
+    changed.map((entry) => [buildThreadIdentityKey(entry.backend, entry.threadId), entry]),
+  );
+  if (changed.length > 0) {
+    capturePlacementUndo(changed);
+    const seenByKey = new Map(candidates.map((candidate) => [candidate.key, candidate.seenUpdatedAt]));
+    await announceBulkSettleChanges(changed, seenByKey);
+    if (request.settled) {
+      for (const entry of changed) {
+        void registry.releaseSettledThreadSession(entry);
+      }
+      await registry.cleanupMessagingForSettledThreads(changed);
+      releaseSettledThreads(changed.flatMap((entry) => {
+        const key = buildThreadIdentityKey(entry.backend, entry.threadId);
+        return [
+          { backend: entry.backend, threadId: entry.threadId },
+          ...localRefs(traysByKey.get(key) ?? []),
+        ];
+      }));
+    }
+  }
+
+  return request.threads.map((thread) => {
+    const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+    const refused = results.get(key);
+    if (refused) return refused;
+    const updated = changedByKey.get(key);
+    if (updated) {
+      return {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        ...(updated.settledAt !== undefined ? { settledAt: updated.settledAt } : {}),
+        changed: true,
+      };
+    }
+    return {
+      backend: thread.backend,
+      threadId: thread.threadId,
+      changed: false,
+    };
+  });
+}
+
 /**
  * Settle Unpinned…: list a project's idle Unpinned roots, or settle exactly
  * the ones the operator confirmed, in one commit. Threads that started work,
@@ -175,6 +325,37 @@ async function announceSettleChanges(
     await registry.publishLocalEvent({ backend, notification: {
       method: "thread/settled/updated",
       params: { threadId, ...(thread.settledAt !== undefined ? { settledAt: thread.settledAt } : {}) },
+    } });
+  }
+}
+
+async function announceBulkSettleChanges(
+  changed: ReadonlyArray<ThreadRef & { settledAt?: number; unpinned: boolean }>,
+  seenUpdatedAtByKey: ReadonlyMap<string, number | undefined>,
+): Promise<void> {
+  if (!changed.length) return;
+  const registry = getDesktopBackendRegistry();
+  for (const thread of changed) {
+    const { backend, threadId } = thread;
+    if (thread.unpinned) {
+      await registry.publishLocalEvent({ backend, notification: { method: "thread/pin/removed", params: { threadId } } });
+    }
+    if (thread.settledAt !== undefined) {
+      const seenUpdatedAt = seenUpdatedAtByKey.get(buildThreadIdentityKey(backend, threadId));
+      await registry.publishLocalEvent({ backend, notification: {
+        method: "navigation/thread/seen", params: { threadId, seenUpdatedAt },
+      } });
+    }
+  }
+  for (const backend of new Set(changed.map((thread) => thread.backend))) {
+    const threads = changed.filter((thread) => thread.backend === backend);
+    await registry.publishLocalEvent({ backend, notification: {
+      method: "thread/settled/updated",
+      params: {
+        threadId: threads[0]!.threadId,
+        ...(threads[0]!.settledAt !== undefined ? { settledAt: threads[0]!.settledAt } : {}),
+        ...(threads.length > 1 ? { threadIds: threads.map((thread) => thread.threadId) } : {}),
+      },
     } });
   }
 }
