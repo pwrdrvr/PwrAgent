@@ -193,14 +193,17 @@ it("never changes branches in a clean parked checkout with an active workspace u
   const fixture = await makeFixture();
   try {
     const pool = fixture.makePool();
-    const first = (await fixture.claim(pool, "one"))!;
-    first.bind("thread-one");
-    await pool.finishThread(fixture.projectKey, "thread-one");
+    const parked = (await fixture.claim(pool, "one"))!.workspace.cwd!;
+    await runGitCommand(parked, ["checkout", "--detach", "HEAD"]);
+    const store = fixture.readStore();
+    // Start from a parked checkout. The restart test exercises the recycle protocol.
+    const resetting = store.change(store.read(parked)!, { state: "resetting" })!;
+    expect(store.change(resetting, { state: "idle" })?.state).toBe("idle");
     fixture.prepareReusedCheckout.mockRejectedValueOnce(new Error("A thread is using the checkout."));
     expect(await fixture.claim(pool, "two")).toBeUndefined();
-    expect(fixture.readStore().read(first.workspace.cwd!)?.state).toBe("dirty_quarantined");
-    expect((await runGitCommand(first.workspace.cwd!, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()).toBe("HEAD");
-    expect((await fixture.claim(pool, "three"))?.workspace.cwd).not.toBe(first.workspace.cwd);
+    expect(fixture.prepareReusedCheckout).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: parked }), expect.any(Function));
+    expect(store.read(parked)?.state).toBe("dirty_quarantined");
+    expect((await runGitCommand(parked, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()).toBe("HEAD");
   } finally {
     await fixture.close();
   }
