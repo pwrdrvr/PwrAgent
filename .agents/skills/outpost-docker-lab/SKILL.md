@@ -236,7 +236,8 @@ before you start a thread. The workspace root is always listed, as
 
 ## Current Limits
 
-- Paired viewers can read Outpost host policy from a peer that supports it.
+- Paired viewers need Full Federation access and the host-policy capability
+  to read Outpost host policy.
   The operator controls it through the profile's `config.toml` and container
   environment. See the package README for the per-mode network settings.
 - A viewer answers an Outpost's approval requests only with the

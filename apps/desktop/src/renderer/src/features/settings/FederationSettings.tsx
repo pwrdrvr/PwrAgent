@@ -1652,8 +1652,9 @@ export function FederationSettings(props: FederationSettingsProps) {
               const connected = peer.status === "connected";
               const supported = peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY);
               return <OutpostHostPolicyRead key={peer.id} instanceId={peer.id} connected={connected} supported={supported}
-                connectedAt={peer.lastConnectedAt} role={peer.permissionRole} read={props.desktopApi?.readOutpostHostPolicy}>
-                {({ policy, pending }) => <div>
+                connectedAt={peer.lastConnectedAt} role={peer.permissionRole} viewerRole={effectiveHealth.memberContainment?.effectiveRole}
+                read={props.desktopApi?.readOutpostHostPolicy}>
+                {({ policy, pending, authorized, reportedAt }) => <div>
                 <dt>{formatFederationPeerDisplayLabel(peer)}</dt>
                 <dd className="federation-peer-summary">
                   {policy ? <OutpostPolicyBadges policy={policy} /> : null}
@@ -1683,7 +1684,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                         }} />} />
                   ) : <span>Peer access: {peer.permissionRole === "contained" ? "Contained" : "Full"}</span>}
                   {(isOutpost || policy) && peer.status !== "revoked" ? <OutpostHostPolicy label={peer.label}
-                    policy={policy} pending={pending} connected={connected} supported={supported} /> : null}
+                    policy={policy} pending={pending} connected={connected} supported={supported} authorized={authorized} reportedAt={reportedAt} /> : null}
                   {peer.assignsLocalRole ? (
                     <span>
                       {assignedRoleLabel(

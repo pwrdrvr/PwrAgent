@@ -4752,7 +4752,7 @@ function FactoryWorkspace(props: {
                 ? federationPoliciesByRepo[effectiveAutopilotRepoKey]
                 : undefined}
               federationPolicyBusy={federationPolicyBusy}
-              readOutpostHostPolicy={api?.readOutpostHostPolicy}
+              desktopApi={api}
               deliveryLoopSnapshot={
                 deliveryLoopState.snapshotsByProject[effectiveAutopilotProject.key]?.projectKey === effectiveAutopilotProject.key
                   ? deliveryLoopState.snapshotsByProject[effectiveAutopilotProject.key]

@@ -1,12 +1,13 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { OutpostHostPolicyFacts } from "@pwragent/shared/contracts/federation";
+import type { FederationPeerRole, OutpostHostPolicyFacts } from "@pwragent/shared/contracts/federation";
 import { CheckIcon, LockIcon, ServerIcon, ShieldIcon } from "../icons";
 import type { DesktopApi } from "../lib/desktop-api";
+import { formatRelativeTime } from "../features/navigation/thread-time";
 
 const MODE_LABELS = { default: "Default", auto: "Auto", "full-access": "Full Access" } as const;
 const LOCKED_DOWN_MODES = ["default", "auto"] as const;
 
-type PolicyRead = { policy: OutpostHostPolicyFacts | null; requestKey: string };
+type PolicyRead = { policy: OutpostHostPolicyFacts | null; requestKey: string; reportedAt: number };
 
 export function useOutpostHostPolicy(props: {
   read?: DesktopApi["readOutpostHostPolicy"];
@@ -14,26 +15,26 @@ export function useOutpostHostPolicy(props: {
   connected: boolean;
   supported: boolean;
   connectedAt?: number;
-  role?: string;
+  role?: FederationPeerRole;
+  viewerRole?: FederationPeerRole;
 }) {
-  const { read, instanceId, connected, supported, connectedAt, role } = props;
-  const canRead = Boolean(read && supported && connected);
-  const requestKey = `${instanceId}:${connectedAt ?? ""}:${role ?? ""}`;
+  const { read, instanceId, connected, supported, connectedAt, role, viewerRole } = props;
+  const authorized = viewerRole !== "contained";
+  const canRead = Boolean(read && supported && connected && authorized);
+  const requestKey = `${instanceId}:${connectedAt ?? ""}:${role ?? ""}:${viewerRole ?? ""}`;
   const [result, setResult] = useState<PolicyRead>();
   useEffect(() => {
     if (!read || !canRead) return;
     let active = true;
     void read({ instanceId }).then(
-      ({ policy }) => { if (active) setResult({ policy, requestKey }); },
-      () => { if (active) setResult({ policy: null, requestKey }); },
+      ({ policy }) => { if (active) setResult({ policy, requestKey, reportedAt: Date.now() }); },
+      () => { if (active) setResult({ policy: null, requestKey, reportedAt: Date.now() }); },
     );
     return () => { active = false; };
   }, [read, canRead, instanceId, requestKey]);
 
-  return {
-    policy: supported && result?.requestKey === requestKey ? result.policy : null,
-    pending: canRead && result?.requestKey !== requestKey,
-  };
+  const current = supported && authorized && result?.requestKey === requestKey ? result : undefined;
+  return { policy: current?.policy ?? null, reportedAt: current?.reportedAt, authorized, pending: canRead && !current };
 }
 
 export function OutpostHostPolicyRead(props: Parameters<typeof useOutpostHostPolicy>[0] & {
@@ -52,7 +53,7 @@ export function OutpostPolicyBadges({ policy }: { policy: OutpostHostPolicyFacts
       <span className="outpost-badge"><ServerIcon size={11} />Outpost</span>
       <span className={policy.federationRole === "contained" ? "outpost-badge outpost-badge--contained" : "outpost-badge"}>
         {policy.federationRole === "contained" ? <ShieldIcon size={11} /> : null}
-        {roleLabel(policy.effectiveRole)}
+        {policy.federationRole === "full" && policy.effectiveRole === "contained" ? "Contained by gateway" : roleLabel(policy.effectiveRole)}
       </span>
       {policy.executionModes.includes("full-access") ? <span className="outpost-badge outpost-badge--caution">Full Access allowed</span> : null}
     </span>
@@ -61,26 +62,29 @@ export function OutpostPolicyBadges({ policy }: { policy: OutpostHostPolicyFacts
 
 function PolicyToken({ enabled, caution, children }: { enabled?: boolean; caution?: boolean; children: ReactNode }) {
   return (
-    <span className="host-policy__token" data-on={enabled} data-tone={caution ? "caution" : undefined}>
+    <span className="host-policy__token" data-on={enabled ?? "na"} data-tone={caution ? "caution" : undefined}>
       {enabled === true ? <CheckIcon size={11} /> : enabled === false ? <span aria-hidden="true">–</span> : null}
       {children}
     </span>
   );
 }
 
-export function OutpostHostPolicy({ label, policy, pending, connected, supported }: {
+export function OutpostHostPolicy({ label, policy, pending, connected, supported, authorized, reportedAt }: {
   label: string;
   policy: OutpostHostPolicyFacts | null;
   pending?: boolean;
   connected: boolean;
   supported: boolean;
+  authorized: boolean;
+  reportedAt?: number;
 }) {
   const fullAccess = policy?.executionModes.includes("full-access");
   return (
     <div className="host-policy" role="group" aria-label={`Host policy for ${label}`} aria-busy={pending || undefined}>
       <p className="host-policy__head">
         Host policy
-        {policy ? <span className="host-policy__source"><LockIcon size={10} />{connected ? "Set by its operator · read-only" : "Last reported · offline"}</span> : null}
+        {policy ? <span className="host-policy__source"><LockIcon size={10} />{connected ? "Reported by the Outpost · read-only"
+          : `Last reported · ${formatRelativeTime(reportedAt)} · offline`}</span> : null}
       </p>
       {policy ? (
         <dl className="host-policy__rows">
@@ -108,16 +112,17 @@ export function OutpostHostPolicy({ label, policy, pending, connected, supported
           <dt>OpenAI provider</dt>
           <dd>{policy.codexOpenAiProviderEnabled ? "Built-in on" : <><span>Off</span>
             <span className="host-policy__note">New threads use a configured model provider.</span></>}</dd>
-          <dt>Federation role</dt>
+          <dt>Its federation role</dt>
           <dd>{roleLabel(policy.effectiveRole)}
-            {policy.federationRole !== policy.effectiveRole ? <span className="host-policy__note">
-              The operator configured Full member. Its gateway restricts the Outpost to Contained.
+            {policy.federationRole === "full" && policy.effectiveRole === "contained" ? <span className="host-policy__note">
+              Configured as Full member. The gateway it joined through limits it to Contained.
             </span> : null}
           </dd>
         </dl>
       ) : (
         <p className="host-policy__fallback">{pending ? "Reading host policy…" : !supported
-          ? "This instance’s version doesn’t share host policy." : !connected ? "Connect to read host policy." : "Host policy is unavailable."}</p>
+          ? "This instance’s version doesn’t share host policy." : !authorized ? "Full viewer access is required."
+          : !connected ? "Connect to read host policy." : "Host policy is unavailable."}</p>
       )}
     </div>
   );

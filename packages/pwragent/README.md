@@ -170,8 +170,8 @@ auto = "off"
 
 The per-mode environment variable takes precedence over the shared network
 variable. Setting the shared variable keeps its existing effect on both modes
-unless a per-mode override is present. Viewers with the host-policy capability
-can read the effective settings under Settings → Federation. The operator
+unless a per-mode override is present. Paired viewers need Full Federation
+access and the host-policy capability to read the settings under Settings → Federation. The operator
 changes them at the Outpost and restarts the owner.
 
 Execution mode and federation role are independent. A contained Outpost
@@ -276,9 +276,10 @@ inside that directory, and Codex config overrides of `permissions`,
 `default_permissions`, `sandbox_mode` or `sandbox_workspace_write`. The one
 exception is Full Access when the operator allows it: a request whose every
 sandbox selection asks for it reaches Codex unchanged, with no profile.
-Use operator-controlled container environment overrides for Full Access
-deployments. A process with Full Access can edit a writable profile file on
-disk, and the next owner start reads from disk.
+Use operator-controlled container environment overrides or mount
+`config.toml` read-only for Full Access deployments. Keep the profile's
+`state` directory writable. Full Access processes share the owner's filesystem
+permissions, so a writable profile file can be changed before the next start.
 
 The Codex sandbox preflight runs before the owner starts. It applies the
 workspace-write profile and fails unless the sandbox prevents a read of the

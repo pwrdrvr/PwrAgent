@@ -5962,6 +5962,7 @@ export class DesktopFederationRuntime {
       return;
     }
     this.installEgressPolicy(client);
+    const replacingGateway = this.router?.getConnection(gatewayInstanceId) !== undefined;
     this.client = client;
     this.checkoutRoster = undefined;
     this.flushSubscriptionsForRoute(gatewayInstanceId);
@@ -6007,6 +6008,7 @@ export class DesktopFederationRuntime {
     // drops (restart loop, eviction) pins reconnects at 1 Hz forever, spawning
     // a fresh ssh process every second for ssh:// endpoints.
     this.lastConnectedAt = Date.now();
+    if (replacingGateway && client.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)) this.publishHealthChanged();
     this.lastConnectionError = undefined;
     this.lastConnectionFailureKind = undefined;
     this.setCloudflareSignInRequired(undefined);
@@ -6284,6 +6286,7 @@ export class DesktopFederationRuntime {
     // Transport revisions are scoped to the remote process lifetime, so a
     // replacement must not reuse any selection state from the prior session.
 
+    const replacingPeer = this.router?.getConnection(connection.peerId) !== undefined;
     this.rpcByPeer.get(connection.peerId)?.rejectAll(new FederationPeerUnavailableError(connection.peerId));
     this.rpcByPeer.delete(connection.peerId);
     this.checkoutRoster = undefined;
@@ -6303,6 +6306,7 @@ export class DesktopFederationRuntime {
     // remote PTY sessions alive.
     this.ptyService?.notifyPeerConnected(connection.peerId);
     this.publishPeerStatus(connection.peerId, "connected");
+    if (replacingPeer && connection.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)) this.publishHealthChanged();
     this.replayRelayedEventSubscriptions(connection.peerId);
     this.syncDesiredEventSubscriptions();
     this.broadcastPeerDirectory();
@@ -6888,6 +6892,7 @@ export class DesktopFederationRuntime {
       }));
     }
     const previousPeers = new Map(this.remotePeerDirectory);
+    let policySessionChanged = false;
     this.connectedDefaultLabels = undefined;
     this.remotePeerDirectory.clear();
     for (const peer of peers) {
@@ -6902,6 +6907,9 @@ export class DesktopFederationRuntime {
         if (peer.status === "connected") {
           if (previous?.status !== "connected") {
             this.ptyService?.notifyPeerConnected(peer.id);
+          } else if (peer.lastConnectedAt !== undefined && peer.lastConnectedAt !== previous.lastConnectedAt
+            && peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)) {
+            policySessionChanged = true;
           }
         } else if (previous?.status === "connected") {
           this.ptyService?.notifyPeerDisconnected(peer.id);
@@ -6934,6 +6942,7 @@ export class DesktopFederationRuntime {
     if (labelsChanged) {
       this.publishPeerLabelsChanged();
     }
+    if (policySessionChanged) this.publishHealthChanged();
     // A dual hub's clients reach the root gateway's view this way. Same
     // guard as the connect path: unit harnesses install directories
     // without app state.

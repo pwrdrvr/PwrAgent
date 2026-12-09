@@ -185,7 +185,8 @@ function configuredExecutionModes(value: unknown): string | undefined {
   return value.join(",");
 }
 
-export function createOutpostRuntimePolicy(env: NodeJS.ProcessEnv = process.env, config?: OutpostConfig): OwnerRuntimePolicy {
+export function createOutpostRuntimePolicy(env: NodeJS.ProcessEnv = process.env, config?: OutpostConfig,
+  defaultApprovals: OwnerApprovals = "ask"): OwnerRuntimePolicy {
   const outpost = config?.outpost;
   const network = config?.["outpost.agent_network"];
   const executionModes = env.PWRAGENT_OUTPOST_EXECUTION_MODES !== undefined
@@ -209,7 +210,7 @@ export function createOutpostRuntimePolicy(env: NodeJS.ProcessEnv = process.env,
       env.PWRAGENT_OUTPOST_OPENAI_PROVIDER !== undefined ? "PWRAGENT_OUTPOST_OPENAI_PROVIDER" : "outpost.codex_openai_provider"),
     approvals: env.PWRAGENT_OUTPOST_APPROVALS !== undefined
       ? parseOutpostApprovals(env.PWRAGENT_OUTPOST_APPROVALS)
-      : parseOutpostApprovals(configuredString(outpost?.approvals, "outpost.approvals"), "outpost.approvals"),
+      : parseOutpostApprovals(configuredString(outpost?.approvals, "outpost.approvals") ?? defaultApprovals, "outpost.approvals"),
     executionModes, sandboxByMode,
     agentNetworkByMode: {
       default: networkFor("default", "PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT"),

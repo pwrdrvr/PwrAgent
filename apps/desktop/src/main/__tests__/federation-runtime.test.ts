@@ -1919,6 +1919,25 @@ describe("DesktopFederationRuntime", () => {
     expect(runtime.visiblePeers().map((peer) => peer.id)).toEqual(peers.map((peer) => peer.id));
   });
 
+  it("publishes one health refresh when connected Outpost sessions change in a gateway directory", () => {
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    runtime.localInstanceId = "client_one";
+    runtime.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
+    const published: string[] = [];
+    runtime.setAgentEventPublisher(event => published.push(event.notification.method));
+    const directory = (lastConnectedAt: number): FederationProtocolEnvelope => ({
+      id: `directory-${lastConnectedAt}`, kind: "notification", method: "federation.peerDirectoryPage",
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "gateway_one", targetInstanceId: "client_one", createdAt: lastConnectedAt,
+      params: replacementPages(["outpost-one", "outpost-two"].map(id => ({ id, label: id, role: "client", status: "connected",
+        capabilities: ["outpost_host_policy_v1"], lastConnectedAt } satisfies FederationPeerSummary)))[0],
+    });
+    runtime.applyPeerDirectory(directory(100));
+    expect(published.filter(method => method === "federation/health/changed")).toHaveLength(0);
+    runtime.applyPeerDirectory(directory(200));
+    runtime.applyPeerDirectory(directory(200));
+    expect(published.filter(method => method === "federation/health/changed")).toHaveLength(1);
+  });
+
   it("publishes peer status changes after installing the full directory", () => {
     const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     runtime.localInstanceId = "client_one";

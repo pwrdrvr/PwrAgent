@@ -33,9 +33,9 @@ export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), opt
   const decision = resolveProfileBootDecision();
   if (decision.kind !== "open") throw new Error("The Node host requires an existing PwrAgent profile. Select it with PWRAGENT_PROFILE or --profile.");
   const profileDirectory = resolveActiveProfileDir();
-  initializeOutpostPolicyDefaults(profileDirectory);
   const runtimePolicy = { ...readOutpostRuntimePolicy(profileDirectory), exitedRuntimeInstanceIds: options.exitedRuntimeInstanceIds ?? [],
     factoryBuilderWorkspaceRoot: options.factoryBuilderWorkspaceRoot };
+  initializeOutpostPolicyDefaults(profileDirectory);
   initializeMainLogger({ profileName: resolveActiveProfileName(), logDirectory: path.join(profileDirectory, "logs"), appName: "PwrAgent Outpost" });
   configureBundledGit(runtime.isPackaged ? runtime.resourcesPath : undefined);
   const shutdown = shutdownHeadlessHost;

@@ -12,7 +12,7 @@ for (const theme of ["light", "dark"] as const) {
     const policy = panel.getByRole("group", { name: "Host policy for Juniper build runner" });
     await expect(policy.getByText("Default off")).toBeVisible();
     await expect(policy.getByText("Auto on")).toBeVisible();
-    await expect(policy.getByText("Its gateway restricts", { exact: false })).toBeVisible();
+    await expect(policy.getByText("The gateway it joined through limits it to Contained", { exact: false })).toBeVisible();
     await expect(panel.getByRole("group", { name: "Host policy for Cedar archive runner" })).toContainText("doesn’t share host policy");
     await expect(policy.locator("button, input, select, [tabindex]")).toHaveCount(0);
 

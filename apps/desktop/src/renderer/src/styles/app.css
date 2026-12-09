@@ -27722,7 +27722,8 @@ button.stack-display__thread,
   color: var(--success-text);
 }
 
-.host-policy__token[data-on="false"] {
+.host-policy__token[data-on="false"],
+.host-policy__token[data-on="na"] {
   color: var(--text-muted);
 }
 

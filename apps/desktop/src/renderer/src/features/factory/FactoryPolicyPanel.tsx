@@ -44,6 +44,8 @@ import { OutpostHostPolicy, OutpostHostPolicyRead } from "../../components/Outpo
 import { FactoryPrImportControl } from "./FactoryRemotePrs";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { useFederationHealth } from "../../lib/useFederationHealth";
+import { OUTPOST_HOST_POLICY_CAPABILITY } from "@pwragent/shared/contracts/federation";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { useUnsavedSettingsChanges } from "../settings/UnsavedSettingsChanges";
@@ -286,7 +288,7 @@ export function FactoryLocalAutopilotPanel(props: {
   configuredHarnesses?: readonly string[];
   federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
   federationPolicyBusy?: boolean;
-  readOutpostHostPolicy?: DesktopApi["readOutpostHostPolicy"];
+  desktopApi?: DesktopApi;
   deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
   onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<unknown> | void;
   onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
@@ -416,6 +418,11 @@ export function FactoryLocalAutopilotPanel(props: {
     ),
     [federationPolicySummary],
   );
+  const { health: federationHealth } = useFederationHealth({
+    desktopApi: props.desktopApi,
+    enabled: peerPolicyHosts.length > 0 && Boolean(props.desktopApi?.readOutpostHostPolicy),
+  });
+  const livePolicyPeers = useMemo(() => new Map(federationHealth?.peers.map(peer => [peer.id, peer])), [federationHealth]);
   const showFederationControls = Boolean(
     federationPolicySummary
     && (isRemoteOnly || peerPolicyHosts.length > 0 || (federationPolicySummary.hosts.length > 1)),
@@ -960,6 +967,9 @@ export function FactoryLocalAutopilotPanel(props: {
                         : !host.canTogglePolicy
                           ? "Read-only"
                           : "Connected";
+                  const livePeer = livePolicyPeers.get(host.instanceId);
+                  const connected = livePeer?.status === "connected";
+                  const supportsHostPolicy = livePeer?.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY) === true;
                   return (
                     <div
                       key={host.instanceId}
@@ -970,11 +980,12 @@ export function FactoryLocalAutopilotPanel(props: {
                         <span className="factory-ap-federation-row__host">{host.instanceLabel}</span>
                         <span className="factory-ap-federation-row__meta">{statusText}</span>
                       </div>
-                      {host.status !== "revoked" && props.readOutpostHostPolicy ? (
-                        <OutpostHostPolicyRead instanceId={host.instanceId} connected={host.status === "connected"}
-                          supported role={host.effectiveRole} read={props.readOutpostHostPolicy}>
-                          {({ policy }) => policy ? <OutpostHostPolicy label={host.instanceLabel} policy={policy}
-                            connected={host.status === "connected"} supported /> : null}
+                      {livePeer && livePeer.status !== "revoked" && props.desktopApi?.readOutpostHostPolicy ? (
+                        <OutpostHostPolicyRead instanceId={host.instanceId} connected={connected} supported={supportsHostPolicy}
+                          connectedAt={livePeer.lastConnectedAt} role={livePeer.permissionRole}
+                          viewerRole={federationHealth?.memberContainment?.effectiveRole} read={props.desktopApi.readOutpostHostPolicy}>
+                          {({ policy, authorized, reportedAt }) => policy ? <OutpostHostPolicy label={host.instanceLabel} policy={policy}
+                            connected={connected} supported={supportsHostPolicy} authorized={authorized} reportedAt={reportedAt} /> : null}
                         </OutpostHostPolicyRead>
                       ) : null}
                       <div

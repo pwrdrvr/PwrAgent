@@ -128,16 +128,32 @@ it("seeds unattended approvals for new profiles while preserving existing TOML a
     writeFileSync(config, original);
     initializeOutpostPolicyDefaults(dir);
     const initialized = readFileSync(config, "utf8");
-    expect(initialized.replace('approvals = "never"\n', "")).toBe(original);
+    expect(initialized).toBe(original);
     expect(readOutpostRuntimePolicy(dir, {})).toMatchObject({ approvals: "never", agentNetworkByMode: { default: false, auto: true } });
     expect(readOutpostRuntimePolicy(dir, { PWRAGENT_OUTPOST_APPROVALS: "ask" }).approvals).toBe("ask");
     initializeOutpostPolicyDefaults(dir);
     expect(readFileSync(config, "utf8")).toBe(initialized);
-    writeFileSync(path.join(dir, "state", "state.db"), "existing fixture");
-    writeFileSync(config, original);
-    initializeOutpostPolicyDefaults(dir);
-    expect(readFileSync(config, "utf8")).toBe(original);
-    expect(readOutpostRuntimePolicy(dir, {}).approvals).toBe("ask");
+    writeFileSync(path.join(dir, "state", "state.db"), "restarted fixture");
+    expect(readOutpostRuntimePolicy(dir, {}).approvals).toBe("never");
+    const legacy = path.join(dir, "existing-profile");
+    mkdirSync(path.join(legacy, "state"), { recursive: true });
+    writeFileSync(path.join(legacy, "state", "state.db"), "existing fixture");
+    initializeOutpostPolicyDefaults(legacy);
+    expect(readOutpostRuntimePolicy(legacy, {}).approvals).toBe("ask");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("requires valid TOML for every effective setting and lets container overrides mask the corresponding malformed value", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pwr160-toml-"));
+  try {
+    const file = path.join(dir, "config.toml");
+    writeFileSync(file, '[outpost]\napprovals = never\n[ outpost.agent_network ]\nauto = on\n');
+    expect(() => readOutpostRuntimePolicy(dir, {})).toThrow(/outpost.approvals/);
+    expect(() => readOutpostRuntimePolicy(dir, { PWRAGENT_OUTPOST_APPROVALS: "ask" })).toThrow(/outpost.agent_network.auto/);
+    expect(readOutpostRuntimePolicy(dir, { PWRAGENT_OUTPOST_APPROVALS: "ask", PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO: "off" }))
+      .toMatchObject({ approvals: "ask", agentNetworkByMode: { auto: false } });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
