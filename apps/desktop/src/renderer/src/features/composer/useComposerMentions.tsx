@@ -1,5 +1,6 @@
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -38,6 +39,7 @@ import {
   useHashReferencePreferences,
 } from "../../lib/hash-reference-preferences";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
+import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { buildSkillTooltip, findSkillTrigger } from "../../lib/skill-mentions";
 import {
   EMOJI_AUTOCOMPLETE_LIMIT,
@@ -294,11 +296,14 @@ export function useComposerMentions(params: {
   const rawHashTrigger = referenceTriggers
     ? referenceTriggers["#"]
     : findHashReferenceTrigger(draft, selectionStart);
+  const hashDismissal = useHashReferenceDismissal(rawHashTrigger);
   const hashTrigger =
     rawHashTrigger
     && !isHashReferenceQueryCold(coldHashAnchors, rawHashTrigger.query)
+    && !hashDismissal.dismissed
       ? rawHashTrigger
       : undefined;
+  const hashTriggerLive = Boolean(hashTrigger);
 
   const skillQuery = skillTrigger?.query;
   const slashQuery = slashTrigger?.query;
@@ -458,6 +463,15 @@ export function useComposerMentions(params: {
     : undefined;
   const open =
     Boolean(kind) && !params.disabled && dismissKey !== dismissedKey;
+  const dismissableHashStart = kind === "hash" ? hashTrigger?.start : undefined;
+  const dismissHashAt = hashDismissal.dismiss;
+  const dismissPopover = useCallback((): void => {
+    if (dismissableHashStart !== undefined) {
+      dismissHashAt(dismissableHashStart);
+    } else {
+      setDismissedKey(dismissKey);
+    }
+  }, [dismissHashAt, dismissKey, dismissableHashStart]);
   const activeOption = kind === "hash"
     ? Math.min(activeHashIndex, Math.max(optionCount - 1, 0))
     : Math.min(activeIndex, Math.max(optionCount - 1, 0));
@@ -525,6 +539,9 @@ export function useComposerMentions(params: {
   useEffect(() => {
     if (
       rawHashQuery === undefined
+      // Only a live `#` can go cold. A dismissed one has no rows because
+      // Escape hid them, not because its query matched nothing.
+      || !hashTriggerLive
       || rawHashQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
       || !remoteSearchSettled
       || !localSearchSettled
@@ -535,7 +552,7 @@ export function useComposerMentions(params: {
     setColdHashAnchors((current) =>
       retireHashReferenceQuery(current, rawHashQuery),
     );
-  }, [hashOptions.length, localSearchSettled, rawHashQuery, remoteSearchSettled]);
+  }, [hashOptions.length, hashTriggerLive, localSearchSettled, rawHashQuery, remoteSearchSettled]);
 
   // Cold anchors belong to one composing session: a run that matched
   // nothing must not suppress `#` in the next message.
@@ -571,11 +588,11 @@ export function useComposerMentions(params: {
       // Already handled by the editor path, which prevents the default.
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
-      setDismissedKey(dismissKey);
+      dismissPopover();
     };
     window.addEventListener("keydown", dismissOnEscape);
     return () => window.removeEventListener("keydown", dismissOnEscape);
-  }, [dismissKey, open]);
+  }, [dismissPopover, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -774,7 +791,7 @@ export function useComposerMentions(params: {
       event.preventDefault();
       // Closing the picker must not clear the star map's card selection.
       event.stopPropagation();
-      setDismissedKey(dismissKey);
+      dismissPopover();
       return true;
     }
     if (optionCount === 0) return false;
@@ -1070,7 +1087,7 @@ export function useComposerMentions(params: {
           numericOrder={hashNumericOrder}
           onChangeNumericOrder={setHashNumericOrder}
           onDismiss={() => {
-            setDismissedKey(dismissKey);
+            dismissPopover();
             inputRef.current?.focus();
           }}
         />
@@ -1114,6 +1131,7 @@ export function useComposerMentions(params: {
       setContent({ draft: "", skillTokens: [] });
       setActiveIndex(0);
       setDismissedKey(undefined);
+      hashDismissal.clear();
     },
     draft,
     handleChange,

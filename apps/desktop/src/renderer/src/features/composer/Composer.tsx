@@ -412,6 +412,7 @@ import { HighlightedAutocompleteLabel } from "./HighlightedAutocompleteLabel";
 import { EmojiAutocompleteList } from "./EmojiAutocompleteList";
 import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
 import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
+import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
@@ -6345,10 +6346,15 @@ function useComposerController(props: ComposerProps) {
   const rawHashReferenceTrigger = referenceTriggers
     ? referenceTriggers["#"]
     : findHashReferenceTrigger(draft, selectionStart);
+  const hashReferenceDismissal = useHashReferenceDismissal(
+    rawHashReferenceTrigger,
+    `${props.launchpad?.directoryKey}:${props.thread?.id}`,
+  );
   const rawHashReferenceQuery = rawHashReferenceTrigger?.query;
   const hashReferenceTrigger =
     rawHashReferenceTrigger
     && !isHashReferenceQueryCold(coldHashAnchors, rawHashReferenceTrigger.query)
+    && !hashReferenceDismissal.dismissed
       ? rawHashReferenceTrigger
       : undefined;
   const {
@@ -7198,7 +7204,9 @@ function useComposerController(props: ComposerProps) {
     directoryQuery: directoryRefTrigger?.query,
     directoryKey: props.launchpad?.directoryKey,
     threadId: props.thread?.id,
-    rawHashReferenceQuery,
+    // Only a live `#` can go cold. A dismissed one has no rows because
+    // Escape hid them, not because its query matched nothing.
+    rawHashReferenceQuery: hashReferenceTrigger && rawHashReferenceQuery,
     federatedHashSearchSettled,
     localHashSearchSettled,
     hashOptionCount: filteredHashReferenceOptions.length,
@@ -13370,11 +13378,19 @@ function useComposerController(props: ComposerProps) {
       return true;
     };
 
+    const dismissableHashReferenceStart = autocompleteKind === "hash-references"
+      ? hashReferenceTrigger?.start
+      : undefined;
+    const dismissHashReferenceAt = hashReferenceDismissal.dismiss;
     const dismissAutocomplete = useCallback((restoreFocus = false): void => {
       if (!autocompleteKey) {
         return;
       }
-      setDismissedAutocompleteKey(autocompleteKey);
+      if (dismissableHashReferenceStart !== undefined) {
+        dismissHashReferenceAt(dismissableHashReferenceStart);
+      } else {
+        setDismissedAutocompleteKey(autocompleteKey);
+      }
       setActiveSkillIndex(0);
       setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
@@ -13383,7 +13399,13 @@ function useComposerController(props: ComposerProps) {
       if (restoreFocus) {
         requestAnimationFrame(() => inputRef.current?.focus());
       }
-    }, [autocompleteKey, clearHashReferenceSelection, emojiAutocomplete.setActiveIndex]);
+    }, [
+      autocompleteKey,
+      clearHashReferenceSelection,
+      dismissHashReferenceAt,
+      dismissableHashReferenceStart,
+      emojiAutocomplete.setActiveIndex,
+    ]);
 
     const handleAutocompleteKeyDown = (
       event: ReactKeyboardEvent<HTMLElement>,
