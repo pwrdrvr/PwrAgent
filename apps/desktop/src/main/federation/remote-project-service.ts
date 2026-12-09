@@ -3,12 +3,13 @@ import { constants } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, opendir, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { FederationRoleDeniedError } from "@pwragent/federation/federation-router";
-import type {
-  RegisteredRemoteProject,
-  RemoteProjectAction,
-  RemoteProjectLocation,
-  RemoteProjectResult,
-  RemoteProjectRequests,
+import {
+  REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE,
+  type RegisteredRemoteProject,
+  type RemoteProjectAction,
+  type RemoteProjectLocation,
+  type RemoteProjectResult,
+  type RemoteProjectRequests,
 } from "@pwragent/shared/contracts/remote-projects";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import type { EnsureDirectoryLaunchpadRequest } from "@pwragent/shared/contracts/agent";
@@ -45,6 +46,7 @@ type CloneReceipt = {
   result: Promise<RegisteredRemoteProject>;
   done: boolean;
   cancellable: boolean;
+  cancelled: boolean;
   controller: AbortController;
 };
 
@@ -80,10 +82,16 @@ export class RemoteProjectService {
     this.assertGrant(source);
     const request = parseRemoteProjectRequest(action, raw);
     switch (request.action) {
-      case "listRoots":
-        return { action: request.action, roots: await this.roots() };
-      case "browse":
-        return { action: request.action, ...await this.browse(request.location, request.filter) };
+      case "listRoots": {
+        const roots = await this.roots();
+        this.assertGrant(source);
+        return { action: request.action, roots };
+      }
+      case "browse": {
+        const page = await this.browse(request.location, request.filter);
+        this.assertGrant(source);
+        return { action: request.action, ...page };
+      }
       case "register": {
         const folder = await this.folder(request.location);
         return { action: request.action, project: await this.register(source, folder) };
@@ -92,9 +100,12 @@ export class RemoteProjectService {
         return { action: request.action, project: await this.clone(source, request) };
       case "cancelClone": {
         const receipt = this.receipts.get(this.receiptKey(source, request.requestId));
-        const requested = receipt?.cancellable === true;
-        if (requested) receipt.controller.abort(new Error("Cloning was cancelled."));
-        return { action: request.action, requested };
+        if (receipt?.cancellable) {
+          receipt.cancellable = false;
+          receipt.cancelled = true;
+          receipt.controller.abort(new Error(REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE));
+        }
+        return { action: request.action, requested: receipt?.cancelled === true };
       }
     }
   }
@@ -105,24 +116,40 @@ export class RemoteProjectService {
     }
   }
 
+  private configuredRoots(): string[] {
+    return this.options.roots().slice(0, MAX_ROOTS).filter((configured) => path.isAbsolute(configured)
+      && !/^[\\/]{2}/.test(configured) && !configured.split(/[\\/]/).includes("..") && !/\p{Cc}/u.test(configured));
+  }
+
+  private async canonicalRoot(configured: string): Promise<string | undefined> {
+    const canonical = await realpath(configured).catch(() => undefined);
+    if (!canonical || path.relative(configured, canonical) !== ""
+      || canonical === path.parse(canonical).root || /^[\\/]{2}/.test(canonical)
+      || !canonical.slice(path.parse(canonical).root.length).split(path.sep).every(isRemoteProjectFolderName)
+      || Buffer.byteLength(canonical) > REMOTE_PROJECT_MAX_PATH_BYTES) return undefined;
+    if (await lstat(canonical).then((info) => info.isDirectory(), () => false)) return canonical;
+  }
+
   private async roots(): Promise<string[]> {
     const result = new Set<string>();
-    for (const configured of this.options.roots().slice(0, MAX_ROOTS)) {
-      if (!path.isAbsolute(configured) || /^[\\/]{2}/.test(configured)
-        || configured.split(/[\\/]/).includes("..") || /\p{Cc}/u.test(configured)) continue;
-      const canonical = await realpath(configured).catch(() => undefined);
-      const configuredPath = path.resolve(configured);
-      if (!canonical || path.relative(configuredPath, canonical) !== ""
-        || canonical === path.parse(canonical).root || /^[\\/]{2}/.test(canonical)
-        || !canonical.slice(path.parse(canonical).root.length).split(path.sep).every(isRemoteProjectFolderName)
-        || Buffer.byteLength(canonical) > REMOTE_PROJECT_MAX_PATH_BYTES) continue;
-      if (await lstat(canonical).then((info) => info.isDirectory(), () => false)) result.add(canonical);
+    for (const configured of this.configuredRoots()) {
+      const canonical = await this.canonicalRoot(configured);
+      if (canonical) result.add(canonical);
     }
     return [...result];
   }
 
+  private async isAllowedRoot(root: string): Promise<boolean> {
+    if (!path.isAbsolute(root)) return false;
+    for (const configured of this.configuredRoots()) {
+      // A configured path can resolve only to its own canonical spelling.
+      if (path.relative(configured, root) === "" && await this.canonicalRoot(configured) === root) return true;
+    }
+    return false;
+  }
+
   private async folder({ root, segments }: RemoteProjectLocation): Promise<string> {
-    if (!(await this.roots()).includes(root)) throw new ProjectFolderUnavailable();
+    if (!(await this.isAllowedRoot(root))) throw new ProjectFolderUnavailable();
     let folder = root;
     try {
       for (const segment of segments) {
@@ -199,6 +226,7 @@ export class RemoteProjectService {
     const previous = this.receipts.get(key);
     if (previous) {
       if (previous.fingerprint !== fingerprint) throw new Error("This clone request ID was already used.");
+      if (previous.done && previous.cancelled) throw new Error(REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE);
       return previous.result;
     }
     if (this.activeClones >= MAX_ACTIVE_CLONES) throw new Error("The owning instance is busy cloning repositories. Try again shortly.");
@@ -213,11 +241,16 @@ export class RemoteProjectService {
     this.activeClones++;
     const controller = new AbortController();
     const result = this.cloneAndRegister(source, request, controller.signal, () => { receipt.cancellable = false; });
-    const receipt = { fingerprint, result, done: false, controller, cancellable: true };
+    const receipt = { fingerprint, result, done: false, controller, cancellable: true, cancelled: false };
     this.receipts.set(key, receipt);
     void result.then(
       () => { this.activeClones--; receipt.done = true; },
-      () => { this.activeClones--; this.receipts.delete(key); },
+      () => {
+        this.activeClones--;
+        // Keep accepted cancellation in the same bounded cache as completed clones.
+        if (receipt.cancelled) receipt.done = true;
+        else this.receipts.delete(key);
+      },
     );
     return result;
   }
@@ -287,7 +320,7 @@ export class RemoteProjectService {
     const verify = async () => {
       const current = await lstat(staging, { bigint: true });
       if (!claimed.isDirectory() || !current.isDirectory() || !sameDirectory(current, claimed)
-        || await realpath(staging) !== staging || !(await this.roots()).includes(root)) {
+        || await realpath(staging) !== staging || !(await this.isAllowedRoot(root))) {
         throw new ProjectFolderUnavailable();
       }
     };

@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import type { InvokeRemoteProject, RegisteredRemoteProject, RemoteProjectLocation, RemoteProjectRequests } from "@pwragent/shared/contracts/remote-projects";
+import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE, type InvokeRemoteProject, type RegisteredRemoteProject, type RemoteProjectLocation, type RemoteProjectRequests } from "@pwragent/shared/contracts/remote-projects";
 import { Select } from "../../components/Select";
 import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CloseIcon, FolderIcon } from "../../icons";
 import { useModalDialog } from "../../lib/useModalDialog";
@@ -132,6 +132,10 @@ export function RemoteProjectDialog({ instanceId, machine, invoke, returnFocus, 
     setSubmitError(undefined);
   };
 
+  const forgetCloneReceipt = (requestId: string) => {
+    if (cloneReceipt.current?.id === requestId) cloneReceipt.current = undefined;
+  };
+
   const submit = async () => {
     if (!canSubmit || operation.current || failed || added) return;
     if (mode === "clone" && !url.trim()) {
@@ -142,8 +146,8 @@ export function RemoteProjectDialog({ instanceId, machine, invoke, returnFocus, 
     operation.current = true;
     setBusy(true);
     setSubmitError(undefined);
+    let request: RemoteProjectRequests["clone"] | RemoteProjectRequests["register"] | undefined;
     try {
-      let request: RemoteProjectRequests["clone"] | RemoteProjectRequests["register"];
       if (mode === "clone") {
         const fields = {
           root, url: url.trim(),
@@ -159,7 +163,11 @@ export function RemoteProjectDialog({ instanceId, machine, invoke, returnFocus, 
       const response = await invoke(instanceId, request);
       if (response.action === "clone" || response.action === "register") setAdded(response.project);
     } catch (error) {
-      setSubmitError(errorMessage(error));
+      const message = errorMessage(error);
+      if (request?.action === "clone" && message.endsWith(REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE)) {
+        forgetCloneReceipt(request.requestId);
+      }
+      setSubmitError(message);
     } finally {
       operation.current = false;
       setBusy(false);
@@ -214,8 +222,11 @@ export function RemoteProjectDialog({ instanceId, machine, invoke, returnFocus, 
     setCancelling(true);
     try {
       const response = await invoke(instanceId, { action: "cancelClone", requestId });
-      if (response.action === "cancelClone" && !response.requested) setCancelling(false);
+      if (cloneReceipt.current?.id !== requestId) return;
+      if (response.action === "cancelClone" && response.requested) forgetCloneReceipt(requestId);
+      else setCancelling(false);
     } catch (error) {
+      if (!operation.current || cloneReceipt.current?.id !== requestId) return;
       setCancelling(false);
       setSubmitError(errorMessage(error));
     }

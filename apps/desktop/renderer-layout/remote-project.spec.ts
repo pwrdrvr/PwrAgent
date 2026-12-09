@@ -95,6 +95,22 @@ test("a pointer user can return to the only allowed root and open a sibling fold
   await expect(dialog.getByRole("button", { name: "Add docs" })).toBeEnabled();
 });
 
+for (const scenario of ["lost-ack", "lost-clone-reply"] as const) {
+  test(`retries a cancelled clone with a new request after ${scenario}`, async ({ page }) => {
+    await page.goto(`/remote-project.html?cancel-retry=${scenario}`);
+    await page.getByRole("button", { name: "New thread" }).hover();
+    await page.getByRole("menuitem", { name: "Add project on Build box / studio…" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("textbox", { name: "Repository URL" }).fill("https://git.example.org/team/orbit-web");
+    const submit = dialog.getByRole("button", { name: "Clone and add project" });
+    await submit.click();
+    await dialog.getByRole("button", { name: "Cancel clone" }).click();
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect(dialog.getByRole("button", { name: "Start chat in orbit-web" })).toBeVisible();
+  });
+}
+
 test("Escape dismisses the hovered New thread preview and reaches the focused composer", async ({ page }) => {
   await page.goto("/remote-project.html?external-focus");
   const composer = page.getByRole("textbox", { name: "Compose message" });

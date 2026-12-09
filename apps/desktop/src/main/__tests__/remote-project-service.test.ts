@@ -57,7 +57,13 @@ function clientFor(service: RemoteProjectService, flags: { grant: boolean; conta
     router, backend: {} as FederationBackendOperations,
     ...(flags.register === false ? {} : { remoteProjects: (source, action, input) => service.handle(source, action, input) }),
   });
-  return new FederationRemoteBackendClient(rpc);
+  return {
+    client: new FederationRemoteBackendClient(rpc),
+    disconnect: () => {
+      router.unregisterConnection("viewer");
+      rpc.rejectAll(new Error("Viewer disconnected"));
+    },
+  };
 }
 
 it("requires both the protocol capability and owner grant for every remote project action", async () => {
@@ -74,7 +80,7 @@ it("requires both the protocol capability and owner grant for every remote proje
         const register = vi.fn(async () => {});
         const clone = vi.fn(async () => {});
         const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => flags.grant, register, clone });
-        const client = clientFor(service, flags);
+        const { client } = clientFor(service, flags);
         for (const request of requests) {
           if (grant && supports && !contained) {
             await expect(client.remoteProject(request)).resolves.toHaveProperty("action", request.action);
@@ -87,8 +93,44 @@ it("requires both the protocol capability and owner grant for every remote proje
     }
   }
   const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register: async () => {} });
-  await expect(clientFor(service, { ...allow, register: false }).remoteProject({ action: "listRoots" }))
+  await expect(clientFor(service, { ...allow, register: false }).client.remoteProject({ action: "listRoots" }))
     .rejects.toMatchObject({ code: "method_not_found" });
+});
+
+it.each([[1, 1], [8, 1], [32, 1], [32, 4], [32, 8]])(
+  "validates only the selected root when browsing %i configured roots %i times", async (rootCount, visits) => {
+    const others = await Promise.all(Array.from({ length: rootCount - 1 }, (_, index) =>
+      mkdtemp(path.join(home, `other-${index}-`))));
+    await mkdir(path.join(root, "docs"));
+    const service = new RemoteProjectService({ roots: () => [...others, root], canManageProjects: () => true, register: vi.fn() });
+    const { client } = clientFor(service, { grant: true, contained: false, supports: true });
+    vi.mocked(realpath).mockClear();
+    for (let visit = 0; visit < visits; visit++) {
+      await expect(client.remoteProject({ action: "browse", location: { root, segments: ["docs"] } }))
+        .resolves.toEqual({ action: "browse", folders: [], truncated: false });
+    }
+    expect(vi.mocked(realpath).mock.calls.length, "filesystem canonicalizations").toBe(visits * 2);
+    expect(new Set(vi.mocked(realpath).mock.calls.map(([directory]) => directory))).toEqual(new Set([root, path.join(root, "docs")]));
+  },
+);
+
+it.each(["listRoots", "browse"] as const)("discards an in-flight %s read when its grant is revoked", async (action) => {
+  const reading = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  vi.mocked(realpath).mockImplementationOnce(async () => {
+    reading.resolve();
+    await resume.promise;
+    return root;
+  });
+  let granted = true;
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => granted, register: vi.fn() });
+  const { client } = clientFor(service, { grant: true, contained: false, supports: true });
+  const request = action === "browse" ? { action, location: { root, segments: [] } } : { action };
+  const refused = expect(client.remoteProject(request)).rejects.toMatchObject({ code: "capability_denied" });
+  await reading.promise;
+  granted = false;
+  resume.resolve();
+  await refused;
 });
 
 it("allows a real project folder and excludes symlinks, junctions, parents, and ungranted roots", async () => {
@@ -136,6 +178,18 @@ it("refuses a configured root replaced by a symlink and roots that are files", a
   await symlink(path.join(home, "old-root"), root, "junction");
   await expect(service.handle("viewer", "register", { action: "register", location: { root, segments: [] } })).rejects.toThrow("outside the allowed");
   expect(register).not.toHaveBeenCalled();
+});
+
+it("never probes malformed roots or valid roots beyond the configuration limit", async () => {
+  const overflow = await mkdtemp(path.join(home, "overflow-"));
+  const invalid = ["relative", "//server/share", "\\\\server\\share", `${root}\0`, `${root}${path.sep}..${path.sep}workspace`];
+  const configured = [root, ...invalid, ...Array<string>(31 - invalid.length).fill("relative"), overflow];
+  const service = new RemoteProjectService({ roots: () => configured, canManageProjects: () => true, register: vi.fn() });
+  vi.mocked(realpath).mockClear();
+  await expect(service.handle("viewer", "listRoots", { action: "listRoots" })).resolves.toEqual({ action: "listRoots", roots: [root] });
+  await expect(service.handle("viewer", "browse", { action: "browse", location: { root: overflow, segments: [] } }))
+    .rejects.toThrow("outside the allowed");
+  expect(vi.mocked(realpath).mock.calls).toEqual([[root]]);
 });
 
 it("never removes an unrelated folder that replaced a clone's staging directory", async () => {
@@ -448,4 +502,96 @@ it("cancels only the requesting viewer's unfinished checkout and removes its par
   await failed;
   await expect(stat(path.join(root, "sample"))).rejects.toMatchObject({ code: "ENOENT" });
   expect(register).not.toHaveBeenCalled();
+});
+
+async function replayCancelledClone(testRoot: string, {
+  copies, afterCleanup, scheduler, cleanupFails = false,
+}: { copies: number; afterCleanup: boolean; scheduler?: fc.Scheduler; cleanupFails?: boolean }) {
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const clone = vi.fn<(options: { signal: AbortSignal }) => Promise<void>>().mockResolvedValue(undefined)
+    .mockImplementationOnce(async ({ signal }) => {
+      started.resolve();
+      await resume.promise;
+      signal.throwIfAborted();
+    });
+  const register = vi.fn(async () => {});
+  const service = new RemoteProjectService({ roots: () => [testRoot], canManageProjects: () => true, register, clone });
+  const flags = { grant: true, contained: false, supports: true };
+  const first = clientFor(service, flags);
+  const request = cloneRequest(testRoot);
+  const disconnect = expect(first.client.remoteProject(request)).rejects.toThrow("Viewer disconnected");
+  await started.promise;
+  const cancelled = expect(service.handle("viewer", "clone", request)).rejects
+    .toThrow(cleanupFails ? "could not safely clean up" : "Cloning was cancelled");
+  await expect(first.client.remoteProject({ action: "cancelClone", requestId: request.requestId }))
+    .resolves.toMatchObject({ requested: true });
+  first.disconnect();
+  await disconnect;
+
+  if (afterCleanup) {
+    resume.resolve();
+    await cancelled;
+  }
+  const reconnected = clientFor(service, flags).client;
+  const replies = Array.from({ length: copies }, (_, index) => scheduler
+    ? scheduler.schedule(Promise.resolve(), `replay ${index}`).then(() => reconnected.remoteProject(request))
+    : reconnected.remoteProject(request));
+  const results = Promise.allSettled(replies);
+  // Schedule request deliveries only. The filesystem settles independently.
+  await scheduler?.waitAll();
+  resume.resolve();
+  await cancelled;
+  expect((await results).map((result) => result.status === "rejected" ? result.reason.message : "cloned"))
+    .toEqual(Array.from({ length: copies }, () => expect.stringContaining("Cloning was cancelled")));
+  expect(clone).toHaveBeenCalledTimes(1);
+  expect(register).not.toHaveBeenCalled();
+  await expect(reconnected.remoteProject({ action: "cancelClone", requestId: request.requestId }))
+    .resolves.toMatchObject({ requested: true });
+  await expect(reconnected.remoteProject(cloneRequest(testRoot, "fresh-attempt"))).resolves.toMatchObject({ action: "clone" });
+  expect(clone).toHaveBeenCalledTimes(2);
+  expect(register).toHaveBeenCalledTimes(1);
+}
+
+it("does not clone again when a disconnected viewer replays after accepted cancellation", async () => {
+  await replayCancelledClone(root, { copies: 1, afterCleanup: true });
+});
+
+it("replays the accepted cancellation if the original cleanup failed", async () => {
+  vi.mocked(rm).mockRejectedValueOnce(new Error("File handle still open"));
+  await replayCancelledClone(root, { copies: 1, afterCleanup: true, cleanupFails: true });
+});
+
+it("keeps cancellation across duplicate request delivery during and after cleanup", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: 1, max: 3 }), fc.boolean(),
+    async (scheduler, copies, afterCleanup) => {
+      const testRoot = await mkdtemp(path.join(root, "cancel-"));
+      await replayCancelledClone(testRoot, { copies, afterCleanup, scheduler });
+    }), { numRuns: dstRunCount(4) });
+});
+
+it("bounds concurrent checkouts and frees a clone slot after cancellation", async () => {
+  const complete = Promise.withResolvers<void>();
+  const clone = vi.fn(async ({ url, signal }: { url: string; signal: AbortSignal }) => {
+    if (url === URL) await complete.promise;
+    signal.throwIfAborted();
+  });
+  const service = new RemoteProjectService({ roots: () => [root], canManageProjects: () => true, register: vi.fn(async () => {}), clone });
+  const firstRequest = cloneRequest(root);
+  const nextRequest = { ...cloneRequest(root, "second"), folderName: "second" };
+  const thirdRequest = { ...cloneRequest(root, "third"), folderName: "third", url: "https://github.com/example/third.git" };
+  const attempts = Promise.allSettled([service.handle("viewer", "clone", firstRequest), service.handle("viewer", "clone", nextRequest)]);
+  try {
+    await expect(service.handle("viewer", "clone", thirdRequest)).rejects.toThrow("busy cloning");
+    await expect(service.handle("viewer", "cancelClone", { action: "cancelClone", requestId: firstRequest.requestId }))
+      .resolves.toMatchObject({ requested: true });
+  } finally {
+    complete.resolve();
+    await attempts;
+  }
+  expect(await attempts).toMatchObject([
+    { status: "rejected", reason: expect.objectContaining({ message: "Cloning was cancelled." }) },
+    { status: "fulfilled", value: { action: "clone" } },
+  ]);
+  await expect(service.handle("viewer", "clone", thirdRequest)).resolves.toMatchObject({ action: "clone" });
 });

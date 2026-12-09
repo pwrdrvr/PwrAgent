@@ -1,4 +1,5 @@
 export const REMOTE_PROJECT_MANAGEMENT_CAPABILITY = "remote_project_management_v1";
+export const REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE = "Cloning was cancelled.";
 
 export type RemoteProjectLocation = {
   root: string;

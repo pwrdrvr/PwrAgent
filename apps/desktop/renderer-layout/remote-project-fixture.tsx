@@ -11,6 +11,8 @@ const params = new URLSearchParams(location.search);
 document.documentElement.dataset.theme = params.get("theme") ?? "dark";
 const rootPath = "/home/outpost/workspace";
 const target = { instanceId: "fixture-linux", label: "Build box / studio", availability: "available" } as const;
+let firstCloneId: string | undefined;
+const cancelledClone = Promise.withResolvers<void>();
 const invoke: InvokeRemoteProject = async (_instanceId, request) => {
   switch (request.action) {
     case "listRoots": return { action: request.action, roots: params.has("one-root") ? [rootPath] : [rootPath, "/srv/team"] };
@@ -21,9 +23,21 @@ const invoke: InvokeRemoteProject = async (_instanceId, request) => {
         truncated: params.has("wide") && request.location.segments.length === 0 };
     }
     case "clone":
+      if (params.has("cancel-retry")) {
+        if (!firstCloneId) {
+          firstCloneId = request.requestId;
+          await cancelledClone.promise;
+          throw new Error(params.get("cancel-retry") === "lost-ack" ? "handler_failed: Cloning was cancelled." : "Viewer disconnected");
+        }
+        if (firstCloneId === request.requestId) throw new Error("handler_failed: Cloning was cancelled.");
+      }
       if (request.url.includes("/private")) throw new Error("The repository could not be accessed. Check Git credentials on the owning instance.");
       return { action: request.action, project: { directoryKey: `directory:${rootPath}/orbit-web`, directoryPath: `${rootPath}/orbit-web`, directoryLabel: "orbit-web" } };
-    case "cancelClone": return { action: request.action, requested: false };
+    case "cancelClone":
+      if (request.requestId !== firstCloneId) return { action: request.action, requested: false };
+      cancelledClone.resolve();
+      if (params.get("cancel-retry") === "lost-ack") throw new Error("Cancellation reply lost");
+      return { action: request.action, requested: true };
     case "register": {
       const name = request.location.segments.at(-1) ?? "workspace";
       const directoryPath = [request.location.root, ...request.location.segments].join("/");
