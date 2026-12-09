@@ -3393,7 +3393,10 @@ describe("DesktopBackendRegistry", () => {
     }
     await new Promise<void>((resolve, reject) => {
       const args = ["-C", repoPath, "init", "-b", "main"];
-      const options = { encoding: "utf8" as const, env: gitTestEnv, maxBuffer: 1024 * 1024 * 10 };
+      const env = process.env.PWRAGENT_ARCHIVE_XCRUN_NO_CACHE === "1"
+        ? { ...gitTestEnv, xcrun_nocache: "1" }
+        : gitTestEnv;
+      const options = { encoding: "utf8" as const, env, maxBuffer: 1024 * 1024 * 10 };
       record("before", { executable, path: gitTestEnv.PATH, developerDir: gitTestEnv.DEVELOPER_DIR });
       const child = execFile(executable, args, options, error => {
         record("callback");
