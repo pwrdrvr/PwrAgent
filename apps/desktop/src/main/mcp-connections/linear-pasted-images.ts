@@ -22,6 +22,7 @@ import type { SandboxerCleanupTransport } from "./sandboxer-pr-cleanup";
  */
 
 const EXTRACT_IMAGES_TOOL = "extract_images";
+const LINEAR_SCOPE_NAME = "pwragent-linear-paste";
 const IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 /** Matches the composer's own ceiling on a pasted image before it resizes. */
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -29,6 +30,11 @@ const FETCH_TIMEOUT_MS = 60_000;
 const DIRECT_FETCH_TIMEOUT_MS = 15_000;
 /** A signature this close to expiring is left to the MCP. */
 const SIGNATURE_EXPIRY_MARGIN_MS = 10_000;
+
+// The MCP gateway shares one bridge grant among sessions with the same scope
+// key, and closing any of them revokes it. Concurrent Linear pastes overlap on
+// the same connection, so each session gets its own key and closes only itself.
+let sessionCount = 0;
 
 export type LinearPastedImagesOptions = {
   /** The Linear connections to try in order, or `undefined` when the setting is off. */
@@ -203,7 +209,7 @@ async function fetchThroughConnections(
     try {
       session = await options.openSession({
         connectionId,
-        scopeKey: JSON.stringify(["pwragent-linear-paste"]),
+        scopeKey: JSON.stringify([LINEAR_SCOPE_NAME, String(sessionCount += 1)]),
         signal,
       });
       const result = await session.callTool(EXTRACT_IMAGES_TOOL, {
