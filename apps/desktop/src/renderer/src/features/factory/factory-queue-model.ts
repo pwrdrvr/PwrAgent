@@ -133,6 +133,108 @@ export function isTombstonePhase(phase: FactoryQueueRuntimeEntry["phase"] | unde
   return phase === "merged" || phase === "queued" || phase === "sent" || phase === "snoozed" || phase === "marked_ready" || phase === "approved";
 }
 
+/**
+ * Canonical fleet-unique Queue row identifier shared by Queue partitioning,
+ * Board navigation, Fleet health subjects, and ActionReceipt target links.
+ */
+export function factoryQueueItemId(projectKey: string, rowKey: string): string {
+  return `${projectKey}::${rowKey}`;
+}
+
+/** Canonical Queue row identifier for a local pre-PR item (`localItemToFactoryRow`). */
+export function factoryLocalQueueItemId(
+  localItem: Pick<FactoryLocalItem, "projectKey" | "key">,
+): string {
+  return factoryQueueItemId(localItem.projectKey, localItem.key);
+}
+
+/** Canonical Queue row identifier for an inventory GitHub pull request (`factoryRows`). */
+export function factoryPrQueueItemId(params: {
+  projectKey: string;
+  repositoryId: string | undefined;
+  prNumber: number;
+}): string {
+  return factoryQueueItemId(params.projectKey, `github:${params.repositoryId}:${params.prNumber}`);
+}
+
+export interface FactoryReceiptTargetSpec {
+  projectKey?: string;
+  /** Canonical queue item ID (from `factoryQueueItemId` / `factoryLocalQueueItemId` / `factoryPrQueueItemId`). */
+  itemId?: string;
+  /** For Open PR actions: match by PR number within `projectKey`. */
+  prNumber?: number;
+  /** For Open PR actions: match by normalized PR URL within `projectKey`. */
+  prUrl?: string;
+  /** For local pre-PR / continuation actions: match by owning threadRef within `projectKey`. */
+  localThreadRef?: string;
+  /** When true (`start_next_chunk`), match only once the local row reflects the refreshed run. */
+  requireRefreshedContinuation?: boolean;
+}
+
+function normalizeReceiptPrUrl(url: string | undefined): string | undefined {
+  const trimmed = url?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * Resolves an ActionReceipt target strictly against materialized Queue/Board items.
+ * Returns `undefined` when no matching row exists yet — callers must keep the receipt
+ * pending and NEVER fall back to an unrelated Ready-to-land PR at rail[0].
+ */
+export function resolveFactoryReceiptTargetItem<
+  T extends Pick<FactoryQueueItem, "id" | "projectKey" | "section" | "row" | "localItem">,
+>(
+  target: FactoryReceiptTargetSpec,
+  items: readonly T[],
+): T | undefined {
+  const matchesProject = (item: T) => !target.projectKey || item.projectKey === target.projectKey;
+  const matchesContinuation = (item: T) => (
+    !target.requireRefreshedContinuation
+    || !item.localItem?.continuation
+    || Boolean(item.localItem?.agentRunning)
+  );
+
+  // Open PR receipts target a PR row (never a stale pre-PR local row or unrelated PR).
+  if (target.prNumber !== undefined || target.prUrl) {
+    const normalizedUrl = normalizeReceiptPrUrl(target.prUrl);
+    const prMatch = items.find((item) => {
+      if (!matchesProject(item)) return false;
+      if (
+        target.prNumber !== undefined
+        && (item.row.pr?.number === target.prNumber || item.row.run?.prNumber === target.prNumber)
+      ) {
+        return true;
+      }
+      if (normalizedUrl) {
+        const itemPrUrl = normalizeReceiptPrUrl(item.row.pr?.url ?? item.row.run?.prUrl);
+        if (itemPrUrl === normalizedUrl) return true;
+      }
+      return false;
+    });
+    if (prMatch) return prMatch;
+    if (target.itemId) {
+      return items.find((item) => matchesProject(item) && item.id === target.itemId);
+    }
+    return undefined;
+  }
+
+  if (target.itemId) {
+    const exact = items.find((item) => matchesProject(item) && item.id === target.itemId && matchesContinuation(item));
+    if (exact) return exact;
+  }
+
+  if (target.localThreadRef) {
+    return items.find((item) => (
+      matchesProject(item)
+      && item.localItem?.threadRef === target.localThreadRef
+      && matchesContinuation(item)
+    ));
+  }
+
+  return undefined;
+}
+
 function resolveChecksState(row: FactoryRow, evidence?: FactoryEvidenceSnapshot): FactoryQueueInput["checks"] {
   if (evidence && evidence.revisionState === "current") {
     if (evidence.ci === "failed" || evidence.ci === "conflict") return "failed";
@@ -617,7 +719,7 @@ export function buildFactoryQueueItem(params: {
     isBot: isFactoryBotAuthor(pr?.activity?.author, pr?.activity?.isBot),
     author: pr?.activity?.author,
     hasOwningThread: Boolean(pr?.localState?.threads.length || row.linkedThread || factoryRunHasThread(run)),
-    id: `${projectKey}::${row.key}`,
+    id: factoryQueueItemId(projectKey, row.key),
     projectKey,
     projectLabel,
     repositorySlug,
@@ -698,7 +800,7 @@ function buildFactoryLocalQueueItem(params: {
     : undefined;
 
   return {
-    id: `${projectKey}::${row.key}`,
+    id: factoryQueueItemId(projectKey, row.key),
     projectKey,
     projectLabel,
     repositorySlug,

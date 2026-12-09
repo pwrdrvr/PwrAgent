@@ -268,10 +268,15 @@ export interface FactoryBacklogViewProps {
   threadStalenessByKey?: ReadonlyMap<string, ThreadTodoStalenessThreadContext>;
   /** Optional policy, federation, attempt, and read-health context for Who acts + Dry-run plan. */
   autopilotSnapshot?: FactoryAutopilotProjectSnapshot;
+  autopilotSnapshotsByProject?: Readonly<Record<string, FactoryAutopilotProjectSnapshot | undefined>>;
   federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
+  federationPoliciesByRepo?: Readonly<Record<string, FactoryFederationRepositoryPolicySummary | undefined>>;
   attemptsByItem?: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
   readHealthBySource?: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
   onGoLive?: (params: {
+    projectKey: string;
+    projectLabel?: string;
+    planProjectKey: string;
     dispatchedRows: readonly FactoryDryRunPlanRow[];
     linearTeamKey?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
@@ -412,7 +417,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     onTodosRefresh,
     threadStalenessByKey,
     autopilotSnapshot,
+    autopilotSnapshotsByProject,
     federationPolicySummary,
+    federationPoliciesByRepo,
     attemptsByItem,
     readHealthBySource,
     onGoLive,
@@ -580,7 +587,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const pipelineIssues = activeLoopMeta?.pipelineIssues ?? [];
   const loopLive = Boolean(activeLoopMeta?.live);
   const liveAvailable = Boolean(activeLoopMeta?.liveAvailable);
-  const [goLiveDialogOpen, setGoLiveDialogOpen] = useState(false);
+  const [goLiveTargetProjectKey, setGoLiveTargetProjectKey] = useState<string | undefined>(undefined);
+  const [goLivePreviewSnapshot, setGoLivePreviewSnapshot] = useState<FactoryDeliveryLoopSnapshot | undefined>(undefined);
+  const [goLivePreparing, setGoLivePreparing] = useState(false);
 
   const localHostRef = useMemo<FactoryHostRef>(() => ({
     hostId: localInstanceId || "local",
@@ -589,16 +598,63 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     online: true,
   }), [localInstanceId, localMachineLabel]);
 
+  const resolveProjectAutopilotSnapshot = useCallback((projectKey: string): FactoryAutopilotProjectSnapshot | undefined => {
+    if (autopilotSnapshotsByProject && projectKey in autopilotSnapshotsByProject) {
+      return autopilotSnapshotsByProject[projectKey];
+    }
+    return projectKey === deliveryLoopProject?.key ? autopilotSnapshot : undefined;
+  }, [autopilotSnapshot, autopilotSnapshotsByProject, deliveryLoopProject?.key]);
+
+  const resolveProjectFederationPolicy = useCallback((projectKey: string): FactoryFederationRepositoryPolicySummary | undefined => {
+    const project = projectByKey.get(projectKey);
+    if (federationPoliciesByRepo && project) {
+      const repoKey = project.repositoryKey?.toLowerCase()
+        ?? (project.origin ? `github.com/${project.origin.owner}/${project.origin.repository}`.toLowerCase() : undefined);
+      if (repoKey && repoKey in federationPoliciesByRepo) {
+        return federationPoliciesByRepo[repoKey];
+      }
+    }
+    return projectKey === deliveryLoopProject?.key ? federationPolicySummary : undefined;
+  }, [deliveryLoopProject?.key, federationPoliciesByRepo, federationPolicySummary, projectByKey]);
+
+  const resolveProjectOwnerHost = useCallback((projectKey: string): FactoryHostRef => {
+    const project = projectByKey.get(projectKey);
+    if (project?.remoteOnly) {
+      const fed = resolveProjectFederationPolicy(projectKey);
+      const peerHost = fed?.hosts.find((h) => !h.isLocal && h.hasCheckout)
+        ?? fed?.hosts.find((h) => !h.isLocal);
+      if (peerHost) {
+        return {
+          hostId: peerHost.instanceId,
+          label: peerHost.instanceLabel,
+          local: false,
+          online: peerHost.status === "connected",
+        };
+      }
+      const peer = project.peers?.[0];
+      if (peer) {
+        return {
+          hostId: peer.instanceId,
+          label: peer.instanceLabel,
+          local: false,
+          online: true,
+        };
+      }
+    }
+    return localHostRef;
+  }, [localHostRef, projectByKey, resolveProjectFederationPolicy]);
+
   const dryRunPlanByProject = useMemo(() => {
     const map = new Map<string, ReturnType<typeof deriveFactoryDryRunPlan>>();
     for (const snap of scopedLoopSnapshots) {
       const meta = loopMetaByProject.get(snap.projectKey);
+      const ownerHost = resolveProjectOwnerHost(snap.projectKey);
       map.set(
         snap.projectKey,
         deriveFactoryDryRunPlan({
           projectKey: snap.projectKey,
           snapshot: snap,
-          ownerLabel: localHostRef.label,
+          ownerLabel: ownerHost.label,
           wipCap: meta?.wipCap ?? 2,
           attemptsByItemKey: attemptsByItem,
           readHealthBySource,
@@ -607,7 +663,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       );
     }
     return map;
-  }, [attemptsByItem, localHostRef.label, loopMetaByProject, readHealthBySource, scopedLoopSnapshots]);
+  }, [attemptsByItem, loopMetaByProject, readHealthBySource, resolveProjectOwnerHost, scopedLoopSnapshots]);
 
   const dryRunPlan = activeLoopSnapshot ? dryRunPlanByProject.get(activeLoopSnapshot.projectKey) : undefined;
 
@@ -619,19 +675,30 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     return map;
   }, [dryRunPlanByProject]);
 
+  const activeAutopilotSnapshot = activeLoopSnapshot
+    ? resolveProjectAutopilotSnapshot(activeLoopSnapshot.projectKey)
+    : autopilotSnapshot;
+  const activeFederationPolicy = activeLoopSnapshot
+    ? resolveProjectFederationPolicy(activeLoopSnapshot.projectKey)
+    : federationPolicySummary;
+  const activeOwnerHost = activeLoopSnapshot
+    ? resolveProjectOwnerHost(activeLoopSnapshot.projectKey)
+    : localHostRef;
+
   const loopAuthoritySummary = useMemo(() => {
     if (!activeLoopSnapshot) return undefined;
     const summary = deriveFactoryAuthoritySummary({
       projectKey: activeLoopSnapshot.projectKey,
       localHost: localHostRef,
-      autopilotMode: autopilotSnapshot?.policy.autopilot.mode ?? "off",
+      ...(activeOwnerHost.local ? {} : { remoteOwner: activeOwnerHost }),
+      autopilotMode: activeAutopilotSnapshot?.policy.autopilot.mode ?? "off",
       deliveryLoop: {
         enrolled: loopEnrolled,
         live: loopLive,
         wipCap,
         lastEvaluatedAt: activeLoopSnapshot.lastTick?.evaluatedAt,
       },
-      federationPolicy: federationPolicySummary,
+      federationPolicy: activeFederationPolicy,
       now: Date.now(),
     });
     // Compact Backlog view shows Autopilot, Delivery loop, and Landing ("Who acts").
@@ -639,16 +706,18 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       ...summary,
       rows: summary.rows.filter((r) => r.id === "mode" || r.id === "loop" || r.id === "land" || r.id === "owner"),
     };
-  }, [activeLoopSnapshot, autopilotSnapshot?.policy.autopilot.mode, federationPolicySummary, localHostRef, loopEnrolled, loopLive, wipCap]);
+  }, [activeAutopilotSnapshot?.policy.autopilot.mode, activeFederationPolicy, activeLoopSnapshot, activeOwnerHost, localHostRef, loopEnrolled, loopLive, wipCap]);
 
-  const loopLandingGates = useMemo(() => {
-    if (!activeLoopSnapshot) return undefined;
-    const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicySummary, localHostRef);
-    const isRepo = Boolean(autopilotSnapshot?.repoPolicyFound || autopilotSnapshot?.policy.source.found);
+  const deriveLandingGatesForSnapshot = useCallback((snapshot: FactoryDeliveryLoopSnapshot) => {
+    const ap = resolveProjectAutopilotSnapshot(snapshot.projectKey);
+    const fed = resolveProjectFederationPolicy(snapshot.projectKey);
+    const ownerHost = resolveProjectOwnerHost(snapshot.projectKey);
+    const refineryDesc = resolveFactoryRefineryDescriptor(fed, ownerHost);
+    const isRepo = Boolean(ap?.repoPolicyFound || ap?.policy.source.found);
     return deriveFactoryLandingGates({
-      requiredCheckCount: activeLoopSnapshot.config.requiredChecks.length || undefined,
-      managedReviewEnabled: (autopilotSnapshot?.policy.review.maxRounds ?? 3) > 0,
-      requiredHumanApprovals: autopilotSnapshot?.policy.riskRouting?.allowGithubApprovedReady !== false ? 1 : 0,
+      requiredCheckCount: snapshot.config.requiredChecks.length || undefined,
+      managedReviewEnabled: (ap?.policy.review.maxRounds ?? 3) > 0,
+      requiredHumanApprovals: ap?.policy.riskRouting?.allowGithubApprovedReady !== false ? 1 : 0,
       policySource: isRepo ? "factory-md" : "defaults",
       refinery: {
         enabled: refineryDesc.enabled,
@@ -656,7 +725,58 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         online: refineryDesc.healthy,
       },
     });
-  }, [activeLoopSnapshot, autopilotSnapshot, federationPolicySummary, localHostRef]);
+  }, [resolveProjectAutopilotSnapshot, resolveProjectFederationPolicy, resolveProjectOwnerHost]);
+
+  const loopLandingGates = useMemo(() => {
+    if (!activeLoopSnapshot) return undefined;
+    return deriveLandingGatesForSnapshot(activeLoopSnapshot);
+  }, [activeLoopSnapshot, deriveLandingGatesForSnapshot]);
+
+  const goLiveTargetSnapshot = useMemo(() => {
+    if (!goLiveTargetProjectKey) return undefined;
+    const current = snapshotByProject.get(goLiveTargetProjectKey);
+    if (current?.lastTick) return current;
+    if (goLivePreviewSnapshot?.projectKey === goLiveTargetProjectKey) return goLivePreviewSnapshot;
+    return current;
+  }, [goLivePreviewSnapshot, goLiveTargetProjectKey, snapshotByProject]);
+
+  const goLiveTargetProject = goLiveTargetProjectKey
+    ? (projectByKey.get(goLiveTargetProjectKey) ?? (goLiveTargetProjectKey === deliveryLoopProject?.key ? deliveryLoopProject : undefined))
+    : undefined;
+
+  const goLiveTargetPlan = useMemo(() => {
+    if (!goLiveTargetProjectKey || !goLiveTargetSnapshot) return undefined;
+    const existing = dryRunPlanByProject.get(goLiveTargetProjectKey);
+    if (existing && goLiveTargetSnapshot === snapshotByProject.get(goLiveTargetProjectKey)) {
+      return existing;
+    }
+    const meta = computeProjectDeliveryLoopMeta(goLiveTargetSnapshot);
+    const ownerHost = resolveProjectOwnerHost(goLiveTargetProjectKey);
+    return deriveFactoryDryRunPlan({
+      projectKey: goLiveTargetSnapshot.projectKey,
+      snapshot: goLiveTargetSnapshot,
+      ownerLabel: ownerHost.label,
+      wipCap: meta.wipCap,
+      attemptsByItemKey: attemptsByItem,
+      readHealthBySource,
+      now: goLiveTargetSnapshot.lastTick?.evaluatedAt ?? Date.now(),
+    });
+  }, [attemptsByItem, dryRunPlanByProject, goLiveTargetProjectKey, goLiveTargetSnapshot, readHealthBySource, resolveProjectOwnerHost, snapshotByProject]);
+
+  const goLiveTargetGates = useMemo(() => {
+    if (!goLiveTargetSnapshot) return undefined;
+    return deriveLandingGatesForSnapshot(goLiveTargetSnapshot);
+  }, [deriveLandingGatesForSnapshot, goLiveTargetSnapshot]);
+
+  const goLiveTargetTeamKey = useMemo(() => {
+    if (!goLiveTargetProjectKey || !goLiveTargetSnapshot) return "";
+    return (
+      linearTeamByProject?.[goLiveTargetProjectKey]
+      ?? (goLiveTargetProjectKey === deliveryLoopProject?.key ? linearTeamKey : undefined)
+      ?? goLiveTargetSnapshot.config.linearTeamKey
+      ?? ""
+    ).trim();
+  }, [deliveryLoopProject?.key, goLiveTargetProjectKey, goLiveTargetSnapshot, linearTeamByProject, linearTeamKey]);
   const trackerAvailability = useMemo(
     () => (activeLoopSnapshot ? resolveTrackerAvailability(activeLoopSnapshot) : undefined),
     [activeLoopSnapshot],
@@ -1009,10 +1129,58 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     });
   };
 
+  // Single activation entry point for BOTH the Delivery loop header `Live` toggle
+  // and the Dry-run plan `Go live` button: ensures a preview exists for the exact
+  // selected project and opens `FactoryGoLiveConfirm` before any `set_mode live`.
+  const handleRequestGoLive = async () => {
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || !liveAvailable || loopLive || deliveryLoopBusy || goLiveSubmitting || goLivePreparing) {
+      return;
+    }
+    const targetProjectKey = activeLoopSnapshot.projectKey;
+    setActionError("");
+    if (activeLoopSnapshot.lastTick) {
+      setGoLivePreviewSnapshot(undefined);
+      setGoLiveTargetProjectKey(targetProjectKey);
+      return;
+    }
+    setGoLivePreparing(true);
+    try {
+      const outcome = await onDeliveryLoopCommand({
+        action: "evaluate_tick",
+        projectKey: targetProjectKey,
+        dryRunOverride: true,
+      });
+      if (outcome === false) {
+        setActionError("Could not run delivery-loop dry run before going live.");
+        return;
+      }
+      if (outcome && typeof outcome === "object" && !outcome.ok) {
+        setActionError(outcome.error || "Could not run delivery-loop dry run before going live.");
+        return;
+      }
+      if (outcome && typeof outcome === "object" && "snapshot" in outcome) {
+        if (outcome.snapshot.projectKey !== targetProjectKey) {
+          setActionError("Dry-run preview returned a different repository. Re-run dry-run before going live.");
+          return;
+        }
+        setGoLivePreviewSnapshot(outcome.snapshot);
+      }
+      setGoLiveTargetProjectKey(targetProjectKey);
+    } catch (cause) {
+      setActionError(formatFactoryError(cause, "Could not run delivery-loop dry run before going live."));
+    } finally {
+      setGoLivePreparing(false);
+    }
+  };
+
   const handleSetMode = (mode: "dry_run" | "live") => {
-    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy) return;
+    if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy || goLivePreparing) return;
     if (activeLoopSnapshot.config.mode === mode) return;
-    void onDeliveryLoopCommand({ action: "set_mode", projectKey: activeLoopSnapshot.projectKey, mode });
+    if (mode === "live") {
+      void handleRequestGoLive();
+      return;
+    }
+    void onDeliveryLoopCommand({ action: "set_mode", projectKey: activeLoopSnapshot.projectKey, mode: "dry_run" });
   };
 
   const handleRunDryRun = async () => {
@@ -1115,8 +1283,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 aria-label="Delivery loop project"
                 value={activeLoopSnapshot.projectKey}
                 options={loopProjectOptions}
-                disabled={deliveryLoopBusy}
-                onChange={setSelectedLoopProjectKey}
+                disabled={deliveryLoopBusy || goLivePreparing}
+                onChange={(nextProjectKey) => {
+                  setGoLiveTargetProjectKey(undefined);
+                  setGoLivePreviewSnapshot(undefined);
+                  setSelectedLoopProjectKey(nextProjectKey);
+                }}
               />
             ) : null}
             <div className="factory-loop-card__enroll">
@@ -1138,7 +1310,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     type="button"
                     className="factory-view-switch__button"
                     aria-pressed={!loopLive}
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
                     onClick={() => handleSetMode("dry_run")}
                   >
                     Dry run
@@ -1147,8 +1319,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     type="button"
                     className="factory-view-switch__button"
                     aria-pressed={loopLive}
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                    onClick={() => handleSetMode("live")}
+                    disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
+                    onClick={() => void handleRequestGoLive()}
                   >
                     Live
                   </button>
@@ -1219,7 +1391,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   ? () => void handleRunDryRun()
                   : undefined}
                 onGoLive={liveAvailable && onDeliveryLoopCommand
-                  ? () => setGoLiveDialogOpen(true)
+                  ? () => void handleRequestGoLive()
                   : undefined}
                 onPauseLoop={onDeliveryLoopCommand
                   ? () => handleSetMode("dry_run")
@@ -1765,38 +1937,64 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       ) : null}
 
       {fullAccessGate.fullAccessRiskDialog}
-      {goLiveDialogOpen && dryRunPlan ? (
+      {goLiveTargetProjectKey && goLiveTargetPlan && goLiveTargetSnapshot ? (
         <FactoryGoLiveConfirm
-          plan={dryRunPlan}
-          gates={loopLandingGates}
-          ownerLabel={localHostRef.label}
+          plan={goLiveTargetPlan}
+          projectKey={goLiveTargetProjectKey}
+          projectLabel={goLiveTargetProject?.label ?? projectLabelByKey.get(goLiveTargetProjectKey) ?? goLiveTargetProjectKey}
+          gates={goLiveTargetGates}
+          ownerLabel={resolveProjectOwnerHost(goLiveTargetProjectKey).label}
           busy={Boolean(deliveryLoopBusy || goLiveSubmitting)}
           onClose={() => {
-            if (!goLiveSubmitting) setGoLiveDialogOpen(false);
+            if (!goLiveSubmitting) {
+              setGoLiveTargetProjectKey(undefined);
+              setGoLivePreviewSnapshot(undefined);
+            }
           }}
-          onConfirm={(dispatchedRows) => {
+          onConfirm={(dispatchedRows, target) => {
             if (goLiveSubmitting) return;
+            if (
+              target.projectKey !== goLiveTargetProjectKey
+              || target.planProjectKey !== goLiveTargetProjectKey
+              || goLiveTargetPlan.projectKey !== goLiveTargetProjectKey
+            ) {
+              setActionError("Dry-run preview does not match the selected repository. Re-run dry-run before going live.");
+              setGoLiveTargetProjectKey(undefined);
+              setGoLivePreviewSnapshot(undefined);
+              return;
+            }
+            const targetProjectKey = goLiveTargetProjectKey;
+            const targetProjectLabel = goLiveTargetProject?.label ?? projectLabelByKey.get(targetProjectKey) ?? targetProjectKey;
+            const targetEnrolled = Boolean(goLiveTargetSnapshot.config.enrolled);
             setGoLiveSubmitting(true);
             setActionError("");
             void (async () => {
               try {
                 if (onGoLive) {
-                  const res = await onGoLive({ dispatchedRows, linearTeamKey: activeTeamKey });
-                  setGoLiveDialogOpen(false);
+                  const res = await onGoLive({
+                    projectKey: targetProjectKey,
+                    projectLabel: targetProjectLabel,
+                    planProjectKey: goLiveTargetPlan.projectKey,
+                    dispatchedRows,
+                    linearTeamKey: goLiveTargetTeamKey,
+                  });
+                  setGoLiveTargetProjectKey(undefined);
+                  setGoLivePreviewSnapshot(undefined);
                   if (!res.ok) {
                     setActionError(res.error || "Could not switch delivery loop to Live.");
                   }
                   return;
                 }
-                if (!onDeliveryLoopCommand || !activeLoopSnapshot) {
-                  setGoLiveDialogOpen(false);
+                if (!onDeliveryLoopCommand) {
+                  setGoLiveTargetProjectKey(undefined);
+                  setGoLivePreviewSnapshot(undefined);
                   return;
                 }
-                if (!loopEnrolled) {
+                if (!targetEnrolled) {
                   const enrollOutcome = await onDeliveryLoopCommand({
                     action: "enroll",
-                    projectKey: activeLoopSnapshot.projectKey,
-                    ...(activeTeamKey ? { linearTeamKey: activeTeamKey } : {}),
+                    projectKey: targetProjectKey,
+                    ...(goLiveTargetTeamKey ? { linearTeamKey: goLiveTargetTeamKey } : {}),
                   });
                   const enrollFailed = enrollOutcome === false
                     || (typeof enrollOutcome === "object" && enrollOutcome !== null && "ok" in enrollOutcome && !enrollOutcome.ok);
@@ -1805,13 +2003,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       ? enrollOutcome.error
                       : "Could not enroll the delivery loop.";
                     setActionError(errText);
-                    setGoLiveDialogOpen(false);
+                    setGoLiveTargetProjectKey(undefined);
+                    setGoLivePreviewSnapshot(undefined);
                     return;
                   }
                 }
                 const liveOutcome = await onDeliveryLoopCommand({
                   action: "set_mode",
-                  projectKey: activeLoopSnapshot.projectKey,
+                  projectKey: targetProjectKey,
                   mode: "live",
                 });
                 const liveFailed = liveOutcome === false
@@ -1822,10 +2021,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     : "Could not switch delivery loop to Live.";
                   setActionError(errText);
                 }
-                setGoLiveDialogOpen(false);
+                setGoLiveTargetProjectKey(undefined);
+                setGoLivePreviewSnapshot(undefined);
               } catch (cause) {
                 setActionError(cause instanceof Error ? cause.message : "Could not switch delivery loop to Live.");
-                setGoLiveDialogOpen(false);
+                setGoLiveTargetProjectKey(undefined);
+                setGoLivePreviewSnapshot(undefined);
               } finally {
                 setGoLiveSubmitting(false);
               }

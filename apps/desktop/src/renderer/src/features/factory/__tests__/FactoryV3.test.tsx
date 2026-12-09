@@ -1133,6 +1133,16 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     await act(async () => {
       fireEvent.click(within(modeGroup).getByRole("button", { name: "Live" }));
     });
+    // Header Live toggle must route through Go-live confirmation rather than bypassing it.
+    const goLiveDialog = await screen.findByTestId("factory-go-live-dialog");
+    expect(api.factoryDeliveryLoop).not.toHaveBeenCalledWith(expect.objectContaining({
+      action: "set_mode",
+      mode: "live",
+    }));
+    await act(async () => {
+      fireEvent.click(within(goLiveDialog).getByTestId("factory-go-live-confirm"));
+      await Promise.resolve();
+    });
     expect(api.factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({
       action: "set_mode",
       projectKey: pwragentProject.key,

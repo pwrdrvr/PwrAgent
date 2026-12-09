@@ -5,6 +5,7 @@ import {
   type FactoryDeliveryLoopPlannedAction,
   type FactoryDeliveryLoopSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 
 export function isIssueInDeliveryPipeline(issue: FactoryDeliveryLoopIssueInput): boolean {
   if (FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(issue.state)) return false;
@@ -112,4 +113,47 @@ export function formatDeliveryLoopClockTime(timestampMs: number): string {
   const date = new Date(timestampMs);
   if (Number.isNaN(date.getTime())) return "--:--";
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+export type ConfirmedGoLiveTargetResolution =
+  | {
+    ok: true;
+    projectKey: string;
+    projectLabel: string;
+  }
+  | {
+    ok: false;
+    error: string;
+  };
+
+/**
+ * Validates that a confirmed Go-live activation names an explicit tracked project
+ * matching the previewed dry-run plan — never defaulting silently to `projects[0]`.
+ */
+export function resolveConfirmedGoLiveTarget(params: {
+  confirmedProjectKey: string | undefined;
+  planProjectKey?: string;
+  projects: readonly Pick<FactoryProjectOption, "key" | "label">[];
+  fallbackLabel?: string;
+}): ConfirmedGoLiveTargetResolution {
+  const confirmedKey = params.confirmedProjectKey?.trim();
+  if (!confirmedKey) {
+    return { ok: false, error: "Select a repository before switching the delivery loop to Live." };
+  }
+  const planKey = params.planProjectKey?.trim();
+  if (planKey && planKey !== confirmedKey) {
+    return {
+      ok: false,
+      error: "Dry-run preview does not match the selected repository. Re-run dry-run before going live.",
+    };
+  }
+  const matched = params.projects.find((project) => project.key === confirmedKey);
+  if (!matched) {
+    return { ok: false, error: "Selected repository is no longer tracked in Factory." };
+  }
+  return {
+    ok: true,
+    projectKey: matched.key,
+    projectLabel: matched.label || params.fallbackLabel || matched.key,
+  };
 }

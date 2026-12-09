@@ -1398,7 +1398,7 @@ export function applyFactoryReadOutcome<T>(
 // ---------------------------------------------------------------------------
 
 export type FactoryActionReceiptEvent =
-  | { type: "ack"; ownerLabel: string; at: number }
+  | { type: "ack"; ownerLabel: string; message?: string; at: number }
   | { type: "slow"; message?: string; at: number }
   | {
     type: "materialize";
@@ -1452,6 +1452,7 @@ export function transitionFactoryActionReceipt(
         ...receipt,
         state: "accepted",
         ownerLabel: event.ownerLabel,
+        ...(event.message !== undefined ? { message: event.message } : {}),
         updatedAt: event.at,
       };
     case "slow":
