@@ -6,6 +6,7 @@ import {
   FEDERATION_BACKEND_METHODS,
 } from "@pwragent/federation/federation-backend-methods";
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
+import * as factoryBranchEvidence from "../factory/factory-branch-evidence";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   buildRemoteFactoryProjectKey,
@@ -36,6 +37,7 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
+import * as threadGitActions from "../app-server/thread-git-actions";
 import * as federationRuntimeModule from "../federation/federation-runtime";
 import * as desktopSettingsModule from "../settings/desktop-settings-singleton";
 import {
@@ -698,6 +700,7 @@ describe("factory-federation-peer", () => {
       const untrackedKey = "directory:/Users/m2max/sidebar/PwrAgnt";
       const service = appServerService as unknown as {
         resolveFactoryProject: (key: string) => Promise<unknown>;
+        resolveOwnedLocalItemForAction: () => Promise<{ projectKey: string; worktreePath: string; plan: [] }>;
         listLocalFactoryProjects: (includePinned?: boolean) => Promise<Array<{
           key: string;
           label: string;
@@ -707,7 +710,6 @@ describe("factory-federation-peer", () => {
           origin?: { owner: string; repository: string };
           repositoryKey?: string;
         }>>;
-        readCachedFactoryOrigin: (folder: string) => Promise<{ host: "github.com"; owner: string; repo: string } | undefined>;
         factoryPolicyReader: {
           readDefaultBranchPolicy: (dir: string) => Promise<{
             policy: { workflow?: { name?: string; steps: Array<{ id: string; kind: string; label: string; gate: string; enabled: boolean }> } };
@@ -737,7 +739,7 @@ describe("factory-federation-peer", () => {
           repositoryKey: "github.com/pwrdrvr/pwragent",
         },
       ]);
-      vi.spyOn(service, "readCachedFactoryOrigin").mockResolvedValue({
+      vi.spyOn(factoryBranchEvidence, "readFactoryDeliveryRemote").mockResolvedValue({
         host: "github.com",
         owner: "pwrdrvr",
         repo: "PwrAgent",
@@ -769,6 +771,15 @@ describe("factory-federation-peer", () => {
         path: "/Users/m2max/sidebar/PwrAgnt",
         origin: { host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" },
       });
+      const worktreePath = "/Users/m2max/.pwragent/worktrees/wt1/PwrAgnt";
+      vi.spyOn(service, "resolveOwnedLocalItemForAction").mockResolvedValue({ projectKey: untrackedKey, worktreePath, plan: [] });
+      const git = vi.spyOn(threadGitActions, "defaultThreadGitRunner").mockRejectedValue(new Error("Reached the owner worktree"));
+      const request = { projectKey: untrackedKey, backend: "codex", threadId: "thr-1" } as const;
+      await expect(appServerService.openFactoryLocalPullRequestForOwner(request)).rejects.toThrow("Reached the owner worktree");
+      expect(git).toHaveBeenCalledWith(worktreePath, ["status", "--porcelain"]);
+      git.mockClear();
+      await expect(appServerService.openFactoryLocalPullRequestForOwner(request, async () => {})).rejects.toThrow("no confirmed GitHub origin");
+      expect(git).not.toHaveBeenCalled();
     });
   });
 

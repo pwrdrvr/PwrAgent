@@ -12,13 +12,15 @@ Inspect repository instructions, CI workflow triggers and job names, package scr
 
 ## Profile workflows
 
-Use the returned presets, including `pr-early` and `pr-late`, or a custom library ID. Assign a preset with `configure_factory_project_workflow`:
+Use the returned presets, including `pr-early`, `pr-late`, and `local-delivery`, or a custom library ID. Assign a preset with `configure_factory_project_workflow`:
 
 ```json
 {"projectKey":"directory:/path/to/repo","action":"assign_workflow","workflowId":"pr-late"}
 ```
 
-Omitting `steps` restores the preset for this project. To customize it, supply the complete ordered step list. Start from the existing steps to preserve unrelated gates. Each step has a unique `id`, `kind`, `label` (up to 40 characters) and `gate`, with optional `badge` (up to 18 characters) and `enabled`. Commit is first and open_pr appears once. Both are always enabled. Other steps can run before or after open_pr.
+Set `openPrAuthority` to `ask`, `auto_draft`, or `auto_ready` to retain or lower an existing ceiling. The operator raises this ceiling from Factory's controls. Repository workflow gates can require stricter authority. Local delivery uses `.pwragent/FACTORY.md` `verify.commands`, independent review, and operator-confirmed landing.
+
+Omitting `steps` restores the preset for this project. To customize it, supply the complete ordered step list. Start from the existing steps to preserve unrelated gates. Each step has a unique `id`, `kind`, `label` (up to 40 characters) and `gate`, with optional `badge` (up to 18 characters) and `enabled`. Commit is first. PR workflows include one enabled `open_pr` step. Local delivery includes Verify, independent review, Rebase and `land_local`.
 
 | Kind | Gate | Profile options |
 | --- | --- | --- |
@@ -26,9 +28,11 @@ Omitting `steps` restores the preset for this project. To customize it, supply t
 | review | auto or pause | resolveFindings, fixRounds (1–3) |
 | prompt | auto or pause | when (always or logic), inline text or snippetId |
 | rebase | auto or pause | |
-| open_pr | ask or auto | draft |
+| open_pr | ask, auto_draft, or auto_ready | Legacy `auto` still accepts `draft` |
+| verify | auto or pause | Reads repository `verify.commands` |
+| land_local | ask | The operator chooses Squash merge or Fast-forward in the drawer |
 
-A pause stops semi-auto after the step. An ask gate waits for permission to open the PR. Prompt text can mention a discovered skill as `[$skill](path)`. Reuse a returned snippet ID when appropriate. Snippets have id, name, text, revision and scope (`profile` or the directory key). The project-scoped snippet wins on an ID collision. A project override records the preset revision it was based on. Re-read after changing the assignment. A default-branch workflow takes precedence over the saved profile assignment.
+A pause stops semi-auto after the step. An ask gate waits for the operator. Prompt text can mention a discovered skill as `[$skill](path)`. Reuse a returned snippet ID when appropriate. Snippets have id, name, text, revision and scope (`profile` or the directory key). The project-scoped snippet wins on an ID collision. A project override records the preset revision it was based on. Re-read after changing the assignment. A default-branch workflow supplies the steps and can request up to the profile's Open PR ceiling.
 
 ## Shared repository policy
 

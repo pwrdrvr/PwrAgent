@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { defaultFactoryDeliveryLoopConfig, type FactoryTrackerKind } from "@pwragent/shared/factory-delivery-loop";
 import {
@@ -11,6 +11,25 @@ import {
 
 const PROJECT_KEY = "directory:/work/repo";
 const BASE_SHA = "a".repeat(40);
+
+it.each(["explicit", "replacement step"] as const)("requires the operator to raise Open PR authority through an %s", async (form) => {
+  const library = { workflows: [], snippets: [], assignments: {} };
+  const saveAssignment = vi.fn(async () => library);
+  const result = await handleFactoryProjectSetup({
+    readRegisteredPolicy: async () => parseFactoryPolicy(undefined, { ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: false }),
+    readLibrary: () => library, saveAssignment, listSkills: async () => [], readLoopConfig: () => undefined,
+    enroll: async ({ projectKey }) => defaultFactoryDeliveryLoopConfig(projectKey), linearDiscovery: () => "missing",
+  }, {
+    operation: "configure_factory_project_workflow", context: {}, args: {
+      projectKey: PROJECT_KEY, action: "assign_workflow", workflowId: "pr-early",
+      ...(form === "explicit" ? { openPrAuthority: "auto_ready" } : {
+        steps: [{ id: "open_pr", kind: "open_pr", label: "Open PR", gate: "auto_draft" }],
+      }),
+    },
+  });
+  expect(result).toMatchObject({ ok: false, error: { code: "policy_blocked" } });
+  expect(saveAssignment).not.toHaveBeenCalled();
+});
 
 describe("read_factory_project_setup multi-tracker readiness (Bug 4)", () => {
   it("reports ready=true when GitHub Issues, local to-dos, and red-main CI are configured without Linear", async () => {

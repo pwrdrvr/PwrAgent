@@ -53,7 +53,8 @@ import {
 } from "@pwragent/owner-core/factory-review-coverage";
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
-  allFactoryWorkflows, normalizeWorkflowSteps, resolveEffectiveProjectWorkflow, resolvePromptSnippet,
+  allFactoryWorkflows, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
+  resolveEffectiveProjectWorkflow, resolvePromptSnippet,
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
@@ -191,8 +192,8 @@ export async function handleFactoryProjectSetup(
         instructions: policy.instructionsMarkdown?.slice(0, 1024),
         repoWorkflows: policy.repoWorkflows?.map((document) => ({ name: document.name, path: document.path })),
       },
-      workflow: resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow),
-      profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, library),
+      workflow: resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow, githubStatus?.hasGithubOrigin === false),
+      profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, library, undefined, githubStatus?.hasGithubOrigin === false),
       presets: allFactoryWorkflows(library.workflows),
       snippets: library.snippets.filter((snippet) => snippet.scope === "profile" || snippet.scope === projectKey),
       projectSkills,
@@ -276,12 +277,17 @@ export async function handleFactoryProjectSetup(
   if (missing) return { ok: false, error: { code: "not_found", message: `Unknown prompt snippet for step ${missing.id}.` } };
   const assignment = {
     workflowId: preset.id,
+    openPrAuthority: args.openPrAuthority ?? library.assignments[projectKey]?.openPrAuthority,
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
+  if (raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
+    return { ok: false, error: { code: "policy_blocked", message: FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE } };
+  }
   const saved = await ports.saveAssignment(projectKey, assignment);
+  const localOnly = (await ports.githubStatus?.(projectKey))?.hasGithubOrigin === false;
   return { ok: true, data: {
-    projectKey, profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, saved),
-    workflow: resolveEffectiveProjectWorkflow(projectKey, saved, policy.workflow),
+    projectKey, profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, saved, undefined, localOnly),
+    workflow: resolveEffectiveProjectWorkflow(projectKey, saved, policy.workflow, localOnly),
   } };
 }
 

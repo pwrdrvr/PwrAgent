@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { FACTORY_EXECUTION_TARGETS } from "@pwragent/shared/factory-placement";
 import {
-  FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES,
+  FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES, FACTORY_OPEN_PR_AUTHORITIES,
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
 } from "@pwragent/shared/factory-workflow";
 
@@ -26,7 +26,8 @@ const setupStep = z.strictObject({
   resolveFindings: z.boolean().optional(),
   fixRounds: z.int().min(1).max(3).optional(),
   draft: z.boolean().optional(),
-}).refine((step) => step.kind === "open_pr" ? step.gate !== "pause" : step.gate !== "ask", "Invalid gate for step kind")
+}).refine((step) => step.kind === "open_pr" ? step.gate !== "pause"
+  : step.kind === "land_local" ? step.gate === "ask" : step.gate === "auto" || step.gate === "pause", "Invalid gate for step kind")
   .superRefine((step, ctx) => {
     for (const field of Object.keys(optionKinds) as (keyof typeof optionKinds)[]) {
       if (step[field] !== undefined && step.kind !== optionKinds[field]) {
@@ -39,6 +40,7 @@ const setupStep = z.strictObject({
 const assignWorkflow = setupRead.extend({
   action: z.literal("assign_workflow"),
   workflowId: stepId,
+  openPrAuthority: z.enum(FACTORY_OPEN_PR_AUTHORITIES).optional(),
   steps: z.array(setupStep).min(1).max(128)
     .refine((steps) => new Set(steps.map((step) => step.id)).size === steps.length, "Step ids must be unique")
     .refine((steps) => ["commit", "open_pr"].every((kind) => {

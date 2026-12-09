@@ -149,6 +149,7 @@ export interface FactoryProjectsBatchRequest {
 
 export type FactoryProjectsBatchResult = Array<
   { projectKey: string; ok: true; projection: FactoryProjectProjection }
+  | { projectKey: string; ok: true; localOnly: true }
   | { projectKey: string; ok: false; message: string }
 >;
 

@@ -1,5 +1,7 @@
 {
   "factory-linear-scope-metadata": {"commits": 0, "note": "Cold team and project metadata reads and repeated cache hits make zero SQLite commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "factory-automatic-workflow-failure": {"commits": 1, "note": "One commit for a failed step at a head, including duplicate delivery of the failure.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "factory-local-delivery-receipts": {"commits": 2, "note": "One commit each for Verify and Land locally. Reads write nothing.", "observedWalBytes": 12392, "rowsChanged": 2, "statements": 2},
   "federation-remote-project-registration": {"commits": 4, "note": "Register a folder and a clone, then replay each request. Four commits and about 33 KB across two registrations and their replays. At 100 registrations/day, approximately 1.65 MB/day. Browsing makes no commits.", "observedWalBytes": 32992, "rowsChanged": 8, "statements": 9},
   "factory-delivery-loop-leases-and-fail-closed-idle": {"commits": 0, "note": "Zero SQLite commits across 10 live ticks with in-memory active-turn lease heartbeats, dry-run lease reclaim checks, and repeated fail-closed Contained Outpost waits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-thread-continuation-lifecycle": {"commits": 3, "note": "Three commits across opt-in loop toggle, Wave 1 dispatch, and Wave 2 dismiss; zero commits on reads and duplicate no-op upserts.", "observedWalBytes": 16480, "rowsChanged": 3, "statements": 3},

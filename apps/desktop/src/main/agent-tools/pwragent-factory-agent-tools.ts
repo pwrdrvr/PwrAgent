@@ -1,6 +1,6 @@
 import { FACTORY_EXECUTION_TARGETS } from "@pwragent/shared/factory-placement";
 import {
-  FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES,
+  FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES, FACTORY_OPEN_PR_AUTHORITIES,
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
 } from "@pwragent/shared/factory-workflow";
 import {
@@ -76,6 +76,7 @@ const configureInputSchema = {
     projectKey: setupProjectKey,
     action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_item_placement"] },
     workflowId: stepId,
+    openPrAuthority: { type: "string", enum: FACTORY_OPEN_PR_AUTHORITIES },
     steps: {
       type: "array", minItems: 1, maxItems: 128,
       items: {

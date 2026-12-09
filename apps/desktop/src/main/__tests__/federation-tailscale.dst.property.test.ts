@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   FederationTailscaleAction,
   FederationTailscalePlatform,
@@ -10,6 +10,20 @@ import {
   PWRAGENT_TAILSCALE_PATH,
 } from "../federation/federation-tailscale";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+
+vi.mock(import("node:fs/promises"), async (importOriginal) => {
+  const fs = await importOriginal();
+  return {
+    ...fs,
+    access: (...args: Parameters<typeof fs.access>) => {
+      // Model a host lookup that cannot finish while the scheduler is draining.
+      if (String(args[0]).startsWith("/Applications/Tailscale.app")) {
+        return new Promise<void>(() => { /* Deliberately never settles. */ });
+      }
+      return fs.access(...args);
+    },
+  };
+});
 
 type SimulatedTailscaleWorld = {
   backendState: "Running" | "Stopped" | "NeedsLogin" | "NeedsMachineAuth" | "Starting";
@@ -54,6 +68,9 @@ function makeScheduledService(
       discoverCalls += 1;
       return { command: "/usr/local/bin/tailscale", version: "1.104.7" };
     },
+    detectAppVariant: async () => platform === "darwin"
+      ? await scheduler.schedule(Promise.resolve("standalone" as const), "detectAppVariant")
+      : undefined,
     verifyListener: async () => {
       await scheduler.schedule(Promise.resolve("verifyListener"));
     },
@@ -201,6 +218,26 @@ function assertStatusInvariants(
 }
 
 describe("FederationTailscaleService DST & scaling budgets", () => {
+  it("settles coalesced simulated macOS reads without host app detection", async () => {
+    const scheduler = fc.schedulerFor([1, 2, 3, 4]);
+    const { service, stats } = makeScheduledService(scheduler, "darwin", {
+      backendState: "Running",
+      funnel: false,
+      cliFault: "none",
+      staleInterfaceIp: true,
+    });
+    let settled = false;
+    const reads = Promise.all([
+      service.readStatus({ expectedListenPort: 47_830 }),
+      service.readStatus({ expectedListenPort: 47_830 }),
+    ]).finally(() => { settled = true; });
+
+    await drainSchedulerUntil(scheduler, () => settled);
+
+    expect((await reads).map((result) => result.appVariant)).toEqual(["standalone", "standalone"]);
+    expect(stats()).toMatchObject({ discoverCalls: 1, commandCalls: 2 });
+  });
+
   it("coalesces N concurrent readStatus calls into O(1) subprocesses (n = 1, 5, 20)", async () => {
     for (const n of [1, 5, 20]) {
       let discoverCalls = 0;
@@ -212,6 +249,7 @@ describe("FederationTailscaleService DST & scaling budgets", () => {
 
       const service = new FederationTailscaleService({
         platform: "darwin",
+        detectAppVariant: async () => "standalone",
         discoverCommand: async () => {
           discoverCalls += 1;
           await gate;
@@ -246,6 +284,7 @@ describe("FederationTailscaleService DST & scaling budgets", () => {
     let discoverCalls = 0;
     const service = new FederationTailscaleService({
       platform: "darwin",
+      detectAppVariant: async () => "standalone",
       discoverCommand: async () => {
         discoverCalls += 1;
         return { command: "/usr/local/bin/tailscale", version: "1.104.7" };

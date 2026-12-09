@@ -27,6 +27,9 @@ import type {
   FactoryViewerSetRefineryHostRequest,
 } from "@pwragent/shared/factory-refinery";
 import {
+  factoryOpenPrAuthority,
+  FACTORY_OPEN_PR_AUTHORITY_LABELS,
+  withProjectOpenPrAuthority,
   resolveEffectiveProjectWorkflow,
   resolveStepPromptText,
   type FactoryProjectSkill,
@@ -54,6 +57,7 @@ import { rememberFactoryPolicyHandoff } from "./factory-handoffs";
 import { factoryTaskStarter } from "./factory-start-task";
 import { FactoryWorkflowLibraryView, FactoryWorkflowSection } from "./FactoryWorkflowEditor";
 import { FactoryAuthoritySummary, FactoryGateSummary } from "./FactoryAuthoritySummary";
+import { FactoryOpenPrAuthorityField } from "./FactoryOpenPrAuthorityField";
 import {
   PlacementIsolationSection,
   toPlacementHostUiOptions,
@@ -199,6 +203,7 @@ export function formatFactoryProjectMarkdownExport(
   workflowContext?: {
     projectKey: string;
     library?: FactoryWorkflowLibrarySnapshot;
+    localOnly?: boolean;
   },
 ): string {
   const { policy } = snapshot;
@@ -226,11 +231,15 @@ export function formatFactoryProjectMarkdownExport(
   if (policy.intake.linearTeam) {
     lines.push("intake:", `  linear_team: ${JSON.stringify(policy.intake.linearTeam)}`);
   }
+  if (policy.verify.commands?.length) {
+    lines.push("verify:", "  commands:", ...policy.verify.commands.map((command) => `    - ${JSON.stringify(command)}`));
+  }
   if (workflowContext?.library) {
     const resolved = resolveEffectiveProjectWorkflow(
       workflowContext.projectKey,
       workflowContext.library,
       policy.workflow,
+      workflowContext.localOnly,
     );
     lines.push(
       "workflow:",
@@ -242,7 +251,7 @@ export function formatFactoryProjectMarkdownExport(
         `    - id: ${JSON.stringify(step.id)}`,
         `      kind: ${JSON.stringify(step.kind)}`,
         `      label: ${JSON.stringify(step.label)}`,
-        `      gate: ${JSON.stringify(step.gate)}`,
+        `      gate: ${JSON.stringify(step.kind === "open_pr" ? factoryOpenPrAuthority(step) : step.gate)}`,
       );
       if (step.badge?.trim()) lines.push(`      badge: ${JSON.stringify(step.badge.trim())}`);
       if (step.enabled === false) lines.push("      enabled: false");
@@ -456,11 +465,22 @@ export function FactoryLocalAutopilotPanel(props: {
     };
   }, [federationPolicySummary?.hosts, isRemoteOnly, selectedProject.peers]);
 
+  const openPrPolicy = useMemo(() => {
+    if (isRemoteOnly || !selectedProject.origin || !workflowLibrary) return undefined;
+    const profile = resolveEffectiveProjectWorkflow(selectedProject.key, workflowLibrary);
+    const effective = resolveEffectiveProjectWorkflow(selectedProject.key, workflowLibrary, snapshot?.policy.workflow);
+    return {
+      profile: factoryOpenPrAuthority(profile.steps.find((step) => step.kind === "open_pr")),
+      effective: factoryOpenPrAuthority(effective.steps.find((step) => step.kind === "open_pr")),
+    };
+  }, [isRemoteOnly, selectedProject, snapshot?.policy.workflow, workflowLibrary]);
+
   const authoritySummary = useMemo(() => deriveFactoryAuthoritySummary({
     projectKey: selectedProject.key,
     localHost: localHostRef,
     remoteOwner: remoteOwnerRef,
     autopilotMode: rawMode ?? "off",
+    openPrAuthority: openPrPolicy?.effective,
     deliveryLoop: deliveryLoopSnapshot && deliveryLoopSnapshot.projectKey === selectedProject.key
       ? {
         enrolled: deliveryLoopSnapshot.config.enrolled,
@@ -471,7 +491,7 @@ export function FactoryLocalAutopilotPanel(props: {
       : undefined,
     federationPolicy: federationPolicySummary,
     now: Date.now(),
-  }), [deliveryLoopSnapshot, federationPolicySummary, localHostRef, rawMode, remoteOwnerRef, selectedProject.key]);
+  }), [deliveryLoopSnapshot, federationPolicySummary, localHostRef, openPrPolicy?.effective, rawMode, remoteOwnerRef, selectedProject.key]);
 
   const landingGates = useMemo(() => {
     const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicySummary, remoteOwnerRef ?? localHostRef);
@@ -761,6 +781,16 @@ export function FactoryLocalAutopilotPanel(props: {
 
       {workflowLibrary && onSaveWorkflowLibrary ? (
         <div id="factory-ap-sec-workflow">
+          {openPrPolicy && (
+            <div className="factory-ap-field">
+              <span className="factory-ap-field__label">Open PR</span>
+              <FactoryOpenPrAuthorityField value={openPrPolicy.profile} disabled={busy}
+                onChange={(authority) => { void onSaveWorkflowLibrary(withProjectOpenPrAuthority(workflowLibrary, selectedProject.key, authority)); }} />
+              {openPrPolicy.effective !== openPrPolicy.profile && <span className="factory-ap-help">
+                Repo policy sets the effective authority to {FACTORY_OPEN_PR_AUTHORITY_LABELS[openPrPolicy.effective]}.
+              </span>}
+            </div>
+          )}
           <FactoryWorkflowSection
             project={selectedProject}
             projects={projects}

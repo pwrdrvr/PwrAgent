@@ -64,6 +64,11 @@ import type {
 import {
   BUILTIN_PR_EARLY_WORKFLOW_ID,
   BUILTIN_PR_LATE_WORKFLOW_ID,
+  BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID,
+  factoryOpenPrAuthority,
+  withProjectOpenPrAuthority,
+  type FactoryOpenPrAuthority,
+  type FactoryAdvanceLocalStepRequestPayload,
   isStepEnabled,
   partitionWorkflowStepsByPhase,
   resolveEffectiveProjectWorkflow,
@@ -236,6 +241,7 @@ function sameFactoryProjectList(a: readonly FactoryProjectOption[], b: readonly 
       || left.requiresRegistration !== right.requiresRegistration
       || left.remoteOnly !== right.remoteOnly
       || left.repositoryKey !== right.repositoryKey
+      || left.isGitRepository !== right.isGitRepository
       || left.origin?.owner !== right.origin?.owner
       || left.origin?.repository !== right.origin?.repository
       || left.lastActivityAt !== right.lastActivityAt
@@ -597,7 +603,7 @@ function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddPro
       <h1>Watch every change on its way to main</h1>
       {props.listError ? <p role="alert">Could not load registered projects.</p> : null}
       <ol className="factory-steps">
-        <li><span><strong>Add a project.</strong> Choose a Git checkout whose origin is on GitHub.</span></li>
+        <li><span><strong>Add a project.</strong> Choose a local Git checkout.</span></li>
         <li><span><strong>Factory builds your morning queue.</strong> Ready pull requests, blockers, and reviews sort themselves cleanly.</span></li>
         <li><span><strong>Decide in 30 seconds.</strong> Inspect the proof strip and merge, review, or fix in one click.</span></li>
       </ol>
@@ -1961,6 +1967,16 @@ function FactoryWorkspace(props: {
     const resolved = resolveEffectiveProjectWorkflow(primaryProject.key, workflowLibrary);
     return resolved.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID ? "late" : "early";
   }, [primaryProject, workflowLibrary]);
+  const primaryLocalOnly = Boolean(primaryProject?.isGitRepository && !primaryProject.origin);
+  const primaryRepoWorkflow = primaryProjectKey ? autopilotSnapshots[primaryProjectKey]?.policy.workflow : undefined;
+  const projectWorkflowLibrary: FactoryWorkflowLibrarySnapshot = workflowLibrary?.assignments && Array.isArray(workflowLibrary.workflows)
+    ? workflowLibrary : { assignments: {}, workflows: [], snippets: [] };
+  const resolvePrimaryOpenPr = (ceiling?: FactoryOpenPrAuthority) => {
+    if (!primaryProjectKey) return "ask";
+    const scoped = ceiling ? withProjectOpenPrAuthority(projectWorkflowLibrary, primaryProjectKey, ceiling) : projectWorkflowLibrary;
+    return factoryOpenPrAuthority(resolveEffectiveProjectWorkflow(primaryProjectKey, scoped, primaryRepoWorkflow).steps.find((step) => step.kind === "open_pr"));
+  };
+  const primaryOpenPr = primaryProject?.origin && !primaryProject.remoteOnly ? resolvePrimaryOpenPr() : undefined;
 
   const [setupSaving, setSetupSaving] = useState(false);
   const primaryProjectKeyRef = useRef(primaryProjectKey);
@@ -1984,6 +2000,7 @@ function FactoryWorkspace(props: {
     readHealthBySource: readHealth.sourcesById,
     attemptsByItem: actionReceipts.attemptsByItem,
     prTiming: primaryPrTiming,
+    openPrAuthority: primaryOpenPr,
     trackingError: props.adding?.error,
   });
 
@@ -2266,6 +2283,7 @@ function FactoryWorkspace(props: {
       commitMessage?: string;
       branchName?: string;
       draft?: boolean;
+      landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
     },
     existingReceipt?: FactoryActionReceiptModel,
   ) => {
@@ -2308,6 +2326,7 @@ function FactoryWorkspace(props: {
         commitMessage: params.commitMessage,
         branchName: params.branchName,
         draft: params.draft,
+        landing: params.landing,
         ...(localItem.peer?.instanceId ? { instanceId: localItem.peer.instanceId } : {}),
         ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
       });
@@ -2378,6 +2397,12 @@ function FactoryWorkspace(props: {
         if (project && online) {
           void fleet.readProjects([project], { refresh: true });
         }
+      } else if (result.action === "landed_locally") {
+        const method = params.landing?.method === "squash" ? "Squash merged into" : "Fast-forwarded";
+        const label = `${method} ${localItem.baseBranch}${result.commit ? ` · ${result.commit.slice(0, 7)}` : ""}`;
+        actionReceipts.ack(receipt.id, ownerLabel);
+        actionReceipts.materialize(receipt.id, { label });
+        showToast(label);
       } else {
         const resultLabel = result.action ? result.action.replace(/_/g, " ") : "Step completed";
         const localTarget: FactoryReceiptTargetSpec = {
@@ -2772,7 +2797,7 @@ function FactoryWorkspace(props: {
   const handleSelectScope = useCallback((nextScope: "all" | string) => {
     const picked = props.pickerProjects.find((p) => p.key === nextScope);
     if (picked?.requiresRegistration && !picked.tracked) {
-      props.adding?.addPath(picked.path, picked.tracked === false && picked.origin ? picked.key : undefined);
+      props.adding?.addPath(picked.path, picked.tracked === false && (picked.origin || picked.isGitRepository) ? picked.key : undefined);
       return;
     }
     const nextFilter: FactoryScopeFilter | undefined = nextScope === "all"
@@ -4219,6 +4244,14 @@ function FactoryWorkspace(props: {
                       ownerLabel={guided.setupReceipt.owner.label}
                       receipt={guided.setupReceipt}
                       prTiming={primaryPrTiming}
+                      localOnly={primaryLocalOnly}
+                      openPrAuthority={primaryOpenPr}
+                      openPrRequest={primaryRepoWorkflow ? factoryOpenPrAuthority(primaryRepoWorkflow.steps.find((step) => step.kind === "open_pr")) : undefined}
+                      localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref.replace(/^refs\/heads\//, "")}
+                      verifyCommands={autopilotSnapshots[primaryProject.key]?.policy.verify.commands}
+                      openPrCeiling={projectWorkflowLibrary.assignments[primaryProject.key]?.openPrAuthority ?? primaryOpenPr}
+                      resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
+                        ? resolvePrimaryOpenPr : undefined}
                       intakeSources={guided.setupIntakeSources}
                       linearScope={props.deliveryLoop && primaryDeliveryLoopSnapshot ? {
                         linearTeamKey: primaryDeliveryLoopSnapshot.config.linearTeamKey ?? null,
@@ -4243,7 +4276,7 @@ function FactoryWorkspace(props: {
                           try {
                             let allOk = true;
                             if (api?.saveFactoryWorkflowLibrary) {
-                              const targetWorkflowId = prTiming === "late"
+                              const targetWorkflowId = primaryLocalOnly ? BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID : prTiming === "late"
                                 ? BUILTIN_PR_LATE_WORKFLOW_ID
                                 : BUILTIN_PR_EARLY_WORKFLOW_ID;
                               const baseLib: FactoryWorkflowLibrarySnapshot = {
@@ -4255,7 +4288,8 @@ function FactoryWorkspace(props: {
                                 ...baseLib,
                                 assignments: {
                                   ...baseLib.assignments,
-                                  [primaryProject.key]: { workflowId: targetWorkflowId },
+                                  [primaryProject.key]: { workflowId: targetWorkflowId,
+                                    openPrAuthority: baseLib.assignments[primaryProject.key]?.openPrAuthority },
                                 },
                               });
                               if (!wfOk) allOk = false;
@@ -4317,11 +4351,15 @@ function FactoryWorkspace(props: {
                           guided.markPlanReviewed(primaryProject.key, guided.setupPlan.computedAt);
                         }
                       }}
-                      onSaveAuthority={({ mode, loopLive }) => {
+                      onSaveAuthority={({ mode, loopLive, openPrAuthority }) => {
                         if (setupSaving) return;
                         setSetupSaving(true);
                         void (async () => {
                           try {
+                            if (openPrAuthority && !primaryProject.remoteOnly) {
+                              const saved = await handleSaveWorkflowLibrary(withProjectOpenPrAuthority(projectWorkflowLibrary, primaryProject.key, openPrAuthority));
+                              if (!saved) return;
+                            }
                             let policyOk = true;
                             if (primaryProject.remoteOnly) {
                               const fedPolicy = primaryRepoKey ? federationPoliciesByRepo[primaryRepoKey] : undefined;
@@ -4734,7 +4772,8 @@ function FactoryWorkspace(props: {
                       const exported = formatFactoryProjectMarkdownExport(
                         effectiveAutopilotSnapshot,
                         workflowLibrary
-                          ? { projectKey: effectiveAutopilotProject.key, library: workflowLibrary }
+                          ? { projectKey: effectiveAutopilotProject.key, library: workflowLibrary,
+                              localOnly: effectiveAutopilotProject.isGitRepository && !effectiveAutopilotProject.origin }
                           : undefined,
                       );
                       void copyText(exported).then(

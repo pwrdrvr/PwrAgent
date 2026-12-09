@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/factory-projection";
 import {
   explicitlyTrackedFactoryPath,
+  hasFactoryAutomaticWorkflowGrant,
   isFactoryProjectTracked,
   type FactoryTrackingConfigSlice,
 } from "../factory/factory-local-authority";
@@ -50,6 +51,17 @@ function makeRun(overrides: Partial<FactoryRun> = {}): FactoryRun {
 }
 
 describe("Factory PR scope classification & opt-in policy properties", () => {
+  it("requires explicit Semi-auto and honors untracking even when the mode remains saved", () => {
+    const projectKey = "directory:/repo";
+    for (const tracked of [true, false, undefined]) {
+      for (const autopilotMode of ["off", "observe", "semi_auto", undefined] as const) {
+        expect(hasFactoryAutomaticWorkflowGrant(projectKey, {
+          tracking: tracked === undefined ? {} : { [projectKey]: tracked },
+          projectPolicies: { [projectKey]: { autopilotMode } },
+        })).toBe(tracked !== false && autopilotMode === "semi_auto");
+      }
+    }
+  });
   it("imports a PR exactly when the import rule says so (oracle over author × policy × link × explicit import)", () => {
     fc.assert(
       fc.property(

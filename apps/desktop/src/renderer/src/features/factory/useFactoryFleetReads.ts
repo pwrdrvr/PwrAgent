@@ -305,6 +305,11 @@ export function useFactoryFleetReads(params: {
           if (!project) continue;
           const prev = next.get(result.projectKey);
           if (result.ok) {
+            if ("localOnly" in result) {
+              next.delete(result.projectKey);
+              anyObserved = true;
+              continue;
+            }
             if (result.projection.inventory === "observed") anyObserved = true;
             if (isOlderSameRepoObservation(prev, result.projection)) {
               if (prev?.error) next.set(result.projectKey, { ...prev, error: undefined });

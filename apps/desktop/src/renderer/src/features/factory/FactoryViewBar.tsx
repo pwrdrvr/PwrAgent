@@ -483,7 +483,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                   // carries the state and what the next click does. It opens
                   // with the row's visible text, word for word, so speech
                   // input can name it (WCAG 2.5.3, axe label-content-name-mismatch).
-                  const visibleText = [project.label, pathHint, metaText].filter(Boolean).join(" ");
+                  const localOnlyLabel = project.isGitRepository && !project.origin ? "Local only" : undefined;
+                  const visibleText = [project.label, pathHint, localOnlyLabel, metaText].filter(Boolean).join(" ");
                   const stateText = state === "include"
                     ? "selected"
                     : state === "exclude"
@@ -511,6 +512,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       </span>
                       <span className="factory-scope-row__name">{project.label}</span>{" "}
                       {pathHint ? <><span className="factory-scope-row__slug factory-mono">{pathHint}</span>{" "}</> : null}
+                      {localOnlyLabel ? <><span className="factory-scope-row__slug factory-mono">{localOnlyLabel}</span>{" "}</> : null}
                       <span
                         className={count === undefined && readError !== undefined
                           ? "factory-scope-row__meta factory-num tooltip-target"
@@ -556,7 +558,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     <span>click to track</span>
                   </div>
                   {sortedFilteredUntracked.map(({ project, checkoutCount }) => {
-                    const slug = project.origin ? `${project.origin.owner}/${project.origin.repository}` : "";
+                    const slug = project.origin ? `${project.origin.owner}/${project.origin.repository}` : "Local only";
                     const isTracking = trackingProjectKey === project.key;
                     const peerHint = project.remoteOnly
                       ? (project.peers && project.peers.length === 1
@@ -618,7 +620,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     <div key={project.key} className="factory-scope-row" data-disabled="true">
                       <span className="factory-scope-row__box factory-scope-row__box--unavailable" aria-hidden="true" />
                       <span className="factory-scope-row__name">{project.label}</span>
-                      <span className="factory-scope-row__meta">No GitHub remote</span>
+                      <span className="factory-scope-row__meta">Not a Git repository</span>
                     </div>
                   ))}
                 </>

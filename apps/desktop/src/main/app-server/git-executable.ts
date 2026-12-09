@@ -38,6 +38,8 @@ type GitCommandOptions = {
   maxBuffer?: number;
   signal?: AbortSignal;
   input?: string;
+  /** Keeps stdin open for a prepared reference transaction on the same Git process. */
+  preparedRefUpdate?: () => Promise<void>;
   /** Bind relative Git paths to the working directory chosen when the child starts. */
   useProcessCwd?: boolean;
   beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
@@ -179,8 +181,30 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
     // Git may exit before reading all revision exclusions. EPIPE is expected
     // then; other stdin failures must not become unhandled process errors.
     execution.child?.stdin?.on("error", () => undefined);
-    execution.child?.stdin?.end(options.input);
-    const { stdout, stderr } = await execution;
+    let preparedRefUpdate: Promise<void> | undefined;
+    const child = execution.child;
+    if (options.preparedRefUpdate && child?.stdout && child.stdin) {
+      const stdin = child.stdin;
+      const prepare = options.preparedRefUpdate;
+      let output = "";
+      child.stdout.on("data", (chunk: string | Buffer) => {
+        if (preparedRefUpdate) return;
+        output += chunk.toString();
+        if (!output.split(/\r?\n/).includes("prepare: ok")) return;
+        preparedRefUpdate = Promise.resolve().then(prepare).then(
+          () => { stdin.end("commit\n"); },
+          (error: unknown) => { stdin.end("abort\n"); throw error; },
+        );
+        void preparedRefUpdate.catch(() => undefined);
+      });
+      stdin.write(options.input);
+    } else {
+      child?.stdin?.end(options.input);
+    }
+    // A prepared update may still be changing the checkout after Git exits.
+    // The caller can only decide whether to roll it back once that callback settles.
+    const { stdout, stderr } = await execution.finally(() => preparedRefUpdate?.catch(() => undefined));
+    await preparedRefUpdate;
     failed = false;
     return {
       stdout,

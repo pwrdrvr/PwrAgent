@@ -8,6 +8,7 @@
  */
 
 import type { FactoryAutopilotMode } from "./factory-autopilot";
+import { FACTORY_OPEN_PR_AUTHORITY_LABELS, type FactoryOpenPrAuthority } from "./factory-workflow";
 import type {
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopPlannedAction,
@@ -113,6 +114,7 @@ export interface FactorySetupReceipt {
   owner: FactoryHostRef;
   /** Checkout lives on a peer; steps 2–4 save policy to that owner. */
   remote: boolean;
+  localOnly?: boolean;
   policy: {
     source: "defaults" | "factory-md";
     label: string;
@@ -140,7 +142,7 @@ export interface FactorySetupReceipt {
 // Authority summary & landing gates (§4, §8)
 // ---------------------------------------------------------------------------
 
-export type FactoryAuthorityCapability = "owner" | "mode" | "loop" | "peers" | "refinery" | "land";
+export type FactoryAuthorityCapability = "owner" | "mode" | "loop" | "peers" | "refinery" | "land" | "open_pr";
 export type FactoryAuthorityHealth = "ok" | "paused" | "stale" | "fail";
 
 export interface FactoryAuthorityRow {
@@ -512,6 +514,7 @@ export interface FactorySetupReceiptInput {
   dirtyCount?: number;
   owner: FactoryHostRef;
   remote: boolean;
+  localOnly?: boolean;
   policySource: "defaults" | "factory-md";
   policySummaryText?: string;
   intake: readonly FactorySetupReceiptIntakeItem[];
@@ -569,6 +572,7 @@ export function deriveFactorySetupReceipt(input: FactorySetupReceiptInput): Fact
     },
     owner: input.owner,
     remote: input.remote,
+    ...(input.localOnly ? { localOnly: true } : {}),
     policy,
     intake: orderedIntake,
     found: {
@@ -671,6 +675,7 @@ export interface FactoryAuthoritySummaryInput {
   localHost: FactoryHostRef;
   remoteOwner?: FactoryHostRef;
   autopilotMode: FactoryAutopilotMode;
+  openPrAuthority?: FactoryOpenPrAuthority;
   deliveryLoop?: {
     enrolled: boolean;
     live: boolean;
@@ -718,7 +723,7 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       ? "Factory only shows status. Nothing runs without you."
       : input.autopilotMode === "observe"
         ? "Reads and suggests. Nothing runs without you."
-        : "Runs the next step in Factory worktrees. Asks before opening a PR.";
+        : "Runs authorized steps in Factory worktrees.";
     rows.push({
       id: "mode",
       label: "Autopilot",
@@ -742,6 +747,11 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
         ? `Runs the next step on ${remoteOnly.label}.`
         : `Paused while ${remoteOnly.label} is offline. Resumes on reconnect.`,
     });
+  }
+
+  if (input.openPrAuthority) {
+    rows.push({ id: "open_pr", label: "Open PR", value: FACTORY_OPEN_PR_AUTHORITY_LABELS[input.openPrAuthority],
+      owner: actingOwner, health: "ok", note: "Automatic opening runs in Semi-auto." });
   }
 
   // Delivery loop row

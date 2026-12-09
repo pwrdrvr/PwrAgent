@@ -6,12 +6,14 @@ import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-
 import {
   BUILTIN_FACTORY_WORKFLOWS,
   BUILTIN_PR_LATE_WORKFLOW_ID,
+  BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID,
+  type FactoryLocalItem,
   type FactoryWorkflowLibrarySnapshot,
   type FactoryWorkflowRun,
 } from "@pwragent/shared/factory-workflow";
 import { applyTomlEdits, parseTomlTables } from "../settings/toml-editor";
 import { factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "../settings/factory-workflow-config";
-import { collectFactoryProjectSkills } from "../factory/factory-local-threads";
+import { advanceFactoryLocalStep, collectFactoryProjectSkills, recordFactoryAutomaticWorkflowFailure } from "../factory/factory-local-threads";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
@@ -25,6 +27,63 @@ afterEach(async () => {
 });
 
 describe("Factory workflow storage, config persistence, and skill discovery", () => {
+  it("writes one workflow receipt each for successful local verification and landing", async () => {
+    const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+    process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-local-delivery-budget-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+      else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const store = new SqliteFactoryWorkflowRunStore(db);
+    const headOid = "b".repeat(40);
+    const baseOid = "a".repeat(40);
+    const proof = { headOid, baseOid };
+    const projectKey = "directory:/contrived/fixture";
+    const request = { backend: "codex" as const, threadId: "local", projectKey };
+    const verify = { phase: "pre_pr", status: "current", step: { id: "verify", kind: "verify", label: "Verify", gate: "auto" } } as const;
+    const land = { phase: "pre_pr", status: "current", step: { id: "land_local", kind: "land_local", label: "Land locally", gate: "ask" } } as const;
+    let nextStep: FactoryLocalItem["plan"][number] = verify;
+    const item: FactoryLocalItem = {
+      ...request, key: "thread:codex:local", projectLabel: "Fixture", threadRef: "pwragent://thread/local", title: "Deliver work",
+      detached: false, baseBranch: "main", headOid, agentRunning: false, lastActivityAt: 0,
+      git: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1, baseTipCommit: baseOid },
+      review: { status: "clean", open: 0, rounds: 1, reviewedHeadOid: headOid, baseOid },
+      workflowId: BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID, workflowName: "Local delivery", prMode: "local", plan: [verify, land], badges: [],
+      disposition: { lane: "needs_you", reasonRank: 1, pill: "Verify", pillKind: "decision", reasonLine: "Verify", auto: false, nextStep: verify },
+    };
+    const unexpected = async (): Promise<never> => { throw new Error("Unexpected workflow step"); };
+    const ports: Parameters<typeof advanceFactoryLocalStep>[0] = {
+      readLocalItem: async () => ({ ...item, disposition: { ...item.disposition, nextStep } }),
+      readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: {} }),
+      readWorkflowRun: (backend, threadId) => store.get(backend, threadId),
+      saveWorkflowRun: (run) => { store.upsert(run); },
+      listProjectSkills: unexpected, submitThreadReply: unexpected, startManagedReview: unexpected,
+      declineOpenReviewFindings: unexpected, openLocalPullRequest: unexpected,
+      verifyLocal: async () => proof, landLocal: async () => headOid,
+    };
+    const { writes } = await measureSqliteWrites(async () => {
+      await advanceFactoryLocalStep(ports, { ...request, stepId: "verify" });
+      nextStep = land;
+      await advanceFactoryLocalStep(ports, { ...request, stepId: "land_local", landing: { ...proof, method: "fast_forward" } });
+      expect(store.get("codex", "local")?.done.map((step) => step.baseOid)).toEqual([baseOid, baseOid]);
+    });
+    expect(writes.commits).toBe(2);
+    expectSqliteWriteBudget({ scenario: "factory-local-delivery-receipts", note: "One commit each for Verify and Land locally. Reads write nothing.", writes });
+
+    const failedItem = { ...item, threadId: "automatic" };
+    const { writes: failureWrites } = await measureSqliteWrites(() => {
+      recordFactoryAutomaticWorkflowFailure(ports, failedItem, verify.step, 1);
+      recordFactoryAutomaticWorkflowFailure(ports, failedItem, verify.step, 2);
+      expect(store.get("codex", "automatic")?.failed).toMatchObject({ headOid, stepId: verify.step.id, at: 1 });
+    });
+    expect(failureWrites.commits).toBe(1);
+    expectSqliteWriteBudget({ scenario: "factory-automatic-workflow-failure", note: "One commit for a failed step at a head, including duplicate delivery of the failure.", writes: failureWrites });
+  });
+
   it("keeps factory_workflow_runs writes bounded with zero writes on reads and duplicate upserts", async () => {
     const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
     process.env[SQLITE_WRITE_METRICS_ENV] = "1";

@@ -925,7 +925,7 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
       readBatch: async () => makeBatch(),
       readProject: async (req) => {
         const entry = makeBatch().find((item) => item.projectKey === req.projectKey);
-        return entry && entry.ok ? entry.projection : pwragent;
+        return entry?.ok && "projection" in entry ? entry.projection : pwragent;
       },
     });
     render(<FactoryWindow />);

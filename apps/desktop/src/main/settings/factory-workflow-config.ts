@@ -1,6 +1,8 @@
 import {
   BUILTIN_PR_EARLY_WORKFLOW_ID,
   FACTORY_WORKFLOW_GATES,
+  FACTORY_OPEN_PR_AUTHORITIES,
+  FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE,
   FACTORY_WORKFLOW_STEP_KINDS,
   MAX_FACTORY_PROMPT_TEXT_LENGTH,
   MAX_FACTORY_WORKFLOW_BADGE_LENGTH,
@@ -8,6 +10,7 @@ import {
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH,
   allFactoryWorkflows,
   normalizeWorkflowSteps,
+  raisesFactoryOpenPrAuthority,
   resolvePromptSnippet,
   type FactoryProjectWorkflowAssignment,
   type FactoryPromptSnippet,
@@ -58,8 +61,8 @@ function parseStepRow(row: TomlRow): { owner: string; position: number; step: Fa
     ? row.gate as FactoryWorkflowGate
     : undefined;
   const gate: FactoryWorkflowGate = kind === "open_pr"
-    ? (rawGate === "auto" ? "auto" : "ask")
-    : (rawGate === "pause" ? "pause" : "auto");
+    ? (rawGate ?? "ask")
+    : (kind === "land_local" ? "ask" : rawGate === "pause" ? "pause" : "auto");
   const enabled = typeof row.enabled === "boolean" ? row.enabled : true;
   const when = row.when === "logic" ? "logic" : row.when === "always" ? "always" : undefined;
   const text = typeof row.text === "string" ? row.text.slice(0, MAX_FACTORY_PROMPT_TEXT_LENGTH) : undefined;
@@ -178,9 +181,11 @@ export function readFactoryWorkflowLibrary(factoryTable: Record<string, TomlValu
     const workflowId = asNonEmptyString(row.workflow, 128);
     const overrideSteps = sortedStepsFor(projectKey);
     const overrideRevision = asPositiveInt(row.workflow_override_revision);
-    if (!workflowId && !overrideSteps) continue;
+    const openPrAuthority = FACTORY_OPEN_PR_AUTHORITIES.find((authority) => authority === row.open_pr_authority);
+    if (!workflowId && !overrideSteps && !openPrAuthority) continue;
     assignments[projectKey] = {
       workflowId: workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID,
+      ...(openPrAuthority ? { openPrAuthority } : {}),
       ...(overrideSteps
         ? { override: { basedOnRevision: overrideRevision ?? 1, steps: overrideSteps } }
         : {}),
@@ -197,6 +202,9 @@ export function factoryProjectWorkflowEdits(
   assignment: FactoryProjectWorkflowAssignment,
 ): TomlEdit[] {
   const library = readFactoryWorkflowLibrary(factoryTable);
+  if (raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
+    throw new Error(FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE);
+  }
   const preset = allFactoryWorkflows(library.workflows).find((workflow) => workflow.id === assignment.workflowId);
   const override = assignment.override;
   if (!preset || (override && (preset.revision !== override.basedOnRevision
@@ -204,10 +212,11 @@ export function factoryProjectWorkflowEdits(
     throw new Error("The workflow preset or snippets changed. Inspect project setup again.");
   }
   const project: TomlRow = { project_key: projectKey, workflow: assignment.workflowId };
+  if (assignment.openPrAuthority) project.open_pr_authority = assignment.openPrAuthority;
   if (override) project.workflow_override_revision = override.basedOnRevision;
   return [
     { op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key",
-      replaceRowsWhere: { field: "project_key", equals: projectKey, ownedFields: ["workflow_override_revision", "workflow"] },
+      replaceRowsWhere: { field: "project_key", equals: projectKey, ownedFields: ["workflow_override_revision", "workflow", "open_pr_authority"] },
       value: [project] },
     { op: "setTableArray", path: ["factory", "workflow_steps"], identityKey: "step_key",
       replaceRowsWhere: { field: "owner", equals: projectKey },
@@ -235,6 +244,8 @@ export function factoryWorkflowLibraryEdits(
     const assignment = next.assignments[key];
     if (assignment) {
       row.workflow = assignment.workflowId;
+      if (assignment.openPrAuthority) row.open_pr_authority = assignment.openPrAuthority;
+      else delete row.open_pr_authority;
       if (assignment.override) {
         row.workflow_override_revision = assignment.override.basedOnRevision;
       } else {
@@ -242,6 +253,7 @@ export function factoryWorkflowLibraryEdits(
       }
     } else {
       delete row.workflow;
+      delete row.open_pr_authority;
       delete row.workflow_override_revision;
     }
   }
@@ -252,6 +264,7 @@ export function factoryWorkflowLibraryEdits(
       workflow: assignment.workflowId,
     };
     if (assignment.override) row.workflow_override_revision = assignment.override.basedOnRevision;
+    if (assignment.openPrAuthority) row.open_pr_authority = assignment.openPrAuthority;
     projectRows.push(row);
   }
   if (projectRows.length > 0) {

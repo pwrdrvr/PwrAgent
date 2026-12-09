@@ -23,6 +23,8 @@ export interface FactoryProjectPeerHost {
 }
 
 export interface FactoryProjectOption {
+  /** Confirmed by Git on the owning machine. */
+  isGitRepository?: boolean;
   /** Present in current owner snapshots. Older owners used requiresRegistration alone. */
   tracked?: boolean;
   requiresRegistration?: true;

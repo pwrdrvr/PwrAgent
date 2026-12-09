@@ -18,7 +18,7 @@ export interface FactoryScopeProjectPartition {
   tracked: FactoryProjectOption[];
   /** One row per repository that no tracked project already covers. */
   untrackedRepositories: FactoryScopeRepositoryGroup[];
-  /** One row per repository without a GitHub origin. */
+  /** One row per folder without a Git checkout. */
   untrackable: FactoryProjectOption[];
 }
 
@@ -49,7 +49,7 @@ export function partitionFactoryScopeProjects(
     const isTracked = project.tracked ?? !project.requiresRegistration;
     if (isTracked) {
       tracked.push(project);
-    } else if (project.origin || project.tracked === undefined) {
+    } else if (project.isGitRepository || project.origin || project.repositoryKey || project.tracked === undefined) {
       untrackedCheckouts.push(project);
     } else {
       const identity = factoryProjectRepositoryIdentity(project);

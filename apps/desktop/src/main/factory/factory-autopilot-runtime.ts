@@ -54,6 +54,7 @@ import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-brea
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
 import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
 import { readFactoryOrigin } from "./factory-branch-evidence";
+import { localDeliveryGit, readFactoryLocalBaseRef } from "./factory-local-delivery";
 import type { FactoryLinkedThreadRef } from "./factory-linked-threads";
 import { registeredFactoryProject } from "./factory-local-authority";
 import { parseFactoryProjectPolicy } from "../settings/factory-project-policy";
@@ -210,7 +211,13 @@ export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: Fact
 }
 
 export interface DefaultBranchPolicyReader {
-  readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy>;
+  readDefaultBranchPolicy(projectDir: string, selection?: string | { remote: string }): Promise<ParsedFactoryPolicy>;
+}
+
+async function resolveFactoryPolicyRef(projectDir: string, ref: string) {
+  if (!ref.startsWith("refs/heads/")) return undefined;
+  const oid = await git(projectDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
+  return oid && isGitObjectId(oid) ? { ref, oid: oid.toLowerCase() } : undefined;
 }
 
 /**
@@ -223,12 +230,13 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
   const cache = new Map<string, { oid: string; ref: string; result: ParsedFactoryPolicy }>();
   const inFlight = new Map<string, Promise<ParsedFactoryPolicy>>();
 
-  async function readUncoalesced(projectDir: string): Promise<ParsedFactoryPolicy> {
-    const resolved = await resolveDefaultBranchTip(projectDir);
+  async function readUncoalesced(projectDir: string, selection?: string | { remote: string }): Promise<ParsedFactoryPolicy> {
+    const resolved = typeof selection === "string" ? await resolveFactoryPolicyRef(projectDir, selection)
+      : await resolveDefaultBranchTip(projectDir, selection?.remote);
     if (!resolved) {
       return {
         policy: defaultFactoryPolicy({
-          ref: "refs/remotes/origin/main",
+          ref: selection && typeof selection !== "string" ? `refs/remotes/${selection.remote}/HEAD` : "refs/remotes/origin/main",
           commitOid: "0000000000000000000000000000000000000000",
           found: false,
         }),
@@ -339,25 +347,29 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
   }
 
   return {
-    readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy> {
-      const pending = inFlight.get(projectDir);
+    readDefaultBranchPolicy(projectDir: string, selection?: string | { remote: string }): Promise<ParsedFactoryPolicy> {
+      const key = selection ? `${projectDir}\0${typeof selection === "string" ? selection : `remote:${selection.remote}`}` : projectDir;
+      const pending = inFlight.get(key);
       if (pending) return pending;
-      const promise = readUncoalesced(projectDir).finally(() => {
-        if (inFlight.get(projectDir) === promise) inFlight.delete(projectDir);
+      const promise = readUncoalesced(projectDir, selection).finally(() => {
+        if (inFlight.get(key) === promise) inFlight.delete(key);
       });
-      inFlight.set(projectDir, promise);
+      inFlight.set(key, promise);
       return promise;
     },
   };
 }
 
-async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: string; oid: string } | undefined> {
+async function resolveDefaultBranchTip(projectDir: string, remote?: string): Promise<{ ref: string; oid: string } | undefined> {
+  const remotePrefix = `refs/remotes/${remote ?? "origin"}/`;
+  const remoteHead = `${remotePrefix}HEAD`;
+  const candidates = remote ? [remoteHead] : DEFAULT_BRANCH_CANDIDATES;
   // Resolve all candidate refs (including `refs/remotes/origin/HEAD` symref target & commit OID)
   // in a single Git subprocess instead of up to 6 sequential spawns.
   const output = await git(projectDir, [
     "for-each-ref",
     "--format=%(refname)\t%(symref)\t%(objecttype)\t%(objectname)\t%(*objecttype)\t%(*objectname)",
-    ...DEFAULT_BRANCH_CANDIDATES,
+    ...candidates,
   ]);
   if (!output) return undefined;
 
@@ -371,11 +383,11 @@ async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: strin
     byRef.set(refname, { symref, commitOid });
   }
 
-  for (const candidate of DEFAULT_BRANCH_CANDIDATES) {
+  for (const candidate of candidates) {
     const entry = byRef.get(candidate);
     if (!entry) continue;
-    if (candidate === "refs/remotes/origin/HEAD") {
-      if (!entry.symref) continue;
+    if (candidate === remoteHead) {
+      if (!entry.symref.startsWith(remotePrefix)) continue;
       if (entry.commitOid) return { ref: entry.symref, oid: entry.commitOid };
       const targetOid = await git(projectDir, ["rev-parse", "--verify", "--quiet", `${entry.symref}^{commit}`]);
       if (targetOid && isGitObjectId(targetOid)) {
@@ -387,6 +399,10 @@ async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: strin
       return { ref: candidate, oid: entry.commitOid };
     }
   }
+  if (remote) return undefined;
+  const localRef = await readFactoryLocalBaseRef(localDeliveryGit, projectDir).catch(() => undefined);
+  const oid = localRef && await git(projectDir, ["rev-parse", "--verify", `${localRef}^{commit}`]);
+  if (localRef && oid && isGitObjectId(oid)) return { ref: localRef, oid: oid.toLowerCase() };
   return undefined;
 }
 

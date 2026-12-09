@@ -57,6 +57,10 @@ export function isFactoryProjectTracked(
   return hasExplicitFactoryPolicy(factoryConfig?.projectPolicies?.[projectKey]);
 }
 
+export function hasFactoryAutomaticWorkflowGrant(projectKey: string, config?: FactoryTrackingConfigSlice): boolean {
+  return isFactoryProjectTracked(projectKey, config) && config?.projectPolicies?.[projectKey]?.autopilotMode === "semi_auto";
+}
+
 /**
  * Resolves a local directory path only when the project is explicitly opted
  * into Factory tracking (never auto-including sidebar-only registered folders).
