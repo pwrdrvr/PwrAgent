@@ -640,6 +640,18 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
     }
   });
 
+  test("the axe audit reports an unnamed Factory Projects dialog", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 840 });
+    await page.goto("/factory-v3-1.html?theme=dark");
+    await page.getByTestId("factory-scope").click();
+    const projects = page.getByRole("dialog", { name: "Projects in Factory" });
+    await expect(projects).toBeVisible();
+    await projects.evaluate((dialog) => dialog.removeAttribute("aria-label"));
+
+    const audit = await runAxeAudit(page, "[data-testid='factory-scope-menu']");
+    expect(audit.violations.map((violation) => violation.id)).toContain("aria-dialog-name");
+  });
+
   test("mutation kill-power: injected Factory layout, popover-bounds, and occlusion regressions fail their invariants", async ({ page }) => {
     await page.setViewportSize({ width: 1200, height: 840 });
     await page.goto("/factory-v3-1.html?theme=dark");

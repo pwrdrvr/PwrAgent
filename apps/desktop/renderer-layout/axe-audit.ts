@@ -6,6 +6,7 @@ const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const EXTRA_RULES = [
   "label-content-name-mismatch",
   "aria-allowed-role",
+  "aria-dialog-name",
   "landmark-main-is-top-level",
   "landmark-no-duplicate-main",
   "landmark-unique",

@@ -66,7 +66,7 @@ Living exemplars:
 Use [`runAxeAudit`](../../../apps/desktop/renderer-layout/axe-audit.ts) to scan the same surface with two fresh builders, sequentially.
 
 1. Use `.withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])` to include `target-size`.
-2. Use `.withRules([...])` for `label-content-name-mismatch`, `aria-allowed-role`, `landmark-main-is-top-level`, `landmark-no-duplicate-main`, and `landmark-unique`. Apply the same include selector to both passes.
+2. Use `.withRules([...])` for `label-content-name-mismatch`, `aria-allowed-role`, `aria-dialog-name`, `landmark-main-is-top-level`, `landmark-no-duplicate-main`, and `landmark-unique`. Apply the same include selector to both passes.
 
 Never chain `.options(...)` after `.withTags(...)`. It replaces the options object, discards the tag filter, and silently drops `target-size` from the scan. Both `.withTags(...)` and `.withRules(...)` set `runOnly`, so each needs its own builder. Assert that `target-size` and every requested extra rule appear in their respective results, counting passes, violations, incomplete checks, and inapplicable rules. An inapplicable result means the rule found no matching elements in the scanned surface.
 
