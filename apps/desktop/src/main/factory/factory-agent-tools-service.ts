@@ -112,6 +112,9 @@ export interface FactoryProjectSetupPorts {
   listSkills(projectKey: string): Promise<FactoryProjectSkill[]>;
   readLoopConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
   enroll(args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "enroll_dry_run" }>): Promise<FactoryDeliveryLoopConfig>;
+  setLinearScope?(
+    args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_linear_scope" }>,
+  ): Promise<FactoryDeliveryLoopConfig>;
   setItemPlacement?(
     args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_item_placement" }>,
   ): Promise<unknown>;
@@ -132,7 +135,8 @@ export async function handleFactoryProjectSetup(
     const projectSkills = await ports.listSkills(projectKey);
     const discovery = ports.linearDiscovery();
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
-    const linearTeamKey = config.linearTeamKey ?? policy.intake.linearTeam;
+    const linearTeamKey = config.linearTeamKey === undefined ? policy.intake.linearTeam : config.linearTeamKey;
+    const linearProjectId = config.linearProjectId === undefined ? policy.intake.linearProject : config.linearProjectId;
     const enabledTrackers = resolveEnabledTrackers({ config, policy });
     const redMainEnabled = config.redMainEnabled ?? policy.intake.redMain ?? false;
     const githubLabels = policy.intake.githubLabels;
@@ -195,6 +199,7 @@ export async function handleFactoryProjectSetup(
       deliveryLoop: {
         ...config,
         linearTeamKey,
+        linearProjectId,
         enabledTrackers,
         redMainEnabled,
         ...(githubLabels ? { githubLabels } : {}),
@@ -205,7 +210,7 @@ export async function handleFactoryProjectSetup(
         readySources,
         discovery,
         linearTeamKey,
-        linearProjectId: config.linearProjectId,
+        linearProjectId,
         ready: anyTrackerReady,
       },
       trackers: {
@@ -232,7 +237,7 @@ export async function handleFactoryProjectSetup(
           enabled: linearEnabled,
           discovery,
           linearTeamKey,
-          linearProjectId: config.linearProjectId,
+          linearProjectId,
           ready: linearReady,
         },
       },
@@ -249,6 +254,12 @@ export async function handleFactoryProjectSetup(
       return { ok: false, error: { code: "policy_blocked", message: "Change live enrollment from the Factory operator controls." } };
     }
     return { ok: true, data: { projectKey, deliveryLoop } };
+  }
+  if (args.action === "set_linear_scope") {
+    if (!ports.setLinearScope) {
+      return { ok: false, error: { code: "provider_unavailable", message: "Linear scope configuration is unavailable." } };
+    }
+    return { ok: true, data: { projectKey, deliveryLoop: await ports.setLinearScope(args) } };
   }
   if (args.action === "set_item_placement") {
     if (!ports.setItemPlacement) {

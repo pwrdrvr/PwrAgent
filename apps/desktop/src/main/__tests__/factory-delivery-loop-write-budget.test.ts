@@ -8,6 +8,7 @@ import {
 } from "@pwragent/shared/factory-delivery-loop";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
+import { createFactoryDeliveryLoopLinearClient } from "../factory/factory-delivery-loop-linear";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
@@ -47,6 +48,22 @@ it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks",
 
   const store = new SqliteFactoryDeliveryLoopStore(db);
   let clock = 1_790_000_000_000;
+  const linear = createFactoryDeliveryLoopLinearClient({
+    listConnections: async () => [{
+      id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp", enabled: true,
+      configured: true, state: "ready", authMode: "oauth", kind: "remote",
+      createdAt: 1, updatedAt: 1,
+    }],
+    openSession: async () => ({
+      listToolNames: async () => ["list_teams", "list_projects"],
+      callTool: async (name) => ({
+        content: [{ type: "text", text: JSON.stringify(name === "list_teams"
+          ? { teams: [{ key: "AST", name: "Aster" }] }
+          : { projects: [{ id: "P-AST-1", uuid: "aster-project", name: "Aster Web" }] }) }],
+      }),
+      close: () => undefined,
+    }),
+  });
   const runtime = createFactoryDeliveryLoopRuntime({
     store,
     leaseHeld: () => true,
@@ -55,6 +72,7 @@ it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks",
       transitionIssueState: async () => undefined,
     },
     now: () => ++clock,
+    readLinearScopeOptions: linear.readScopeOptions,
   });
 
   const projectKey = "directory:/example/aster";
@@ -96,6 +114,21 @@ it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks",
     scenario: "factory-delivery-loop-dry-run-idle",
     note: "Zero SQLite commits across 10 dry-run ticks and snapshot reads on enrolled issues.",
     writes,
+  });
+
+  const metadata = await measureSqliteWrites(async () => {
+    expect(await runtime.readLinearScopeOptions()).toEqual({ teams: [{ key: "AST", name: "Aster" }] });
+    for (let i = 0; i < 5; i += 1) {
+      expect(await runtime.readLinearScopeOptions("AST")).toEqual({
+        projects: [{ id: "aster-project", identifier: "P-AST-1", name: "Aster Web" }],
+      });
+    }
+  });
+  expect(metadata.writes.commits).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-linear-scope-metadata",
+    note: "Cold team and project metadata reads and repeated cache hits make zero SQLite commits.",
+    writes: metadata.writes,
   });
 });
 
@@ -187,8 +220,8 @@ it("commits once per Linear team change and once per reset to repo defaults", as
 
   const { writes } = await measureSqliteWrites(async () => {
     // 1. Team change (1 commit); the same team again writes nothing (0 commits).
-    await runtime.command({ action: "set_linear_team", projectKey, linearTeamKey: "LAB" });
-    await runtime.command({ action: "set_linear_team", projectKey, linearTeamKey: "LAB" });
+    await runtime.command({ action: "set_linear_scope", projectKey, linearTeamKey: "LAB", linearProjectId: "P-LAB-1" });
+    await runtime.command({ action: "set_linear_scope", projectKey, linearTeamKey: "LAB", linearProjectId: "P-LAB-1" });
     // 2. Reset clears both stored choices in one save (1 commit); a repeat writes nothing (0 commits).
     await runtime.command({ action: "set_trackers", projectKey, enabledTrackers: null, redMainEnabled: null });
     await runtime.command({ action: "set_trackers", projectKey, enabledTrackers: null, redMainEnabled: null });

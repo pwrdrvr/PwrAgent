@@ -969,6 +969,8 @@ export function wipStageForLiveTask(
 export interface EvaluateDeliveryLoopTickInput {
   config: FactoryDeliveryLoopConfig;
   issues: readonly FactoryDeliveryLoopIssueInput[];
+  /** All issues with potentially occupied execution slots, including issues outside intake. */
+  wipIssues?: readonly FactoryDeliveryLoopIssueInput[];
   now: number;
   dryRunOverride?: boolean;
   /** Optional repo-sourced placement policy (merged with profile-local policy via one-way isolation ratchet). */
@@ -1503,7 +1505,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     review: 0,
     preflight: 0,
   };
-  for (const issue of issues) {
+  for (const issue of input.wipIssues ?? issues) {
     if (issue.liveTask && issue.liveTask.status === "running") {
       const stage = wipStageForLiveTask(issue.liveTask);
       actualWipByStage[stage] += 1;

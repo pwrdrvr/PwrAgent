@@ -2425,3 +2425,14 @@
     overflow-y: auto;
   }
 }
+
+.factory-intake-source__scope {
+  grid-column: 2 / -1;
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+  min-width: 0;
+  padding-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}

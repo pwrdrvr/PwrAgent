@@ -4220,6 +4220,11 @@ function FactoryWorkspace(props: {
                       receipt={guided.setupReceipt}
                       prTiming={primaryPrTiming}
                       intakeSources={guided.setupIntakeSources}
+                      linearScope={props.deliveryLoop && primaryDeliveryLoopSnapshot ? {
+                        linearTeamKey: primaryDeliveryLoopSnapshot.config.linearTeamKey ?? null,
+                        linearProjectId: primaryDeliveryLoopSnapshot.config.linearProjectId ?? null,
+                      } : undefined}
+                      linearScopeFromRepo={primaryDeliveryLoopSnapshot?.configSources?.linearScope === "repo"}
                       plan={guided.setupPlan}
                       gates={guided.setupGates}
                       planBusy={deliveryLoopState.busy}
@@ -4231,7 +4236,7 @@ function FactoryWorkspace(props: {
                       onAdvanceStep={(nextStep) => setSelectedSetupStep(nextStep)}
                       onUseAnotherCheckout={props.adding?.add}
                       onRetryFirstRead={handleRefresh}
-                      onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds }) => {
+                      onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds, linearScope }) => {
                         if (setupSaving) return;
                         setSetupSaving(true);
                         void (async () => {
@@ -4256,6 +4261,23 @@ function FactoryWorkspace(props: {
                               if (!wfOk) allOk = false;
                             }
                             if (props.deliveryLoop) {
+                              const savedConfig = primaryDeliveryLoopSnapshot?.config;
+                              if (linearScope && savedConfig) {
+                                const teamChanged = linearScope.linearTeamKey !== (savedConfig.linearTeamKey ?? null);
+                                const projectChanged = linearScope.linearProjectId !== (savedConfig.linearProjectId ?? null);
+                                if (teamChanged || projectChanged) {
+                                  const result = await deliveryLoopState.runCommandResult({
+                                    action: "set_linear_scope",
+                                    projectKey: primaryProject.key,
+                                    ...(teamChanged ? { linearTeamKey: linearScope.linearTeamKey } : {}),
+                                    ...(teamChanged || projectChanged ? { linearProjectId: linearScope.linearProjectId } : {}),
+                                  });
+                                  if (!result.ok) {
+                                    showToast(result.error || "Could not save Linear scope.");
+                                    return;
+                                  }
+                                }
+                              }
                               const trackers = enabledSourceIds.filter(
                                 (id): id is "local" | "github" | "linear" => id === "local" || id === "github" || id === "linear",
                               );
@@ -4599,12 +4621,6 @@ function FactoryWorkspace(props: {
               deliveryLoopProject={primaryProject}
               linearTeamKey={autopilotSnapshots[primaryProjectKey ?? ""]?.policy.intake.linearTeam}
               linearTeamByProject={linearTeamByProject}
-              onChangeLinearTeam={props.autopilot
-                ? (teamKey, projectKey) => {
-                  const targetKey = projectKey ?? primaryProjectKey;
-                  if (targetKey) void handleUpdateLocalPolicy(targetKey, { linearTeam: teamKey });
-                }
-                : undefined}
               onJumpToPr={(prNumber, projectKey) => {
                 const targetProjectKey = projectKey ?? primaryProjectKey;
                 const match = allQueueItems.find((entry) => (

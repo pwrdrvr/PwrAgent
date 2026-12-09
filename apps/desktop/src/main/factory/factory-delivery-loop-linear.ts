@@ -10,6 +10,8 @@ import {
 import type {
   FactoryDeliveryLoopBlockingIssueRef,
   FactoryDeliveryLoopState,
+  FactoryLinearIssueCounts,
+  FactoryLinearScopeOptions,
 } from "@pwragent/shared/factory-delivery-loop";
 import { isLinearMcpServerUrl } from "@pwragent/shared/linear-paste";
 import type { McpConnectionRecord, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
@@ -17,6 +19,9 @@ import type { SandboxerCleanupTransport } from "../mcp-connections/sandboxer-pr-
 
 const LINEAR_SCOPE_KEY = JSON.stringify(["pwragent-factory-delivery-loop"]);
 const STATUS_CACHE_TTL_MS = 5 * 60_000;
+const MAX_SCOPE_OPTION_CACHE_ENTRIES = 32;
+const MAX_SCOPE_OPTION_PAGES = 4;
+const MAX_SCOPE_OPTIONS_PER_PAGE = 50;
 export const MAX_LINEAR_ISSUES_PER_TEAM = 100;
 const MAX_RELATION_HYDRATION_ISSUES = 30;
 const MAX_EXTERNAL_BLOCKER_LOOKUPS = 30;
@@ -35,6 +40,7 @@ export interface HydratedLinearIssue {
   title: string;
   description?: string;
   state: FactoryDeliveryLoopState;
+  statusName?: string;
   labels: string[];
   branchName?: string;
   updatedAt: number;
@@ -62,6 +68,7 @@ export interface FactoryDeliveryLoopLinearSessionProvider {
 
 export interface FactoryDeliveryLoopLinearClient {
   hasLinearConnection(): Promise<boolean>;
+  readScopeOptions?(teamKey: string | undefined, signal: AbortSignal): Promise<FactoryLinearScopeOptions>;
   fetchTeamIssues(input: {
     teamKey: string;
     projectId?: string;
@@ -78,6 +85,7 @@ export interface FactoryDeliveryLoopLinearClient {
   }): Promise<{
     issues: HydratedLinearIssue[];
     teamStatuses: LinearWorkflowStatus[];
+    issueCounts?: FactoryLinearIssueCounts;
     warnings?: string[];
   }>;
   fetchTeamStatuses?(input: {
@@ -369,17 +377,21 @@ export function extractMcpToolJson(result: CallToolResult): unknown {
   return textBlocks.length === 1 ? textBlocks[0] : textBlocks;
 }
 
-function unwrapArray(raw: unknown, keys: readonly string[]): unknown[] {
+function readPayloadArray(raw: unknown, keys: readonly string[]): unknown[] | undefined {
   if (Array.isArray(raw)) return raw;
   const rec = asRecord(raw);
-  if (!rec) return [];
+  if (!rec) return undefined;
   for (const key of keys) {
     const nested = rec[key];
     if (Array.isArray(nested)) return nested;
     const nestedRec = asRecord(nested);
     if (nestedRec && Array.isArray(nestedRec.nodes)) return nestedRec.nodes;
   }
-  return [];
+  return undefined;
+}
+
+function unwrapArray(raw: unknown, keys: readonly string[]): unknown[] {
+  return readPayloadArray(raw, keys) ?? [];
 }
 
 export function parseLinearWorkflowStatuses(raw: unknown): LinearWorkflowStatus[] {
@@ -672,6 +684,7 @@ export function parseLinearIssuesPayload(raw: unknown): HydratedLinearIssue[] {
       title: title.slice(0, 512),
       ...(description ? { description } : {}),
       state: mapLinearStateToDeliveryLoopState(stateInfo.name, stateInfo.type),
+      ...(stateInfo.name ? { statusName: stateInfo.name } : {}),
       labels: extractLabels(rec.labels),
       ...(branchName ? { branchName } : {}),
       updatedAt,
@@ -715,6 +728,24 @@ export function parseLinearIssuesPayload(raw: unknown): HydratedLinearIssue[] {
   return parsed;
 }
 
+function countLinearIssueStatuses(issues: readonly HydratedLinearIssue[], truncated: boolean): FactoryLinearIssueCounts {
+  const statuses = new Map<string, number>();
+  let todo = 0;
+  for (const issue of issues) {
+    if (issue.state === "todo") {
+      todo += 1;
+    } else if (issue.state !== "done" && issue.state !== "canceled" && issue.state !== "duplicate") {
+      const name = issue.statusName ?? "Unknown status";
+      statuses.set(name, (statuses.get(name) ?? 0) + 1);
+    }
+  }
+  return {
+    todo,
+    otherStatuses: [...statuses].sort(([a], [b]) => a.localeCompare(b)).map(([name, count]) => ({ name, count })),
+    truncated,
+  };
+}
+
 export function isEnabledLinearConnection(connection: McpConnectionRecord): boolean {
   return connection.enabled && (
     connection.linearPasteImages !== undefined
@@ -754,8 +785,8 @@ function findMatchingTool(
   return undefined;
 }
 
-export function findLinearIssueListingTool(names: readonly string[]): string | undefined {
-  return findMatchingTool(names, ["list_issues", "search_issues", "get_issues"]);
+export function findLinearIssueListingTool(names: readonly string[], projectId?: string): string | undefined {
+  return findMatchingTool(names, projectId ? ["list_issues"] : ["list_issues", "search_issues", "get_issues"]);
 }
 
 export function createFactoryDeliveryLoopLinearClient(
@@ -764,6 +795,7 @@ export function createFactoryDeliveryLoopLinearClient(
 ): FactoryDeliveryLoopLinearClient {
   const now = options.now ?? Date.now;
   const statusCache = new Map<string, { fetchedAt: number; statuses: LinearWorkflowStatus[] }>();
+  const scopeOptionsCache = new Map<string, { expiresAt: number; result: Promise<FactoryLinearScopeOptions> }>();
   const relationCache = new Map<string, {
     updatedAt: number;
     fetchedAt: number;
@@ -1219,9 +1251,9 @@ export function createFactoryDeliveryLoopLinearClient(
   async function withLinearSession<T>(
     signal: AbortSignal,
     fn: (session: SandboxerCleanupTransport, toolNames: string[]) => Promise<T>,
+    selectedConnectionIds?: string[],
   ): Promise<T> {
-    const connections = await provider.listConnections();
-    const connectionIds = selectLinearMcpConnectionIds(connections);
+    const connectionIds = selectedConnectionIds ?? selectLinearMcpConnectionIds(await provider.listConnections());
     if (connectionIds.length === 0) {
       throw new Error("No enabled Linear MCP connection is available in this PwrAgent profile.");
     }
@@ -1243,6 +1275,48 @@ export function createFactoryDeliveryLoopLinearClient(
       }
     }
     throw lastError instanceof Error ? lastError : new Error("Failed to open a Linear MCP session.");
+  }
+
+  async function loadScopeOptions(teamKey: string | undefined, signal: AbortSignal, connectionIds: string[]): Promise<FactoryLinearScopeOptions> {
+    return await withLinearSession(signal, async (session, names) => {
+      const tool = findMatchingTool(names, [teamKey ? "list_projects" : "list_teams"]);
+      if (!tool) return {};
+      const kind = teamKey ? "projects" : "teams";
+      const choices = new Map<string, { id: string; name: string; identifier?: string; url?: string }>();
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_SCOPE_OPTION_PAGES; page += 1) {
+        const raw = extractMcpToolJson(await session.callTool(tool, {
+          limit: MAX_SCOPE_OPTIONS_PER_PAGE,
+          includeArchived: false,
+          ...(teamKey ? { team: teamKey } : {}),
+          ...(cursor ? { cursor } : {}),
+        }));
+        const results = readPayloadArray(raw, [kind, "nodes", "items", "results"]);
+        if (!results) throw new Error("Linear returned an invalid scope options list.");
+        for (const entry of results.slice(0, MAX_SCOPE_OPTIONS_PER_PAGE)) {
+          const record = asRecord(entry);
+          const rawId = nonEmptyString(record?.id);
+          const id = teamKey ? (nonEmptyString(record?.uuid) ?? rawId) : nonEmptyString(record?.key);
+          const name = nonEmptyString(record?.name) ?? nonEmptyString(record?.displayName);
+          if (!id || !name) continue;
+          const statusType = nonEmptyString(asRecord(record?.status)?.type);
+          if (teamKey && (statusType === "completed" || statusType === "canceled")) continue;
+          const identifier = nonEmptyString(record?.identifier) ?? (rawId !== id ? rawId : undefined);
+          const url = nonEmptyString(record?.url);
+          choices.set(id, {
+            id, name,
+            ...(identifier ? { identifier } : {}),
+            ...(url?.startsWith("https://linear.app/") ? { url } : {}),
+          });
+        }
+        const payload = asRecord(raw);
+        const next = payload?.hasNextPage === true ? nonEmptyString(payload.cursor) : undefined;
+        if (!next || next === cursor) break;
+        cursor = next;
+      }
+      const sorted = [...choices.values()].sort((a, b) => teamKey ? a.name.localeCompare(b.name) : a.id.localeCompare(b.id));
+      return teamKey ? { projects: sorted } : { teams: sorted.map(({ id, name }) => ({ key: id, name })) };
+    }, connectionIds);
   }
 
   async function loadTeamStatuses(
@@ -1272,6 +1346,34 @@ export function createFactoryDeliveryLoopLinearClient(
   }
 
   return {
+    async readScopeOptions(teamKey, signal) {
+      const connectionIds = selectLinearMcpConnectionIds(await provider.listConnections());
+      if (connectionIds.length === 0 || signal.aborted) return {};
+      const key = JSON.stringify([connectionIds, teamKey?.toLowerCase()]);
+      const cached = scopeOptionsCache.get(key);
+      if (cached && cached.expiresAt > now()) return await cached.result;
+      scopeOptionsCache.delete(key);
+      if (scopeOptionsCache.size >= MAX_SCOPE_OPTION_CACHE_ENTRIES) {
+        const oldest = scopeOptionsCache.keys().next().value;
+        if (oldest !== undefined) scopeOptionsCache.delete(oldest);
+      }
+      const entry = {
+        expiresAt: Infinity,
+        result: loadScopeOptions(teamKey, signal, connectionIds).then(
+          (options) => {
+            entry.expiresAt = now() + STATUS_CACHE_TTL_MS;
+            return options;
+          },
+          () => {
+            if (scopeOptionsCache.get(key) === entry) scopeOptionsCache.delete(key);
+            return {};
+          },
+        ),
+      };
+      scopeOptionsCache.set(key, entry);
+      return await entry.result;
+    },
+
     async hasLinearConnection(): Promise<boolean> {
       try {
         const connections = await provider.listConnections();
@@ -1283,7 +1385,7 @@ export function createFactoryDeliveryLoopLinearClient(
 
     async fetchTeamIssues({ teamKey, projectId, signal }): Promise<HydratedLinearIssue[]> {
       return await withLinearSession(signal, async (session, toolNames) => {
-        const listTool = findLinearIssueListingTool(toolNames);
+        const listTool = findLinearIssueListingTool(toolNames, projectId);
         if (!listTool) {
           throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
         }
@@ -1306,10 +1408,11 @@ export function createFactoryDeliveryLoopLinearClient(
     async fetchTeamSyncData({ teamKey, projectId, signal }): Promise<{
       issues: HydratedLinearIssue[];
       teamStatuses: LinearWorkflowStatus[];
+      issueCounts: FactoryLinearIssueCounts;
       warnings?: string[];
     }> {
       return await withLinearSession(signal, async (session, toolNames) => {
-        const listTool = findLinearIssueListingTool(toolNames);
+        const listTool = findLinearIssueListingTool(toolNames, projectId);
         if (!listTool) {
           throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
         }
@@ -1320,12 +1423,19 @@ export function createFactoryDeliveryLoopLinearClient(
           ...(projectId ? { project: projectId } : {}),
         };
         const raw = extractMcpToolJson(await session.callTool(listTool, args));
+        if (!readPayloadArray(raw, ["issues", "nodes", "data", "items", "results"])) {
+          throw new Error("Linear returned an invalid issue list.");
+        }
         const parsed = parseLinearIssuesPayload(raw);
+        const hasNextPage = asRecord(raw)?.hasNextPage;
+        const issueCounts = countLinearIssueStatuses(parsed,
+          typeof hasNextPage === "boolean" ? hasNextPage : parsed.length >= MAX_LINEAR_ISSUES_PER_TEAM);
         const hydrated = await hydrateBlockedByRelations(session, toolNames, parsed, raw, signal);
         const teamStatuses = await loadTeamStatuses(session, toolNames, teamKey);
         return {
           issues: hydrated.issues,
           teamStatuses,
+          issueCounts,
           ...(hydrated.warnings.length > 0 ? { warnings: hydrated.warnings } : {}),
         };
       });
@@ -1521,7 +1631,8 @@ export function createLinearFactoryTracker(
     },
 
     async fetchCandidates(input: FactoryTrackerFetchCandidatesInput): Promise<FactoryTrackerFetchResult> {
-      const teamKey = input.config.linearTeamKey ?? input.policy?.intake.linearTeam;
+      const teamKey = input.config.linearTeamKey === undefined ? input.policy?.intake.linearTeam : input.config.linearTeamKey;
+      const projectId = input.config.linearProjectId === undefined ? input.policy?.intake.linearProject : input.config.linearProjectId;
       if (!teamKey) {
         return { items: [], complete: false, warnings: [] };
       }
@@ -1531,20 +1642,21 @@ export function createLinearFactoryTracker(
       if (client.fetchTeamSyncData) {
         const syncData = await client.fetchTeamSyncData({
           teamKey,
-          projectId: input.config.linearProjectId,
+          projectId: projectId ?? undefined,
           signal: input.signal,
         });
         const warnings = syncData.warnings ? [...syncData.warnings] : [];
         return {
           items: syncData.issues.map(hydratedLinearIssueToTrackerWorkItem),
-          complete: syncData.issues.length < MAX_LINEAR_ISSUES_PER_TEAM && warnings.length === 0,
+          complete: !(syncData.issueCounts?.truncated ?? (syncData.issues.length >= MAX_LINEAR_ISSUES_PER_TEAM)) && warnings.length === 0,
           warnings,
           workflowStatuses: syncData.teamStatuses,
+          ...(syncData.issueCounts ? { linearIssueCounts: syncData.issueCounts } : {}),
         };
       }
       const issues = await client.fetchTeamIssues({
         teamKey,
-        projectId: input.config.linearProjectId,
+        projectId: projectId ?? undefined,
         signal: input.signal,
       });
       let workflowStatuses: LinearWorkflowStatus[] | undefined;
@@ -1588,7 +1700,7 @@ export function createLinearFactoryTracker(
       const wanted = new Set(input.ids.map((id) => id.trim().toLowerCase()).filter(Boolean));
       const all = await client.fetchTeamIssues({
         teamKey,
-        projectId: input.config?.linearProjectId,
+        projectId: input.config?.linearProjectId ?? undefined,
         signal: input.signal,
       });
       return {

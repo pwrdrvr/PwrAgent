@@ -134,6 +134,7 @@ export interface FactoryLocalProjectPolicy {
   };
   riskRouting?: FactoryRiskRouting;
   linearTeam?: string;
+  linearProject?: string;
   preferredBackend?: string;
 }
 
@@ -163,6 +164,8 @@ export interface FactoryPolicy {
   repoPlacement?: FactoryPlacementPolicy;
   intake: {
     linearTeam?: string;
+    linearProject?: string;
+    linearScopeFromProfile?: boolean;
     label: string;
     redMain: boolean;
     /** Optional repo-declared tracker sources (e.g. ["github", "local"]). */

@@ -271,6 +271,8 @@ export type FactoryDeliveryLoopConfigSource = "profile" | "repo" | "default";
 export interface FactoryDeliveryLoopConfigSources {
   trackers: FactoryDeliveryLoopConfigSource;
   redMain: FactoryDeliveryLoopConfigSource;
+  linearScope?: FactoryDeliveryLoopConfigSource;
+  linearScopeOverridesPolicy?: boolean;
   /**
    * Present when the Delivery loop's stored profile choice overrides a value
    * the repository's `.pwragent/FACTORY.md` declares. `set_trackers` with
@@ -286,8 +288,10 @@ export interface FactoryDeliveryLoopConfig {
   projectKey: string;
   enrolled: boolean;
   mode: FactoryDeliveryLoopMode;
-  linearTeamKey?: string;
-  linearProjectId?: string;
+  /** A stored null explicitly clears the policy default for this field. */
+  linearTeamKey?: string | null;
+  /** Project name, identifier, UUID, or null for a team-wide override. */
+  linearProjectId?: string | null;
   /** Profile-local opt-in tracker sources. When omitted, all available trackers are active. */
   enabledTrackers?: FactoryTrackerKind[];
   /** When true, failed default-branch GitHub Actions runs enter unified GitHub intake. */
@@ -706,9 +710,23 @@ export interface FactoryDeliveryLoopTickResult {
   cycleGroups: string[][];
 }
 
+export interface FactoryLinearIssueCounts {
+  todo: number;
+  otherStatuses: Array<{ name: string; count: number }>;
+  /** Counts describe the fetched page when Linear has more results. */
+  truncated: boolean;
+}
+
+export interface FactoryLinearScopeOptions {
+  teams?: Array<{ key: string; name: string }>;
+  projects?: Array<{ id: string; name: string; identifier?: string; url?: string }>;
+}
+
 export interface FactoryDeliveryLoopSnapshot {
   projectKey: string;
   linearConnected: boolean;
+  linearIssueCounts?: FactoryLinearIssueCounts;
+  linearReadFailed?: boolean;
   githubConnected?: boolean;
   availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
   /** Provenance of the effective tracker selection and red-main intake. */
@@ -762,6 +780,14 @@ export type FactoryDeliveryLoopCommand =
     action: "set_linear_team";
     projectKey: string;
     linearTeamKey: string;
+  }
+  | {
+    /** Omit either field to retain it. Null explicitly clears it. */
+    action: "set_linear_scope";
+    projectKey: string;
+    linearTeamKey?: string | null;
+    linearProjectId?: string | null;
+    usePolicyDefaults?: true;
   }
   | {
     action: "set_mode";

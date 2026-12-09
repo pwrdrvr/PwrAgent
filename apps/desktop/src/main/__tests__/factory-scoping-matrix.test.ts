@@ -15,6 +15,7 @@ import {
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LANDING_CHANNEL,
+  FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_LIST_SNOOZES_CHANNEL,
   FACTORY_MERGE_PR_CHANNEL,
@@ -585,6 +586,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
   const landingCommand = vi.fn(async () => ({ ok: "landing" }));
   const autopilotCommand = vi.fn(async () => ({ ok: "autopilot" }));
   const deliveryLoopCommand = vi.fn(async () => ({ ok: "deliveryLoop" }));
+  const readLinearScopeOptions = vi.fn(async () => ({ projects: [{ id: "aster-web", name: "Aster Web" }] }));
 
   const CHANNEL_SPECS: Array<{
     channel: string;
@@ -603,6 +605,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
     },
     { channel: FACTORY_AUTOPILOT_CHANNEL, policy: "local_main_or_factory", payload: { action: "snapshot" }, spy: () => autopilotCommand },
     { channel: FACTORY_DELIVERY_LOOP_CHANNEL, policy: "local_main_or_factory", payload: { action: "snapshot" }, spy: () => deliveryLoopCommand },
+    { channel: FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, policy: "local_main_or_factory", payload: "AST", spy: () => readLinearScopeOptions },
     { channel: FACTORY_LANDING_CHANNEL, policy: "local_main_or_factory", payload: { action: "enqueue" }, spy: () => landingCommand },
     { channel: FACTORY_MERGE_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.mergeFactoryPullRequest },
     { channel: FACTORY_READY_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.markFactoryPullRequestReady },
@@ -637,6 +640,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
       landingCommand,
       autopilotCommand,
       deliveryLoopCommand,
+      readLinearScopeOptions,
     );
   });
 
@@ -649,7 +653,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
   });
 
   it("covers every registered Factory IPC handler with exact allow/deny enforcement across all 9 sender roles", async () => {
-    // Completeness check: all 25 registered channels are audited (24 throwing + 1 silent UI command result).
+    // Every registered channel is audited, including the silent UI command result.
     expect(ipcMocks.handlers.size).toBe(CHANNEL_SPECS.length + 1);
     expect(ipcMocks.handlers.has(FACTORY_UI_COMMAND_RESULT_CHANNEL)).toBe(true);
 
@@ -732,6 +736,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
       assignments: {},
     });
     expect(ipcMocks.handlers.get(FACTORY_LIST_SNOOZES_CHANNEL)!(senders.localMain)).toEqual([]);
+    expect(ipcMocks.handlers.get(FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL)!(senders.localMain)).toEqual({});
 
     // Missing optional mutation/service handlers throw active-owner errors.
     for (const channel of [

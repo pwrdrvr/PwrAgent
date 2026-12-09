@@ -53,6 +53,14 @@ const enrollDryRun = setupRead.extend({
   linearTeamKey: stepId.max(64).optional(),
   linearProjectId: stepId.optional(),
 });
+const setLinearScope = setupRead.extend({
+  action: z.literal("set_linear_scope"),
+  linearTeamKey: stepId.max(64).nullable().optional(),
+  linearProjectId: stepId.nullable().optional(),
+}).refine(
+  (args) => args.linearTeamKey !== undefined || args.linearProjectId !== undefined,
+  "Set or clear the Linear team or project.",
+);
 const setItemPlacement = setupRead.extend({
   action: z.literal("set_item_placement"),
   issueId: z.string().trim().min(1).max(256),
@@ -63,5 +71,6 @@ const setItemPlacement = setupRead.extend({
 export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("action", [
   assignWorkflow,
   enrollDryRun,
+  setLinearScope,
   setItemPlacement,
 ]);

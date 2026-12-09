@@ -74,7 +74,7 @@ const configureInputSchema = {
   required: ["projectKey", "action"],
   properties: {
     projectKey: setupProjectKey,
-    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_item_placement"] },
+    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_item_placement"] },
     workflowId: stepId,
     steps: {
       type: "array", minItems: 1, maxItems: 128,
@@ -99,8 +99,8 @@ const configureInputSchema = {
         },
       },
     },
-    linearTeamKey: { ...stepId, maxLength: 64 },
-    linearProjectId: stepId,
+    linearTeamKey: { anyOf: [{ ...stepId, maxLength: 64 }, { type: "null" }] },
+    linearProjectId: { anyOf: [stepId, { type: "null" }] },
     issueId: { type: "string", minLength: 1, maxLength: 256 },
     executionTarget: { anyOf: [{ type: "string", enum: FACTORY_EXECUTION_TARGETS }, { type: "null" }] },
     pinnedInstanceId: { type: "string", minLength: 1, maxLength: 256 },

@@ -653,6 +653,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
         return deliveryLoop.enrollDryRun({ projectKey, linearTeamKey, linearProjectId });
       },
+      setLinearScope: async (args) => {
+        const deliveryLoop = getDeliveryLoop();
+        if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
+        return (await deliveryLoop.command(args)).config;
+      },
       setItemPlacement: async ({ projectKey, issueId, executionTarget, pinnedInstanceId, pinnedHostLabel }) => {
         const deliveryLoop = getDeliveryLoop();
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");

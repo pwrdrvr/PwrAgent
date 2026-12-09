@@ -968,7 +968,7 @@ describe("PR #5268 review findings regressions", () => {
     expect(screen.getByTestId("factory-refresh-status").textContent).not.toMatch(/Pre-PR/i);
   });
 
-  it("Finding 6 [P2]: passes explicit projectKey to onChangeLinearTeam when primary snapshot is missing", async () => {
+  it("Finding 6 [P2]: passes explicit projectKey to the Linear scope command when primary snapshot is missing", async () => {
     const docsSnap: FactoryDeliveryLoopSnapshot = {
       projectKey: docsProject.key,
       linearConnected: true,
@@ -982,7 +982,7 @@ describe("PR #5268 review findings regressions", () => {
       },
       issues: [],
     };
-    const onChangeLinearTeam = vi.fn();
+    const onDeliveryLoopCommand = vi.fn(async () => ({ ok: true as const, snapshot: docsSnap }));
 
     render(
       <FactoryBacklogView
@@ -992,8 +992,7 @@ describe("PR #5268 review findings regressions", () => {
         startHostOptions={[]}
         deliveryLoopSnapshots={[docsSnap]}
         deliveryLoopProject={pwrAgntProject}
-        onChangeLinearTeam={onChangeLinearTeam}
-        onDeliveryLoopCommand={vi.fn(async () => ({ ok: true as const, snapshot: docsSnap }))}
+        onDeliveryLoopCommand={onDeliveryLoopCommand}
         onOpenThread={() => undefined}
       />,
     );
@@ -1004,7 +1003,11 @@ describe("PR #5268 review findings regressions", () => {
       fireEvent.keyDown(teamInput, { key: "Enter" });
     });
 
-    expect(onChangeLinearTeam).toHaveBeenCalledWith("DOCS2", docsProject.key);
+    expect(onDeliveryLoopCommand).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Whole team" }));
+    expect(onDeliveryLoopCommand).toHaveBeenCalledWith({
+      action: "set_linear_scope", projectKey: docsProject.key, linearTeamKey: "DOCS2", linearProjectId: null,
+    });
   });
 
   it("Finding 7 [P3]: Timeline left-axis summary labels federated pre-PR rows with their owning host instead of 'local'", () => {

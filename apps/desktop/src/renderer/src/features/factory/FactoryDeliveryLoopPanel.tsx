@@ -1,3 +1,4 @@
+import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, resolveLinearProjectOption, useLinearScopeDraft, useLinearScopeOptions } from "./FactoryLinearScope";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   FACTORY_DELIVERY_LOOP_COLUMNS,
@@ -504,7 +505,7 @@ export function useFactoryDeliveryLoops(options: {
       let next = await command(cmd);
       if (
         refreshOnSync
-        && (cmd.action === "set_trackers" || cmd.action === "set_linear_team")
+        && (cmd.action === "set_trackers" || cmd.action === "set_linear_team" || cmd.action === "set_linear_scope")
       ) {
         const refreshTeamKey = cmd.action === "set_linear_team"
           ? cmd.linearTeamKey
@@ -626,7 +627,7 @@ export function useFactoryDeliveryLoop(options: {
       let next = await command(cmd);
       if (
         refreshOnSync
-        && (cmd.action === "set_trackers" || cmd.action === "set_linear_team")
+        && (cmd.action === "set_trackers" || cmd.action === "set_linear_team" || cmd.action === "set_linear_scope")
         && activeKeyRef.current === requestedKey
       ) {
         const refreshTeamKey = cmd.action === "set_linear_team" ? cmd.linearTeamKey : linearTeamKey;
@@ -677,6 +678,34 @@ export function FactoryDeliveryLoopPanel(props: {
   const { snapshot, onCommand } = props;
   const { config, issues, lastTick } = snapshot;
   const busy = Boolean(props.busy);
+
+  const linearScope = {
+    linearTeamKey: config.linearTeamKey ?? null,
+    linearProjectId: config.linearProjectId ?? null,
+  };
+  const linearEnabled = config.enabledTrackers?.includes("linear") ?? true;
+  const linearDraft = useLinearScopeDraft(snapshot.projectKey, linearScope, (next) => {
+    const teamChanged = next.linearTeamKey !== linearScope.linearTeamKey;
+    void onCommand({
+      action: "set_linear_scope",
+      projectKey: snapshot.projectKey,
+      ...(teamChanged ? { linearTeamKey: next.linearTeamKey } : {}),
+      ...(teamChanged || next.linearProjectId !== linearScope.linearProjectId ? { linearProjectId: next.linearProjectId } : {}),
+    });
+  });
+  const linearOptions = useLinearScopeOptions(linearEnabled, linearDraft.selection.linearTeamKey);
+  const linearProjectName = (!linearDraft.awaitingProject
+    ? resolveLinearProjectOption(config.linearProjectId, linearOptions)?.name
+    : undefined) ?? config.linearProjectId;
+  const scopeControls = linearEnabled ? (
+    <div className="factory-loop-card__scope-note">
+      <FactoryLinearScopeFields selection={linearDraft.selection} options={linearOptions} disabled={busy}
+        awaitingProject={linearDraft.awaitingProject} onTeamChange={linearDraft.changeTeam} onChange={linearDraft.save} />
+      {!linearDraft.awaitingProject && linearScope.linearTeamKey && isWholeTeamScope(linearScope, linearOptions) ? (
+        <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} />
+      ) : null}
+    </div>
+  ) : null;
 
   const [selectedIssueId, setSelectedIssueId] = useState<string | undefined>(() => {
     const preferred = issues.find((item) => item.state === "requires_human")
@@ -743,6 +772,7 @@ export function FactoryDeliveryLoopPanel(props: {
                 <li>When a budget runs out, the issue moves to Requires human with its attempt log.</li>
               </ol>
               {props.error ? <p className="factory-warning" role="alert">{props.error}</p> : null}
+              {scopeControls}
               <div className="factory-dl-empty__actions">
                 <button
                   type="button"
@@ -751,7 +781,6 @@ export function FactoryDeliveryLoopPanel(props: {
                   onClick={() => void onCommand({
                     action: "enroll",
                     projectKey: snapshot.projectKey,
-                    ...(config.linearTeamKey ? { linearTeamKey: config.linearTeamKey } : {}),
                   })}
                 >
                   Enroll in dry run
@@ -841,11 +870,12 @@ export function FactoryDeliveryLoopPanel(props: {
         <div className="factory-dl__main">
           {props.error ? <p className="factory-warning" role="alert">{props.error}</p> : null}
 
+          {scopeControls}
           <div className="factory-dl-enroll">
             <div>
               <h2>
                 Delivery loop
-                {config.linearTeamKey ? ` · Linear team ${config.linearTeamKey}` : ""}
+                {config.linearTeamKey ? ` · Linear ${config.linearTeamKey}${linearProjectName ? ` / ${linearProjectName}` : " (whole team)"}` : ""}
               </h2>
               <p>
                 {liveAvailable ? (

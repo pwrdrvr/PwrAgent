@@ -912,7 +912,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       config: input.config,
       policy: input.policy,
     });
-    const linearTeamKey = input.config.linearTeamKey ?? input.policy?.intake.linearTeam;
+    const linearTeamKey = input.config.linearTeamKey === undefined ? input.policy?.intake.linearTeam : input.config.linearTeamKey;
     const linearRequested = Boolean(
       enabledTrackers.includes("linear")
       && linearTeamKey
@@ -926,8 +926,18 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       ? githubTrackerItems.map(trackerItemToHydratedGithubWorkItem)
       : undefined;
     const teamStatuses = fetched.linearWorkflowStatuses;
+    const linearIssueCounts = fetched.linearIssueCounts;
+    const fetchedLinearIssueIds = new Set(linearTrackerItems.map((item) => item.id));
     const linearSyncSucceeded = linearRequested && fetched.succeededByKind.linear;
-    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear;
+    const linearProject = input.config.linearProjectId === undefined ? input.policy?.intake.linearProject : input.config.linearProjectId;
+    const teamPrefix = linearTeamKey ? `${linearTeamKey.toUpperCase()}-` : undefined;
+    // A complete project page says nothing about issues in other projects.
+    // A team-wide list likewise cannot retire history from a previous team.
+    const fullLinearSync = linearSyncSucceeded && fetched.completeByKind.linear && !linearProject
+      && input.persistedIssues.every((issue) => (
+        (issue.source !== undefined && issue.source !== "linear")
+        || (teamPrefix !== undefined && issue.key.toUpperCase().startsWith(teamPrefix))
+      ));
     const githubFullSync = fetched.completeByKind.github;
 
     const hasPersistedLocal = input.persistedIssues.some(
@@ -948,7 +958,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       || githubTrackerItems.length > 0
       || hasPersistedGithub;
     if (linearFailedHard && !hasNonLinearToHydrate) {
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false };
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false, linearReadFailed: true };
     }
     const hasAnyToHydrate = linearSyncSucceeded
       || hasNonLinearToHydrate
@@ -1028,8 +1038,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         if (persisted.state !== "input_required" || !persisted.owningThreadId) continue;
         const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
         const isPersistedGithub = persisted.source === "github" && !githubFullSync;
-        const isPersistedLinear = (persisted.source === undefined || persisted.source === "linear") && !fullLinearSync;
-        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub && !isPersistedLinear) continue;
+        // Retired Linear rows still preserve history and running-task accounting.
+        // A reply can only resume a Linear issue verified by the current intake read.
+        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub) continue;
         if (input.signal.aborted) {
           const abortError = new Error("Factory delivery loop sync aborted.");
           abortError.name = "AbortError";
@@ -1085,6 +1096,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         warnings,
         fullLinearSync,
         githubFullSync,
+        ...(linearIssueCounts ? { linearIssueCounts } : {}),
+        fetchedLinearIssueIds,
+        ...(linearFailedHard ? { linearReadFailed: true } : {}),
       };
     }
 
@@ -1126,6 +1140,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       fullLinearSync,
       githubFullSync,
       readyFrontIds: dagHydrated.readyFrontIds,
+      ...(linearIssueCounts ? { linearIssueCounts } : {}),
+      fetchedLinearIssueIds,
+      ...(linearFailedHard ? { linearReadFailed: true } : {}),
       ...(observedActiveTaskIds.length > 0 ? { observedActiveTaskIds } : {}),
       ...(canDeferCommit
         ? {

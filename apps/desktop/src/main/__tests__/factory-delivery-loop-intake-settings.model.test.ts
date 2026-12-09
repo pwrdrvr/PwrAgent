@@ -128,6 +128,8 @@ function expectedView(model: Model, repo: RepoFile, local: LocalPolicy) {
         ? "profile"
         : repo.trackers !== undefined ? "repo" : "default",
       redMain: model.redMain !== undefined ? "profile" : repo.redMain !== undefined ? "repo" : "default",
+      ...(model.team || local.linearTeam ? { linearScope: "profile" } : repo.linearTeam ? { linearScope: "repo" } : {}),
+      ...(model.team && (repo.linearTeam || local.linearTeam) ? { linearScopeOverridesPolicy: true } : {}),
       ...(overridesRepo.trackers || overridesRepo.redMain ? { overridesRepo } : {}),
     },
   };
