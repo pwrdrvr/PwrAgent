@@ -3599,7 +3599,8 @@ function DesktopAppShell(props: {
     setTitleRenameKey(threadSummaryIdentityKey(thread));
   }, []);
   const restoreArchivedThreads = navigation.restoreArchivedThreads;
-  const pushThreadUndo = useThreadActionUndo(desktopApi, showAppNotice, dismissAppNotice);
+  const pushThreadUndo = useThreadActionUndo(desktopApi, showAppNotice, dismissAppNotice,
+    navigation.setArchiveUndoShownKeys);
   const threadPlacementActions = useThreadPlacementActions(desktopApi, navigation, pushThreadUndo, showThreadFromLink);
   const offerArchiveUndo = useCallback((
     archived: ArchivedThreadRef[],
@@ -3609,9 +3610,14 @@ function DesktopAppShell(props: {
     if (!desktopApi?.restoreThread || !remaining.length) return;
     const single = remaining.length === 1 ? remaining[0] : undefined;
     let reopenKey = details.reopenKey;
+    const archivedThreadKey = ({ backend, threadId, federationTarget }: ArchivedThreadRef) =>
+      federationTarget?.scope === "remote"
+        ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
+        : buildThreadIdentityKey(backend, threadId);
     pushThreadUndo({
       title: archived.length === 1 ? "Thread archived" : `${archived.length} threads archived`,
       message: details.title,
+      archivedThreadKeys: archived.map(archivedThreadKey),
       run: async () => {
         const failures: ArchivedThreadRef[] = [];
         let firstError: string | undefined;
@@ -3630,10 +3636,7 @@ function DesktopAppShell(props: {
         if (responses.length) details.onRestored?.();
         for (const notice of detachedRestoreNotices(responses, single ? details.title : undefined)) showAppNotice(notice);
         remaining = failures;
-        if (reopenKey && !failures.some(({ backend, threadId, federationTarget }) =>
-          (federationTarget?.scope === "remote"
-            ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
-            : buildThreadIdentityKey(backend, threadId)) === reopenKey)) reopenKey = undefined;
+        if (reopenKey && !failures.some((thread) => archivedThreadKey(thread) === reopenKey)) reopenKey = undefined;
         if (failures.length) return { retry: true, message: firstError };
         if (skipped) return { message: ARCHIVE_UNDO_SUPERSEDED_MESSAGE, undone: responses.length > 0 };
         if (single) return { threadLink: {

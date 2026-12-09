@@ -18,12 +18,17 @@ afterEach(() => {
 
 type Push = { push: (action: ThreadUndoAction) => void };
 
+// The archived threads the hook last reported the card showing; App.tsx
+// sends these to navigation, which hides a lone cleanup card they cover.
+let shownArchivedKeys: readonly string[] = [];
+const reportShownArchivedKeys = (keys: readonly string[]) => { shownArchivedKeys = keys; };
+
 // Wires the hook to the notice reducer and stack the way App.tsx does.
 const Harness = forwardRef<Push>(function Harness(_props, ref) {
   const [notices, dispatch] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
   const show = useCallback((notice: AppNoticeToastNotice) => dispatch({ type: "show", notice }), []);
   const dismiss = useCallback((id: string) => dispatch({ type: "dismiss", id }), []);
-  const push = useThreadActionUndo(undefined, show, dismiss);
+  const push = useThreadActionUndo(undefined, show, dismiss, reportShownArchivedKeys);
   useImperativeHandle(ref, () => ({ push }), [push]);
   return (
     <AppNoticeStack
@@ -36,15 +41,18 @@ const Harness = forwardRef<Push>(function Harness(_props, ref) {
 
 function setup() {
   const ref: { current: Push | null } = { current: null };
+  shownArchivedKeys = [];
   render(<Harness ref={ref} />);
   const runs: string[] = [];
   // `failsOnce` makes the first undo attempt throw, as a backend that
   // rejects the restore does; the action stays in the undo history.
-  const settle = (title: string, failsOnce = false) => {
+  // `archived` makes it an archive whose card names the thread by its title.
+  const settle = (title: string, failsOnce = false, archived = false) => {
     let failed = false;
     act(() => ref.current?.push({
-      title: "Thread settled",
+      title: archived ? "Thread archived" : "Thread settled",
       message: title,
+      ...(archived ? { archivedThreadKeys: [`codex:${title}`] } : {}),
       run: async () => {
         runs.push(title);
         if (failsOnce && !failed) {
@@ -67,11 +75,13 @@ const undoCards = () => [...cards()].filter((element) =>
   within(element as HTMLElement).queryByRole("button", { name: "Undo" }));
 
 type Op =
-  | { kind: "settle"; failsOnce: boolean }
+  | { kind: "settle"; failsOnce: boolean; archived: boolean }
   | { kind: "close" | "expire" | "previous" | "next" | "dismissAll" | "shortcut" | "undo" };
 
 const op: fc.Arbitrary<Op> = fc.oneof(
-  { weight: 4, arbitrary: fc.record({ kind: fc.constant("settle" as const), failsOnce: fc.boolean() }) },
+  { weight: 4, arbitrary: fc.record({
+    kind: fc.constant("settle" as const), failsOnce: fc.boolean(), archived: fc.boolean(),
+  }) },
   fc.constantFrom(
     ...(["close", "expire", "previous", "next", "dismissAll", "shortcut", "undo"] as const)
   ).map((kind) => ({ kind })),
@@ -91,6 +101,7 @@ async function replay(ops: readonly Op[]): Promise<void> {
     let shown: string | undefined;
     let revealed = false;
     const failsOnce = new Set<string>();
+    const archives = new Set<string>();
     const attempts: string[] = [];
     const leave = (id: string) => {
       const at = offered.indexOf(id);
@@ -113,8 +124,9 @@ async function replay(ops: readonly Op[]): Promise<void> {
       switch (operation.kind) {
         case "settle": {
           const id = `Thread ${step}`;
-          settle(id, operation.failsOnce);
+          settle(id, operation.failsOnce, operation.archived);
           if (operation.failsOnce) failsOnce.add(id);
+          if (operation.archived) archives.add(id);
           offered = [id, ...offered];
           history = [...history, id];
           shown = id;
@@ -176,12 +188,14 @@ async function replay(ops: readonly Op[]): Promise<void> {
         message: screenCard?.querySelector(".app-notice-toast__message")?.textContent,
         position: screenCard?.querySelector(".app-notice-toast__position")?.textContent ?? null,
         attempts: runs,
+        archivedKeys: shownArchivedKeys,
       }).toEqual({
         label,
         undoCards: offered.length > 0 ? 1 : 0,
         message: shown,
         position: offered.length > 1 ? `${index + 1} of ${offered.length}` : null,
         attempts,
+        archivedKeys: shown !== undefined && archives.has(shown) ? [`codex:${shown}`] : [],
       });
     }
   } finally {

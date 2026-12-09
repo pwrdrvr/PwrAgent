@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/contracts/thread-snooze";
 import { useSnoozeWakeClock } from "../features/navigation/snooze-wake-clock";
 import {
+  archiveCleanupCoveredByUndo,
   archiveCleanupJobKey,
   assignArchiveCleanupSlots,
   formatArchiveCleanupNotice,
@@ -3475,6 +3476,9 @@ export function useThreadNavigation(
    * each running job in the row it keeps. A bulk archive's own view draws it
    * in place of that notice. */
   archiveCleanupProgress?: { progress: ArchiveCleanupProgress; slots: ArchiveCleanupSlots };
+  /** The threads the visible Undo card announces as archived. A lone cleanup
+   * of one of them shows no progress card while that card names it. */
+  setArchiveUndoShownKeys: (keys: readonly string[]) => void;
   archiveCleanupSummaryNotice?: AppNoticeToastNotice;
   dismissArchiveCleanupSummaryNotice: () => void;
   dismissArchiveCleanupProgressNotice: () => void;
@@ -4065,21 +4069,31 @@ export function useThreadNavigation(
   const archiveBatchReporters = useRef(new Map<string, ArchiveBatchReporter>());
   // Progress keeps its rows across updates: a job stays in its slot until it
   // ends, so a card that runs for minutes never reshuffles or resizes.
+  // `ownerKeys` names each running job by its thread identity key, in the
+  // order of `progress.active`.
   const [archiveCleanupProgress, setArchiveCleanupProgress] = useState<{
     progress: ArchiveCleanupProgress;
     slots: ArchiveCleanupSlots;
+    ownerKeys: readonly string[];
   }>();
+  const [archiveUndoShownKeys, setArchiveUndoShownKeysState] = useState<ReadonlySet<string>>(() => new Set());
+  const setArchiveUndoShownKeys = useCallback((keys: readonly string[]) => {
+    setArchiveUndoShownKeysState((current) =>
+      current.size === new Set(keys).size && keys.every((key) => current.has(key)) ? current : new Set(keys));
+  }, []);
   // One choice for the session: a later batch opens the way the last was left.
   const [archiveCleanupProgressMinimized, setArchiveCleanupProgressMinimized] = useState(false);
   const toggleArchiveCleanupProgressMinimized = useCallback(() => {
     setArchiveCleanupProgressMinimized((minimized) => !minimized);
   }, []);
   const archiveCleanupProgressNotice = useMemo(() => archiveCleanupProgress
-    && formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
+    && !archiveCleanupCoveredByUndo(archiveCleanupProgress.progress, archiveCleanupProgress.ownerKeys, archiveUndoShownKeys)
+    ? formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
       slots: archiveCleanupProgress.slots,
       minimized: archiveCleanupProgressMinimized,
       onToggleMinimized: toggleArchiveCleanupProgressMinimized,
-    }), [archiveCleanupProgress, archiveCleanupProgressMinimized, toggleArchiveCleanupProgressMinimized]);
+    })
+    : undefined, [archiveCleanupProgress, archiveCleanupProgressMinimized, archiveUndoShownKeys, toggleArchiveCleanupProgressMinimized]);
   const [archiveCleanupSummaryNotice, setArchiveCleanupSummaryNotice] = useState<AppNoticeToastNotice>();
   const [backgroundCleanupReport] = useState(() => new BackgroundArchiveCleanupReport());
   const backgroundCleanupReportTimer = useRef<number | undefined>(undefined);
@@ -5725,21 +5739,6 @@ export function useThreadNavigation(
         // carries the archived thread's own.
         const jobKey = (job: ArchiveCleanupProgress["active"][number]) =>
           agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
-        // A lone cleanup for a thread this window archived already has that
-        // archive's Undo card naming it; a second card would repeat it. A
-        // failure still reports through the archive notice. The owner's queue
-        // also paces audits and repair, so a lone job can wait unnamed; while
-        // this window has its own archive pending, it waits without a card
-        // and shows once it starts if it turns out not to be ours.
-        const [onlyJob] = progress.active;
-        const pendingStandaloneArchive = () => [...archiveCleanupContexts.current.keys()]
-          .some((key) => !archiveBatchReporters.current.has(key));
-        if (progress.total === 1 && (onlyJob
-          ? archiveCleanupContexts.current.has(jobKey(onlyJob))
-          : pendingStandaloneArchive())) {
-          setArchiveCleanupProgress(undefined);
-          return;
-        }
         // The owner names each thread from its cache; this window's archive
         // context and loaded rows cover a thread the owner had not cached.
         const active = progress.active.map((job) => {
@@ -5754,6 +5753,7 @@ export function useThreadNavigation(
           progress: { ...progress, active },
           slots: assignArchiveCleanupSlots(current?.progress.batchId === progress.batchId ? current.slots : [],
             active.map(archiveCleanupJobKey)),
+          ownerKeys: active.map(jobKey),
         }));
         return;
       }
@@ -12284,6 +12284,7 @@ export function useThreadNavigation(
     archivedThreadKeys,
     archiveThreadNotice,
     dismissArchiveThreadNotice,
+    setArchiveUndoShownKeys,
     archiveCleanupProgressNotice,
     archiveCleanupProgress,
     archiveCleanupSummaryNotice,

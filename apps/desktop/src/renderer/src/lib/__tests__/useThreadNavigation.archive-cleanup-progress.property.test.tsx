@@ -79,40 +79,54 @@ it("names a non-Codex job from the window's archive context", async () => {
 
 // Caught: archiving one thread from the list showed its Undo card and a
 // "Cleaning up archived worktrees · 0 of 1" card naming the same thread. The
-// card is for batches; a lone cleanup this window started is the Undo card's.
-// Oracle over every small batch shape, before and after this window archives
-// a Claude thread: shown unless the batch is exactly one job that is ours
-// running, or one unnamed queued job while an archive of ours is pending.
-it("leaves a lone cleanup this window started to the archive's own card", async () => {
+// progress card is for batches; a lone cleanup belongs to the Undo card while
+// that card names its thread, and gets the progress card back once the Undo
+// card is gone (ran out, closed, or replaced by another undoable action).
+// Oracle over every small batch shape and every Undo card state: hidden only
+// for one job whose thread the shown card names, or one job still waiting
+// unnamed while an archive's card shows.
+it("leaves a lone cleanup to its archive's Undo card only while that card names it", async () => {
   const f = await mount();
   const { result } = f.hook;
   // The owner sends every event as "codex"; job "a" is a Claude thread.
   const job = (id: string) => ({ backend: (id === "a" ? "claude" : "codex") as AppServerBackendKind, threadId: id,
     worktreePath: `/contrived/worktrees/${id}/PwrAgnt` });
+  const keyOf = (id: string) => `${job(id).backend}:${id}`;
+  // This window archived "a" itself, so it holds an archive context for it;
+  // that alone must not hide a cleanup no Undo card names.
+  await act(async () => {
+    await result.current.archiveThread({ ...result.current.threads.find((thread) => thread.id === "a")!, source: "claude" });
+  });
   const shapes = [[], ["a"], ["b"], ["a", "b"]];
   let batch = 0;
-  for (const pending of [false, true]) {
-    if (pending) {
-      await act(async () => {
-        await result.current.archiveThread({ ...result.current.threads.find((thread) => thread.id === "a")!, source: "claude" });
-      });
-    }
+  for (const shownCard of [[], ["a"], ["b"]]) {
+    act(() => result.current.setArchiveUndoShownKeys(shownCard.map(keyOf)));
     for (const active of shapes) {
       for (const queued of [0, 1]) {
         for (const completed of [0, 1]) {
           const total = active.length + queued + completed;
           const batchId = `lone-${batch++}`;
           act(() => f.emit(progressEvent({ batchId, queued, completed, total, active: active.map(job) })));
-          const ours = pending && total === 1 && (active.length ? active[0] === "a" : queued === 1);
-          const expected = active.length + queued > 0 && !ours;
-          const label = JSON.stringify({ pending, active, queued, completed });
+          const lone = total === 1 && shownCard.length > 0;
+          const coveredByCard = lone && (active.length ? shownCard.includes(active[0]!) : queued === 1);
+          const expected = active.length + queued > 0 && !coveredByCard;
+          const label = JSON.stringify({ shownCard, active, queued, completed });
           expect({ label, shown: result.current.archiveCleanupProgressNotice?.id })
             .toEqual({ label, shown: expected ? `archive-cleanup:${batchId}` : undefined });
         }
       }
     }
   }
+  // The Undo card runs out (or another action takes it) mid-cleanup: the
+  // still-running cleanup gets its progress card, rows and all.
+  act(() => result.current.setArchiveUndoShownKeys([keyOf("a")]));
+  act(() => f.emit(progressEvent({ batchId: "outlasts", queued: 0, completed: 0, total: 1, active: [job("a")] })));
+  expect(result.current.archiveCleanupProgressNotice).toBeUndefined();
+  act(() => result.current.setArchiveUndoShownKeys([]));
+  expect(result.current.archiveCleanupProgressNotice?.id).toBe("archive-cleanup:outlasts");
+  expect(rowsOf(result.current)?.filter(Boolean).map((row) => row!.key)).toEqual(["claude:a"]);
   // A second archive joining the lone batch makes it a batch: the card shows.
+  act(() => result.current.setArchiveUndoShownKeys([keyOf("a")]));
   act(() => f.emit(progressEvent({ batchId: "growing", queued: 0, completed: 0, total: 1, active: [job("a")] })));
   expect(result.current.archiveCleanupProgressNotice).toBeUndefined();
   act(() => f.emit(progressEvent({ batchId: "growing", queued: 1, completed: 0, total: 2, active: [job("a")] })));

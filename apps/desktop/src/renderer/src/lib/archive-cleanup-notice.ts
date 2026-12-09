@@ -85,6 +85,24 @@ export function archiveCleanupSlotRows(
   });
 }
 
+/**
+ * Whether the archive's own Undo card already stands for this cleanup, so
+ * the progress card would repeat it. Only a lone cleanup qualifies: its one
+ * running job belongs to a thread the shown Undo card announces, or, while
+ * any such card shows, the job is still waiting unnamed (the owner's queue
+ * also paces audits and repair). Once that card leaves, the progress card
+ * shows for a cleanup still running.
+ */
+export function archiveCleanupCoveredByUndo(
+  progress: Pick<ArchiveCleanupProgress, "total">,
+  ownerKeys: readonly string[],
+  shownUndoKeys: ReadonlySet<string>,
+): boolean {
+  if (progress.total !== 1 || shownUndoKeys.size === 0) return false;
+  const [onlyKey] = ownerKeys;
+  return onlyKey === undefined || shownUndoKeys.has(onlyKey);
+}
+
 export function formatArchiveCleanupProgress(
   progress: ArchiveCleanupProgress,
   options: {
