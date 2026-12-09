@@ -3,6 +3,7 @@ import { Select } from "../../components/Select";
 import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationPeerCapabilities } from "./FederationPeerCapabilities";
+import { usePendingIds } from "./usePendingIds";
 import { FederationTailscaleSection } from "./FederationTailscaleSection";
 import {
   isLoopbackListenHost,
@@ -112,9 +113,11 @@ export function FederationSettings(props: FederationSettingsProps) {
   );
   const fullInvitesPanelId = useId();
   const launchGuidedSetup = useGuidedSetupLauncher();
-  const [revokingPeerId, setRevokingPeerId] = useState<string>();
-  const [settingRoleFor, setSettingRoleFor] = useState<string>();
-  const [settingIconFor, setSettingIconFor] = useState<string>();
+  // Keyed per instance: requests for different peers overlap, and each must
+  // keep its own pending state until it settles.
+  const revoking = usePendingIds();
+  const settingRole = usePendingIds();
+  const settingIcon = usePendingIds();
   const [confirmingForget, setConfirmingForget] = useState(false);
   // Save asks once more when the save would change this instance's own
   // containment, because peers may keep a contained declaration.
@@ -361,14 +364,14 @@ export function FederationSettings(props: FederationSettingsProps) {
     if (value !== "" && !isCelestialIconId(value)) return;
     if (!props.desktopApi?.setCelestialIcon) return;
     setActionError(undefined);
-    setSettingIconFor(instanceId);
+    settingIcon.start(instanceId);
     props.desktopApi
       .setCelestialIcon({ instanceId, icon: value === "" ? null : value })
       .then(() => loadHealth())
       .catch((err: unknown) =>
         setActionError(err instanceof Error ? err.message : String(err)),
       )
-      .finally(() => setSettingIconFor(undefined));
+      .finally(() => settingIcon.settle(instanceId));
   };
   /**
    * Read how many pinned threads a teardown would affect. A missing API
@@ -406,16 +409,20 @@ export function FederationSettings(props: FederationSettingsProps) {
     pinDisposition: FederationPinDisposition,
   ) => {
     setActionError(undefined);
-    setRevokingPeerId(peerId);
+    revoking.start(peerId);
     props.desktopApi?.revokeFederationPeer?.({ peerId, pinDisposition })
       .then(() => {
-        setRevokeConfirm(undefined);
+        // Close only this peer's confirm: the operator may have opened
+        // another peer's while this revoke was in flight.
+        setRevokeConfirm((current) =>
+          current?.peerId === peerId ? undefined : current,
+        );
         return loadHealth();
       })
       .catch((err: unknown) =>
         setActionError(err instanceof Error ? err.message : String(err)),
       )
-      .finally(() => setRevokingPeerId(undefined));
+      .finally(() => revoking.settle(peerId));
   };
 
   const beginForgetGateway = () => {
@@ -1063,7 +1070,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                   disabled={
                     !effectiveHealth.instanceId
                     || !props.desktopApi?.setCelestialIcon
-                    || settingIconFor === effectiveHealth.instanceId
+                    || settingIcon.has(effectiveHealth.instanceId)
                   }
                   onChange={(event) => {
                     if (!effectiveHealth.instanceId) return;
@@ -1677,20 +1684,20 @@ export function FederationSettings(props: FederationSettingsProps) {
                     <code>{peer.id}</code>
                   </span>
                   {peer.canRevoke && props.desktopApi?.setFederationPeerRole ? (
-                    <SettingsField label="Peer access" pending={settingRoleFor === peer.id}
+                    <SettingsField label="Peer access" pending={settingRole.has(peer.id)}
                       help="Contained peers can reply to their users. Requests to operate other instances are blocked."
                       control={<Select value={peer.permissionRole ?? "full"}
                         aria-label={`Peer access for ${peer.label}`}
-                        disabled={settingRoleFor === peer.id}
+                        disabled={settingRole.has(peer.id)}
                         options={[{ value: "full", label: "Full" }, { value: "contained", label: "Contained" }]}
                         onChange={(role) => {
                           if (role !== "full" && role !== "contained") return;
-                          setSettingRoleFor(peer.id);
+                          settingRole.start(peer.id);
                           setActionError(undefined);
                           void props.desktopApi!.setFederationPeerRole!({ peerId: peer.id, role })
                             .then(() => loadHealth())
                             .catch((cause: unknown) => setActionError(cause instanceof Error ? cause.message : String(cause)))
-                            .finally(() => setSettingRoleFor(undefined));
+                            .finally(() => settingRole.settle(peer.id));
                         }} />} />
                   ) : <span>Peer access: {peer.permissionRole === "contained" ? "Contained" : "Full"}</span>}
                   {peer.receiverPermissions && (
@@ -1757,7 +1764,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                       value={peer.celestialIcon ?? ""}
                       disabled={
                         !props.desktopApi?.setCelestialIcon
-                        || settingIconFor === peer.id
+                        || settingIcon.has(peer.id)
                       }
                       onChange={(event) =>
                         changeCelestialIcon(peer.id, event.target.value)
@@ -1807,10 +1814,10 @@ export function FederationSettings(props: FederationSettingsProps) {
                           <button
                             className="button button--primary"
                             type="button"
-                            disabled={revokingPeerId === peer.id}
+                            disabled={revoking.has(peer.id)}
                             onClick={() => revokePeer(peer.id, "remember")}
                           >
-                            {revokingPeerId === peer.id
+                            {revoking.has(peer.id)
                               ? "Revoking..."
                               : revokeConfirm.impact
                                 ? "Revoke, keep my threads"
@@ -1820,7 +1827,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                             <button
                               className="button button--ghost"
                               type="button"
-                              disabled={revokingPeerId === peer.id}
+                              disabled={revoking.has(peer.id)}
                               onClick={() => revokePeer(peer.id, "forget")}
                             >
                               Revoke and forget threads
@@ -1829,7 +1836,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                           <button
                             className="button button--ghost"
                             type="button"
-                            disabled={revokingPeerId === peer.id}
+                            disabled={revoking.has(peer.id)}
                             onClick={() => setRevokeConfirm(undefined)}
                           >
                             Cancel
@@ -1841,7 +1848,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                           type="button"
                           disabled={
                             peer.status === "revoked" ||
-                            revokingPeerId === peer.id ||
+                            revoking.has(peer.id) ||
                             !props.desktopApi?.revokeFederationPeer
                           }
                           onClick={() => beginRevokePeer(peer.id)}
