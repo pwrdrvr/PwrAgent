@@ -5,7 +5,24 @@
 // active projects than the Factory project picker's search threshold, plus one
 // completed project that Factory must drop. Projects page 20 at a time so the
 // cursor path runs too.
+//
+// `--log <file>` appends one line per launch and request, so a test that
+// never sees Linear data can tell whether PwrAgent started the server at all.
+const { appendFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
+
+const logIndex = process.argv.indexOf("--log");
+const logFile = logIndex === -1 ? undefined : process.argv[logIndex + 1];
+function log(entry) {
+  if (!logFile) return;
+  try {
+    appendFileSync(logFile, `${JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...entry })}\n`);
+  } catch {
+    // A diagnostic log never fails the server.
+  }
+}
+log({ event: "start", cwd: process.cwd() });
+process.on("exit", (code) => log({ event: "exit", code }));
 
 const PAGE_SIZE = 20;
 const TEAM = { id: "team-ast", key: "AST", name: "Aster Engineering" };
@@ -76,6 +93,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   } catch {
     return;
   }
+  log({ event: "message", method: request.method, id: request.id, tool: request.params?.name });
   if (request.id === undefined) return;
 
   const response = { jsonrpc: "2.0", id: request.id };

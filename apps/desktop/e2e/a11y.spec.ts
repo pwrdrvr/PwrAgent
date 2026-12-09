@@ -49,7 +49,7 @@ import { clickApplicationMenuItem } from "./fixtures/application-menu";
 import { launchElectronApp } from "./fixtures/electron-app";
 import {
   factoryBranch, factoryReviewId, factoryWorktreePath, fillFactoryBranch, openFactoryBoard, seedFactoryBoard,
-  seedFakeLinearMcp,
+  describeFakeLinearMcp, seedFakeLinearMcp,
 } from "./fixtures/factory-board";
 import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
 import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
@@ -687,7 +687,9 @@ registerSharedAudit({
     // project Select for the search popover.
     const chooseProject = factory.locator(".factory-loop-card__scope-note")
       .getByRole("button", { name: "Choose project", exact: true });
-    await expect(chooseProject).toBeVisible({ timeout: 20_000 });
+    await expect(chooseProject).toBeVisible({ timeout: 20_000 }).catch(async (error: unknown) => {
+      throw new Error(`${String(error)}\n${await describeFakeLinearMcp(app.homeRoot, factory)}`);
+    });
     await chooseProject.click();
     const projectPicker = factory.getByRole("dialog", { name: "Linear project", exact: true });
     const projectSearch = projectPicker.getByRole("combobox", { name: "Find a Linear project", exact: true });

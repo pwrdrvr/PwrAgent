@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -78,6 +78,10 @@ export async function seedFactoryBoard(homeRoot: string) {
 /** The fake Linear team the seeded delivery loop watches. */
 export const fakeLinearTeamKey = "AST";
 
+function fakeLinearMcpLogPath(homeRoot: string): string {
+  return path.join(homeRoot, "fake-linear-mcp.log");
+}
+
 /**
  * Adds a local command MCP connection named "Linear" that runs
  * fake-linear-mcp-server.cjs under this test's Node, and a delivery loop for
@@ -91,7 +95,7 @@ export async function seedFakeLinearMcp(homeRoot: string) {
   const server = fileURLToPath(new URL("./fake-linear-mcp-server.cjs", import.meta.url));
   new McpConnectionRegistry({ configPath: configTomlPathForHomeRoot(homeRoot) }).createStdio({
     displayName: "Linear",
-    launch: { command: process.execPath, args: [server], env: [] },
+    launch: { command: process.execPath, args: [server, "--log", fakeLinearMcpLogPath(homeRoot)], env: [] },
   });
   const db = StateDb.open(stateDbPathForHomeRoot(homeRoot));
   try {
@@ -102,6 +106,40 @@ export async function seedFakeLinearMcp(homeRoot: string) {
   } finally {
     db.close();
   }
+}
+
+/**
+ * What the fake Linear server logged, the app's view of its connection, and a
+ * fresh scope-options read, for a wait on Linear data that timed out.
+ */
+export async function describeFakeLinearMcp(homeRoot: string, page: Page): Promise<string> {
+  const log = await readFile(fakeLinearMcpLogPath(homeRoot), "utf8")
+    .catch((error: NodeJS.ErrnoException) => `(no log: ${error.code ?? String(error)})`);
+  const app = await page.evaluate(async (team) => {
+    type Api = {
+      listMcpConnections?: () => Promise<unknown>;
+      readFactoryLinearScopeOptions?: (team?: string) => Promise<unknown>;
+    };
+    const api = (window as Window & { pwragent?: Api }).pwragent;
+    const settle = async (read: (() => Promise<unknown>) | undefined) => {
+      try {
+        return JSON.stringify(read ? await read() : "(no API)").slice(0, 1_500);
+      } catch (error) {
+        return `threw ${String(error)}`;
+      }
+    };
+    return {
+      connections: await settle(api?.listMcpConnections),
+      teams: await settle(api?.readFactoryLinearScopeOptions && (() => api.readFactoryLinearScopeOptions!())),
+      projects: await settle(api?.readFactoryLinearScopeOptions && (() => api.readFactoryLinearScopeOptions!(team))),
+    };
+  }, fakeLinearTeamKey);
+  return [
+    `fake Linear MCP log:\n${log}`,
+    `connections: ${app.connections}`,
+    `teams re-read: ${app.teams}`,
+    `projects re-read: ${app.projects}`,
+  ].join("\n");
 }
 
 /** Opens Factory from View or sidebar, selects Aster in the scope menu, and opens Board view. */
