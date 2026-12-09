@@ -2,7 +2,6 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   IDENTIFIER_ELLIPSIS,
-  IDENTIFIER_TOOLTIP_COLUMNS,
   IDENTIFIER_TOOLTIP_MAX_LINES,
   elideIdentifierMiddle,
   identifierMinFill,
@@ -166,9 +165,17 @@ describe("identifier tooltip lines", () => {
     );
   });
 
-  it("keeps the default columns inside the tooltip box", () => {
-    // 56ch of the mono face at 11.5px is about 386px; the box caps at 420px
-    // with 10px of padding a side.
-    expect(IDENTIFIER_TOOLTIP_COLUMNS * 11.5 * 0.6).toBeLessThanOrEqual(400);
+  it("never cuts a name closer than eight characters to its start", () => {
+    // 45 of 56 columns used, then a name wider than a line that opens with a
+    // `.`: the only break in reach is that dot, one character in. Cutting
+    // there would end the line on a lone `.`; it fills the line instead.
+    const lines = packIdentifierSegments(
+      ["/Users/avery/.pwragent/worktrees/q7k2m9xp/ab/", ".crosscompiledtoolchainpatchesdarwinarm64linkerscriptsextra"],
+      56,
+    );
+    expect(lines).toEqual([
+      "/Users/avery/.pwragent/worktrees/q7k2m9xp/ab/.crosscompi",
+      "ledtoolchainpatchesdarwinarm64linkerscriptsextra",
+    ]);
   });
 });

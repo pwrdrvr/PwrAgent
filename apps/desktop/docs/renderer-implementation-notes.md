@@ -55,7 +55,8 @@ says when to read this document. Relative links were updated for this location.
     The layer then draws it through `IdentifierTooltipText`: mono, lines
     decided in columns by `layoutIdentifierTooltip` (end after a `/`, fill a
     line rather than strand a short first segment such as `fix/`, cut a long
-    name after a `-`), and a value past three lines elided in the middle.
+    name after a `-`, `_` or `.`), and a value past three lines elided in the
+    middle.
     Put several values on separate lines with `\n` (a thread's folders). The
     hidden label gives a screen reader the whole value. Prose tooltips keep
     `PathWrappingText`; never change every plain tooltip's text rules to fix

@@ -40,7 +40,9 @@ export function identifierMinFill(columns: number): number {
 /** Where to cut `rest` to fill `room` columns: after a name break near the end, or at the end. */
 function cutPoint(rest: string, room: number, columns: number): number {
   const slack = Math.floor(columns / 4);
-  for (let index = room; index >= Math.max(1, room - slack); index -= 1) {
+  // Never closer than MIN_CUT to the name's start, so a cut does not leave a
+  // lone `.` or `-` at the end of a line.
+  for (let index = room; index >= Math.max(MIN_CUT, room - slack); index -= 1) {
     if (isNameBreak(rest[index - 1])) return index;
   }
   return room;
