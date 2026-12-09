@@ -356,6 +356,8 @@ export function PluginsSettings(props: {
   const [servers, setServers] = useState<CodexMcpServerSummary[]>([]);
   const [connections, setConnections] = useState<McpConnectionStatus[]>([]);
   const [connectionsLoading, setConnectionsLoading] = useState(true);
+  /** A read has answered. A failed first read is not an empty list. */
+  const [connectionsRead, setConnectionsRead] = useState(false);
   const [connectionPending, setConnectionPendingState] =
     useState<ConnectionPendingAction>();
   /**
@@ -735,6 +737,7 @@ export function PluginsSettings(props: {
     try {
       const response = await props.desktopApi.listMcpConnections();
       setConnections(response.connections);
+      setConnectionsRead(true);
       return true;
     } catch (error) {
       if (options.background) return false;
@@ -2452,7 +2455,9 @@ export function PluginsSettings(props: {
       }}
     />
   ) : null;
-  const showWelcome = !connectionsLoading && installedConnections.length === 0;
+  // Only after a read answered: a failed read leaves `connections` empty too,
+  // and the welcome would tell someone with connections that none are set up.
+  const showWelcome = connectionsRead && installedConnections.length === 0;
 
   return (
     <SettingsSectionStack

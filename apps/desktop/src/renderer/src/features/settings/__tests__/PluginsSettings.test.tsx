@@ -3228,6 +3228,18 @@ describe("PluginsSettings with no connections set up", () => {
     expect(within(form).getByLabelText("Name")).toHaveValue("Half typed");
   });
 
+  // A failed read is not an empty list: the welcome would tell someone with
+  // connections that none are set up, right under the read's error.
+  it("does not welcome when the connections could not be read", async () => {
+    const api = emptyApi({
+      listMcpConnections: vi.fn().mockRejectedValue(new Error("The profile database is busy. Try again.")),
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("The profile database is busy. Try again.");
+    expect(screen.getByRole("heading", { name: "Installed" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Give your agents tools" })).not.toBeInTheDocument();
+  });
+
   it("lists the inventory instead once a connection is set up", async () => {
     const api = emptyApi({
       listMcpConnections: vi.fn().mockResolvedValue({
