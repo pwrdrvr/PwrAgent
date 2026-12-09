@@ -52,7 +52,8 @@ for (const { height, side } of [{ height: 426, side: "above" }, { height: 300, s
   test(`a tall draft keeps the Access title painted ${side} the workspace at ${height}px`, async ({ page }) => {
     await page.setViewportSize({ width: 640, height });
     await page.goto("/pickers.html?fixture=launchpad&draft=tall");
-    await page.getByRole("button", { name: /^Access: / }).click();
+    const access = page.getByRole("button", { name: /^Access: / });
+  await access.click();
     const panel = page.getByRole("dialog", { name: "Access" });
     const geometry = await panel.evaluate((element) => {
       const clip = element.closest(".thread-view__layout")!.getBoundingClientRect();
@@ -80,7 +81,8 @@ for (const { height, side } of [{ height: 426, side: "above" }, { height: 300, s
 test("keyboard confirmation restores visible slider focus without scrolling the thread", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 375 });
   await page.goto("/pickers.html?fixture=launchpad&draft=tall");
-  await page.getByRole("button", { name: /^Access: / }).click();
+  const access = page.getByRole("button", { name: /^Access: / });
+  await access.click();
   const panel = page.getByRole("dialog", { name: "Access" });
   const slider = panel.getByRole("slider");
   const allow = panel.getByRole("button", { name: "Allow Full Access" });
@@ -97,6 +99,8 @@ test("keyboard confirmation restores visible slider focus without scrolling the 
     await expect(action).toBeFocused();
     expect(await panel.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
     await page.keyboard.press("Enter");
+    // Flush macrotasks so a delayed composer focus call cannot steal focus after assertion.
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 20)));
     await expect(slider).toBeFocused();
     const visibleInPanel = await slider.evaluate((element) => {
       const panel = element.closest<HTMLElement>(".access-picker__panel")!;
@@ -111,4 +115,11 @@ test("keyboard confirmation restores visible slider focus without scrolling the 
     expect(visibleInPanel).toBe(true);
     expect(await threadScroll()).toBe(initialThreadScroll);
   }
+
+  // Stepping back to a non-confirmation stop must also keep slider focus.
+  await page.keyboard.press("Home");
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  await expect(access).toHaveAttribute("data-value", "default");
+  await expect(slider).toBeFocused();
+  expect(await threadScroll()).toBe(initialThreadScroll);
 });

@@ -115,14 +115,17 @@ signature check.
 
 Install the browser once with
 `pnpm --filter @pwragent/desktop exec playwright install --only-shell chromium`.
-CI runs that same command and fails the step if the log shows apt.
-Do not pass `--with-deps` in CI. The GitHub-hosted Ubuntu image already
-has Chromium's shared libraries, and apt has cancelled the ten-minute
+CI caches `~/.cache/ms-playwright` keyed on the pinned headless-shell and ffmpeg
+revisions, runs that same command on cache miss, and fails the step if the log
+shows apt. Do not pass `--with-deps` in CI. The GitHub-hosted Ubuntu image
+already has Chromium's shared libraries, and apt has cancelled the ten-minute
 renderer layout job while downloading fonts and Mesa.
 Run `pnpm --filter @pwragent/desktop test:renderer-layout`.
-Local Vite runs start at loopback port `5591` and advance when a port is occupied.
-Playwright uses the URL that Vite reports at startup. CI verifies the local
-fallback with `5591` occupied, then runs the full suite on port `5591`.
+The fixture server prebuilds the layout HTML entries once with Vite and serves
+them statically from `vite preview` starting at loopback port `5591` (advancing
+locally when a port is occupied). Playwright runs spec files in parallel across
+workers and uses the URL reported at startup. CI verifies the local fallback
+with `5591` occupied, then runs the suite across two shards on port `5591`.
 The required Linux `Test` check includes this Playwright project on product
 changes. Vite serves the real renderer components and stylesheet to headless
 Chromium. The project runs without Electron. The terminal fixture supplies an
