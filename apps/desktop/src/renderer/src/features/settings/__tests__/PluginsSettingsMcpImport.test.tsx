@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -119,6 +120,23 @@ function createApi(overrides: Partial<DesktopApi> = {}): DesktopApi {
   };
 }
 
+/**
+ * One server already set up, so the page lists the inventory with its
+ * Import from Agent CLIs button rather than the welcome panel's tiles.
+ */
+const installedConnection: McpConnectionStatus = {
+  id: "installed",
+  displayName: "Installed",
+  serverUrl: "https://installed.example.com/mcp",
+  authMode: "oauth",
+  kind: "remote",
+  enabled: true,
+  configured: true,
+  state: "ready",
+  createdAt: 1,
+  updatedAt: 1,
+};
+
 /** The Add server card's front door: the one-line field at the top of Installed. */
 function frontDoor(): HTMLElement {
   return screen.getByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
@@ -148,6 +166,9 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     );
 
     await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+    // Nothing is set up, so the welcome panel scans the agent CLIs: let it answer.
+    await screen.findByRole("group", { name: "Give your agents tools" });
+    await act(async () => undefined);
 
     // Pasted straight into the front door: the card opens already filled in.
     pasteInto(
@@ -305,6 +326,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     };
 
     const api = createApi({
+      listMcpConnections: vi.fn(async () => ({ connections: [installedConnection] })),
       scanAgentMcpConfigs: vi.fn(async () => scanResponse),
     });
 
@@ -437,6 +459,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
       sources: [], warnings: [],
     };
     const api = createApi({
+      listMcpConnections: vi.fn(async () => ({ connections: [installedConnection] })),
       scanAgentMcpConfigs: vi.fn(async () => scanResponse),
       copyAgentMcpConfig: vi.fn(async () => ({ connection: remote })),
       authorizeMcpConnection: vi.fn(async () => ({ connection: remote })),
@@ -515,6 +538,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     };
 
     const api = createApi({
+      listMcpConnections: vi.fn(async () => ({ connections: [installedConnection] })),
       scanAgentMcpConfigs: vi.fn(async () => scanResponse),
     });
 
@@ -662,6 +686,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     }));
 
     const api = createApi({
+      listMcpConnections: vi.fn(async () => ({ connections: [installedConnection] })),
       scanAgentMcpConfigs: vi.fn(async () => {
         scanCallCount += 1;
         if (scanCallCount === 1) {

@@ -34,6 +34,25 @@ function candidateTargetKey(candidate: AgentMcpImportCandidate): string {
   return `stdio:${JSON.stringify([cmdBase, candidate.args ?? [], candidate.cwd ?? ""])}`;
 }
 
+/**
+ * The servers an agent-CLI scan found that are not set up here yet: one per
+ * server, though several CLIs may declare it, and none PwrAgent already has.
+ * `sourceLabels` names every CLI that declares one, in scan order.
+ */
+export function summarizeAgentMcpImport(scan: ScanAgentMcpConfigsResponse): {
+  count: number;
+  sourceLabels: string[];
+} {
+  const seenTargets = new Set<string>();
+  const sourceLabels: string[] = [];
+  for (const candidate of scan.candidates) {
+    if (candidate.conflict === "duplicate") continue;
+    seenTargets.add(candidateTargetKey(candidate));
+    if (!sourceLabels.includes(candidate.sourceLabel)) sourceLabels.push(candidate.sourceLabel);
+  }
+  return { count: seenTargets.size, sourceLabels };
+}
+
 function candidateSummaryLine(candidate: AgentMcpImportCandidate): string {
   if (candidate.kind === "remote") return candidate.serverUrl ?? "";
   if (!candidate.command) return "";

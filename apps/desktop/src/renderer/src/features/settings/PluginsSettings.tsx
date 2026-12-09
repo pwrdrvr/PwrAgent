@@ -111,6 +111,7 @@ import pwrGitIcon from "../../assets/pwrgit/pwrgit-app-icon.png";
 import pwrSnapIcon from "../../assets/pwrsnap/pwrsnap-app-icon.png";
 import sandboxerMark from "../../assets/sandboxer/sandboxer-mark.svg";
 import { McpGatewayStatus } from "./McpGatewayStatus";
+import { McpGatewayConnections } from "./McpGatewayConnections";
 import { McpProjectToolApprovals } from "./McpProjectToolApprovals";
 import {
   GithubCompactRow,
@@ -355,6 +356,8 @@ export function PluginsSettings(props: {
   const [servers, setServers] = useState<CodexMcpServerSummary[]>([]);
   const [connections, setConnections] = useState<McpConnectionStatus[]>([]);
   const [connectionsLoading, setConnectionsLoading] = useState(true);
+  /** A read has answered. A failed first read is not an empty list. */
+  const [connectionsRead, setConnectionsRead] = useState(false);
   const [connectionPending, setConnectionPendingState] =
     useState<ConnectionPendingAction>();
   /**
@@ -734,6 +737,7 @@ export function PluginsSettings(props: {
     try {
       const response = await props.desktopApi.listMcpConnections();
       setConnections(response.connections);
+      setConnectionsRead(true);
       return true;
     } catch (error) {
       if (options.background) return false;
@@ -2434,6 +2438,27 @@ export function PluginsSettings(props: {
     </form>
   );
 
+  // The page's one Add server composer: on the Installed list, or in the
+  // welcome panel's paste tile while nothing is set up.
+  const addServerCard = props.desktopApi ? (
+    <McpAddServerCard
+      busy={Boolean(connectionPending)}
+      connections={connections}
+      desktopApi={props.desktopApi}
+      githubAvailable={githubAvailable}
+      request={addServerRequest}
+      onAdded={handleServerAdded}
+      onBatchAdded={handleServersAdded}
+      onOpenGithub={(prefill) => openGithubSetup(prefill)}
+      onShowConnection={(connectionId) => {
+        setRevealConnectionId(connectionId);
+      }}
+    />
+  ) : null;
+  // Only after a read answered: a failed read leaves `connections` empty too,
+  // and the welcome would tell someone with connections that none are set up.
+  const showWelcome = connectionsRead && installedConnections.length === 0;
+
   return (
     <SettingsSectionStack
       paneId="plugins"
@@ -2496,65 +2521,58 @@ export function PluginsSettings(props: {
             * known servers that are not set up yet stay listed below the
             * inventory as one-line suggestions with their next step, and
             * move up once they work.
+            *
+            * With nothing set up there is no inventory to head: a welcome
+            * panel offers paste, import and the catalog as tiles instead,
+            * and the Add server card is the paste tile's field.
             */}
-          <div className="settings-mcp-bar">
-            <h3 className="settings-mcp-bar__title">Installed</h3>
-            {connectionsLoading ? null : (
-              <span className="settings-mcp-bar__count">
-                {installedConnections.length === 1
-                  ? "1 connection"
-                  : `${installedConnections.length} connections`}
-              </span>
+          <McpGatewayConnections
+            composer={addServerCard}
+            desktopApi={props.desktopApi}
+            disabled={Boolean(connectionPending)}
+            inventory={connectionsLoading ? (
+              <p className="settings-empty">Loading connections...</p>
+            ) : (
+              <div className="settings-mcp-list">
+                {installedConnections.map((connection) => renderConnectionRow(connection))}
+              </div>
             )}
-            <div className="settings-mcp-bar__actions">
-              {agentImportAvailable ? (
-                <button
-                  className="button button--ghost"
-                  disabled={Boolean(connectionPending)}
-                  type="button"
-                  onClick={() => openPluginStore("import")}
-                >
-                  Import from Agent CLIs
-                </button>
-              ) : null}
-              <button
-                className="button button--secondary settings-mcp-bar__action"
-                disabled={Boolean(connectionPending)}
-                type="button"
-                onClick={() => openPluginStore()}
-              >
-                Browse catalog
-              </button>
-            </div>
-          </div>
-          {props.desktopApi ? (
-            <McpAddServerCard
-              busy={Boolean(connectionPending)}
-              connections={connections}
-              desktopApi={props.desktopApi}
-              githubAvailable={githubAvailable}
-              request={addServerRequest}
-              onAdded={handleServerAdded}
-              onBatchAdded={handleServersAdded}
-              onOpenGithub={(prefill) => openGithubSetup(prefill)}
-              onShowConnection={(connectionId) => {
-                setRevealConnectionId(connectionId);
-              }}
-            />
-          ) : null}
-          {connectionsLoading ? (
-            <p className="settings-empty">Loading connections...</p>
-          ) : installedConnections.length ? (
-            <div className="settings-mcp-list">
-              {installedConnections.map((connection) => renderConnectionRow(connection))}
-            </div>
-          ) : (
-            <p className="settings-empty">
-              {hasSuggestedBlock
-                ? "No connections set up yet. Set up a suggestion below, or open the plugin store to add your own server."
-                : "No connections set up yet. Open the plugin store to add one."}
-            </p>
-          )}
+            inventoryBar={
+              <div className="settings-mcp-bar">
+                <h3 className="settings-mcp-bar__title">Installed</h3>
+                {connectionsLoading ? null : (
+                  <span className="settings-mcp-bar__count">
+                    {installedConnections.length === 1
+                      ? "1 connection"
+                      : `${installedConnections.length} connections`}
+                  </span>
+                )}
+                <div className="settings-mcp-bar__actions">
+                  {agentImportAvailable ? (
+                    <button
+                      className="button button--ghost"
+                      disabled={Boolean(connectionPending)}
+                      type="button"
+                      onClick={() => openPluginStore("import")}
+                    >
+                      Import from Agent CLIs
+                    </button>
+                  ) : null}
+                  <button
+                    className="button button--secondary settings-mcp-bar__action"
+                    disabled={Boolean(connectionPending)}
+                    type="button"
+                    onClick={() => openPluginStore()}
+                  >
+                    Browse catalog
+                  </button>
+                </div>
+              </div>
+            }
+            welcome={showWelcome}
+            onBrowseCatalog={() => openPluginStore()}
+            onImport={() => openPluginStore("import")}
+          />
           {!connectionsLoading && hasSuggestedBlock ? (
             <>
               <div className="settings-mcp-bar">
