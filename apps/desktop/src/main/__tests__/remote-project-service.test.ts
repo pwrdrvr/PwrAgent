@@ -12,7 +12,7 @@ import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
 import { RemoteProjectService } from "../federation/remote-project-service";
 import { FEDERATION_COLLECTION_PAGE_BYTES } from "../federation/federation-collection-reads";
-import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+import { dstRunCount } from "./helpers/dst-kit";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
@@ -284,16 +284,18 @@ it("preserves a competing destination and removes only its own partial checkout"
 it("reuses one clone and registration when a disconnected viewer replays the same ID", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), async (scheduler) => {
     const testRoot = await mkdtemp(path.join(root, "retry-"));
-    const clone = vi.fn(async () => { await scheduler.schedule(Promise.resolve(), "checkout result"); });
-    const register = vi.fn(async () => { await scheduler.schedule(Promise.resolve(), "registration receipt"); });
+    const clone = vi.fn(async () => {});
+    const register = vi.fn(async () => {});
     const service = new RemoteProjectService({ roots: () => [testRoot], canManageProjects: () => true, register, clone });
     const request = cloneRequest(testRoot);
-    let done = false;
-    const first = service.handle("viewer", "clone", request);
-    const retried = service.handle("viewer", "clone", request);
-    const competing = service.handle("viewer", "clone", { ...request, requestId: "other-id" });
-    const all = Promise.allSettled([first, retried, competing]).finally(() => { done = true; });
-    await drainSchedulerUntil(scheduler, () => done);
+    const launch = (label: string, input: typeof request) =>
+      scheduler.schedule(Promise.resolve(), label).then(() => service.handle("viewer", "clone", input));
+    const first = launch("original request", request);
+    const retried = launch("replayed request", request);
+    const competing = launch("competing request", { ...request, requestId: "other-id" });
+    const all = Promise.allSettled([first, retried, competing]);
+    // Schedule request arrivals, then let the real filesystem operations settle.
+    await scheduler.waitAll();
     const results = await all;
     expect(results.slice(0, 2)).toEqual([results[0], results[0]]);
     // The first resolved filesystem claim wins. Requests sharing an ID see
