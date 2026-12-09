@@ -1,4 +1,5 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
+import { DESKTOP_TEXT_SIZES } from "@pwragent/shared/contracts/settings";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_APPEARANCE, type AppearancePreference } from "../appearance";
 import { useAppearance } from "../useAppearance";
@@ -10,6 +11,7 @@ afterEach(() => {
     "data-motion",
     "data-interface-font",
     "data-interface-weight",
+    "data-interface-text",
     "data-editor-font",
     "data-editor-weight",
     "data-editor-text",
@@ -114,5 +116,33 @@ describe("useAppearance fonts", () => {
     expect(document.documentElement.style.getPropertyValue("--interface-font-family"))
       .toBe('"Inter"');
     expect(writeConfig).not.toHaveBeenCalled();
+  });
+
+  it("adopts every interface text-size notch another window wrote", () => {
+    const { result, rerender, writeConfig } = mount(DEFAULT_APPEARANCE);
+    const root = document.documentElement;
+
+    // Through every notch and back to "md" from each end: the adoption
+    // effect names each font field, and a field it misses stays stale.
+    for (const notch of [...DESKTOP_TEXT_SIZES, "md", "xl", "md"] as const) {
+      const fonts = { ...DEFAULT_APPEARANCE.fonts, interfaceTextSize: notch };
+      rerender({ snapshotPreference: { ...DEFAULT_APPEARANCE, fonts } });
+      expect(result.current.appearance.fonts, notch).toEqual(fonts);
+      expect(root.getAttribute("data-interface-text"), notch)
+        .toBe(notch === "md" ? null : notch);
+    }
+    expect(writeConfig).not.toHaveBeenCalled();
+  });
+
+  it("applies and persists the interface text size alone", () => {
+    const { result, writeConfig } = mount(DEFAULT_APPEARANCE);
+
+    act(() => {
+      result.current.setFonts({ interfaceTextSize: "lg" });
+    });
+    expect(document.documentElement.dataset.interfaceText).toBe("lg");
+    expect(writeConfig).toHaveBeenLastCalledWith({
+      general: { appearance: { fonts: { interfaceTextSize: "lg" } } },
+    });
   });
 });

@@ -86,6 +86,23 @@ describe("FontSettings", () => {
     expect(appearance.setFonts).toHaveBeenLastCalledWith({ editorWeight: "bold" });
   });
 
+  it("shows the saved interface text size and sets only that field", async () => {
+    const FontSettings = await loadFontSettings();
+    const appearance = controller({ interfaceTextSize: "lg" });
+    render(<FontSettings appearanceController={appearance} />);
+
+    const size = screen.getByRole("radiogroup", { name: "Interface text size" });
+    expect(
+      within(size).getByRole("radio", { name: "L" }).getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(
+      within(size).getAllByRole("radio").map((radio) => radio.textContent),
+    ).toEqual(["XS", "S", "M", "L", "XL"]);
+
+    fireEvent.click(within(size).getByRole("radio", { name: "XL" }));
+    expect(appearance.setFonts).toHaveBeenLastCalledWith({ interfaceTextSize: "xl" });
+  });
+
   it("keeps naming a saved font that is no longer installed", async () => {
     installFonts(["Menlo"]);
     const FontSettings = await loadFontSettings();

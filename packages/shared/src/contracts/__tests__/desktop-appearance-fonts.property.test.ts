@@ -89,6 +89,7 @@ describe("desktop appearance fonts", () => {
         {
           interfaceFamily: field,
           interfaceWeight: field,
+          interfaceTextSize: field,
           editorFamily: field,
           editorWeight: field,
           editorTextSize: field,
@@ -106,6 +107,7 @@ describe("desktop appearance fonts", () => {
         expect(fonts.editorFamily).toBe(normalizeDesktopFontFamily(fonts.editorFamily));
         expect(DESKTOP_FONT_WEIGHTS).toContain(fonts.interfaceWeight);
         expect(DESKTOP_FONT_WEIGHTS).toContain(fonts.editorWeight);
+        expect(DESKTOP_TEXT_SIZES).toContain(fonts.interfaceTextSize);
         expect(DESKTOP_TEXT_SIZES).toContain(fonts.editorTextSize);
 
         // A normalized value is its own normalization, and compares equal to
@@ -122,6 +124,7 @@ describe("desktop appearance fonts", () => {
     const fonts = fc.record({
       interfaceFamily: fc.constantFrom("", "Inter", "Fira Sans"),
       interfaceWeight: fc.constantFrom(...DESKTOP_FONT_WEIGHTS),
+      interfaceTextSize: fc.constantFrom(...DESKTOP_TEXT_SIZES),
       editorFamily: fc.constantFrom("", "Inter", "JetBrains Mono"),
       editorWeight: fc.constantFrom(...DESKTOP_FONT_WEIGHTS),
       editorTextSize: fc.constantFrom(...DESKTOP_TEXT_SIZES),

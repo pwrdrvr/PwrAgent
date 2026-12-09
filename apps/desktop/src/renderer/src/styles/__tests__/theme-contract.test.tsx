@@ -1726,8 +1726,15 @@ describe("Tangerine Terminal theme contract", () => {
     );
     const pickerReactionRule = extractRuleBody(css, ".reaction-picker__option");
 
+    // The picker is a popover, so it follows the interface text size
+    // (Settings → General → Fonts) while the row chip follows the sidebar's.
+    // The offset is 0px on the bare :root, so at the default both draw the
+    // emoji at 16px.
     expect(threadReactionRule).toContain("font-size: 16px;");
-    expect(pickerReactionRule).toContain("font-size: 16px;");
+    expect(pickerReactionRule).toContain(
+      "font-size: calc(16px + var(--menu-text-offset));",
+    );
+    expect(tokens["menu-text-offset"]).toBe("0px");
     expect(threadReactionRule).toContain("font-variant-emoji: emoji;");
     expect(pickerReactionRule).toContain("font-variant-emoji: emoji;");
   });
@@ -2335,7 +2342,12 @@ describe("Tangerine Terminal theme contract", () => {
     expect(directoryOptionRule).toContain(
       "grid-template-columns: minmax(0, 160px) minmax(0, 1fr);",
     );
-    expect(directoryOptionRule).toContain("min-height: 38px;");
+    // 38px at the default interface text size; the row grows with the
+    // menu axis so larger text still fits.
+    expect(directoryOptionRule).toContain(
+      "min-height: calc(38px + var(--menu-row-offset));",
+    );
+    expect(tokens["menu-row-offset"]).toBe("0px");
     expect(directoryMetaRule).toContain("text-align: right;");
     expect(directoryMetaRule).toContain("white-space: nowrap;");
   });

@@ -20,6 +20,7 @@ afterEach(() => {
     "data-motion",
     "data-interface-font",
     "data-interface-weight",
+    "data-interface-text",
     "data-editor-font",
     "data-editor-weight",
     "data-editor-text",
@@ -119,6 +120,7 @@ describe("applyFontAttributes", () => {
     applyFontAttributes({
       interfaceFamily: "Fira Sans",
       interfaceWeight: "bold",
+      interfaceTextSize: "xl",
       editorFamily: "JetBrains Mono",
       editorWeight: "bold",
       editorTextSize: "lg",
@@ -130,6 +132,7 @@ describe("applyFontAttributes", () => {
     expect(root.dataset.interfaceWeight).toBe("bold");
     expect(root.dataset.editorWeight).toBe("bold");
     expect(root.dataset.editorText).toBe("lg");
+    expect(root.dataset.interfaceText).toBe("xl");
 
     // The defaults are bare :root: every marker and property comes off.
     applyFontAttributes(DESKTOP_APPEARANCE_FONTS_DEFAULT);
@@ -138,6 +141,7 @@ describe("applyFontAttributes", () => {
     for (const attribute of [
       "data-interface-font",
       "data-interface-weight",
+      "data-interface-text",
       "data-editor-font",
       "data-editor-weight",
       "data-editor-text",
@@ -184,6 +188,7 @@ describe("readBridgedAppearance", () => {
       fonts: {
         interfaceFamily: "Inter",
         interfaceWeight: "heavy",
+        interfaceTextSize: "sm",
         editorFamily: ".SF NS",
         editorWeight: "bold",
         editorTextSize: "xl",
@@ -192,6 +197,7 @@ describe("readBridgedAppearance", () => {
     expect(readBridgedAppearance().fonts).toEqual({
       interfaceFamily: "Inter",
       interfaceWeight: "regular",
+      interfaceTextSize: "sm",
       editorFamily: "",
       editorWeight: "bold",
       editorTextSize: "xl",

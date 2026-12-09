@@ -609,12 +609,13 @@ The renderer bundles Geist Sans and Geist Mono from `@fontsource/geist-sans` and
 
 ### Operator fonts
 
-Settings → General → Fonts lets the operator pick an installed family and a
-weight for the interface, and a family, size and weight for the editor (the
-reply box and the compact composer). PwrAgent ships no extra fonts for this:
-the lists come from `queryLocalFonts()` (`lib/local-fonts.ts`), read once per
-window. The choices live in `[general.appearance]` as `interface_font`,
-`interface_font_weight`, `editor_font`, `editor_font_weight` and
+Settings → General → Fonts lets the operator pick an installed family, a
+weight and a menu text size for the interface, and a family, size and weight
+for the editor (the reply box and the compact composer). PwrAgent ships no
+extra fonts for this: the lists come from `queryLocalFonts()`
+(`lib/local-fonts.ts`), read once per window. The choices live in
+`[general.appearance]` as `interface_font`, `interface_font_weight`,
+`interface_text_size`, `editor_font`, `editor_font_weight` and
 `editor_text_size`, and reach `<html>` on the first paint through the same
 bootstrap as the theme:
 
@@ -637,6 +638,14 @@ bootstrap as the theme:
   weight instead.
 - Read `--font-editor`, `--editor-text-size` and `--editor-font-weight` in
   any new surface the operator writes into.
+- The interface text size (`<html data-interface-text>`) scales menus,
+  select lists, context menus and popovers, not the control that opens one.
+  Their sizes differ by role, so a menu keeps its tuned size and adds an
+  offset: `font-size: calc(12px + var(--menu-text-offset))`, and a row
+  height adds `--menu-row-offset`. Both are 0px at "md"; rows grow at L and
+  XL and never shrink below the 24px target-size floor. A new menu family
+  joins the list in `menu-text-size-contract.test.ts`, which fails on a
+  literal size or row height in a listed family.
 
 To prove which font drew a node, use CDP `CSS.getPlatformFontsForNode`. `document.fonts.check()` answers true for a family no face in the set matches.
 

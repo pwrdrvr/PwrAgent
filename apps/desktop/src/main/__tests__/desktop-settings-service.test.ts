@@ -14,7 +14,10 @@ import {
   type DesktopSecretStore,
 } from "../settings/desktop-secret-store";
 import { readBootstrapAppearance } from "../settings/appearance-bootstrap";
-import { DESKTOP_APPEARANCE_FONTS_DEFAULT } from "@pwragent/shared/contracts/settings";
+import {
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
+  DESKTOP_TEXT_SIZES,
+} from "@pwragent/shared/contracts/settings";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { CodexDiscoveryCoordinator } from "../codex-discovery-coordinator";
@@ -3962,6 +3965,7 @@ describe("DesktopSettingsService", () => {
     const chosen = {
       interfaceFamily: "Fira Sans",
       interfaceWeight: "bold",
+      interfaceTextSize: "xl",
       editorFamily: "JetBrains Mono",
       editorWeight: "bold",
       editorTextSize: "lg",
@@ -3973,6 +3977,7 @@ describe("DesktopSettingsService", () => {
     expect(written).toContain("[general.appearance]");
     expect(written).toContain('interface_font = "Fira Sans"');
     expect(written).toContain('interface_font_weight = "bold"');
+    expect(written).toContain('interface_text_size = "xl"');
     expect(written).toContain('editor_font = "JetBrains Mono"');
     expect(written).toContain('editor_font_weight = "bold"');
     expect(written).toContain('editor_text_size = "lg"');
@@ -3996,6 +4001,7 @@ describe("DesktopSettingsService", () => {
     for (const key of [
       "interface_font",
       "interface_font_weight",
+      "interface_text_size",
       "editor_font",
       "editor_font_weight",
       "editor_text_size",
@@ -4008,6 +4014,44 @@ describe("DesktopSettingsService", () => {
     });
   });
 
+  it("round-trips every interface text-size notch, writing only a non-default one", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(
+      configPath,
+      '[general.appearance]\n# keep me\ntheme = "dark"\n',
+    );
+    const service = new DesktopSettingsService({
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+
+    // Every notch, in an order that also steps back to "md" from each side.
+    for (const notch of [...DESKTOP_TEXT_SIZES, "md", "xs", "md"] as const) {
+      await service.writeConfigPatchTargeted({
+        general: { appearance: { fonts: { interfaceTextSize: notch } } },
+      });
+      const written = fs.readFileSync(configPath, "utf8");
+      if (notch === "md") {
+        expect(written, notch).not.toContain("interface_text_size");
+      } else {
+        expect(written, notch).toContain(`interface_text_size = "${notch}"`);
+      }
+      // The write touches only its own key.
+      expect(written, notch).toContain("# keep me");
+      expect(written, notch).toContain('theme = "dark"');
+
+      const expected = { ...DESKTOP_APPEARANCE_FONTS_DEFAULT, interfaceTextSize: notch };
+      expect(
+        (await service.readSettingsProjection()).general.appearance.fonts?.value,
+        notch,
+      ).toEqual(expected);
+      // The pre-paint bootstrap reads the same value from the same file.
+      expect(readBootstrapAppearance(configPath).fonts, notch).toEqual(expected);
+    }
+  });
+
   it("reads a hand-edited font key it can use and ignores one it cannot", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
@@ -4018,6 +4062,7 @@ describe("DesktopSettingsService", () => {
         'editor_font = "Iosevka"',
         'editor_font_weight = "heavy"',
         'interface_font = ".SF NS"',
+        'interface_text_size = "lg"',
         'editor_text_size = "xxl"',
         "",
       ].join("\n"),
@@ -4028,7 +4073,11 @@ describe("DesktopSettingsService", () => {
       secretStore: new MemoryDesktopSecretStore(),
     });
 
-    const expected = { ...DESKTOP_APPEARANCE_FONTS_DEFAULT, editorFamily: "Iosevka" };
+    const expected = {
+      ...DESKTOP_APPEARANCE_FONTS_DEFAULT,
+      interfaceTextSize: "lg",
+      editorFamily: "Iosevka",
+    };
     expect((await service.readSettingsProjection()).general.appearance.fonts).toEqual({
       value: expected,
       source: "config",

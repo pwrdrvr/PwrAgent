@@ -16,7 +16,7 @@ import {
 } from "./SettingsLayout";
 
 /* One notch scale serves every text-size axis (sidebar titles, transcript
-   body, editor text). */
+   body, editor text, interface menus). */
 const TEXT_SIZE_OPTIONS: Array<{
   label: string;
   value: TextSizePreference;
@@ -143,9 +143,9 @@ function installedFontsHelp(installed: InstalledFonts): string | undefined {
 }
 
 /**
- * Settings → General → Fonts: a family and a weight for the interface, and
- * a family, size and weight for the editor, from the fonts installed on
- * this machine. Every change applies to the open windows on the click; the
+ * Settings → General → Fonts: a family, weight and menu text size for the
+ * interface, and a family, size and weight for the editor, from the fonts
+ * installed on this machine. Every change applies to the open windows on the click; the
  * controller persists only the field that moved.
  */
 export function FontSettings(props: { appearanceController: AppearanceController }) {
@@ -184,7 +184,7 @@ export function FontSettings(props: { appearanceController: AppearanceController
       <div className="settings-fields">
         <SettingsField
           label="Interface font"
-          sub="Menus, the sidebar, Settings and transcript text. Code, paths and the terminal keep the monospace font. Sidebar and transcript text sizes are under Appearance; View → Zoom In scales menus with everything else."
+          sub="Menus, the sidebar, Settings and transcript text. Code, paths and the terminal keep the monospace font. Sidebar and transcript text sizes are under Appearance."
           help={listHelp}
           control={
             <Select
@@ -212,6 +212,14 @@ export function FontSettings(props: { appearanceController: AppearanceController
               }}
             />
           }
+        />
+        <TextSizeField
+          label="Interface text size"
+          sub="Menus, select lists, context menus and popovers. M is the tuned default; each notch moves their text one pixel. View → Zoom In scales the whole window."
+          value={fonts.interfaceTextSize}
+          onChange={(value) => {
+            controller.setFonts({ interfaceTextSize: value });
+          }}
         />
         <SettingsField
           label="Editor font"

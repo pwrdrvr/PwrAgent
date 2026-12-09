@@ -81,6 +81,7 @@ Use a restrained desktop scale:
 - Thread row primary text: `13px / 600` (user-adjustable ±2px via Settings → General → Appearance → Sidebar text size; directory labels ride 1px below the thread title)
 - Body text: `14px / 400` (transcript body is user-adjustable ±2px via Settings → General → Appearance → Transcript text size; read `--transcript-text-size` in new transcript surfaces instead of hardcoding 14px)
 - Editor text: `14px / 400` (user-adjustable ±2px and to 600 via Settings → General → Fonts; read `--editor-text-size` and `--editor-font-weight`, and derive heights from the size rather than fixing them)
+- Menu, select-list and popover text: tuned per role, `10px`–`14px` (user-adjustable ±2px via Settings → General → Fonts → Interface text size; write `calc(12px + var(--menu-text-offset))` and add `--menu-row-offset` to row heights)
 - Secondary metadata: `12px / 500`
 - Labels / caps / tiny status: `11px / 600`
 

@@ -232,6 +232,13 @@ export function applyFontAttributes(fonts: FontsPreference): void {
       ? undefined
       : fonts.editorTextSize,
   );
+  applyOptionalAttribute(
+    root,
+    "data-interface-text",
+    fonts.interfaceTextSize === DESKTOP_TEXT_SIZE_DEFAULT
+      ? undefined
+      : fonts.interfaceTextSize,
+  );
 }
 
 /** Whether `applyAppearanceAttributes` (or the pre-paint bootstrap) has

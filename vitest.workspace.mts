@@ -162,6 +162,7 @@ const RENDERER_DOM_TS_TESTS = [
   "apps/desktop/src/renderer/src/features/thread-detail/__tests__/html-preview-document.test.ts",
   "apps/desktop/src/renderer/src/features/thread-detail/__tests__/interactive-svg-document.test.ts",
   "apps/desktop/src/renderer/src/features/thread-detail/__tests__/token-miser-savings-layout.test.ts",
+  "apps/desktop/src/renderer/src/lib/__tests__/appearance-bootstrap-parity.property.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/appearance.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/bundled-font-preload.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/copy-image.test.ts",

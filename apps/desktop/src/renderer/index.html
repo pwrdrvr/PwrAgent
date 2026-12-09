@@ -118,6 +118,9 @@
             document.documentElement.setAttribute("data-editor-weight", "bold");
           }
           applyTextSize(fonts.editorTextSize, "data-editor-text");
+          // Menus, select lists and popovers: a menu opened later reads the
+          // attribute, but the first one should not wait for React either.
+          applyTextSize(fonts.interfaceTextSize, "data-interface-text");
           // Calm motion: looping status animations settle after two runs.
           // Full motion is the default, carried by the attribute's absence.
           if (bridged.calmMotion === true) {

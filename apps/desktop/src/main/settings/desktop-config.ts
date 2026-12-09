@@ -1551,6 +1551,11 @@ export function desktopSettingsPatchToEdits(
       DESKTOP_FONT_WEIGHT_DEFAULT,
     );
     writeFontKey(
+      "interface_text_size",
+      fontsPatch.interfaceTextSize,
+      DESKTOP_TEXT_SIZE_DEFAULT,
+    );
+    writeFontKey(
       "editor_font",
       fontsPatch.editorFamily === undefined
         ? undefined
@@ -4200,6 +4205,8 @@ function readAppearanceFonts(
   if (typeof interfaceWeight === "string" && isDesktopFontWeight(interfaceWeight)) {
     fonts.interfaceWeight = interfaceWeight;
   }
+  const interfaceTextSize = readTextSize(table.interface_text_size);
+  if (interfaceTextSize) fonts.interfaceTextSize = interfaceTextSize;
   const editorWeight = table.editor_font_weight;
   if (typeof editorWeight === "string" && isDesktopFontWeight(editorWeight)) {
     fonts.editorWeight = editorWeight;
