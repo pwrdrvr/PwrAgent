@@ -17,7 +17,7 @@ import { isLinearMcpServerUrl } from "@pwragent/shared/linear-paste";
 import type { McpConnectionRecord, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { SandboxerCleanupTransport } from "../mcp-connections/sandboxer-pr-cleanup";
 
-const LINEAR_SCOPE_KEY = JSON.stringify(["pwragent-factory-delivery-loop"]);
+const LINEAR_SCOPE_NAME = "pwragent-factory-delivery-loop";
 const STATUS_CACHE_TTL_MS = 5 * 60_000;
 const MAX_SCOPE_OPTION_CACHE_ENTRIES = 32;
 const MAX_SCOPE_OPTION_PAGES = 4;
@@ -794,6 +794,11 @@ export function createFactoryDeliveryLoopLinearClient(
   options: { now?: () => number } = {},
 ): FactoryDeliveryLoopLinearClient {
   const now = options.now ?? Date.now;
+  // The MCP gateway shares one bridge grant among sessions with the same
+  // scope key, and closing any of them revokes it. Sessions here overlap (a
+  // loop sync beside the scope picker's team and project reads), so each one
+  // gets its own key and closes only itself.
+  let sessionCount = 0;
   const statusCache = new Map<string, { fetchedAt: number; statuses: LinearWorkflowStatus[] }>();
   const scopeOptionsCache = new Map<string, { expiresAt: number; result: Promise<FactoryLinearScopeOptions> }>();
   const relationCache = new Map<string, {
@@ -1263,7 +1268,7 @@ export function createFactoryDeliveryLoopLinearClient(
       try {
         session = await provider.openSession({
           connectionId,
-          scopeKey: LINEAR_SCOPE_KEY,
+          scopeKey: JSON.stringify([LINEAR_SCOPE_NAME, String(sessionCount += 1)]),
           signal,
         });
         const toolNames = await session.listToolNames();

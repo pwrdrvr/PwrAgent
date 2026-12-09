@@ -1234,6 +1234,45 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(screen.getByRole("heading", { name: "Linear enabled, but no Team/Project configured" })).toBeVisible();
   });
 
+  it("opens the project search with focus in its field from Choose project on a team past the threshold", async () => {
+    const projectKey = pwrAgntProject.key;
+    const onCommand = vi.fn(async () => true);
+    const projects = Array.from({ length: 31 }, (_, index) => ({
+      id: `project-${index}`,
+      name: `Project ${String(index).padStart(2, "0")}`,
+      identifier: `P-PWR-${index}`,
+    }));
+    const desktopApi = {
+      readFactoryLinearScopeOptions: async (teamKey?: string) => teamKey
+        ? { projects }
+        : { teams: [{ key: "PWR", name: "PwrDrvr" }] },
+    } as DesktopApi;
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey,
+      linearConnected: true,
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "PWR" }),
+        enrolled: true, mode: "live", enabledTrackers: ["linear"],
+      },
+      issues: [],
+    };
+    render(
+      <FactoryBacklogView scope={projectKey} projects={[pwrAgntProject]} todos={[]}
+        startHostOptions={[]} deliveryLoopSnapshot={snapshot}
+        deliveryLoopProject={pwrAgntProject} desktopApi={desktopApi} onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined} />,
+    );
+    await screen.findByText("Scoped to whole team PWR");
+    fireEvent.click(screen.getByRole("button", { name: "Choose project" }));
+    const dialog = screen.getByRole("dialog", { name: "Linear project" });
+    const search = within(dialog).getByRole("combobox", { name: "Find a Linear project" });
+    expect(search).toHaveFocus();
+    fireEvent.change(search, { target: { value: "p-pwr-17" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onCommand).toHaveBeenCalledWith({ action: "set_linear_scope", projectKey, linearProjectId: "project-17" });
+  });
+
   it("stages the new Linear team on a Live loop until the operator commits a project", async () => {
     const onCommand = vi.fn(async () => true);
     const snapshot: FactoryDeliveryLoopSnapshot = {

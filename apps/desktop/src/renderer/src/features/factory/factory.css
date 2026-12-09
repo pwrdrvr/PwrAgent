@@ -10771,6 +10771,48 @@
   font-size: 12px;
 }
 
+/* The searchable project field (FactoryLinearProjectPicker), for a team past
+   thirty projects. A fixed box, as every search popover keeps: typing must
+   not narrow the panel or, when it opens above the field, pull the search row
+   down toward it. Only the list grows. `max-width`/`max-height` are set
+   inline from the room `placePanel` measured. Portalled to `document.body`,
+   so it restates the listbox surface rather than inheriting the field's. */
+.factory-linear-project-picker {
+  position: fixed;
+  z-index: 150;
+  display: flex;
+  flex-direction: column;
+  width: 360px;
+  height: 400px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: 0 12px 28px var(--shadow-tint-soft);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.factory-linear-project-picker__list {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.factory-linear-project-picker__list > [role="group"]:not(:first-child) > .select-group__label {
+  margin-top: 4px;
+}
+
+.factory-linear-project-picker__empty {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 4px 10px 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 .factory-backlog__empty-scope {
   font-family: var(--font-mono);
 }
