@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import {
   MAX_FACTORY_WORKTREE_POOL_SIZE,
   type FactoryWorktreePoolSlotState,
@@ -72,7 +72,11 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
     }
   }
   const purgeButton = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
   const confirmation = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (confirming) cancelButton.current?.focus();
+  }, [confirming]);
   function cancelPurge() {
     setConfirming(false);
     requestAnimationFrame(() => purgeButton.current?.focus());
@@ -142,7 +146,7 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
             </p>
             <div className="factory-ap-pool__confirm-actions">
               <button type="button" className="button button--secondary factory-btn--sm"
-                ref={(node) => { node?.focus(); }}
+                ref={cancelButton}
                 onClick={cancelPurge}>Cancel</button>
               <button type="button" className="button button--danger factory-btn--sm" disabled={disabled}
                 onClick={() => {

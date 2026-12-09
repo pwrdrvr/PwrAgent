@@ -6,8 +6,16 @@ import { SqliteFactoryWorktreePoolStore } from "@pwragent/sqlite-storage/factory
 import { runGitCommand } from "../app-server/git-executable";
 import { createFactoryWorktreePool } from "../factory/factory-worktree-pool";
 import { factoryPoolPathLookup } from "../factory/factory-worktree-pool-owner";
-import { readFactoryPoolRepository } from "../factory/factory-worktree-pool-git";
+import { factoryPoolBranchName, readFactoryPoolRepository } from "../factory/factory-worktree-pool-git";
 import { StateDb } from "../state/state-db";
+
+it.each([
+  [" PWR-379! ", "factory/pwr-379"],
+  ["…!/", "factory/item"],
+  ["整理", "factory/item"],
+])("generates a pool branch for issue key %s", (issueKey, branch) => {
+  expect(factoryPoolBranchName(issueKey)).toBe(branch);
+});
 
 async function makeFixture() {
   const root = await mkdtemp(path.join(tmpdir(), "pwragent-factory-pool-git-"));

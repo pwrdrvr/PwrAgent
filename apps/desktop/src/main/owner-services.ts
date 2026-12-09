@@ -1,4 +1,5 @@
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
+import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
 import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
@@ -2383,8 +2384,9 @@ wireOwnerRendererEvents();
             await recoverPool();
             const previous = existingThreadId ?? pool.boundLease(projectKey, issue.id)?.threadId;
             if (previous) await pool.finishThread(projectKey, previous);
-            const slug = issue.key.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
-            factoryCheckout = await pool.claim({ projectKey, issueId: issue.id, branch: branchName ?? `factory/${slug}`, backend });
+            factoryCheckout = await pool.claim({
+              projectKey, issueId: issue.id, branch: branchName ?? factoryPoolBranchName(issue.key), backend,
+            });
           }
           const started = await registry.startThread({
             backend,

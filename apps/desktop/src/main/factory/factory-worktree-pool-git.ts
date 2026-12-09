@@ -78,6 +78,11 @@ export async function verifiedFactoryPoolRegistration(repository: string, checko
   return registration;
 }
 
+export function factoryPoolBranchName(issueKey: string): string {
+  const slug = issueKey.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  return `factory/${slug || "item"}`;
+}
+
 export async function factoryPoolBranchExists(repository: string, branch: string): Promise<boolean> {
   if (branch.startsWith("refs/") || branch.includes("@{")) return true;
   if (branch.startsWith("-")) throw new Error("Invalid Factory issue branch.");
