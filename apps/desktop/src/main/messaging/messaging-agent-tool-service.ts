@@ -31,6 +31,8 @@ export type DynamicToolPermissionResult = {
   permission?: string;
   /** Lifecycle calls require enforcing RBAC even for admitted legacy actors. */
   rbacNotEnforced?: true;
+  /** The origin owner evaluated the placement-specific permissions and access policy. */
+  federationPlacementAuthorized?: true;
 };
 
 export type MessagingAgentToolService = {

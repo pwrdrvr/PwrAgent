@@ -834,6 +834,7 @@ export type MessagingDynamicToolCategory =
   | "app_management"
   | "thread_orchestration"
   | "messaging_context"
+  | "federation_placement"
   | "mcp_connections"
   | "star_map";
 
@@ -909,6 +910,8 @@ export function permissionForDynamicTool(
     case "thread_orchestration":
       if (tool === "register_thread_worktree") return "thread.control.archive";
       return "tools.thread_orchestration";
+    case "federation_placement":
+      return tool === "create_instance_thread" ? "thread.new" : "tools.thread_inspection";
     case "automation_inspection":
     case "app_management":
     case "mcp_connections":

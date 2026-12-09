@@ -22,7 +22,7 @@ shape as backwards-compatible API surfaces.
   through `AgentToolCallContext`, but must not become required tool input.
 
 The desktop MCP server requires a negotiated `Mcp-Session-Id` for mutations
-that use the call ID for admission or receipts: `handoff_task`,
+that use the call ID for admission or receipts: `create_instance_thread`, `handoff_task`,
 `move_thread_workspace`, `research_assign`, `research_start`, `research_update`,
 and `start_review`. Within the same turn, retransmit with the original session
 and JSON-RPC ID to preserve the call identity. Codex dynamic tools supply their

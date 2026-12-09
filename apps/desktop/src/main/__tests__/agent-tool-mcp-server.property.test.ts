@@ -1,12 +1,46 @@
 import { ResearchService } from "@pwragent/owner-core/research-service";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { MemoryResearchStorage } from "../../../../../packages/owner-core/src/__tests__/fixtures/research-memory-storage";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
+import { buildPwrAgentFederationToolRouter } from "../agent-tools/pwragent-federation-agent-tools";
 import { buildResearchToolDefinitions } from "../agent-tools/pwragent-research-agent-tools";
 import { createResearchAgentHandler } from "../research/research-runtime";
+
+it("isolates the legacy placement MCP registration from the full catalog for the same thread", async () => {
+  const identity = { backend: "codex" as const, threadId: "old-manager", turnId: "current-turn" };
+  const handler = vi.fn(async () => ({ ok: true as const, data: { federationEnabled: true, instances: [], totalCount: 0 } }));
+  const server = new AgentToolMcpServer({ verifyCodexThreadId: true, resolveCallContext: () => identity,
+    resolveCatalogs: () => [{ id: "federation", router: buildPwrAgentFederationToolRouter(handler) }] });
+  const scoped = new Client({ name: "placement", version: "1" });
+  const full = new Client({ name: "full", version: "1" });
+  const connect = async (client: Client, federationPlacementOnly?: true) => {
+    const { server: registration } = await server.registerClient({ ...identity, federationPlacementOnly });
+    await client.connect(new StreamableHTTPClientTransport(new URL(registration.url), { requestInit: {
+      headers: Object.fromEntries(registration.headers.map(({ name, value }) => [name, value])),
+    } }));
+  };
+  try {
+    await connect(scoped, true);
+    await connect(full);
+    expect((await full.listTools()).tools.some(({ name }) => name === "push_instance_file")).toBe(true);
+    expect((await scoped.listTools()).tools.map(({ name }) => name)).toEqual([
+      "create_instance_thread", "list_federation_instances", "list_instance_projects",
+    ]);
+    expect(await scoped.callTool({ name: "push_instance_file", arguments: {}, _meta: { threadId: identity.threadId } }))
+      .toMatchObject({ isError: true });
+    expect(await scoped.callTool({ name: "list_federation_instances", arguments: {}, _meta: { threadId: "child" } }))
+      .toMatchObject({ isError: true });
+    expect(handler).not.toHaveBeenCalled();
+    expect(await scoped.callTool({ name: "list_federation_instances", arguments: {}, _meta: { threadId: identity.threadId } }))
+      .not.toMatchObject({ isError: true });
+    expect(handler).toHaveBeenCalledOnce();
+  } finally { await Promise.all([scoped.close(), full.close()]); await server.close(); }
+});
 
 it("retires one Antigravity HTTP registration without revoking its replacement or a peer", async () => {
   const server = new AgentToolMcpServer({

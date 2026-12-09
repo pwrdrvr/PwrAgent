@@ -421,11 +421,64 @@ describe("DesktopBackendRegistry", () => {
       const messagingTools = await eagerNames("bound-thread");
       expect(messagingTools).toEqual([...baseline, ...MESSAGING_EAGER_TOOLS].sort());
       expect(messagingTools).toContain("handoff_task");
+      expect(messagingTools).toEqual(expect.arrayContaining([
+        "list_federation_instances", "list_instance_projects", "create_instance_thread",
+      ]));
       expect(messagingTools).not.toContain("create_monitor_delegation");
       expect(await eagerNames("thread-1")).toEqual(baseline);
     } finally {
       await registry.close();
     }
+  });
+
+  it("uses the messaging actor's current authority for Federation placement on every call", async () => {
+    const codexClient = new MockBackendClient({ threads: [] });
+    const overlayStore = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "manager", turnId: "manager-turn" };
+    const source = { ownerId: "origin-owner", requestId: "origin-request" };
+    const dispatch = vi.fn(async () => ({ ok: true as const, data: {
+      instanceId: "pwr_peer", instanceLabel: "Peer", isLocal: false, backend: "codex" as const,
+      threadId: "child", threadLink: "[Child](pwragent://thread/child?backend=codex&instanceId=pwr_peer)",
+      workMode: "worktree" as const, executionMode: "full-access" as const, groupingMode: "none" as const, message: "Started",
+    } }));
+    const authorizeRetainedTool = vi.fn().mockResolvedValue({ allowed: true });
+    registry.setPwrAgentFederationHandler(dispatch);
+    registry.setMessagingAgentToolService({ handlePwrAgentMessagingRequest: vi.fn(),
+      checkDynamicToolPermission: () => ({ allowed: true }), authorizeRetainedTool });
+    await overlayStore.upsertThreadMessageOrigin!({ ...identity, messageId: `user:${identity.turnId}`,
+      origin: { kind: "agent", causalMessagingSource: source } });
+    await registry.publishLocalEvent({ backend: "codex", notification: {
+      method: "turn/started", params: { ...identity, turn: { id: identity.turnId } },
+    } });
+    const args = { instanceId: "pwr_peer", projectKey: "dir:/repo", backend: "codex", model: "gpt-6.2-sol",
+      reasoningEffort: "high", executionMode: "full-access" };
+    const call = (callId: string) => codexClient.emitRequest({ method: "item/tool/call", params: {
+      ...identity, callId, requestId: callId, namespace: "pwragent", tool: "create_instance_thread", arguments: args,
+    } } as AppServerPendingRequestNotification);
+    try {
+      expect(await call("authorized")).toMatchObject({ success: true });
+      expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ args }));
+      expect(authorizeRetainedTool).toHaveBeenLastCalledWith(expect.objectContaining({ causalMessagingSource: source }),
+        expect.objectContaining({ tool: "create_instance_thread" }));
+      authorizeRetainedTool.mockResolvedValue({ allowed: false, permission: "federation.remote_control" });
+      expect(await call("revoked")).toMatchObject({ success: false });
+      await overlayStore.upsertThreadMessageOrigin!({ ...identity, messageId: `user:${identity.turnId}`, origin: { kind: "messaging" } });
+      authorizeRetainedTool.mockResolvedValue({ allowed: true });
+      expect(await call("lost-actor")).toMatchObject({ success: false });
+      authorizeRetainedTool.mockResolvedValue({ allowed: true, federationPlacementAuthorized: true });
+      expect(await call("verified-live-actor")).toMatchObject({ success: true });
+      const delegatedOrigin = await registry.buildAgentFederationMessageOrigin(identity);
+      expect(delegatedOrigin).toMatchObject({ kind: "agent", causalMessagingAmbiguous: true, sourceThread: identity });
+      expect(delegatedOrigin.causalMessagingSource).toBeUndefined();
+      expect(delegatedOrigin.messaging).toBeUndefined();
+      await expect(registry.agentFederationPlacementDenial(identity, { ...args, backend: "codex", executionMode: "full-access" }, delegatedOrigin))
+        .resolves.toBeNull();
+      await overlayStore.upsertThreadMessageOrigin!({ ...identity, messageId: `user:${identity.turnId}`,
+        origin: { kind: "agent", causalMessagingAmbiguous: true } });
+      expect(await call("ambiguous-actor")).toMatchObject({ success: false });
+      expect(dispatch).toHaveBeenCalledTimes(2);
+    } finally { await registry.close(); }
   });
 
   // A desktop and an Outpost are the same kind of federation member. The

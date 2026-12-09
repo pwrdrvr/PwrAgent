@@ -1768,9 +1768,10 @@ export class ThreadDirectoryService {
       && !this.host().ownerRelativeInstanceId(sourceThread.instanceId)
       ? { backend: sourceThread.backend, threadId: sourceThread.threadId }
       : undefined;
-    // Renderer launchpads own their row. Their local IPC and older peer RPC
-    // send no message origin; modern renderer submissions own an operation.
-    const reportStart = !operation && origin
+    // An agent operation ID deduplicates launch delivery. The owner still
+    // draws its row, since no renderer submitted it.
+    const agentStart = origin?.kind === "agent" && !origin.operatorApproved;
+    const reportStart = origin && (!operation || agentStart)
       && (launchpad.workMode === "worktree" || (selection?.executionTarget === "local" && selection.runSetup));
     const pendingStart = reportStart ? {
       startId: randomUUID(),
@@ -2004,6 +2005,8 @@ export class ThreadDirectoryService {
     const startThreadResponse = await this.host().startThread({
       backend: launchpad.backend,
       executionMode: launchpad.executionMode,
+      ...(options?.messageOrigin?.kind === "agent" && !options.messageOrigin.operatorApproved
+        ? { rejectExecutionModePromotion: true } : {}),
       agent: launchpadAgent,
       ...(initialPromptTitle ? { initialPromptTitle } : {}),
       cwd: workspace.cwd,

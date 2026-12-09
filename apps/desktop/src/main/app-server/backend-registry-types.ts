@@ -434,6 +434,7 @@ export type BackendClient = {
     defaultModeRequestUserInput?: boolean;
     dynamicTools?: CodexDynamicToolSpec[];
     requireThreadResume?: boolean;
+    reloadThreadForMcpConfig?: true;
     pwrdrvrTokenMiser?: CodexPwrdrvrTokenMiserActivation | null;
   }): Promise<{
     threadId: string;

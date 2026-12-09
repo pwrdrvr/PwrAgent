@@ -254,6 +254,46 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
     }
   });
 
+  it.each(["unsubscribed", "notLoaded", "notSubscribed", "unsupported"])("requires unload evidence for a required MCP reload (%s)", async (release) => {
+    const thread = { id: "legacy-manager", cwd: "/repo", status: { type: "idle" } };
+    let unloaded = release === "notLoaded";
+    let onUnsubscribe!: () => void;
+    const unsubscribeRequested = new Promise<void>((resolve) => { onUnsubscribe = resolve; });
+    const { client, requests, emitServerMessage } = createFakeCodexClient((method) => {
+      if (method === "thread/unsubscribe") {
+        if (release === "unsupported") throw { code: -32601, message: "Method not found" };
+        onUnsubscribe();
+        return { status: release };
+      }
+      if (method === "thread/resume") {
+        expect(unloaded).toBe(true);
+        return { thread };
+      }
+      if (method === "turn/start") return { turn: { id: "turn-1" } };
+      return {};
+    });
+    try {
+      const start = client.startTurn({ threadId: thread.id, input: [{ type: "text", text: "Continue" }],
+        config: { mcp_servers: { placement: { enabled: true, url: "http://127.0.0.1:4000/mcp" } } },
+        reloadThreadForMcpConfig: true });
+      if (release === "unsupported" || release === "notSubscribed") {
+        await expect(start).rejects.toThrow(/reload/i);
+        expect(requests.map(({ method }) => method)).not.toContain("turn/start");
+      } else {
+        if (release === "unsubscribed") {
+          await Promise.race([unsubscribeRequested, start]);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(requests.map(({ method }) => method)).not.toContain("thread/resume");
+          unloaded = true;
+          emitServerMessage({ method: "thread/closed", params: { threadId: thread.id } });
+        }
+        await expect(start).resolves.toMatchObject({ turnId: "turn-1" });
+        expect(requests.map(({ method }) => method).filter((method) => method.startsWith("thread/") || method === "turn/start"))
+          .toEqual(["thread/unsubscribe", "thread/resume", "turn/start"]);
+      }
+    } finally { await client.close(); }
+  });
+
   it("supports mid-thread fork parameters and rejects mutually exclusive lastTurnId + beforeTurnId", async () => {
     const { client, requests } = createFakeCodexClient((method) => {
       if (method === "thread/fork") {

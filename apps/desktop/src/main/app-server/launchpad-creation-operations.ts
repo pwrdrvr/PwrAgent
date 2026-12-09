@@ -14,6 +14,8 @@ import {
   type ThreadStartupStageChange,
 } from "@pwragent/shared/thread-startup-stages";
 
+const RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1000;
+
 export class LaunchpadCreationCancelledError extends Error {
   constructor() {
     super("Thread startup cancelled. The submitted draft has been retained.");
@@ -99,7 +101,12 @@ export class LaunchpadCreationOperation {
 /** Owner-memory only: output events and elapsed ticks never write SQLite. */
 export class LaunchpadCreationOperations {
   private readonly operations = new Map<string, LaunchpadCreationOperation>();
+  // Both expiry indexes are ordered by elapsed time. Pending launches never
+  // enter the finished index and retain their receipt until they settle.
+  private readonly finishedOperations = new Map<string, number>();
   private readonly cancelledBeforeStart = new Map<string, number>();
+
+  constructor(private readonly elapsedNow: () => number = () => performance.now()) {}
 
   cancelAll(): void {
     for (const operation of this.operations.values()) {
@@ -113,12 +120,15 @@ export class LaunchpadCreationOperations {
   }
 
   private prune(): void {
-    const expiredBefore = Date.now() - 24 * 60 * 60 * 1000;
-    for (const [key, operation] of this.operations) {
-      if (operation.status.finishedAt && operation.status.finishedAt < expiredBefore) this.operations.delete(key);
+    const expiredBefore = this.elapsedNow() - RECEIPT_RETENTION_MS;
+    for (const [key, at] of this.finishedOperations) {
+      if (at >= expiredBefore) break;
+      this.finishedOperations.delete(key);
+      this.operations.delete(key);
     }
     for (const [key, at] of this.cancelledBeforeStart) {
-      if (at < expiredBefore) this.cancelledBeforeStart.delete(key);
+      if (at >= expiredBefore) break;
+      this.cancelledBeforeStart.delete(key);
     }
   }
 
@@ -132,7 +142,8 @@ export class LaunchpadCreationOperations {
       if (!operation) {
         // A cancel can overtake request preparation/attachment transfer. Keep
         // a tombstone so its eventual request cannot create a thread.
-        this.cancelledBeforeStart.set(key, Date.now());
+        this.cancelledBeforeStart.delete(key);
+        this.cancelledBeforeStart.set(key, this.elapsedNow());
       } else if (cancellationAccepted && !operation.status.finishedAt) {
         operation.update({ phase: "cancelling", cancellable: false });
         operation.controller.abort();
@@ -152,11 +163,20 @@ export class LaunchpadCreationOperations {
     this.prune();
     const key = this.key(request.operationId!, sourceInstanceId);
     const existing = this.operations.get(key);
-    if (existing?.promise) return existing.promise;
+    if (existing?.promise) {
+      if (existing.status.directoryKey !== request.directoryKey) {
+        return Promise.reject(new Error("This startup operation already belongs to another project."));
+      }
+      return existing.promise;
+    }
     const operation = new LaunchpadCreationOperation(request);
+    const receipt = Promise.withResolvers<MaterializeDirectoryLaunchpadResponse>();
+    // Input preparation may re-enter the owner synchronously. Publish the
+    // shared promise before invoking any startup work.
+    operation.promise = receipt.promise;
     this.operations.set(key, operation);
-    if (this.cancelledBeforeStart.has(key)) operation.controller.abort();
-    operation.promise = (async () => {
+    if (this.cancelledBeforeStart.delete(key)) operation.controller.abort();
+    const startup = (async () => {
       try {
         operation.check();
         const result = await work(operation);
@@ -165,8 +185,11 @@ export class LaunchpadCreationOperations {
       } catch (error) {
         operation.fail(error);
         throw error;
+      } finally {
+        this.finishedOperations.set(key, this.elapsedNow());
       }
     })();
-    return operation.promise;
+    void startup.then(receipt.resolve, receipt.reject);
+    return receipt.promise;
   }
 }

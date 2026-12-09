@@ -28,6 +28,7 @@ import {
 } from "@pwragent/shared/contracts/backend";
 import { type ThreadQuestionnaireActivity } from "@pwragent/shared/contracts/navigation";
 import { type StartReviewRequest } from "@pwragent/shared/contracts/agent";
+import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/federation-tools";
 import {
   type PendingRequestDecision,
   type PendingRequestApprovalContext,
@@ -665,8 +666,11 @@ export function forgeToolParamsDisplay(args: ForgePrToolArgs): Array<{ name: str
 
 export function messagingDynamicToolCategoryForCatalog(
   catalogId: AgentToolCatalogId | undefined,
+  tool: string,
 ): MessagingDynamicToolCategory | undefined {
   switch (catalogId) {
+    case "federation":
+      return FEDERATION_THREAD_PLACEMENT_TOOLS.has(tool) ? "federation_placement" : undefined;
     case "automation_inspection":
     case "app_management":
     case "thread_inspection":

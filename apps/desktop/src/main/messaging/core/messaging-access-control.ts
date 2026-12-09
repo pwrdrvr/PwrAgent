@@ -360,6 +360,10 @@ export class MessagingAccessControl {
       || !this.context.adapter.authorizeRetainedSource) return false;
     const providerAdmission = await this.context.adapter.authorizeRetainedSource(source.event, verifyAccess);
     if (providerAdmission !== true) return providerAdmission;
+    return this.requestRouteMatches(source, localOnly);
+  }
+
+  private async requestRouteMatches(source: Pick<MessagingRequestSource, "event" | "bindingId" | "agent">, localOnly: boolean): Promise<boolean> {
     if (source.bindingId) {
       const binding = await this.context.store.findActiveBindingForChannel(source.event.channel);
       if (!binding || binding.revokedAt !== undefined || binding.backend !== source.agent.backend
@@ -387,6 +391,18 @@ export class MessagingAccessControl {
     check: Parameters<MessagingAccessControl["checkDynamicToolPermission"]>[0],
   ): Promise<DynamicToolPermissionResult & { owns: boolean }> {
     const source = this.retainedRequestSource(context);
+    if (!source && check.category === "federation_placement" && !context.causalMessagingSource
+      && !context.causalMessagingAmbiguous && !context.requestingInstanceId && context.turnId) {
+      const key = agentMessagingTurnKey(context.backend, context.threadId, context.turnId);
+      const active = () => this.context.host().activeAgentMessagingOriginsByTurnKey.get(key);
+      const origin = active();
+      if (origin && !origin.source && this.context.host().isChannelInScope(origin.event.channel)) {
+        const route = { event: origin.event, bindingId: origin.binding?.id, agent: context };
+        return this.authorizePlacement(check, origin.event, async () =>
+          await this.requestRouteMatches(route, true) && active() === origin
+          && this.context.host().isChannelInScope(origin.event.channel) && this.authorizeInboundAdmission(origin.event));
+      }
+    }
     if (!source || !this.context.host().isChannelInScope(source.event.channel)) return { owns: false, allowed: false };
     const permission = permissionForDynamicTool(check.category, check.tool);
     if (permission === "tools.messaging_profile_settings") {
@@ -408,8 +424,35 @@ export class MessagingAccessControl {
       }
     }
     if (!this.retainedRequestCanCrossInstance(context, source)) return { owns: true, allowed: false, permission: "federation.remote_control" };
-    if (!await this.retainedSourceIsAuthorized(source, false)) return { owns: true, allowed: false, permission: "message.reply" };
+    if (check.category === "federation_placement") {
+      return this.authorizePlacement(check, source.event, () => this.retainedSourceIsAuthorized(source, true), source);
+    }
+    if (!await this.retainedSourceIsAuthorized(source, false)) {
+      return { owns: true, allowed: false, permission: "message.reply" };
+    }
     return this.checkDynamicToolPermission(check, source);
+  }
+
+  private async authorizePlacement(
+    check: Parameters<MessagingAccessControl["checkDynamicToolPermission"]>[0],
+    event: MessagingInboundEvent,
+    routeStillAdmits: () => Promise<boolean | undefined>,
+    source?: MessagingRequestSource,
+  ): Promise<DynamicToolPermissionResult & { owns: boolean }> {
+    if (!await routeStillAdmits()) return { owns: true, allowed: false, permission: "message.reply" };
+    const decision = this.checkDynamicToolPermission(check, source);
+    if (decision.allowed && check.tool === "create_instance_thread" && check.arguments?.executionMode === "full-access") {
+      const controls = await this.resolveFullAccessControls();
+      if (!controls.allowEscalation) return { owns: true, allowed: false, permission: "Full Access launches enabled in messaging Settings" };
+      if ((await this.resolveFullAccessWarning(controls, event)).shouldWarn) {
+        return { owns: true, allowed: false, permission: "Full Access confirmation through the thread picker or desktop" };
+      }
+      // The policy lookup can await a contact dismissal. Recheck the route,
+      // provider admission and grants before returning approval.
+      if (!await routeStillAdmits()) return { owns: true, allowed: false, permission: "message.reply" };
+      return this.checkDynamicToolPermission(check, source);
+    }
+    return decision;
   }
 
   isAuthorized(platformUserId: string): boolean {
@@ -702,9 +745,11 @@ export class MessagingAccessControl {
     // permission on top of the tool's own — and it applies even to otherwise
     // ungated tools, because "benign here" is not benign on someone else's
     // machine.
-    if (toolArgsTargetRemoteInstance(params.arguments)) {
+    if (params.category === "federation_placement" || toolArgsTargetRemoteInstance(params.arguments)) {
       required.push("federation.remote_control");
     }
+    if (params.category === "federation_placement" && params.tool === "create_instance_thread"
+      && params.arguments?.executionMode === "full-access") required.push("thread.execution.full_access");
     if (params.tool === "manage_pwragent") required.push("tools.instance_lifecycle");
     if (required.length === 0) {
       // Benign tool (e.g. get_current_messaging_surface, or a no-op mutation).
