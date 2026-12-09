@@ -92,14 +92,19 @@ export function isHashReferenceQueryCold(
   return false;
 }
 
-/** Remember that `query` matched nothing; see `isHashReferenceQueryCold`. */
+/**
+ * Remember that `query` matched nothing; see `isHashReferenceQueryCold`.
+ * A whitespace-only query is never remembered: its key is empty, every
+ * query extends it, and it would retire every `#` left in the draft.
+ */
 export function retireHashReferenceQuery(
   coldQueries: ReadonlySet<string>,
   query: string,
 ): ReadonlySet<string> {
-  return isHashReferenceQueryCold(coldQueries, query)
+  const key = hashReferenceColdKey(query);
+  return !key || isHashReferenceQueryCold(coldQueries, query)
     ? coldQueries
-    : new Set(coldQueries).add(hashReferenceColdKey(query));
+    : new Set(coldQueries).add(key);
 }
 
 /** Collapse a free-text thread title onto one line. */

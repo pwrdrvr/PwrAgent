@@ -107,6 +107,16 @@ describe("cold hash reference queries", () => {
     expect(isHashReferenceQueryCold(cold, "")).toBe(false);
     expect(isHashReferenceQueryCold(new Set(), "validate")).toBe(false);
   });
+
+  it("never retires a whitespace-only query", () => {
+    // `#` and eight spaces clears the length threshold but trims to an
+    // empty key, which every later query would extend.
+    const empty = new Set<string>();
+    const cold = retireHashReferenceQuery(empty, "        ");
+    expect(cold).toBe(empty);
+    expect(isHashReferenceQueryCold(cold, "")).toBe(false);
+    expect(isHashReferenceQueryCold(cold, "factory p")).toBe(false);
+  });
 });
 
 describe("hash reference thread formatting", () => {
