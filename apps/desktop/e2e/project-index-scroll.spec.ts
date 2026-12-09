@@ -74,8 +74,11 @@ async function expectIndexMatchesViewport(
     const expected = onScreen.map((section) => section.getAttribute("data-directory-key")!);
     // The accent marks where the operator is: the selected thread's project
     // while its section is on screen, else the project at the top. The
-    // selection is read from the list's own rows, not from the index.
-    const located = onScreen.find((section) => section.querySelector(".thread-row.is-selected"))
+    // selection is read from the list's own rows, not from the index. A
+    // project's header is a `.thread-row` too, and can carry `is-selected`,
+    // so it is excluded by name, as DirectoriesList's reveal does.
+    const located = onScreen.find((section) =>
+      section.querySelector(".thread-row.is-selected:not(.directory-row__summary)"))
       ?.getAttribute("data-directory-key") ?? expected[0];
     const current = nav.querySelector("[aria-current=location]")?.getAttribute("data-project-key");
     const visible = Array.from(nav.querySelectorAll(".is-current, .is-in-view"), (item) =>
