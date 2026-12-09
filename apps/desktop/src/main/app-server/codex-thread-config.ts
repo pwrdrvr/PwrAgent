@@ -62,7 +62,10 @@ export function buildCodexClientArgs(
     ...(policy
       ? buildOutpostCodexPermissionOverrides(policy.codexProtectedRoots, {
         readOnlyRoots: policy.codexReadOnlyRoots,
-        network: policy.agentNetwork === true,
+        networkBySandbox: {
+          "read-only": policy.agentNetworkByMode?.default === true,
+          "workspace-write": policy.agentNetworkByMode?.auto === true,
+        },
       }).flatMap((override) => ["-c", override])
       : ["-c", `sandbox_mode=${JSON.stringify("workspace-write")}`]),
     // PwrAgent already waits for idle before unsubscribing; unload without

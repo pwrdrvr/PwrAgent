@@ -22,7 +22,8 @@ export async function prepareOutpostProfile(profile: string): Promise<void> {
 export async function handleOutpostCommand(services: Services, method: string, params: Record<string, unknown>): Promise<unknown> {
   const { registry, federationRuntime: federation, settings } = services;
   switch (method) {
-    case "status": return { codex: await settings.resolveCodexCommand(), backends: await registry.listBackends(), federation: await federation.health() };
+    case "status": return { codex: await settings.resolveCodexCommand(), backends: await registry.listBackends(),
+      federation: await federation.health(), ...federation.localOutpostHostPolicy() };
     case "list": return registry.listThreads({ backend: "codex", callerReason: "outpost-cli", enrichDirectories: false, ...params });
     case "show": return registry.readThread(params as Parameters<typeof registry.readThread>[0]);
     case "factory-admission": {

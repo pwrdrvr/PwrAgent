@@ -3,6 +3,7 @@ import type {
   AppServerBackendKind,
   AppServerBackendScope,
   AppServerThreadSummary,
+  ThreadExecutionMode,
   ThreadIdentifier,
 } from "./normalized-app-server";
 
@@ -37,6 +38,7 @@ export const FEDERATION_CAPABILITIES = [
   "peer_roles_v1",
   /** A member declares its own containment; a contained declaration is sticky at the receiver. */
   "member_role_declaration_v1",
+  "outpost_host_policy_v1",
   "contained_messaging_upload_v1",
   "remote_pty",
   "service_forward_v1",
@@ -508,6 +510,22 @@ export type FederationTransferStats = {
 
 /** Receiver-owned permission role, independent of the peer's topology role. */
 export type FederationPeerRole = "full" | "contained";
+
+export const OUTPOST_HOST_POLICY_CAPABILITY = "outpost_host_policy_v1" satisfies FederationCapability;
+export const OUTPOST_HOST_POLICY_METHOD = "federation.outpostHostPolicy.read.v1";
+
+/** Operator settings projected by the owner. Paths, command configuration and secrets stay local. */
+export type OutpostHostPolicyFacts = {
+  federationRole: FederationPeerRole;
+  effectiveRole: FederationPeerRole;
+  executionModes: readonly ThreadExecutionMode[];
+  agentNetworkByMode: Readonly<Record<"default" | "auto", boolean>>;
+  approvals: "ask" | "never";
+  codexOpenAiProviderEnabled: boolean;
+};
+
+export type ReadOutpostHostPolicyRequest = { instanceId: FederationInstanceId };
+export type ReadOutpostHostPolicyResponse = { policy: OutpostHostPolicyFacts | null };
 
 /** Preserve missing legacy trust; a malformed new role never widens it. */
 export function normalizeFederationPeerRole(value: unknown): FederationPeerRole {

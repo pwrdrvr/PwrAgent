@@ -34,6 +34,8 @@ import type {
   ResetFederationEnrollmentResponse,
   ReadFederationHealthRequest,
   ReadFederationHealthResponse,
+  ReadOutpostHostPolicyRequest,
+  ReadOutpostHostPolicyResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -71,6 +73,7 @@ import {
   FEDERATION_OPEN_ACTIVITY_CHANNEL,
   FEDERATION_ACTIVITY_TOPMOST_CHANNEL,
   FEDERATION_GET_HEALTH_CHANNEL,
+  FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
   FEDERATION_GENERATE_INVITE_CHANNEL,
@@ -182,6 +185,7 @@ export function registerFederationIpcHandlers(): void {
   });
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_DIAGNOSTICS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);
@@ -403,6 +407,13 @@ export function registerFederationIpcHandlers(): void {
     },
   );
   ipcMain.handle(
+    FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
+    async (_event, request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> => {
+      if (!isFederationInstanceId(request?.instanceId)) throw new Error("Invalid federation instance id");
+      return await getDesktopFederationRuntime().readRemoteOutpostHostPolicy(request.instanceId);
+    },
+  );
+  ipcMain.handle(
     FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
     async (
       _event,
@@ -592,6 +603,7 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_ACTIVITY_TOPMOST_CHANNEL);
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_DIAGNOSTICS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);

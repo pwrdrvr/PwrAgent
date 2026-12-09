@@ -40,6 +40,7 @@ import {
   type FactoryReviewTier1ProviderPreference,
 } from "@pwragent/shared/factory-review-triage";
 import { Select, type SelectOption } from "../../components/Select";
+import { OutpostHostPolicy, OutpostHostPolicyRead } from "../../components/OutpostHostPolicy";
 import { FactoryPrImportControl } from "./FactoryRemotePrs";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -285,6 +286,7 @@ export function FactoryLocalAutopilotPanel(props: {
   configuredHarnesses?: readonly string[];
   federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
   federationPolicyBusy?: boolean;
+  readOutpostHostPolicy?: DesktopApi["readOutpostHostPolicy"];
   deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
   onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<unknown> | void;
   onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
@@ -968,6 +970,13 @@ export function FactoryLocalAutopilotPanel(props: {
                         <span className="factory-ap-federation-row__host">{host.instanceLabel}</span>
                         <span className="factory-ap-federation-row__meta">{statusText}</span>
                       </div>
+                      {host.status !== "revoked" && props.readOutpostHostPolicy ? (
+                        <OutpostHostPolicyRead instanceId={host.instanceId} connected={host.status === "connected"}
+                          supported role={host.effectiveRole} read={props.readOutpostHostPolicy}>
+                          {({ policy }) => policy ? <OutpostHostPolicy label={host.instanceLabel} policy={policy}
+                            connected={host.status === "connected"} supported /> : null}
+                        </OutpostHostPolicyRead>
+                      ) : null}
                       <div
                         className="factory-segmented factory-segmented--wide"
                         role="radiogroup"

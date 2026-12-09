@@ -6,8 +6,7 @@ import { getProcessRuntimeIdentity, resolveActiveProfileDir, resolveActiveProfil
 import { disposeAppState, isAppStateInitialized } from "../storage/desktop-state-lifecycle";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { readNodeRuntimeMetadata, type NodeRuntimeMetadata } from "../runtime-resources";
-import { createHeadlessOwnerHostServices } from "./owner-host-services";
-import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
+import { createHeadlessOwnerHostServices, initializeOutpostPolicyDefaults, readOutpostRuntimePolicy } from "./owner-host-services";
 import { startOwnerServices, disposeOwnerServices, disposeOwnerServicesSync, prepareOwnerShutdown } from "../owner-services";
 
 const log = getMainLogger("pwragent:headless");
@@ -34,6 +33,9 @@ export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), opt
   const decision = resolveProfileBootDecision();
   if (decision.kind !== "open") throw new Error("The Node host requires an existing PwrAgent profile. Select it with PWRAGENT_PROFILE or --profile.");
   const profileDirectory = resolveActiveProfileDir();
+  initializeOutpostPolicyDefaults(profileDirectory);
+  const runtimePolicy = { ...readOutpostRuntimePolicy(profileDirectory), exitedRuntimeInstanceIds: options.exitedRuntimeInstanceIds ?? [],
+    factoryBuilderWorkspaceRoot: options.factoryBuilderWorkspaceRoot };
   initializeMainLogger({ profileName: resolveActiveProfileName(), logDirectory: path.join(profileDirectory, "logs"), appName: "PwrAgent Outpost" });
   configureBundledGit(runtime.isPackaged ? runtime.resourcesPath : undefined);
   const shutdown = shutdownHeadlessHost;
@@ -43,8 +45,6 @@ export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), opt
     process.on("SIGTERM", signal);
   }
   process.once("exit", () => { if (isAppStateInitialized()) { try { disposeOwnerServicesSync(); } finally { disposeAppState(); } } });
-  const runtimePolicy = { ...createOutpostRuntimePolicy(), exitedRuntimeInstanceIds: options.exitedRuntimeInstanceIds ?? [],
-    factoryBuilderWorkspaceRoot: options.factoryBuilderWorkspaceRoot };
   const host = createHeadlessOwnerHostServices({ runtime, profileDirectory, onQuit: () => signal("owner-request"), runtimePolicy });
   try {
     const services = await startOwnerServices(host, { bootMode: "active-profile", startedAt: Date.now() });

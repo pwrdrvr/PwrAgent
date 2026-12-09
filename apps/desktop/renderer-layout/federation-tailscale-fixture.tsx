@@ -34,6 +34,7 @@ export type TailscaleFixtureScenario =
   | "pairing-host-code"
   | "pairing-join"
   | "pairing-join-prefill"
+  | "outpost-policy"
   | "sticky-jump";
 
 export type TailscaleFixtureConfig = {
@@ -418,7 +419,14 @@ window.tailscaleAuditFixture = {
                 permissionRole: "contained",
               },
             ]
-          : [],
+          : config.scenario === "outpost-policy" ? [
+            { id: "pwr_example_outpost", label: "Juniper build runner", role: "client", status: "connected",
+              capabilities: ["remote_window", "outpost_host_policy_v1"], permissionRole: "full" },
+            { id: "pwr_example_legacy", label: "Cedar archive runner", role: "client", status: "connected",
+              capabilities: ["remote_window"], permissionRole: "full", host: { outpost: {
+                kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+              } } },
+          ] : [],
       activeConnections:
         config.scenario === "verified-and-connected"
           ? [
@@ -441,6 +449,10 @@ window.tailscaleAuditFixture = {
 
     const desktopApi = {
       readFederationHealth: async () => ({ health }),
+      readOutpostHostPolicy: async ({ instanceId }: { instanceId: string }) => ({ policy: instanceId === "pwr_example_outpost" ? {
+        federationRole: "full", effectiveRole: "contained", executionModes: ["default", "auto"],
+        agentNetworkByMode: { default: false, auto: true }, approvals: "never", codexOpenAiProviderEnabled: false,
+      } : null }),
       readFederationDiagnostics: async () => ({ health, events: [] }),
       readFederationTailscaleStatus: async () => ({
         status,

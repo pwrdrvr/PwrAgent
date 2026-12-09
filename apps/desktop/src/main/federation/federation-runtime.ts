@@ -43,7 +43,10 @@ import {
   resolveFederatedCallerOrigin,
 } from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
-import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
+import { OUTPOST_HOST_POLICY_CAPABILITY, OUTPOST_HOST_POLICY_METHOD, type FederationPeerRole,
+  type ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
+import { decodeOutpostHostPolicy, OUTPOST_HOST_POLICY_METHOD_CAPABILITIES, projectOutpostHostPolicy,
+  registerOutpostHostPolicyHandler } from "./outpost-host-policy";
 import { applicationHost as app, getOwnerHostServices, type RendererEventSink } from "../owner-host";
 import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
 import { installOwnerEgressPolicy } from "./owner-egress-policy";
@@ -872,6 +875,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "gateway_relay",
   "peer_roles_v1",
   "member_role_declaration_v1",
+  OUTPOST_HOST_POLICY_CAPABILITY,
   "contained_messaging_upload_v1",
   // Federation is a same-operator trust domain and turn_control already
   // permits code execution via agent turns, so the direct shell defaults to
@@ -1776,6 +1780,22 @@ export class DesktopFederationRuntime {
     // owner also appears in the gateway directory (including revocation).
     const peer = this.store().getPeer(instanceId) ?? advertised;
     return peer.status === "connected" ? peer.capabilities : undefined;
+  }
+
+  localOutpostHostPolicy(): ReadOutpostHostPolicyResponse {
+    return { policy: projectOutpostHostPolicy(getOwnerHostServices().runtimePolicy, localMemberRole) };
+  }
+
+  async readRemoteOutpostHostPolicy(instanceId: FederationInstanceId): Promise<ReadOutpostHostPolicyResponse> {
+    if (!this.connectedOwnerGrants(instanceId)?.includes(OUTPOST_HOST_POLICY_CAPABILITY) || localMemberRole() === "contained") {
+      return { policy: null };
+    }
+    const response = await this.rpcFor({ scope: "remote", instanceId }).request<{ policy?: unknown } | null>({
+      method: OUTPOST_HOST_POLICY_METHOD,
+      params: {},
+      timeoutMs: 5_000,
+    });
+    return { policy: decodeOutpostHostPolicy(response?.policy) };
   }
 
   private durableTurnRequestService(): DurableTurnRequestService {
@@ -5139,6 +5159,7 @@ export class DesktopFederationRuntime {
           : undefined),
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
+        ...OUTPOST_HOST_POLICY_METHOD_CAPABILITIES,
         [FEDERATION_MEMBER_ROLE_DECLARE_METHOD]: "member_role_declaration_v1",
         [FEDERATION_PROBE_ROUTE_METHOD]: "peer_roles_v1",
         ...FEDERATION_BACKEND_METHOD_CAPABILITIES,
@@ -5175,6 +5196,7 @@ export class DesktopFederationRuntime {
               : additionalFederationBackendCapabilities(envelope),
     });
     router.registerHandler(FEDERATION_PEER_ROLE_METHOD, (envelope) => ({ role: this.peerRole(envelope.sourceInstanceId) }));
+    registerOutpostHostPolicyHandler(router, () => this.localOutpostHostPolicy());
     router.registerNotificationHandler(FEDERATION_PEER_ROLE_CHANGED_METHOD, (envelope, sourcePeerId) =>
       this.receivePeerRoleChanged(envelope, sourcePeerId));
     router.registerHandler(FEDERATION_MEMBER_ROLE_DECLARE_METHOD, (envelope, sourcePeerId) =>
