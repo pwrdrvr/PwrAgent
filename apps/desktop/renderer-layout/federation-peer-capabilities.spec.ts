@@ -247,7 +247,7 @@ for (const theme of ["light", "dark"] as const) {
       if (!listRect) throw new Error("Listbox is not rendered");
       expect(listRect.x).toBeGreaterThanOrEqual(0);
       expect(listRect.x + listRect.width, `${width}px ${theme}: list leaves the window`).toBeLessThanOrEqual(width);
-      if (AXE_WIDTHS.has(width)) {
+      if (width === AXE_WIDTH) {
         expect((await runAxeAudit(page, ".federation-peers")).violations, `${width}px ${theme}`).toEqual([]);
       }
       await page.keyboard.press("Escape");

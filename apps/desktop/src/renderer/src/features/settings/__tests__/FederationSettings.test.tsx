@@ -2774,6 +2774,75 @@ describe("FederationSettings per-peer pending state", () => {
     if (confirmNext) expect(before).toBeDisabled();
     else expect(before).toBeEnabled();
   });
+
+  // Alder's request fails and Birch's succeeds. Each step can only follow
+  // the earlier step for the same peer, so these six orders are every
+  // interleaving of the two.
+  type Step = "startA" | "failA" | "startB" | "settleB";
+  const INTERLEAVINGS: readonly (readonly Step[])[] = [
+    ["startA", "failA", "startB", "settleB"],
+    ["startA", "startB", "failA", "settleB"],
+    ["startA", "startB", "settleB", "failA"],
+    ["startB", "startA", "failA", "settleB"],
+    ["startB", "startA", "settleB", "failA"],
+    ["startB", "settleB", "startA", "failA"],
+  ];
+  const KINDS = ["role", "icon", "revoke"] as const;
+
+  it.each(KINDS.flatMap((kind) => INTERLEAVINGS.map((steps) => [kind, steps] as const)))(
+    "keeps a failed %s change's error on that peer alone (%j)", async (kind, steps) => {
+      type Request = { resolve: () => void; reject: (cause: Error) => void };
+      const requests = new Map<string, Request>();
+      const begin = (peerId: string) => new Promise<void>((resolve, reject) => {
+        requests.set(peerId, { resolve, reject });
+      });
+      renderSettings({
+        setFederationPeerRole: vi.fn(async ({ peerId }: { peerId: string }) => {
+          await begin(peerId);
+          return { peer: health.peers.find((peer) => peer.id === peerId)! };
+        }),
+        setCelestialIcon: vi.fn(async ({ instanceId }: { instanceId: string }) => {
+          await begin(instanceId);
+          return { assignments: [] };
+        }),
+        revokeFederationPeer: vi.fn(async ({ peerId }: { peerId: string }) => {
+          await begin(peerId);
+          return { revoked: true };
+        }),
+      } as unknown as DesktopApi);
+      await screen.findByText(PEERS[1].label, { selector: "dt" });
+      const [alder, birch] = PEERS;
+      const failure = `${alder.label} refused the ${kind} change`;
+
+      const start = async (peer: (typeof PEERS)[number]) => {
+        const card = within(peerCard(peer.label));
+        if (kind === "revoke") {
+          fireEvent.click(card.getByRole("button", { name: "Revoke" }));
+          fireEvent.click(await card.findByRole("button", { name: "Confirm revoke" }));
+        } else {
+          actions[kind].start(peer.label);
+        }
+        await waitFor(() => expect(requests.has(peer.id)).toBe(true));
+      };
+      let alderFailed = false;
+      for (const step of steps) {
+        if (step === "startA") await start(alder);
+        if (step === "startB") await start(birch);
+        if (step === "failA") {
+          await act(async () => requests.get(alder.id)!.reject(new Error(failure)));
+          alderFailed = true;
+        }
+        if (step === "settleB") await act(async () => requests.get(birch.id)!.resolve());
+        // The failure shows once, in Alder's card, from the moment it fails.
+        await waitFor(() => {
+          expect({ step, shown: screen.queryAllByText(failure).length })
+            .toEqual({ step, shown: alderFailed ? 1 : 0 });
+          expect({ step, inAlder: within(peerCard(alder.label)).queryByText(failure) !== null })
+            .toEqual({ step, inAlder: alderFailed });
+        });
+        expect(within(peerCard(birch.label)).queryByRole("alert")).toBeNull();
+      }
+    });
 });
 
 describe("FederationSettings peer capability disclosure across refreshes", () => {
