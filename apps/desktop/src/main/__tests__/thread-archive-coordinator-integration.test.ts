@@ -3,7 +3,7 @@ import {
   mockArchiveWorktreePresence,
   flushAsync,
   createDeferred,
-  git,
+  git as runFixtureGit,
   pathExists,
   waitForCondition,
   createOverlayStoreMock,
@@ -22,6 +22,7 @@ import type { ClaudeBackend } from "../claude/claude-backend";
 import { DEFAULT_THREAD_ARCHIVE_POLICY } from "@pwragent/shared/thread-archive-policy";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
 import { resolveActiveProfilePath } from "../profile";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -71,6 +72,19 @@ import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { GitWorkspaceHandoffService } from "../app-server/git-workspace-handoff-service";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import { AcpSessionStore } from "../storage/acp-session-store";
+
+// macOS CI selects Xcode through DEVELOPER_DIR. Use that Git directly for
+// these fixtures so a cold /usr/bin/git tool lookup stays out of the tests.
+const xcodeGit = process.platform === "darwin" && process.env.DEVELOPER_DIR
+  ? path.join(process.env.DEVELOPER_DIR, "usr", "bin", "git")
+  : undefined;
+const archiveFixtureGit = xcodeGit && path.isAbsolute(xcodeGit) && existsSync(xcodeGit)
+  ? xcodeGit
+  : undefined;
+
+function git(cwd: string, args: string[]): Promise<string> {
+  return runFixtureGit(cwd, args, archiveFixtureGit);
+}
 
 describe("DesktopBackendRegistry", () => {
   it("lists active and archived PwrAgent Claude threads for checkout maintenance", async () => {
