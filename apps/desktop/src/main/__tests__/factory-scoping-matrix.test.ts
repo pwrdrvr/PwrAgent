@@ -11,6 +11,7 @@ import {
 import {
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
+  FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
@@ -587,6 +588,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
   const autopilotCommand = vi.fn(async () => ({ ok: "autopilot" }));
   const deliveryLoopCommand = vi.fn(async () => ({ ok: "deliveryLoop" }));
   const readLinearScopeOptions = vi.fn(async () => ({ projects: [{ id: "aster-web", name: "Aster Web" }] }));
+  const readAtlassianScopeOptions = vi.fn(async () => ({ projects: [{ key: "ACME", name: "Acme" }] }));
 
   const CHANNEL_SPECS: Array<{
     channel: string;
@@ -606,6 +608,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_AUTOPILOT_CHANNEL, policy: "local_main_or_factory", payload: { action: "snapshot" }, spy: () => autopilotCommand },
     { channel: FACTORY_DELIVERY_LOOP_CHANNEL, policy: "local_main_or_factory", payload: { action: "snapshot" }, spy: () => deliveryLoopCommand },
     { channel: FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, policy: "local_main_or_factory", payload: "AST", spy: () => readLinearScopeOptions },
+    { channel: FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL, policy: "local_main_or_factory", payload: "acme.atlassian.net", spy: () => readAtlassianScopeOptions },
     { channel: FACTORY_LANDING_CHANNEL, policy: "local_main_or_factory", payload: { action: "enqueue" }, spy: () => landingCommand },
     { channel: FACTORY_MERGE_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.mergeFactoryPullRequest },
     { channel: FACTORY_READY_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.markFactoryPullRequestReady },
@@ -641,6 +644,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
       autopilotCommand,
       deliveryLoopCommand,
       readLinearScopeOptions,
+      readAtlassianScopeOptions,
     );
   });
 
@@ -737,6 +741,7 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
     });
     expect(ipcMocks.handlers.get(FACTORY_LIST_SNOOZES_CHANNEL)!(senders.localMain)).toEqual([]);
     expect(ipcMocks.handlers.get(FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL)!(senders.localMain)).toEqual({});
+    expect(ipcMocks.handlers.get(FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL)!(senders.localMain)).toEqual({});
 
     // Missing optional mutation/service handlers throw active-owner errors.
     for (const channel of [

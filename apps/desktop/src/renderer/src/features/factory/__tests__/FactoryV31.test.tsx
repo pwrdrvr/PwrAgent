@@ -823,7 +823,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
         projectKey: pwrAgntProject.key,
         linearConnected: false,
         githubConnected: true,
-        availableTrackers: { local: true, github: true, linear: false },
+        availableTrackers: { local: true, github: true, linear: false, atlassian: false },
         liveExecutionAvailable: true,
         config: {
           ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
@@ -854,7 +854,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: false,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: false },
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
       liveExecutionAvailable: true,
       config: {
         ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
@@ -1027,7 +1027,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: false,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: false },
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
       configSources: { trackers: "repo", redMain: "repo" },
       liveExecutionAvailable: false,
       config: {
@@ -1093,7 +1093,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: true,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: true },
+      availableTrackers: { local: true, github: true, linear: true, atlassian: false },
       configSources: { trackers: "repo", redMain: "repo" },
       liveExecutionAvailable: true,
       config: {
@@ -1131,7 +1131,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: false,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: false },
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
       configSources: {
         trackers: "profile",
         redMain: "repo",
@@ -1279,7 +1279,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: true,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: true },
+      availableTrackers: { local: true, github: true, linear: true, atlassian: false },
       configSources: { trackers: "default", redMain: "default" },
       liveExecutionAvailable: true,
       config: {
@@ -1329,7 +1329,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
         deliveryLoopProject={pwrAgntProject} onDeliveryLoopCommand={onCommand} onOpenThread={() => undefined}
         deliveryLoopSnapshot={{
           projectKey, linearConnected: false, liveExecutionAvailable: true, issues: [],
-          availableTrackers: { local: true, github: false, linear: false },
+          availableTrackers: { local: true, github: false, linear: false, atlassian: false },
           config: { ...defaultFactoryDeliveryLoopConfig(projectKey), enabledTrackers: ["local", "linear"] },
         }} />,
     );

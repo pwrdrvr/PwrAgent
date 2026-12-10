@@ -560,7 +560,7 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
             projectKey: "directory:/repo",
             linearConnected,
             githubConnected,
-            availableTrackers: { local: true, github: githubConnected, linear: linearConnected },
+            availableTrackers: { local: true, github: githubConnected, linear: linearConnected, atlassian: false },
             liveExecutionAvailable: true,
             config,
             issues,

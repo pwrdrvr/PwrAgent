@@ -21,6 +21,7 @@ import {
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
 import { createGithubFactoryTracker } from "./factory/factory-tracker-github";
 import { createLocalFactoryTracker } from "./factory/factory-tracker-local";
+import { createFactoryAtlassianClient } from "./factory/factory-tracker-atlassian";
 import {
   createFactoryDeliveryLoopStorage,
   createFactoryWorkItemDagStorage,
@@ -2184,6 +2185,12 @@ wireOwnerRendererEvents();
       listConnections: async () => await mcpGateway.listConnections({ cachedLocalStatus: true }),
       openSession: async (params) => await mcpGateway.openPwrAgentToolSession(params),
     });
+    // Jira and Confluence reach Factory only through an operator-configured
+    // Atlassian Rovo MCP connection on PwrAgent's MCP gateway.
+    const atlassianClient = createFactoryAtlassianClient({
+      listConnections: async () => await mcpGateway.listConnections({ cachedLocalStatus: true }),
+      openSession: async (params) => await mcpGateway.openPwrAgentToolSession(params),
+    });
     const resolveGithubRepository = async (projectKey: string) => {
       const projectDir = projectDirFromKey(projectKey);
       if (!projectDir) return undefined;
@@ -2622,13 +2629,15 @@ wireOwnerRendererEvents();
         github: githubTracker,
         linear: linearTracker,
       },
+      atlassianClient,
       githubClient,
       dagStore: factoryWorkItemDag,
-      triageIssue: async ({ issue, existingIssues, specNeededThreshold }) =>
+      triageIssue: async ({ issue, existingIssues, specNeededThreshold, context }) =>
         await deliveryLoopTriager.triageIssue({
           issue,
           existingIssues,
           specNeededThreshold,
+          ...(context ? { context } : {}),
         }),
       dispatchThread: deliveryLoopPlacement.dispatchThread,
       interruptThread: deliveryLoopPlacement.interruptThread,
@@ -2673,6 +2682,7 @@ wireOwnerRendererEvents();
         : undefined,
       checkTrackerAvailability: deliveryLoopWiring.checkTrackerAvailability,
       readLinearScopeOptions: (team, signal) => linearClient.readScopeOptions?.(team, signal) ?? Promise.resolve({}),
+      readAtlassianScopeOptions: (site, signal) => atlassianClient.readScopeOptions({ ...(site ? { site } : {}), signal }),
       syncProjectIssues: deliveryLoopWiring.syncProjectIssues,
       readRepoThreads: (projectKey) => service.readFactoryDeliveryRepoThreads(
         projectKey,

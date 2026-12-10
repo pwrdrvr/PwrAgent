@@ -182,7 +182,7 @@ export interface FactoryLandingGate {
 // ---------------------------------------------------------------------------
 
 export type FactoryDryRunDecision = "dispatch" | "hold" | "blocked";
-export type FactoryDryRunSourceKind = "github" | "github-ci" | "linear" | "todo";
+export type FactoryDryRunSourceKind = "github" | "github-ci" | "linear" | "jira" | "todo";
 
 export interface FactoryDryRunPlanRow {
   key: string;
@@ -992,6 +992,7 @@ function mapIssueSource(issue: FactoryDeliveryLoopIssueInput): FactoryDryRunSour
     return "todo";
   }
   if (issue.source === "github") return "github";
+  if (issue.source === "atlassian") return "jira";
   return "linear";
 }
 
@@ -1000,6 +1001,7 @@ function formatIssueRef(issue: FactoryDeliveryLoopIssueInput): string {
   if (kind === "github-ci") return `GitHub CI · ${issue.redMain?.workflowName || issue.key}`;
   if (kind === "todo") return "To-do";
   if (kind === "github") return `Issue ${issue.key}`;
+  if (kind === "jira") return `Jira ${issue.key}`;
   return `Linear ${issue.key}`;
 }
 
@@ -1008,9 +1010,13 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
   const now = input.now;
   const humanGate = input.humanGateLabel || "Human Review";
 
+  // Jira appears only on a machine with an Atlassian Rovo MCP connection.
+  const atlassianConfigured = snapshot?.availableTrackers?.atlassian ?? snapshot?.atlassianConnected ?? false;
   const enabledTrackers: FactoryTrackerKind[] = snapshot?.config.enabledTrackers?.length
     ? snapshot.config.enabledTrackers
-    : (["local", "github", ...(snapshot?.linearConnected ? ["linear" as const] : [])]);
+    : (["local", "github",
+      ...(snapshot?.linearConnected ? ["linear" as const] : []),
+      ...(atlassianConfigured ? ["atlassian" as const] : [])]);
   const redMainEnabled = snapshot?.config.redMainEnabled ?? true;
 
   // Build coverage — EVERY in-scope intake source appears exactly once (§4.3).
@@ -1019,6 +1025,7 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
     github: 0,
     "github-ci": 0,
     linear: 0,
+    atlassian: 0,
   };
   for (const issue of snapshot?.issues ?? []) {
     if (issue.state === "done") continue;
@@ -1026,6 +1033,7 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
     if (kind === "todo") issueCounts.local += 1;
     else if (kind === "github-ci") issueCounts["github-ci"] += 1;
     else if (kind === "linear") issueCounts.linear += 1;
+    else if (kind === "jira") issueCounts.atlassian += 1;
     else issueCounts.github += 1;
   }
 
@@ -1078,6 +1086,13 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
   checkCoverageSource("local", "To-dos", snapshot?.availableTrackers?.local ?? true, enabledTrackers.includes("local"), issueCounts.local);
   checkCoverageSource("github", "GitHub Issues", snapshot?.githubConnected ?? snapshot?.availableTrackers?.github ?? true, enabledTrackers.includes("github"), issueCounts.github);
   checkCoverageSource("linear", "Linear", Boolean(snapshot?.linearConnected), enabledTrackers.includes("linear"), issueCounts.linear);
+  if (atlassianConfigured) {
+    if (snapshot?.atlassianReadFailed) {
+      coverage.push({ sourceId: "atlassian", label: "Jira", state: "failed", reason: "read failed" });
+    } else {
+      checkCoverageSource("atlassian", "Jira", true, enabledTrackers.includes("atlassian"), issueCounts.atlassian);
+    }
+  }
   checkCoverageSource("github-ci", "Red main CI", snapshot?.githubConnected ?? true, enabledTrackers.includes("github") && redMainEnabled, issueCounts["github-ci"]);
 
   if (!snapshot) {

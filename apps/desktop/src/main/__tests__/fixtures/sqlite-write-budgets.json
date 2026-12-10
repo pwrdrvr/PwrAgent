@@ -1,4 +1,6 @@
 {
+  "factory-atlassian-scope-edit": {"commits": 1, "note": "One commit for a Jira scope edit; zero when the same scope is set again.", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
+  "factory-atlassian-scope-metadata": {"commits": 0, "note": "Cold Atlassian site, Jira project and Confluence space reads and repeated cache hits make zero SQLite commits.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "federation-child-mount-complete-placeholder": {"commits": 1, "note": "Hydrate the existing link-only pin and add it to the parent's order in one commit.", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
   "federation-launch-remote-first": {"commits": 2, "note": "First remote launch writes its route and source transcript, about 2.89 MB/day at 100 starts/day.", "observedWalBytes": 28872, "rowsChanged": 2, "statements": 2},
   "federation-launch-remote-cold-redelivery": {"commits": 0, "note": "Cold replay writes zero source commits, including the exact remote link target.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

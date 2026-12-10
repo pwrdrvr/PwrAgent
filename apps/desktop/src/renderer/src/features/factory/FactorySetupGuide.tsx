@@ -1,4 +1,6 @@
 import { WorktreePoolSizeStepper } from "./FactoryWarmWorktreePool";
+import { FactoryAtlassianSetupScope, type AtlassianScopeSelection } from "./FactoryAtlassianScope";
+import type { FactoryAtlassianPrdScope } from "@pwragent/shared/factory-delivery-loop";
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
@@ -19,6 +21,7 @@ import {
   CloseIcon,
   GitHubIcon,
   LightningIcon,
+  PlanIcon,
   RefreshIcon,
   TodoIcon,
 } from "../../icons";
@@ -375,7 +378,7 @@ export function FactorySetupReceipt(props: {
 
 export interface FactorySetupIntakeOption {
   id: string;
-  kind: "todo" | "github" | "github-ci" | "linear";
+  kind: "todo" | "github" | "github-ci" | "linear" | "atlassian";
   label: string;
   detail: string;
   connected: boolean;
@@ -400,6 +403,10 @@ export interface FactorySetupStepPaneProps {
   worktreePoolSize?: number;
   linearScope?: LinearScopeSelection;
   linearScopeFromRepo?: boolean;
+  /** Present only on a machine with an Atlassian Rovo MCP connection. */
+  atlassianScope?: AtlassianScopeSelection;
+  atlassianScopeFromRepo?: boolean;
+  atlassianPrdScope?: FactoryAtlassianPrdScope;
   plan: FactoryDryRunPlanModel;
   gates: readonly FactoryLandingGate[];
   planBusy?: boolean;
@@ -417,6 +424,7 @@ export interface FactorySetupStepPaneProps {
     enabledSourceIds: string[];
     worktreePoolSize?: number;
     linearScope?: LinearScopeSelection;
+    atlassianScope?: AtlassianScopeSelection;
   }) => void;
   onConnectIntake?: (sourceId: string) => void;
   onRerunPlan?: () => void;
@@ -466,6 +474,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const [poolSizeDraft, setPoolSizeDraft] = useState<number>();
   const poolSize = poolSizeDraft ?? props.worktreePoolSize;
   const [editedLinearScope, setEditedLinearScope] = useState<LinearScopeSelection>();
+  const [editedAtlassianScope, setEditedAtlassianScope] = useState<AtlassianScopeSelection>();
   const linearScope = editedLinearScope ?? props.linearScope;
   const setupLinearOptions = useLinearScopeOptions(
     stepId === "workflow" && Boolean(linearScope && intakeSources.some((source) => source.kind === "linear")),
@@ -644,6 +653,8 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
                       <TodoIcon size={14} />
                     ) : src.kind === "linear" ? (
                       <LightningIcon size={14} />
+                    ) : src.kind === "atlassian" ? (
+                      <PlanIcon size={14} />
                     ) : (
                       <GitHubIcon size={14} />
                     )}
@@ -682,6 +693,11 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
                       ) : null}
                     </div>
                   ) : null}
+                  {src.kind === "atlassian" && checked && props.atlassianScope ? (
+                    <FactoryAtlassianSetupScope selection={editedAtlassianScope ?? props.atlassianScope}
+                      prdScope={props.atlassianPrdScope} fromRepo={!editedAtlassianScope && props.atlassianScopeFromRepo}
+                      disabled={saving} onChange={setEditedAtlassianScope} />
+                  ) : null}
                 </li>
               );
             })}
@@ -699,6 +715,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
                 .map((s) => s.id);
               onSaveWorkflowAndIntake({
                 prTiming: timing, enabledSourceIds: enabledIds, linearScope: editedLinearScope,
+                atlassianScope: editedAtlassianScope,
                 ...(poolSizeDraft !== undefined ? { worktreePoolSize: poolSizeDraft } : {}),
               });
             }}
@@ -917,6 +934,8 @@ export function FactoryWatchingSummary(props: {
                 <TodoIcon size={14} />
               ) : src.kind === "linear" ? (
                 <LightningIcon size={14} />
+              ) : src.kind === "atlassian" ? (
+                <PlanIcon size={14} />
               ) : (
                 <GitHubIcon size={14} />
               )}

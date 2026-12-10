@@ -10705,6 +10705,40 @@
   outline-offset: 2px;
 }
 
+/* Jira intake scope (FactoryAtlassianScope): a site, then that site's project. */
+.factory-atlassian-scope__site {
+  min-width: 150px;
+  max-width: 240px;
+}
+
+.factory-atlassian-scope__project {
+  min-width: 92px;
+  max-width: 200px;
+}
+
+.factory-atlassian-scope__input[aria-label="Atlassian site"] {
+  width: 180px;
+}
+
+.factory-atlassian-prd {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border-soft);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.factory-atlassian-counts {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 .factory-loop-card__scope-note {
   display: flex;
   flex-wrap: wrap;

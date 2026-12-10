@@ -33,6 +33,7 @@ import {
   FactorySetupPill,
   FactorySetupStepPane,
 } from "../src/renderer/src/features/factory/FactorySetupGuide";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import {
   FactoryProblemDetail,
   FactoryProblemRow,
@@ -54,6 +55,14 @@ const NOW = 1_790_000_000_000;
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const scene = params.get("scene") ?? "setup-track";
+const atlassianFixture = params.get("atlassian") === "1";
+if (atlassianFixture) {
+  (window as Window & { pwragent?: Partial<DesktopApi> }).pwragent = {
+    readFactoryAtlassianScopeOptions: async (site?: string) => site
+      ? { projects: [{ key: "ATL", name: "Atlas" }, { key: "OPS", name: "Operations" }] }
+      : { sites: [{ id: "c-acme", site: "acme.atlassian.net", name: "Acme" }] },
+  };
+}
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 
@@ -196,7 +205,7 @@ function makeDryRunSnapshot(): FactoryDeliveryLoopSnapshot {
     projectKey: sampleProject.key,
     linearConnected: true,
     githubConnected: true,
-    availableTrackers: { local: true, github: true, linear: true },
+    availableTrackers: { local: true, github: true, linear: true, atlassian: atlassianFixture },
     liveExecutionAvailable: true,
     config,
     issues,
@@ -262,6 +271,10 @@ const intakeOptions = [
   { id: "github", kind: "github" as const, label: "GitHub Issues", detail: "acme/atlas", connected: true, enabled: true },
   { id: "github-ci", kind: "github-ci" as const, label: "Red main CI", detail: "Failed runs on main", connected: true, enabled: true },
   { id: "linear", kind: "linear" as const, label: "Linear", detail: "Team ATL", connected: true, enabled: true },
+  // Offered only on a machine with an Atlassian Rovo MCP connection.
+  ...(atlassianFixture
+    ? [{ id: "atlassian", kind: "atlassian" as const, label: "Jira", detail: "ATL", connected: true, enabled: true }]
+    : []),
 ];
 
 const gates = deriveFactoryLandingGates({
@@ -398,6 +411,7 @@ function GuidedSetupSceneApp() {
   const isRemote = scene === "setup-remote";
   const localDelivery = scene === "setup-local-delivery";
   const authority = scene === "setup-open-pr";
+  const workflowStep = scene === "setup-workflow";
   const landingDrawer = useRef<HTMLElement>(null);
   const landingTitle = useRef<HTMLHeadingElement>(null);
   const snap = makeDryRunSnapshot();
@@ -442,6 +456,7 @@ function GuidedSetupSceneApp() {
       { id: "github", label: "GitHub Issues", state: "ready", count: 6 },
       { id: "local", label: "To-dos", state: "ready", count: 3 },
       { id: "linear", label: "Linear", state: "missing", reason: "not connected" },
+      ...(atlassianFixture ? [{ id: "atlassian", label: "Jira", state: "ready" as const, count: 0 }] : []),
     ],
     openPrs: 0,
     prePrThreads: 0,
@@ -709,7 +724,7 @@ function GuidedSetupSceneApp() {
                     </div>
                   ) : (
                     <FactorySetupStepPane
-                      stepId={authority ? "authority" : localDelivery ? "workflow" : "track"}
+                      stepId={authority ? "authority" : localDelivery || workflowStep ? "workflow" : "track"}
                       projectName={localDelivery ? "Dormer" : isRemote ? "atlas-core" : "atlas"}
                       repoSlug={localDelivery ? "Dormer" : isRemote ? "acme/atlas-core" : "acme/atlas"}
                       ownerLabel={isRemote ? REMOTE_HOST.label : LOCAL_HOST.label}
@@ -717,6 +732,13 @@ function GuidedSetupSceneApp() {
                       plan={plan}
                       prTiming="early"
                       intakeSources={intakeOptions}
+                      {...(atlassianFixture
+                        ? {
+                          atlassianScope: { atlassianSite: "acme.atlassian.net", atlassianProjectKey: "ATL" },
+                          atlassianScopeFromRepo: true,
+                          atlassianPrdScope: { confluenceSpace: "PRD", prdPages: ["327681", "327702"] },
+                        }
+                        : {})}
                       gates={gates}
                       autopilotMode={authority ? "semi_auto" : "off"}
                       localOnly={localDelivery}

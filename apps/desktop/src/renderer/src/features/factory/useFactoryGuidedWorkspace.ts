@@ -36,6 +36,7 @@ import {
   type FactoryProjectSetupLocalState,
 } from "./factory-guided-setup-storage";
 import type { FactorySetupIntakeOption } from "./FactorySetupGuide";
+import { isAtlassianConfigured } from "./FactoryAtlassianScope";
 
 export interface UseFactoryGuidedWorkspaceInput {
   primaryProject?: FactoryProjectOption;
@@ -184,7 +185,23 @@ export function useFactoryGuidedWorkspace(
         enabled: linearConnected && enabledTrackers.includes("linear"),
       },
     ];
-    return options.filter((source) => !localOnly || source.kind === "todo" || source.kind === "linear");
+    // Jira is offered only on a machine with an Atlassian Rovo MCP connection.
+    if (isAtlassianConfigured(deliveryLoopSnapshot)) {
+      const { atlassianSite, atlassianProjectKey } = deliveryLoopSnapshot!.config;
+      options.push({
+        id: "atlassian",
+        kind: "atlassian",
+        label: "Jira",
+        detail: atlassianSite && atlassianProjectKey
+          ? `${atlassianProjectKey} on ${atlassianSite}`
+          : "Choose a site and project",
+        connected: true,
+        enabled: enabledTrackers.includes("atlassian"),
+      });
+    }
+    return options.filter((source) => (
+      !localOnly || source.kind === "todo" || source.kind === "linear" || source.kind === "atlassian"
+    ));
   }, [deliveryLoopSnapshot, localOnly, primaryProject?.origin]);
 
   const setupPlan = useMemo<FactoryDryRunPlan | undefined>(() => {

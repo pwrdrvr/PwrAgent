@@ -36,6 +36,7 @@ function ordinal(n: number): string {
 
 function SourceGlyph({ source }: { source: FactoryDryRunPlanRow["source"] }) {
   if (source === "linear") return <LightningIcon size={12} />;
+  if (source === "jira") return <PlanIcon size={12} />;
   if (source === "todo") return <TodoIcon size={12} />;
   if (source === "github-ci") return <BanIcon size={12} />;
   return <GitHubIcon size={12} />;

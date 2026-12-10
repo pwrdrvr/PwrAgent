@@ -6,6 +6,7 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { landingRisk } from "@pwragent/shared/factory-landing-risk";
 import { readyDecisionProviders } from "@pwragent/shared/decision-models";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { isAtlassianMcpConnection } from "@pwragent/shared/atlassian-mcp";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
@@ -23,6 +24,7 @@ import { readFactoryRepoSkills } from "./factory-local-threads";
 import type { FactoryDeliveryLoopRuntime } from "./factory-delivery-loop-runtime";
 import type { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { findLinearIssueListingTool, isEnabledLinearConnection } from "./factory-delivery-loop-linear";
+import { findJiraSearchTool } from "./factory-tracker-atlassian";
 import type { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { createThreadReviewStorage } from "../storage/desktop-runtime-storage";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
@@ -663,6 +665,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
         return (await deliveryLoop.command(args)).config;
       },
+      setAtlassianScope: async (args) => {
+        const deliveryLoop = getDeliveryLoop();
+        if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
+        return (await deliveryLoop.command(args)).config;
+      },
       adoptCurrentThread: async (input) => {
         const deliveryLoop = getDeliveryLoop();
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
@@ -685,6 +692,10 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         });
       },
       linearDiscovery: () => mcpGateway.peekConnectionDiscovery(isEnabledLinearConnection, (names) => Boolean(findLinearIssueListingTool(names))),
+      atlassianDiscovery: () => mcpGateway.peekConnectionDiscovery(
+        isAtlassianMcpConnection,
+        (names) => Boolean(findJiraSearchTool(names)),
+      ),
       githubStatus: async (projectKey) => {
         const enabled = settings.isForgeEnabled("github");
         const projects = await service.listFactoryProjects().catch(() => []);

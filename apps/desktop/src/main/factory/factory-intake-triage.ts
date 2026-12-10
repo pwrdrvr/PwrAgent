@@ -91,6 +91,8 @@ export interface DeliveryLoopIntakeTriager {
     existingIssues: ReadonlyArray<Pick<FactoryDeliveryLoopIssueInput, "id" | "key" | "title" | "description">>;
     specNeededThreshold?: number;
     sensitiveForcesHuman?: boolean;
+    /** Sanitized reference material, such as Confluence PRD excerpts, for the request only. */
+    context?: string;
   }): Promise<DeliveryLoopIntakeTriageResult>;
 }
 
@@ -107,6 +109,8 @@ export async function triageDeliveryLoopIssue(input: {
   duplicateIndex?: DuplicateCandidateIndex;
   specNeededThreshold?: number;
   sensitiveForcesHuman?: boolean;
+  /** Reference material for the request; it never changes duplicates or the content fingerprint. */
+  context?: string;
   now?: number;
 }): Promise<DeliveryLoopIntakeTriageResult> {
   const evaluatedAt = input.now ?? Date.now();
@@ -134,7 +138,10 @@ export async function triageDeliveryLoopIssue(input: {
   const request = buildJevTriageRequest({
     reference: input.issue.key,
     title: input.issue.title,
-    body: input.issue.description ?? "",
+    // The request keeps 8 KiB of body; with PRD context, the description keeps half.
+    body: input.context?.trim()
+      ? `${(input.issue.description ?? "").slice(0, 4_000)}\n\n${input.context.trim()}`.trim()
+      : input.issue.description ?? "",
     candidates,
   });
 
@@ -189,6 +196,7 @@ export function createDeliveryLoopIntakeTriager(options: {
         duplicateIndex,
         specNeededThreshold: input.specNeededThreshold,
         sensitiveForcesHuman: input.sensitiveForcesHuman,
+        ...(input.context ? { context: input.context } : {}),
         now: now(),
       });
     },

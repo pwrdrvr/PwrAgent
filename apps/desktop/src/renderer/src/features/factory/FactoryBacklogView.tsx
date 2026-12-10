@@ -32,6 +32,17 @@ import {
 } from "@pwragent/shared/factory-guided-setup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { FactoryAuthoritySummary } from "./FactoryAuthoritySummary";
+import {
+  atlassianScopeChanges,
+  atlassianScopeFromSnapshot,
+  FactoryAtlassianPrdBadge,
+  FactoryAtlassianScopeFields,
+  FactoryAtlassianStatusCounts,
+  isAtlassianConfigured,
+  trackersToSave,
+  useAtlassianScopeOptions,
+  type AtlassianScopeSelection,
+} from "./FactoryAtlassianScope";
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, FactoryLinearStatusCounts, isWholeTeamScope, resolveLinearProjectOption, uniqueLinearProjectMatch, useLinearScopeDraft, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { FactoryDryRunPlan, FactoryGoLiveConfirm, FactoryPlanChip } from "./FactoryDryRunPlan";
 import { FactoryAdoptThreadDialog, FactoryExternalThreads, type FactoryAdoptTarget } from "./FactoryExternalThreads";
@@ -41,6 +52,7 @@ import {
   HandoffIcon,
   LightningIcon,
   MoreHorizontalIcon,
+  PlanIcon,
   TodoIcon,
 } from "../../icons";
 import { Select } from "../../components/Select";
@@ -88,11 +100,11 @@ import { formatFactoryError, threadTodoUrl } from "./prepare-for-merge";
 const EMPTY_BACKLOG_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
 const EMPTY_PLACEMENT_HOSTS: readonly PlacementHostUiOption[] = [];
 
-type BacklogSourceFilter = "all" | "todo" | "linear" | "github";
+type BacklogSourceFilter = "all" | "todo" | "linear" | "jira" | "github";
 
 export interface UnifiedBacklogRow {
   id: string;
-  origin: "todo" | "linear" | "github";
+  origin: "todo" | "linear" | "jira" | "github";
   originLabel: string;
   projectKey?: string;
   projectLabel?: string;
@@ -219,7 +231,7 @@ function BacklogRowMenu(props: {
                 onOpenExternal();
               }}
             >
-              Open in {row.origin === "linear" ? "Linear" : "GitHub"}
+              Open in {row.origin === "linear" ? "Linear" : row.origin === "jira" ? "Jira" : "GitHub"}
             </button>
           ) : null}
           {onDismiss ? (
@@ -306,6 +318,7 @@ function resolveTrackerAvailability(
     local: available?.local ?? true,
     github: available?.github ?? snapshot.githubConnected ?? false,
     linear: available?.linear ?? snapshot.linearConnected,
+    atlassian: available?.atlassian ?? snapshot.atlassianConnected ?? false,
   };
 }
 
@@ -324,19 +337,28 @@ function formatSourceProvenance(
 ): { label: string; title: string } | undefined {
   const sources = snapshot.configSources;
   if (!sources) return undefined;
-  if (sources.trackers === "default" && sources.redMain === "default" && !sources.linearScope) return undefined;
+  const atlassianScope = isAtlassianConfigured(snapshot) ? sources.atlassianScope : undefined;
+  if (sources.trackers === "default" && sources.redMain === "default" && !sources.linearScope && !atlassianScope) return undefined;
   const label = sources.trackers === "profile" || sources.redMain === "profile" || sources.linearScope === "profile"
+    || atlassianScope === "profile"
     ? "Saved to this profile"
     : "From .pwragent/FACTORY.md";
   return {
     label,
-    title: `Sources: ${describeConfigSource(sources.trackers)} · Red main: ${describeConfigSource(sources.redMain)}${sources.linearScope ? ` · Linear scope: ${describeConfigSource(sources.linearScope)}` : ""}. Choices saved to this profile override the repository file.`,
+    title: `Sources: ${describeConfigSource(sources.trackers)} · Red main: ${describeConfigSource(sources.redMain)}${sources.linearScope ? ` · Linear scope: ${describeConfigSource(sources.linearScope)}` : ""}${atlassianScope ? ` · Jira scope: ${describeConfigSource(atlassianScope)}` : ""}. Choices saved to this profile override the repository file.`,
   };
 }
 
 const TRACKER_FILTER_LABELS: Record<"linear" | "github", string> = {
   linear: "Linear",
   github: "GitHub Issues",
+};
+
+const TRACKER_CHIP_LABELS: Record<FactoryTrackerKind, string> = {
+  local: "To-dos",
+  github: "GitHub Issues",
+  linear: "Linear",
+  atlassian: "Jira",
 };
 
 function formatIssueBacklogDetails(
@@ -425,7 +447,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     onGoLive,
   } = props;
 
-  const [filter, setFilter] = useState<BacklogSourceFilter>("all");
+  const [selectedFilter, setFilter] = useState<BacklogSourceFilter>("all");
   const [selectedLoopProjectKey, setSelectedLoopProjectKey] = useState<string | undefined>(undefined);
   const [dispatchedIds, setDispatchedIds] = useState<Record<string, boolean>>({});
   const [doneIds, setDoneIds] = useState<Record<string, boolean>>({});
@@ -504,6 +526,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         : [];
     return selectScopedDeliveryLoopSnapshots({ snapshots: source, scope, selectedProjectKeys });
   }, [deliveryLoopSnapshot, deliveryLoopSnapshots, scope, selectedProjectKeys]);
+  // Jira appears only where a loop reports an Atlassian Rovo MCP connection.
+  const jiraVisible = scopedLoopSnapshots.some(isAtlassianConfigured);
+  const filter: BacklogSourceFilter = selectedFilter === "jira" && !jiraVisible ? "all" : selectedFilter;
 
   const snapshotByProject = useMemo(
     () => new Map(scopedLoopSnapshots.map((snap) => [snap.projectKey, snap])),
@@ -822,6 +847,20 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     scopeDraft.selection.linearTeamKey,
     desktopApi?.readFactoryLinearScopeOptions,
   );
+  const showAtlassianScope = Boolean(trackerAvailability?.atlassian && selectedTrackers.includes("atlassian"));
+  const atlassianScope: AtlassianScopeSelection = activeLoopSnapshot
+    ? atlassianScopeFromSnapshot(activeLoopSnapshot)
+    : { atlassianSite: null, atlassianProjectKey: null };
+  const atlassianOptions = useAtlassianScopeOptions(
+    showAtlassianScope,
+    atlassianScope.atlassianSite,
+    desktopApi?.readFactoryAtlassianScopeOptions,
+  );
+  const saveAtlassianScope = (next: AtlassianScopeSelection) => {
+    const changes = atlassianScopeChanges(atlassianScope, next);
+    if (!activeLoopSnapshot || !onDeliveryLoopCommand || !changes) return;
+    void onDeliveryLoopCommand({ action: "set_atlassian_scope", projectKey: activeLoopSnapshot.projectKey, ...changes });
+  };
   const wholeTeamWarning = !scopeDraft.awaitingProject && isWholeTeamScope(linearScope, linearOptions);
   const linearScopeWarningId = useId();
   const linearScopeRepo = activeLoopProject?.path.split(/[/\\]/).filter(Boolean).pop() ?? activeLoopProject?.label;
@@ -968,8 +1007,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           issueStateById.set(candidate.id, candidate.state);
           issueStateByKey.set(candidate.key, candidate.state);
         }
+        const atlassianConfigured = isAtlassianConfigured(snapshot);
         for (const issue of snapshot.issues) {
           if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") continue;
+          // A Jira row persisted while the connection existed stays hidden on
+          // a machine without it.
+          if (issue.source === "atlassian" && !atlassianConfigured) continue;
           if (snapPipelineIds?.has(issue.id)) continue;
           const dispatchHold = snapshot.dispatchHoldsByIssueId?.[issue.id];
           if (issue.state === "in_progress" && dispatchHold && dispatchHold.kind !== "adopted_thread") continue;
@@ -978,7 +1021,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           }
           const isLocal = issue.source === "local_todo" || issue.source === "local_brief";
           const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key) || issue.kind === "red_main");
-          const origin: "todo" | "linear" | "github" = isLocal ? "todo" : isGithub ? "github" : "linear";
+          const isJira = !isLocal && !isGithub && issue.source === "atlassian";
+          const origin: UnifiedBacklogRow["origin"] = isLocal ? "todo" : isGithub ? "github" : isJira ? "jira" : "linear";
           const firstBlocker = issue.blockedBy?.find((blocker) => {
             const effectiveState = issueStateById.get(blocker.id)
               ?? issueStateByKey.get(blocker.key)
@@ -996,7 +1040,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               ? (issue.kind === "red_main"
                 ? `GitHub CI · ${issue.redMain?.workflowName ?? issue.key}`
                 : `Issue ${issue.key}`)
-              : `Linear ${issue.key}`;
+              : isJira
+                ? `Jira ${issue.key}`
+                : `Linear ${issue.key}`;
           const externalUrl = issue.externalUrl ?? issue.redMain?.url;
           list.push({
             id: `loop:${snapshot.projectKey}:${issue.id}`,
@@ -1266,10 +1312,16 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     const next = selectedTrackers.includes(kind)
       ? selectedTrackers.filter((entry) => entry !== kind)
       : [...selectedTrackers, kind];
+    // An unconfigured Jira stays out of the saved list unless it was saved there before.
+    const toSave = trackersToSave(
+      next,
+      isAtlassianConfigured(activeLoopSnapshot),
+      activeLoopSnapshot.config.enabledTrackers,
+    );
     void onDeliveryLoopCommand({
       action: "set_trackers",
       projectKey: activeLoopSnapshot.projectKey,
-      enabledTrackers: FACTORY_TRACKER_KINDS.filter((entry) => next.includes(entry)),
+      enabledTrackers: FACTORY_TRACKER_KINDS.filter((entry) => toSave.includes(entry)),
     });
   };
 
@@ -1460,10 +1512,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                         <TodoIcon size={12} />
                       ) : kind === "linear" ? (
                         <LightningIcon size={12} />
+                      ) : kind === "atlassian" ? (
+                        <PlanIcon size={12} />
                       ) : (
                         <GitHubIcon size={12} />
                       )}
-                      {kind === "local" ? "To-dos" : kind === "linear" ? "Linear" : "GitHub Issues"}
+                      {TRACKER_CHIP_LABELS[kind]}
                     </button>
                     {kind === "github" && on ? (
                       <button
@@ -1492,6 +1546,18 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                         onChange={scopeDraft.save}
                       />
                     ) : null}
+                    {kind === "atlassian" && on ? (
+                      <>
+                        <FactoryAtlassianScopeFields
+                          key={activeLoopSnapshot.projectKey}
+                          selection={atlassianScope}
+                          options={atlassianOptions}
+                          disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                          onChange={saveAtlassianScope}
+                        />
+                        <FactoryAtlassianPrdBadge scope={activeLoopSnapshot.atlassianPrdScope} />
+                      </>
+                    ) : null}
                   </span>
                 );
               })}
@@ -1519,6 +1585,15 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       action: "set_linear_scope", projectKey: activeLoopSnapshot.projectKey, usePolicyDefaults: true,
                     })}>
                     Reset Linear scope
+                  </button>
+                ) : null}
+                {trackerAvailability?.atlassian && activeLoopSnapshot.configSources?.atlassianScopeOverridesPolicy ? (
+                  <button type="button" className="button button--ghost factory-btn--sm"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    onClick={() => void onDeliveryLoopCommand?.({
+                      action: "set_atlassian_scope", projectKey: activeLoopSnapshot.projectKey, usePolicyDefaults: true,
+                    })}>
+                    Reset Jira scope
                   </button>
                 ) : null}
               </span>
@@ -1728,6 +1803,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             ["all", "All"],
             ["todo", "To-dos"],
             ["linear", "Linear"],
+            ...(jiraVisible ? [["jira", "Jira"] as const] : []),
             ["github", "GitHub"],
           ] as const).map(([key, label]) => (
             <button
@@ -1798,6 +1874,44 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 return scopedLoopSnapshots.length === 1 ? summary(scopedLoopSnapshots[0]!) : (
                   <ul className="factory-backlog__scope-rows" aria-label="Linear intake by repository">
                     {scopedLoopSnapshots.map((snapshot) => (
+                      <li key={snapshot.projectKey} className="factory-backlog__scope-row">
+                        <strong>{projectLabelByKey.get(snapshot.projectKey) ?? snapshot.projectKey}</strong>
+                        <div>{summary(snapshot)}</div>
+                      </li>
+                    ))}
+                  </ul>
+                );
+              }
+              if (filter === "jira") {
+                const jiraSnapshots = scopedLoopSnapshots.filter(isAtlassianConfigured);
+                const summary = (snapshot: FactoryDeliveryLoopSnapshot) => {
+                  const { atlassianSite: site, atlassianProjectKey: projectKey, enabledTrackers } = snapshot.config;
+                  if (enabledTrackers && !enabledTrackers.includes("atlassian")) return <h3>Jira intake is off</h3>;
+                  if (!site || !projectKey) return <h3>Choose a Jira site and project to start reading issues</h3>;
+                  const scope = <span className="factory-backlog__empty-scope">{projectKey}</span>;
+                  if (snapshot.atlassianReadFailed) return (
+                    <>
+                      <h3>Couldn’t read Jira {scope}</h3>
+                      <button type="button" className="button button--secondary factory-btn--sm"
+                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                        onClick={() => void onDeliveryLoopCommand?.({ action: "snapshot", projectKey: snapshot.projectKey, refresh: true })}>
+                        Retry
+                      </button>
+                    </>
+                  );
+                  return (
+                    <>
+                      <h3>Connected to Jira {scope}</h3>
+                      {snapshot.atlassianIssueCounts
+                        ? <FactoryAtlassianStatusCounts counts={snapshot.atlassianIssueCounts} />
+                        : <p>{deliveryLoopBusy ? "Checking Jira issues…" : "Waiting for Jira issue counts."}</p>}
+                      <FactoryAtlassianPrdBadge scope={snapshot.atlassianPrdScope} />
+                    </>
+                  );
+                };
+                return jiraSnapshots.length === 1 ? summary(jiraSnapshots[0]!) : (
+                  <ul className="factory-backlog__scope-rows" aria-label="Jira intake by repository">
+                    {jiraSnapshots.map((snapshot) => (
                       <li key={snapshot.projectKey} className="factory-backlog__scope-row">
                         <strong>{projectLabelByKey.get(snapshot.projectKey) ?? snapshot.projectKey}</strong>
                         <div>{summary(snapshot)}</div>
@@ -1915,6 +2029,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                         <TodoIcon size={12} />
                       ) : row.origin === "linear" ? (
                         <LightningIcon size={12} />
+                      ) : row.origin === "jira" ? (
+                        <PlanIcon size={12} />
                       ) : (
                         <GitHubIcon size={12} />
                       )}

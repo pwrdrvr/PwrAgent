@@ -219,7 +219,7 @@ function makeDryRunSnapshot(projectKey = LOCAL_PROJECT.key): FactoryDeliveryLoop
     projectKey,
     linearConnected: false,
     githubConnected: true,
-    availableTrackers: { local: true, github: true, linear: false },
+    availableTrackers: { local: true, github: true, linear: false, atlassian: false },
     liveExecutionAvailable: true,
     config,
     issues,
