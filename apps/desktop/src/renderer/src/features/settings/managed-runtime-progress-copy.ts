@@ -169,7 +169,7 @@ export function managedRuntimeProgressCopy(
         message: undefined,
         percent:
           receivedBytes !== undefined && totalBytes !== undefined && totalBytes > 0
-            ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100))
+            ? Math.min(receivedBytes < totalBytes ? 99 : 100, Math.round((receivedBytes / totalBytes) * 100))
             : undefined,
         meter: managedRuntimeDownloadMeter(progress),
       };

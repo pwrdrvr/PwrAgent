@@ -264,14 +264,15 @@ async function downloadArchive(
   progress?: ManagedRuntimeProgressReporter,
 ): Promise<void> {
   const hash = createHash("sha512");
-  let reportBytes = progress?.downloading(release.version);
+  const reportBytes = progress?.downloading(release.version);
+  let totalBytes: number | undefined;
   const source = fetchBody(release.url, MAX_RUNTIME_BYTES, signal, fetchRelease, (contentLength) => {
-    reportBytes = progress?.downloading(release.version, contentLength);
+    totalBytes = contentLength;
   });
   await pipeline(source, async function* (chunks) {
     for await (const chunk of chunks) {
       hash.update(chunk);
-      reportBytes?.(chunk.length);
+      reportBytes?.(chunk.length, totalBytes);
       yield chunk;
     }
   }, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal });

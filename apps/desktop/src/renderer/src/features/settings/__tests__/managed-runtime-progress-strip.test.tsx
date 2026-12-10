@@ -40,6 +40,17 @@ describe("ManagedRuntimeProgressStrip", () => {
     );
   });
 
+  it("shows 99% at 199 of 200 bytes and 100% once all bytes arrive", () => {
+    const { rerender } = render(
+      <ManagedRuntimeProgressStrip progress={progress({ receivedBytes: 199, totalBytes: 200 })} />,
+    );
+    expect(screen.getByText("· 99%")).toBeVisible();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "99");
+
+    rerender(<ManagedRuntimeProgressStrip progress={progress({ receivedBytes: 200, totalBytes: 200 })} />);
+    expect(screen.getByText("· 100%")).toBeVisible();
+  });
+
   it("gives a sweep an indeterminate progressbar, named for the phase, with no value", () => {
     render(<ManagedRuntimeProgressStrip progress={progress({ phase: "unpacking", tag: "v1" })} />);
 

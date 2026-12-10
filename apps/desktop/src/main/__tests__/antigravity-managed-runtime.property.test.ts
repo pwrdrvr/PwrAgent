@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import fc from "fast-check";
 import { create } from "tar";
 import { describe, expect, it, vi } from "vitest";
@@ -19,7 +20,11 @@ import {
   type ManagedAntigravityRuntime,
 } from "../acp/antigravity-managed-runtime";
 import { pruneAntigravityRuntime, withAntigravityRuntimeLock } from "../acp/antigravity-runtime-retention";
-import { createManagedRuntimeProgressReporter, subscribeManagedRuntimeProgress } from "../managed-runtime-progress";
+import {
+  createManagedRuntimeProgressReporter,
+  readManagedRuntimeProgress,
+  subscribeManagedRuntimeProgress,
+} from "../managed-runtime-progress";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 
 const appleSilicon = { platform: "darwin", arch: "arm64" } as const;
@@ -68,6 +73,55 @@ function releaseFetch(
   });
 }
 
+async function expectFirstChunkDuringPause(directory: string, headersAt: number, firstChunkDelay: number) {
+  const archive = await makeArchive(directory);
+  const version = "1.5.28";
+  const fetchRelease = releaseFetch(archive, version);
+  const firstChunk = archive.subarray(0, Math.floor(archive.length / 2));
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let now = 0;
+  let sentFirstChunk = false;
+  const fetch: typeof globalThis.fetch = async (request, init) => {
+    if (request === manifestUrl) return fetchRelease(request, init);
+    now = headersAt;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (!sentFirstChunk) {
+          now = headersAt + firstChunkDelay;
+          sentFirstChunk = true;
+          controller.enqueue(firstChunk);
+          return;
+        }
+        paused.resolve();
+        await resume.promise;
+        controller.enqueue(archive.subarray(firstChunk.length));
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    return new Response(body, { headers: { "content-length": String(archive.length) } });
+  };
+  const progress = createManagedRuntimeProgressReporter("antigravity", () => now);
+  const install = installManagedAntigravityRuntime({
+    ...appleSilicon, rootDir: path.join(directory, "managed"), fetch, progress, verify: async () => {},
+  });
+  try {
+    await Promise.race([install, paused.promise]);
+    await setImmediate();
+    // Once the first report interval has elapsed, the first chunk must be visible even while the next is stalled.
+    expect(readManagedRuntimeProgress().find((event) => event.runtime === "antigravity")).toMatchObject({
+      phase: "downloading", receivedBytes: firstChunk.length, totalBytes: archive.length,
+    });
+  } finally {
+    resume.resolve();
+    try {
+      await install;
+    } finally {
+      progress.idle();
+    }
+  }
+}
+
 it("keeps unsupported platforms off the release feed", async () => {
   const options = { platform: "darwin", arch: "x64", fetch: vi.fn<typeof globalThis.fetch>() } as const;
   expect(await readManagedAntigravityStatus(options)).toEqual({ status: "unsupported" });
@@ -76,6 +130,20 @@ it("keeps unsupported platforms off the release feed", async () => {
 });
 
 describe.skipIf(process.platform === "win32")("managed Antigravity activation", () => {
+  it("reports the first chunk when headers arrive after 250 ms and the body then stalls", async () => {
+    await withRuntimeRoot((directory) => expectFirstChunkDuringPause(directory, 250, 0));
+  });
+
+  it("preserves the reporting clock across slow headers and a paused body", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.integer({ min: 250, max: 10_000 }),
+      fc.integer({ min: 0, max: 249 }),
+      (headersAt, firstChunkDelay) => withRuntimeRoot(
+        (directory) => expectFirstChunkDuringPause(directory, headersAt, firstChunkDelay),
+      ),
+    ), { numRuns: 5 });
+  });
+
   it.each(["known", "missing", "encoded"] as const)("reports download bytes with a %s archive length", async (length) => {
     await withRuntimeRoot(async (directory) => {
       const archive = await makeArchive(directory);
