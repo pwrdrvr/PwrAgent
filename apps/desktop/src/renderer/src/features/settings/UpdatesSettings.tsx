@@ -256,8 +256,10 @@ export function UpdatesSettings(props: {
     setUpdateRestartError(undefined);
     const result = await props.desktopApi.installAppUpdate();
     if (result.status === "error") {
-      setUpdateRestartError(result.message);
       setUpdateRestarting(false);
+      // A cancel is not an error: the operator got what they asked for.
+      if (result.canceled) return;
+      setUpdateRestartError(result.message);
       if (result.manualUpdate) setUpdateResult(result);
     }
   };

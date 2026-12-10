@@ -1768,6 +1768,33 @@ describe("auto updater", () => {
       }
     });
 
+    it("clears install progress when the restart is refused after the package installed", async () => {
+      const fixture = useLinuxPackage("deb");
+      try {
+        const updater = await importAutoUpdater();
+        updater.initAutoUpdater();
+        await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
+        authorizeInstallMock.mockImplementationOnce(async (_updater, options) => {
+          (options as { onPhase: (phase: { phase: "installing" }) => void }).onPhase({ phase: "installing" });
+          return { ok: true };
+        });
+        const result = await updater.installDownloadedAppUpdate({
+          requestQuit: async (_performQuit, beforeQuit) => {
+            expect(await beforeQuit?.()).toBe(true);
+            return false;
+          },
+        });
+        expect(result).toMatchObject({ status: "error" });
+        expect(installProgressEvents()).toEqual([
+          { version: "1.0.0-beta.8", phase: "installing", cancelable: false },
+          null,
+        ]);
+      } finally {
+        fixture.restore();
+      }
+    });
+
     it("cancels the dpkg lock wait without asking for authorization", async () => {
       const fixture = useLinuxPackage("deb");
       try {
@@ -1784,7 +1811,7 @@ describe("auto updater", () => {
         const installing = updater.installDownloadedAppUpdate();
         await vi.waitFor(() => expect(installProgressEvents()).toHaveLength(1));
         await expect(ipcHandlers.get("app:cancel-update-install")?.({})).resolves.toBe(true);
-        expect(await installing).toEqual({ status: "error", message: "Update installation canceled." });
+        expect(await installing).toEqual({ status: "error", message: "Update installation canceled.", canceled: true });
         expect(authorizeInstallMock).not.toHaveBeenCalled();
         expect(appQuitMock).not.toHaveBeenCalled();
         await expect(ipcHandlers.get("app:cancel-update-install")?.({})).resolves.toBe(false);

@@ -99,24 +99,30 @@ export function elevatedPackageCommand(command: string[], elevation: Elevation):
   if (/pkexec/i.test(elevation.sudo)) {
     return { file: elevation.sudo, args: ["--disable-internal-agent", ...command], shell: false, elevatedWith: "pkexec" };
   }
-  // The legacy graphical sudos take one shell command line. Build it the way
-  // electron-updater does so they behave as before.
-  const shellCommand = `/bin/bash -c ${shellQuote(command.join(" "))}`;
-  const comment = `"${elevation.appName.replace(/["`$\\!\n\r;|&<>(){}*?[\]#~]/g, "")} would like to update"`;
+  // The legacy graphical sudos take one shell command line, in the shape
+  // electron-updater gives them. Quote every argument, so a path is never
+  // split or expanded by either shell.
+  const shellCommand = `/bin/bash -c ${shellQuote(command.map(shellQuote).join(" "))}`;
+  const comment = doubleQuote(`${elevation.appName} would like to update`);
+  const sudo = shellQuote(elevation.sudo);
   if (/kdesudo/i.test(elevation.sudo)) {
-    return { file: [elevation.sudo, "--comment", comment, "-c", `"${shellCommand}"`].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
+    return { file: [sudo, "--comment", comment, "-c", doubleQuote(shellCommand)].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
   }
   if (/gksudo/i.test(elevation.sudo)) {
-    return { file: [elevation.sudo, "--message", comment, `"${shellCommand}"`].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
+    return { file: [sudo, "--message", comment, doubleQuote(shellCommand)].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
   }
   if (elevation.sudo === "sudo") {
-    return { file: [elevation.sudo, shellCommand].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
+    return { file: [sudo, shellCommand].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
   }
-  return { file: [elevation.sudo, `"${shellCommand}"`].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
+  return { file: [sudo, doubleQuote(shellCommand)].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
 }
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function doubleQuote(value: string): string {
+  return `"${value.replace(/["\\$`]/g, "\\$&")}"`;
 }
 
 const OUTPUT_TAIL_BYTES = 16 * 1024;
@@ -138,21 +144,21 @@ export async function runElevatedPackageCommand(options: {
   let phase: LinuxPackageInstallPhase["phase"] = spawnSpec.elevatedWith ? "authorizing" : "installing";
   options.onPhase(phase === "authorizing" ? { phase } : { phase: "installing" });
   let output = "";
-  let partialLine = "";
-  const onChunk = (chunk: Buffer | string): void => {
+  const partialLines = { stdout: "", stderr: "" };
+  const onChunk = (stream: "stdout" | "stderr", chunk: Buffer | string): void => {
     const text = chunk.toString();
     output = (output + text).slice(-OUTPUT_TAIL_BYTES);
-    const lines = (partialLine + text).split(/[\r\n]/);
-    partialLine = lines.pop() ?? "";
+    const lines = (partialLines[stream] + text).split(/[\r\n]/);
+    partialLines[stream] = lines.pop() ?? "";
     for (const line of lines) {
       if (!line.trim()) continue;
       const holder = parseAptLockWait(line);
       if (holder) {
         phase = "waiting-for-package-manager";
         options.onPhase({ phase, holder });
-      } else if (phase !== "installing") {
-        // Any other output means authorization succeeded and the package
-        // manager has the lock.
+      } else if (stream === "stdout" && phase !== "installing") {
+        // The package manager's own output means authorization succeeded and
+        // it has the lock. pkexec reports a refusal on stderr.
         phase = "installing";
         options.onPhase({ phase });
       }
@@ -176,8 +182,8 @@ export async function runElevatedPackageCommand(options: {
       settled = true;
       resolve(result);
     };
-    child.stdout?.on("data", onChunk);
-    child.stderr?.on("data", onChunk);
+    child.stdout?.on("data", (chunk: Buffer | string) => onChunk("stdout", chunk));
+    child.stderr?.on("data", (chunk: Buffer | string) => onChunk("stderr", chunk));
     child.once("error", (error) => {
       settle({ ok: false, message: error.message });
     });
@@ -202,11 +208,18 @@ export async function runElevatedPackageCommand(options: {
 }
 
 const MISSING_INSTALLER: LinuxPackageInstallResult = { ok: false, message: "No downloaded update package is ready to install." };
+const INSTALL_IN_PROGRESS: LinuxPackageInstallResult = { ok: false, message: "The update is already being installed." };
+
+/** The package each updater installed. A restart refused after a successful
+ *  install may be asked for again; the package is already on disk. */
+const installedPackages = new WeakMap<object, string>();
 
 export class ManagedDebUpdater extends electronUpdater.DebUpdater {
   async installPackage(options: LinuxPackageInstallOptions): Promise<LinuxPackageInstallResult> {
     const installerPath = this.downloadedUpdateHelper?.downloadedFileInfo ? this.downloadedUpdateHelper.file : null;
-    if (!installerPath || this.quitAndInstallCalled) return MISSING_INSTALLER;
+    if (!installerPath) return MISSING_INSTALLER;
+    if (installedPackages.get(this) === installerPath) return { ok: true };
+    if (this.quitAndInstallCalled) return INSTALL_IN_PROGRESS;
     this.quitAndInstallCalled = true;
     const result = await runElevatedPackageCommand({
       command: debInstallCommand(installerPath, this.hasCommand("apt-get")),
@@ -215,7 +228,8 @@ export class ManagedDebUpdater extends electronUpdater.DebUpdater {
       onPhase: options.onPhase,
       log: (message) => this._logger.info(message),
     });
-    if (!result.ok) this.quitAndInstallCalled = false;
+    if (result.ok) installedPackages.set(this, installerPath);
+    else this.quitAndInstallCalled = false;
     return result;
   }
 
@@ -232,7 +246,9 @@ export class ManagedDebUpdater extends electronUpdater.DebUpdater {
 export class ManagedPacmanUpdater extends electronUpdater.PacmanUpdater {
   async installPackage(options: LinuxPackageInstallOptions): Promise<LinuxPackageInstallResult> {
     const installerPath = this.downloadedUpdateHelper?.downloadedFileInfo ? this.downloadedUpdateHelper.file : null;
-    if (!installerPath || this.quitAndInstallCalled) return MISSING_INSTALLER;
+    if (!installerPath) return MISSING_INSTALLER;
+    if (installedPackages.get(this) === installerPath) return { ok: true };
+    if (this.quitAndInstallCalled) return INSTALL_IN_PROGRESS;
     this.quitAndInstallCalled = true;
     const result = await runElevatedPackageCommand({
       command: pacmanInstallCommand(installerPath),
@@ -241,7 +257,8 @@ export class ManagedPacmanUpdater extends electronUpdater.PacmanUpdater {
       onPhase: options.onPhase,
       log: (message) => this._logger.info(message),
     });
-    if (!result.ok) this.quitAndInstallCalled = false;
+    if (result.ok) installedPackages.set(this, installerPath);
+    else this.quitAndInstallCalled = false;
     return result;
   }
 
@@ -258,7 +275,9 @@ export class ManagedPacmanUpdater extends electronUpdater.PacmanUpdater {
 export class ManagedRpmUpdater extends electronUpdater.RpmUpdater {
   async installPackage(options: LinuxPackageInstallOptions): Promise<LinuxPackageInstallResult> {
     const installerPath = this.downloadedUpdateHelper?.downloadedFileInfo ? this.downloadedUpdateHelper.file : null;
-    if (!installerPath || this.quitAndInstallCalled) return MISSING_INSTALLER;
+    if (!installerPath) return MISSING_INSTALLER;
+    if (installedPackages.get(this) === installerPath) return { ok: true };
+    if (this.quitAndInstallCalled) return INSTALL_IN_PROGRESS;
     this.quitAndInstallCalled = true;
     let result: LinuxPackageInstallResult;
     try {
@@ -276,7 +295,8 @@ export class ManagedRpmUpdater extends electronUpdater.RpmUpdater {
     } catch (error) {
       result = { ok: false, message: error instanceof Error ? error.message : String(error) };
     }
-    if (!result.ok) this.quitAndInstallCalled = false;
+    if (result.ok) installedPackages.set(this, installerPath);
+    else this.quitAndInstallCalled = false;
     return result;
   }
 

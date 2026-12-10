@@ -104,7 +104,6 @@ export function AppUpdateBanner(props: {
   // manager, the password prompt, then the install itself.
   const [installProgress, setInstallProgress] = useState<AppUpdateInstallProgress | null>(null);
   const [cancelingInstall, setCancelingInstall] = useState(false);
-  const installCancelRequestedRef = useRef(false);
   const desktopApi = props.desktopApi;
   // App updates act on this local Electron instance only — never the peer a
   // federation viewer window fronts.
@@ -179,7 +178,11 @@ export function AppUpdateBanner(props: {
     if (isViewerWindow) {
       return;
     }
-    return desktopApi?.onAppUpdateInstallProgress?.(setInstallProgress);
+    return desktopApi?.onAppUpdateInstallProgress?.((progress) => {
+      setInstallProgress(progress);
+      // Whichever surface started the install, its end releases Cancel.
+      if (!progress?.cancelable) setCancelingInstall(false);
+    });
   }, [desktopApi, isViewerWindow]);
 
   useEffect(() => {
@@ -262,7 +265,6 @@ export function AppUpdateBanner(props: {
     }
     setRestarting(true);
     setRestartError(undefined);
-    installCancelRequestedRef.current = false;
     setCancelingInstall(false);
     const result = await desktopApi.installAppUpdate();
     if (result.status === "error") {
@@ -270,10 +272,7 @@ export function AppUpdateBanner(props: {
       setCancelingInstall(false);
       setRestarting(false);
       // A cancel is not an error: the operator got what they asked for.
-      if (installCancelRequestedRef.current) {
-        installCancelRequestedRef.current = false;
-        return;
-      }
+      if (result.canceled) return;
       setRestartError(result.message);
       if (result.manualUpdate) {
         showNoticeRef.current?.({ ...updateCheckOutcomeNotice(result), title: "Update installation failed" });
@@ -286,18 +285,14 @@ export function AppUpdateBanner(props: {
     if (cancelingInstall || !cancel) {
       return;
     }
-    installCancelRequestedRef.current = true;
     setCancelingInstall(true);
     void cancel()
       .then((canceled) => {
-        if (canceled) return;
-        // The wait ended as the click landed; the install is already asking
-        // for authorization, and that prompt is the way out now.
-        installCancelRequestedRef.current = false;
-        setCancelingInstall(false);
+        // False: the wait ended as the click landed; the install is already
+        // asking for authorization, and that prompt is the way out now.
+        if (!canceled) setCancelingInstall(false);
       })
       .catch(() => {
-        installCancelRequestedRef.current = false;
         setCancelingInstall(false);
       });
   };

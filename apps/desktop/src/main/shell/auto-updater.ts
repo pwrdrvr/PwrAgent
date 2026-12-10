@@ -2271,7 +2271,12 @@ export async function installDownloadedAppUpdate(options?: {
     accepted = result.status === "restarting";
     return result;
   } finally {
-    if (!accepted) release();
+    if (!accepted) {
+      release();
+      // Even a package that installed must not leave the card claiming an
+      // install is still running once the restart was refused.
+      setInstallProgress(null);
+    }
   }
 }
 
@@ -2316,7 +2321,7 @@ async function runDownloadedAppUpdateInstall(options?: {
     const linuxUpdater = linuxPackageUpdater();
     if (linuxUpdater && linuxUpdateFormat() === "deb") {
       if (await waitForDebianPackageLocks(version) === "canceled") {
-        return { status: "error", message: "Update installation canceled." };
+        return { status: "error", message: "Update installation canceled.", canceled: true };
       }
       if (!stillEligible()) {
         return { status: "error", message: "The downloaded update or selected channel changed. Restart cancelled." };

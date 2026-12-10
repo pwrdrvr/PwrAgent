@@ -133,7 +133,7 @@ describe("AppUpdateBanner", () => {
 
   it("says who holds the package lock while a Linux install waits, and cancels without an error", async () => {
     let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
-    let finishInstall!: (result: { status: "error"; message: string }) => void;
+    let finishInstall!: (result: { status: "error"; message: string; canceled: true }) => void;
     const desktopApi = {
       readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
       onAppUpdateStatus: vi.fn(() => vi.fn()),
@@ -143,10 +143,10 @@ describe("AppUpdateBanner", () => {
         return vi.fn();
       }),
       cancelAppUpdateInstall: vi.fn(async () => {
-        finishInstall({ status: "error", message: "Update installation canceled." });
+        finishInstall({ status: "error", message: "Update installation canceled.", canceled: true });
         return true;
       }),
-      installAppUpdate: vi.fn(() => new Promise<{ status: "error"; message: string }>((resolve) => { finishInstall = resolve; })),
+      installAppUpdate: vi.fn(() => new Promise<{ status: "error"; message: string; canceled: true }>((resolve) => { finishInstall = resolve; })),
     } satisfies DesktopApi;
     render(<AppUpdateBanner desktopApi={desktopApi} />);
 

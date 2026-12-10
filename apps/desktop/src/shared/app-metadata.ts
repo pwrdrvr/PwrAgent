@@ -174,7 +174,13 @@ export type AppUpdateInstallProgress = {
 
 export type AppUpdateInstallResult =
   | { status: "restarting" }
-  | { status: "error"; message: string; manualUpdate?: AppManualUpdateInstructions };
+  | {
+      status: "error";
+      message: string;
+      manualUpdate?: AppManualUpdateInstructions;
+      /** The operator canceled; not a failure to show (see the update banner guide). */
+      canceled?: true;
+    };
 
 export type AppUpdateReleaseInfo = {
   version?: string;
