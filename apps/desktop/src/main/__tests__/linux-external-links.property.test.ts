@@ -125,8 +125,10 @@ describe("openExternalOnLinux", () => {
           .toEqual(portalTook ? ["gdbus"] : ["gdbus", "xdg-open"]);
         expect(failures.length).toBe(requests.length - (opened ? 1 : 0));
 
-        expect(readGvariantString(requests[0]!.args.at(-2)!)).toBe(url);
-        if (requests[1]) expect(requests[1].args).toEqual([url]);
+        // Launchers get the parsed link, as Electron's spec() handed xdg-open.
+        const link = new URL(url).href;
+        expect(readGvariantString(requests[0]!.args.at(-2)!)).toBe(link);
+        if (requests[1]) expect(requests[1].args).toEqual([link]);
 
         for (const request of requests) {
           for (const key of Object.keys(request.env)) {
@@ -142,7 +144,71 @@ describe("openExternalOnLinux", () => {
           }
         }
       },
-    ));
+    ), { numRuns: 50 });
+  });
+
+  it("hands launchers only links, never a path or an option", async () => {
+    // Electron's opener ran `xdg-open` on the parsed URL's spec, which is
+    // empty for anything that is not a URL. Passed through as typed, a
+    // path would open a local file and `--…` would be read as an option.
+    const hasScheme = (value: string) => /^[a-z][a-z0-9+.-]*:/i.test(value);
+    const anyInput = fc.oneof(
+      fc.string(),
+      fc.constantFrom("--help", "-x", "/etc/passwd", "~/.ssh/id_rsa", "./run.desktop", "relative/path", ""),
+      fc.webUrl(),
+      fc.tuple(fc.constantFrom("mailto:", "slack://open?team=", "file:///tmp/"), fc.string()).map(([a, b]) => a + b),
+    );
+    await fc.assert(fc.asyncProperty(anyInput, launcherResult, async (input, portal) => {
+      const { opened, requests } = await openWith(input, { PATH: "/usr/bin" }, {
+        portal,
+        xdgOpen: { kind: "exited", code: 0, signal: null, stderr: "" },
+      });
+      const links = requests.map((request) => request.command === "gdbus"
+        ? readGvariantString(request.args.at(-2)!)
+        : request.args[0]!);
+      for (const link of links) {
+        expect(hasScheme(link)).toBe(true);
+        expect(link.startsWith("-")).toBe(false);
+      }
+      if (!hasScheme(input.trim())) {
+        expect(requests).toEqual([]);
+        expect(opened).toBe(false);
+      }
+    }));
+  });
+
+  it("keeps concurrent opens independent, at most two launchers each", async () => {
+    // A burst of link clicks, finishing in any order: each open starts its
+    // own launchers for its own link and gets its own outcome, so the work
+    // is linear in the number of opens.
+    await fc.assert(fc.asyncProperty(
+      fc.scheduler(),
+      fc.array(fc.tuple(launcherResult, launcherResult), { minLength: 1, maxLength: 12 }),
+      async (scheduler, outcomes) => {
+        const requestsByOpen = outcomes.map((): LinuxLauncherRequest[] => []);
+        const opens = outcomes.map(([portal, xdgOpen], index) => {
+          const url = `https://example.com/open/${index}`;
+          return openExternalOnLinux(url, {
+            env: { PATH: "/usr/bin" },
+            run: scheduler.scheduleFunction(async (request: LinuxLauncherRequest) => {
+              requestsByOpen[index]!.push(request);
+              return request.command === "gdbus" ? portal : xdgOpen;
+            }),
+          }).then(() => true, () => false);
+        });
+        const opened = await scheduler.waitFor(Promise.all(opens));
+
+        const starts = requestsByOpen.reduce((total, requests) => total + requests.length, 0);
+        expect(starts).toBeLessThanOrEqual(2 * outcomes.length);
+        outcomes.forEach(([portal, xdgOpen], index) => {
+          const link = `https://example.com/open/${index}`;
+          const requests = requestsByOpen[index]!;
+          expect(opened[index]).toBe(tookLink(portal, "portal") || tookLink(xdgOpen, "xdg-open"));
+          expect(readGvariantString(requests[0]!.args.at(-2)!)).toBe(link);
+          if (requests[1]) expect(requests[1].args).toEqual([link]);
+        });
+      },
+    ), { numRuns: 25 });
   });
 
   it("does not open a second tab when the portal took the link", async () => {
@@ -202,6 +268,26 @@ describe("runLinuxLauncher", () => {
       settleAfterMs: 5000,
     });
     expect(result).toEqual({ kind: "exited", code: 4, signal: null, stderr: "no handler" });
+  });
+
+  it("reports a launcher's exit while the browser it started keeps stderr open", async () => {
+    // xdg-open exits once the browser is up, and the browser inherits its
+    // stderr. Waiting for that pipe to close would wait for the browser.
+    const browserLifetimeMs = 3000;
+    const startedAt = Date.now();
+    const result = await runLinuxLauncher({
+      command: node,
+      args: ["-e", [
+        "const { spawn } = require('node:child_process');",
+        `spawn(process.execPath, ['-e', 'setTimeout(() => {}, ${browserLifetimeMs})'], { stdio: ['ignore', 'ignore', 'inherit'], detached: true, windowsHide: true }).unref();`,
+        "process.stderr.write('launched');",
+        "process.exit(0);",
+      ].join(" ")],
+      env: { PATH: process.env.PATH },
+      settleAfterMs: 5000,
+    });
+    expect(result).toMatchObject({ kind: "exited", code: 0 });
+    expect(Date.now() - startedAt).toBeLessThan(browserLifetimeMs);
   });
 
   it("reports a launcher it could not start", async () => {
