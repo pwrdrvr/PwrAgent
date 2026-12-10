@@ -1428,6 +1428,10 @@ export function createAtlassianFactoryTracker(client: FactoryAtlassianClient): F
     },
 
     async fetchByIds(input: FactoryTrackerFetchByIdsInput): Promise<FactoryTrackerFetchResult> {
+      // The composite tracker hands IDs it cannot classify to every adapter.
+      // With no Jira ID among them, this read is complete without a session;
+      // reporting it incomplete would mark another tracker's read partial.
+      if (!input.ids.some((id) => parseAtlassianIssueId(id))) return { items: [], complete: true, warnings: [] };
       if (!(await client.hasAtlassianConnection())) return { ...EMPTY_RESULT, items: [], warnings: [] };
       const result = await client.fetchIssuesByIds({ ids: input.ids, signal: input.signal });
       return {

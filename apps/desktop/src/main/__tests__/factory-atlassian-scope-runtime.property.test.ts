@@ -375,3 +375,105 @@ describe("Jira dispatch scope after a sync", () => {
     ), { numRuns: 40 });
   });
 });
+
+describe("Jira scope across ticks (model-based)", () => {
+  // Every Jira row a tick may see: two projects on two sites.
+  const ROWS = ["ACME-1", "ACME-2", "OPS-3"].flatMap((key) => (
+    ["acme.atlassian.net", "lab.atlassian.net"].map((site) => ({ key, site, id: `atlassian:${site}:${key}` }))
+  ));
+  const REPO: RepoScope = { atlassianSite: "acme.atlassian.net", atlassianProjectKey: "ACME" };
+
+  type Step =
+    | { kind: "edit"; edit: ScopeEdit }
+    | { kind: "connection"; connected: boolean }
+    | { kind: "tick"; fetched: number[]; unhydrated: number[]; fails: boolean };
+
+  const rowIndex = fc.integer({ min: 0, max: ROWS.length - 1 });
+  const step: fc.Arbitrary<Step> = fc.oneof(
+    scopeEdit
+      .filter((edit) => edit.kind !== "unrelated")
+      .map<Step>((edit) => ({ kind: "edit", edit })),
+    fc.boolean().map<Step>((connected) => ({ kind: "connection", connected })),
+    fc.record({
+      fetched: fc.uniqueArray(rowIndex, { maxLength: ROWS.length }),
+      unhydrated: fc.uniqueArray(rowIndex, { maxLength: 2 }),
+      fails: fc.boolean(),
+    }).map<Step>((read) => ({ kind: "tick", ...read })),
+  );
+
+  it("dispatches and shows a Jira row only while it is connected, read, fully linked, and in the current scope", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 10 }), async (steps) => {
+      let connected = true;
+      let read: Extract<Step, { kind: "tick" }> = { kind: "tick", fetched: [], unhydrated: [], fails: false };
+      const store = createMemoryStore(ROWS.map((row) => jiraRow(row.key, row.site)));
+      let clock = 1_790_000_000_000;
+      const policy = repoPolicy(REPO);
+      const runtime = createFactoryDeliveryLoopRuntime({
+        store,
+        leaseHeld: () => true,
+        readRepoPolicy: async () => policy,
+        now: () => ++clock,
+        ports: { dispatchTask: async () => undefined },
+        checkTrackerAvailability: async () => availability(connected),
+        syncProjectIssues: async ({ persistedIssues }) => {
+          if (read.fails) throw new Error("Jira read failed");
+          const ids = (indexes: number[]) => new Set(indexes.map((index) => ROWS[index]!.id));
+          return {
+            issues: [...persistedIssues],
+            warnings: [],
+            fetchedAtlassianIssueIds: ids(read.fetched),
+            ...(read.unhydrated.length > 0 ? { unhydratedAtlassianIssueIds: ids(read.unhydrated) } : {}),
+          };
+        },
+      });
+      await enrollLive(runtime);
+      await runtime.command({ action: "update_caps", projectKey: PROJECT_KEY, caps: { perTick: { implement: 20 }, wip: { implement: 20 } } });
+      // Model: the effective scope is the stored override, else the repository's.
+      const stored = new Map<ScopeField, string | null>();
+      const effective = (field: ScopeField) => (stored.has(field) ? stored.get(field) : REPO[field]) ?? null;
+      const inScope = (row: (typeof ROWS)[number]) => {
+        const project = effective("atlassianProjectKey");
+        const site = effective("atlassianSite");
+        return project !== null && row.key.startsWith(`${project}-`) && (site === null || row.site === site);
+      };
+
+      for (const current of steps) {
+        if (current.kind === "edit") {
+          const { edit } = current;
+          if (edit.kind === "set") stored.set(edit.field, edit.value);
+          if (edit.kind === "clear") stored.set(edit.field, null);
+          if (edit.kind === "reset") stored.clear();
+          await runtime.command(toCommand(edit));
+          continue;
+        }
+        if (current.kind === "connection") {
+          connected = current.connected;
+          continue;
+        }
+        read = current;
+        let planned: string[] = [];
+        try {
+          const tick = await runtime.command({ action: "evaluate_tick", projectKey: PROJECT_KEY, dryRunOverride: true });
+          planned = (tick.lastTick?.actions ?? [])
+            .filter((action) => action.issueId.startsWith("atlassian:") && action.action.startsWith("dispatch_"))
+            .map((action) => action.issueId);
+        } catch (error) {
+          expect(read.fails, String(error)).toBe(true);
+        }
+        const fetched = new Set(read.fetched.map((index) => ROWS[index]!.id));
+        const unhydrated = new Set(read.unhydrated.map((index) => ROWS[index]!.id));
+        const allowed = new Set(ROWS
+          .filter((row) => connected && !read.fails && fetched.has(row.id) && !unhydrated.has(row.id) && inScope(row))
+          .map((row) => row.id));
+        expect(planned.filter((id) => !allowed.has(id))).toEqual([]);
+        // Control: every allowed row is planned, so the filter is not vacuous.
+        expect([...allowed].filter((id) => !planned.includes(id))).toEqual([]);
+
+        const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+        const shown = snapshot.issues.filter((issue) => issue.source === "atlassian").map((issue) => issue.id).sort();
+        const visible = ROWS.filter((row) => connected && inScope(row)).map((row) => row.id).sort();
+        expect(shown).toEqual(visible);
+      }
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  });
+});

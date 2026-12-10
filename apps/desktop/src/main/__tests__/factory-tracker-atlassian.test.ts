@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { createCompositeFactoryTracker, type FactoryTracker } from "@pwragent/owner-core/factory-tracker";
 import { normalizeAtlassianJql } from "@pwragent/shared/factory-atlassian-scope";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import {
@@ -289,6 +290,47 @@ describe("Jira candidate reads", () => {
     expect(result.complete).toBe(false);
     expect(result.warnings).toHaveLength(1);
     expect(rovo.opened).toBe(1);
+  });
+
+  it("leaves another tracker's by-id read complete when Atlassian is not configured", async () => {
+    // The composite hands IDs it cannot classify (Linear UUIDs) to every
+    // adapter, so an unconfigured Atlassian adapter must not turn a read
+    // with no Jira ID in it into a partial one.
+    await fc.assert(fc.asyncProperty(
+      fc.uniqueArray(fc.uuid(), { minLength: 1, maxLength: 4 }),
+      fc.subarray(["ACME-1", "OPS-2"]),
+      async (uuids, jiraKeys) => {
+        const rovo = createFakeRovo({ connections: [] });
+        let listed = 0;
+        const provider = {
+          ...rovo.provider,
+          listConnections: async () => {
+            listed += 1;
+            return await rovo.provider.listConnections();
+          },
+        };
+        const linear: FactoryTracker = {
+          kind: "linear",
+          fetchCandidates: async () => ({ items: [], complete: true, warnings: [] }),
+          fetchByIds: async () => ({ items: [], complete: true, warnings: [] }),
+          transitionState: async () => {},
+          postComment: async () => {},
+          applyLabel: async () => {},
+        };
+        const composite = createCompositeFactoryTracker({
+          linear,
+          atlassian: createAtlassianFactoryTracker(createFactoryAtlassianClient(provider)),
+        });
+        const result = await composite.fetchByIds({
+          projectKey,
+          ids: [...uuids, ...jiraKeys.map((key) => atlassianIssueId(ACME_SITE, key))],
+          signal: signal(),
+        });
+        expect(result.complete).toBe(jiraKeys.length === 0);
+        if (jiraKeys.length === 0) expect(listed).toBe(0);
+        expect(rovo.opened).toBe(0);
+      },
+    ), { numRuns: 20 });
   });
 });
 
