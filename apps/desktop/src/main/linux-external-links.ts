@@ -44,6 +44,8 @@ export type LinuxLinkAttempt =
 
 export interface OpenExternalOnLinuxOptions {
   env: NodeJS.ProcessEnv;
+  /** PwrAgent's environment before Chromium changed it. */
+  startup: StartupEnvironment;
   /** Asks the desktop portal; the session bus by default. */
   portal?: PortalOpenUri;
   /** Starts `xdg-open`; a detached child process by default. */
@@ -95,7 +97,7 @@ export async function openExternalOnLinux(
   }
   const portal = options.portal ?? openUriThroughPortal;
   const run = options.run ?? runLinuxLauncher;
-  const env = desktopLaunchEnvironment(options.env);
+  const env = desktopLaunchEnvironment(options.env, options.startup);
   const attempts: LinuxLinkAttempt[] = [];
   const fail = (attempt: LinuxLinkAttempt) => {
     attempts.push(attempt);
@@ -123,14 +125,61 @@ export async function openExternalOnLinux(
 }
 
 /**
+ * Variables Chromium sets in PwrAgent's own process after the main script
+ * starts. `GtkUi::Initialize` (ui/gtk/gtk_ui.cc) sets `NO_AT_BRIDGE=1` on
+ * every Linux start, X11 or Wayland, overwriting any value, so GTK leaves
+ * the AT-SPI bridge to Chromium's own accessibility code. A browser that
+ * inherits it never loads the bridge, and screen readers cannot read it.
+ */
+const CHROMIUM_STARTUP_ENV_KEYS = ["NO_AT_BRIDGE"] as const;
+
+/** The operator's value of each Chromium startup variable; absent when unset. */
+export type StartupEnvironment = Readonly<
+  Partial<Record<(typeof CHROMIUM_STARTUP_ENV_KEYS)[number], string>>
+>;
+
+/**
+ * Records the Chromium startup variables. Call it while the main script is
+ * first evaluated: Electron runs that before it initializes GTK.
+ */
+export function captureStartupEnvironment(env: NodeJS.ProcessEnv): StartupEnvironment {
+  const startup: Partial<Record<(typeof CHROMIUM_STARTUP_ENV_KEYS)[number], string>> = {};
+  for (const key of CHROMIUM_STARTUP_ENV_KEYS) {
+    const value = env[key];
+    if (value !== undefined) startup[key] = value;
+  }
+  return startup;
+}
+
+/** Puts the Chromium startup variables back to the operator's values. */
+export function restoreStartupEnvironment(
+  env: NodeJS.ProcessEnv,
+  startup: StartupEnvironment,
+): void {
+  for (const key of CHROMIUM_STARTUP_ENV_KEYS) {
+    const value = startup[key];
+    if (value === undefined) {
+      delete env[key];
+    } else {
+      env[key] = value;
+    }
+  }
+}
+
+/**
  * The operator's desktop environment, without the state PwrAgent's Electron
  * runtime added to its own process. A browser started with
  * `XDG_CURRENT_DESKTOP` rewritten or `CHROME_DESKTOP` naming PwrAgent
- * applies the wrong desktop settings, and `ELECTRON_RUN_AS_NODE` would turn
- * any Electron-based handler into a bare Node process.
+ * applies the wrong desktop settings, `NO_AT_BRIDGE` from Chromium hides it
+ * from screen readers, and `ELECTRON_RUN_AS_NODE` would turn any
+ * Electron-based handler into a bare Node process.
  */
-export function desktopLaunchEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function desktopLaunchEnvironment(
+  env: NodeJS.ProcessEnv,
+  startup: StartupEnvironment,
+): NodeJS.ProcessEnv {
   const launchEnv = stripParentPwrAgentDevAndElectronEnv(env);
+  restoreStartupEnvironment(launchEnv, startup);
   const originalDesktop = launchEnv.ORIGINAL_XDG_CURRENT_DESKTOP;
   if (originalDesktop !== undefined) {
     launchEnv.XDG_CURRENT_DESKTOP = originalDesktop;

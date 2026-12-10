@@ -25,6 +25,7 @@ import {
 } from "./linux-password-store";
 import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, session, shell } from "electron";
 import { openExternal } from "./open-external";
+import { restoreStartupEnvironmentAfterToolkit } from "./startup-environment";
 import { performance } from "node:perf_hooks";
 
 
@@ -1618,6 +1619,9 @@ export function bootstrapApp(): void {
   }
 
   app.whenReady().then(async () => {
+    // Before anything here starts a process: Chromium set NO_AT_BRIDGE
+    // while starting GTK, and children would inherit it.
+    restoreStartupEnvironmentAfterToolkit();
     watchSystemShutdown(() => {
       beginQuitInProgress("system-shutdown");
       // Like a process signal, OS shutdown cannot wait for the interactive
