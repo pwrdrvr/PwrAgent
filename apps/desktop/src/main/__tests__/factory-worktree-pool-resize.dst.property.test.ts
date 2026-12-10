@@ -51,6 +51,7 @@ async function racePoolResize(scheduler: fc.Scheduler, parked: number, raisedCap
       await scheduler.schedule(Promise.resolve(), "checkout repository lookup");
       return { cwd: "/repository", capacity: 0 };
     },
+    readDeliveryRemote: async () => null,
     readCapacity: () => capacity,
     allocatePath: async () => { throw new Error("Unexpected allocation"); },
     prepareReusedCheckout: async () => {},

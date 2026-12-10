@@ -25,6 +25,8 @@ type ReleaseCheckout = (
 interface FactoryWorktreePoolOptions {
   store: FactoryWorktreePoolStore;
   readPolicy: (projectKey: string) => Promise<{ cwd: string; capacity: number; baseRef?: string } | undefined>;
+  /** The remote Factory delivers through, or null for Local delivery. Rejects when it cannot be read. */
+  readDeliveryRemote: (projectKey: string) => Promise<string | null>;
   readCapacity: (projectKey: string, policyCapacity: number) => number;
   allocatePath: (repository: string, backend: AppServerBackendKind) => Promise<string>;
   prepareReusedCheckout: (slot: FactoryWorktreePoolSlot, prepare: (assertExclusive: () => void) => Promise<void>) => Promise<void>;
@@ -98,7 +100,9 @@ export function createFactoryWorktreePool(options: FactoryWorktreePoolOptions) {
     }
     if (!slot) return;
     try {
-      const base = await resolveFactoryPoolBase(repository, policy.baseRef);
+      const base = await resolveFactoryPoolBase(
+        repository, policy.baseRef, await options.readDeliveryRemote(input.projectKey),
+      );
       const reused = Boolean(slot.checkoutIdentity);
       const identity = slot.checkoutIdentity ?? await createFactoryPoolCheckout(repository, slot.path, base, assertAuthority);
       assertAuthority();
@@ -222,7 +226,9 @@ export function createFactoryWorktreePool(options: FactoryWorktreePoolOptions) {
         const resetting = current.state === "resetting" ? current : store.change(current, { state: "resetting" });
         if (!resetting) return;
         try {
-          const base = await resolveFactoryPoolBase(repository, policy.baseRef);
+          const base = await resolveFactoryPoolBase(
+            repository, policy.baseRef, await options.readDeliveryRemote(current.projectKey),
+          );
           await resetFactoryPoolCheckout({
             repository, checkout, identity: checkoutIdentity, base, branch, assertExclusive: assertCurrent, verifySnapshot,
           });

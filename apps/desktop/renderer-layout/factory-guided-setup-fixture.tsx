@@ -63,6 +63,8 @@ if (atlassianFixture) {
       : { sites: [{ id: "c-acme", site: "acme.atlassian.net", name: "Acme" }] },
   };
 }
+/** The ref Local delivery lands into; a long one checks the delivery strip wraps. */
+const localBaseRef = params.get("localBase") ?? "refs/remotes/origin/main";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 
@@ -275,6 +277,12 @@ const intakeOptions = [
   ...(atlassianFixture
     ? [{ id: "atlassian", kind: "atlassian" as const, label: "Jira", detail: "ATL", connected: true, enabled: true }]
     : []),
+];
+
+// The operator's local-only checkout: no GitHub remote and Linear not connected.
+const localIntakeOptions = [
+  { id: "local", kind: "todo" as const, label: "To-dos", detail: "Deferred to-dos from threads", connected: true, enabled: true },
+  { id: "linear", kind: "linear" as const, label: "Linear", detail: "Not connected", connected: false, enabled: false },
 ];
 
 const gates = deriveFactoryLandingGates({
@@ -694,8 +702,9 @@ function GuidedSetupSceneApp() {
                   ) : (
                     <FactorySetupChecklist
                       progress={progress}
-                      projectName={isRemote ? "atlas-core" : "atlas"}
-                      selectedStep="track"
+                      projectName={localDelivery ? "Dormer" : isRemote ? "atlas-core" : "atlas"}
+                      selectedStep={localDelivery ? "workflow" : "track"}
+                      localOnly={localDelivery}
                       remoteOwnerLabel={isRemote ? REMOTE_HOST.label : undefined}
                       onSelectStep={() => undefined}
                     />
@@ -731,7 +740,7 @@ function GuidedSetupSceneApp() {
                       receipt={receipt}
                       plan={plan}
                       prTiming="early"
-                      intakeSources={intakeOptions}
+                      intakeSources={localDelivery ? localIntakeOptions : intakeOptions}
                       {...(atlassianFixture
                         ? {
                           atlassianScope: { atlassianSite: "acme.atlassian.net", atlassianProjectKey: "ATL" },
@@ -742,7 +751,8 @@ function GuidedSetupSceneApp() {
                       gates={gates}
                       autopilotMode={authority ? "semi_auto" : "off"}
                       localOnly={localDelivery}
-                      localBaseBranch="main"
+                      localBaseBranch={localDelivery ? localBaseRef : "main"}
+                      worktreePoolSize={localDelivery ? 0 : undefined}
                       verifyCommands={["pnpm lint", "pnpm test"]}
                       openPrAuthority="ask"
                       openPrCeiling="ask"
@@ -754,6 +764,7 @@ function GuidedSetupSceneApp() {
                       now={NOW}
                       onAdvanceStep={() => undefined}
                       onSaveWorkflowAndIntake={() => undefined}
+                      onEditWorkflow={localDelivery ? () => undefined : undefined}
                       onApprovePlan={() => undefined}
                       onSaveAuthority={() => undefined}
                     />

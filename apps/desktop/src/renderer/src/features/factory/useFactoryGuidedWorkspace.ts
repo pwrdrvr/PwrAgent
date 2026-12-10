@@ -4,6 +4,7 @@ import type { FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-deliv
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import {
   deriveFactoryAuthoritySummary,
   deriveFactoryDryRunPlan,
@@ -352,7 +353,7 @@ export function useFactoryGuidedWorkspace(
       status,
       firstReadAt: fleetEntry?.inventory?.authority.observedAt ?? Date.now(),
       checkoutPath: primaryProject.path || repoSlug,
-      branch: localOnly ? autopilotSnapshot?.policy.source.ref.replace(/^refs\/heads\//, "") || "main" : "main",
+      branch: localOnly ? formatLocalBranchRef(autopilotSnapshot?.policy.source.ref ?? "") || "main" : "main",
       owner: actingOwner,
       remote: Boolean(primaryProject.remoteOnly),
       localOnly,

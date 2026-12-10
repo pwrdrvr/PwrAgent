@@ -93,6 +93,7 @@ async function makeFixture() {
       prepareReusedCheckout,
       readCapacity: () => capacity,
       readPolicy: async () => ({ cwd: repository, capacity }),
+      readDeliveryRemote: async () => null,
       allocatePath,
       shouldRecover: async () => true,
       releaseCheckout,

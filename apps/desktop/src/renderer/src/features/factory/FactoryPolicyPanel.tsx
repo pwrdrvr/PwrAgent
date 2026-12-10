@@ -2,6 +2,7 @@ import { FactoryWarmWorktreePool } from "./FactoryWarmWorktreePool";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { MaterializeDirectoryLaunchpadResponse } from "@pwragent/shared/contracts/agent";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { formatGitBranchRef } from "@pwragent/shared/git-branch-ref";
 import type {
   FactoryAutopilotProjectSnapshot,
   FactoryLocalProjectPolicy,
@@ -1455,7 +1456,7 @@ export function FactoryPolicyPanel(props: {
         <div>
           {!props.embedded ? <h2>Autopilot policy &amp; observe ledger</h2> : null}
           <p className="factory-context">
-            Read from default branch <code>{policy.source.ref}</code> @ <code>{shortOid}</code>
+            Read from default branch <code>{formatGitBranchRef(policy.source.ref)}</code> @ <code>{shortOid}</code>
             {policy.source.found ? " · .pwragent/FACTORY.md" : " · defaults (no .pwragent/FACTORY.md on default branch)"}
           </p>
         </div>

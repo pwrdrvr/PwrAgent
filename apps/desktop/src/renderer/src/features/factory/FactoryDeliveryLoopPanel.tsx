@@ -13,6 +13,7 @@ import {
   FACTORY_DELIVERY_LOOP_COLUMNS,
   FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   mapDeliveryStateToColumn,
+  resolveFactoryTrackerAvailability,
   type FactoryDeliveryLoopAttemptCategory,
   type FactoryDeliveryLoopCaps,
   type FactoryDeliveryLoopCommand,
@@ -692,7 +693,9 @@ export function FactoryDeliveryLoopPanel(props: {
     linearTeamKey: config.linearTeamKey ?? null,
     linearProjectId: config.linearProjectId ?? null,
   };
-  const linearEnabled = config.enabledTrackers?.includes("linear") ?? true;
+  // An unconnected Linear has no lists to read and no scope to edit.
+  const linearEnabled = resolveFactoryTrackerAvailability(snapshot).linear
+    && (config.enabledTrackers?.includes("linear") ?? true);
   const linearDraft = useLinearScopeDraft(snapshot.projectKey, linearScope, (next) => {
     const teamChanged = next.linearTeamKey !== linearScope.linearTeamKey;
     void onCommand({

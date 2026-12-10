@@ -873,6 +873,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
     resolveProjectRepository: (projectKey) => service.resolveFactoryProjectOrigin(projectKey),
+    resolvePolicySelection: (projectKey) => service.resolveFactoryPolicySelection(projectKey),
     requireExactHeadReview: () => settings.resolveFactoryRequireExactHeadReview(),
     readLocalPolicy: (key) => getDesktopConfigStore().read("factory").projectPolicies?.[key],
     updateLocalPolicy: async (projectKey, patch) => {
@@ -2272,6 +2273,7 @@ wireOwnerRendererEvents();
       registry, deliveryLoopStore,
       leaseHeld: () => isRunning() && federationLease.snapshot().leaseHeld,
       readRepoPolicy: factoryAutopilot ? (projectKey) => factoryAutopilot.readPolicy(projectKey) : undefined,
+      readDeliveryRemote: (projectKey) => service.resolveFactoryDeliveryRemoteName(projectKey),
     });
     ownerSubscriptions.add(unsubscribe);
     void federationStarted.then(recoverPool);
