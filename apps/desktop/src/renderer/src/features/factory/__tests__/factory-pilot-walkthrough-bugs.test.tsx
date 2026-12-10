@@ -15,7 +15,7 @@ import type {
 } from "@pwragent/shared/factory-projection";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import { FactoryBacklogView } from "../FactoryBacklogView";
-import { useFactoryDeliveryLoops } from "../FactoryDeliveryLoopPanel";
+import { useFactoryDeliveryLoops } from "../useFactoryDeliveryLoops";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { FactoryLocalDrawer } from "../FactoryLocalDrawer";
 import { FactoryLocalAutopilotPanel } from "../FactoryPolicyPanel";

@@ -393,6 +393,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
             state: "in_progress" as const,
             url: "https://linear.app/pwr/issue/PWR-101",
             blockedBy: [],
+            attempts: createEmptyDeliveryLoopAttempts(),
             pr: { number: 5083, state: "open" as const },
           },
           {
@@ -402,6 +403,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
             state: "in_progress" as const,
             url: "https://linear.app/pwr/issue/PWR-102",
             blockedBy: [],
+            attempts: createEmptyDeliveryLoopAttempts(),
           },
           {
             id: "iss-3",
@@ -410,6 +412,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
             state: "todo" as const,
             url: "https://linear.app/pwr/issue/PWR-103",
             blockedBy: [],
+            attempts: createEmptyDeliveryLoopAttempts(),
           },
         ],
       };
@@ -562,6 +565,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
             state: "in_progress" as const,
             url: "https://linear.app/eng/issue/ENG-99",
             blockedBy: [],
+            attempts: createEmptyDeliveryLoopAttempts(),
             pr: { number: 777, state: "open" as const },
           },
         ],
@@ -1085,6 +1089,69 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       />,
     );
     expect(within(loopCard).getByText("Saved to this profile")).toBeVisible();
+  });
+
+  it("collapses the enrolled loop's safeguards in the Delivery loop card and sends their commands through it", async () => {
+    const onCommand = vi.fn(async () => true);
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      availableTrackers: { local: true, github: true, linear: false },
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
+        enrolled: true,
+        enabledTrackers: ["local"],
+        ownerLogins: [],
+      },
+      issues: [],
+    };
+    const view = render(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={snapshot}
+        onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    const loopCard = screen.getByTestId("factory-delivery-loop");
+    const safeguards = within(loopCard).getByTestId("factory-delivery-loop-safeguards");
+    expect(within(safeguards).getByText(/Default reviewer trust/)).toBeVisible();
+    expect(within(safeguards).queryByRole("region", { name: "Budgets" })).toBeNull();
+
+    fireEvent.click(within(safeguards).getByRole("button", { name: "Safeguards details" }));
+    expect(within(safeguards).getByRole("region", { name: "Budgets" })).toBeVisible();
+    fireEvent.click(within(safeguards).getByRole("button", { name: "Add login" }));
+    fireEvent.change(within(safeguards).getByLabelText("GitHub login"), { target: { value: "ops-lead" } });
+    await act(async () => {
+      fireEvent.click(within(safeguards).getByRole("button", { name: "Add" }));
+    });
+    expect(onCommand).toHaveBeenCalledWith({
+      action: "add_owner_login",
+      projectKey: pwrAgntProject.key,
+      login: "ops-lead",
+    });
+
+    // A project that is not enrolled has no safeguards to show.
+    view.rerender(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={{ ...snapshot, config: { ...snapshot.config, enrolled: false } }}
+        onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined}
+      />,
+    );
+    expect(screen.queryByTestId("factory-delivery-loop-safeguards")).toBeNull();
   });
 
   it("enrolling does not re-send an unchanged repo linearTeamKey as a profile override", async () => {

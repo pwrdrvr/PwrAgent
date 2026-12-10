@@ -745,6 +745,7 @@ const api: Partial<DesktopApi> = {
         enrolled: true,
         mode: "live",
         caps: { ...baseCfg.caps, perTick: { ...baseCfg.caps.perTick, implement: 2 } },
+        ownerLogins: ["rivera-ops"],
       },
       issues: [
         {
@@ -756,7 +757,25 @@ const api: Partial<DesktopApi> = {
           labels: ["factory"],
           updatedAt: NOW - 15 * MIN,
           preflightStatus: "none",
-          attempts: { implement: 1, ciFix: 0, reviewFix: 0, mergeQueueFix: 0, noCiTicks: 0, reviewerBootRetries: 0, total: 1, infra: 0, refundedTotal: 0, refundedBy: {}, failureLog: [], resetCount: 0 },
+          attempts: {
+            implement: 1, ciFix: 2, reviewFix: 0, mergeQueueFix: 0, noCiTicks: 0, reviewerBootRetries: 0, total: 3,
+            infra: 1, refundedTotal: 1, refundedBy: { ci_fix: 1 }, resetCount: 0,
+            failureLog: [
+              {
+                at: NOW - 40 * MIN,
+                category: "ci_fix",
+                classification: "infra",
+                reason: "Provider rate limit (HTTP 429) after 52s",
+                refundedCategory: "ci_fix",
+              },
+              {
+                at: NOW - 20 * MIN,
+                category: "ci_fix",
+                classification: "functional",
+                reason: "desktop-renderer suite failed after 12m",
+              },
+            ],
+          },
           blockedBy: [],
           pr: {
             number: 5083,
