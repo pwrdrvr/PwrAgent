@@ -34,10 +34,13 @@ export interface FactoryViewBarMeasurements {
 export function resolveFactoryViewBarLayout(input: FactoryViewBarMeasurements): FactoryViewBarLayout {
   const inlineWidth = input.scopeMinWidth + input.inlineGap + input.tabsWidth + input.inlineGap + input.rightWidth;
   const stackedWidth = input.scopeMinWidth + input.stackedGap + input.rightWidth;
-  const fits: FactoryViewBarLayout = inlineWidth <= input.contentWidth
-    ? "inline"
-    : stackedWidth <= input.contentWidth ? "stacked" : "split";
-  return LAYOUT_RANK[fits] >= LAYOUT_RANK[input.minimum] ? fits : input.minimum;
+  // Start at the stylesheet's minimum and take the first layout whose row
+  // fits, so a layout the breakpoints force is still checked against its own
+  // width rather than inheriting an earlier layout's fit.
+  const minimumRank = LAYOUT_RANK[input.minimum];
+  if (minimumRank <= LAYOUT_RANK.inline && inlineWidth <= input.contentWidth) return "inline";
+  if (minimumRank <= LAYOUT_RANK.stacked && stackedWidth <= input.contentWidth) return "stacked";
+  return "split";
 }
 
 function parseLayout(value: string): FactoryViewBarLayout {

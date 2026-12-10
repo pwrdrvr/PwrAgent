@@ -88,4 +88,18 @@ describe("resolveFactoryViewBarLayout", () => {
     expect(resolveFactoryViewBarLayout(input)).toBe("stacked");
     expect(resolveFactoryViewBarLayout({ ...input, contentWidth: 1256 })).toBe("inline");
   });
+
+  it("checks a forced stacked row against its own width", () => {
+    // Counterexample from review: inline fits but the stacked gap does not,
+    // so a stacked minimum must fall through to split.
+    expect(resolveFactoryViewBarLayout({
+      contentWidth: 10,
+      scopeMinWidth: 0,
+      tabsWidth: 0,
+      rightWidth: 0,
+      inlineGap: 0,
+      stackedGap: 11,
+      minimum: "stacked",
+    })).toBe("split");
+  });
 });
