@@ -7,9 +7,9 @@
  * never handles credentials.
  *
  * The hosted server lives at `https://mcp.atlassian.com/v2/mcp`. Atlassian
- * retires the `/v1/` endpoints on 2027-03-01, so a v1 connection still counts
- * (its tools have the same names) but is reported as `v1` so the UI can ask the
- * operator to move to v2.
+ * retires the `/v1/` endpoints on 2027-03-01. Until then a v1 connection still
+ * counts, because its tools have the same names. `atlassianMcpEndpointVersion`
+ * tells the generations apart; no surface reports a v1 connection yet.
  */
 
 // This package compiles without DOM or Node types. Every runtime it ships to
