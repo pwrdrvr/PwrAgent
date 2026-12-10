@@ -39,6 +39,7 @@ import {
 } from "./safety-buffering-session";
 import { applyThreadUsageDisplay, readThreadUsageDisplay, useThreadUsageDisplay } from "./useThreadUsageDisplay";
 import { backgroundThinkingRecheckAt, hasPendingInteraction, ThreadSessionCache } from "./thread-session-cache";
+import { transcriptMergeWork } from "./transcript-merge-work";
 import {
   anchorTurnUsageEntries,
   reconcileCompletedTurnUsageEntries,
@@ -668,6 +669,8 @@ function mergeTranscriptEntries(
   responseEntries: AppServerThreadEntry[],
   optimisticEntries: AppServerThreadEntry[]
 ): AppServerThreadEntry[] {
+  transcriptMergeWork.merges += 1;
+  transcriptMergeWork.liveRowVisits += optimisticEntries.length;
   if (optimisticEntries.length === 0) return anchorTurnUsageEntries(responseEntries);
   const optimisticTurnUsageIds = new Set(
     optimisticEntries
