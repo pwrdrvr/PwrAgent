@@ -127,6 +127,50 @@ describe("createGitDefaultBranchPolicyReader", () => {
     expect(merged.warnings.some((w) => w.includes(".pwragent/workflows/broken.md"))).toBe(true);
   });
 
+  // Before Git 2.48 (and with remote.<name>.followRemoteHEAD=never),
+  // `git remote add upstream … && git fetch upstream` records no
+  // refs/remotes/upstream/HEAD, unlike a clone. The policy for an upstream
+  // delivery remote must still come from upstream's default branch.
+  it.each(["main", "master"])(
+    "reads the delivery remote's %s branch when the remote has no HEAD ref",
+    async (defaultBranch) => {
+      const upstreamDir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-upstream-"));
+      const repoDir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-fork-"));
+      cleanups.push(() => rm(upstreamDir, { recursive: true, force: true }));
+      cleanups.push(() => rm(repoDir, { recursive: true, force: true }));
+
+      await git(upstreamDir, ["init", "-b", defaultBranch]);
+      await mkdir(path.join(upstreamDir, ".pwragent"), { recursive: true });
+      await writeFile(path.join(upstreamDir, ".pwragent/FACTORY.md"), "---\nautopilot:\n  mode: observe\n---\n\nUpstream.\n", "utf8");
+      await git(upstreamDir, ["add", ".pwragent"]);
+      await git(upstreamDir, ["commit", "-m", "Upstream policy"]);
+      const upstreamTip = (await git(upstreamDir, ["rev-parse", "HEAD"])).stdout.trim();
+
+      await git(repoDir, ["init", "-b", "feature"]);
+      await writeFile(path.join(repoDir, "README.md"), "fork\n", "utf8");
+      await git(repoDir, ["add", "README.md"]);
+      await git(repoDir, ["commit", "-m", "Fork commit"]);
+      await git(repoDir, ["remote", "add", "upstream", upstreamDir]);
+      await git(repoDir, ["fetch", "upstream"]);
+      // Git 2.48+ creates the ref on fetch; remove it to match older Git.
+      await git(repoDir, ["remote", "set-head", "upstream", "--delete"]);
+      expect((await git(repoDir, ["for-each-ref", "refs/remotes/upstream/HEAD"])).stdout).toBe("");
+
+      const spy = vi.spyOn(gitExecutable, "runGitCommand");
+      const parsed = await createGitDefaultBranchPolicyReader()
+        .readDefaultBranchPolicy(repoDir, { remote: "upstream" })
+        .finally(() => spy.mockRestore());
+      // The fallback candidates share the one for-each-ref: still 3 spawns.
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(parsed.policy.source).toMatchObject({
+        found: true,
+        ref: `refs/remotes/upstream/${defaultBranch}`,
+        commitOid: upstreamTip,
+      });
+      expect(parsed.policy.instructionsMarkdown).toBe("Upstream.");
+    },
+  );
+
   it("reads FACTORY.md and N workflow blobs in O(1) Git spawns, skips symlinks and >128 KiB blobs, and coalesces concurrent callers", async () => {
     const repoDir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-batch-"));
     cleanups.push(() => rm(repoDir, { recursive: true, force: true }));

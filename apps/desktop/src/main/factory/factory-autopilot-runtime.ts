@@ -363,7 +363,9 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
 async function resolveDefaultBranchTip(projectDir: string, remote?: string): Promise<{ ref: string; oid: string } | undefined> {
   const remotePrefix = `refs/remotes/${remote ?? "origin"}/`;
   const remoteHead = `${remotePrefix}HEAD`;
-  const candidates = remote ? [remoteHead] : DEFAULT_BRANCH_CANDIDATES;
+  // A remote added with `git remote add` before Git 2.48 has no HEAD ref, so
+  // fall back to its main or master tracking branch as for origin.
+  const candidates = remote ? [remoteHead, `${remotePrefix}main`, `${remotePrefix}master`] : DEFAULT_BRANCH_CANDIDATES;
   // Resolve all candidate refs (including `refs/remotes/origin/HEAD` symref target & commit OID)
   // in a single Git subprocess instead of up to 6 sequential spawns.
   const output = await git(projectDir, [
@@ -418,6 +420,11 @@ export interface FactoryAutopilotRuntimeOptions {
   leaseHeld(): boolean;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
   resolveProjectRepository?: (projectKey: string) => Promise<string | undefined>;
+  /**
+   * Where the project delivers: the local branch Local delivery lands into, a
+   * GitHub remote other than origin, or undefined for origin's default branch.
+   */
+  resolvePolicySelection?: (projectKey: string) => Promise<string | { remote: string } | undefined>;
   policyReader?: DefaultBranchPolicyReader;
   requireExactHeadReview?: () => boolean;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
@@ -1275,7 +1282,13 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     if (!projectDir) {
       throw new Error("Select a registered first-party Factory project.");
     }
-    const parsed = await policyReader.readDefaultBranchPolicy(projectDir);
+    // Read FACTORY.md from the branch the project delivers into, as the
+    // effective project policies do: Local delivery's local base branch, or
+    // the default branch of the GitHub remote Factory delivers through.
+    const selection = await options.resolvePolicySelection?.(projectKey).catch(() => undefined);
+    const parsed = selection
+      ? await policyReader.readDefaultBranchPolicy(projectDir, selection)
+      : await policyReader.readDefaultBranchPolicy(projectDir);
     const result = effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
     if (!options.requireExactHeadReview?.()) return result;
     return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };

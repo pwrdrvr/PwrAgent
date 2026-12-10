@@ -251,6 +251,7 @@ export const FACTORY_TRACKER_KINDS = [
   "local",
   "github",
   "linear",
+  "atlassian",
 ] as const;
 
 export type FactoryTrackerKind = (typeof FACTORY_TRACKER_KINDS)[number];
@@ -259,6 +260,28 @@ export interface FactoryDeliveryLoopTrackerAvailability {
   local: boolean;
   github: boolean;
   linear: boolean;
+  /** True only when an enabled Atlassian Rovo MCP connection exists on this machine. */
+  atlassian: boolean;
+}
+
+/**
+ * Which trackers are connected for a project, for every tracker kind. Surfaces
+ * show a tracker's card, scope controls and metadata reads only when this is
+ * true; an unconnected tracker gets at most a pointer to Settings.
+ */
+export function resolveFactoryTrackerAvailability(
+  snapshot: Pick<FactoryDeliveryLoopSnapshot, "availableTrackers" | "githubConnected" | "linearConnected" | "atlassianConnected">,
+): Record<FactoryTrackerKind, boolean> {
+  const reported: Partial<Record<FactoryTrackerKind, boolean>> = snapshot.availableTrackers ?? {};
+  const legacy: Partial<Record<FactoryTrackerKind, boolean>> = {
+    local: true,
+    github: snapshot.githubConnected ?? false,
+    linear: snapshot.linearConnected,
+    atlassian: snapshot.atlassianConnected ?? false,
+  };
+  return Object.fromEntries(
+    FACTORY_TRACKER_KINDS.map((kind) => [kind, reported[kind] ?? legacy[kind] ?? false]),
+  ) as Record<FactoryTrackerKind, boolean>;
 }
 
 /**
@@ -274,6 +297,8 @@ export interface FactoryDeliveryLoopConfigSources {
   redMain: FactoryDeliveryLoopConfigSource;
   linearScope?: FactoryDeliveryLoopConfigSource;
   linearScopeOverridesPolicy?: boolean;
+  atlassianScope?: FactoryDeliveryLoopConfigSource;
+  atlassianScopeOverridesPolicy?: boolean;
   /**
    * Present when the Delivery loop's stored profile choice overrides a value
    * the repository's `.pwragent/FACTORY.md` declares. `set_trackers` with
@@ -309,6 +334,15 @@ export interface FactoryDeliveryLoopConfig {
   linearTeamKey?: string | null;
   /** Project name, identifier, UUID, or null for a team-wide override. */
   linearProjectId?: string | null;
+  /**
+   * Atlassian cloud site (`example.atlassian.net`) or cloud ID. A stored null
+   * explicitly clears the repository default.
+   */
+  atlassianSite?: string | null;
+  /** Jira project key (`PROJ`). A stored null explicitly clears the repository default. */
+  atlassianProjectKey?: string | null;
+  /** Extra JQL ANDed onto the project scope. A stored null clears the repository default. */
+  atlassianJql?: string | null;
   /** Profile-local opt-in tracker sources. When omitted, all available trackers are active. */
   enabledTrackers?: FactoryTrackerKind[];
   /** When true, failed default-branch GitHub Actions runs enter unified GitHub intake. */
@@ -529,6 +563,7 @@ export const FACTORY_DELIVERY_LOOP_ISSUE_SOURCES = [
   "local_todo",
   "local_brief",
   "github",
+  "atlassian",
 ] as const;
 
 export type FactoryDeliveryLoopIssueSource = (typeof FACTORY_DELIVERY_LOOP_ISSUE_SOURCES)[number];
@@ -551,7 +586,7 @@ export interface FactoryDeliveryLoopIssueInput {
   source?: FactoryDeliveryLoopIssueSource;
   /** Work-item kind (standard issue, local to-do, local brief, or red-main CI failure). */
   kind?: "issue" | "todo" | "brief" | "red_main";
-  /** Optional external tracker or CI run URL for opening in Linear or GitHub. */
+  /** Optional external tracker or CI run URL for opening in Linear, Jira, or GitHub. */
   externalUrl?: string;
   /** Optional GitHub Actions red-main metadata when `kind === "red_main"`. */
   redMain?: FactoryDeliveryLoopRedMainMetadata;
@@ -747,6 +782,30 @@ export interface FactoryLinearScopeOptions {
   projects?: Array<{ id: string; name: string; identifier?: string; url?: string }>;
 }
 
+/** Jira issue counts for the configured scope, grouped like `FactoryLinearIssueCounts`. */
+export type FactoryAtlassianIssueCounts = FactoryLinearIssueCounts;
+
+export interface FactoryAtlassianSiteOption {
+  /** Atlassian cloud ID. */
+  id: string;
+  /** Site host, e.g. `example.atlassian.net`. */
+  site: string;
+  name: string;
+}
+
+export interface FactoryAtlassianScopeOptions {
+  sites?: FactoryAtlassianSiteOption[];
+  projects?: Array<{ key: string; name: string }>;
+  confluenceSpaces?: Array<{ key: string; name: string }>;
+}
+
+/** Confluence PRD context the repository's `.pwragent/FACTORY.md` points at. */
+export interface FactoryAtlassianPrdScope {
+  confluenceSpace?: string;
+  /** Page IDs or page URLs. */
+  prdPages: string[];
+}
+
 export interface FactoryDeliveryLoopExternalThread {
   threadRef: string;
   title: string;
@@ -790,6 +849,12 @@ export interface FactoryDeliveryLoopSnapshot {
   linearIssueCounts?: FactoryLinearIssueCounts;
   linearReadFailed?: boolean;
   githubConnected?: boolean;
+  /** Present only on machines with an Atlassian Rovo MCP connection. */
+  atlassianConnected?: boolean;
+  atlassianIssueCounts?: FactoryAtlassianIssueCounts;
+  atlassianReadFailed?: boolean;
+  /** Confluence PRD pages and space from repository policy, when any are declared. */
+  atlassianPrdScope?: FactoryAtlassianPrdScope;
   availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
   /** Provenance of the effective tracker selection and red-main intake. */
   configSources?: FactoryDeliveryLoopConfigSources;
@@ -856,6 +921,19 @@ export type FactoryDeliveryLoopCommand =
     projectKey: string;
     linearTeamKey?: string | null;
     linearProjectId?: string | null;
+    usePolicyDefaults?: true;
+  }
+  | {
+    /**
+     * Changes only the Jira scope; enrollment and mode stay as they are.
+     * Omit a field to retain it, send null to clear it, or send
+     * `usePolicyDefaults` to return to the repository's values.
+     */
+    action: "set_atlassian_scope";
+    projectKey: string;
+    atlassianSite?: string | null;
+    atlassianProjectKey?: string | null;
+    atlassianJql?: string | null;
     usePolicyDefaults?: true;
   }
   | {

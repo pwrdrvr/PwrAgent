@@ -76,6 +76,8 @@ export interface FactoryTrackerFetchResult {
   warnings: string[];
   workflowStatuses?: FactoryTrackerWorkflowStatus[];
   linearIssueCounts?: import("@pwragent/shared/factory-delivery-loop").FactoryLinearIssueCounts;
+  /** Jira issue counts for the fetched scope, grouped like `linearIssueCounts`. */
+  atlassianIssueCounts?: import("@pwragent/shared/factory-delivery-loop").FactoryAtlassianIssueCounts;
 }
 
 export interface FactoryTrackerTransitionStateInput {
@@ -117,7 +119,8 @@ export interface FactoryTrackerApplyLabelInput {
 /**
  * Unified tracker port (Symphony adapter pattern) in `owner-core`.
  * Every intake source — local/federated PwrAgent to-dos & work items,
- * GitHub Issues (+ red-main runs), and Linear — implements this single contract.
+ * GitHub Issues (+ red-main runs), Linear, and Jira (Atlassian Rovo MCP) —
+ * implements this single contract.
  */
 export interface FactoryTracker {
   readonly kind: FactoryTrackerKind;
@@ -138,6 +141,7 @@ export function trackerKindForIssueSource(
 ): FactoryTrackerKind {
   if (source === "local_todo" || source === "local_brief") return "local";
   if (source === "github") return "github";
+  if (source === "atlassian") return "atlassian";
   return "linear";
 }
 
@@ -148,8 +152,8 @@ export function normalizeEnabledTrackers(
   const set = new Set<FactoryTrackerKind>();
   for (const entry of trackers) {
     const lower = entry.trim().toLowerCase();
-    if (lower === "local" || lower === "github" || lower === "linear") {
-      set.add(lower);
+    if ((FACTORY_TRACKER_KINDS as readonly string[]).includes(lower)) {
+      set.add(lower as FactoryTrackerKind);
     }
   }
   return FACTORY_TRACKER_KINDS.filter((kind) => set.has(kind));
@@ -157,7 +161,7 @@ export function normalizeEnabledTrackers(
 
 /**
  * Resolves the active trackers for a project in canonical deterministic order
- * (`local`, `github`, `linear`). Profile-local `config.enabledTrackers` takes
+ * (`local`, `github`, `linear`, `atlassian`). Profile-local `config.enabledTrackers` takes
  * precedence over repo `.pwragent/FACTORY.md` `intake.trackers`; when neither
  * restricts sources, all registered/available trackers are enabled.
  */
@@ -210,6 +214,7 @@ export interface CompositeFactoryTrackerFetchResult {
   warnings: string[];
   linearWorkflowStatuses?: FactoryTrackerWorkflowStatus[];
   linearIssueCounts?: FactoryTrackerFetchResult["linearIssueCounts"];
+  atlassianIssueCounts?: FactoryTrackerFetchResult["atlassianIssueCounts"];
 }
 
 export interface CompositeFactoryTracker {
@@ -241,6 +246,9 @@ function inferTrackerKindFromId(id: string): FactoryTrackerKind | undefined {
   if (id.startsWith("github:") || /^#\d+$/.test(id)) {
     return "github";
   }
+  if (id.startsWith("atlassian:")) {
+    return "atlassian";
+  }
   if (/^[A-Za-z][A-Za-z0-9]*-\d+$/.test(id)) {
     return "linear";
   }
@@ -259,6 +267,7 @@ export function createCompositeFactoryTracker(
     ...(adapters.local ? { local: adapters.local } : {}),
     ...(adapters.github ? { github: adapters.github } : {}),
     ...(adapters.linear ? { linear: adapters.linear } : {}),
+    ...(adapters.atlassian ? { atlassian: adapters.atlassian } : {}),
   };
 
   function resolveAdapter(source?: FactoryDeliveryLoopIssueSource): FactoryTracker | undefined {
@@ -279,12 +288,13 @@ export function createCompositeFactoryTracker(
           return false;
         }
       };
-      const [local, github, linear] = await Promise.all([
+      const [local, github, linear, atlassian] = await Promise.all([
         checkKind("local"),
         checkKind("github"),
         checkKind("linear"),
+        checkKind("atlassian"),
       ]);
-      return { local, github, linear };
+      return { local, github, linear, atlassian };
     },
 
     async fetchCandidates(input): Promise<CompositeFactoryTrackerFetchResult> {
@@ -300,20 +310,24 @@ export function createCompositeFactoryTracker(
         local: [],
         github: [],
         linear: [],
+        atlassian: [],
       };
       const completeByKind: Record<FactoryTrackerKind, boolean> = {
         local: false,
         github: false,
         linear: false,
+        atlassian: false,
       };
       const succeededByKind: Record<FactoryTrackerKind, boolean> = {
         local: false,
         github: false,
         linear: false,
+        atlassian: false,
       };
       const warnings: string[] = [];
       let linearWorkflowStatuses: FactoryTrackerWorkflowStatus[] | undefined;
       let linearIssueCounts: FactoryTrackerFetchResult["linearIssueCounts"];
+      let atlassianIssueCounts: FactoryTrackerFetchResult["atlassianIssueCounts"];
 
       for (const kind of enabledKinds) {
         if (input.signal.aborted) {
@@ -336,6 +350,7 @@ export function createCompositeFactoryTracker(
             linearWorkflowStatuses = result.workflowStatuses;
           }
           if (kind === "linear") linearIssueCounts = result.linearIssueCounts;
+          if (kind === "atlassian") atlassianIssueCounts = result.atlassianIssueCounts;
         } catch (error) {
           if (input.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
             throw error;
@@ -345,7 +360,9 @@ export function createCompositeFactoryTracker(
             ? "Local work item sync failed"
             : kind === "github"
               ? "GitHub issue sync failed"
-              : "Linear sync failed";
+              : kind === "atlassian"
+                ? "Jira sync failed"
+                : "Linear sync failed";
           warnings.push(`${prefix}: ${detail}`);
         }
       }
@@ -368,6 +385,7 @@ export function createCompositeFactoryTracker(
         warnings,
         ...(linearWorkflowStatuses ? { linearWorkflowStatuses } : {}),
         ...(linearIssueCounts ? { linearIssueCounts } : {}),
+        ...(atlassianIssueCounts ? { atlassianIssueCounts } : {}),
       };
     },
 
@@ -384,6 +402,7 @@ export function createCompositeFactoryTracker(
         local: [],
         github: [],
         linear: [],
+        atlassian: [],
       };
       if (input.kind) {
         idsByKind[input.kind].push(...uniqueIds);

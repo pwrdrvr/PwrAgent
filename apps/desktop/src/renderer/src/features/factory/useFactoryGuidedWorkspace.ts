@@ -4,6 +4,7 @@ import type { FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-deliv
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import {
   deriveFactoryAuthoritySummary,
   deriveFactoryDryRunPlan,
@@ -36,6 +37,7 @@ import {
   type FactoryProjectSetupLocalState,
 } from "./factory-guided-setup-storage";
 import type { FactorySetupIntakeOption } from "./FactorySetupGuide";
+import { isAtlassianConfigured } from "./FactoryAtlassianScope";
 
 export interface UseFactoryGuidedWorkspaceInput {
   primaryProject?: FactoryProjectOption;
@@ -184,7 +186,23 @@ export function useFactoryGuidedWorkspace(
         enabled: linearConnected && enabledTrackers.includes("linear"),
       },
     ];
-    return options.filter((source) => !localOnly || source.kind === "todo" || source.kind === "linear");
+    // Jira is offered only on a machine with an Atlassian Rovo MCP connection.
+    if (isAtlassianConfigured(deliveryLoopSnapshot)) {
+      const { atlassianSite, atlassianProjectKey } = deliveryLoopSnapshot!.config;
+      options.push({
+        id: "atlassian",
+        kind: "atlassian",
+        label: "Jira",
+        detail: atlassianSite && atlassianProjectKey
+          ? `${atlassianProjectKey} on ${atlassianSite}`
+          : "Choose a site and project",
+        connected: true,
+        enabled: enabledTrackers.includes("atlassian"),
+      });
+    }
+    return options.filter((source) => (
+      !localOnly || source.kind === "todo" || source.kind === "linear" || source.kind === "atlassian"
+    ));
   }, [deliveryLoopSnapshot, localOnly, primaryProject?.origin]);
 
   const setupPlan = useMemo<FactoryDryRunPlan | undefined>(() => {
@@ -335,7 +353,7 @@ export function useFactoryGuidedWorkspace(
       status,
       firstReadAt: fleetEntry?.inventory?.authority.observedAt ?? Date.now(),
       checkoutPath: primaryProject.path || repoSlug,
-      branch: localOnly ? autopilotSnapshot?.policy.source.ref.replace(/^refs\/heads\//, "") || "main" : "main",
+      branch: localOnly ? formatLocalBranchRef(autopilotSnapshot?.policy.source.ref ?? "") || "main" : "main",
       owner: actingOwner,
       remote: Boolean(primaryProject.remoteOnly),
       localOnly,

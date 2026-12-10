@@ -263,6 +263,7 @@ export interface FactoryQueueRailProps {
   setupProjectName?: string;
   setupSelectedStep?: FactorySetupStepId;
   setupRemoteOwnerLabel?: string;
+  setupLocalOnly?: boolean;
   onSelectSetupStep?: (stepId: FactorySetupStepId) => void;
   onDismissSetup?: () => void;
   /** Pinned action receipts at the top of the rail (§6). */
@@ -312,6 +313,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     setupProjectName,
     setupSelectedStep,
     setupRemoteOwnerLabel,
+    setupLocalOnly,
     onSelectSetupStep,
     onDismissSetup,
     receipts,
@@ -447,6 +449,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
               projectName={setupProjectName}
               selectedStep={setupSelectedStep ?? (setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track")}
               remoteOwnerLabel={setupRemoteOwnerLabel}
+              localOnly={setupLocalOnly}
               onSelectStep={onSelectSetupStep}
             />
           ) : setupComplete && !showTrackPrompt ? (

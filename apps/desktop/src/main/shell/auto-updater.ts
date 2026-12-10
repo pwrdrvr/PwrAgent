@@ -1,5 +1,6 @@
 import { app, autoUpdater as electronNativeUpdater, BrowserWindow, ipcMain } from "electron";
 import electronUpdater from "electron-updater";
+import { relaunchDesktop } from "./desktop-relaunch";
 import { authorizeLinuxPackageUpdate, createLinuxPackageUpdater } from "./linux-package-updater";
 const autoUpdater = createLinuxPackageUpdater(electronUpdater.autoUpdater);
 import {
@@ -2272,7 +2273,7 @@ async function runDownloadedAppUpdateInstall(options?: {
       if (!installed) {
         installFailure = withLinuxUpdateHelp({
           status: "error" as const,
-          message: `Installation failed or authorization was canceled: ${installError ? summarizeUpdateError(installError) : "Package installation did not complete."}`,
+          message: installError ? summarizeUpdateError(installError) : "Package installation did not complete.",
         }, `v${version}`);
       }
       packageAuthorized = installed;
@@ -2298,7 +2299,7 @@ async function runDownloadedAppUpdateInstall(options?: {
           if (linuxUpdater) {
             // Authorization and installation succeeded before quit state was
             // committed. Arm relaunch only after teardown is complete.
-            app.relaunch();
+            relaunchDesktop();
             app.quit();
           } else if (process.platform === "win32") {
             // NSIS defaults to its visible wizard. Install silently and

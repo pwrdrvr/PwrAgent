@@ -74,7 +74,7 @@ const configureInputSchema = {
   required: ["projectKey", "action"],
   properties: {
     projectKey: setupProjectKey,
-    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_item_placement", "adopt_current_thread", "set_worktree_pool_size", "purge_worktree_pool"] },
+    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_atlassian_scope", "set_item_placement", "adopt_current_thread", "set_worktree_pool_size", "purge_worktree_pool"] },
     worktreePoolSize: { type: "integer", minimum: 0, maximum: 8 },
     workflowId: stepId,
     openPrAuthority: { type: "string", enum: FACTORY_OPEN_PR_AUTHORITIES },
@@ -103,6 +103,9 @@ const configureInputSchema = {
     },
     linearTeamKey: { anyOf: [{ ...stepId, maxLength: 64 }, { type: "null" }] },
     linearProjectId: { anyOf: [stepId, { type: "null" }] },
+    atlassianSite: { type: ["string", "null"] },
+    atlassianProjectKey: { type: ["string", "null"] },
+    atlassianJql: { type: ["string", "null"] },
     issueId: { type: "string", minLength: 1, maxLength: 256 },
     issueKeys: { type: "array", minItems: 1, maxItems: 100, items: stepId },
     executionTarget: { anyOf: [{ type: "string", enum: FACTORY_EXECUTION_TARGETS }, { type: "null" }] },
@@ -159,7 +162,7 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "read_factory_project_setup":
       return "Inspect the local project's default-branch Factory policy, workflows, skills, delivery loop and tracker readiness.";
     case "configure_factory_project_workflow":
-      return "Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
+      return "Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Set Linear or Jira intake scope. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
       return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
     case "read_factory_pr_evidence":

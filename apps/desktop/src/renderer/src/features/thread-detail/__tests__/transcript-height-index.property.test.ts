@@ -35,3 +35,29 @@ it("matches a linear layout after expanding, collapsing, jumping to a row and fo
     },
   ), { numRuns: 20 });
 });
+
+it("retains a mounted window only while it covers the viewport and its scroll reserve", () => {
+  fc.assert(fc.property(
+    fc.array(fc.integer({ min: 24, max: 400 }), { minLength: 25, maxLength: 60, size: "max" }),
+    fc.array(fc.integer({ min: -800, max: 800 }), { minLength: 8, maxLength: 20 }),
+    fc.integer({ min: 200, max: 1000 }),
+    (sizes, scrolls, height) => {
+      const index = new TranscriptHeightIndex(sizes);
+      const edges = [0];
+      for (const size of sizes) edges.push(edges.at(-1)! + size);
+      let top = 0;
+      let mounted = index.window(top, height);
+      const reserve = Math.max(160, height / 4);
+      for (const delta of scrolls) {
+        top = Math.max(0, Math.min(top + delta, edges.at(-1)! - height));
+        const needed = sizes.flatMap((_, i) =>
+          edges[i + 1]! > top - reserve && edges[i]! <= top + height + reserve ? [i] : []);
+        const fits = needed.every(row => row >= mounted[0] && row <= mounted[1]);
+        const next = index.window(top, height, sizes.length, mounted);
+        expect(next).toEqual(fits ? mounted : index.window(top, height));
+        expect(needed.every(row => row >= next[0] && row <= next[1])).toBe(true);
+        mounted = next;
+      }
+    },
+  ), { numRuns: 20 });
+});

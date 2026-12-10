@@ -1,7 +1,7 @@
 import { vi } from "vitest";
 
-// Shell tests mock Electron's `shell`. Keep those mocks in use on Linux,
-// where the real adapter starts desktop launchers directly.
+// Keep shell tests on their Electron mocks. The real Linux adapter can
+// contact the session bus and start desktop launchers.
 vi.mock("../../shell/open-external", async () => {
   const electron = await import("electron");
   return {

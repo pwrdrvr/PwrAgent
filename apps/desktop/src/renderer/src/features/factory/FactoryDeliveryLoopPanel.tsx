@@ -1,9 +1,19 @@
+import {
+  atlassianScopeChanges,
+  atlassianScopeFromSnapshot,
+  FactoryAtlassianPrdBadge,
+  FactoryAtlassianScopeFields,
+  formatAtlassianIssueCounts,
+  isAtlassianConfigured,
+  useAtlassianScopeOptions,
+} from "./FactoryAtlassianScope";
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, resolveLinearProjectOption, useLinearScopeDraft, useLinearScopeOptions } from "./FactoryLinearScope";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   FACTORY_DELIVERY_LOOP_COLUMNS,
   FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   mapDeliveryStateToColumn,
+  resolveFactoryTrackerAvailability,
   type FactoryDeliveryLoopAttemptCategory,
   type FactoryDeliveryLoopCaps,
   type FactoryDeliveryLoopCommand,
@@ -683,7 +693,9 @@ export function FactoryDeliveryLoopPanel(props: {
     linearTeamKey: config.linearTeamKey ?? null,
     linearProjectId: config.linearProjectId ?? null,
   };
-  const linearEnabled = config.enabledTrackers?.includes("linear") ?? true;
+  // An unconnected Linear has no lists to read and no scope to edit.
+  const linearEnabled = resolveFactoryTrackerAvailability(snapshot).linear
+    && (config.enabledTrackers?.includes("linear") ?? true);
   const linearDraft = useLinearScopeDraft(snapshot.projectKey, linearScope, (next) => {
     const teamChanged = next.linearTeamKey !== linearScope.linearTeamKey;
     void onCommand({
@@ -703,6 +715,25 @@ export function FactoryDeliveryLoopPanel(props: {
         awaitingProject={linearDraft.awaitingProject} onTeamChange={linearDraft.changeTeam} onChange={linearDraft.save} />
       {!linearDraft.awaitingProject && linearScope.linearTeamKey && isWholeTeamScope(linearScope, linearOptions) ? (
         <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} />
+      ) : null}
+    </div>
+  ) : null;
+  // Jira controls exist only on a machine with an Atlassian Rovo MCP connection.
+  const atlassianEnabled = isAtlassianConfigured(snapshot) && (config.enabledTrackers?.includes("atlassian") ?? true);
+  const atlassianScope = atlassianScopeFromSnapshot(snapshot);
+  const atlassianOptions = useAtlassianScopeOptions(atlassianEnabled, atlassianScope.atlassianSite);
+  const atlassianControls = atlassianEnabled ? (
+    <div className="factory-loop-card__scope-note">
+      <FactoryAtlassianScopeFields selection={atlassianScope} options={atlassianOptions} disabled={busy}
+        onChange={(next) => {
+          const changes = atlassianScopeChanges(atlassianScope, next);
+          if (changes) void onCommand({ action: "set_atlassian_scope", projectKey: snapshot.projectKey, ...changes });
+        }} />
+      <FactoryAtlassianPrdBadge scope={snapshot.atlassianPrdScope} />
+      {snapshot.atlassianIssueCounts && config.atlassianProjectKey ? (
+        <span className="factory-atlassian-counts">
+          Connected to Jira {config.atlassianProjectKey}: {formatAtlassianIssueCounts(snapshot.atlassianIssueCounts)}
+        </span>
       ) : null}
     </div>
   ) : null;
@@ -773,6 +804,7 @@ export function FactoryDeliveryLoopPanel(props: {
               </ol>
               {props.error ? <p className="factory-warning" role="alert">{props.error}</p> : null}
               {scopeControls}
+              {atlassianControls}
               <div className="factory-dl-empty__actions">
                 <button
                   type="button"
@@ -871,11 +903,13 @@ export function FactoryDeliveryLoopPanel(props: {
           {props.error ? <p className="factory-warning" role="alert">{props.error}</p> : null}
 
           {scopeControls}
+          {atlassianControls}
           <div className="factory-dl-enroll">
             <div>
               <h2>
                 Delivery loop
                 {config.linearTeamKey ? ` · Linear ${config.linearTeamKey}${linearProjectName ? ` / ${linearProjectName}` : " (whole team)"}` : ""}
+                {atlassianEnabled && config.atlassianProjectKey ? ` · Jira ${config.atlassianProjectKey}` : ""}
               </h2>
               <p>
                 {liveAvailable ? (

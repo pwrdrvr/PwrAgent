@@ -219,7 +219,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: true,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: true },
+      availableTrackers: { local: true, github: true, linear: true, atlassian: false },
       liveExecutionAvailable: true,
       config: {
         ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key, { linearTeamKey: "PWR" }),
@@ -247,7 +247,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
       projectKey: docsProject.key,
       linearConnected: false,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: false },
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
       liveExecutionAvailable: true,
       config: {
         ...defaultFactoryDeliveryLoopConfig(docsProject.key),
@@ -377,7 +377,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: true,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: true },
+      availableTrackers: { local: true, github: true, linear: true, atlassian: false },
       liveExecutionAvailable: true,
       config: {
         ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key, { linearTeamKey: "PWR" }),
@@ -973,7 +973,7 @@ describe("PR #5268 review findings regressions", () => {
       projectKey: docsProject.key,
       linearConnected: true,
       githubConnected: false,
-      availableTrackers: { local: true, github: false, linear: true },
+      availableTrackers: { local: true, github: false, linear: true, atlassian: false },
       liveExecutionAvailable: true,
       config: {
         ...defaultFactoryDeliveryLoopConfig(docsProject.key, { linearTeamKey: "DOC" }),

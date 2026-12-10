@@ -6090,6 +6090,31 @@ class DesktopAppServerService {
     }
   }
 
+  /**
+   * The branch Autopilot reads a project's policy from: Local delivery's local
+   * base branch, the GitHub remote Factory delivers through when it is not
+   * origin, or undefined for origin's default branch.
+   */
+  async resolveFactoryPolicySelection(projectKey: string): Promise<string | { remote: string } | undefined> {
+    const project = await this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true }).catch(() => undefined);
+    if (!project?.path || project.remoteOnly) return undefined;
+    if (project.origin) return project.origin.remoteName ? { remote: project.origin.remoteName } : undefined;
+    return await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
+  }
+
+  /**
+   * The remote Factory delivers through: `origin` or another GitHub remote, or
+   * null for Local delivery. Reads the checkout fresh so a pool base never comes
+   * from a stale delivery mode, and rejects when the project cannot be read.
+   */
+  async resolveFactoryDeliveryRemoteName(projectKey: string): Promise<string | null> {
+    const project = await this.resolveFactoryProject(projectKey, createScopedSshResolver(), {
+      fallbackToCachedOriginOnThrottle: true,
+    });
+    if (!project?.path || project.remoteOnly) throw new Error("The Factory project has no local checkout.");
+    return project.origin ? project.origin.remoteName ?? "origin" : null;
+  }
+
   async resolveFactoryProjectOrigin(projectKey: string): Promise<string | undefined> {
     const project = await this.resolveFactoryProject(projectKey, undefined, {
       fallbackToCachedOriginOnThrottle: true,

@@ -33,6 +33,11 @@ import {
 import type { FactoryWorkItemDagStore } from "@pwragent/owner-core/factory-work-item-dag";
 import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
 import {
+  normalizeAtlassianJql,
+  normalizeAtlassianSite,
+  normalizeJiraProjectKey,
+} from "@pwragent/shared/factory-atlassian-scope";
+import {
   computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
@@ -57,6 +62,9 @@ import {
   type FactoryDeliveryLoopIssueAttempts,
   type FactoryDeliveryLoopIssueInput,
   type FactoryLinearIssueCounts,
+  type FactoryAtlassianIssueCounts,
+  type FactoryAtlassianPrdScope,
+  type FactoryAtlassianScopeOptions,
   type FactoryLinearScopeOptions,
   type FactoryDeliveryLoopIssueSource,
   type FactoryDeliveryLoopLiveTask,
@@ -159,6 +167,16 @@ export interface FactoryDeliveryLoopSyncResult {
   fullLinearSync?: boolean;
   /** True when the GitHub sync returned the complete active issue set (not truncated or failed). */
   githubFullSync?: boolean;
+  atlassianIssueCounts?: FactoryAtlassianIssueCounts;
+  /** True when a configured Jira scope could not be read. */
+  atlassianReadFailed?: boolean;
+  /**
+   * Jira issue IDs this read returned for the current site, project, and JQL.
+   * Retained Jira rows outside it are history, never dispatch or adoption candidates.
+   */
+  fetchedAtlassianIssueIds?: ReadonlySet<string>;
+  /** Fetched Jira issue IDs whose links were not fully read; they hold until a read sees every blocker. */
+  unhydratedAtlassianIssueIds?: ReadonlySet<string>;
   /** Ordered ready-front node IDs hydrated from the work-item DAG. */
   readyFrontIds?: string[];
   /** Task IDs freshly confirmed actively running on their executing host during this sync. */
@@ -174,8 +192,63 @@ export interface FactoryDeliveryLoopSyncResult {
   };
 }
 
+/** Identifies the tracker scope (Linear and Jira) a read or observation belongs to. */
 function linearScopeKey(config: FactoryDeliveryLoopConfig | undefined): string {
-  return JSON.stringify([config?.linearTeamKey, config?.linearProjectId]);
+  return JSON.stringify([
+    config?.linearTeamKey,
+    config?.linearProjectId,
+    config?.atlassianSite,
+    config?.atlassianProjectKey,
+    config?.atlassianJql,
+  ]);
+}
+
+/**
+ * Keeps a Jira row only while its key belongs to the configured Jira project
+ * and its ID to the configured site; a cleared or changed project or site
+ * hides the previous scope's rows.
+ */
+function isInAtlassianScope(config: FactoryDeliveryLoopConfig, issue: FactoryDeliveryLoopIssueInput): boolean {
+  const projectKey = config.atlassianProjectKey;
+  if (typeof projectKey !== "string" || !issue.key.toUpperCase().startsWith(`${projectKey.toUpperCase()}-`)) return false;
+  const site = normalizeAtlassianSite(config.atlassianSite);
+  return site === undefined || issue.id.startsWith(`atlassian:${site}:`);
+}
+
+/**
+ * Narrows synced Jira rows to the issues this read returned, so a JQL filter,
+ * a site change, or a partial read never dispatches retained history. With
+ * `unhydrated`, it also holds issues whose blockers were not fully read.
+ */
+function restrictAtlassianToFetched<T extends { id: string; source?: string }>(
+  issues: T[],
+  fetched: ReadonlySet<string> | undefined,
+  unhydrated?: ReadonlySet<string>,
+): T[] {
+  if (!issues.some((issue) => issue.source === "atlassian")) return issues;
+  return issues.filter((issue) => (
+    issue.source !== "atlassian"
+    || (fetched !== undefined && fetched.has(issue.id) && !unhydrated?.has(issue.id))
+  ));
+}
+
+/**
+ * Drops Jira rows on a machine without an Atlassian Rovo MCP connection.
+ * Rows persisted while a connection existed are neither shown nor
+ * dispatched until it returns.
+ */
+function withoutUnavailableAtlassian<T extends { source?: string }>(
+  issues: T[],
+  availableTrackers: FactoryDeliveryLoopTrackerAvailability | undefined,
+): T[] {
+  if (availableTrackers?.atlassian === true) return issues;
+  return issues.some((issue) => issue.source === "atlassian")
+    ? issues.filter((issue) => issue.source !== "atlassian")
+    : issues;
+}
+
+function isAtlassianIssueId(id: string): boolean {
+  return id.startsWith("atlassian:");
 }
 
 function restrictLinearIntake(
@@ -183,8 +256,11 @@ function restrictLinearIntake(
   issues: FactoryDeliveryLoopIssueInput[],
   fetchedIds?: ReadonlySet<string>,
 ): FactoryDeliveryLoopIssueInput[] {
-  if (!config.linearProjectId && config.linearTeamKey !== null && fetchedIds === undefined) return issues;
-  return issues.filter((issue) => (
+  const scoped = issues.some((issue) => issue.source === "atlassian")
+    ? issues.filter((issue) => issue.source !== "atlassian" || isInAtlassianScope(config, issue))
+    : issues;
+  if (!config.linearProjectId && config.linearTeamKey !== null && fetchedIds === undefined) return scoped;
+  return scoped.filter((issue) => (
     (issue.source !== undefined && issue.source !== "linear")
     || (config.linearTeamKey !== null && fetchedIds?.has(issue.id))
   ));
@@ -262,6 +338,8 @@ export interface FactoryDeliveryLoopLivePorts {
     action: FactoryDeliveryLoopPlannedAction;
     issue: FactoryDeliveryLoopIssueInput;
     policy?: FactoryPolicy;
+    /** The effective config: stored settings over the repository policy. */
+    config?: FactoryDeliveryLoopConfig;
   }) => Promise<FactoryDeliveryLoopDispatchResult | void>;
   /** Interrupt an actively running turn without deleting its worktree. */
   interruptTask?: (input: FactoryDeliveryLoopCancelTaskInput) => Promise<void>;
@@ -313,6 +391,9 @@ export interface FactoryDeliveryLoopLivePorts {
     issue: FactoryDeliveryLoopIssueInput;
     existingIssues: readonly FactoryDeliveryLoopIssueInput[];
     specNeededThreshold?: number;
+    /** The tick's effective config and policy, for Confluence PRD context. */
+    config?: FactoryDeliveryLoopConfig;
+    policy?: FactoryPolicy;
   }) => Promise<DeliveryLoopIntakeTriageResult>;
   /** Optional hook to materialize proposed subtasks as tracked child blockers. */
   createSubtasks?: (input: {
@@ -329,6 +410,8 @@ export interface FactoryDeliveryLoopRuntimeOptions {
   readRepoThreads?: (projectKey: string) => Promise<readonly FactoryRepoThread[]>;
   readLinearTeamKey?: (projectKey: string) => Promise<string | undefined>;
   readLinearScopeOptions?: (teamKey: string | undefined, signal: AbortSignal) => Promise<FactoryLinearScopeOptions>;
+  /** Sites, Jira projects and Confluence spaces; served from an in-memory cache, never SQLite. */
+  readAtlassianScopeOptions?: (site: string | undefined, signal: AbortSignal) => Promise<FactoryAtlassianScopeOptions>;
   readRepoPolicy?: (projectKey: string) => Promise<ParsedFactoryPolicy | undefined>;
   checkTrackerAvailability?: (input: {
     projectKey: string;
@@ -376,6 +459,7 @@ export interface FactoryDeliveryLoopRuntime {
   enrollDryRun(args: { projectKey: string; linearTeamKey?: string; linearProjectId?: string }): Promise<FactoryDeliveryLoopConfig>;
   command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot>;
   readLinearScopeOptions(rawTeamKey?: unknown): Promise<FactoryLinearScopeOptions>;
+  readAtlassianScopeOptions(rawSite?: unknown): Promise<FactoryAtlassianScopeOptions>;
   adoptCoordinatorThread(input: { projectKey: string; threadRef: string; issueKeys: string[] }): Promise<FactoryDeliveryLoopSnapshot>;
   evaluateTick(input: {
     projectKey: string;
@@ -396,6 +480,9 @@ export interface FactoryDeliveryLoopRuntime {
 const POLICY_DERIVED_DELIVERY_LOOP_KEYS = [
   "linearTeamKey",
   "linearProjectId",
+  "atlassianSite",
+  "atlassianProjectKey",
+  "atlassianJql",
   "enabledTrackers",
   "redMainEnabled",
   "specNeededThreshold",
@@ -459,6 +546,12 @@ function resolveDeliveryLoopConfigSources(
   const redMainStored = stored?.redMainEnabled !== undefined;
   const hasScopeOverride = stored?.linearProjectId !== undefined || stored?.linearTeamKey !== undefined;
   const hasPolicyScope = policy?.intake.linearTeam !== undefined || policy?.intake.linearProject !== undefined;
+  const hasAtlassianOverride = stored?.atlassianSite !== undefined
+    || stored?.atlassianProjectKey !== undefined
+    || stored?.atlassianJql !== undefined;
+  const hasPolicyAtlassian = policy?.intake.atlassianSite !== undefined
+    || policy?.intake.atlassianProject !== undefined
+    || policy?.intake.atlassianJql !== undefined;
   const overridesRepo = {
     trackers: trackersStored && trackersFallback === "repo",
     redMain: redMainStored && redMainFallback === "repo",
@@ -470,6 +563,10 @@ function resolveDeliveryLoopConfigSources(
     ...(hasScopeOverride || hasPolicyScope ? {
       linearScope: hasScopeOverride || policy?.intake.linearScopeFromProfile ? "profile" : "repo",
       ...(hasScopeOverride && hasPolicyScope ? { linearScopeOverridesPolicy: true } : {}),
+    } : {}),
+    ...(hasAtlassianOverride || hasPolicyAtlassian ? {
+      atlassianScope: hasAtlassianOverride ? "profile" : "repo",
+      ...(hasAtlassianOverride && hasPolicyAtlassian ? { atlassianScopeOverridesPolicy: true } : {}),
     } : {}),
     ...(overridesRepo.trackers || overridesRepo.redMain ? { overridesRepo } : {}),
   };
@@ -1349,6 +1446,40 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       }
       return { action, projectKey, linearTeamKey, linearProjectId };
     }
+    case "set_atlassian_scope": {
+      if (input.usePolicyDefaults === true) {
+        if (input.atlassianSite !== undefined || input.atlassianProjectKey !== undefined || input.atlassianJql !== undefined) {
+          throw new Error("Reset the Jira scope without supplying a site, project, or JQL.");
+        }
+        return { action, projectKey, usePolicyDefaults: true };
+      }
+      const parseScopeField = (
+        value: unknown,
+        normalize: (raw: unknown) => string | undefined,
+        label: string,
+      ): string | null | undefined => {
+        if (value === undefined || value === null) return value;
+        const normalized = normalize(value);
+        if (!normalized) throw new Error(`Invalid ${label}.`);
+        return normalized;
+      };
+      const atlassianSite = parseScopeField(input.atlassianSite, normalizeAtlassianSite, "Atlassian site");
+      const atlassianProjectKey = parseScopeField(input.atlassianProjectKey, normalizeJiraProjectKey, "Jira project key");
+      // An empty JQL string clears the filter, like null.
+      const atlassianJql = typeof input.atlassianJql === "string" && input.atlassianJql.trim() === ""
+        ? null
+        : parseScopeField(input.atlassianJql, normalizeAtlassianJql, "Jira JQL filter");
+      if (atlassianSite === undefined && atlassianProjectKey === undefined && atlassianJql === undefined) {
+        throw new Error("Set or clear the Atlassian site, Jira project, or JQL filter.");
+      }
+      return {
+        action,
+        projectKey,
+        ...(atlassianSite !== undefined ? { atlassianSite } : {}),
+        ...(atlassianProjectKey !== undefined ? { atlassianProjectKey } : {}),
+        ...(atlassianJql !== undefined ? { atlassianJql } : {}),
+      };
+    }
     case "set_enrolled":
       if (typeof input.enrolled !== "boolean") {
         throw new Error("set_enrolled requires a boolean 'enrolled' field.");
@@ -2031,7 +2162,11 @@ export function createFactoryDeliveryLoopRuntime(
     ids?: ReadonlySet<string>;
     counts?: FactoryLinearIssueCounts;
     failed?: boolean;
+    atlassianCounts?: FactoryAtlassianIssueCounts;
+    atlassianFailed?: boolean;
   }>();
+  // In-memory only: the PRD pointers the repo policy declared at the last read.
+  const atlassianPrdScopeByProject = new Map<string, FactoryAtlassianPrdScope>();
   const pendingTrackerReads = new Map<string, Promise<FactoryDeliveryLoopSyncResult>>();
   const linearScopeRevisionByProject = new Map<string, number>();
   const lastOpenPullRequestsByProject = new Map<string, readonly FactoryRepoPullRequest[]>();
@@ -2074,6 +2209,15 @@ export function createFactoryDeliveryLoopRuntime(
     const stored = store.readConfig(projectKey);
     const parsedPolicy = await options.readRepoPolicy?.(projectKey);
     const policy = parsedPolicy?.policy;
+    const prdPages = policy?.intake.atlassianPrdPages ?? [];
+    if (policy?.intake.confluenceSpace || prdPages.length > 0) {
+      atlassianPrdScopeByProject.set(projectKey, {
+        ...(policy?.intake.confluenceSpace ? { confluenceSpace: policy.intake.confluenceSpace } : {}),
+        prdPages: [...prdPages],
+      });
+    } else {
+      atlassianPrdScopeByProject.delete(projectKey);
+    }
     const policyTeamKey = linearTeamKeyHint
       ?? policy?.intake.linearTeam
       ?? await options.readLinearTeamKey?.(projectKey);
@@ -2115,6 +2259,18 @@ export function createFactoryDeliveryLoopRuntime(
   ): { config: FactoryDeliveryLoopConfig; configSources: FactoryDeliveryLoopConfigSources } {
     const effectiveTeamKey = stored?.linearTeamKey !== undefined ? stored.linearTeamKey : policyTeamKey;
     const effectiveProjectId = stored?.linearProjectId !== undefined ? stored.linearProjectId : policy?.intake.linearProject;
+    // A stored null clears the repo's Jira scope; undefined falls back to it.
+    const atlassianScope = {
+      ...(stored?.atlassianSite !== undefined || policy?.intake.atlassianSite !== undefined
+        ? { atlassianSite: stored?.atlassianSite !== undefined ? stored.atlassianSite : policy?.intake.atlassianSite }
+        : {}),
+      ...(stored?.atlassianProjectKey !== undefined || policy?.intake.atlassianProject !== undefined
+        ? { atlassianProjectKey: stored?.atlassianProjectKey !== undefined ? stored.atlassianProjectKey : policy?.intake.atlassianProject }
+        : {}),
+      ...(stored?.atlassianJql !== undefined || policy?.intake.atlassianJql !== undefined
+        ? { atlassianJql: stored?.atlassianJql !== undefined ? stored.atlassianJql : policy?.intake.atlassianJql }
+        : {}),
+    };
     const policyTrackers = policy?.intake.trackers !== undefined
       ? normalizeEnabledTrackers(policy.intake.trackers)
       : undefined;
@@ -2179,6 +2335,7 @@ export function createFactoryDeliveryLoopRuntime(
           : {}),
         ...(effectiveTeamKey !== undefined ? { linearTeamKey: effectiveTeamKey } : {}),
         ...(effectiveProjectId !== undefined ? { linearProjectId: effectiveProjectId } : {}),
+        ...atlassianScope,
         ...(stored.enabledTrackers === undefined && policyTrackers !== undefined
           ? { enabledTrackers: policyTrackers }
           : {}),
@@ -2202,6 +2359,7 @@ export function createFactoryDeliveryLoopRuntime(
             ...(mergedStageWip ? { stageWip: mergedStageWip } : {}),
           },
           ...(mergedPlacement ? { placement: mergedPlacement } : {}),
+          ...atlassianScope,
           ...(policy?.intake.label ? { releaseLabel: policy.intake.label } : {}),
           ...(policyTrackers !== undefined ? { enabledTrackers: policyTrackers } : {}),
           ...(policy?.intake.redMain !== undefined ? { redMainEnabled: policy.intake.redMain } : {}),
@@ -2279,20 +2437,36 @@ export function createFactoryDeliveryLoopRuntime(
       placementHosts?: FactoryPlacementHostSummary[];
       linearIssueCounts?: FactoryLinearIssueCounts;
       linearReadFailed?: boolean;
+      atlassianIssueCounts?: FactoryAtlassianIssueCounts;
+      atlassianReadFailed?: boolean;
       ownership?: ReturnType<typeof projectFactoryDeliveryOwnership>;
     },
   ): FactoryDeliveryLoopSnapshot {
-    let enrichedIssues = issues;
+    // Atlassian fields and rows exist only on machines with an Atlassian Rovo
+    // MCP connection, so an unconfigured machine renders no Jira chrome at all.
+    const atlassianConnected = trackerMeta?.availableTrackers?.atlassian === true;
+    const visibleIssues = withoutUnavailableAtlassian(issues, trackerMeta?.availableTrackers);
+    let enrichedIssues = visibleIssues;
     let readyFrontIds = readyFrontIdsOverride;
     if (dagStore && readyFrontIds === undefined) {
-      const projected = projectIssuesWithDag(projectKey, issues);
+      const projected = projectIssuesWithDag(projectKey, visibleIssues);
       enrichedIssues = projected.issues;
       readyFrontIds = projected.readyFrontIds;
     }
+    if (readyFrontIds && !atlassianConnected) {
+      readyFrontIds = readyFrontIds.filter((id) => !isAtlassianIssueId(id));
+    }
     const effectiveReclaim = trackerMeta?.lastReclaim ?? lastReclaimByProject.get(projectKey);
+    const atlassianPrdScope = atlassianConnected ? atlassianPrdScopeByProject.get(projectKey) : undefined;
     return {
       projectKey,
       linearConnected,
+      ...(atlassianConnected ? { atlassianConnected: true } : {}),
+      ...(atlassianConnected && trackerMeta?.atlassianIssueCounts
+        ? { atlassianIssueCounts: trackerMeta.atlassianIssueCounts }
+        : {}),
+      ...(atlassianConnected && trackerMeta?.atlassianReadFailed ? { atlassianReadFailed: true } : {}),
+      ...(atlassianPrdScope ? { atlassianPrdScope } : {}),
       ...(trackerMeta?.linearIssueCounts ? { linearIssueCounts: trackerMeta.linearIssueCounts } : {}),
       ...(trackerMeta?.linearReadFailed ? { linearReadFailed: true } : {}),
       ...(trackerMeta?.githubConnected !== undefined ? { githubConnected: trackerMeta.githubConnected } : {}),
@@ -2346,6 +2520,8 @@ export function createFactoryDeliveryLoopRuntime(
       ids: result.fetchedLinearIssueIds,
       counts: result.linearIssueCounts,
       failed: result.linearReadFailed,
+      atlassianCounts: result.atlassianIssueCounts,
+      atlassianFailed: result.atlassianReadFailed,
     };
     lastLinearObservationByProject.set(projectKey, observation);
     return observation;
@@ -2372,6 +2548,8 @@ export function createFactoryDeliveryLoopRuntime(
     let observedActiveTaskIdSet: Set<string> | undefined;
     let syncResult: FactoryDeliveryLoopSyncResult | undefined;
     let fetchedLinearIssueIds: ReadonlySet<string> | undefined;
+    let fetchedAtlassianIssueIds: ReadonlySet<string> | undefined;
+    let unhydratedAtlassianIssueIds: ReadonlySet<string> | undefined;
     let openPullRequests: readonly FactoryRepoPullRequest[] | undefined;
     if (input.issues) {
       currentIssues = [...input.issues];
@@ -2398,6 +2576,8 @@ export function createFactoryDeliveryLoopRuntime(
       if (openPullRequests) lastOpenPullRequestsByProject.set(input.projectKey, openPullRequests);
       observedActiveTaskIdSet = new Set(synced.observedActiveTaskIds ?? []);
       fetchedLinearIssueIds = synced.fetchedLinearIssueIds;
+      fetchedAtlassianIssueIds = synced.fetchedAtlassianIssueIds;
+      unhydratedAtlassianIssueIds = synced.unhydratedAtlassianIssueIds;
     } else {
       const projected = projectIssuesWithDag(input.projectKey, persistedIssues ?? []);
       currentIssues = projected.issues;
@@ -2435,8 +2615,9 @@ export function createFactoryDeliveryLoopRuntime(
       : initialResolved;
     let observation: ReturnType<typeof observeLinearScope> | undefined;
     if (scopeChanged() || (hydratedFromSync && linearScopeKey(initialResolved.config) !== linearScopeKey(config))) {
-      syncWarnings.push("Linear scope changed during sync. The next tick will use the updated scope.");
+      syncWarnings.push("Tracker scope changed during sync. The next tick will use the updated scope.");
       fetchedLinearIssueIds = new Set();
+      fetchedAtlassianIssueIds = new Set();
     } else if (syncResult) {
       observation = observeLinearScope(input.projectKey, config, syncResult);
     }
@@ -2444,6 +2625,8 @@ export function createFactoryDeliveryLoopRuntime(
       githubConnected, availableTrackers, configSources,
       linearIssueCounts: observation?.counts,
       linearReadFailed: observation?.failed,
+      atlassianIssueCounts: observation?.atlassianCounts,
+      atlassianReadFailed: observation?.atlassianFailed,
       ownership,
     };
     const effectiveDryRunOverride = input.dryRunOverride ?? (
@@ -2475,9 +2658,16 @@ export function createFactoryDeliveryLoopRuntime(
       }
     }
 
-    const scopedCandidates = () => hydratedFromSync
-      ? restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds)
-      : currentIssues;
+    const scopedCandidates = () => withoutUnavailableAtlassian(
+      hydratedFromSync
+        ? restrictAtlassianToFetched(
+          restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds),
+          fetchedAtlassianIssueIds,
+          unhydratedAtlassianIssueIds,
+        )
+        : currentIssues,
+      availableTrackers,
+    );
     let eligibleIssues = scopedCandidates();
     const rawTick = evaluateDeliveryLoopTick({
       config,
@@ -2877,6 +3067,8 @@ export function createFactoryDeliveryLoopRuntime(
                 issue,
                 existingIssues: eligibleIssues,
                 specNeededThreshold: config.specNeededThreshold,
+                config,
+                ...(policy ? { policy } : {}),
               });
               assertCurrentScope();
               const { decision, record } = triaged;
@@ -2977,6 +3169,7 @@ export function createFactoryDeliveryLoopRuntime(
                   action: planned,
                   issue,
                   ...(policy ? { policy } : {}),
+                  config,
                 });
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
@@ -3426,8 +3619,11 @@ export function createFactoryDeliveryLoopRuntime(
       const adoptable = new Set(row?.adoptableIssueKeys);
       const selectedKeys = new Set(issueKeys.map((key) => key.trim().toUpperCase()));
       const fetchedIds = synced?.fetchedLinearIssueIds;
-      const selected = restrictLinearIntake(config, issues, fetchedIds)
-        .filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
+      const inScope = restrictLinearIntake(config, issues, fetchedIds);
+      const selected = withoutUnavailableAtlassian(
+        synced ? restrictAtlassianToFetched(inScope, synced.fetchedAtlassianIssueIds) : inScope,
+        availableTrackers,
+      ).filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
       if (selected.length !== selectedKeys.size
         || new Set(selected.map((issue) => issue.key.toUpperCase())).size !== selectedKeys.size) {
         throw new Error("Each selected issue must identify a unique work item in this Factory project.");
@@ -3466,6 +3662,7 @@ export function createFactoryDeliveryLoopRuntime(
         {
           githubConnected, availableTrackers, configSources: current.configSources, ownership: updatedOwnership,
           linearIssueCounts: observation?.counts, linearReadFailed: observation?.failed,
+          atlassianIssueCounts: observation?.atlassianCounts, atlassianReadFailed: observation?.atlassianFailed,
         },
       );
     } finally {
@@ -3523,7 +3720,11 @@ export function createFactoryDeliveryLoopRuntime(
           }
         } catch (error) {
           if (error instanceof Error && error.name === "AbortError") throw error;
-          observed = { scope, failed: Boolean(config.linearTeamKey) };
+          observed = {
+            scope,
+            failed: Boolean(config.linearTeamKey),
+            atlassianFailed: Boolean(config.atlassianProjectKey),
+          };
         }
       }
       const scoped = restrictLinearIntake(config, baseIssues, observed?.ids);
@@ -3561,6 +3762,8 @@ export function createFactoryDeliveryLoopRuntime(
           configSources,
           linearIssueCounts: linearConnected ? observed?.counts : undefined,
           linearReadFailed: observed?.failed,
+          atlassianIssueCounts: observed?.atlassianCounts,
+          atlassianReadFailed: observed?.atlassianFailed,
           ownership,
           ...(placementHosts ? { placementHosts } : {}),
         },
@@ -3765,6 +3968,31 @@ export function createFactoryDeliveryLoopRuntime(
         if (cmd.action === "set_linear_scope" && cmd.linearProjectId !== undefined) {
           explicitPolicyKeys.add("linearProjectId");
           nextConfig.linearProjectId = cmd.linearProjectId;
+        }
+        break;
+      case "set_atlassian_scope":
+        // Scope only: enrollment and mode are carried over unchanged.
+        nextConfig = { ...current, updatedAt };
+        if (cmd.usePolicyDefaults) {
+          for (const key of ["atlassianSite", "atlassianProjectKey", "atlassianJql"] as const) {
+            clearedPolicyKeys.add(key);
+            delete nextConfig[key];
+          }
+          if (currentPolicy?.intake.atlassianSite !== undefined) nextConfig.atlassianSite = currentPolicy.intake.atlassianSite;
+          if (currentPolicy?.intake.atlassianProject !== undefined) nextConfig.atlassianProjectKey = currentPolicy.intake.atlassianProject;
+          if (currentPolicy?.intake.atlassianJql !== undefined) nextConfig.atlassianJql = currentPolicy.intake.atlassianJql;
+        }
+        if (cmd.atlassianSite !== undefined) {
+          explicitPolicyKeys.add("atlassianSite");
+          nextConfig.atlassianSite = cmd.atlassianSite;
+        }
+        if (cmd.atlassianProjectKey !== undefined) {
+          explicitPolicyKeys.add("atlassianProjectKey");
+          nextConfig.atlassianProjectKey = cmd.atlassianProjectKey;
+        }
+        if (cmd.atlassianJql !== undefined) {
+          explicitPolicyKeys.add("atlassianJql");
+          nextConfig.atlassianJql = cmd.atlassianJql;
         }
         break;
       case "set_enrolled":
@@ -4137,6 +4365,11 @@ export function createFactoryDeliveryLoopRuntime(
     readLinearScopeOptions: async (rawTeamKey) => {
       const teamKey = rawTeamKey === undefined ? undefined : requireText(rawTeamKey, "Linear team", 64);
       return await options.readLinearScopeOptions?.(teamKey, abortController.signal) ?? {};
+    },
+    readAtlassianScopeOptions: async (rawSite) => {
+      const site = rawSite === undefined || rawSite === null ? undefined : normalizeAtlassianSite(rawSite);
+      if (rawSite !== undefined && rawSite !== null && !site) throw new Error("Invalid Atlassian site.");
+      return await options.readAtlassianScopeOptions?.(site, abortController.signal) ?? {};
     },
     adoptCoordinatorThread: (input) => adoptThread(input, true),
     enrollDryRun,

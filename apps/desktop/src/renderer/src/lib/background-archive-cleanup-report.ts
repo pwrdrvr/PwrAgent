@@ -10,6 +10,7 @@ import type { BackgroundCleanupOutcome, BackgroundCleanupThread } from "./backgr
 import type { ThreadActionErrorContext } from "./thread-action-error-context";
 
 export const BACKGROUND_CLEANUP_REPORT_INTERVAL_MS = 5_000;
+export const BACKGROUND_CLEANUP_SUMMARY_ID = "background-archive-cleanup-summary";
 const MAX_RECENT_COMPLETIONS = 512;
 const MAX_OUTCOMES = 128;
 const MAX_RETAINED_CHARS = 256 * 1024;
@@ -138,8 +139,12 @@ export class BackgroundArchiveCleanupReport {
     this.retainedChars = 0;
   }
 
-  notice(): AppNoticeToastNotice | undefined {
-    if (this.dismissed || (this.kept === 0 && this.failed === 0)) return undefined;
+  /** The report as one notice. A report with nothing kept or failed shows
+   * only with `showRemoved` and a removed worktree, and then dismisses itself. */
+  notice(options: { id?: string; title?: string; showRemoved?: boolean } = {}): AppNoticeToastNotice | undefined {
+    const attentionNeeded = this.kept > 0 || this.failed > 0;
+    if (this.dismissed || !(attentionNeeded || (options.showRemoved && this.removed > 0))) return undefined;
+    const title = options.title ?? "Background worktree cleanup";
     const retained = this.outcomes.map(({ outcome }) => outcome).sort((a, b) => priority(b.kind) - priority(a.kind));
     const attention = retained.filter((outcome) => outcome.kind === "failed" || outcome.kind === "kept");
     const visible = attention.slice(0, MAX_VISIBLE_OUTCOMES);
@@ -153,10 +158,10 @@ export class BackgroundArchiveCleanupReport {
     const detail = [hiddenFailed + hiddenKept ? `${hiddenFailed} failed and ${hiddenKept} kept outcomes not shown. Copy includes all ${retained.length} retained outcomes.`
       : `Copy includes all ${retained.length} retained outcomes.`, limit, truncated].filter(Boolean).join("\n");
     return {
-      id: "background-archive-cleanup-summary", title: "Background worktree cleanup", message, detail,
+      id: options.id ?? BACKGROUND_CLEANUP_SUMMARY_ID, title, message, detail,
       body: createElement(BackgroundArchiveCleanupDetails, { outcomes: visible }),
-      copyText: ["Background worktree cleanup", message, detail, ...retained.map(outcomeText)].join("\n\n"),
-      autoDismiss: false,
+      copyText: [title, message, detail, ...retained.map(outcomeText)].join("\n\n"),
+      autoDismiss: !attentionNeeded,
       tone: this.failed ? "warning" : "neutral",
     };
   }

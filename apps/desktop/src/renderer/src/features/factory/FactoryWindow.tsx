@@ -132,6 +132,12 @@ import {
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactorySetupPill, FactorySetupStepPane, FactoryWatchingSummary } from "./FactorySetupGuide";
+import {
+  atlassianScopeChanges,
+  atlassianScopeFromSnapshot,
+  isAtlassianConfigured,
+  trackersToSave,
+} from "./FactoryAtlassianScope";
 import { FactoryProblemDetail, useFactoryReadHealth } from "./FactoryStallRecovery";
 import { useFactoryGuidedWorkspace } from "./useFactoryGuidedWorkspace";
 import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
@@ -4057,6 +4063,7 @@ function FactoryWorkspace(props: {
                 setupProjectName={primaryProject?.label}
                 setupSelectedStep={activeSetupStepPane}
                 setupRemoteOwnerLabel={primaryProject?.remoteOnly ? guided.setupReceipt?.owner.label : undefined}
+                setupLocalOnly={primaryLocalOnly}
                 onSelectSetupStep={(stepId) => {
                   setSelectedReceiptId(undefined);
                   setSelectedProblemKey(undefined);
@@ -4250,7 +4257,7 @@ function FactoryWorkspace(props: {
                       localOnly={primaryLocalOnly}
                       openPrAuthority={primaryOpenPr}
                       openPrRequest={primaryRepoWorkflow ? factoryOpenPrAuthority(primaryRepoWorkflow.steps.find((step) => step.kind === "open_pr")) : undefined}
-                      localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref.replace(/^refs\/heads\//, "")}
+                      localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref}
                       verifyCommands={autopilotSnapshots[primaryProject.key]?.policy.verify.commands}
                       openPrCeiling={projectWorkflowLibrary.assignments[primaryProject.key]?.openPrAuthority ?? primaryOpenPr}
                       resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
@@ -4264,6 +4271,11 @@ function FactoryWorkspace(props: {
                         linearProjectId: primaryDeliveryLoopSnapshot.config.linearProjectId ?? null,
                       } : undefined}
                       linearScopeFromRepo={primaryDeliveryLoopSnapshot?.configSources?.linearScope === "repo"}
+                      atlassianScope={props.deliveryLoop && primaryDeliveryLoopSnapshot && isAtlassianConfigured(primaryDeliveryLoopSnapshot)
+                        ? atlassianScopeFromSnapshot(primaryDeliveryLoopSnapshot)
+                        : undefined}
+                      atlassianScopeFromRepo={primaryDeliveryLoopSnapshot?.configSources?.atlassianScope === "repo"}
+                      atlassianPrdScope={primaryDeliveryLoopSnapshot?.atlassianPrdScope}
                       plan={guided.setupPlan}
                       gates={guided.setupGates}
                       planBusy={deliveryLoopState.busy}
@@ -4275,7 +4287,7 @@ function FactoryWorkspace(props: {
                       onAdvanceStep={(nextStep) => setSelectedSetupStep(nextStep)}
                       onUseAnotherCheckout={props.adding?.add}
                       onRetryFirstRead={handleRefresh}
-                      onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds, worktreePoolSize, linearScope }) => {
+                      onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds, worktreePoolSize, linearScope, atlassianScope }) => {
                         if (setupSaving) return;
                         setSetupSaving(true);
                         void (async () => {
@@ -4318,8 +4330,24 @@ function FactoryWorkspace(props: {
                                   }
                                 }
                               }
-                              const trackers = enabledSourceIds.filter(
-                                (id): id is "local" | "github" | "linear" => id === "local" || id === "github" || id === "linear",
+                              const atlassianChanges = atlassianScope && primaryDeliveryLoopSnapshot
+                                ? atlassianScopeChanges(atlassianScopeFromSnapshot(primaryDeliveryLoopSnapshot), atlassianScope)
+                                : undefined;
+                              if (atlassianChanges) {
+                                const result = await deliveryLoopState.runCommandResult({
+                                  action: "set_atlassian_scope",
+                                  projectKey: primaryProject.key,
+                                  ...atlassianChanges,
+                                });
+                                if (!result.ok) {
+                                  showToast(result.error || "Could not save Jira scope.");
+                                  return;
+                                }
+                              }
+                              const trackers = trackersToSave(
+                                enabledSourceIds,
+                                guided.setupIntakeSources.some((source) => source.kind === "atlassian"),
+                                savedConfig?.enabledTrackers,
                               );
                               const trackerRes = await deliveryLoopState.runCommandResult({
                                 action: "set_trackers",
@@ -4354,7 +4382,7 @@ function FactoryWorkspace(props: {
                           }
                         })();
                       }}
-                      onConnectIntake={() => props.openPolicyOverlay(primaryProject.key)}
+                      onEditWorkflow={() => props.openPolicyOverlay(primaryProject.key)}
                       onRerunPlan={props.deliveryLoop
                         ? () => {
                           void deliveryLoopState.runCommand({

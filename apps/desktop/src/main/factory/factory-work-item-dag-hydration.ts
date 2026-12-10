@@ -365,6 +365,9 @@ export interface HydrateDeliveryLoopDagInput {
   githubIssues?: readonly HydratedGithubIssue[];
   githubTrackerItems?: readonly FactoryTrackerWorkItem[];
   githubFullSync?: boolean;
+  /** Jira issues read through Atlassian Rovo MCP; edges sync as their own source. */
+  atlassianTrackerItems?: readonly FactoryTrackerWorkItem[];
+  atlassianFullSync?: boolean;
   localWorkItems?: readonly HydratedLocalWorkItem[];
   localTrackerItems?: readonly FactoryTrackerWorkItem[];
   mergedIssues: readonly FactoryDeliveryLoopIssueInput[];
@@ -481,7 +484,7 @@ export function projectDagReadinessOntoIssues(input: {
 
 /**
  * Hydrates Linear (`blockedBy`, `blocks`, `parent`), GitHub (`blockedBy`,
- * `parent`, `subIssues`), and local work items into the persisted work-item DAG
+ * `parent`, `subIssues`), Jira (issue links, parent), and local work items into the persisted work-item DAG
  * (in live mode) or computes an in-memory fixpoint projection (in dry-run mode,
  * performing zero SQLite commits).
  */
@@ -503,6 +506,9 @@ export function hydrateDeliveryLoopGraphToDag(
     : input.githubIssues && input.githubIssues.length > 0
       ? buildGithubDagGraph(input.githubIssues, mergedStateById)
       : undefined;
+  const atlassianGraph = input.atlassianTrackerItems && input.atlassianTrackerItems.length > 0
+    ? buildTrackerDagGraph(input.atlassianTrackerItems, mergedStateById)
+    : undefined;
   const localItemsForDag = input.localWorkItems && input.localWorkItems.length > 0
     ? input.localWorkItems
     : input.mergedIssues.filter((issue) => issue.source === "local_todo" || issue.source === "local_brief");
@@ -569,6 +575,20 @@ export function hydrateDeliveryLoopGraphToDag(
         cycleWarnings.push(`GitHub blocking cycle excluded from DAG: ${group.join(" -> ")}.`);
       }
     }
+    if (atlassianGraph) {
+      const res = input.dagStore.syncTrackerGraph({
+        projectKey: input.projectKey,
+        edgeSource: "atlassian",
+        nodes: atlassianGraph.nodes,
+        edges: atlassianGraph.edges,
+        pruneMissingEdgesForSource: input.atlassianFullSync === true,
+        now: input.now,
+      });
+      syncResults.push(res);
+      for (const group of res.externalCycleGroups) {
+        cycleWarnings.push(`Jira blocking cycle excluded from DAG: ${group.join(" -> ")}.`);
+      }
+    }
     if (localGraph) {
       const res = input.dagStore.syncTrackerGraph({
         projectKey: input.projectKey,
@@ -600,7 +620,7 @@ export function hydrateDeliveryLoopGraphToDag(
   }
 
   // Pure in-memory read projection (dry-run or no store): zero SQLite writes!
-  // Mirrors syncTrackerGraph semantics per source (linear -> github -> local)
+  // Mirrors syncTrackerGraph semantics per source (linear -> github -> atlassian -> local)
   // so dry-run and persist modes have exact parity on stubs, pruning, claims,
   // edge ownership, and cross-source external cycles.
   const existingSnapshot = input.dagStore?.getSnapshot(input.projectKey, { now: input.now });
@@ -917,11 +937,14 @@ export function hydrateDeliveryLoopGraphToDag(
   if (linearGraph && linearDryRes && linearDryRes.rejectedCount > 0 && githubDryRes && githubDryRes.removedCount > 0) {
     linearDryRes = applyInMemorySourceSync("linear", linearGraph, input.linearFullSync === true);
   }
+  const atlassianDryRes = atlassianGraph
+    ? applyInMemorySourceSync("atlassian", atlassianGraph, input.atlassianFullSync === true)
+    : undefined;
   const localDryRes = localGraph
     ? applyInMemorySourceSync("local", localGraph, false)
     : undefined;
 
-  for (const res of [linearDryRes, githubDryRes, localDryRes]) {
+  for (const res of [linearDryRes, githubDryRes, atlassianDryRes, localDryRes]) {
     if (!res) continue;
     cycleWarnings.push(...res.cycleWarnings);
   }

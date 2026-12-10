@@ -120,11 +120,16 @@ export interface FactoryProjectSetupPorts {
   setLinearScope?(
     args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_linear_scope" }>,
   ): Promise<FactoryDeliveryLoopConfig>;
+  setAtlassianScope?(
+    args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_atlassian_scope" }>,
+  ): Promise<FactoryDeliveryLoopConfig>;
   adoptCurrentThread?(args: { projectKey: string; threadRef: string; issueKeys: string[] }): Promise<FactoryDeliveryLoopConfig>;
   setItemPlacement?(
     args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_item_placement" }>,
   ): Promise<unknown>;
   linearDiscovery(): "missing" | "untested" | "unsupported" | "ready" | "failed";
+  /** Absent, or "missing", keeps Jira out of the setup read entirely. */
+  atlassianDiscovery?(): "missing" | "untested" | "unsupported" | "ready" | "failed";
   githubStatus?(projectKey: string): Promise<FactoryGithubTrackerStatus> | FactoryGithubTrackerStatus;
 }
 
@@ -140,11 +145,17 @@ export async function handleFactoryProjectSetup(
     const library = ports.readLibrary();
     const projectSkills = await ports.listSkills(projectKey);
     const discovery = ports.linearDiscovery();
+    const atlassianDiscovery = ports.atlassianDiscovery?.() ?? "missing";
+    const atlassianConfigured = atlassianDiscovery !== "missing";
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
     const worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
     const linearTeamKey = config.linearTeamKey === undefined ? policy.intake.linearTeam : config.linearTeamKey;
     const linearProjectId = config.linearProjectId === undefined ? policy.intake.linearProject : config.linearProjectId;
-    const enabledTrackers = resolveEnabledTrackers({ config, policy });
+    const enabledTrackers = resolveEnabledTrackers({
+      config,
+      policy,
+      ...(atlassianConfigured ? {} : { available: { atlassian: false } }),
+    });
     const redMainEnabled = config.redMainEnabled ?? policy.intake.redMain ?? false;
     const githubLabels = policy.intake.githubLabels;
     const githubStatus = ports.githubStatus
@@ -154,20 +165,31 @@ export async function handleFactoryProjectSetup(
     const localEnabled = enabledTrackers.includes("local");
     const githubEnabled = enabledTrackers.includes("github");
     const linearEnabled = enabledTrackers.includes("linear");
+    const atlassianEnabled = enabledTrackers.includes("atlassian");
+    const atlassianSite = config.atlassianSite === undefined ? policy.intake.atlassianSite : config.atlassianSite ?? undefined;
+    const atlassianProjectKey = config.atlassianProjectKey === undefined
+      ? policy.intake.atlassianProject
+      : config.atlassianProjectKey ?? undefined;
+    const atlassianJql = config.atlassianJql === undefined ? policy.intake.atlassianJql : config.atlassianJql ?? undefined;
 
     const localReady = localEnabled;
     const githubReady = githubEnabled && Boolean(githubStatus?.ready);
     const redMainReady = redMainEnabled && githubEnabled && Boolean(githubStatus?.ready);
     const linearReady = linearEnabled && discovery === "ready" && Boolean(linearTeamKey);
+    const atlassianReady = atlassianEnabled
+      && atlassianDiscovery === "ready"
+      && Boolean(atlassianSite)
+      && Boolean(atlassianProjectKey);
 
-    const readySources: Array<"local" | "github" | "red_main" | "linear"> = [];
+    const readySources: Array<"local" | "github" | "red_main" | "linear" | "atlassian"> = [];
     if (localReady) readySources.push("local");
     if (githubReady) readySources.push("github");
     if (redMainReady) readySources.push("red_main");
     if (linearReady) readySources.push("linear");
+    if (atlassianReady) readySources.push("atlassian");
 
     const anyTrackerReady = readySources.length > 0;
-    const readyProviders = new Set<"local" | "github" | "linear">(
+    const readyProviders = new Set<"local" | "github" | "linear" | "atlassian">(
       readySources.map((source) => (source === "red_main" ? "github" : source)),
     );
     const primaryProvider = readyProviders.size > 1
@@ -249,6 +271,18 @@ export async function handleFactoryProjectSetup(
           linearProjectId,
           ready: linearReady,
         },
+        ...(atlassianConfigured
+          ? {
+            atlassian: {
+              enabled: atlassianEnabled,
+              discovery: atlassianDiscovery,
+              ...(atlassianSite ? { site: atlassianSite } : {}),
+              ...(atlassianProjectKey ? { projectKey: atlassianProjectKey } : {}),
+              ...(atlassianJql ? { jql: atlassianJql } : {}),
+              ready: atlassianReady,
+            },
+          }
+          : {}),
       },
     } };
   }
@@ -272,6 +306,13 @@ export async function handleFactoryProjectSetup(
       return { ok: false, error: { code: "provider_unavailable", message: "Linear scope configuration is unavailable." } };
     }
     return { ok: true, data: { projectKey, deliveryLoop: await ports.setLinearScope(args) } };
+  }
+  if (args.action === "set_atlassian_scope") {
+    if (!ports.setAtlassianScope || (ports.atlassianDiscovery?.() ?? "missing") === "missing") {
+      return { ok: false, error: { code: "provider_unavailable", message: "Connect Atlassian Rovo MCP before setting a Jira scope." } };
+    }
+    // Scope only: the runtime keeps enrollment and mode, so a live loop stays live.
+    return { ok: true, data: { projectKey, deliveryLoop: await ports.setAtlassianScope(args) } };
   }
   if (args.action === "adopt_current_thread") {
     const caller = request.context?.caller;

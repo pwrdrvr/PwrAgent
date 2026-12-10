@@ -13,6 +13,8 @@ const fsModel = vi.hoisted(() => ({
   removed: new Set<string>(),
   aliases: new Map<string, string>(),
   realpathCalls: 0,
+  /** Calls on a `/contrived` path that reached the real filesystem. */
+  realProbes: [] as string[],
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -27,8 +29,16 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     }
     return value;
   };
+  // Every other function passes through, but notes a call on a `/contrived`
+  // path: one finishes in wall-clock time, outside the fake timers.
+  const passthrough = Object.fromEntries(Object.entries(actual).map(([name, value]) => [name, typeof value === "function"
+    ? (...args: unknown[]) => {
+      if (typeof args[0] === "string" && toModel(args[0]).startsWith("/contrived")) fsModel.realProbes.push(`${name} ${args[0]}`);
+      return (value as (...rest: unknown[]) => unknown)(...args);
+    }
+    : value]));
   return {
-    ...actual,
+    ...passthrough,
     realpath: vi.fn(async (filePath: Parameters<typeof actual.realpath>[0]) => {
       if (typeof filePath === "string" && toModel(filePath).startsWith("/contrived")) {
         fsModel.realpathCalls += 1;
@@ -848,6 +858,7 @@ describe("bulk archive background cleanup with overlapping active listings", () 
     vi.useFakeTimers();
     fsModel.removed.clear();
     fsModel.aliases.clear();
+    fsModel.realProbes.length = 0;
     const claudeId = "11111111-1111-4111-8111-111111111111";
     const claudeWt = "/contrived/worktrees/claude-target";
     const codexSeeds = Array.from({ length: 6 }, (_, index) => `codex-seed-${index}`);
@@ -902,6 +913,11 @@ describe("bulk archive background cleanup with overlapping active listings", () 
         await Promise.resolve();
         await vi.advanceTimersByTimeAsync(ARCHIVE_CLEANUP_PAUSE_MS);
       }
+      // The wait above counts fake-timer steps. A real filesystem probe on
+      // the Claude row's path finishes in wall-clock time instead, so a slow
+      // runner spent every step before the cleanup completed. Checked first,
+      // so that failure names the probe rather than a missing completion.
+      expect(fsModel.realProbes).toEqual([]);
       const result = completions.get(claudeId);
       expect(result?.error).toBeUndefined();
       expect(result?.cleanup[0]?.skippedReason).toBeUndefined();

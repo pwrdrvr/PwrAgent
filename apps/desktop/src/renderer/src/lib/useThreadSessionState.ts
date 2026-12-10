@@ -39,6 +39,7 @@ import {
 } from "./safety-buffering-session";
 import { applyThreadUsageDisplay, readThreadUsageDisplay, useThreadUsageDisplay } from "./useThreadUsageDisplay";
 import { backgroundThinkingRecheckAt, hasPendingInteraction, ThreadSessionCache } from "./thread-session-cache";
+import { transcriptMergeWork } from "./transcript-merge-work";
 import {
   anchorTurnUsageEntries,
   reconcileCompletedTurnUsageEntries,
@@ -664,10 +665,44 @@ function mergeReplayActivityOverride(
   return typeof sequence === "number" ? withRendererSequence(next, sequence) : next;
 }
 
+// The merge's placement scans count the rows they read, so the transcript
+// merge work budget sees a rescan of the list, not only the merge's inputs.
+function scanMergedForward(
+  entries: readonly AppServerThreadEntry[],
+  predicate: (entry: AppServerThreadEntry, index: number) => boolean,
+): number {
+  const found = entries.findIndex(predicate);
+  transcriptMergeWork.rowReads += found === -1 ? entries.length : found + 1;
+  return found;
+}
+
+function scanMergedBackward(
+  entries: readonly AppServerThreadEntry[],
+  predicate: (entry: AppServerThreadEntry, index: number) => boolean,
+): number {
+  const found = entries.findLastIndex(predicate);
+  transcriptMergeWork.rowReads += found === -1 ? entries.length : entries.length - found;
+  return found;
+}
+
+// Finding a turn's answer scans the list; count it as one full scan.
+function countedCapAtTurnAnswer(
+  entries: readonly AppServerThreadEntry[],
+  row: AppServerThreadEntry,
+  index: number,
+): number {
+  transcriptMergeWork.rowReads += entries.length;
+  return capAtTurnAnswer(entries, row, index);
+}
+
 function mergeTranscriptEntries(
   responseEntries: AppServerThreadEntry[],
   optimisticEntries: AppServerThreadEntry[]
 ): AppServerThreadEntry[] {
+  transcriptMergeWork.merges += 1;
+  transcriptMergeWork.liveRowVisits += optimisticEntries.length;
+  // Filtering the read, or anchoring it when nothing is live, reads each row.
+  transcriptMergeWork.rowReads += responseEntries.length;
   if (optimisticEntries.length === 0) return anchorTurnUsageEntries(responseEntries);
   const optimisticTurnUsageIds = new Set(
     optimisticEntries
@@ -763,6 +798,7 @@ function mergeTranscriptEntries(
     }
     mergedEntryIndexById = new Map();
     reviewIndexesByTurn = new Map();
+    transcriptMergeWork.rowReads += merged.length;
     for (let index = 0; index < merged.length; index += 1) {
       const entry = merged[index]!;
       mergedEntryIndexById.set(entry.id, index);
@@ -794,6 +830,7 @@ function mergeTranscriptEntries(
     merged.push(entry);
     recordEntryMetadata(entry, entryId, true);
   };
+  transcriptMergeWork.rowReads += merged.length;
   for (let index = 0; index < merged.length; index += 1) {
     const entry = merged[index]!;
     const entryId = entry.id;
@@ -838,6 +875,7 @@ function mergeTranscriptEntries(
         ? [...(reviewIndexesByTurn.get(optimisticEntry.turn.id) ?? []),
             ...(reviewIndexesByTurn.get(undefined) ?? [])]
         : [...reviewIndexesByTurn.values()].flat();
+      transcriptMergeWork.rowReads += candidateIndexes.length;
       const matchingReviewIndex = candidateIndexes.find((index) => {
         const entry = merged[index]!;
         return entry.type === "review" && reviewEntriesMatch(entry, optimisticEntry);
@@ -890,7 +928,7 @@ function mergeTranscriptEntries(
       && (greatestSequence ?? -Infinity) > optimisticSequence
       && !isTokenUsageActivityEntry(optimisticEntry)
       && !isMonitorUsageActivityEntry(optimisticEntry)
-        ? merged.findIndex((entry) =>
+        ? scanMergedForward(merged, (entry) =>
             (readRendererSequence(entry) ?? -Infinity) > optimisticSequence)
         : -1;
     if (laterObservedIndex !== -1) {
@@ -960,7 +998,7 @@ function mergeTranscriptEntries(
         continue;
       }
       const sameTurnIndex = mergedTurnIds.has(optimisticTurnId)
-        ? merged.findLastIndex((entry) => entry.turn?.id === optimisticTurnId)
+        ? scanMergedBackward(merged, (entry) => entry.turn?.id === optimisticTurnId)
         : -1;
       if (sameTurnIndex !== -1) {
         insertIndexedEntry(sameTurnIndex + 1, optimisticEntry);
@@ -969,7 +1007,7 @@ function mergeTranscriptEntries(
 
       const usageTimedIndex =
         typeof optimisticCreatedAt === "number"
-          ? merged.findIndex((entry) => {
+          ? scanMergedForward(merged, (entry) => {
               const entryCreatedAt =
                 typeof entry.createdAt === "number" ? entry.createdAt : undefined;
               return (
@@ -987,7 +1025,7 @@ function mergeTranscriptEntries(
     if (isMonitorUsageActivityEntry(optimisticEntry)) {
       const usageTimedIndex =
         typeof optimisticCreatedAt === "number"
-          ? merged.findIndex((entry) => {
+          ? scanMergedForward(merged, (entry) => {
               const entryCreatedAt =
                 typeof entry.createdAt === "number" ? entry.createdAt : undefined;
               return (
@@ -1016,6 +1054,7 @@ function mergeTranscriptEntries(
         ? timedScanResume.index + 1
         : 0;
       for (let index = resumeAt; index < merged.length; index += 1) {
+        transcriptMergeWork.rowReads += 1;
         const entry = merged[index]!;
         if (entry.turn?.id !== optimisticTurnId) {
           continue;
@@ -1051,7 +1090,7 @@ function mergeTranscriptEntries(
     // Only a turn with a terminal entry can have an answer to scan for.
     const placedIndex =
       optimisticTurnId && terminalTurnIds.has(optimisticTurnId)
-        ? capAtTurnAnswer(merged, optimisticEntry, timedIndex)
+        ? countedCapAtTurnAnswer(merged, optimisticEntry, timedIndex)
         : timedIndex;
 
     if (placedIndex !== -1) {
@@ -1072,7 +1111,7 @@ function mergeTranscriptEntries(
           && optimisticSequence === undefined
           && isCompletedTurnMetadata(optimisticEntry.turn)))
       && typeof optimisticCreatedAt === "number"
-        ? merged.findIndex((entry) => {
+        ? scanMergedForward(merged, (entry) => {
             const entrySequence = readRendererSequence(entry);
             if (
               typeof entrySequence === "number"
@@ -1095,7 +1134,7 @@ function mergeTranscriptEntries(
 
     const terminalIndex =
       optimisticTurnId && !isTerminalTurnEntry(optimisticEntry)
-        ? merged.findIndex(
+        ? scanMergedForward(merged, 
             (entry) => {
               if (entry.turn?.id !== optimisticTurnId || !isTerminalTurnEntry(entry)) {
                 return false;
@@ -1133,12 +1172,12 @@ function mergeTranscriptEntries(
     // (unless live sequence proves this work came after it, as in multi-final
     // ACP turns), anything else after the turn's last entry.
     const lastTurnIndex = optimisticTurnId && mergedTurnIds.has(optimisticTurnId)
-      ? merged.findLastIndex((entry) => entry.turn?.id === optimisticTurnId)
+      ? scanMergedBackward(merged, (entry) => entry.turn?.id === optimisticTurnId)
       : -1;
     if (lastTurnIndex !== -1 && lastTurnIndex < merged.length - 1) {
       const firstTerminalIndex = isTerminalTurnEntry(optimisticEntry)
         ? -1
-        : merged.findIndex((entry, index) => {
+        : scanMergedForward(merged, (entry, index) => {
             if (
               index > lastTurnIndex
               || entry.turn?.id !== optimisticTurnId
@@ -1166,6 +1205,8 @@ function mergeTranscriptEntries(
   if (deferredTurnUsageEntries.length > 0) {
     merged.push(...deferredTurnUsageEntries);
   }
+  // Anchoring usage rows, or reconciling retained reviews, reads each row.
+  transcriptMergeWork.rowReads += merged.length;
 
   // The tiers above place rows by timestamp and arrival order, which put a
   // turn total wherever its clock happened to land. A total's place is the
@@ -8619,9 +8660,34 @@ export function useThreadSessionState(params: {
             !shouldClearStaleThinking && responseThreadStatus === "active"
               ? readTrailingInProgressTurn(responseWithRetainedTail)
               : undefined;
+          const pageSharesPreviousTurn =
+            Boolean(previousPageTurnIds?.size)
+            && [...previousPageTurnIds!].some((turnId) => pageTurnIds.has(turnId));
+          const droppedSkippedTurns =
+            response.replay.pagination.supportsPagination
+            && response.replay.pagination.hasPreviousPage
+            && (skipsProviderTurns || (!pageSharesPreviousTurn && pageTurnIds.size > 0));
+          // The viewer can miss a turn/completed and the next turn/started
+          // (a dropped stream). When this page restarted history behind its
+          // cursor, shows none of the viewer's active turn, and the owner
+          // reports a different turn in progress, that active turn ended
+          // behind the cursor. Keeping it would exempt its rows from pruning
+          // and render them below the page's newer turn. A child turn whose
+          // root is the active turn (a split review or a steer) continues
+          // that turn, and the live turn/started path keeps the root active.
+          const activeTurnId = current.activeTurnId;
+          const supersedesSkippedActiveTurn =
+            droppedSkippedTurns
+            && trailingInProgressTurn !== undefined
+            && activeTurnId !== undefined
+            && activeTurnId !== trailingInProgressTurn.id
+            && current.turnRootIds?.get(trailingInProgressTurn.id) !== activeTurnId
+            && !responseWithRetainedTail.replay.entries.some((entry) =>
+              entry.turn?.id === activeTurnId || entry.turn?.rootTurnId === activeTurnId);
           const shouldAdoptHydratedTurn =
             trailingInProgressTurn !== undefined
-            && shouldAdoptStartedTurn(current, trailingInProgressTurn.id);
+            && (supersedesSkippedActiveTurn
+              || shouldAdoptStartedTurn(current, trailingInProgressTurn.id));
           const nextActiveTurnState = transitionHydratedActiveTurn(current, {
             clear: shouldClearStaleThinking,
             pendingTurnId: hydratedPendingTurnId,
@@ -8631,13 +8697,6 @@ export function useThreadSessionState(params: {
           const survivingActiveTurnId = nextActiveTurnState.activeTurnId;
           const liveItemVersions = liveItemVersionsRef.current.get(targetThreadKey);
           const seenAfterCapture = liveRowsSeenAfterCapture(liveItemVersions, liveTranscriptVersion);
-          const pageSharesPreviousTurn =
-            Boolean(previousPageTurnIds?.size)
-            && [...previousPageTurnIds!].some((turnId) => pageTurnIds.has(turnId));
-          const droppedSkippedTurns =
-            response.replay.pagination.supportsPagination
-            && response.replay.pagination.hasPreviousPage
-            && (skipsProviderTurns || (!pageSharesPreviousTurn && pageTurnIds.size > 0));
           const pruneSkippedReviews =
             droppedSkippedTurns
             && (recoveringStream

@@ -634,13 +634,12 @@ export function TranscriptList(props: TranscriptListProps) {
     olderPageRequestPendingRef.current = false;
     lastUnderflowHistoryRequestRef.current = undefined;
   }, [loading]);
+  const canRequestOlderPage = useCallback(
+    () => canLoadOlder && !loading && !loadingMore && !olderPageRequestPendingRef.current,
+    [canLoadOlder, loading, loadingMore],
+  );
   const requestOlderPage = useCallback((): boolean => {
-    if (
-      !canLoadOlder
-      || loading
-      || loadingMore
-      || olderPageRequestPendingRef.current
-    ) {
+    if (!canRequestOlderPage()) {
       return false;
     }
 
@@ -662,14 +661,13 @@ export function TranscriptList(props: TranscriptListProps) {
       throw error;
     }
     return true;
-  }, [canLoadOlder, loading, loadingMore, onLoadOlder]);
+  }, [canRequestOlderPage, onLoadOlder]);
   const requestOlderPageIfUnderflowing = useCallback(() => {
+    if (!canRequestOlderPage()) {
+      return;
+    }
     const container = scrollContainerRef.current;
-    if (
-      !container
-      || container.clientHeight <= 0
-      || container.scrollHeight > container.clientHeight
-    ) {
+    if (!container) {
       return;
     }
     const historySignature = [
@@ -681,10 +679,15 @@ export function TranscriptList(props: TranscriptListProps) {
     if (lastUnderflowHistoryRequestRef.current === historySignature) {
       return;
     }
+    const viewportHeight = container.clientHeight;
+    if (viewportHeight <= 0 || container.scrollHeight > viewportHeight) {
+      return;
+    }
     if (requestOlderPage()) {
       lastUnderflowHistoryRequestRef.current = historySignature;
     }
   }, [
+    canRequestOlderPage,
     props.pagination?.previousCursor,
     props.entries,
     props.threadId,
@@ -1358,19 +1361,17 @@ export function TranscriptList(props: TranscriptListProps) {
     const firstMessageId =
       props.prependAnchorId ?? transcriptEntries[0]?.id;
     const lastMessageId = transcriptEntries[transcriptEntries.length - 1]?.id;
-    const distanceFromBottom = Math.max(
-      container.scrollHeight - container.clientHeight - container.scrollTop,
-      0
-    );
+    const { scrollHeight, clientHeight, scrollTop } = container;
+    const distanceFromBottom = Math.max(scrollHeight - clientHeight - scrollTop, 0);
 
     return {
-      clientHeight: container.clientHeight,
+      clientHeight,
       distanceFromBottom,
       entryCount: transcriptEntries.length,
       firstMessageId,
       lastMessageId,
-      scrollHeight: container.scrollHeight,
-      scrollTop: container.scrollTop,
+      scrollHeight,
+      scrollTop,
       threadId: props.threadId
     };
   }, [
@@ -1974,7 +1975,7 @@ export function TranscriptList(props: TranscriptListProps) {
         onWheel={(event) => {
           if (event.deltaY < 0) {
             disableBottomGlue();
-            if (event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+            if (canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
               requestOlderPage();
             }
           }
@@ -1988,7 +1989,7 @@ export function TranscriptList(props: TranscriptListProps) {
           }
           if (!isGluedToBottomRef.current) readingAnchor.restore(event.currentTarget);
           syncScrollState({ fromScrollEvent: true });
-          if (event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+          if (canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
             requestOlderPage();
           }
         }}

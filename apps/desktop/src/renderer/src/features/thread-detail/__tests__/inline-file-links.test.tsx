@@ -50,6 +50,129 @@ describe("inline file links", () => {
     expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ references: ["research/pwr-video-pilot/NOTES.md", "code.ts:3:2"] }));
   });
 
+  it("renders a file link quoted in a code span as that link once the owner finds the file", async () => {
+    // Gemini-family models quote whole links, and CommonMark keeps the span literal.
+    const path = "/owner/project/src/app.rs";
+    const reference = `${path}#L5-L9`;
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references
+        .filter((candidate) => candidate === reference)
+        .map(() => ({ reference, path, line: 5, endLine: 9, previewable: true })),
+    }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }} text={[
+      "In `[app.rs](file:///owner/project/src/app.rs#L5-L9)`,",
+      "`[gone.rs](file:///owner/project/src/gone.rs)`, and `[docs](https://example.com/a.md)`.",
+    ].join(" ")} />);
+    const link = await screen.findByRole("link", { name: "app.rs" });
+    expect(link).toHaveAttribute("href", "file:///owner/project/src/app.rs#L5-L9");
+    expect(link.closest("code")).toBeNull();
+    expect(link.querySelector("code")).toBeNull();
+    expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({
+      references: [reference, "/owner/project/src/gone.rs"],
+    }));
+    // A missing file and a web link stay the code the model wrote.
+    expect(screen.getByText("[gone.rs](file:///owner/project/src/gone.rs)").tagName).toBe("CODE");
+    expect(screen.getByText("[docs](https://example.com/a.md)").tagName).toBe("CODE");
+    expect(screen.queryByRole("link", { name: "gone.rs" })).toBeNull();
+  });
+
+  // Shrunk counterexamples from quoted-file-links.property.test.tsx.
+  it.each([
+    {
+      name: "a code label inside a double-backtick span, with a link title",
+      text: "``[`a a.md`](<file:///repo/a a/a a.md> \"Open\")``",
+      path: "/repo/a a/a a.md",
+      label: "a a.md",
+      labelIsCode: true,
+    },
+    {
+      name: "an unencoded non-ASCII destination",
+      text: "`[A.rs](file:///repo/aéa/a+a/A.rs)`",
+      path: "/repo/aéa/a+a/A.rs",
+      label: "A.rs",
+      labelIsCode: false,
+    },
+  ])("unwraps $name to the link the parser would build", async ({ text, path, label, labelIsCode }) => {
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references.map((reference) => ({ reference, path, previewable: false })),
+    }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }} text={text} />);
+    const link = await screen.findByRole("link", { name: label });
+    expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ references: [path] }));
+    expect(link).toHaveTextContent(new RegExp(`^${label}$`));
+    expect(Boolean(link.querySelector("code"))).toBe(labelIsCode);
+  });
+
+  // Shrunk counterexamples from quoted-file-links.property.test.tsx.
+  it.each([
+    { name: "a bare file name with a line suffix", destination: "B.rs:12", reference: "./B.rs:12", path: "/owner/project/B.rs" },
+    { name: "an encoded non-ASCII name", destination: "a%C3%A9a.rs", reference: "./aéa.rs", path: "/owner/project/aéa.rs" },
+    { name: "a nested path with a range", destination: "src/app.rs#L5-L9", reference: "src/app.rs#L5-L9", path: "/owner/project/src/app.rs" },
+  ])("opens a relative link to $name from the thread's directory, quoted or not", async ({ destination, reference, path }) => {
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references
+        .filter((candidate) => candidate === reference)
+        .map(() => ({ reference, path, previewable: false })),
+    }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }}
+      text={`See [plain](${destination}) and \`[quoted](${destination})\`.`} />);
+    for (const name of ["plain", "quoted"]) {
+      const link = await screen.findByRole("link", { name });
+      expect(decodeURIComponent(link.getAttribute("href") ?? "")).toMatch(new RegExp(`^file://${path}(#|$)`));
+    }
+    expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ references: [reference] }));
+  });
+
+  it("leaves a relative link as text when the owner answers with a path it cannot open", async () => {
+    // An owner must answer with an absolute path. A relative one has no URL,
+    // and once rendered the link back into itself without end.
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references.map((reference) => ({ reference, path: "src/app.rs", previewable: false })),
+    }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }}
+      text="See [plain](src/app.rs) and `[quoted](src/app.rs)`." />);
+    await waitFor(() => expect(resolveTranscriptFiles).toHaveBeenCalled());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(document.body).toHaveTextContent("See plain and [quoted](src/app.rs).");
+  });
+
+  it("resolves a relative link in a viewed document from the document's folder", async () => {
+    const notes = "research/NOTES.md";
+    const notesPath = `/owner/project/${notes}`;
+    const planPath = "/owner/project/research/plan.md";
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references.flatMap((reference) => reference === notes
+        ? [{ reference, path: notesPath, previewable: true }]
+        : reference === planPath ? [{ reference, path: planPath, previewable: true }] : []),
+    }));
+    const readMarkdownFile = vi.fn(async () => ({ path: notesPath, content: "Next: [plan](plan.md)." }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles, readMarkdownFile }}
+      text={`Notes: \`${notes}\`.`} />);
+    fireEvent.click(await screen.findByRole("link", { name: notes }));
+    const link = await within(await screen.findByRole("dialog")).findByRole("link", { name: "plan" });
+    // Not `/owner/project/plan.md`: the link starts from NOTES.md's folder.
+    expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ references: [planPath] }));
+    expect(link).toHaveAttribute("href", `file://${planPath}`);
+  });
+
+  it("asks the owner about a file whose name holds a literal escape", async () => {
+    // `%aa` starts no UTF-8 character. Decoding the destination used to give
+    // up on the whole string, so `#L5` stayed `%23L5` and the owner was asked
+    // about a file that does not exist.
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references
+        .filter((reference) => reference === "/repo/a%aa.rs#L5")
+        .map((reference) => ({ reference, path: "/repo/a%aa.rs", line: 5, previewable: false })),
+    }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }} text="See `[a.rs](/repo/a%aa.rs#L5)`." />);
+    const link = await screen.findByRole("link", { name: "a.rs" });
+    expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ references: ["/repo/a%aa.rs#L5"] }));
+    expect(link).toHaveAttribute("data-tooltip", expect.stringContaining("a%aa.rs"));
+  });
+
   it("hydrates the reported relative Markdown paths and opens preview and detached viewers", async () => {
     const reference = "research/pwr-video-pilot/NOTES.md";
     const path = `/owner/project/${reference}`;

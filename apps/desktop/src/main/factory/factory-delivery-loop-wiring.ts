@@ -50,6 +50,13 @@ import {
   hydrateLocalTodosAsDeliveryLoopItems,
 } from "./factory-tracker-local";
 import { hydratedGithubIssueToTrackerWorkItem } from "./factory-tracker-github";
+import {
+  createAtlassianFactoryTracker,
+  parseAtlassianIssueId,
+  readPrdPromptContext,
+  resolveAtlassianScope,
+  type FactoryAtlassianClient,
+} from "./factory-tracker-atlassian";
 import type {
   FactoryWorkItemDagGithubClient,
 } from "./factory-work-item-dag-github";
@@ -80,6 +87,8 @@ export function buildDeliveryLoopDispatchPrompt(input: {
   action: FactoryDeliveryLoopPlannedAction;
   issue: FactoryDeliveryLoopIssueInput;
   policy?: FactoryPolicy;
+  /** Sanitized Confluence PRD excerpts from `formatPrdContextBlock`. */
+  prdContext?: string;
 }): string {
   const { action, issue, policy } = input;
   const continuationNote = action.reuseOwningThreadId
@@ -94,11 +103,12 @@ export function buildDeliveryLoopDispatchPrompt(input: {
   const repoInstructionsBlock = policy?.instructionsMarkdown?.trim()
     ? `\n\nRepository Factory instructions (from default-branch .pwragent/FACTORY.md):\n${policy.instructionsMarkdown.trim().slice(0, 8_192)}`
     : "";
+  const prdBlock = input.prdContext?.trim() ? `\n\n${input.prdContext.trim()}` : "";
   const dispositionNote = isWorktreeBackedDeliveryLoopAction(action.action)
     ? BUILDER_DISPOSITION_FOOTER
     : "";
   if (action.sanitizedPromptBrief) {
-    return `${action.sanitizedPromptBrief}${continuationNote}${operatorReplyBlock}${verifyCommandsBlock}${repoInstructionsBlock}${dispositionNote}`;
+    return `${action.sanitizedPromptBrief}${continuationNote}${operatorReplyBlock}${prdBlock}${verifyCommandsBlock}${repoInstructionsBlock}${dispositionNote}`;
   }
 
   const itemNoun = issue.source === "local_todo"
@@ -107,7 +117,9 @@ export function buildDeliveryLoopDispatchPrompt(input: {
       ? "local work item"
       : issue.source === "github"
         ? (issue.kind === "red_main" ? "red-main CI failure" : "GitHub issue")
-        : "Linear issue";
+        : issue.source === "atlassian"
+          ? "Jira issue"
+          : "Linear issue";
   const issueHeader = `${issue.key}: ${issue.title}`;
   const descriptionBlock = issue.description?.trim()
     ? `\n\nIssue description:\n${issue.description.trim()}`
@@ -126,6 +138,7 @@ export function buildDeliveryLoopDispatchPrompt(input: {
         "Do not modify files, do not open a pull request, and do not change the issue state.",
         "Summarize the likely files to touch, key invariants, test plan, and any open questions concisely.",
         descriptionBlock,
+        prdBlock,
         repoInstructionsBlock,
       ].join("").trim();
     case "dispatch_implement":
@@ -134,6 +147,7 @@ export function buildDeliveryLoopDispatchPrompt(input: {
         "Work in your isolated worktree, verify changes with the smallest targeted tests and lint/typecheck, and open or update a pull request whose head branch includes the issue key.",
         "If no code change is needed, the issue is a duplicate, blocked on missing operator input, should be deferred, needs splitting into subtasks, or must escalate, report that structured disposition instead of opening a PR.",
         descriptionBlock,
+        prdBlock,
         verifyCommandsBlock,
         repoInstructionsBlock,
         BUILDER_DISPOSITION_FOOTER,
@@ -151,6 +165,7 @@ export function buildDeliveryLoopDispatchPrompt(input: {
         `Delivery loop action (${action.label}) for ${itemNoun} ${issueHeader}.${prBlock}${continuationNote}${operatorReplyBlock}`,
         `Reason: ${action.reason}`,
         descriptionBlock,
+        prdBlock,
         verifyCommandsBlock,
         repoInstructionsBlock,
         dispositionNote,
@@ -167,7 +182,9 @@ export function buildDeliveryLoopEscalationComment(input: {
     ? "Resolve the escalation and re-dispatch or reopen this GitHub issue in Factory once ready to resume automated delivery."
     : input.source === "local_todo" || input.source === "local_brief"
       ? "Move this local work item back to active delivery in Factory once resolved to resume automated delivery."
-      : "Move this issue back to its active workflow state in Linear once resolved to resume automated delivery (attempt budgets reset automatically on return).";
+      : input.source === "atlassian"
+        ? "Move this issue back to its active workflow status in Jira once resolved to resume automated delivery (attempt budgets reset automatically on return)."
+        : "Move this issue back to its active workflow state in Linear once resolved to resume automated delivery (attempt budgets reset automatically on return).";
   return [
     `**Factory Delivery Loop escalated ${input.issueKey} to Requires human**`,
     "",
@@ -647,6 +664,8 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
   /** Unified tracker adapters (preferred). When omitted, legacy per-source deps are adapted automatically. */
   trackers?: Partial<Record<FactoryTrackerKind, FactoryTracker>>;
   linearClient?: FactoryDeliveryLoopLinearClient;
+  /** Jira through Atlassian Rovo MCP v2; absent when no Atlassian connection is configured. */
+  atlassianClient?: FactoryAtlassianClient;
   githubClient: FactoryDeliveryLoopGithubClient;
   githubIssuesClient?: FactoryWorkItemDagGithubClient;
   dagStore?: FactoryWorkItemDagStore;
@@ -734,6 +753,8 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     issue: FactoryDeliveryLoopIssueInput;
     existingIssues: readonly FactoryDeliveryLoopIssueInput[];
     specNeededThreshold?: number;
+    /** Sanitized Confluence PRD excerpts for the triage request; never part of the content fingerprint. */
+    context?: string;
   }) => Promise<DeliveryLoopIntakeTriageResult>;
   /** Optional hook to materialize proposed subtasks into child work items / DAG blockers. */
   createSubtasks?: (input: {
@@ -885,10 +906,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     deps.linearClient ? createLinearFactoryTracker(deps.linearClient) : undefined
   );
 
+  const atlassianTracker = deps.trackers?.atlassian ?? (
+    deps.atlassianClient ? createAtlassianFactoryTracker(deps.atlassianClient) : undefined
+  );
+
   const compositeTracker = createCompositeFactoryTracker({
     local: localTracker,
     ...(githubTracker ? { github: githubTracker } : {}),
     ...(linearTracker ? { linear: linearTracker } : {}),
+    ...(atlassianTracker ? { atlassian: atlassianTracker } : {}),
   });
 
   async function syncProjectIssues(input: {
@@ -917,6 +943,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const linearTrackerItems = fetched.itemsByKind.linear;
     const githubTrackerItems = fetched.itemsByKind.github;
     const localTrackerItems = fetched.itemsByKind.local;
+    const atlassianTrackerItems = fetched.itemsByKind.atlassian;
 
     const enabledTrackers = resolveEnabledTrackers({
       config: input.config,
@@ -929,6 +956,42 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       && compositeTracker.adapters.linear,
     );
     const linearFailedHard = linearRequested && !fetched.succeededByKind.linear;
+    const atlassianScope = resolveAtlassianScope(input.config, input.policy);
+    const atlassianRequested = Boolean(
+      enabledTrackers.includes("atlassian")
+      && atlassianScope.projectKey
+      && compositeTracker.adapters.atlassian,
+    );
+    const atlassianSucceeded = atlassianRequested && fetched.succeededByKind.atlassian;
+    // An invalid JQL filter stops intake; report it like a failed read so
+    // persisted rows stay and the operator sees Jira is not being read.
+    const atlassianScopeInvalid = Boolean(
+      atlassianScope.invalidJql
+      && enabledTrackers.includes("atlassian")
+      && compositeTracker.adapters.atlassian,
+    );
+    const atlassianFailedHard = (atlassianRequested && !fetched.succeededByKind.atlassian) || atlassianScopeInvalid;
+    const atlassianIssues = atlassianTrackerItems.map(trackerItemToHydratedLinearIssue);
+    const atlassianIssueCounts = fetched.atlassianIssueCounts;
+    const jiraPrefix = atlassianScope.projectKey ? `${atlassianScope.projectKey}-` : undefined;
+    // Project keys repeat across sites, so a row is only covered by this read
+    // when it is on the site that was read: the configured one, or the one the
+    // fetched issues name. With neither, no persisted row is provably covered.
+    const atlassianReadSite = atlassianScope.site
+      ?? (atlassianTrackerItems[0] ? parseAtlassianIssueId(atlassianTrackerItems[0].id)?.site : undefined);
+    const atlassianSitePrefix = atlassianReadSite ? `atlassian:${atlassianReadSite}:` : undefined;
+    // Like Linear: only a complete, unfiltered read of the configured project
+    // may retire persisted Jira rows, and never rows from another project or site.
+    const atlassianFullSync = atlassianSucceeded && fetched.completeByKind.atlassian && !atlassianScope.jql
+      && input.persistedIssues.every((issue) => (
+        issue.source !== "atlassian"
+        || (
+          jiraPrefix !== undefined
+          && issue.key.toUpperCase().startsWith(jiraPrefix)
+          && atlassianSitePrefix !== undefined
+          && issue.id.startsWith(atlassianSitePrefix)
+        )
+      ));
 
     const linearIssues = linearTrackerItems.map(trackerItemToHydratedLinearIssue);
     const localWorkItems = localTrackerItems.map(trackerItemToHydratedLocalWorkItem);
@@ -959,6 +1022,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const hasPersistedLinear = input.persistedIssues.some(
       (issue) => issue.source === undefined || issue.source === "linear",
     );
+    const hasPersistedAtlassian = input.persistedIssues.some(
+      (issue) => issue.source === "atlassian",
+    );
     // When Linear fails transiently, only short-circuit if no local or GitHub
     // items exist to hydrate; otherwise keep hydrating Local & GitHub while
     // preserving persisted Linear items (`fullLinearSync: false`) and keeping
@@ -966,15 +1032,33 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const hasNonLinearToHydrate = localWorkItems.length > 0
       || hasPersistedLocal
       || githubTrackerItems.length > 0
-      || hasPersistedGithub;
+      || hasPersistedGithub
+      || atlassianSucceeded
+      || hasPersistedAtlassian;
+    const unhydratedAtlassianIssueIds = new Set(
+      atlassianTrackerItems.filter((item) => item.relationsHydrated === false).map((item) => item.id),
+    );
+    const trackerReadMeta = {
+      ...(atlassianIssueCounts ? { atlassianIssueCounts } : {}),
+      ...(atlassianFailedHard ? { atlassianReadFailed: true } : {}),
+      fetchedAtlassianIssueIds: new Set(atlassianTrackerItems.map((item) => item.id)),
+      ...(unhydratedAtlassianIssueIds.size > 0 ? { unhydratedAtlassianIssueIds } : {}),
+    };
     if (linearFailedHard && !hasNonLinearToHydrate) {
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false, linearReadFailed: true };
+      return {
+        issues: [...input.persistedIssues],
+        warnings,
+        fullLinearSync: false,
+        githubFullSync: false,
+        linearReadFailed: true,
+        ...trackerReadMeta,
+      };
     }
     const hasAnyToHydrate = linearSyncSucceeded
       || hasNonLinearToHydrate
       || hasPersistedLinear;
     if (!hasAnyToHydrate) {
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false };
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false, ...trackerReadMeta };
     }
 
     let pullRequests: FactoryDeliveryLoopPullRequest[];
@@ -1001,6 +1085,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       ...linearIssues.map((issue) => issue.id),
       ...localWorkItems.map((item) => item.id),
       ...githubTrackerItems.map((issue) => issue.id),
+      ...atlassianIssues.map((issue) => issue.id),
     ]);
     const taskStatuses = new Map<string, ObservedDeliveryLoopTaskStatus>();
     if (deps.readTaskStatus) {
@@ -1008,7 +1093,14 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
         const isPersistedGithub = persisted.source === "github" && !githubFullSync;
         const isPersistedLinear = (persisted.source === undefined || persisted.source === "linear") && !fullLinearSync;
-        if (!activeIds.has(persisted.id) && !isPersistedLocal && !isPersistedGithub && !isPersistedLinear) continue;
+        const isPersistedAtlassian = persisted.source === "atlassian" && !atlassianFullSync;
+        if (
+          !activeIds.has(persisted.id)
+          && !isPersistedLocal
+          && !isPersistedGithub
+          && !isPersistedLinear
+          && !isPersistedAtlassian
+        ) continue;
         const liveTask = persisted.liveTask;
         if (!liveTask || liveTask.status !== "running") continue;
         if (input.signal.aborted) {
@@ -1087,6 +1179,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       localWorkItems,
       ...(githubWorkItems ? { githubWorkItems } : {}),
       githubFullSync,
+      ...(atlassianRequested || hasPersistedAtlassian ? { atlassianIssues, atlassianFullSync } : {}),
       pullRequests,
       persistedIssues: input.persistedIssues,
       taskStatuses,
@@ -1098,7 +1191,8 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const shouldHydrateDag = Boolean(
       deps.dagStore
       || githubTrackerItems.length > 0
-      || linearTrackerItems.some((item) => Boolean(item.parent || (item.blocks && item.blocks.length > 0))),
+      || linearTrackerItems.some((item) => Boolean(item.parent || (item.blocks && item.blocks.length > 0)))
+      || atlassianTrackerItems.some((item) => Boolean(item.parent || (item.blocks && item.blocks.length > 0))),
     );
     const openPullRequests = pullRequests.filter((pr) => pr.state === "open");
     if (!shouldHydrateDag) {
@@ -1111,6 +1205,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         ...(linearIssueCounts ? { linearIssueCounts } : {}),
         fetchedLinearIssueIds,
         ...(linearFailedHard ? { linearReadFailed: true } : {}),
+        ...trackerReadMeta,
       };
     }
 
@@ -1128,6 +1223,8 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       linearFullSync: fullLinearSync,
       githubTrackerItems,
       githubFullSync,
+      atlassianTrackerItems,
+      atlassianFullSync,
       localTrackerItems,
       mergedIssues,
       now: syncNow,
@@ -1156,6 +1253,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       ...(linearIssueCounts ? { linearIssueCounts } : {}),
       fetchedLinearIssueIds,
       ...(linearFailedHard ? { linearReadFailed: true } : {}),
+      ...trackerReadMeta,
       ...(observedActiveTaskIds.length > 0 ? { observedActiveTaskIds } : {}),
       ...(canDeferCommit
         ? {
@@ -1168,6 +1266,8 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
               linearFullSync: fullLinearSync,
               githubTrackerItems,
               githubFullSync,
+              atlassianTrackerItems,
+              atlassianFullSync,
               localTrackerItems,
               mergedIssues,
               now: syncNow,
@@ -1307,13 +1407,20 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       });
     },
     ...(deps.triageIssue ? {
-      triageIssue: async ({ projectKey, issue, existingIssues, specNeededThreshold }) =>
-        await deps.triageIssue!({
+      triageIssue: async ({ projectKey, issue, existingIssues, specNeededThreshold, config, policy }) => {
+        const context = await readPrdPromptContext(deps.atlassianClient, {
+          ...(config ? { config } : {}),
+          ...(policy ? { policy } : {}),
+          issue,
+        });
+        return await deps.triageIssue!({
           projectKey,
           issue,
           existingIssues,
           specNeededThreshold,
-        }),
+          ...(context ? { context } : {}),
+        });
+      },
     } : {}),
     ...(deps.createSubtasks ? {
       createSubtasks: async ({ projectKey, parentIssue, subtasks }) =>
@@ -1323,7 +1430,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           subtasks,
         }),
     } : {}),
-    dispatchTask: async ({ projectKey, action, issue, policy }) => {
+    dispatchTask: async ({ projectKey, action, issue, policy, config }) => {
       const projectDir = projectDirFromKey(projectKey);
       if (!projectDir) {
         throw new Error(`Cannot dispatch delivery loop task: projectKey '${projectKey}' has no local directory.`);
@@ -1334,10 +1441,16 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         ? (action.reuseOwningThreadId ?? issue.owningThreadId)
         : undefined;
       const existingWorktreePath = isWorktreeAction ? issue.owningWorktreePath : undefined;
+      const prdContext = await readPrdPromptContext(deps.atlassianClient, {
+        ...(config ? { config } : {}),
+        ...(policy ? { policy } : {}),
+        issue,
+      });
       const prompt = buildDeliveryLoopDispatchPrompt({
         action,
         issue,
         ...(policy ? { policy } : {}),
+        ...(prdContext ? { prdContext } : {}),
       });
       const result = await deps.dispatchThread({
         projectKey,

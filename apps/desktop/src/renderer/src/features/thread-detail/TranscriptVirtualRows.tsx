@@ -111,6 +111,18 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     update(1);
     return () => update(-1);
   }, []);
+  const committedWindow = useRef<{
+    model: typeof model;
+    height: number;
+    bounds: readonly [number, number];
+  }>(undefined);
+  const windowFor = (top: number, height: number) => {
+    const previous = committedWindow.current;
+    // Keep the mounted overscan until half of it has been used. Small scrolls
+    // can cross a row boundary without mounting and measuring a new window.
+    const reusable = !glued.current && previous?.model === model && previous.height === height;
+    return model.index.window(top, height, rows.length, reusable ? previous.bounds : undefined);
+  };
   const viewport = anchor.current;
   const position = viewport.id ? model.positionOf(viewport.id) : undefined;
   const maxTop = Math.max(0, model.index.offset(rows.length) - viewport.height);
@@ -119,7 +131,12 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     : position !== undefined
       ? model.index.offset(position) + viewport.within
       : Math.min(viewport.offset, maxTop);
-  const [first, last] = enabled && !deferWindow ? model.index.window(top, viewport.height, rows.length) : [0, rows.length - 1];
+  const [first, last] = enabled && !deferWindow ? windowFor(top, viewport.height) : [0, rows.length - 1];
+  useLayoutEffect(() => {
+    committedWindow.current = enabled && !deferWindow
+      ? { model, height: viewport.height, bounds: [first, last] }
+      : undefined;
+  }, [deferWindow, enabled, first, last, model, viewport.height]);
   // Find observes live DOM mutations. Keep the single streaming row in its
   // index while reading elsewhere, so each delta updates just that row.
   const searchPin = search && pendingRowIndex;
@@ -164,7 +181,7 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     const index = model.index.rowAt(offset, rows.length);
     anchor.current = { id: rows[index]?.id, within: offset - model.index.offset(index), offset, height };
     const windowTop = glued.current ? Math.max(0, model.index.offset(rows.length) - height) : offset;
-    const [start, end] = model.index.window(windowTop, height, rows.length);
+    const [start, end] = windowFor(windowTop, height);
     const doc = scroller.ownerDocument;
     const selection = doc.getSelection();
     const pinned = new Set<string>();

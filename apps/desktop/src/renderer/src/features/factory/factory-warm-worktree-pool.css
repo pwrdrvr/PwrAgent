@@ -311,14 +311,30 @@
   gap: 1px;
 }
 
+/* Matches an intake source row: same inset, radius and height, full field width. */
 .factory-setup-pool {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 12px;
+  min-height: 52px;
+  padding: 8px 12px;
   border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel);
+  border-radius: 8px;
+}
+
+.factory-setup-pool__text {
+  display: grid;
+  min-width: 0;
+}
+
+.factory-setup-pool__text b {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.factory-setup-pool__text span {
+  color: var(--text-muted);
+  font-size: 12px;
 }

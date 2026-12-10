@@ -9,9 +9,11 @@ import {
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { createFactoryDeliveryLoopLinearClient } from "../factory/factory-delivery-loop-linear";
+import { createFactoryAtlassianClient } from "../factory/factory-tracker-atlassian";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { ACME_SITE, createFakeRovo } from "./factory-tracker-atlassian-fixture";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -709,5 +711,57 @@ it("writes the adoption batch once and makes zero commits during idle external o
     scenario: "factory-delivery-loop-adoption-idle",
     note: "Zero commits on repeated adoption, idle live ticks, and refreshed snapshots.",
     writes: idle.writes,
+  });
+});
+
+it("reads Atlassian scope metadata with zero SQLite commits and stores a Jira scope edit in one", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-atlassian-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const rovo = createFakeRovo();
+  const atlassian = createFactoryAtlassianClient(rovo.provider);
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    now: () => ++clock,
+    readAtlassianScopeOptions: (site, signal) => atlassian.readScopeOptions({ ...(site ? { site } : {}), signal }),
+  });
+  const projectKey = "directory:/example/atlassian-budget";
+  await runtime.command({ action: "enroll", projectKey });
+
+  const metadata = await measureSqliteWrites(async () => {
+    for (let i = 0; i < 5; i += 1) {
+      const options = await runtime.readAtlassianScopeOptions(ACME_SITE);
+      expect(options.projects).toEqual([{ key: "ACME", name: "Acme Web" }]);
+    }
+  });
+  expect(metadata.writes.commits).toBe(0);
+  expect(rovo.opened).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-atlassian-scope-metadata",
+    note: "Cold Atlassian site, Jira project and Confluence space reads and repeated cache hits make zero SQLite commits.",
+    writes: metadata.writes,
+  });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // A Jira scope edit stores once (1 commit); the same edit again writes nothing (0 commits).
+    await runtime.command({ action: "set_atlassian_scope", projectKey, atlassianSite: ACME_SITE, atlassianProjectKey: "ACME" });
+    await runtime.command({ action: "set_atlassian_scope", projectKey, atlassianSite: ACME_SITE, atlassianProjectKey: "ACME" });
+  });
+  expect(writes.commits).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-atlassian-scope-edit",
+    note: "One commit for a Jira scope edit; zero when the same scope is set again.",
+    writes,
   });
 });

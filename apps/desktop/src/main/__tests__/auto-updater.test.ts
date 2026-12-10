@@ -1,8 +1,14 @@
+import childProcess from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, default: { ...actual, spawn: vi.fn() } };
+});
 
 type UpdateEventHandler = (info?: {
   version?: string;
@@ -1522,7 +1528,12 @@ describe("auto updater", () => {
         { name: `PwrAgent-1.0.1-linux-${artifactArch}.${format}`, state: "uploaded" },
       ];
       mockGitHubReleases([githubRelease("v1.0.1", { assets })]);
-      return { assets, restore: () => Object.defineProperty(process, "arch", { configurable: true, value: originalArch }) };
+      const successor = Object.assign(new childProcess.ChildProcess(), { pid: 1001, unref: vi.fn() });
+      const spawn = vi.mocked(childProcess.spawn).mockReturnValue(successor);
+      return { assets, spawn, restore: () => {
+        spawn.mockReset();
+        Object.defineProperty(process, "arch", { configurable: true, value: originalArch });
+      } };
     }
 
     it.each(["deb", "rpm", "pacman"] as const)("checks and downloads %s updates on startup and hourly", async (format) => {
@@ -1662,8 +1673,12 @@ describe("auto updater", () => {
       }
     });
 
-    it("authorizes an accepted Linux install before preparation, then quits", async () => {
+    it("authorizes before preparation and restarts through the original Linux launcher", async () => {
       const fixture = useLinuxPackage("deb");
+      const originalProcess = process;
+      // A portable launcher's symlink can be repointed after the process starts.
+      const launcher = "/home/agent/.local/bin/pwragent";
+      vi.stubGlobal("process", Object.create(process, { argv0: { value: launcher } }));
       try {
         const updater = await importAutoUpdater();
         updater.initAutoUpdater();
@@ -1674,9 +1689,15 @@ describe("auto updater", () => {
         expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
         await vi.waitFor(() => expect(appQuitMock).toHaveBeenCalledOnce());
         expect(prepareForUpdateInstallMock).toHaveBeenCalledOnce();
-        expect(appRelaunchMock).toHaveBeenCalledOnce();
+        // Electron's Linux relaunch helper sets NoNewPrivs. A directly
+        // spawned successor must instead wait for the old process to exit.
+        expect(appRelaunchMock).not.toHaveBeenCalled();
+        expect(fixture.spawn).toHaveBeenCalledExactlyOnceWith("/bin/sh",
+          ["-c", expect.stringContaining('exec "$@"'), "pwragent-relaunch", launcher, ...process.argv.slice(1)],
+          { detached: true, stdio: ["pipe", "ignore", "ignore"] });
         expect(authorizeInstallMock.mock.invocationCallOrder[0]).toBeLessThan(prepareForUpdateInstallMock.mock.invocationCallOrder[0]);
       } finally {
+        vi.stubGlobal("process", originalProcess);
         fixture.restore();
       }
     });

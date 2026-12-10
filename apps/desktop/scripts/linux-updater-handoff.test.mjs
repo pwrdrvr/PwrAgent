@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { createRequire } from "node:module";
-import { test } from "vitest";
+import { onTestFinished, test, vi } from "vitest";
 
 const require = createRequire(import.meta.url);
 
@@ -18,13 +19,25 @@ test.each(["Deb", "Rpm", "Pacman"])("managed %s installation permits authorizati
     file: `/fixture/PwrAgent.${format.toLowerCase()}`,
     downloadedFileInfo: {},
   };
-  updater.hasCommand = () => true;
-  updater.detectPackageManager = () => format === "Deb" ? "dpkg" : "rpm";
   let authorize = false;
-  updater.runCommandWithSudoIfNeeded = () => {
-    if (!authorize) throw new Error("Not authorized");
-    sequence.push("install");
-  };
+  if (format === "Deb") {
+    const install = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => {
+      if (authorize) sequence.push("install");
+      return {
+        status: authorize ? 0 : 127,
+        stderr: authorize ? "" : "Not authorized",
+        pid: 1001, output: [], stdout: "", signal: null,
+      };
+    });
+    onTestFinished(() => { install.mockRestore(); });
+  } else {
+    updater.hasCommand = () => true;
+    updater.detectPackageManager = () => "rpm";
+    updater.runCommandWithSudoIfNeeded = () => {
+      if (!authorize) throw new Error("Not authorized");
+      sequence.push("install");
+    };
+  }
   let failure;
   const captureError = (error) => { failure = error; };
   updater.once("error", captureError);
