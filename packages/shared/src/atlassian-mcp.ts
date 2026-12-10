@@ -9,7 +9,8 @@
  * The hosted server lives at `https://mcp.atlassian.com/v2/mcp`. Atlassian
  * retires the `/v1/` endpoints on 2027-03-01. Until then a v1 connection still
  * counts, because its tools have the same names. `atlassianMcpEndpointVersion`
- * tells the generations apart; no surface reports a v1 connection yet.
+ * tells the generations apart, and Settings asks the operator to move a v1
+ * connection (`atlassianMcpConnectionUsesV1Endpoint`). Factory never does.
  */
 
 // This package compiles without DOM or Node types. Every runtime it ships to
@@ -105,4 +106,18 @@ export function isAtlassianMcpConnection(connection: AtlassianMcpConnectionCandi
   const remoteUrl = typeof connection.serverUrl === "string" ? connection.serverUrl.trim() : "";
   if (remoteUrl.length > 0) return false;
   return connection.stdio !== undefined && ATLASSIAN_CONNECTION_NAME.test(connection.displayName ?? "");
+}
+
+/**
+ * Whether Settings should ask the operator to move a connection to the v2
+ * endpoint: a configured, enabled Atlassian connection whose server (or the
+ * server its local proxy forwards to) is a retiring v1 endpoint. Reads only
+ * the connection's address, never its credentials.
+ */
+export function atlassianMcpConnectionUsesV1Endpoint(
+  connection: AtlassianMcpConnectionCandidate & { configured: boolean },
+): boolean {
+  if (!connection.configured || !isAtlassianMcpConnection(connection)) return false;
+  const url = atlassianMcpConnectionUrl(connection);
+  return url !== undefined && atlassianMcpEndpointVersion(url) === "v1";
 }

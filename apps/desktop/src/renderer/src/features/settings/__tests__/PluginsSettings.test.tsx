@@ -3254,3 +3254,106 @@ describe("PluginsSettings with no connections set up", () => {
     expect(screen.queryByRole("group", { name: "Give your agents tools" })).not.toBeInTheDocument();
   });
 });
+
+describe("Atlassian v1 endpoint notice", () => {
+  function atlassian(overrides: Partial<McpConnectionStatus> = {}): McpConnectionStatus {
+    return {
+      id: "rovo",
+      displayName: "Atlassian Rovo",
+      serverUrl: "https://mcp.atlassian.com/v1/sse",
+      kind: "remote",
+      authMode: "oauth",
+      enabled: true,
+      configured: true,
+      state: "ready",
+      createdAt: 0,
+      updatedAt: 0,
+      ...overrides,
+    };
+  }
+
+  async function renderRows(connections: McpConnectionStatus[]): Promise<void> {
+    const api = createDesktopApi([]);
+    api.listMcpConnections = vi.fn().mockResolvedValue({ connections });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    // Wait for each row by its own id: a row that never rendered would
+    // otherwise pass every "no notice here" check below.
+    await waitFor(() => {
+      for (const connection of connections) {
+        expect(document.querySelector(`[data-connection-id="${connection.id}"]`), connection.id).not.toBeNull();
+      }
+    });
+  }
+
+  function noticeIn(connectionId: string): Element | null {
+    return document
+      .querySelector(`[data-connection-id="${connectionId}"]`)
+      ?.querySelector("[data-testid='atlassian-v1-endpoint-notice']") ?? null;
+  }
+
+  // The rule: the notice belongs to a configured, enabled Atlassian connection
+  // on a v1 endpoint, and to nothing else. One row per case, rendered together,
+  // so a notice drawn on the wrong row fails as surely as a missing one.
+  it("appears only beside a configured, enabled Atlassian connection on a v1 endpoint", async () => {
+    await renderRows([
+      atlassian({ id: "v1-sse" }),
+      atlassian({ id: "v1-mcp", serverUrl: "https://mcp.atlassian.com/v1/mcp" }),
+      atlassian({ id: "unversioned-sse", serverUrl: "https://mcp.atlassian.com/sse" }),
+      atlassian({
+        id: "v1-proxy",
+        displayName: "Work tracker",
+        kind: "stdio",
+        authMode: "none",
+        serverUrl: "",
+        stdio: { command: "/usr/local/bin/npx", args: ["-y", "mcp-remote", "https://mcp.atlassian.com/v1/sse"], env: [] },
+      }),
+      atlassian({ id: "v2", serverUrl: "https://mcp.atlassian.com/v2/mcp" }),
+      atlassian({ id: "v2-sse", serverUrl: "https://mcp.atlassian.com/v2/sse" }),
+      atlassian({ id: "v1-disabled", enabled: false }),
+      atlassian({ id: "v1-unconfigured", configured: false, state: "reauthorization_required" }),
+      atlassian({ id: "lookalike", displayName: "Jira", serverUrl: "https://mcp.atlassian.com.evil.example/v1/sse" }),
+      atlassian({ id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp" }),
+    ]);
+
+    const shown = ["v1-sse", "v1-mcp", "unversioned-sse", "v1-proxy"];
+    const hidden = ["v2", "v2-sse", "v1-disabled", "v1-unconfigured", "lookalike", "linear"];
+    for (const id of shown) {
+      const notice = noticeIn(id);
+      expect(notice, id).not.toBeNull();
+      expect(notice).toHaveTextContent(
+        "This connection uses Atlassian’s retiring v1 endpoint. Update it to https://mcp.atlassian.com/v2/mcp and authorize it again.",
+      );
+    }
+    for (const id of hidden) {
+      expect(noticeIn(id), id).toBeNull();
+    }
+    expect(document.querySelectorAll("[data-testid='atlassian-v1-endpoint-notice']")).toHaveLength(shown.length);
+  });
+
+  it("shows nothing when there is no Atlassian connection", async () => {
+    await renderRows([
+      atlassian({ id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp" }),
+    ]);
+    expect(screen.queryByText(/retiring v1 endpoint/)).not.toBeInTheDocument();
+  });
+
+  it("opens the connection's Edit form and copies the v2 address", async () => {
+    const api = createDesktopApi([]);
+    api.listMcpConnections = vi.fn().mockResolvedValue({ connections: [atlassian()] });
+    const copyText = vi.fn(async () => undefined);
+    api.copyText = copyText;
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+    const notice = await waitFor(() => {
+      const found = noticeIn("rovo");
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    fireEvent.click(within(notice).getByRole("button", { name: "Copy v2 address" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith("https://mcp.atlassian.com/v2/mcp"));
+    expect(await within(notice).findByRole("button", { name: "Copied" })).toBeInTheDocument();
+
+    fireEvent.click(within(notice).getByRole("button", { name: "Edit connection" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  });
+});
