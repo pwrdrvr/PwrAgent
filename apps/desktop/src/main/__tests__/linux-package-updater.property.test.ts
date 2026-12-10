@@ -38,7 +38,8 @@ afterEach(() => {
 it.each([
   { name: "dismissed authorization", code: 126, stderr: "Error executing command as another user: Request dismissed", message: /authorization.*dismissed/i },
   { name: "missing pkexec", code: null, stderr: "", error: Object.assign(new Error("spawnSync ENOENT"), { code: "ENOENT" }), message: /pkexec.*not found/i },
-  { name: "missing installer", code: 127, stderr: "Error executing /usr/bin/apt-get: No such file or directory", message: /apt-get.*not found/i },
+  { name: "missing installer before authorization", code: 127, stderr: "Error accessing /usr/bin/apt-get: No such file or directory", message: /apt-get.*not found/i },
+  { name: "missing installer at execution", code: 127, stderr: "Error executing /usr/bin/apt-get: No such file or directory", message: /apt-get.*not found/i },
   { name: "missing desktop agent", code: 127, stderr: "Error executing command as another user: No authentication agent found.", message: /no authentication agent/i },
   { name: "blocked privilege elevation", code: 127, stderr: "pkexec must be setuid root", message: /pkexec must be setuid root/i },
   { name: "unknown authorization or launch failure", code: 127, stderr: "", message: /could not authorize or start/i },

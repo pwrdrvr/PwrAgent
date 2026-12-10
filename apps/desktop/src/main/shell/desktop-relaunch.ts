@@ -11,8 +11,10 @@ const WAIT_AND_EXEC = 'IFS= read -r ignored; exec "$@" </dev/null';
 
 export function relaunchDesktop(args?: string[]): void {
   if (process.platform === "linux") {
+    // Match Electron's no-argument relaunch, including a portable launcher symlink.
+    const launcher = args === undefined && process.argv0 ? process.argv0 : process.execPath;
     const successor = childProcess.spawn("/bin/sh", [
-      "-c", WAIT_AND_EXEC, "pwragent-relaunch", process.execPath, ...(args ?? process.argv.slice(1)),
+      "-c", WAIT_AND_EXEC, "pwragent-relaunch", launcher, ...(args ?? process.argv.slice(1)),
     ], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
     successor.on("error", (error) => {
       getMainLogger("relaunch").warn("failed to spawn Linux desktop successor", { message: error.message });

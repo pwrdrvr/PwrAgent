@@ -215,6 +215,12 @@ linux:
 
 deb:
   priority: optional
+  # Add update prerequisites alongside electron-builder's default dependencies.
+  fpm:
+    - "--depends"
+    - "pkexec | policykit-1"
+    - "--depends"
+    - "apt"
 
 rpm:
   packageName: pwragent

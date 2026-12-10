@@ -47,7 +47,8 @@ export class ManagedDebUpdater extends electronUpdater.DebUpdater {
     }
     if (result.status === 126) throw new Error("The authorization dialog was dismissed.");
     if (result.status === 127) {
-      if (diagnostic === `Error executing ${APT_GET}: No such file or directory`) {
+      const missingInstaller = `${APT_GET}: No such file or directory`;
+      if (diagnostic === `Error accessing ${missingInstaller}` || diagnostic === `Error executing ${missingInstaller}`) {
         throw new Error(`The installer command ${APT_GET} was not found.`);
       }
       throw new Error(`Could not authorize or start the update (pkexec exited with code 127)${diagnostic ? `: ${diagnostic}` : "."}`);

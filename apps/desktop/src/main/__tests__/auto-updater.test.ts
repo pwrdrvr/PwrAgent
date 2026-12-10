@@ -1673,8 +1673,12 @@ describe("auto updater", () => {
       }
     });
 
-    it("authorizes before preparation and schedules a Linux restart that preserves package authorization", async () => {
+    it("authorizes before preparation and restarts through the original Linux launcher", async () => {
       const fixture = useLinuxPackage("deb");
+      const originalProcess = process;
+      // A portable launcher's symlink can be repointed after the process starts.
+      const launcher = "/home/agent/.local/bin/pwragent";
+      vi.stubGlobal("process", Object.create(process, { argv0: { value: launcher } }));
       try {
         const updater = await importAutoUpdater();
         updater.initAutoUpdater();
@@ -1689,10 +1693,11 @@ describe("auto updater", () => {
         // spawned successor must instead wait for the old process to exit.
         expect(appRelaunchMock).not.toHaveBeenCalled();
         expect(fixture.spawn).toHaveBeenCalledExactlyOnceWith("/bin/sh",
-          ["-c", expect.stringContaining('exec "$@"'), "pwragent-relaunch", process.execPath, ...process.argv.slice(1)],
+          ["-c", expect.stringContaining('exec "$@"'), "pwragent-relaunch", launcher, ...process.argv.slice(1)],
           { detached: true, stdio: ["pipe", "ignore", "ignore"] });
         expect(authorizeInstallMock.mock.invocationCallOrder[0]).toBeLessThan(prepareForUpdateInstallMock.mock.invocationCallOrder[0]);
       } finally {
+        vi.stubGlobal("process", originalProcess);
         fixture.restore();
       }
     });
