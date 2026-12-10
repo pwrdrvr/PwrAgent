@@ -132,20 +132,24 @@ describe("Confluence page references", () => {
     expect(parseConfluencePageRef("http://acme.atlassian.net/wiki/spaces/ENG/pages/1")).toBeUndefined();
   });
 
-  it("extracts distinct page links from text, capped", () => {
-    const link = (id: number) => `https://acme.atlassian.net/wiki/spaces/ENG/pages/${id}/Doc`;
+  it("extracts distinct page links from text, capped, keeping the same ID on two sites", () => {
+    // Regression: links were deduplicated by page ID alone, so a page on a
+    // second site with the same ID was dropped.
+    const link = ([site, id]: readonly [string, number]) => `https://${site}/wiki/spaces/ENG/pages/${id}/Doc`;
     fc.assert(
       fc.property(
-        fc.array(fc.integer({ min: 1, max: 30 }), { maxLength: 40 }),
+        fc.array(fc.tuple(fc.constantFrom("acme.atlassian.net", "beta.atlassian.net"), fc.integer({ min: 1, max: 30 })), {
+          maxLength: 40,
+        }),
         fc.integer({ min: 0, max: 12 }),
-        (ids, limit) => {
-          const text = ids.map((id) => `see ${link(id)}.`).join(" and ");
+        (links, limit) => {
+          const text = links.map((entry) => `see ${link(entry)}.`).join(" and ");
           const refs = extractConfluencePageRefs(text, limit);
-          const expected = [...new Set(ids.map(String))].slice(0, limit);
-          expect(refs.map((ref) => ref.pageId)).toEqual(expected);
+          const expected = [...new Set(links.map(([site, id]) => `${site}/${id}`))].slice(0, limit);
+          expect(refs.map((ref) => `${ref.site}/${ref.pageId}`)).toEqual(expected);
         },
       ),
-      { numRuns: 100 },
+      { numRuns: 100, examples: [[[["acme.atlassian.net", 7], ["beta.atlassian.net", 7]], 10]] },
     );
   });
 });

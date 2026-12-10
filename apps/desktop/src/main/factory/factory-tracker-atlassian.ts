@@ -13,6 +13,7 @@ import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connect
 import {
   MAX_ATLASSIAN_PRD_PAGES,
   buildAtlassianScopeJql,
+  confluencePageRefKey,
   extractConfluencePageRefs,
   isJiraIssueKey,
   normalizeAtlassianJql,
@@ -665,9 +666,11 @@ export function collectPrdPageRefs(input: {
 }): ConfluencePageRef[] {
   const refs: ConfluencePageRef[] = [];
   const seen = new Set<string>();
+  // Page IDs are unique per site, so the same ID on two sites is two pages.
   const add = (ref: ConfluencePageRef | undefined) => {
-    if (!ref || seen.has(ref.pageId) || refs.length >= MAX_ATLASSIAN_PRD_PAGES) return;
-    seen.add(ref.pageId);
+    const key = ref ? confluencePageRefKey(ref) : undefined;
+    if (!ref || !key || seen.has(key) || refs.length >= MAX_ATLASSIAN_PRD_PAGES) return;
+    seen.add(key);
     refs.push(ref);
   };
   for (const page of input.policyPages ?? []) add(parseConfluencePageRef(page));
@@ -1251,13 +1254,16 @@ export interface ResolvedAtlassianScope {
   site?: string;
   projectKey?: string;
   jql?: string;
+  /** The effective JQL filter is invalid; Jira intake stops until it is fixed. */
+  invalidJql?: true;
 }
 
 /**
  * The Jira scope for a project: the profile's stored choice when the operator
  * made one (a stored null clears the repository value), else the repository's
- * `.pwragent/FACTORY.md`. Values that fail validation are dropped, so an
- * invalid filter never widens what Factory reads.
+ * `.pwragent/FACTORY.md`. An invalid site or project key is dropped. An
+ * invalid JQL filter returns no project key and `invalidJql`, so Factory reads
+ * nothing rather than the whole project.
  */
 export function resolveAtlassianScope(
   config: Pick<FactoryDeliveryLoopConfig, "atlassianSite" | "atlassianProjectKey" | "atlassianJql"> | undefined,
@@ -1265,10 +1271,17 @@ export function resolveAtlassianScope(
 ): ResolvedAtlassianScope {
   const site = config?.atlassianSite === undefined ? policy?.intake.atlassianSite : config.atlassianSite;
   const project = config?.atlassianProjectKey === undefined ? policy?.intake.atlassianProject : config.atlassianProjectKey;
-  const jql = config?.atlassianJql === undefined ? policy?.intake.atlassianJql : config.atlassianJql;
+  const jqlFromPolicy = config?.atlassianJql === undefined;
+  const jql = jqlFromPolicy ? policy?.intake.atlassianJql : config.atlassianJql;
   const normalizedSite = normalizeAtlassianSite(site);
   const projectKey = normalizeJiraProjectKey(project);
   const normalizedJql = normalizeAtlassianJql(jql);
+  const invalidJql = jqlFromPolicy
+    ? policy?.intake.atlassianJqlInvalid === true
+    : typeof jql === "string" && jql.trim() !== "" && !normalizedJql;
+  if (invalidJql) {
+    return { ...(normalizedSite ? { site: normalizedSite } : {}), invalidJql: true };
+  }
   return {
     ...(normalizedSite ? { site: normalizedSite } : {}),
     ...(projectKey ? { projectKey } : {}),

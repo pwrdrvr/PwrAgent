@@ -157,6 +157,11 @@ export function parseConfluencePageRef(value: unknown): ConfluencePageRef | unde
 
 const EMBEDDED_HTTPS_URL = /https:\/\/[^\s"'<>()[\]{}|\\^`]+/g;
 
+/** Identifies a page: IDs are unique per site, so the key carries the site. */
+export function confluencePageRefKey(ref: ConfluencePageRef): string {
+  return `${ref.site ?? ""}/${ref.pageId}`;
+}
+
 /** Distinct Confluence page refs linked from free text, in first-seen order, capped. */
 export function extractConfluencePageRefs(
   text: string,
@@ -167,8 +172,8 @@ export function extractConfluencePageRefs(
   for (const match of text.matchAll(EMBEDDED_HTTPS_URL)) {
     if (refs.length >= limit) break;
     const ref = parseConfluencePageRef(match[0].replace(/[.,;:!?]+$/, ""));
-    if (!ref || seen.has(ref.pageId)) continue;
-    seen.add(ref.pageId);
+    if (!ref || seen.has(confluencePageRefKey(ref))) continue;
+    seen.add(confluencePageRefKey(ref));
     refs.push(ref);
   }
   return refs;

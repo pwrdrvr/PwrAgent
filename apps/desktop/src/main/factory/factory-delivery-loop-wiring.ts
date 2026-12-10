@@ -962,7 +962,14 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       && compositeTracker.adapters.atlassian,
     );
     const atlassianSucceeded = atlassianRequested && fetched.succeededByKind.atlassian;
-    const atlassianFailedHard = atlassianRequested && !fetched.succeededByKind.atlassian;
+    // An invalid JQL filter stops intake; report it like a failed read so
+    // persisted rows stay and the operator sees Jira is not being read.
+    const atlassianScopeInvalid = Boolean(
+      atlassianScope.invalidJql
+      && enabledTrackers.includes("atlassian")
+      && compositeTracker.adapters.atlassian,
+    );
+    const atlassianFailedHard = (atlassianRequested && !fetched.succeededByKind.atlassian) || atlassianScopeInvalid;
     const atlassianIssues = atlassianTrackerItems.map(trackerItemToHydratedLinearIssue);
     const atlassianIssueCounts = fetched.atlassianIssueCounts;
     const jiraPrefix = atlassianScope.projectKey ? `${atlassianScope.projectKey}-` : undefined;
@@ -1016,9 +1023,14 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       || hasPersistedGithub
       || atlassianSucceeded
       || hasPersistedAtlassian;
+    const unhydratedAtlassianIssueIds = new Set(
+      atlassianTrackerItems.filter((item) => item.relationsHydrated === false).map((item) => item.id),
+    );
     const trackerReadMeta = {
       ...(atlassianIssueCounts ? { atlassianIssueCounts } : {}),
       ...(atlassianFailedHard ? { atlassianReadFailed: true } : {}),
+      fetchedAtlassianIssueIds: new Set(atlassianTrackerItems.map((item) => item.id)),
+      ...(unhydratedAtlassianIssueIds.size > 0 ? { unhydratedAtlassianIssueIds } : {}),
     };
     if (linearFailedHard && !hasNonLinearToHydrate) {
       return {
@@ -1406,7 +1418,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           subtasks,
         }),
     } : {}),
-    dispatchTask: async ({ projectKey, action, issue, policy }) => {
+    dispatchTask: async ({ projectKey, action, issue, policy, config }) => {
       const projectDir = projectDirFromKey(projectKey);
       if (!projectDir) {
         throw new Error(`Cannot dispatch delivery loop task: projectKey '${projectKey}' has no local directory.`);
@@ -1418,6 +1430,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         : undefined;
       const existingWorktreePath = isWorktreeAction ? issue.owningWorktreePath : undefined;
       const prdContext = await readPrdPromptContext(deps.atlassianClient, {
+        ...(config ? { config } : {}),
         ...(policy ? { policy } : {}),
         issue,
       });

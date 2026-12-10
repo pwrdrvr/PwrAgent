@@ -67,6 +67,7 @@ describe("FACTORY.md Atlassian intake", () => {
           expect(policy.intake.atlassianSite).toBe(expectedSite);
           expect(policy.intake.atlassianProject).toBe(expectedProject);
           expect(policy.intake.atlassianJql).toBe(expectedJql);
+          expect(policy.intake.atlassianJqlInvalid === true).toBe(jql !== undefined && expectedJql === undefined);
           expect(policy.intake.confluenceSpace).toBe(expectedSpace);
           const validPages = [...new Set(pages.filter((page) => parseConfluencePageRef(page)))];
           expect(policy.intake.atlassianPrdPages).toEqual(validPages.slice(0, 10));
@@ -88,6 +89,7 @@ describe("FACTORY.md Atlassian intake", () => {
     );
     expect(policy.intake.atlassianProject).toBe("PROJ");
     expect(policy.intake.atlassianJql).toBeUndefined();
+    expect(policy.intake.atlassianJqlInvalid).toBe(true);
     expect(warnings.some((warning) => warning.startsWith("intake.atlassian_jql"))).toBe(true);
   });
 

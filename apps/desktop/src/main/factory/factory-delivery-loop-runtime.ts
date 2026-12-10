@@ -170,6 +170,13 @@ export interface FactoryDeliveryLoopSyncResult {
   atlassianIssueCounts?: FactoryAtlassianIssueCounts;
   /** True when a configured Jira scope could not be read. */
   atlassianReadFailed?: boolean;
+  /**
+   * Jira issue IDs this read returned for the current site, project, and JQL.
+   * Retained Jira rows outside it are history, never dispatch or adoption candidates.
+   */
+  fetchedAtlassianIssueIds?: ReadonlySet<string>;
+  /** Fetched Jira issue IDs whose links were not fully read; they hold until a read sees every blocker. */
+  unhydratedAtlassianIssueIds?: ReadonlySet<string>;
   /** Ordered ready-front node IDs hydrated from the work-item DAG. */
   readyFrontIds?: string[];
   /** Task IDs freshly confirmed actively running on their executing host during this sync. */
@@ -197,12 +204,32 @@ function linearScopeKey(config: FactoryDeliveryLoopConfig | undefined): string {
 }
 
 /**
- * Keeps a Jira row only while its key belongs to the configured Jira project;
- * a cleared or changed project hides the previous project's rows.
+ * Keeps a Jira row only while its key belongs to the configured Jira project
+ * and its ID to the configured site; a cleared or changed project or site
+ * hides the previous scope's rows.
  */
 function isInAtlassianScope(config: FactoryDeliveryLoopConfig, issue: FactoryDeliveryLoopIssueInput): boolean {
   const projectKey = config.atlassianProjectKey;
-  return typeof projectKey === "string" && issue.key.toUpperCase().startsWith(`${projectKey.toUpperCase()}-`);
+  if (typeof projectKey !== "string" || !issue.key.toUpperCase().startsWith(`${projectKey.toUpperCase()}-`)) return false;
+  const site = normalizeAtlassianSite(config.atlassianSite);
+  return site === undefined || issue.id.startsWith(`atlassian:${site}:`);
+}
+
+/**
+ * Narrows synced Jira rows to the issues this read returned, so a JQL filter,
+ * a site change, or a partial read never dispatches retained history. With
+ * `unhydrated`, it also holds issues whose blockers were not fully read.
+ */
+function restrictAtlassianToFetched<T extends { id: string; source?: string }>(
+  issues: T[],
+  fetched: ReadonlySet<string> | undefined,
+  unhydrated?: ReadonlySet<string>,
+): T[] {
+  if (!issues.some((issue) => issue.source === "atlassian")) return issues;
+  return issues.filter((issue) => (
+    issue.source !== "atlassian"
+    || (fetched !== undefined && fetched.has(issue.id) && !unhydrated?.has(issue.id))
+  ));
 }
 
 /**
@@ -311,6 +338,8 @@ export interface FactoryDeliveryLoopLivePorts {
     action: FactoryDeliveryLoopPlannedAction;
     issue: FactoryDeliveryLoopIssueInput;
     policy?: FactoryPolicy;
+    /** The effective config: stored settings over the repository policy. */
+    config?: FactoryDeliveryLoopConfig;
   }) => Promise<FactoryDeliveryLoopDispatchResult | void>;
   /** Interrupt an actively running turn without deleting its worktree. */
   interruptTask?: (input: FactoryDeliveryLoopCancelTaskInput) => Promise<void>;
@@ -2519,6 +2548,8 @@ export function createFactoryDeliveryLoopRuntime(
     let observedActiveTaskIdSet: Set<string> | undefined;
     let syncResult: FactoryDeliveryLoopSyncResult | undefined;
     let fetchedLinearIssueIds: ReadonlySet<string> | undefined;
+    let fetchedAtlassianIssueIds: ReadonlySet<string> | undefined;
+    let unhydratedAtlassianIssueIds: ReadonlySet<string> | undefined;
     let openPullRequests: readonly FactoryRepoPullRequest[] | undefined;
     if (input.issues) {
       currentIssues = [...input.issues];
@@ -2545,6 +2576,8 @@ export function createFactoryDeliveryLoopRuntime(
       if (openPullRequests) lastOpenPullRequestsByProject.set(input.projectKey, openPullRequests);
       observedActiveTaskIdSet = new Set(synced.observedActiveTaskIds ?? []);
       fetchedLinearIssueIds = synced.fetchedLinearIssueIds;
+      fetchedAtlassianIssueIds = synced.fetchedAtlassianIssueIds;
+      unhydratedAtlassianIssueIds = synced.unhydratedAtlassianIssueIds;
     } else {
       const projected = projectIssuesWithDag(input.projectKey, persistedIssues ?? []);
       currentIssues = projected.issues;
@@ -2584,6 +2617,7 @@ export function createFactoryDeliveryLoopRuntime(
     if (scopeChanged() || (hydratedFromSync && linearScopeKey(initialResolved.config) !== linearScopeKey(config))) {
       syncWarnings.push("Tracker scope changed during sync. The next tick will use the updated scope.");
       fetchedLinearIssueIds = new Set();
+      fetchedAtlassianIssueIds = new Set();
     } else if (syncResult) {
       observation = observeLinearScope(input.projectKey, config, syncResult);
     }
@@ -2626,7 +2660,11 @@ export function createFactoryDeliveryLoopRuntime(
 
     const scopedCandidates = () => withoutUnavailableAtlassian(
       hydratedFromSync
-        ? restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds)
+        ? restrictAtlassianToFetched(
+          restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds),
+          fetchedAtlassianIssueIds,
+          unhydratedAtlassianIssueIds,
+        )
         : currentIssues,
       availableTrackers,
     );
@@ -3131,6 +3169,7 @@ export function createFactoryDeliveryLoopRuntime(
                   action: planned,
                   issue,
                   ...(policy ? { policy } : {}),
+                  config,
                 });
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
@@ -3580,8 +3619,11 @@ export function createFactoryDeliveryLoopRuntime(
       const adoptable = new Set(row?.adoptableIssueKeys);
       const selectedKeys = new Set(issueKeys.map((key) => key.trim().toUpperCase()));
       const fetchedIds = synced?.fetchedLinearIssueIds;
-      const selected = withoutUnavailableAtlassian(restrictLinearIntake(config, issues, fetchedIds), availableTrackers)
-        .filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
+      const inScope = restrictLinearIntake(config, issues, fetchedIds);
+      const selected = withoutUnavailableAtlassian(
+        synced ? restrictAtlassianToFetched(inScope, synced.fetchedAtlassianIssueIds) : inScope,
+        availableTrackers,
+      ).filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
       if (selected.length !== selectedKeys.size
         || new Set(selected.map((issue) => issue.key.toUpperCase())).size !== selectedKeys.size) {
         throw new Error("Each selected issue must identify a unique work item in this Factory project.");

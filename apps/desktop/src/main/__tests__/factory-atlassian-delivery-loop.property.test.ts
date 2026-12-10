@@ -1,5 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { evaluateDeliveryLoopTick } from "@pwragent/owner-core/factory-delivery-loop";
+import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import {
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
@@ -248,6 +250,86 @@ describe("Factory delivery loop over Jira (Atlassian Rovo MCP)", () => {
         },
       ),
       { numRuns: 12 },
+    );
+  });
+
+  it("reports which issues this read returned and which of them have unread links", async () => {
+    // Regression: dispatch saw every retained Jira row and every fetched row,
+    // including ones whose blocker links were cut at the per-issue cap.
+    const tooManyBlockers = Array.from({ length: 51 }, (_, i) => blockedByLink(
+      `ACME-${200 + i}`,
+      { name: "To Do", category: "new" },
+    ));
+    await fc.assert(
+      fc.asyncProperty(
+        fc.uniqueArray(
+          fc.record({ number: fc.integer({ min: 1, max: 40 }), truncated: fc.boolean() }),
+          { selector: (entry) => entry.number, minLength: 1, maxLength: 5 },
+        ),
+        fc.uniqueArray(fc.integer({ min: 61, max: 90 }), { maxLength: 3 }),
+        async (entries, staleNumbers) => {
+          const { wiring } = wiringFor({
+            issues: entries.map((entry) => jiraIssue({
+              key: `ACME-${entry.number}`,
+              ...(entry.truncated ? { issuelinks: tooManyBlockers } : {}),
+            })),
+          });
+          const synced = await sync(wiring, staleNumbers.map((number) => persistedJira(`ACME-${number}`, "todo")));
+          const idFor = (number: number) => atlassianIssueId(ACME_SITE, String(10_000 + number));
+          expect([...(synced.fetchedAtlassianIssueIds ?? [])].sort())
+            .toEqual(entries.map((entry) => idFor(entry.number)).sort());
+          expect([...(synced.unhydratedAtlassianIssueIds ?? [])].sort())
+            .toEqual(entries.filter((entry) => entry.truncated).map((entry) => idFor(entry.number)).sort());
+        },
+      ),
+      { numRuns: 12 },
+    );
+  });
+
+  it("reads a dispatched issue's PRD on the site from the effective config", async () => {
+    // Regression: dispatch passed only the repository policy, so a site chosen
+    // in Settings (stored config) never reached the PRD read.
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(ACME_SITE, "beta.atlassian.net"),
+        fc.constantFrom<string | undefined>(undefined, "other.atlassian.net"),
+        async (configSite, policySite) => {
+          const rovo = createFakeRovo({ issues: [] });
+          const client = createFactoryAtlassianClient(rovo.provider);
+          const sites: Array<string | undefined> = [];
+          const wiring = createFactoryDeliveryLoopOwnerWiring({
+            atlassianClient: {
+              ...client,
+              readPrdContext: async (input) => {
+                sites.push(input.site);
+                return { excerpts: [], warnings: [] };
+              },
+            },
+            githubClient: {
+              fetchPullRequests: async () => [],
+              armAutoMerge: async () => {},
+              disarmAutoMerge: async () => {},
+            },
+            dispatchThread: async () => ({ threadId: "t-1" }),
+          });
+          const config = scopedConfig({ atlassianSite: configSite, enrolled: true });
+          const issue = persistedJira("ACME-7", "todo");
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now: 1_790_000_100_000 });
+          const action = tick.actions.find((entry) => entry.action.startsWith("dispatch_"));
+          expect(action).toBeDefined();
+          const policy = parseFactoryPolicy([
+            "---",
+            "intake:",
+            ...(policySite ? [`  atlassian_site: ${policySite}`] : []),
+            "  atlassian_project: ACME",
+            "---",
+            "",
+          ].join("\n"), { ref: "refs/remotes/origin/main", commitOid: "b".repeat(40), found: true }).policy;
+          await wiring.ports.dispatchTask!({ projectKey: PROJECT_KEY, action: action!, issue, policy, config });
+          expect(sites).toEqual([configSite]);
+        },
+      ),
+      { numRuns: 4 },
     );
   });
 

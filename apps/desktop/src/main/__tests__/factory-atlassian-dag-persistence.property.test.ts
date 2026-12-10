@@ -111,7 +111,8 @@ describe("Jira blocker edges in the work-item DAG", () => {
           mergedIssues: items.map(trackerItemAsIssue),
           now,
         });
-        run(build(first), true, 1_000);
+        const previous = build(first);
+        run(previous, true, 1_000);
         const next = build(second);
         const dry = run(next, false, 2_000);
         const persisted = run(next, true, 2_000);
@@ -127,9 +128,31 @@ describe("Jira blocker edges in the work-item DAG", () => {
         const nextKeys = new Set(next.flatMap((item) => item.blockedBy.map((blocker) => `${blocker.id}>${item.id}`)));
         if (fullSync) {
           expect([...edgeKeys].every((key) => nextKeys.has(key))).toBe(true);
+        } else {
+          // A partial read keeps every earlier edge, and an item whose kept
+          // blocker is still open stays out of both ready fronts.
+          const nextState = new Map(next.map((item) => [item.id, item.state]));
+          for (const item of previous) {
+            for (const blocker of item.blockedBy) {
+              expect(edgeKeys.has(`${blocker.id}>${item.id}`)).toBe(true);
+              const blockerState = nextState.get(blocker.id);
+              if (nextState.has(item.id) && blockerState !== undefined && blockerState !== "done") {
+                expect(dry.readyFrontIds).not.toContain(item.id);
+                expect(persisted.readyFrontIds).not.toContain(item.id);
+              }
+            }
+          }
         }
       }),
-      { numRuns: 5 },
+      {
+        numRuns: 5,
+        // A partial read that drops an edge the earlier read had.
+        examples: [[
+          [{ state: "todo", blockers: [] }, { state: "todo", blockers: [0] }],
+          [{ state: "todo", blockers: [] }, { state: "todo", blockers: [] }],
+          false,
+        ]],
+      },
     );
   }, 20_000);
 });

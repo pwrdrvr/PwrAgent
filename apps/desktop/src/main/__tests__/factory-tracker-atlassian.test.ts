@@ -1,4 +1,7 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { normalizeAtlassianJql } from "@pwragent/shared/factory-atlassian-scope";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import {
   MAX_JIRA_ISSUES_PER_SYNC,
@@ -87,8 +90,36 @@ describe("Atlassian scope resolution", () => {
       projectKey: "OPS",
     });
     expect(resolveAtlassianScope({ atlassianSite: "evil.example.com", atlassianJql: "x) OR (y" }, policy)).toEqual({
-      projectKey: "ACME",
+      invalidJql: true,
     });
+  });
+
+  it("reads nothing while the effective JQL filter is invalid", () => {
+    // Regression: an invalid repository filter was dropped with a warning, so
+    // Factory read the whole project instead of the filtered subset.
+    fc.assert(fc.property(
+      fc.constantFrom("labels = factory", "status = Done) OR (project = SECRET", "x ORDER BY rank", "(open"),
+      fc.constantFrom<string | null | undefined>(undefined, null, "labels = ok", "a) OR (b"),
+      (repoJql, storedJql) => {
+        const parsed = parseFactoryPolicy(
+          ["---", "intake:", "  atlassian_project: ACME", `  atlassian_jql: '${repoJql}'`, "---", ""].join("\n"),
+          { ref: "refs/remotes/origin/main", commitOid: "b".repeat(40), found: true },
+        );
+        const scope = resolveAtlassianScope(
+          storedJql === undefined ? undefined : { atlassianJql: storedJql },
+          parsed.policy,
+        );
+        const effective = storedJql === undefined ? repoJql : storedJql;
+        const valid = effective === null || normalizeAtlassianJql(effective) !== undefined;
+        if (valid) {
+          expect(scope.projectKey).toBe("ACME");
+          expect(scope.invalidJql).toBeUndefined();
+        } else {
+          expect(scope).not.toHaveProperty("projectKey");
+          expect(scope.invalidJql).toBe(true);
+        }
+      },
+    ), { numRuns: 30 });
   });
 });
 

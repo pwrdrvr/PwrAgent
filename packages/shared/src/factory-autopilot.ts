@@ -186,6 +186,11 @@ export interface FactoryPolicy {
     atlassianProject?: string;
     /** Repo-declared extra JQL ANDed onto the Jira project scope. */
     atlassianJql?: string;
+    /**
+     * True when `atlassian_jql` is present but invalid. Jira intake stops until
+     * it is fixed, because reading without the filter would widen the scope.
+     */
+    atlassianJqlInvalid?: boolean;
     /** Repo-declared Confluence space key holding PRDs. */
     confluenceSpace?: string;
     /** Repo-declared Confluence PRD page IDs or URLs. */

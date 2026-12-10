@@ -242,4 +242,36 @@ describe("Jira scope pickers", () => {
     expect(screen.getByRole("textbox", { name: "Atlassian site" })).toBeVisible();
     expect(container.textContent ?? "").not.toMatch(/unavailable|failed|retry/i);
   });
+
+  it("falls back to text fields when a list comes back empty", async () => {
+    // Regression: an empty site or project list rendered a Select whose only
+    // option was the placeholder, so the operator could not enter a value.
+    for (const emptyList of ["sites", "projects"] as const) {
+      const read = vi.fn(async (site?: string): Promise<FactoryAtlassianScopeOptions> => (
+        site
+          ? { projects: [] }
+          : { sites: emptyList === "sites" ? [] : [{ id: "c1", site: "acme.atlassian.net", name: "Acme" }] }
+      ));
+      const onChange = vi.fn();
+      render(<PickerHarness read={read} onChange={onChange} />);
+      await waitFor(() => expect(read).toHaveBeenCalled());
+      if (emptyList === "sites") {
+        const site = await screen.findByRole("textbox", { name: "Atlassian site" });
+        fireEvent.change(site, { target: { value: "acme.atlassian.net" } });
+        fireEvent.keyDown(site, { key: "Enter" });
+        expect(onChange).toHaveBeenLastCalledWith({ atlassianSite: "acme.atlassian.net", atlassianProjectKey: null });
+      } else {
+        const site = await screen.findByRole("combobox", { name: "Atlassian site" });
+        await act(async () => { fireEvent.click(site); });
+        await act(async () => { fireEvent.click(screen.getByRole("option", { name: /acme\.atlassian\.net/ })); });
+      }
+      await waitFor(() => expect(read).toHaveBeenCalledWith("acme.atlassian.net"));
+      const project = await screen.findByRole("textbox", { name: "Jira project" });
+      fireEvent.change(project, { target: { value: "acme" } });
+      fireEvent.keyDown(project, { key: "Enter" });
+      expect(onChange).toHaveBeenLastCalledWith({ atlassianSite: "acme.atlassian.net", atlassianProjectKey: "ACME" });
+      expect(screen.queryByRole("combobox", { name: "Jira project" })).toBeNull();
+      cleanup();
+    }
+  });
 });

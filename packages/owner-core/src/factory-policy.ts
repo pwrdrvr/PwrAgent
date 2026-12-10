@@ -915,6 +915,8 @@ function mergeStageWipCapsWithCeiling(
  * Jira and Confluence scope from `.pwragent/FACTORY.md` `intake`. Each key is
  * validated by the same shared normalizer the runtime command and agent tool
  * use; an invalid value is dropped with a warning instead of widening scope.
+ * An invalid JQL filter also sets `atlassianJqlInvalid`, which stops Jira
+ * intake: reading the project without the filter would widen it.
  */
 function parseRepoAtlassianIntake(
   intake: YamlMapping,
@@ -942,8 +944,10 @@ function parseRepoAtlassianIntake(
     if (jql) {
       target.atlassianJql = jql;
     } else {
+      target.atlassianJqlInvalid = true;
       warnings.push(
-        "intake.atlassian_jql must be balanced JQL of at most 1000 characters without ORDER BY; Factory sets the order.",
+        "intake.atlassian_jql must be balanced JQL of at most 1000 characters without ORDER BY; Factory sets the order."
+          + " Jira intake is paused until it is fixed.",
       );
     }
   }

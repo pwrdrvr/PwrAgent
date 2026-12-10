@@ -9,7 +9,10 @@ import {
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopTrackerAvailability,
 } from "@pwragent/shared/factory-delivery-loop";
-import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
+import {
+  createFactoryDeliveryLoopRuntime,
+  type FactoryDeliveryLoopRuntimeOptions,
+} from "../factory/factory-delivery-loop-runtime";
 
 const PROJECT_KEY = "directory:/example/aster";
 const SOURCE = { ref: "refs/remotes/origin/main", commitOid: "b".repeat(40), found: true };
@@ -72,6 +75,7 @@ function createRuntime(options: {
   policy: () => ParsedFactoryPolicy;
   atlassian?: boolean;
   seed?: FactoryDeliveryLoopIssueInput[];
+  syncProjectIssues?: FactoryDeliveryLoopRuntimeOptions["syncProjectIssues"];
 }) {
   const store = createMemoryStore(options.seed);
   let clock = 1_790_000_000_000;
@@ -81,6 +85,7 @@ function createRuntime(options: {
     readRepoPolicy: async () => options.policy(),
     now: () => ++clock,
     ports: { dispatchTask: async () => undefined },
+    ...(options.syncProjectIssues ? { syncProjectIssues: options.syncProjectIssues } : {}),
     ...(options.atlassian !== undefined
       ? { checkTrackerAvailability: async () => availability(options.atlassian!) }
       : {}),
@@ -144,9 +149,9 @@ function toCommand(edit: ScopeEdit): FactoryDeliveryLoopCommand {
   }
 }
 
-function jiraRow(key: string): FactoryDeliveryLoopIssueInput {
+function jiraRow(key: string, site = "acme.atlassian.net"): FactoryDeliveryLoopIssueInput {
   return {
-    id: `atlassian:acme.atlassian.net:${key}`,
+    id: `atlassian:${site}:${key}`,
     key,
     title: `Deliver ${key}`,
     source: "atlassian",
@@ -269,7 +274,7 @@ describe("Atlassian snapshot visibility", () => {
         const { runtime } = createRuntime({
           policy: () => repoPolicy({ atlassianSite: "acme.atlassian.net" }),
           atlassian: true,
-          seed: keys.map(jiraRow),
+          seed: keys.map((key) => jiraRow(key)),
         });
         await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
         await runtime.command({ action: "set_atlassian_scope", projectKey: PROJECT_KEY, atlassianProjectKey: projectKey });
@@ -293,7 +298,7 @@ describe("Atlassian snapshot visibility", () => {
         const { runtime } = createRuntime({
           policy: () => repoPolicy({ atlassianSite: "acme.atlassian.net", atlassianProjectKey: "ACME" }),
           ...(atlassian !== undefined ? { atlassian } : {}),
-          seed: keys.map(jiraRow),
+          seed: keys.map((key) => jiraRow(key)),
         });
         await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
         const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
@@ -312,5 +317,61 @@ describe("Atlassian snapshot visibility", () => {
         }
       },
     ), { numRuns: 9 });
+  });
+});
+
+describe("Jira dispatch scope after a sync", () => {
+  const SITES = ["acme.atlassian.net", "old.atlassian.net"] as const;
+  const row = fc.record({
+    number: fc.integer({ min: 1, max: 9 }),
+    site: fc.constantFrom(...SITES),
+    fetched: fc.boolean(),
+    unhydrated: fc.boolean(),
+  });
+
+  it("dispatches only Jira issues this read returned for the configured site, with every link read", async () => {
+    // Regression: retained rows outside a JQL filter or from a previous site,
+    // and fetched rows whose blockers were not fully read, stayed dispatchable.
+    await fc.assert(fc.asyncProperty(
+      fc.uniqueArray(row, { selector: (entry) => `${entry.site}:${entry.number}`, minLength: 1, maxLength: 8 }),
+      fc.constantFrom<string | undefined>(undefined, "labels = factory"),
+      async (rows, jql) => {
+        const issues = rows.map((entry) => jiraRow(`ACME-${entry.number}`, entry.site));
+        const fetched = rows.filter((entry) => entry.fetched && entry.site === "acme.atlassian.net");
+        const fetchedIds = new Set(fetched.map((entry) => `atlassian:${entry.site}:ACME-${entry.number}`));
+        const unhydratedIds = new Set(fetched
+          .filter((entry) => entry.unhydrated)
+          .map((entry) => `atlassian:${entry.site}:ACME-${entry.number}`));
+        const { runtime } = createRuntime({
+          policy: () => repoPolicy({
+            atlassianSite: "acme.atlassian.net",
+            atlassianProjectKey: "ACME",
+            ...(jql ? { atlassianJql: jql } : {}),
+          }),
+          atlassian: true,
+          seed: issues,
+          syncProjectIssues: async () => ({
+            issues,
+            warnings: [],
+            fetchedAtlassianIssueIds: fetchedIds,
+            ...(unhydratedIds.size > 0 ? { unhydratedAtlassianIssueIds: unhydratedIds } : {}),
+          }),
+        });
+        await enrollLive(runtime);
+        await runtime.command({ action: "update_caps", projectKey: PROJECT_KEY, caps: { perTick: { implement: 20 }, wip: { implement: 20 } } });
+        const tick = await runtime.command({ action: "evaluate_tick", projectKey: PROJECT_KEY, dryRunOverride: true });
+        const jiraActions = (tick.lastTick?.actions ?? []).filter((action) => action.issueId.startsWith("atlassian:"));
+        const planned = new Set(jiraActions.map((action) => action.issueId));
+        const dispatched = jiraActions.filter((action) => action.action.startsWith("dispatch_"));
+        for (const { issueId: id } of dispatched) {
+          expect(fetchedIds.has(id)).toBe(true);
+          expect(unhydratedIds.has(id)).toBe(false);
+        }
+        // Control: every fetched, fully linked issue is still planned.
+        for (const id of fetchedIds) {
+          if (!unhydratedIds.has(id)) expect(planned.has(id)).toBe(true);
+        }
+      },
+    ), { numRuns: 40 });
   });
 });

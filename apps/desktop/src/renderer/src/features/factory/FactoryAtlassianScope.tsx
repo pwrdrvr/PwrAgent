@@ -133,10 +133,13 @@ export function FactoryAtlassianScopeFields(props: {
     ...(options.projects ?? []).map(({ key, name }) => ({ value: key, label: key, description: name })),
   ];
   if (atlassianProjectKey && !matchedProject) projectOptions.push({ value: atlassianProjectKey, label: atlassianProjectKey });
+  // An empty list is no choice at all: let the operator type the value.
+  const pickSite = (options.sites?.length ?? 0) > 0;
+  const pickProject = (options.projects?.length ?? 0) > 0;
 
   return (
     <span className="factory-linear-scope factory-atlassian-scope" role="group" aria-label="Jira intake scope">
-      {options.sites ? (
+      {pickSite ? (
         <Select className="factory-atlassian-scope__site" aria-label="Atlassian site"
           value={matchedSite?.site ?? atlassianSite ?? ""} options={siteOptions} disabled={disabled}
           onChange={changeSite} valueTooltip />
@@ -147,7 +150,7 @@ export function FactoryAtlassianScopeFields(props: {
       {atlassianSite ? (
         <>
           <span className="factory-linear-scope__sep" aria-hidden="true">/</span>
-          {options.projects ? (
+          {pickProject ? (
             <Select className="factory-atlassian-scope__project" aria-label="Jira project" ref={props.projectTriggerRef}
               value={matchedProject?.key ?? atlassianProjectKey ?? ""} placeholder="Choose project"
               options={projectOptions} disabled={disabled} onChange={changeProject} valueTooltip />
