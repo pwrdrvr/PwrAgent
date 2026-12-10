@@ -330,6 +330,43 @@ describe("Factory delivery loop over Jira (Atlassian Rovo MCP)", () => {
     expect(synced.issues.find((issue) => issue.key === "ACME-14")?.state).toBe("in_progress");
   });
 
+  it("keeps the substate when a lagging Jira search still shows the status Factory moved the issue away from", async () => {
+    // Jira's search is eventually consistent; a per-issue read is not.
+    let staleStatus: { name: string; category: FakeJiraIssue["category"] } | undefined;
+    const { rovo, wiring } = wiringFor({
+      issues: [jiraIssue({ key: "ACME-14", status: "In Progress", category: "indeterminate" })],
+      searchResponse: (nodes) => ({
+        issues: {
+          totalCount: nodes.length,
+          nodes: nodes.map((node) => {
+            const issue = node as { key: string; fields: Record<string, unknown> };
+            return staleStatus && issue.key === "ACME-14"
+              ? {
+                ...issue,
+                fields: {
+                  ...issue.fields,
+                  status: { name: staleStatus.name, statusCategory: { key: staleStatus.category } },
+                },
+              }
+              : issue;
+          }),
+          pageInfo: { hasNextPage: false },
+        },
+      }),
+    });
+    const moved = await factoryMoves(wiring, "ACME-14", "approved");
+    const factorySet = rovo.issues.get("ACME-14")?.status;
+    expect(factorySet).not.toBe("In Progress");
+    const approved = rowAfterFactoryMove("ACME-14", "approved", moved);
+
+    staleStatus = { name: "In Progress", category: "indeterminate" };
+    const synced = await sync(wiring, [approved]);
+    const row = synced.issues.find((issue) => issue.key === "ACME-14");
+    expect(row?.state).toBe("approved");
+    expect(row?.jiraStatusName).toBe(factorySet);
+    expect(rovo.calls.some((call) => call.name === "getJiraIssue")).toBe(true);
+  });
+
   it("hydrates Jira 'is blocked by' links as blockers", async () => {
     const { wiring } = wiringFor({
       issues: [

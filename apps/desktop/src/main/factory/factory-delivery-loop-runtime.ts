@@ -1198,6 +1198,9 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
         ? { redMain: parseRedMainMetadata(input.redMain, prefix) }
         : {}),
       state: parseState(input.state, `${prefix}.state`),
+      ...(input.jiraStatusName !== undefined
+        ? { jiraStatusName: requireText(input.jiraStatusName, `${prefix}.jiraStatusName`, 256) }
+        : {}),
       labels,
       ...(input.branchName !== undefined ? { branchName: requireText(input.branchName, `${prefix}.branchName`, 256) } : {}),
       ...(input.releasedAt !== undefined ? { releasedAt: parseFiniteNumber(input.releasedAt, `${prefix}.releasedAt`) } : {}),
