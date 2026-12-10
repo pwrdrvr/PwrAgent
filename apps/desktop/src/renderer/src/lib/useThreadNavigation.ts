@@ -266,7 +266,7 @@ export type ArchiveBatchReporter = {
    * names it as the completion did, which can be before `archived`. */
   cleanupCompleted: (
     key: string,
-    completion: { cleanup: ArchiveThreadCleanupResult[]; error?: string; thread?: ArchiveBatchThread },
+    completion: { cleanup: ArchiveThreadCleanupResult[]; error?: string; thread: ArchiveBatchThread },
   ) => void;
   /** The thread was not archived. */
   failed: (thread: ArchiveBatchThread, message: string) => void;
@@ -10219,18 +10219,27 @@ export function useThreadNavigation(
     const summary = new ArchiveActionSummary((ref) =>
       resolveBackgroundCleanupThread(ref, loadedThreadRows(stateRef.current.rows), readRendererFederationTarget()));
     const notArchived: Array<{ message: string; context: ThreadActionErrorContext }> = [];
+    // This action's own, so another archive's reset cannot drop them before
+    // the action offers Unlock and Remove.
+    const locked: Array<Parameters<typeof collectLockedWorktrees>> = [];
     const describe = (thread: ArchiveBatchThread, cleanup: readonly ArchiveThreadCleanupResult[]) => {
       const federationTarget = thread.federationTarget ?? thread.federation?.ref.target ?? readRendererFederationTarget();
-      collectLockedWorktrees(cleanup, { backend: thread.source, threadId: thread.id,
-        ...(thread.title ? { threadTitle: thread.title } : {}), ...(federationTarget ? { federationTarget } : {}) });
-      return { backend: thread.source, threadId: thread.id, cleanup,
+      const isLocked = (item: ArchiveThreadCleanupResult) => Boolean(item.kept) && !item.removedWorktree;
+      if (cleanup.some(isLocked)) {
+        locked.push([cleanup, { backend: thread.source, threadId: thread.id,
+          ...(thread.title ? { threadTitle: thread.title } : {}), ...(federationTarget ? { federationTarget } : {}) }]);
+      }
+      // The locked-worktree notice reports those; the summary would repeat them.
+      return { backend: thread.source, threadId: thread.id, cleanup: cleanup.filter((item) => !isLocked(item)),
         ...(thread.title ? { threadTitle: thread.title } : {}),
         context: threadActionErrorContext(thread, federationTarget) };
     };
     const report = (): void => {
       if (!summary.settled) return;
       const notice = summary.takeNotice();
+      if (!notice && !locked.length) return;
       if (notice) setArchiveCleanupSummaryNotice(notice);
+      for (const [cleanup, owner] of locked.splice(0)) collectLockedWorktrees(cleanup, owner);
       showCollectedLockedArchiveWorktrees();
     };
     const reporter: ArchiveBatchReporter = {
@@ -10239,8 +10248,7 @@ export function useThreadNavigation(
         report();
       },
       cleanupCompleted: (key, completion) => {
-        const thread = completion.thread ?? { id: key, source: "codex" as const };
-        summary.cleanupCompleted(key, { ...describe(thread, completion.cleanup),
+        summary.cleanupCompleted(key, { ...describe(completion.thread, completion.cleanup),
           ...(completion.error ? { error: completion.error } : {}) });
         report();
       },

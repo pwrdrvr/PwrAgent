@@ -215,3 +215,32 @@ it("never shows a per-thread notice for a sidebar bulk archive whatever its clea
     await sidebarBulkArchive(fates, sequential);
   }), { numRuns: 5 });
 });
+
+it("offers Unlock and Remove once a bulk archive settles, even after another archive in between", async () => {
+  const LOCKED: ArchiveThreadCleanupResult = {
+    removedWorktree: false, deletedBranch: false, worktreePath: "/contrived/worktrees/locked", skippedReason: "Locked worktree",
+    kept: { reason: "worktree-locked", worktreePath: "/contrived/worktrees/locked", lockReason: "contrived lock" },
+  };
+  let receive!: (event: AgentEvent) => void;
+  const api: DesktopApi = {
+    onAgentEvent: (listener) => { receive = listener; return () => {}; },
+    archiveThread: async ({ threadId }) => threadId === "settled-0"
+      ? { backend: "codex", threadId, archivedAt: 1, cleanup: [LOCKED] }
+      : threadId === "settled-1"
+        ? { backend: "codex", threadId, archivedAt: 1, cleanup: [], cleanupPending: true }
+        : { backend: "codex", threadId, archivedAt: 1, cleanup: [REMOVED] },
+  };
+  const hook = renderHook(() => useThreadNavigation(api));
+  try {
+    await act(async () => { await hook.result.current.archiveThreads([thread(0), thread(1)]); });
+    expect(hook.result.current.archiveThreadNotice).toBeUndefined();
+    // A single archive starts a fresh locked list for its own notice.
+    await act(async () => { await hook.result.current.archiveThread(thread(2)); });
+    act(() => receive(completed("settled-1", "pendingClean")));
+    expect(hook.result.current.archiveThreadNotice?.title).toBe("Worktree kept: Git has it locked");
+    // The locked worktree is the locked notice's to report, not the summary's.
+    expect(hook.result.current.archiveCleanupSummaryNotice?.message)
+      .toBe("2 cleanup results · 1 worktrees removed · 0 kept · 0 failed.");
+    expect(hook.result.current.archiveCleanupSummaryNotice?.autoDismiss).toBe(true);
+  } finally { hook.unmount(); }
+});
