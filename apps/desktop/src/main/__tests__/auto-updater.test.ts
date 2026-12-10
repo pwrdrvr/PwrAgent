@@ -1646,11 +1646,11 @@ describe("auto updater", () => {
         updater.initAutoUpdater();
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
-        authorizeInstallMock.mockResolvedValueOnce({ ok: false, message: "Authorization was canceled." });
+        authorizeInstallMock.mockResolvedValueOnce({ ok: false, message: "The authorization dialog was dismissed." });
         const result = await updater.installDownloadedAppUpdate();
         expect(result).toMatchObject({
           status: "error",
-          message: "Could not install v1.0.0-beta.8. Authorization was canceled.",
+          message: "Could not install v1.0.0-beta.8. The authorization dialog was dismissed.",
           manualUpdate: { command: expect.stringContaining("sudo apt install") },
         });
         expect(prepareForUpdateInstallMock).not.toHaveBeenCalled();

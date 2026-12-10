@@ -154,9 +154,11 @@ resume, when an update has just downloaded). It then ran a second elevated
 operator saw "pkexec exited with code 127" and no reason.
 
 [linux-package-updater.ts](../src/main/shell/linux-package-updater.ts) runs
-one elevated command asynchronously instead: for a `.deb`, one `apt-get
-install` that resolves dependencies and waits on the lock
-(`DPkg::Lock::Timeout`). Before asking for a password, `auto-updater.ts`
+one elevated command asynchronously instead: for a `.deb`, one
+`/usr/bin/pkexec /usr/bin/apt-get install` that resolves dependencies and
+waits on the lock (`DPkg::Lock::Timeout`). It runs with only `LC_ALL=C`:
+polkit supplies its own environment, and the C locale keeps apt's lock-wait
+line readable. Before asking for a password, `auto-updater.ts`
 waits, cancelably, until
 [linux-package-locks.ts](../src/main/shell/linux-package-locks.ts) finds no
 holder of the dpkg locks in `/proc/locks`, which needs no privileges. The

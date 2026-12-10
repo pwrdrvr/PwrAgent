@@ -184,13 +184,17 @@ export function describeLinuxPackageInstallFailure(options: {
   const lastLine = options.output.split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean).at(-1);
   const detail = lastLine ? `: ${lastLine}` : ".";
   if (options.elevatedWith === "pkexec") {
-    if (options.exitCode === 126) return "Authorization was canceled.";
+    // Polkit uses 126 for a dismissed prompt, and 127 for both
+    // authorization and launch errors.
+    if (options.exitCode === 126) return "The authorization dialog was dismissed.";
     if (options.exitCode === 127) {
+      const missing = /Error (?:accessing|executing) (\S+): No such file or directory/.exec(options.output);
+      if (missing) return `The installer command ${missing[1]} was not found.`;
       if (/No authentication agent/i.test(options.output)) {
         return "No authentication agent is running to ask for your password.";
       }
       if (/Not authorized/i.test(options.output)) return "Authorization failed.";
-      return `pkexec could not run the installer (exit code 127)${detail}`;
+      return `Could not authorize or start the update (pkexec exited with code 127)${detail}`;
     }
   }
   const lockHolder = lastAptLockWait(options.output);

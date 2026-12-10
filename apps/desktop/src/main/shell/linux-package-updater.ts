@@ -18,6 +18,10 @@ import {
  *  password, so this only covers another package manager starting in between. */
 export const APT_LOCK_TIMEOUT_SECONDS = 300;
 
+// Absolute, so the program polkit authorizes never depends on PATH.
+export const PKEXEC = "/usr/bin/pkexec";
+export const APT_GET = "/usr/bin/apt-get";
+
 export type LinuxPackageInstallPhase =
   | { phase: "authorizing" }
   | { phase: "installing" }
@@ -43,20 +47,20 @@ export function setLinuxPackageSpawnForTests(spawn: SpawnPackageCommand | undefi
   spawnPackageCommand = spawn ?? nodeSpawn;
 }
 
-export function debInstallCommand(installerPath: string, hasAptGet: boolean): string[] {
-  // One apt-get resolves dependencies itself, accepts the channel's
-  // downgrades, and waits for the dpkg lock rather than failing on it.
-  return hasAptGet
-    ? [
-        "apt-get",
-        "install",
-        "-y",
-        "--allow-downgrades",
-        "-o",
-        `DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT_SECONDS}`,
-        installerPath,
-      ]
-    : ["dpkg", "-i", installerPath];
+export function debInstallCommand(installerPath: string): string[] {
+  // One apt-get installs the archive and resolves its dependencies in a
+  // single transaction and authorization, accepts the channel's downgrades,
+  // and waits for the dpkg lock rather than failing on it. A generic
+  // `apt-get install -f` repair can succeed without updating anything.
+  return [
+    APT_GET,
+    "install",
+    "-y",
+    "--allow-downgrades",
+    "-o",
+    `DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT_SECONDS}`,
+    installerPath,
+  ];
 }
 
 export function rpmInstallCommand(packageManager: string, installerPath: string, downgrade: boolean): string[] {
@@ -84,7 +88,6 @@ type Elevation = {
   runningAsRoot: boolean;
   sudo: string;
   appName: string;
-  sanitizePath: (path: string) => string;
 };
 
 /** The spawn for `command` under the platform's privilege prompt. */
@@ -127,6 +130,13 @@ function doubleQuote(value: string): string {
 
 const OUTPUT_TAIL_BYTES = 16 * 1024;
 
+function describeSpawnFailure(spawnSpec: { file: string; elevatedWith?: string }, error: unknown): string {
+  if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+    return `The ${spawnSpec.elevatedWith ? "authorization " : ""}command ${spawnSpec.file} was not found.`;
+  }
+  return `Could not start ${spawnSpec.file}: ${error instanceof Error ? error.message : String(error)}`;
+}
+
 /**
  * Runs one elevated package command without blocking the main process,
  * reporting the password prompt, apt's lock waits and the install itself.
@@ -139,7 +149,7 @@ export async function runElevatedPackageCommand(options: {
   log?: (message: string) => void;
 }): Promise<LinuxPackageInstallResult> {
   const spawnSpec = elevatedPackageCommand(options.command, options.elevation);
-  const env = { ...options.env, PATH: options.elevation.sanitizePath(options.env.PATH ?? "") };
+  const env = options.env;
   options.log?.(`Executing: ${[spawnSpec.file, ...spawnSpec.args].join(" ")}`);
   let phase: LinuxPackageInstallPhase["phase"] = spawnSpec.elevatedWith ? "authorizing" : "installing";
   options.onPhase(phase === "authorizing" ? { phase } : { phase: "installing" });
@@ -173,7 +183,7 @@ export async function runElevatedPackageCommand(options: {
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (error) {
-      resolve({ ok: false, message: error instanceof Error ? error.message : String(error) });
+      resolve({ ok: false, message: describeSpawnFailure(spawnSpec, error) });
       return;
     }
     let settled = false;
@@ -185,7 +195,7 @@ export async function runElevatedPackageCommand(options: {
     child.stdout?.on("data", (chunk: Buffer | string) => onChunk("stdout", chunk));
     child.stderr?.on("data", (chunk: Buffer | string) => onChunk("stderr", chunk));
     child.once("error", (error) => {
-      settle({ ok: false, message: error.message });
+      settle({ ok: false, message: describeSpawnFailure(spawnSpec, error) });
     });
     child.once("close", (code, signal) => {
       if (code === 0) {
@@ -222,24 +232,18 @@ export class ManagedDebUpdater extends electronUpdater.DebUpdater {
     if (this.quitAndInstallCalled) return INSTALL_IN_PROGRESS;
     this.quitAndInstallCalled = true;
     const result = await runElevatedPackageCommand({
-      command: debInstallCommand(installerPath, this.hasCommand("apt-get")),
-      elevation: this.elevation(),
-      env: process.env,
+      command: debInstallCommand(installerPath),
+      elevation: { runningAsRoot: false, sudo: PKEXEC, appName: this.app.name },
+      // Polkit supplies its own environment, so forward no shell or APT
+      // configuration. The C locale keeps apt's messages, its lock wait
+      // included, in the form `parseAptLockWait` reads.
+      env: { LC_ALL: "C" },
       onPhase: options.onPhase,
       log: (message) => this._logger.info(message),
     });
     if (result.ok) installedPackages.set(this, installerPath);
     else this.quitAndInstallCalled = false;
     return result;
-  }
-
-  private elevation(): Elevation {
-    return {
-      runningAsRoot: this.isRunningAsRoot(),
-      sudo: this.determineSudoCommand(),
-      appName: this.app.name,
-      sanitizePath: (path) => this.sanitizeEnvPath(path),
-    };
   }
 }
 
@@ -253,7 +257,7 @@ export class ManagedPacmanUpdater extends electronUpdater.PacmanUpdater {
     const result = await runElevatedPackageCommand({
       command: pacmanInstallCommand(installerPath),
       elevation: this.elevation(),
-      env: process.env,
+      env: this.env(),
       onPhase: options.onPhase,
       log: (message) => this._logger.info(message),
     });
@@ -267,8 +271,11 @@ export class ManagedPacmanUpdater extends electronUpdater.PacmanUpdater {
       runningAsRoot: this.isRunningAsRoot(),
       sudo: this.determineSudoCommand(),
       appName: this.app.name,
-      sanitizePath: (path) => this.sanitizeEnvPath(path),
     };
+  }
+
+  private env(): NodeJS.ProcessEnv {
+    return { ...process.env, PATH: this.sanitizeEnvPath(process.env.PATH ?? "") };
   }
 }
 
@@ -288,7 +295,7 @@ export class ManagedRpmUpdater extends electronUpdater.RpmUpdater {
           options.downgrade,
         ),
         elevation: this.elevation(),
-        env: process.env,
+        env: this.env(),
         onPhase: options.onPhase,
         log: (message) => this._logger.info(message),
       });
@@ -305,8 +312,11 @@ export class ManagedRpmUpdater extends electronUpdater.RpmUpdater {
       runningAsRoot: this.isRunningAsRoot(),
       sudo: this.determineSudoCommand(),
       appName: this.app.name,
-      sanitizePath: (path) => this.sanitizeEnvPath(path),
     };
+  }
+
+  private env(): NodeJS.ProcessEnv {
+    return { ...process.env, PATH: this.sanitizeEnvPath(process.env.PATH ?? "") };
   }
 }
 

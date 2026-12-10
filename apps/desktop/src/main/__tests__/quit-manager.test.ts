@@ -181,9 +181,6 @@ describe("createQuitManager", () => {
     let authorized = false;
     Object.assign(updater, {
       downloadedUpdateHelper: { file: "/fixture/PwrAgent.deb", downloadedFileInfo: {} },
-      hasCommand: () => true,
-      isRunningAsRoot: () => false,
-      determineSudoCommand: () => "pkexec",
     });
     const spawned: string[][] = [];
     setLinuxPackageSpawnForTests((file, args) => {
@@ -226,7 +223,7 @@ describe("createQuitManager", () => {
     setLinuxPackageSpawnForTests(undefined);
     // One elevated command per attempt: no second prompt for a fallback.
     expect(spawned).toHaveLength(2);
-    expect(spawned[0]).toEqual(["pkexec", "--disable-internal-agent", "apt-get", "install", "-y", "--allow-downgrades",
+    expect(spawned[0]).toEqual(["/usr/bin/pkexec", "--disable-internal-agent", "/usr/bin/apt-get", "install", "-y", "--allow-downgrades",
       "-o", "DPkg::Lock::Timeout=300", "/fixture/PwrAgent.deb"]);
   });
 

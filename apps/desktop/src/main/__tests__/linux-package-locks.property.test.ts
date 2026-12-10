@@ -141,7 +141,7 @@ describe("apt lock wait output", () => {
   });
 
   it.each([
-    [{ elevatedWith: "pkexec", exitCode: 126, output: "" }, "Authorization was canceled."],
+    [{ elevatedWith: "pkexec", exitCode: 126, output: "" }, "The authorization dialog was dismissed."],
     [{ elevatedWith: "pkexec", exitCode: 127, output: "Error executing command as another user: Not authorized" }, "Authorization failed."],
     [{ elevatedWith: "pkexec", exitCode: 127, output: "Error executing command as another user: No authentication agent found." },
       "No authentication agent is running to ask for your password."],

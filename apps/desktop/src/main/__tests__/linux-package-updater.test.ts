@@ -10,7 +10,7 @@ import {
   type LinuxPackageInstallPhase,
 } from "../shell/linux-package-updater";
 
-const pkexec = { runningAsRoot: false, sudo: "pkexec", appName: "PwrAgent", sanitizePath: (path: string) => path };
+const pkexec = { runningAsRoot: false, sudo: "pkexec", appName: "PwrAgent" };
 
 type FakeChild = EventEmitter & { stdout: EventEmitter; stderr: EventEmitter };
 
@@ -37,10 +37,9 @@ afterEach(() => {
 
 describe("Linux package install commands", () => {
   it("installs a .deb with one apt-get that waits for the dpkg lock", () => {
-    expect(debInstallCommand("/cache/PwrAgent 1.6.17.deb", true)).toEqual([
-      "apt-get", "install", "-y", "--allow-downgrades", "-o", "DPkg::Lock::Timeout=300", "/cache/PwrAgent 1.6.17.deb",
+    expect(debInstallCommand("/cache/PwrAgent 1.6.17.deb")).toEqual([
+      "/usr/bin/apt-get", "install", "-y", "--allow-downgrades", "-o", "DPkg::Lock::Timeout=300", "/cache/PwrAgent 1.6.17.deb",
     ]);
-    expect(debInstallCommand("/cache/PwrAgent.deb", false)).toEqual(["dpkg", "-i", "/cache/PwrAgent.deb"]);
   });
 
   it.each([
@@ -79,7 +78,7 @@ describe("runElevatedPackageCommand", () => {
     const fake = useFakeSpawn();
     const phases: LinuxPackageInstallPhase[] = [];
     const running = runElevatedPackageCommand({
-      command: debInstallCommand("/p.deb", true),
+      command: debInstallCommand("/p.deb"),
       elevation: pkexec,
       env: { PATH: "/usr/bin" },
       onPhase: (phase) => phases.push(phase),
@@ -119,9 +118,6 @@ describe("runElevatedPackageCommand", () => {
     updater.logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
     Object.assign(updater, {
       downloadedUpdateHelper: { file: "/fixture/PwrAgent.deb", downloadedFileInfo: {} },
-      hasCommand: () => true,
-      isRunningAsRoot: () => false,
-      determineSudoCommand: () => "pkexec",
     });
     const first = updater.installPackage({ downgrade: false, onPhase: () => undefined });
     await expect(updater.installPackage({ downgrade: false, onPhase: () => undefined }))
@@ -136,13 +132,13 @@ describe("runElevatedPackageCommand", () => {
     const fake = useFakeSpawn();
     const running = runElevatedPackageCommand({ command: ["apt-get", "install", "/p.deb"], elevation: pkexec, env: {}, onPhase: () => undefined });
     fake.child().emit("close", 126, null);
-    await expect(running).resolves.toEqual({ ok: false, message: "Authorization was canceled." });
+    await expect(running).resolves.toEqual({ ok: false, message: "The authorization dialog was dismissed." });
   });
 
   it("reports a spawn error", async () => {
     const fake = useFakeSpawn();
     const running = runElevatedPackageCommand({ command: ["apt-get", "install", "/p.deb"], elevation: pkexec, env: {}, onPhase: () => undefined });
-    fake.child().emit("error", new Error("spawn pkexec ENOENT"));
-    await expect(running).resolves.toEqual({ ok: false, message: "spawn pkexec ENOENT" });
+    fake.child().emit("error", new Error("spawn pkexec EACCES"));
+    await expect(running).resolves.toEqual({ ok: false, message: "Could not start pkexec: spawn pkexec EACCES" });
   });
 });
