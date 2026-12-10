@@ -2372,7 +2372,9 @@ function getActivityDetailIndex(
   const terminalIds = new Set<string>();
   for (const detail of entry.details) {
     detailById.set(detail.id, detail);
-    if (detail.status === "in_progress") {
+    // ACP replay can put the status on the row instead of its single detail.
+    const status = detail.status ?? (entry.details.length === 1 ? entry.status : undefined);
+    if (status === "in_progress") {
       inProgressIds.add(detail.id);
     } else if (isTerminalActivityStatus(detail.status)) {
       terminalIds.add(detail.id);
