@@ -592,6 +592,9 @@ function GuidedSetupSceneApp() {
                 onDeliveryLoopCommand={async (command) => {
                   if (command.action === "set_worktree_pool_size") setProfilePoolSize(command.worktreePoolSize);
                   if (params.get("failPool") === "1" && command.action === "purge_worktree_pool") {
+                    await new Promise<void>((resolve) => {
+                      window.addEventListener("fixture:finish-factory-purge", () => resolve(), { once: true });
+                    });
                     return { ok: false as const, error: "Factory owner is unavailable." };
                   }
                   return { ok: true as const };

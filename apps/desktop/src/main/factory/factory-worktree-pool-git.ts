@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat, readFile, realpath, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { addManagedWorktree } from "../app-server/managed-worktree";
@@ -76,6 +77,12 @@ export async function verifiedFactoryPoolRegistration(repository: string, checko
   const registration = await checkoutRegistration(repository, checkout);
   if (registration.identity !== identity) throw new Error("The pool checkout was replaced.");
   return registration;
+}
+
+export function factoryPoolBranchName(issueKey: string, issueId: string): string {
+  const slug = issueKey.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  // The underscore keeps fallback refs distinct from every ordinary slug.
+  return slug ? `factory/${slug}` : `factory/item_${createHash("sha256").update(issueId).digest("hex")}`;
 }
 
 export async function factoryPoolBranchExists(repository: string, branch: string): Promise<boolean> {

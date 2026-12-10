@@ -252,14 +252,24 @@ test("Autopilot can override a repository-sourced worktree pool size", async ({ 
   await expect(pool.getByText("Profile", { exact: true })).toBeVisible();
 });
 
-test("a rejected pool purge keeps confirmation visible and reports the owner error", async ({ page }) => {
+test("a rejected pool purge keeps keyboard focus in the confirmation", async ({ page }) => {
   await page.setViewportSize({ width: 520, height: 810 });
-  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&failPool=1");
+  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&failPool=1&poolDialog=1");
   const pool = page.getByTestId("factory-worktree-pool-section");
   await pool.getByRole("button", { name: "Purge…", exact: true }).click();
-  await pool.getByRole("button", { name: "Purge worktrees", exact: true }).click();
+  const cancel = pool.getByRole("button", { name: "Cancel", exact: true });
+  const purge = pool.getByRole("button", { name: "Purge worktrees", exact: true });
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(purge).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(purge).toBeDisabled();
+  await expect(cancel).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new Event("fixture:finish-factory-purge")));
   await expect(pool.getByRole("alert")).toHaveText("Factory owner is unavailable.");
-  await expect(pool.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(purge).toBeFocused();
 });
 
 test("capture Factory worktree pool before and after", async ({ page }) => {
