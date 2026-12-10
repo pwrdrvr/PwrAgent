@@ -904,6 +904,35 @@ describe("paginated multi-turn transcript order", () => {
     );
   });
 
+  // Shrunk counterexample (seed -93314664, path 4:0:0:2:1:1:1:1:1:1:1:1:1:1:1):
+  // a local viewer whose clock runs 5s behind the owner sees turn 0's
+  // reasoning live, then misses turn 0's completion and turn 1's start. The
+  // reload returns a one-turn page holding only the active turn 1. The viewer
+  // still believes turn 0 is running, but the owner's page has moved past it,
+  // so turn 0's retained reasoning (and the usage row fetched for it) must not
+  // render below turn 1's prompt.
+  it("drops a skipped turn's live reasoning when the viewer still believes that turn is active", async () => {
+    await replayScenario(
+      {
+        remote: false,
+        pageSizeTurns: 1,
+        viewerClockSkewMs: -5_000,
+        commands: [
+          { kind: "startTurn" },
+          { kind: "item", itemKind: "reasoning" },
+          { kind: "disconnect" },
+          { kind: "completeTurn", withOutput: false },
+          { kind: "startTurn" },
+          { kind: "reload" },
+        ],
+      },
+      (entries) => {
+        expect(entries.map((entry) => entry.turn?.id)).not.toContain("turn-0");
+        expect(entries.map((entry) => entry.id)).toContain("user:turn-1");
+      },
+    );
+  });
+
   // Review finding 4 (in-flight read race): live reasoning and tool rows
   // observed after a paginated read was issued must survive even when a later
   // turn also finishes during the read (making latestResponseTurnId !== turn-2

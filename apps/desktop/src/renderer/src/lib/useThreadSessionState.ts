@@ -8619,9 +8619,29 @@ export function useThreadSessionState(params: {
             !shouldClearStaleThinking && responseThreadStatus === "active"
               ? readTrailingInProgressTurn(responseWithRetainedTail)
               : undefined;
+          const pageSharesPreviousTurn =
+            Boolean(previousPageTurnIds?.size)
+            && [...previousPageTurnIds!].some((turnId) => pageTurnIds.has(turnId));
+          const droppedSkippedTurns =
+            response.replay.pagination.supportsPagination
+            && response.replay.pagination.hasPreviousPage
+            && (skipsProviderTurns || (!pageSharesPreviousTurn && pageTurnIds.size > 0));
+          // The viewer can miss a turn/completed and the next turn/started
+          // (a dropped stream). When this page restarted history behind its
+          // cursor, holds none of the viewer's active turn, and the owner
+          // reports a different turn in progress, that active turn ended
+          // behind the cursor. Keeping it would exempt its rows from pruning
+          // and render them below the page's newer turn.
+          const supersedesSkippedActiveTurn =
+            droppedSkippedTurns
+            && trailingInProgressTurn !== undefined
+            && current.activeTurnId !== undefined
+            && current.activeTurnId !== trailingInProgressTurn.id
+            && !pageTurnIds.has(current.activeTurnId);
           const shouldAdoptHydratedTurn =
             trailingInProgressTurn !== undefined
-            && shouldAdoptStartedTurn(current, trailingInProgressTurn.id);
+            && (supersedesSkippedActiveTurn
+              || shouldAdoptStartedTurn(current, trailingInProgressTurn.id));
           const nextActiveTurnState = transitionHydratedActiveTurn(current, {
             clear: shouldClearStaleThinking,
             pendingTurnId: hydratedPendingTurnId,
@@ -8631,13 +8651,6 @@ export function useThreadSessionState(params: {
           const survivingActiveTurnId = nextActiveTurnState.activeTurnId;
           const liveItemVersions = liveItemVersionsRef.current.get(targetThreadKey);
           const seenAfterCapture = liveRowsSeenAfterCapture(liveItemVersions, liveTranscriptVersion);
-          const pageSharesPreviousTurn =
-            Boolean(previousPageTurnIds?.size)
-            && [...previousPageTurnIds!].some((turnId) => pageTurnIds.has(turnId));
-          const droppedSkippedTurns =
-            response.replay.pagination.supportsPagination
-            && response.replay.pagination.hasPreviousPage
-            && (skipsProviderTurns || (!pageSharesPreviousTurn && pageTurnIds.size > 0));
           const pruneSkippedReviews =
             droppedSkippedTurns
             && (recoveringStream
