@@ -95,16 +95,23 @@ export async function openExternalOnLinux(
   // accepted; trying xdg-open risks a second tab, not a lost link.
   fail({ launcher: "portal", result: portal });
 
-  const xdgOpen = await run({
-    command: "xdg-open",
-    args: [url],
-    env,
-    settleAfterMs: XDG_OPEN_SETTLE_MS,
-  });
-  if (xdgOpen.kind === "running" || (xdgOpen.kind === "exited" && xdgOpen.code === 0)) return;
+  const xdgOpen = await runXdgOpen(url, env, run);
+  if (xdgOpenAccepted(xdgOpen)) return;
   fail({ launcher: "xdg-open", result: xdgOpen });
 
   throw new LinuxLinkOpenError(attempts);
+}
+
+export function runXdgOpen(
+  target: string,
+  env: NodeJS.ProcessEnv,
+  run: LinuxLauncherRun = runLinuxLauncher,
+): Promise<LinuxLauncherResult> {
+  return run({ command: "xdg-open", args: [target], env, settleAfterMs: XDG_OPEN_SETTLE_MS });
+}
+
+export function xdgOpenAccepted(result: LinuxLauncherResult): boolean {
+  return result.kind === "running" || (result.kind === "exited" && result.code === 0);
 }
 
 /** `gdbus call` arguments for the portal's OpenURI method. */

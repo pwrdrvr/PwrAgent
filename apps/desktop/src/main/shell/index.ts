@@ -24,7 +24,7 @@ import {
   relaunchForLinuxSecretStore,
 } from "./linux-password-store";
 import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, session, shell } from "electron";
-import { openExternal } from "./open-external";
+import { openExternal, openPath } from "./open-external";
 import { performance } from "node:perf_hooks";
 
 
@@ -431,7 +431,7 @@ function surfaceBootFailure(reason: string, error?: unknown): void {
     });
   }
   if (logFilePath && choice === 0) {
-    void shell.openPath(logFilePath);
+    void openPath(logFilePath);
   } else if (logFilePath && choice === 1) {
     shell.showItemInFolder(logFilePath);
   } else {

@@ -2,6 +2,7 @@ import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { openPath } from "../open-external";
 import { MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import {
   DECISIONS_RAIL_PAGE_MAX_ITEMS,
@@ -219,7 +220,7 @@ export function registerResearchIpcHandlers(): void {
     const cwd = harnessWorkspace ?? await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(source.backend, source.threadId);
     if (!cwd) throw new Error("The worker workspace is unavailable");
     const resolved = harnessWorkspace ? await resolveHarnessEvidencePath(cwd, relativePath) : await resolveResearchEvidencePath(cwd, relativePath);
-    const error = await shell.openPath(resolved);
+    const error = await openPath(resolved);
     return { opened: !error, ...(error ? { error } : {}) };
   });
   ipcMain.handle(RESEARCH_DECISIONS_STATUS_CHANNEL, async (event) => {
