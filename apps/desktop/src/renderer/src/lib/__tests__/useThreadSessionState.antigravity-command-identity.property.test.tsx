@@ -56,12 +56,13 @@ function readCommands(entries: AppServerThreadEntry[]) {
 
 async function openActiveTurn(initial: AppServerThreadActivityEntry[]) {
   let snapshot = initial;
+  let threadStatus: "active" | "idle" = "active";
   let fetchedAt = 2_000;
   let emit: (event: AgentEvent) => void = () => { throw new Error("Missing subscription"); };
   const readThread = vi.fn(async (): Promise<AppServerReadThreadResponse> => ({
     backend,
     threadId: thread.id,
-    threadStatus: "active",
+    threadStatus,
     fetchedAt: fetchedAt++,
     replay: {
       entries: snapshot,
@@ -84,14 +85,23 @@ async function openActiveTurn(initial: AppServerThreadActivityEntry[]) {
     method: "item/completed",
     params: { threadId: thread.id, turnId: turn.id, item },
   });
+  const renderedEntries = () => buildTranscriptRenderItems({
+    entries: view.result.current.entries,
+    activeTurnId: turn.id,
+    backend,
+  }).flatMap((item) => item.type === "entry" ? [item.entry]
+    : item.type === "workPhaseGroup" ? item.entries : []);
   return {
     commands: () => readCommands(view.result.current.entries),
-    renderedCommands: () => readCommands(buildTranscriptRenderItems({
-      entries: view.result.current.entries,
-      activeTurnId: turn.id,
-      backend,
-    }).flatMap((item) => item.type === "entry" ? [item.entry]
-      : item.type === "workPhaseGroup" ? item.entries : [])),
+    renderedCommands: () => readCommands(renderedEntries()),
+    renderedCommandStatus: (id: string) => renderedEntries().flatMap((entry) =>
+      entry.type === "activity" ? entry.details.filter((detail) => detail.id === id).map((detail) => detail.status) : []),
+    start: ({ id, text }: typeof progress) => notify({
+      method: "item/started",
+      params: { threadId: thread.id, turnId: turn.id, item: {
+        id, type: "commandExecution", status: "in_progress", command: text, commandSource: "shell",
+      } },
+    }),
     complete: ({ id, text, output }: typeof progress & { output?: string }) => sendItem({
       id, type: "commandExecution", status: "completed", command: text, commandSource: "shell",
       ...(output !== undefined ? { data: { output } } : {}),
@@ -105,12 +115,13 @@ async function openActiveTurn(initial: AppServerThreadActivityEntry[]) {
       },
     }),
     separateCommands: (id: string) => sendItem({ id, type: "reasoning", summary: ["Checking results"] }),
-    reload: async (entries: AppServerThreadActivityEntry[]) => {
+    reload: async (entries: AppServerThreadActivityEntry[], status: "active" | "idle" = "active") => {
       snapshot = entries;
+      threadStatus = status;
       const priorReads = readThread.mock.calls.length;
       await act(async () => { await view.result.current.reload(); });
       expect(readThread).toHaveBeenCalledTimes(priorReads + 1);
-      expect(view.result.current.activeTurnId).toBe(turn.id);
+      expect(view.result.current.activeTurnId).toBe(status === "active" ? turn.id : undefined);
     },
     unmount: view.unmount,
   };
@@ -185,6 +196,44 @@ it.each(["", ":detail"])("deduplicates a live terminal after replay with detail 
     await view.reload([completedCommand(progress), replayed]);
     expect(view.commands()).toEqual([progress, { ...terminal, output: "all green" }]);
     expect(view.renderedCommands()).toEqual(view.commands());
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps replayed completion status beside a running live command in the same group", async () => {
+  const earlier = { id: "earlier-benchmark", text: progress.text };
+  const running = { id: `acp-terminal:${thread.id}:term-1`, text: progress.text };
+  const view = await openActiveTurn([completedCommand(earlier)]);
+  try {
+    act(() => view.start(running));
+    act(() => view.start(progress));
+    act(() => view.complete(progress));
+    const acknowledged = completedCommand(progress);
+    acknowledged.details[0]!.status = undefined;
+    await view.reload([completedCommand(earlier), acknowledged]);
+    expect(view.renderedCommandStatus(running.id)).toEqual(["in_progress"]);
+    expect(view.renderedCommandStatus(progress.id)).toEqual(["completed"]);
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps a live completion through a settled read that acknowledges only an earlier command", async () => {
+  const earlier = { id: "benchmark-1", text: progress.text };
+  const completed = { ...progress, output: "Benchmark checked." };
+  const settledTurn = { ...turn, status: "completed", completedAt: 3_000 } as const;
+  const earlierRow = { ...completedCommand(earlier), turn: settledTurn };
+  const view = await openActiveTurn([completedCommand(earlier)]);
+  try {
+    act(() => view.complete(completed));
+    act(() => view.finishTurn());
+    await view.reload([earlierRow], "idle");
+    expect(view.commands()).toEqual([earlier, completed]);
+
+    const acknowledged = { ...completedCommand(completed, completed.output), turn: settledTurn };
+    await view.reload([earlierRow, acknowledged], "idle");
+    expect(view.commands()).toEqual([earlier, completed]);
   } finally {
     view.unmount();
   }

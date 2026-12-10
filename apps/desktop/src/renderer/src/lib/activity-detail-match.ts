@@ -1,6 +1,7 @@
 import type {
   AppServerBackendKind,
   AppServerThreadActivityDetail,
+  AppServerThreadActivityEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 
 // The normalized shell command shape is shared with Codex. Keep the provider's
@@ -15,7 +16,7 @@ export function hasOpaqueCommandId(detail: AppServerThreadActivityDetail & Comma
 export function normalizeCommandDetailIds(
   backend: AppServerBackendKind,
   details: AppServerThreadActivityDetail[],
-  replayEntryId?: string,
+  replay?: Pick<AppServerThreadActivityEntry, "id" | "status">,
 ): AppServerThreadActivityDetail[] {
   if (!backend.startsWith("acp:")) return details;
   const isAntigravity = backend === "acp:antigravity";
@@ -24,11 +25,16 @@ export function normalizeCommandDetailIds(
     const isAcpTerminal = detail.kind === "command" && detail.id.startsWith("acp-terminal:");
     if (detail.kind === "write" || (!isAntigravity && !isAcpTerminal)) continue;
     // Older owners can still send the synthetic detail suffix on replay.
-    const id = isAcpTerminal && replayEntryId && detail.id === `${replayEntryId}:detail`
-      ? replayEntryId : detail.id;
-    if (id === detail.id && hasOpaqueCommandId(detail)) continue;
+    const id = isAcpTerminal && replay && detail.id === `${replay.id}:detail`
+      ? replay.id : detail.id;
+    // A single command can inherit its replay row's status. Carry that status
+    // on the detail before grouping it with commands in other states.
+    const status = detail.status ?? (details.length === 1 ? replay?.status : undefined);
+    if (id === detail.id && status === detail.status && hasOpaqueCommandId(detail)) continue;
     marked ??= details.slice();
-    const next: AppServerThreadActivityDetail & CommandIdentity = { ...detail, id, [opaqueCommandId]: true };
+    const next: AppServerThreadActivityDetail & CommandIdentity = {
+      ...detail, id, ...(status !== detail.status ? { status } : {}), [opaqueCommandId]: true,
+    };
     marked[index] = next;
   }
   return marked ?? details;

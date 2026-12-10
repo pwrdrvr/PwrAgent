@@ -1993,7 +1993,7 @@ function normalizeReadThreadResponse(
   let changed = Boolean(response.display);
   const entries = response.replay.entries.map((entry) => {
     if (entry.type === "activity") {
-      const details = normalizeCommandDetailIds(response.backend, entry.details, entry.id);
+      const details = normalizeCommandDetailIds(response.backend, entry.details, entry);
       if (details === entry.details) return entry;
       changed = true;
       return { ...entry, details };
@@ -2725,7 +2725,7 @@ function pruneOptimisticEntries(
         return false;
       }
 
-      if (!seenAfterCapture && isLiveToolRowSettledByReplay(response.replay.entries, entry)) {
+      if (!seenAfterCapture && isLiveToolRowSettledByReplay(response, entry)) {
         return false;
       }
 
@@ -2821,13 +2821,17 @@ function liveRowsSeenAfterCapture(
 }
 
 function isLiveToolRowSettledByReplay(
-  entries: AppServerThreadEntry[],
+  response: AppServerReadThreadResponse,
   entry: AppServerThreadActivityEntry,
 ): boolean {
   const turnId = entry.turn?.id;
   if (!turnId || !entry.id.startsWith("live-tools-")) {
     return false;
   }
+  // A settled turn can still be missing a provider command. Opaque IDs
+  // are acknowledged individually by pruneOptimisticEntries.
+  if (response.backend.startsWith("acp:") && entry.details.some(hasOpaqueCommandId)) return false;
+  const entries = response.replay.entries;
   let settled = replaySettledToolTurnIds.get(entries);
   if (!settled) {
     settled = new Set();
