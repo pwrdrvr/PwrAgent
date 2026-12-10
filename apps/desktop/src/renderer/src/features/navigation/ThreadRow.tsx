@@ -46,6 +46,7 @@ import { stackHoldForPr } from "../stacks/stack-presentation";
 import { readCompactStackMemberships } from "@pwragent/shared/stacks/stack-status";
 import {
   getThreadRowStatus,
+  isAgentCommandRunning,
   isThreadRemoteWorkHere,
   ThreadRowStatus,
 } from "./ThreadRowStatus";
@@ -221,13 +222,12 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
     && props.thread.federation.peerStatus !== "connected",
   );
   const status = getThreadRowStatus(props.thread, props.thinkingThreadKeys);
-  // A command that outlived its turn. The scanner already says "working"
-  // during a turn, so the mark only shows once the thread is otherwise idle.
-  // The owner's row flag covers threads this window has never listed; the
-  // window's own map covers the moment before the owner's list read lands.
-  const agentCommandRunning =
-    status !== "thinking"
-    && (props.thread.hasAgentCommands === true || props.agentCommandThreadKeys?.[threadKey] === true);
+  const agentCommandRunning = isAgentCommandRunning(
+    props.thread,
+    threadKey,
+    status,
+    props.agentCommandThreadKeys,
+  );
   // Saved pins and selection-retained rows share the heading control's
   // space, but only a saved pin offers Unpin or reports itself as pinned.
   const isPinnedRow =
@@ -245,7 +245,6 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       ? "Kept at top. Unpin thread"
       : pinAction;
   const pinTooltipController = useViewportTooltip({ className: "viewport-tooltip" });
-  const lockTooltipController = useViewportTooltip({ className: "viewport-tooltip" });
   const hasUnsentDraft = props.hasUnsentDraft === true;
   const threadLock = props.thread.lock;
   const lockLabel = threadLock
@@ -575,12 +574,13 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
             {/* Minimal density's unsent-draft mark: the Draft chip's pencil
                 alone, before the title, so a draft costs no second line. CSS
                 hides it while X-ray is held, when the chip comes back. The
-                label avoids "reply"; see the Draft chip in ThreadMetaChips. */}
+                label avoids "reply"; see the Draft chip in ThreadMetaChips.
+                The row's card says it, as it does for each mark here. */}
             {density === "minimal" && hasUnsentDraft ? (
               <span
                 aria-label="Unsent draft"
-                className="thread-row__title-draft tooltip-target"
-                data-tooltip="Unsent draft in this thread"
+                className="thread-row__title-draft"
+                data-card-fact="draft"
                 role="img"
               >
                 <DraftIcon size={12} aria-hidden="true" />
@@ -609,7 +609,6 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
                 aria-label="Agent command running"
                 className="thread-row__agent-command"
                 role="img"
-                title="Agent command running"
               >
                 &gt;_
               </span>
@@ -618,9 +617,8 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
               <span
                 aria-label={lockLabel}
                 className="thread-row__lock"
+                data-card-fact="lock"
                 role="img"
-                onMouseEnter={(event) => lockTooltipController.show(event.currentTarget, lockLabel)}
-                onMouseLeave={lockTooltipController.hide}
               >
                 <LockIcon size={11} aria-hidden="true" />
               </span>
@@ -629,14 +627,12 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
               <span
                 aria-label={movedLabel}
                 className="thread-row__moved"
+                data-card-fact="moved"
                 role="img"
-                onMouseEnter={(event) => lockTooltipController.show(event.currentTarget, movedLabel)}
-                onMouseLeave={lockTooltipController.hide}
               >
                 <InstanceGlyph instanceId={movedTo.instanceId} size={11} />
               </span>
             ) : null}
-            {lockTooltipController.tooltipNode}
           </span>
 
           {/* The row's controls, in one fixed order: add reaction · pin ·

@@ -4606,10 +4606,11 @@ describe("Sidebar", () => {
       }),
     );
 
-    const approvalChip = within(threadRow).getByTitle("Waiting for approval");
+    const approvalChip = within(threadRow).getByLabelText("Waiting for approval");
     expect(approvalChip).toHaveTextContent("Waiting for approval");
     expect(approvalChip).not.toHaveTextContent("!");
-    expect(approvalChip).toHaveAttribute("title", "Waiting for approval");
+    // The label says it all; a native title only repeated it over the card.
+    expect(approvalChip).not.toHaveAttribute("title");
   });
 
   it("shows an input-needed chip for threads waiting on user input", () => {
@@ -4638,10 +4639,11 @@ describe("Sidebar", () => {
       }),
     );
 
-    const inputChip = within(threadRow).getByTitle("Input needed");
+    const inputChip = within(threadRow).getByLabelText("Input needed");
     expect(inputChip).toHaveTextContent("Input needed");
     expect(inputChip).not.toHaveTextContent("Approve");
-    expect(inputChip).toHaveAttribute("title", "Input needed");
+    // The label says it all; a native title only repeated it over the card.
+    expect(inputChip).not.toHaveAttribute("title");
   });
 
   describe.each(["local", "remote"] as const)("%s new-thread unread counts", (owner) => {
@@ -9867,7 +9869,7 @@ describe("Sidebar", () => {
     const onContinueAfter = vi.fn();
     render(
       <ThreadDependencyIndicatorsContext.Provider value={{
-        byThreadKey: new Map([[threadSummaryIdentityKey(sharedThread), { count: 2, label: "2 waiting", alert: false, tooltip: "", mergeHeld: false }]]),
+        byThreadKey: new Map([[threadSummaryIdentityKey(sharedThread), { count: 2, label: "2 waiting", alert: false, tooltip: "", mergeHeld: false, card: { after: false, lead: "2 active waits", more: 0 } }]]),
       }}>
         <Sidebar
           backends={backends}

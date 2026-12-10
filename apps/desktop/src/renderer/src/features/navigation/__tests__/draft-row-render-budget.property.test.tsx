@@ -123,7 +123,9 @@ it.each([6, 12].flatMap((count) => (["flat", "directories"] as const).map((lens)
     for (let i = 0; i < 20; i++) view.rerender(f.tree(lens, i % 2 ? {} : { [key]: true }));
     const measured = { rowRenders: renders, statusReads: readStatus.mock.calls.length, tooltipControllers: controllers.mock.calls.length };
     if (process.env.DRAFT_ROW_OPERATION_REPORT) console.info({ count, lens, ...measured });
-    // This directory presentation has one additional tooltip controller.
-    expect(measured).toEqual({ rowRenders: 20, statusReads: 20, tooltipControllers: lens === "flat" ? 60 : 80 });
+    // Two per row (the pin and the meta chips); the lock and moved marks
+    // hand their facts to the row's card and own none. This directory
+    // presentation has one additional tooltip controller.
+    expect(measured).toEqual({ rowRenders: 20, statusReads: 20, tooltipControllers: lens === "flat" ? 40 : 60 });
   },
 );

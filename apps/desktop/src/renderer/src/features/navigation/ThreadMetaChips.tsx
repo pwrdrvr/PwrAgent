@@ -92,7 +92,9 @@ type ThreadMetaChipsProps = {
   hideInstanceChip?: boolean;
   /**
    * The row's own hover card shows the folders, branch, Git state (drift,
-   * uncommitted and unpushed work), to-dos and waits (sidebar rows), so a
+   * uncommitted and unpushed work), to-dos and waits, Continue After, a
+   * queued or held message, an unsent draft and a wake from Snooze (sidebar
+   * rows; the card's settle row says when a snoozed thread wakes), so a
    * tooltip beside that card repeats it:
    * those chips show theirs only for keyboard focus. Surfaces without that
    * card keep the tooltips.
@@ -453,8 +455,10 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label="A message is held"
           role="img"
+          data-card-fact="queue"
           className="thread-row__chip thread-row__chip--held thread-row__chip--persistent thread-row__chip--essential"
-          title="A message is held. Open the thread to retry or delete it."
+          onMouseEnter={(event) => showCardFactTooltip(event, () => "A message is held. Open the thread to retry or delete it.")}
+          onMouseLeave={leaveTooltip}
         >
           <PauseIcon size={11} strokeWidth={2.5} />
           Held
@@ -463,8 +467,10 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label="A message is scheduled to send"
           role="img"
+          data-card-fact="queue"
           className="thread-row__chip thread-row__chip--scheduled thread-row__chip--persistent"
-          title="A message is scheduled to send"
+          onMouseEnter={(event) => showCardFactTooltip(event, () => "A message is scheduled to send")}
+          onMouseLeave={leaveTooltip}
         >
           Scheduled
         </span>
@@ -472,8 +478,10 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label="A message is queued to send"
           role="img"
+          data-card-fact="queue"
           className="thread-row__chip thread-row__chip--queued thread-row__chip--persistent"
-          title="A message is queued to send"
+          onMouseEnter={(event) => showCardFactTooltip(event, () => "A message is queued to send")}
+          onMouseLeave={leaveTooltip}
         >
           Queued
         </span>
@@ -495,13 +503,12 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           // carry one.
           role="img"
           className="thread-row__chip thread-row__chip--draft thread-row__chip--persistent"
+          data-card-fact="draft"
           data-thread-draft="unsent"
-          onMouseEnter={(event) =>
-            showTooltip(
-              event.currentTarget,
-              "Unsent draft\nThis thread has composer text you have not sent.",
-            )
-          }
+          onMouseEnter={(event) => showCardFactTooltip(
+            event,
+            () => "Unsent draft\nThis thread has composer text you have not sent.",
+          )}
           onMouseLeave={leaveTooltip}
         >
           <span aria-hidden="true" className="thread-row__chip-icon">
@@ -572,6 +579,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           aria-label={`Continue after: ${dependency.label}`}
           role={openContinueAfter ? "button" : "img"}
           tabIndex={openContinueAfter ? 0 : undefined}
+          data-card-fact="continueAfter"
           className={`thread-row__chip thread-row__chip--dependency thread-row__chip--persistent${
             dependency.alert ? " is-alert" : ""
           }`}
@@ -584,7 +592,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
             leaveTooltip(event);
             openContinueAfter(thread);
           } : undefined}
-          onFocus={(event) => showTooltip(event.currentTarget, dependencyTooltipText)}
+          onFocus={(event) => showCardFactTooltip(event, () => dependencyTooltipText)}
           onKeyDown={openContinueAfter ? (event) => {
             if (event.key !== "Enter" && event.key !== " ") return;
             event.preventDefault();
@@ -592,7 +600,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
             leaveTooltip(event);
             openContinueAfter(thread);
           } : undefined}
-          onMouseEnter={(event) => showTooltip(event.currentTarget, dependencyTooltipText)}
+          onMouseEnter={(event) => showCardFactTooltip(event, () => dependencyTooltipText)}
           onMouseLeave={leaveTooltip}
         >
           <span aria-hidden="true" className="thread-row__chip-icon">
@@ -606,7 +614,6 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label="Waiting for approval"
           className="thread-row__chip thread-row__chip--approval thread-row__chip--essential"
-          title="Waiting for approval"
         >
           Waiting for approval
         </span>
@@ -616,7 +623,6 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label="Input needed"
           className="thread-row__chip thread-row__chip--input thread-row__chip--essential"
-          title="Input needed"
         >
           Input needed
         </span>
@@ -626,8 +632,10 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label="Woke from snooze"
           className="thread-row__chip thread-row__chip--woke thread-row__chip--persistent"
+          data-card-fact="woke"
           data-thread-woke="true"
-          title="Woke from snooze"
+          onMouseEnter={(event) => showCardFactTooltip(event, () => "Woke from snooze")}
+          onMouseLeave={leaveTooltip}
         >
           <span aria-hidden="true" className="thread-row__chip-icon">
             <BellIcon size={12} />
@@ -639,7 +647,11 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           aria-label={`Snoozed until ${formatSnoozeWakeTime(thread.snoozedUntil, snoozeClockNow ?? Date.now())}`}
           className="thread-row__chip thread-row__chip--snoozed thread-row__chip--persistent"
           data-thread-snoozed="true"
-          title={`Snoozed until ${formatSnoozeWakeTime(thread.snoozedUntil, snoozeClockNow ?? Date.now())}`}
+          onMouseEnter={(event) => showCardFactTooltip(
+            event,
+            () => `Snoozed until ${formatSnoozeWakeTime(thread.snoozedUntil!, snoozeClockNow ?? Date.now())}`,
+          )}
+          onMouseLeave={leaveTooltip}
         >
           <span aria-hidden="true" className="thread-row__chip-icon">
             <ClockIcon size={12} />

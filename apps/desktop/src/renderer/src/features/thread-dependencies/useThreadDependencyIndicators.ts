@@ -31,6 +31,12 @@ export type ThreadDependencyIndicator = {
   alert: boolean;
   /** Bounded preview; Continue After contains the full registrations. */
   tooltip: string;
+  /**
+   * The thread card's row: what it waits on first, and how many more. One
+   * registration names its first prerequisite ("After"); several are counted;
+   * a delivery to review says so.
+   */
+  card: { after: boolean; lead: string; more: number };
   /** A waiting registration holds this thread's merges. */
   mergeHeld: boolean;
   /**
@@ -187,6 +193,7 @@ export function summarizeThreadDependencies(
         : {}),
       label: alert ? `Check delivery${reviewCount > 1 ? ` · ${reviewCount}` : ""}` : mergeHeld ? "Merge held" : items.length > 1 ? `${items.length} waiting` : progressLabel(items[0]!),
       tooltip: describeRegistrations(items, reviewCount),
+      card: describeCardLead(items, reviewCount),
     });
   }
   return indicators;
@@ -207,7 +214,27 @@ function sameIndicators(
 function sameIndicator(left: ThreadDependencyIndicator, right: ThreadDependencyIndicator): boolean {
   return left.count === right.count && left.alert === right.alert && left.mergeHeld === right.mergeHeld
     && left.label === right.label && left.tooltip === right.tooltip
+    && left.card.after === right.card.after && left.card.lead === right.card.lead
+    && left.card.more === right.card.more
     && left.mergeBuildSignature === right.mergeBuildSignature;
+}
+
+function describeCardLead(
+  items: readonly ThreadDependency[],
+  reviewCount: number,
+): ThreadDependencyIndicator["card"] {
+  if (reviewCount) {
+    return {
+      after: false,
+      lead: reviewCount === 1 ? "Delivery needs review" : `${reviewCount} deliveries need review`,
+      more: 0,
+    };
+  }
+  if (items.length > 1) return { after: false, lead: `${items.length} active waits`, more: 0 };
+  const [first, ...rest] = items[0]!.conditions;
+  return first
+    ? { after: true, lead: conditionName(first), more: rest.length }
+    : { after: false, lead: "Waiting", more: 0 };
 }
 
 /** What a merge build row shows: which watch, what wakes it, and its latest check. */

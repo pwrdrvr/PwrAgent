@@ -7,6 +7,9 @@ import { type ReadThreadFamilyPricingResponse } from "@pwragent/shared/thread-fa
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkRow } from "../../lib/thread-link-rows";
 import type { OpenItemSummary } from "../thread-todos/open-item-summary";
+import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
+import type { ThreadDependencyIndicator } from "../thread-dependencies/useThreadDependencyIndicators";
+import { isThreadWoken } from "@pwragent/shared/contracts/thread-snooze";
 import {
   buildPullRequestStatusKey,
   type MessagingThreadBindingSummary,
@@ -175,6 +178,33 @@ export type ThreadInfoRowFacts = {
   context?: ThreadInfoContext;
   settled?: boolean;
   snoozed?: boolean;
+  /**
+   * Continue After on this thread, as its row chip shows it: the lead
+   * prerequisite and the chip's progress; `details` is the chip's old tooltip.
+   */
+  continueAfter?: {
+    after: boolean;
+    lead: string;
+    more: number;
+    status: string;
+    alert: boolean;
+    details: string;
+  };
+  /** The thread's next message waits to send, or is held for the operator. */
+  queue?: ThreadQueuedMessageState;
+  /** This window's composer holds text not yet sent. */
+  draft?: boolean;
+  /**
+   * Woke from Snooze, unseen since. A snoozed thread needs no row: the card's
+   * settle row already says when it wakes.
+   */
+  woke?: boolean;
+  /** The lock's note, when it has one. */
+  lock?: { note?: string };
+  /** Where a moved thread's work continues. */
+  movedTo?: string;
+  /** An agent command outlived its turn. */
+  commandRunning?: boolean;
 };
 
 /** A row of a sidebar row's card, named so the chip it answers for can point at it. */
@@ -188,7 +218,13 @@ export type ThreadInfoFact =
   | "pr"
   | `messaging:${string}`
   | "model"
-  | "context";
+  | "context"
+  | "lock"
+  | "moved"
+  | "continueAfter"
+  | "queue"
+  | "draft"
+  | "woke";
 
 export type ThreadInfoMessagingFact = BindingCardFact & {
   bindingId: string;
@@ -208,6 +244,9 @@ export function threadInfoRowFacts(
     backendLabel: string;
     machine: ThreadInfoRowFacts["machine"];
     context?: ThreadInfoContext;
+    queue?: ThreadQueuedMessageState;
+    draft?: boolean;
+    commandRunning?: boolean;
   },
 ): ThreadInfoRowFacts {
   const primary = getThreadPrimaryDirectory(thread);
@@ -279,6 +318,38 @@ export function threadInfoRowFacts(
       : {}),
     ...(model ? { model } : {}),
     ...(options.context && options.context.modelContextWindow > 0 ? { context: options.context } : {}),
+    ...(thread.lock ? { lock: thread.lock.note ? { note: thread.lock.note } : {} } : {}),
+    ...(thread.lock?.continuation
+      ? { movedTo: thread.lock.continuation.instanceLabel?.trim() || "another machine" }
+      : {}),
+    ...(options.queue ? { queue: options.queue } : {}),
+    ...(options.draft ? { draft: true } : {}),
+    ...(options.commandRunning ? { commandRunning: true } : {}),
+  };
+}
+
+/**
+ * The card rows for row marks whose state lives outside the row summary:
+ * Continue After (the owner's registrations) and a wake from Snooze (the
+ * card's clock).
+ */
+export function threadInfoMarkFacts(
+  thread: Pick<NavigationThreadSummary, "snoozedUntil" | "settledAt" | "inbox">,
+  options: { dependency?: ThreadDependencyIndicator; now: number },
+): Pick<ThreadInfoRowFacts, "continueAfter" | "woke"> {
+  const { dependency } = options;
+  return {
+    ...(dependency
+      ? {
+          continueAfter: {
+            ...dependency.card,
+            status: dependency.label,
+            alert: dependency.alert,
+            details: dependency.tooltip,
+          },
+        }
+      : {}),
+    ...(isThreadWoken(thread, options.now) ? { woke: true } : {}),
   };
 }
 
