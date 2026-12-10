@@ -2,14 +2,14 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   desktopLaunchEnvironment,
-  gvariantStringLiteral,
+  describeLinuxLinkAttempt,
   LinuxLinkOpenError,
   openExternalOnLinux,
-  portalOpenUriArgs,
   runLinuxLauncher,
   type LinuxLauncherRequest,
   type LinuxLauncherResult,
 } from "../linux-external-links";
+import type { PortalOpenUriResult } from "../linux-portal-open-uri";
 
 // On Ubuntu with a snap Firefox, Electron's `shell.openExternal` ran
 // `xdg-open` in PwrAgent's own process environment and resolved as soon as it
@@ -17,31 +17,11 @@ import {
 // no browser opened. The promise: a link open resolves only when a launcher
 // took the link, the link reaches it unchanged, and the launcher runs in the
 // operator's desktop environment rather than PwrAgent's Electron runtime.
-
-/** Independent reader for the GVariant text strings `gdbus call` parses. */
-function readGvariantString(literal: string): string {
-  expect(literal.startsWith("'") && literal.endsWith("'")).toBe(true);
-  const body = literal.slice(1, -1);
-  let value = "";
-  for (let index = 0; index < body.length; index += 1) {
-    const char = body[index]!;
-    expect(char).not.toBe("'");
-    if (char !== "\\") {
-      value += char;
-      continue;
-    }
-    const next = body[index + 1];
-    if (next === "u") {
-      value += String.fromCodePoint(Number.parseInt(body.slice(index + 2, index + 6), 16));
-      index += 5;
-    } else {
-      expect(next === "\\" || next === "'").toBe(true);
-      value += next;
-      index += 1;
-    }
-  }
-  return value;
-}
+//
+// The portal's OpenURI call returns before the link opens. Its outcome is the
+// Request.Response signal that follows: only 0 means the link opened. A
+// cancelled chooser (1), a missing handler or failed launch (2), or no answer
+// must fall back to xdg-open, and an answer of 0 must not open a second tab.
 
 const launcherResult: fc.Arbitrary<LinuxLauncherResult> = fc.oneof(
   fc.constant<LinuxLauncherResult>({ kind: "exited", code: 0, signal: null, stderr: "" }),
@@ -57,14 +37,29 @@ const launcherResult: fc.Arbitrary<LinuxLauncherResult> = fc.oneof(
     signal: fc.constantFrom("SIGTERM", "SIGKILL"),
     stderr: fc.constant(""),
   }),
-  fc.record({ kind: fc.constant("spawn-failed" as const), message: fc.constant("spawn gdbus ENOENT") }),
+  fc.record({ kind: fc.constant("spawn-failed" as const), message: fc.constant("spawn xdg-open ENOENT") }),
   fc.constant<LinuxLauncherResult>({ kind: "running" }),
 );
 
-const tookLink = (result: LinuxLauncherResult, launcher: "portal" | "xdg-open"): boolean =>
-  (result.kind === "exited" && result.code === 0)
-  // A portal call past gdbus's own timeout has not been accepted.
-  || (launcher === "xdg-open" && result.kind === "running");
+/** What the desktop session's portal does with one OpenURI request. */
+const portalResult: fc.Arbitrary<PortalOpenUriResult> = fc.oneof(
+  // 0 opened, 1 cancelled, 2 any other failure.
+  fc.record({ kind: fc.constant("responded" as const), response: fc.integer({ min: 0, max: 2 }) }),
+  fc.constant<PortalOpenUriResult>({ kind: "no-response" }),
+  fc.record({
+    kind: fc.constant("failed" as const),
+    message: fc.constantFrom(
+      "connect ENOENT /run/user/1000/bus",
+      "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+    ),
+  }),
+);
+
+const portalOpened = (result: PortalOpenUriResult): boolean =>
+  result.kind === "responded" && result.response === 0;
+
+const xdgOpenTook = (result: LinuxLauncherResult): boolean =>
+  (result.kind === "exited" && result.code === 0) || result.kind === "running";
 
 const linkUrl = fc.oneof(
   fc.webUrl({ withQueryParameters: true, withFragments: true }),
@@ -86,51 +81,67 @@ const electronEnv: fc.Arbitrary<NodeJS.ProcessEnv> = fc.record(
   { requiredKeys: ["PATH", "DISPLAY"] },
 );
 
+interface PortalRequest {
+  url: string;
+  env: NodeJS.ProcessEnv;
+}
+
 async function openWith(
   url: string,
   env: NodeJS.ProcessEnv,
-  outcomes: { portal: LinuxLauncherResult; xdgOpen: LinuxLauncherResult },
-): Promise<{ opened: boolean; requests: LinuxLauncherRequest[]; failures: string[] }> {
-  const requests: LinuxLauncherRequest[] = [];
+  outcomes: { portal: PortalOpenUriResult; xdgOpen: LinuxLauncherResult },
+): Promise<{
+  opened: boolean;
+  portalRequests: PortalRequest[];
+  launches: LinuxLauncherRequest[];
+  failures: string[];
+}> {
+  const portalRequests: PortalRequest[] = [];
+  const launches: LinuxLauncherRequest[] = [];
   const failures: string[] = [];
   const opened = await openExternalOnLinux(url, {
     env,
+    portal: async (portalUrl, portalEnv) => {
+      portalRequests.push({ url: portalUrl, env: portalEnv });
+      return outcomes.portal;
+    },
     run: async (request) => {
-      requests.push(request);
-      return request.command === "gdbus" ? outcomes.portal : outcomes.xdgOpen;
+      launches.push(request);
+      return outcomes.xdgOpen;
     },
     onAttemptFailed: (attempt) => failures.push(attempt.launcher),
   }).then(() => true, (error: unknown) => {
     expect(error).toBeInstanceOf(LinuxLinkOpenError);
     return false;
   });
-  return { opened, requests, failures };
+  return { opened, portalRequests, launches, failures };
 }
 
 describe("openExternalOnLinux", () => {
-  it("resolves only when a launcher took the link, and opens it once", async () => {
+  it("resolves only when the portal answered 0 or xdg-open took the link, and opens it once", async () => {
     await fc.assert(fc.asyncProperty(
       linkUrl,
       electronEnv,
-      launcherResult,
+      portalResult,
       launcherResult,
       async (url, env, portal, xdgOpen) => {
-        const { opened, requests, failures } = await openWith(url, env, { portal, xdgOpen });
+        const { opened, portalRequests, launches, failures } = await openWith(url, env, { portal, xdgOpen });
 
-        const portalTook = tookLink(portal, "portal");
-        expect(opened).toBe(portalTook || tookLink(xdgOpen, "xdg-open"));
-        // The desktop session's portal goes first; xdg-open only after it
-        // declined, so an accepted link never opens a second tab.
-        expect(requests.map((request) => request.command))
-          .toEqual(portalTook ? ["gdbus"] : ["gdbus", "xdg-open"]);
-        expect(failures.length).toBe(requests.length - (opened ? 1 : 0));
-
-        // Launchers get the parsed link, as Electron's spec() handed xdg-open.
+        const portalTook = portalOpened(portal);
+        expect(opened).toBe(portalTook || xdgOpenTook(xdgOpen));
+        // The desktop session's portal goes first. xdg-open runs exactly
+        // when the portal did not answer 0: never a second tab, never a
+        // link the portal failed to open left unopened. Both get the parsed
+        // link, as Electron's spec() handed xdg-open.
         const link = new URL(url).href;
-        expect(readGvariantString(requests[0]!.args.at(-2)!)).toBe(link);
-        if (requests[1]) expect(requests[1].args).toEqual([link]);
+        expect(portalRequests.map((request) => request.url)).toEqual([link]);
+        expect(launches.map((launch) => [launch.command, ...launch.args]))
+          .toEqual(portalTook ? [] : [["xdg-open", link]]);
+        expect(failures).toEqual(
+          portalTook ? [] : opened ? ["portal"] : ["portal", "xdg-open"],
+        );
 
-        for (const request of requests) {
+        for (const request of [...portalRequests, ...launches]) {
           for (const key of Object.keys(request.env)) {
             expect(key.startsWith("ELECTRON_")).toBe(false);
           }
@@ -158,20 +169,21 @@ describe("openExternalOnLinux", () => {
       fc.webUrl(),
       fc.tuple(fc.constantFrom("mailto:", "slack://open?team=", "file:///tmp/"), fc.string()).map(([a, b]) => a + b),
     );
-    await fc.assert(fc.asyncProperty(anyInput, launcherResult, async (input, portal) => {
-      const { opened, requests } = await openWith(input, { PATH: "/usr/bin" }, {
+    await fc.assert(fc.asyncProperty(anyInput, portalResult, async (input, portal) => {
+      const { opened, portalRequests, launches } = await openWith(input, { PATH: "/usr/bin" }, {
         portal,
         xdgOpen: { kind: "exited", code: 0, signal: null, stderr: "" },
       });
-      const links = requests.map((request) => request.command === "gdbus"
-        ? readGvariantString(request.args.at(-2)!)
-        : request.args[0]!);
+      const links = [
+        ...portalRequests.map((request) => request.url),
+        ...launches.map((launch) => launch.args[0]!),
+      ];
       for (const link of links) {
         expect(hasScheme(link)).toBe(true);
         expect(link.startsWith("-")).toBe(false);
       }
       if (!hasScheme(input.trim())) {
-        expect(requests).toEqual([]);
+        expect(links).toEqual([]);
         expect(opened).toBe(false);
       }
     }));
@@ -183,47 +195,64 @@ describe("openExternalOnLinux", () => {
     // is linear in the number of opens.
     await fc.assert(fc.asyncProperty(
       fc.scheduler(),
-      fc.array(fc.tuple(launcherResult, launcherResult), { minLength: 1, maxLength: 12 }),
+      fc.array(fc.tuple(portalResult, launcherResult), { minLength: 1, maxLength: 12 }),
       async (scheduler, outcomes) => {
-        const requestsByOpen = outcomes.map((): LinuxLauncherRequest[] => []);
+        /** Each open's portal and launcher requests, by the link they carried. */
+        const linksByOpen = outcomes.map((): string[] => []);
         const opens = outcomes.map(([portal, xdgOpen], index) => {
           const url = `https://example.com/open/${index}`;
           return openExternalOnLinux(url, {
             env: { PATH: "/usr/bin" },
+            portal: scheduler.scheduleFunction(async (portalUrl: string) => {
+              linksByOpen[index]!.push(portalUrl);
+              return portal;
+            }),
             run: scheduler.scheduleFunction(async (request: LinuxLauncherRequest) => {
-              requestsByOpen[index]!.push(request);
-              return request.command === "gdbus" ? portal : xdgOpen;
+              linksByOpen[index]!.push(request.args[0]!);
+              return xdgOpen;
             }),
           }).then(() => true, () => false);
         });
         const opened = await scheduler.waitFor(Promise.all(opens));
 
-        const starts = requestsByOpen.reduce((total, requests) => total + requests.length, 0);
+        const starts = linksByOpen.reduce((total, links) => total + links.length, 0);
         expect(starts).toBeLessThanOrEqual(2 * outcomes.length);
         outcomes.forEach(([portal, xdgOpen], index) => {
           const link = `https://example.com/open/${index}`;
-          const requests = requestsByOpen[index]!;
-          expect(opened[index]).toBe(tookLink(portal, "portal") || tookLink(xdgOpen, "xdg-open"));
-          expect(readGvariantString(requests[0]!.args.at(-2)!)).toBe(link);
-          if (requests[1]) expect(requests[1].args).toEqual([link]);
+          expect(opened[index]).toBe(portalOpened(portal) || xdgOpenTook(xdgOpen));
+          expect(linksByOpen[index]).toEqual(portalOpened(portal) ? [link] : [link, link]);
         });
       },
     ), { numRuns: 25 });
   });
 
-  it("does not open a second tab when the portal took the link", async () => {
-    const { opened, requests } = await openWith("https://claude.ai/oauth/authorize?code=true", { PATH: "/usr/bin" }, {
-      portal: { kind: "exited", code: 0, signal: null, stderr: "" },
+  it("does not open a second tab when the portal answered 0", async () => {
+    const { opened, launches } = await openWith("https://claude.ai/oauth/authorize?code=true", { PATH: "/usr/bin" }, {
+      portal: { kind: "responded", response: 0 },
       xdgOpen: { kind: "exited", code: 0, signal: null, stderr: "" },
     });
     expect(opened).toBe(true);
-    expect(requests.map((request) => request.command)).toEqual(["gdbus"]);
+    expect(launches).toEqual([]);
+  });
+
+  it.each([
+    ["the operator cancelled the chooser", { kind: "responded", response: 1 }],
+    ["the portal had no handler or the browser failed to start", { kind: "responded", response: 2 }],
+    ["the portal never answered", { kind: "no-response" }],
+  ] as const)("tries xdg-open when %s", async (_case, portal) => {
+    const { opened, launches, failures } = await openWith("https://claude.ai/oauth/authorize", { PATH: "/usr/bin" }, {
+      portal,
+      xdgOpen: { kind: "exited", code: 0, signal: null, stderr: "" },
+    });
+    expect(opened).toBe(true);
+    expect(launches.map((launch) => launch.command)).toEqual(["xdg-open"]);
+    expect(failures).toEqual(["portal"]);
   });
 
   it("rejects when the portal is missing and xdg-open exits with an error", async () => {
     // The Ubuntu report: no browser, and before this fix no error either.
     const { opened, failures } = await openWith("https://claude.ai/oauth/authorize", { PATH: "/usr/bin" }, {
-      portal: { kind: "spawn-failed", message: "spawn gdbus ENOENT" },
+      portal: { kind: "failed", message: "connect ENOENT /run/user/1000/bus" },
       xdgOpen: { kind: "exited", code: 4, signal: null, stderr: "gio: Operation not supported" },
     });
     expect(opened).toBe(false);
@@ -231,22 +260,15 @@ describe("openExternalOnLinux", () => {
   });
 });
 
-describe("gvariantStringLiteral", () => {
-  it("round-trips any string through gdbus's text format", () => {
-    fc.assert(fc.property(fc.string({ unit: "binary" }), (value) => {
-      expect(readGvariantString(gvariantStringLiteral(value))).toBe(value);
-    }));
-  });
-
-  it("quotes a link with a quote and a backslash", () => {
-    expect(gvariantStringLiteral("https://example.com/it's\\here"))
-      .toBe("'https://example.com/it\\'s\\\\here'");
-  });
-
-  it("passes the link as the portal's uri argument", () => {
-    const args = portalOpenUriArgs("https://claude.ai/");
-    expect(args.slice(-3)).toEqual(["''", "'https://claude.ai/'", "@a{sv} {}"]);
-    expect(args).toContain("org.freedesktop.portal.OpenURI.OpenURI");
+describe("describeLinuxLinkAttempt", () => {
+  it.each([
+    [{ kind: "responded", response: 1 }, "portal: cancelled"],
+    [{ kind: "responded", response: 2 }, "portal: could not open the link"],
+    [{ kind: "responded", response: 7 }, "portal: response 7"],
+    [{ kind: "no-response" }, "portal: no answer"],
+    [{ kind: "failed", message: "rejected https://x.test/" }, "portal: rejected <link>"],
+  ] as const)("describes the portal's %o without the link", (result, detail) => {
+    expect(describeLinuxLinkAttempt({ launcher: "portal", result }, "https://x.test/")).toBe(detail);
   });
 });
 
