@@ -1097,7 +1097,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: false,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: false },
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
       liveExecutionAvailable: true,
       config: {
         ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
