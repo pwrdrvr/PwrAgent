@@ -210,6 +210,7 @@ export function runLinuxLauncher(request: LinuxLauncherRequest): Promise<LinuxLa
     const child = spawn(request.command, request.args, {
       env: request.env,
       detached: true,
+      windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"],
     });
     const timer = setTimeout(() => {
