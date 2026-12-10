@@ -65,10 +65,24 @@ const STDERR_DRAIN_MS = 200;
 export class LinuxLinkOpenError extends Error {
   readonly attempts: readonly LinuxLinkAttempt[];
 
-  constructor(attempts: readonly LinuxLinkAttempt[]) {
-    super("PwrAgent could not open the link in your browser.");
+  constructor(attempts: readonly LinuxLinkAttempt[], message = "PwrAgent could not open the link in your browser.") {
+    super(message);
     this.name = "LinuxLinkOpenError";
     this.attempts = attempts;
+  }
+}
+
+/**
+ * The link as launchers receive it, or undefined for text that is not an
+ * absolute URL. Electron passed `xdg-open` the parsed URL's spec, which is
+ * empty for anything else; a path given as typed would open a local file, and
+ * text starting with `-` would be read as an option.
+ */
+export function launchableLink(text: string): string | undefined {
+  try {
+    return new URL(text).href;
+  } catch {
+    return undefined;
   }
 }
 
@@ -76,6 +90,10 @@ export async function openExternalOnLinux(
   url: string,
   options: OpenExternalOnLinuxOptions,
 ): Promise<void> {
+  const link = launchableLink(url);
+  if (link === undefined) {
+    throw new LinuxLinkOpenError([], "PwrAgent could not open that link because it is not a web address.");
+  }
   const run = options.run ?? runLinuxLauncher;
   const env = desktopLaunchEnvironment(options.env);
   const attempts: LinuxLinkAttempt[] = [];
@@ -86,7 +104,7 @@ export async function openExternalOnLinux(
 
   const portal = await run({
     command: "gdbus",
-    args: portalOpenUriArgs(url),
+    args: portalOpenUriArgs(link),
     env,
     settleAfterMs: PORTAL_SETTLE_MS,
   });
@@ -97,7 +115,7 @@ export async function openExternalOnLinux(
 
   const xdgOpen = await run({
     command: "xdg-open",
-    args: [url],
+    args: [link],
     env,
     settleAfterMs: XDG_OPEN_SETTLE_MS,
   });
@@ -185,7 +203,11 @@ export function describeLinuxLinkAttempt(attempt: LinuxLinkAttempt, url: string)
 }
 
 function redactUrl(text: string, url: string): string {
-  return url ? text.split(url).join("<link>") : text;
+  // Launchers saw the normalized link, which can differ from what was asked.
+  for (const form of [launchableLink(url), url]) {
+    if (form) text = text.split(form).join("<link>");
+  }
+  return text;
 }
 
 /** Starts a launcher detached from PwrAgent and reports how it ended. */
