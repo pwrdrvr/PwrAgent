@@ -76,13 +76,27 @@ export function portalRequestPath(uniqueName: string, token: string): string {
   return `${PORTAL_OBJECT_PATH}/request/${sender}/${token}`;
 }
 
-export function openUriThroughPortal(
+export async function openUriThroughPortal(
   url: string,
   env: NodeJS.ProcessEnv,
   options: PortalOpenUriOptions = {},
 ): Promise<PortalOpenUriResult> {
-  const address = sessionBusAddresses(env)[0];
-  if (!address) return Promise.resolve({ kind: "failed", message: "no session bus address" });
+  let result: PortalOpenUriResult = { kind: "failed", message: "no session bus address" };
+  for (const address of sessionBusAddresses(env)) {
+    const attempt = await openUriOnBus(url, address, options);
+    // Only a bus that could not be reached is worth trying the next address
+    // for; a bus that answered has already seen the request.
+    if (attempt.reachedBus) return attempt.result;
+    result = attempt.result;
+  }
+  return result;
+}
+
+function openUriOnBus(
+  url: string,
+  address: DBusSocketAddress,
+  options: PortalOpenUriOptions,
+): Promise<{ result: PortalOpenUriResult; reachedBus: boolean }> {
   const connect = options.connect ?? connectSocket;
   const uid = options.uid ?? process.getuid?.() ?? 0;
   const token = options.token ?? `pwragent_${randomBytes(8).toString("hex")}`;
@@ -94,11 +108,12 @@ export function openUriThroughPortal(
     try {
       stream = connect(address);
     } catch (error) {
-      resolve({ kind: "failed", message: errorMessage(error) });
+      resolve({ result: { kind: "failed", message: errorMessage(error) }, reachedBus: false });
       return;
     }
 
     let settled = false;
+    let authenticated = false;
     let timer = setTimeout(() => finish({ kind: "failed", message: "the session bus did not answer" }), callTimeoutMs);
     const finish = (result: PortalOpenUriResult) => {
       if (settled) return;
@@ -106,7 +121,7 @@ export function openUriThroughPortal(
       clearTimeout(timer);
       // Closing the connection also withdraws a request still pending.
       stream.destroy();
-      resolve(result);
+      resolve({ result, reachedBus: authenticated });
     };
 
     let serial = 0;
@@ -138,13 +153,20 @@ export function openUriThroughPortal(
       }, onReply);
     };
 
-    let authenticated = false;
     let authText = "";
     const framer = new DBusMessageFramer();
     /** Handles to accept `Response` on: the predicted one, then the returned one. */
     const handles = new Set<string>();
+    /**
+     * The portal's unique name, from its OpenURI reply. Any client on the
+     * bus can address a signal to this connection; only the portal's own
+     * `Response` counts. The portal replies before it answers, so the name
+     * is known before its `Response` can arrive.
+     */
+    let portalSender: string | undefined;
 
     const onOpenUriReply = failOnError((reply) => {
+      portalSender = reply.sender;
       // A portal older than handle_token support, or one that found the
       // predicted handle taken, answers on another handle.
       const handle = reply.body[0];
@@ -205,6 +227,8 @@ export function openUriThroughPortal(
           && message.member === "Response"
           && message.path !== undefined
           && handles.has(message.path)
+          && portalSender !== undefined
+          && message.sender === portalSender
           && typeof response === "number"
         ) {
           finish({ kind: "responded", response });

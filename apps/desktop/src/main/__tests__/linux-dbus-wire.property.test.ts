@@ -101,8 +101,12 @@ const basicTyped: fc.Arbitrary<Typed> = fc.oneof(
   fc.bigInt({ min: -(2n ** 63n), max: 2n ** 63n - 1n }).map((value) => ({ type: "x", value })),
   fc.bigInt({ min: 0n, max: 2n ** 64n - 1n }).map((value) => ({ type: "t", value })),
   fc.double({ noNaN: true }).map((value) => ({ type: "d", value })),
-  // Links can be long, and the writer grows past its first buffer.
-  fc.string({ unit: "grapheme", maxLength: 400 }).filter((value) => !value.includes("\0"))
+  fc.string({ unit: "grapheme", maxLength: 40 }).filter((value) => !value.includes("\0"))
+    .map((value) => ({ type: "s", value })),
+  // Links can be long, and the writer grows past its first 256 bytes. The
+  // default size never reaches a long maxLength, so ask for length directly.
+  fc.string({ unit: "grapheme", minLength: 200, maxLength: 400, size: "max" })
+    .filter((value) => !value.includes("\0"))
     .map((value) => ({ type: "s", value })),
   fc.constantFrom("/", "/org/freedesktop/portal/desktop/request/1_42/pwragent_0f")
     .map((value) => ({ type: "o", value })),

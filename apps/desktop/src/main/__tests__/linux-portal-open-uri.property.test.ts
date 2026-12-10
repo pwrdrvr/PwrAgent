@@ -27,6 +27,7 @@ const TOKEN = "pwragent_0f1e2d3c";
 const PREDICTED = portalRequestPath(UNIQUE_NAME, TOKEN);
 const RENAMED = `${PREDICTED}/x7`;
 const URL = "https://claude.ai/oauth/authorize?state=it's";
+const PORTAL_UNIQUE_NAME = ":1.3";
 
 type PortalBehavior =
   /** No portal on the bus: the call fails. */
@@ -34,9 +35,13 @@ type PortalBehavior =
   /** The portal takes the request, then sends these signals. */
   | { kind: "accepts"; handle: "predicted" | "renamed"; signals: SignalPlan[]; then: "wait" | "hang-up" };
 
-type SignalPlan =
-  | { on: "own"; response: number }
-  | { on: "other"; response: number };
+interface SignalPlan {
+  /** The request's own handle, or another request's. */
+  on: "own" | "other";
+  /** The portal, or another client addressing this connection. */
+  from: "portal" | "intruder";
+  response: number;
+}
 
 interface Scenario {
   auth: "ok" | "rejected";
@@ -48,7 +53,7 @@ interface Scenario {
 /** What the client must report for a scenario. */
 function expectedResult(scenario: Scenario): PortalOpenUriResult["kind"] | number {
   if (scenario.auth === "rejected" || scenario.portal.kind === "missing") return "failed";
-  const own = scenario.portal.signals.find((signal) => signal.on === "own");
+  const own = scenario.portal.signals.find((signal) => signal.on === "own" && signal.from === "portal");
   if (own) return own.response;
   return scenario.portal.then === "wait" ? "no-response" : "failed";
 }
@@ -133,14 +138,14 @@ class FakeSessionBus {
         destination: UNIQUE_NAME,
         signature: "ua{sv}",
         body: [signal.response, []],
-      });
+      }, signal.from === "portal" ? PORTAL_UNIQUE_NAME : ":1.99");
     }
     if (portal.then === "hang-up") this.flush(() => this.stream.push(null));
   }
 
-  private message(message: Omit<DBusMessage, "serial">): void {
+  private message(message: Omit<DBusMessage, "serial">, sender = PORTAL_UNIQUE_NAME): void {
     this.serial += 1;
-    this.send(encodeMessage({ ...message, serial: this.serial, sender: ":1.3" }));
+    this.send(encodeMessage({ ...message, serial: this.serial, sender }));
   }
 
   private send(bytes: Buffer): void {
@@ -171,6 +176,7 @@ class FakeSessionBus {
 
 const signalPlan: fc.Arbitrary<SignalPlan> = fc.record({
   on: fc.constantFrom("own" as const, "other" as const),
+  from: fc.constantFrom("portal" as const, "portal" as const, "intruder" as const),
   response: fc.integer({ min: 0, max: 2 }),
 });
 
@@ -235,7 +241,7 @@ describe("openUriThroughPortal", () => {
     // then reported that it could not open the link.
     const { result } = await run({
       auth: "ok",
-      portal: { kind: "accepts", handle: "predicted", signals: [{ on: "own", response: 2 }], then: "wait" },
+      portal: { kind: "accepts", handle: "predicted", signals: [{ on: "own", from: "portal", response: 2 }], then: "wait" },
       chunkSizes: [],
     });
     expect(result).toEqual({ kind: "responded", response: 2 });
@@ -244,7 +250,7 @@ describe("openUriThroughPortal", () => {
   it("listens on the handle the portal returned when it differs", async () => {
     const { result, bus } = await run({
       auth: "ok",
-      portal: { kind: "accepts", handle: "renamed", signals: [{ on: "own", response: 1 }], then: "wait" },
+      portal: { kind: "accepts", handle: "renamed", signals: [{ on: "own", from: "portal", response: 1 }], then: "wait" },
       chunkSizes: [],
     });
     expect(result).toEqual({ kind: "responded", response: 1 });
@@ -254,10 +260,49 @@ describe("openUriThroughPortal", () => {
   it("ignores another request's answer", async () => {
     const { result } = await run({
       auth: "ok",
-      portal: { kind: "accepts", handle: "predicted", signals: [{ on: "other", response: 0 }], then: "wait" },
+      portal: { kind: "accepts", handle: "predicted", signals: [{ on: "other", from: "portal", response: 0 }], then: "wait" },
       chunkSizes: [3],
     });
     expect(result).toEqual({ kind: "no-response" });
+  });
+
+  it("ignores an answer on its handle from a client other than the portal", async () => {
+    const { result } = await run({
+      auth: "ok",
+      portal: {
+        kind: "accepts",
+        handle: "predicted",
+        signals: [{ on: "own", from: "intruder", response: 0 }, { on: "own", from: "portal", response: 2 }],
+        then: "wait",
+      },
+      chunkSizes: [],
+    });
+    expect(result).toEqual({ kind: "responded", response: 2 });
+  });
+
+  it("tries the next bus address when one cannot be reached", async () => {
+    const bus = new FakeSessionBus({
+      auth: "ok",
+      portal: { kind: "accepts", handle: "predicted", signals: [{ on: "own", from: "portal", response: 0 }], then: "wait" },
+      chunkSizes: [],
+    });
+    const tried: string[] = [];
+    const result = await openUriThroughPortal(URL, {
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/gone;unix:path=/run/user/1000/bus",
+    }, {
+      connect: (address) => {
+        const path = address.kind === "path" ? address.path : address.name;
+        tried.push(path);
+        if (path.endsWith("/bus")) return bus.stream;
+        const unreachable = new Duplex({ read: () => {}, write: (_chunk, _encoding, callback) => callback() });
+        process.nextTick(() => unreachable.destroy(new Error(`connect ENOENT ${path}`)));
+        return unreachable;
+      },
+      uid: 1000,
+      token: TOKEN,
+    });
+    expect(tried).toEqual(["/run/user/1000/gone", "/run/user/1000/bus"]);
+    expect(result).toEqual({ kind: "responded", response: 0 });
   });
 
   it("fails without a session bus address", async () => {
