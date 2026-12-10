@@ -101,7 +101,8 @@ describe("Jira intake on a machine without Atlassian Rovo MCP", () => {
   it("renders no Jira tab, chip, field, or error in the Backlog", () => {
     // A repository can declare Jira scope in FACTORY.md and still be opened on
     // a machine without the connection; that scope must stay invisible here.
-    const unconfigured = snapshot({ atlassian: false, readFailed: true });
+    // Rows persisted while the connection existed stay hidden too.
+    const unconfigured = snapshot({ atlassian: false, readFailed: true, issues: [jiraIssue(1), jiraIssue(2)] });
     unconfigured.config = { ...unconfigured.config, atlassianSite: "acme.atlassian.net", atlassianProjectKey: "ACME" };
     const { container } = render(
       <FactoryBacklogView
@@ -116,6 +117,7 @@ describe("Jira intake on a machine without Atlassian Rovo MCP", () => {
       />,
     );
     expect(screen.queryByRole("tab", { name: "Jira" })).toBeNull();
+    expect(screen.queryByText("Jira work item 1")).toBeNull();
     expectNoAtlassianChrome(container);
   });
 });

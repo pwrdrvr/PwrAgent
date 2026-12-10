@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { FACTORY_DELIVERY_LOOP_STATES, type FactoryDeliveryLoopState } from "@pwragent/shared/factory-delivery-loop";
 import {
   MAX_JIRA_ISSUES_PER_SYNC,
+  MAX_JIRA_LINKS_PER_ISSUE,
+  MAX_JIRA_LINK_ENTRIES_SCANNED,
   atlassianIssueId,
   chooseJiraTransition,
   createFactoryAtlassianClient,
@@ -10,11 +12,12 @@ import {
   mapJiraPriorityToNormalized,
   mapJiraStatusToDeliveryLoopState,
   parseAtlassianIssueId,
+  parseJiraSearchPage,
   readJiraIssueLinks,
   sanitizeConfluenceExcerpt,
   type JiraTransitionOption,
 } from "../factory/factory-tracker-atlassian";
-import { ACME_SITE, createFakeRovo, jiraIssue } from "./factory-tracker-atlassian-fixture";
+import { ACME_SITE, blockedByLink, createFakeRovo, jiraIssue } from "./factory-tracker-atlassian-fixture";
 
 const categories = fc.constantFrom("new", "indeterminate", "done", "undefined", "", "weird");
 
@@ -178,6 +181,90 @@ describe("Jira issue links", () => {
     }));
     expect(readJiraIssueLinks(ACME_SITE, many).hydrated).toBe(false);
     expect(readJiraIssueLinks(ACME_SITE, many.slice(0, 50)).hydrated).toBe(true);
+  });
+
+  it("caps dependency links only, so unrelated links never hide a blocker", () => {
+    // Regression: the cap counted "relates to" links, so 50 of them plus one
+    // "is blocked by" read as fully hydrated with no blockers.
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 120 }),
+        fc.integer({ min: 0, max: 55 }),
+        fc.boolean(),
+        (unrelated, dependencies, blockersFirst) => {
+          const relates = Array.from({ length: unrelated }, (_, i) => ({
+            type: { name: "Relates", inward: "relates to", outward: "relates to" },
+            outwardIssue: { id: String(30_000 + i), key: `ACME-${500 + i}` },
+          }));
+          const blockers = Array.from({ length: dependencies }, (_, i) => blockedByLink(
+            `ACME-${1 + i}`,
+            { name: "To Do", category: "new" },
+          ));
+          const read = readJiraIssueLinks(ACME_SITE, blockersFirst ? [...blockers, ...relates] : [...relates, ...blockers]);
+          expect(read.hydrated).toBe(dependencies <= MAX_JIRA_LINKS_PER_ISSUE);
+          if (read.hydrated) {
+            expect(read.blockedBy.map((ref) => ref.key)).toEqual(blockers.map((link) => link.inwardIssue.key));
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
+    const flood = Array.from({ length: MAX_JIRA_LINK_ENTRIES_SCANNED + 1 }, (_, i) => ({
+      type: { name: "Relates", inward: "relates to", outward: "relates to" },
+      outwardIssue: { id: String(40_000 + i), key: `ACME-${1_000 + i}` },
+    }));
+    expect(readJiraIssueLinks(ACME_SITE, flood).hydrated).toBe(false);
+  });
+});
+
+describe("Jira search pagination", () => {
+  const nodes = [{ id: "1" }, { id: "2" }];
+  const ambiguousShapes: Array<(page: unknown[]) => unknown> = [
+    (page) => ({ issues: page, isLast: false }),
+    (page) => ({ issues: page, total: 500 }),
+    (page) => ({ issues: { nodes: page, pageInfo: { hasNextPage: true } } }),
+    (page) => ({ issues: { nodes: page, totalCount: 500 } }),
+  ];
+  const ambiguous: unknown[] = [
+    ...ambiguousShapes.map((shape) => shape(nodes)),
+    Array.from({ length: 100 }, (_, i) => ({ id: String(i) })),
+  ];
+  const final: unknown[] = [
+    { issues: nodes, isLast: true, nextPageToken: "ignored" },
+    { issues: nodes },
+    { issues: nodes, total: 2 },
+    { issues: { nodes, pageInfo: { hasNextPage: false } } },
+    { issues: { nodes, totalCount: 2 } },
+    nodes,
+  ];
+
+  it("ends a read only on an explicit or provable last page", () => {
+    // Regression: a page that said "more" without a usable token, or whose
+    // total exceeded what it returned, read as the last page and retired rows.
+    for (const raw of ambiguous) {
+      const page = parseJiraSearchPage(raw);
+      expect(page?.nextPageToken).toBeUndefined();
+      expect(page?.ended, JSON.stringify(raw).slice(0, 80)).toBe(false);
+    }
+    for (const raw of final) {
+      expect(parseJiraSearchPage(raw)?.ended, JSON.stringify(raw).slice(0, 80)).toBe(true);
+    }
+    expect(parseJiraSearchPage({ issues: nodes, nextPageToken: "abc" })).toMatchObject({ nextPageToken: "abc", ended: false });
+  });
+
+  it("reports an ambiguous last page as truncated", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom(...ambiguousShapes), async (shape) => {
+        const rovo = createFakeRovo({ issues: [jiraIssue({ key: "ACME-1" })], searchResponse: shape });
+        const result = await createFactoryAtlassianClient(rovo.provider).fetchScopeIssues({
+          projectKey: "ACME",
+          signal: new AbortController().signal,
+        });
+        expect(result.issues.map((issue) => issue.item.key)).toEqual(["ACME-1"]);
+        expect(result.truncated).toBe(true);
+      }),
+      { numRuns: 8 },
+    );
   });
 });
 

@@ -205,6 +205,25 @@ function isInAtlassianScope(config: FactoryDeliveryLoopConfig, issue: FactoryDel
   return typeof projectKey === "string" && issue.key.toUpperCase().startsWith(`${projectKey.toUpperCase()}-`);
 }
 
+/**
+ * Drops Jira rows on a machine without an Atlassian Rovo MCP connection.
+ * Rows persisted while a connection existed are neither shown nor
+ * dispatched until it returns.
+ */
+function withoutUnavailableAtlassian<T extends { source?: string }>(
+  issues: T[],
+  availableTrackers: FactoryDeliveryLoopTrackerAvailability | undefined,
+): T[] {
+  if (availableTrackers?.atlassian === true) return issues;
+  return issues.some((issue) => issue.source === "atlassian")
+    ? issues.filter((issue) => issue.source !== "atlassian")
+    : issues;
+}
+
+function isAtlassianIssueId(id: string): boolean {
+  return id.startsWith("atlassian:");
+}
+
 function restrictLinearIntake(
   config: FactoryDeliveryLoopConfig,
   issues: FactoryDeliveryLoopIssueInput[],
@@ -2394,17 +2413,21 @@ export function createFactoryDeliveryLoopRuntime(
       ownership?: ReturnType<typeof projectFactoryDeliveryOwnership>;
     },
   ): FactoryDeliveryLoopSnapshot {
-    let enrichedIssues = issues;
+    // Atlassian fields and rows exist only on machines with an Atlassian Rovo
+    // MCP connection, so an unconfigured machine renders no Jira chrome at all.
+    const atlassianConnected = trackerMeta?.availableTrackers?.atlassian === true;
+    const visibleIssues = withoutUnavailableAtlassian(issues, trackerMeta?.availableTrackers);
+    let enrichedIssues = visibleIssues;
     let readyFrontIds = readyFrontIdsOverride;
     if (dagStore && readyFrontIds === undefined) {
-      const projected = projectIssuesWithDag(projectKey, issues);
+      const projected = projectIssuesWithDag(projectKey, visibleIssues);
       enrichedIssues = projected.issues;
       readyFrontIds = projected.readyFrontIds;
     }
+    if (readyFrontIds && !atlassianConnected) {
+      readyFrontIds = readyFrontIds.filter((id) => !isAtlassianIssueId(id));
+    }
     const effectiveReclaim = trackerMeta?.lastReclaim ?? lastReclaimByProject.get(projectKey);
-    // Atlassian fields exist only on machines with an Atlassian Rovo MCP
-    // connection, so an unconfigured machine renders no Jira chrome at all.
-    const atlassianConnected = trackerMeta?.availableTrackers?.atlassian === true;
     const atlassianPrdScope = atlassianConnected ? atlassianPrdScopeByProject.get(projectKey) : undefined;
     return {
       projectKey,
@@ -2601,9 +2624,12 @@ export function createFactoryDeliveryLoopRuntime(
       }
     }
 
-    const scopedCandidates = () => hydratedFromSync
-      ? restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds)
-      : currentIssues;
+    const scopedCandidates = () => withoutUnavailableAtlassian(
+      hydratedFromSync
+        ? restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds)
+        : currentIssues,
+      availableTrackers,
+    );
     let eligibleIssues = scopedCandidates();
     const rawTick = evaluateDeliveryLoopTick({
       config,
@@ -3554,7 +3580,7 @@ export function createFactoryDeliveryLoopRuntime(
       const adoptable = new Set(row?.adoptableIssueKeys);
       const selectedKeys = new Set(issueKeys.map((key) => key.trim().toUpperCase()));
       const fetchedIds = synced?.fetchedLinearIssueIds;
-      const selected = restrictLinearIntake(config, issues, fetchedIds)
+      const selected = withoutUnavailableAtlassian(restrictLinearIntake(config, issues, fetchedIds), availableTrackers)
         .filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
       if (selected.length !== selectedKeys.size
         || new Set(selected.map((issue) => issue.key.toUpperCase())).size !== selectedKeys.size) {

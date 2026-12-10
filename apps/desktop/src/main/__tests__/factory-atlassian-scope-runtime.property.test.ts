@@ -282,4 +282,35 @@ describe("Atlassian snapshot visibility", () => {
       },
     ), { numRuns: 30 });
   });
+
+  it("hides persisted Jira rows and never dispatches them once the connection is gone", async () => {
+    // Regression: rows saved while the connection existed kept rendering (and
+    // stayed dispatchable) after the operator removed it.
+    await fc.assert(fc.asyncProperty(
+      fc.uniqueArray(fc.constantFrom("ACME-1", "ACME-2", "ACME-3"), { minLength: 1 }),
+      fc.constantFrom<boolean | undefined>(true, false, undefined),
+      async (keys, atlassian) => {
+        const { runtime } = createRuntime({
+          policy: () => repoPolicy({ atlassianSite: "acme.atlassian.net", atlassianProjectKey: "ACME" }),
+          ...(atlassian !== undefined ? { atlassian } : {}),
+          seed: keys.map(jiraRow),
+        });
+        await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+        const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+        const tick = await runtime.command({ action: "evaluate_tick", projectKey: PROJECT_KEY, dryRunOverride: true });
+        const shown = snapshot.issues.filter((issue) => issue.source === "atlassian").map((issue) => issue.key);
+        const ready = (snapshot.readyFrontIds ?? []).filter((id) => id.startsWith("atlassian:"));
+        const planned = (tick.lastTick?.actions ?? []).filter((action) => action.issueId.startsWith("atlassian:"));
+        if (atlassian === true) {
+          // Control: the same rows show and plan work on a configured machine.
+          expect(shown.sort()).toEqual([...keys].sort());
+          expect(planned.length).toBeGreaterThan(0);
+        } else {
+          expect(shown).toEqual([]);
+          expect(ready).toEqual([]);
+          expect(planned).toEqual([]);
+        }
+      },
+    ), { numRuns: 9 });
+  });
 });

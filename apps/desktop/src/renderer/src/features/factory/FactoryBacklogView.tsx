@@ -1007,8 +1007,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           issueStateById.set(candidate.id, candidate.state);
           issueStateByKey.set(candidate.key, candidate.state);
         }
+        const atlassianConfigured = isAtlassianConfigured(snapshot);
         for (const issue of snapshot.issues) {
           if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") continue;
+          // A Jira row persisted while the connection existed stays hidden on
+          // a machine without it.
+          if (issue.source === "atlassian" && !atlassianConfigured) continue;
           if (snapPipelineIds?.has(issue.id)) continue;
           const dispatchHold = snapshot.dispatchHoldsByIssueId?.[issue.id];
           if (issue.state === "in_progress" && dispatchHold && dispatchHold.kind !== "adopted_thread") continue;

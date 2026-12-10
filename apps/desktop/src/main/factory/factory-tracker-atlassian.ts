@@ -58,7 +58,10 @@ export const MAX_JIRA_SEARCH_PAGES = 2;
 export const MAX_JIRA_ISSUES_PER_SYNC = JIRA_SEARCH_PAGE_SIZE * MAX_JIRA_SEARCH_PAGES;
 export const MAX_JIRA_FETCH_BY_IDS = 25;
 const MAX_JIRA_DESCRIPTION_CHARS = 16_000;
-const MAX_JIRA_LINKS_PER_ISSUE = 50;
+/** Dependency links ("blocks", "is blocked by") read per issue. */
+export const MAX_JIRA_LINKS_PER_ISSUE = 50;
+/** Link entries of any type scanned per issue before the read fails closed. */
+export const MAX_JIRA_LINK_ENTRIES_SCANNED = 500;
 const MAX_JIRA_LABELS = 50;
 const SCOPE_OPTIONS_TTL_MS = 5 * 60_000;
 const MAX_SCOPE_OPTION_CACHE_ENTRIES = 32;
@@ -336,8 +339,10 @@ function linkedIssueRef(site: string, raw: unknown): FactoryTrackerRelationRef |
  * `inwardIssue` reads "<this> <type.inward> <inwardIssue>" ("is blocked by"),
  * one with `outwardIssue` reads "<this> <type.outward> <outwardIssue>"
  * ("blocks"). Classifying by the phrase covers renamed and custom
- * dependency link types. Returns `hydrated: false` when links were missing or
- * cut, so the merge keeps the previous blockers instead of clearing them.
+ * dependency link types. Only dependency links count toward the cap, so
+ * unrelated links never push a blocker out. Returns `hydrated: false` when
+ * links were missing or cut, so the merge keeps the previous blockers instead
+ * of clearing them.
  */
 export function readJiraIssueLinks(site: string, issuelinks: unknown): {
   blockedBy: FactoryTrackerRelationRef[];
@@ -347,9 +352,10 @@ export function readJiraIssueLinks(site: string, issuelinks: unknown): {
   const blockedBy: FactoryTrackerRelationRef[] = [];
   const blocks: FactoryTrackerRelationRef[] = [];
   if (!Array.isArray(issuelinks)) return { blockedBy, blocks, hydrated: false };
-  let hydrated = issuelinks.length <= MAX_JIRA_LINKS_PER_ISSUE;
+  let hydrated = issuelinks.length <= MAX_JIRA_LINK_ENTRIES_SCANNED;
+  let dependencyLinks = 0;
   const seen = new Set<string>();
-  for (const entry of issuelinks.slice(0, MAX_JIRA_LINKS_PER_ISSUE)) {
+  for (const entry of issuelinks.slice(0, MAX_JIRA_LINK_ENTRIES_SCANNED)) {
     const link = asRecord(entry);
     const type = asRecord(link?.type);
     const inward = link?.inwardIssue !== undefined;
@@ -358,6 +364,11 @@ export function readJiraIssueLinks(site: string, issuelinks: unknown): {
     const isBlockedBy = BLOCKED_BY_PHRASES.has(phrase);
     const isBlocks = BLOCKS_PHRASES.has(phrase);
     if (!isBlockedBy && !isBlocks) continue;
+    dependencyLinks += 1;
+    if (dependencyLinks > MAX_JIRA_LINKS_PER_ISSUE) {
+      hydrated = false;
+      break;
+    }
     const ref = linkedIssueRef(site, target);
     if (!ref) {
       hydrated = false;
@@ -451,25 +462,50 @@ export function parseJiraIssue(raw: unknown, site: string): ParsedJiraIssue | un
   return { item, ...(status.name ? { statusName: status.name } : {}) };
 }
 
+export interface JiraSearchPage {
+  issues: unknown[];
+  nextPageToken?: string;
+  /** True only when the page says it is the last one, or provably is. */
+  ended: boolean;
+}
+
+/**
+ * Whether a page with no explicit pagination signal is the last one: it
+ * returned fewer issues than requested and no total larger than that.
+ */
+function provablyLastPage(issues: readonly unknown[], total: unknown): boolean {
+  if (typeof total === "number" && Number.isFinite(total) && total > issues.length) return false;
+  return issues.length < JIRA_SEARCH_PAGE_SIZE;
+}
+
 /**
  * Reads one page of a Jira search. Rovo returns
  * `{ issues: { nodes, pageInfo: { hasNextPage, endCursor } } }`; the Jira REST
  * shape `{ issues: [], nextPageToken, isLast }` is accepted too. Returns
- * undefined when the payload is neither.
+ * undefined when the payload is neither. A page that says there is more but
+ * gives no token to fetch it has `ended: false` and no token, so the caller
+ * reports the read as truncated.
  */
-export function parseJiraSearchPage(raw: unknown): { issues: unknown[]; nextPageToken?: string } | undefined {
-  if (Array.isArray(raw)) return { issues: raw };
+export function parseJiraSearchPage(raw: unknown): JiraSearchPage | undefined {
+  if (Array.isArray(raw)) return { issues: raw, ended: provablyLastPage(raw, undefined) };
   const record = asRecord(raw);
   if (!record) return undefined;
   if (Array.isArray(record.issues)) {
-    const next = record.isLast === true ? undefined : nonEmptyString(record.nextPageToken);
-    return { issues: record.issues, ...(next ? { nextPageToken: next } : {}) };
+    if (record.isLast === true) return { issues: record.issues, ended: true };
+    const next = nonEmptyString(record.nextPageToken);
+    if (next) return { issues: record.issues, nextPageToken: next, ended: false };
+    const ended = record.isLast === undefined && provablyLastPage(record.issues, record.total);
+    return { issues: record.issues, ended };
   }
   const connection = asRecord(record.issues);
   if (connection && Array.isArray(connection.nodes)) {
     const pageInfo = asRecord(connection.pageInfo);
-    const next = pageInfo?.hasNextPage === true ? nonEmptyString(pageInfo.endCursor) : undefined;
-    return { issues: connection.nodes, ...(next ? { nextPageToken: next } : {}) };
+    if (pageInfo?.hasNextPage === false) return { issues: connection.nodes, ended: true };
+    if (pageInfo?.hasNextPage === true) {
+      const next = nonEmptyString(pageInfo.endCursor);
+      return { issues: connection.nodes, ...(next ? { nextPageToken: next } : {}), ended: false };
+    }
+    return { issues: connection.nodes, ended: provablyLastPage(connection.nodes, connection.totalCount) };
   }
   return undefined;
 }
@@ -970,15 +1006,26 @@ export function createFactoryAtlassianClient(
           }, signal);
           const parsed = parseJiraSearchPage(raw);
           if (!parsed) throw new Error("Jira returned a search result Factory cannot read.");
+          // An entry Factory cannot read, or one past the page size, is an
+          // issue this read did not see, so the read is not complete.
+          let unread = parsed.issues.length > JIRA_SEARCH_PAGE_SIZE;
           for (const entry of parsed.issues.slice(0, JIRA_SEARCH_PAGE_SIZE)) {
             const issue = parseJiraIssue(entry, resolvedSite);
-            if (!issue || seen.has(issue.item.id)) continue;
+            if (!issue) {
+              unread = true;
+              continue;
+            }
+            if (seen.has(issue.item.id)) continue;
             seen.add(issue.item.id);
             issues.push(issue);
           }
           const next = parsed.nextPageToken;
+          if (unread) {
+            truncated = true;
+            break;
+          }
           if (!next) {
-            truncated = false;
+            truncated = !parsed.ended;
             break;
           }
           if (next === pageToken) {
@@ -1311,7 +1358,11 @@ export function createAtlassianFactoryTracker(client: FactoryAtlassianClient): F
       });
       return {
         items: result.issues.map((issue) => issue.item),
-        complete: !result.truncated && result.warnings.length === 0,
+        // Like a truncated read, an issue whose links could not be read must
+        // not let the delivery loop retire rows or prune its blocker edges.
+        complete: !result.truncated
+          && result.warnings.length === 0
+          && result.issues.every((issue) => issue.item.relationsHydrated !== false),
         warnings: [...result.warnings],
         atlassianIssueCounts: countJiraIssueStatuses(result.issues, result.truncated),
       };

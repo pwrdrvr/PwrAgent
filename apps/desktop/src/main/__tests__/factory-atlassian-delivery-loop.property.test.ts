@@ -217,6 +217,40 @@ describe("Factory delivery loop over Jira (Atlassian Rovo MCP)", () => {
     expect(blocked?.blockedBy.map((ref) => ref.key)).toEqual(["ACME-1"]);
   });
 
+  it("treats a read with unhydrated links or an ambiguous last page as incomplete", async () => {
+    // Regression: a read whose links were cut, or whose last page said "more"
+    // without a usable token, counted as complete, so it retired persisted
+    // rows and pruned Jira blocker edges.
+    const tooManyBlockers = Array.from({ length: 51 }, (_, i) => blockedByLink(
+      `ACME-${200 + i}`,
+      { name: "To Do", category: "new" },
+    ));
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("links", "isLast", "cursor", "total"),
+        fc.uniqueArray(fc.integer({ min: 61, max: 90 }), { minLength: 1, maxLength: 3 }),
+        async (defect, staleNumbers) => {
+          const stale = staleNumbers.map((number) => persistedJira(`ACME-${number}`, "todo"));
+          const shapes: Record<string, FakeRovoOptions["searchResponse"]> = {
+            isLast: (page) => ({ issues: page, isLast: false }),
+            cursor: (page) => ({ issues: { nodes: page, pageInfo: { hasNextPage: true } } }),
+            total: (page) => ({ issues: page, total: 500 }),
+          };
+          const searchResponse = shapes[defect];
+          const { wiring } = wiringFor({
+            issues: [jiraIssue({ key: "ACME-1", ...(defect === "links" ? { issuelinks: tooManyBlockers } : {}) })],
+            ...(searchResponse ? { searchResponse } : {}),
+          });
+          const synced = await sync(wiring, stale);
+          const ids = new Set(synced.issues.map((issue) => issue.id));
+          expect(ids.has(atlassianIssueId(ACME_SITE, "10001"))).toBe(true);
+          for (const row of stale) expect(ids.has(row.id)).toBe(true);
+        },
+      ),
+      { numRuns: 12 },
+    );
+  });
+
   it("opens no session and reports no Jira data when no Atlassian connection is configured", async () => {
     await fc.assert(
       fc.asyncProperty(fc.boolean(), async (scoped) => {

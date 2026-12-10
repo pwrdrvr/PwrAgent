@@ -44,6 +44,8 @@ export interface FakeRovoOptions {
   projects?: Array<{ key: string; name: string }>;
   spaces?: Array<{ key: string; name: string }>;
   pages?: Record<string, { title: string; body: string }>;
+  /** Replace every Jira search response, for pagination shapes the fake does not produce. */
+  searchResponse?: (nodes: unknown[]) => unknown;
   /** Make a tool fail with this text. */
   failures?: Record<string, string>;
   /** Called before each tool call returns; may await to interleave. */
@@ -149,6 +151,7 @@ export function createFakeRovo(options: FakeRovoOptions = {}): FakeRovo {
         const start = typeof args.nextPageToken === "string" ? Number(args.nextPageToken) : 0;
         const page = all.slice(start, start + pageSize);
         const next = start + pageSize < all.length ? String(start + pageSize) : undefined;
+        if (options.searchResponse) return json(options.searchResponse(page.map(toNode)));
         return json({
           issues: {
             totalCount: all.length,
