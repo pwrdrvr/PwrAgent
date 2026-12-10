@@ -28,6 +28,7 @@ const SCENARIOS: ReadonlyArray<{
     expandFunnel: true,
   },
   { scenario: "client", readyText: "Accept peers here" },
+  { scenario: "client-unreachable", readyText: "Federation gateway is unreachable" },
   {
     scenario: "pairing-host-route",
     readyText: "Let another computer connect to this one",

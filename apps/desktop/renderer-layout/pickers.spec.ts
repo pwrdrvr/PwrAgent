@@ -207,3 +207,16 @@ test("reaction picker opens with every Quick reaction visible on a reacted threa
     expect(hidden, `Quick reactions out of view with ${current.length} on the thread`).toEqual([]);
   }
 });
+
+/**
+ * A Select whose trigger no `className` or surface rule reaches still draws
+ * field chrome. Before the `:where(.select-trigger)` fallback, such a trigger
+ * wore the user agent's gray fill and outset border (Federation Mode did).
+ */
+test("a Select with no class or surface rule draws no browser button chrome", async ({ page }) => {
+  await page.goto("/pickers.html");
+  await page.waitForFunction(() => document.body.dataset.fixtureReady === "true");
+  const result = await page.evaluate(() => window.auditBareSelectChrome!());
+  expect(result.checked, "measured the bare trigger").toBe(1);
+  expect(result.violations).toEqual([]);
+});

@@ -71,7 +71,7 @@ export type SettingsSearchProps = {
  */
 export type SettingsChipTone = "default" | "muted" | "ok" | "err" | "warn";
 
-function settingsChipClassName(kind?: SettingsChipTone): string {
+export function settingsChipClassName(kind?: SettingsChipTone): string {
   return kind && kind !== "default" && kind !== "muted"
     ? `settings-card__chip settings-card__chip--${kind}`
     : "settings-card__chip";

@@ -11,6 +11,14 @@ import {
 import { Composer, ReviewBranchPicker } from "../src/renderer/src/features/composer/Composer";
 import { ReactionPicker } from "../src/renderer/src/features/navigation/ReactionPicker";
 import { ThreadPlaceholderHeader } from "../src/renderer/src/features/thread-detail/ThreadPlaceholderHeader";
+import { Select } from "../src/renderer/src/components/Select";
+import { checkNoBrowserDefaultSelectChrome, type InvariantViolation } from "./ui-invariants";
+
+declare global {
+  interface Window {
+    auditBareSelectChrome?: () => { violations: InvariantViolation[]; checked: number };
+  }
+}
 
 // Real branch names in the shapes that resized the panel: one long enough to
 // set its width, short ones that do not, and remote-tracking twins.
@@ -113,12 +121,23 @@ function Fixture() {
   const [dialogBranch, setDialogBranch] = useState("main");
   const [highBranch, setHighBranch] = useState("main");
   const [reactionsOpen, setReactionsOpen] = useState(false);
+  const [bareChoice, setBareChoice] = useState("one");
   const reactionAnchor = useRef<HTMLButtonElement>(null);
   return (
     // Every picker opens upward from a row 1100px down a 1600px viewport, as
     // the composer's do; the reaction anchor sits near the bottom edge so its
     // picker has to open above it, the placement that moved as it shrank.
     <div style={{ display: "flex", gap: 20, alignItems: "flex-start", padding: "1100px 20px 0", minHeight: 1600, boxSizing: "border-box", background: "var(--bg-app)" }}>
+      {/* A Select with no className and no surface rule: the shared
+          `.select-trigger` fallback is all that styles it. */}
+      <div data-fixture="bare-select" style={{ width: 200 }}>
+        <Select
+          aria-label="Bare select"
+          value={bareChoice}
+          options={[{ value: "one", label: "One" }, { value: "two", label: "Two" }]}
+          onChange={setBareChoice}
+        />
+      </div>
       {/* The composer variant: right-anchored, opening upward from the chip. */}
       <div data-fixture="composer" style={{ position: "relative", display: "flex", justifyContent: "flex-end", width: 480 }}>
         <BranchPicker
@@ -182,4 +201,8 @@ flushSync(() => root.render(
     <LaunchpadFixture tallDraft={params.get("draft") === "tall"} />
   ) : <Fixture />,
 ));
+window.auditBareSelectChrome = () => checkNoBrowserDefaultSelectChrome(
+  document.querySelector('[data-fixture="bare-select"]')!,
+  { surface: "bare-select" },
+);
 document.body.dataset.fixtureReady = "true";
