@@ -124,7 +124,8 @@ export async function buildOwnerFixture(
         export const subscribeAppUpdateNotices = () => () => {};
         export const downloadAppUpdate = () => {}, cancelAppUpdateDownload = () => ({ canceled: false });
         export const sendStarMapCommand = () => {}, readStarMapView = () => {}, readOperatorFocus = () => {}, sendFactoryUiCommand = async () => undefined;
-        export const integratedTerminalOutputSource = () => undefined;`, loader: "js" }));
+        export const integratedTerminalOutputSource = () => undefined;
+        export const openExternal = async () => {};`, loader: "js" }));
       builder.onResolve({ filter: /acp-instance-discovery$/ }, () => ({ path: "acp", namespace: "no-installed-agents" }));
       builder.onLoad({ filter: /.*/, namespace: "no-installed-agents" }, () => ({ contents: "export const discoverLocalAcpAgentRecords = async () => [];", loader: "js" }));
     }
