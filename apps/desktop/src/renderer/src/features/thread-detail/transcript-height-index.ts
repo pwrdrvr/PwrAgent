@@ -52,8 +52,18 @@ export class TranscriptPrefixIndex {
 
 // Heights include the following flex gap.
 export class TranscriptHeightIndex extends TranscriptPrefixIndex {
-  window(top: number, height: number, length = this.length) {
+  window(top: number, height: number, length = this.length, mounted?: readonly [number, number]) {
     const overscan = Math.max(320, height / 2);
+    if (mounted) {
+      const [first, last] = mounted;
+      const reserve = overscan / 2;
+      if (
+        (first === 0 || this.offset(first) <= top - reserve)
+        && (last === length - 1 || this.offset(last + 1) > top + height + reserve)
+      ) {
+        return mounted;
+      }
+    }
     return [this.rowAt(Math.max(0, top - overscan), length), this.rowAt(top + height + overscan, length)] as const;
   }
 }

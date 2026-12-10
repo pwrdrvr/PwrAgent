@@ -992,6 +992,58 @@ test("bounds the mounted window across replay sizes and preserves selected text 
   }
 });
 
+test("keeps mounted rows while wheel scrolling inside the measured window", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 120 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: `Measured message ${i}`,
+  })), { height: 360 }));
+  const list = page.locator(".transcript-list__items");
+  const box = (await list.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  const scrollTop = () => list.evaluate(element => element.scrollTop);
+  const bottom = await scrollTop();
+  await page.mouse.wheel(0, -600);
+  await expect.poll(scrollTop).toBeLessThan(bottom - 300);
+  const measure = () => list.evaluate(async element => {
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    const { top } = element.getBoundingClientRect();
+    const mounted = Array.from(element.querySelectorAll<HTMLElement>("[data-entry-id]"));
+    const line = mounted.find(row => {
+      const bounds = row.getBoundingClientRect();
+      return bounds.top < top + element.clientHeight && bounds.bottom > top + 32;
+    });
+    return {
+      ids: mounted.map(row => row.dataset.entryId),
+      line: line?.dataset.entryId,
+      lineTop: line ? line.getBoundingClientRect().top - top : undefined,
+      scrollTop: element.scrollTop,
+    };
+  });
+  // Measure both sides of the gesture before counting churn, so late row
+  // estimates cannot shift the returning reading position.
+  const parked = await measure();
+  await page.mouse.wheel(0, -92);
+  await expect.poll(scrollTop).toBeLessThan(parked.scrollTop - 50);
+  const upper = await measure();
+  await page.mouse.wheel(0, 92);
+  await expect.poll(scrollTop).toBeGreaterThan(upper.scrollTop + 50);
+  const before = await measure();
+  expect(before.line).toBeDefined();
+  let changedWindows = 0;
+  let previous = before;
+  for (const delta of [-92, 92, -92, 92, -92, 92]) {
+    await page.mouse.wheel(0, delta);
+    await expect.poll(async () => Math.sign((await scrollTop()) - previous.scrollTop)).toBe(Math.sign(delta));
+    const after = await measure();
+    expect(after.line).toBeDefined();
+    if (after.ids.join() !== previous.ids.join()) changedWindows += 1;
+    previous = after;
+  }
+  expect(previous.line).toBe(before.line);
+  expect(previous.lineTop).toBeCloseTo(before.lineTop!, 0);
+  expect(changedWindows).toBeLessThanOrEqual(1);
+});
+
 test("keeps the middle of a native selection across virtual windows", async ({ page }) => {
   await open(page);
   await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 120 }, (_, i) => ({
