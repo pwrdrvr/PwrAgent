@@ -6090,6 +6090,13 @@ class DesktopAppServerService {
     }
   }
 
+  /** The local branch Local delivery lands into; undefined for a project with a GitHub origin. */
+  async resolveFactoryLocalBaseRef(projectKey: string): Promise<string | undefined> {
+    const project = await this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true }).catch(() => undefined);
+    if (!project?.path || project.origin || project.remoteOnly) return undefined;
+    return await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
+  }
+
   async resolveFactoryProjectOrigin(projectKey: string): Promise<string | undefined> {
     const project = await this.resolveFactoryProject(projectKey, undefined, {
       fallbackToCachedOriginOnThrottle: true,

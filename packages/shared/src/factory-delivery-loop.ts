@@ -265,6 +265,26 @@ export interface FactoryDeliveryLoopTrackerAvailability {
 }
 
 /**
+ * Which trackers are connected for a project, for every tracker kind. Surfaces
+ * show a tracker's card, scope controls and metadata reads only when this is
+ * true; an unconnected tracker gets at most a pointer to Settings.
+ */
+export function resolveFactoryTrackerAvailability(
+  snapshot: Pick<FactoryDeliveryLoopSnapshot, "availableTrackers" | "githubConnected" | "linearConnected" | "atlassianConnected">,
+): Record<FactoryTrackerKind, boolean> {
+  const reported: Partial<Record<FactoryTrackerKind, boolean>> = snapshot.availableTrackers ?? {};
+  const legacy: Partial<Record<FactoryTrackerKind, boolean>> = {
+    local: true,
+    github: snapshot.githubConnected ?? false,
+    linear: snapshot.linearConnected,
+    atlassian: snapshot.atlassianConnected ?? false,
+  };
+  return Object.fromEntries(
+    FACTORY_TRACKER_KINDS.map((kind) => [kind, reported[kind] ?? legacy[kind] ?? false]),
+  ) as Record<FactoryTrackerKind, boolean>;
+}
+
+/**
  * Where an effective intake setting came from: this profile (Delivery loop
  * state or `config.toml`), the repository's `.pwragent/FACTORY.md`, or the
  * built-in default.

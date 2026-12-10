@@ -418,6 +418,8 @@ export interface FactoryAutopilotRuntimeOptions {
   leaseHeld(): boolean;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
   resolveProjectRepository?: (projectKey: string) => Promise<string | undefined>;
+  /** The local branch Local delivery lands into, for a project without a GitHub origin. */
+  resolveLocalBaseRef?: (projectKey: string) => Promise<string | undefined>;
   policyReader?: DefaultBranchPolicyReader;
   requireExactHeadReview?: () => boolean;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
@@ -1275,7 +1277,12 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     if (!projectDir) {
       throw new Error("Select a registered first-party Factory project.");
     }
-    const parsed = await policyReader.readDefaultBranchPolicy(projectDir);
+    // Local delivery reads FACTORY.md from the branch it lands into, as the
+    // effective project policies do, not from a non-GitHub remote's branch.
+    const localBaseRef = await options.resolveLocalBaseRef?.(projectKey).catch(() => undefined);
+    const parsed = localBaseRef
+      ? await policyReader.readDefaultBranchPolicy(projectDir, localBaseRef)
+      : await policyReader.readDefaultBranchPolicy(projectDir);
     const result = effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
     if (!options.requireExactHeadReview?.()) return result;
     return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };

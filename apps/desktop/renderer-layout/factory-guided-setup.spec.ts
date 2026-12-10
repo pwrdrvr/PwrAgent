@@ -31,6 +31,7 @@ const A11Y_EXTRA_RULES = [
 const PR_SHOT_DIR = resolve(import.meta.dirname, "../../../.local/pr-screenshots");
 const CAPTURE_SHOTS = process.env.CAPTURE_GUIDED_SETUP_SHOTS === "1";
 const CAPTURE_PW377 = process.env.CAPTURE_PW377;
+const CAPTURE_STEP2 = process.env.CAPTURE_FACTORY_STEP2;
 
 test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layout", () => {
   test("PWR-377 authority and local delivery fit and remain keyboard accessible", async ({ page }) => {
@@ -54,10 +55,57 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
           await expect(group.getByRole("radio", { name: "Auto (Draft PR)" })).toBeFocused();
           await expect(group.getByRole("radio", { name: "Auto (Draft PR)" })).toHaveAttribute("aria-checked", "true");
         } else {
-          await expect(panel.getByText("Independent local review")).toBeVisible();
+          await expect(panel.getByRole("list", { name: "Local delivery steps" }).getByText("/review")).toBeVisible();
           await expect(panel.getByText("pnpm test")).toBeVisible();
         }
         expect(await page.evaluate(() => window.guidedSetupInvariants!.checkGeometry("pwr377"))).toEqual([]);
+      }
+    }
+  });
+
+  test("local delivery Step 2 keeps Intake on screen with a one-row pipeline and no raw Git refs", async ({ page }) => {
+    for (const theme of ["light", "dark"]) {
+      for (const vp of [{ width: 1440, height: 900 }, { width: 1000, height: 700 }]) {
+        await page.setViewportSize(vp);
+        await page.goto(`/factory-guided-setup.html?scene=setup-local-delivery&theme=${theme}`);
+        const panel = page.getByTestId("factory-setup-step-workflow");
+        await expect(panel).toBeVisible();
+        if (CAPTURE_STEP2 && vp.width === 1440) {
+          await mkdir(PR_SHOT_DIR, { recursive: true });
+          await page.getByTestId("factory-window").screenshot({
+            path: resolve(PR_SHOT_DIR, `factory-step2-${CAPTURE_STEP2}-${theme}.png`),
+          });
+        }
+        if (CAPTURE_STEP2 === "before") continue;
+        const factoryWindow = page.getByTestId("factory-window");
+        await expect(factoryWindow).not.toContainText(/refs\/(?:heads|remotes)\//);
+        await expect(panel).toContainText("Rebase onto main");
+        await expect(page.getByRole("button", { name: /Choose workflow and intake/ })).toContainText("Workflow and sources");
+        await expect(panel).not.toContainText("Linear lists unavailable");
+        await expect(panel.getByRole("group", { name: "Linear intake scope" })).toHaveCount(0);
+        await expect(panel.getByTestId("factory-intake-unconnected")).toContainText("Linear isn't connected.");
+        const geometry = await panel.evaluate((root) => {
+          const rect = (el: Element | null) => el?.getBoundingClientRect();
+          const steps = [...root.querySelectorAll(".factory-local-chain > li")].map((li) => li.getBoundingClientRect());
+          const footer = rect(root.querySelector('[data-testid="factory-intake-unconnected"]'));
+          return {
+            rowTops: [...new Set(steps.map((step) => Math.round(step.top)))],
+            intakeRowBottom: rect(root.querySelector(".factory-intake-source"))?.bottom ?? Infinity,
+            footerBottom: footer?.bottom ?? Infinity,
+            viewportHeight: window.innerHeight,
+            pool: rect(root.querySelector(".factory-setup-pool")),
+            intake: rect(root.querySelector(".factory-intake-sources")),
+            chain: rect(root.querySelector(".factory-local-chain")),
+          };
+        });
+        expect(geometry.rowTops, "the delivery pipeline wraps").toHaveLength(1);
+        expect(geometry.intakeRowBottom, "the first intake source is below the fold").toBeLessThanOrEqual(geometry.viewportHeight);
+        if (vp.width === 1440) expect(geometry.footerBottom).toBeLessThanOrEqual(geometry.viewportHeight);
+        for (const box of [geometry.pool, geometry.chain]) {
+          expect(Math.abs(box!.left - geometry.intake!.left)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(box!.right - geometry.intake!.right)).toBeLessThanOrEqual(0.5);
+        }
+        expect(await page.evaluate(() => window.guidedSetupInvariants!.checkGeometry("local-delivery"))).toEqual([]);
       }
     }
   });

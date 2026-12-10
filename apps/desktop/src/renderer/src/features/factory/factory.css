@@ -8495,27 +8495,33 @@
   box-shadow: 0 0 0 1px var(--border-strong);
 }
 
+/* A read-only strip: plain text on a flat band, so no step reads as a button. */
 .factory-local-chain {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(112px, 100%), 1fr));
-  gap: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 0;
   margin: 0;
-  padding: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
   list-style: none;
 }
 
 .factory-local-chain li {
-  display: grid;
-  align-content: start;
-  gap: 4px;
-  padding: 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
 }
 
-.factory-local-chain b {
-  color: var(--text-primary);
+.factory-local-chain__sep {
+  flex: none;
+  margin: 0 6px;
+  color: var(--text-muted);
 }
 
 .factory-ap-toggle {

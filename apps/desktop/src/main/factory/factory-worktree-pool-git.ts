@@ -94,10 +94,15 @@ export async function factoryPoolBranchExists(repository: string, branch: string
 
 export async function resolveFactoryPoolBase(repository: string, policyRef?: string): Promise<string> {
   const origin = await gitOptional(repository, ["config", "--get", "remote.origin.url"]);
-  if (!origin && (await git(repository, ["remote"])).trim()) {
-    throw new Error("Factory pool requires an origin remote when the repository has remotes.");
-  }
   let branch = policyRef?.replace(/^refs\/remotes\/origin\/|^refs\/heads\/|^origin\//, "");
+  if (!origin && branch?.startsWith("refs/remotes/")) {
+    // Without origin, Factory delivers locally: a ref under another remote
+    // names the local branch of the same name.
+    const remotes = (await git(repository, ["remote"])).split(/\r?\n/).filter(Boolean)
+      .sort((left, right) => right.length - left.length);
+    const remote = remotes.find((name) => branch?.startsWith(`refs/remotes/${name}/`));
+    branch = remote ? branch.slice(`refs/remotes/${remote}/`.length) : undefined;
+  }
   if (!branch || branch === "HEAD") {
     branch = origin
       ? (await gitOptional(repository, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]))?.replace(/^refs\/remotes\/origin\//, "")

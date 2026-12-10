@@ -324,3 +324,35 @@ it("persists placement policy and per-stage WIP caps cleanly in profile config.t
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it("reads a local-delivery project's policy from the same local base branch that Local delivery lands into", async () => {
+  // Without a selection, the default-branch reader prefers remote-tracking refs,
+  // so a repository whose origin is not on GitHub reads refs/remotes/origin/main.
+  const readDefaultBranchPolicy = vi.fn(async (_projectDir: string, selection?: string | { remote: string }) => ({
+    policy: defaultFactoryPolicy({
+      ref: typeof selection === "string" ? selection : "refs/remotes/origin/main",
+      commitOid: "a".repeat(40),
+      found: false,
+    }),
+    warnings: [],
+  }));
+  const localBaseRefs: Record<string, string | undefined> = {
+    "directory:/local-only": "refs/heads/main",
+    "directory:/github": undefined,
+  };
+  const runtime = createOwnerFactoryAutopilot({
+    leaseHeld: () => true,
+    resolveProjectDir: async (projectKey) => projectKey.slice("directory:".length),
+    resolveLocalBaseRef: async (projectKey) => localBaseRefs[projectKey],
+    store: {
+      listRuns: () => [], listObserveEntries: () => [], readRun: () => undefined, readRunBySource: () => undefined,
+      saveRunAndObserveEntries: () => {}, resolveObserveEntry: () => undefined,
+    },
+    policyReader: { readDefaultBranchPolicy },
+  });
+
+  expect((await runtime.readPolicy("directory:/local-only")).policy.source.ref).toBe("refs/heads/main");
+  expect(readDefaultBranchPolicy).toHaveBeenLastCalledWith("/local-only", "refs/heads/main");
+  expect((await runtime.readPolicy("directory:/github")).policy.source.ref).toBe("refs/remotes/origin/main");
+  expect(readDefaultBranchPolicy).toHaveBeenLastCalledWith("/github");
+});

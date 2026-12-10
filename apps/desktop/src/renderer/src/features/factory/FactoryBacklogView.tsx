@@ -10,6 +10,7 @@ import {
 import {
   FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   FACTORY_TRACKER_KINDS,
+  resolveFactoryTrackerAvailability,
   type FactoryDeliveryLoopCommand,
   type FactoryDeliveryLoopConfigSource,
   type FactoryDeliveryLoopIssueInput,
@@ -308,18 +309,6 @@ function formatPipelineStage(issue: FactoryDeliveryLoopIssueInput): string {
     case "requires_human": return "Needs you";
     default: return "Active";
   }
-}
-
-function resolveTrackerAvailability(
-  snapshot: FactoryDeliveryLoopSnapshot,
-): Record<FactoryTrackerKind, boolean> {
-  const available = snapshot.availableTrackers;
-  return {
-    local: available?.local ?? true,
-    github: available?.github ?? snapshot.githubConnected ?? false,
-    linear: available?.linear ?? snapshot.linearConnected,
-    atlassian: available?.atlassian ?? snapshot.atlassianConnected ?? false,
-  };
 }
 
 function describeConfigSource(source: FactoryDeliveryLoopConfigSource): string {
@@ -813,7 +802,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     ).trim();
   }, [deliveryLoopProject?.key, goLiveTargetProjectKey, goLiveTargetSnapshot, linearTeamByProject, linearTeamKey]);
   const trackerAvailability = useMemo(
-    () => (activeLoopSnapshot ? resolveTrackerAvailability(activeLoopSnapshot) : undefined),
+    () => (activeLoopSnapshot ? resolveFactoryTrackerAvailability(activeLoopSnapshot) : undefined),
     [activeLoopSnapshot],
   );
   const selectedTrackers = useMemo<readonly FactoryTrackerKind[]>(
@@ -828,9 +817,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     linearTeamKey: activeLoopSnapshot?.config.linearTeamKey ?? null,
     linearProjectId: activeLoopSnapshot?.config.linearProjectId ?? null,
   };
-  const showLinearScope = selectedTrackers.includes("linear") && Boolean(
-    trackerAvailability?.linear || activeLoopSnapshot?.config.enabledTrackers || linearScope.linearTeamKey
-  );
+  // Scope controls, and the Linear reads behind them, exist only for a connected Linear.
+  const showLinearScope = selectedTrackers.includes("linear") && Boolean(trackerAvailability?.linear);
   const saveLinearScope = (next: LinearScopeSelection) => {
     if (!activeLoopSnapshot || !onDeliveryLoopCommand) return;
     const changedTeam = next.linearTeamKey !== linearScope.linearTeamKey;
@@ -1495,7 +1483,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           <div className="factory-loop-card__sources">
             <span className="factory-loop-card__sources-lbl" id="factory-loop-sources-label">Watching</span>
             <div className="factory-loop-card__source-list" role="group" aria-labelledby="factory-loop-sources-label">
-              {FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind] || (kind === "linear" && showLinearScope)).map((kind) => {
+              {/* A disconnected tracker keeps a chip only while its config explicitly selects it, so it can be turned off. */}
+              {FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind]
+                || activeLoopSnapshot.config.enabledTrackers?.includes(kind)).map((kind) => {
                 const on = kind === "linear" ? selectedTrackers.includes(kind) : watchedTrackers.includes(kind);
                 const lastWatched = watchedTrackers.length === 1 && watchedTrackers.includes(kind);
                 return (
@@ -1531,7 +1521,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                         Red main CI
                       </button>
                     ) : null}
-                    {kind === "linear" && on ? (
+                    {kind === "linear" && on && showLinearScope ? (
                       <FactoryLinearScopeFields
                         key={activeLoopSnapshot.projectKey}
                         selection={scopeDraft.selection}
@@ -1830,6 +1820,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 const summary = (snapshot: FactoryDeliveryLoopSnapshot) => {
                   const { linearTeamKey: teamKey, linearProjectId: projectId, enabledTrackers } = snapshot.config;
                   if (enabledTrackers && !enabledTrackers.includes("linear")) return <h3>Linear intake is disabled</h3>;
+                  if (!resolveFactoryTrackerAvailability(snapshot).linear) return <h3>Linear isn’t connected</h3>;
                   if (!teamKey) return (
                     <>
                       <h3>Linear enabled, but no Team/Project configured</h3>
@@ -1841,7 +1832,6 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       ) : null}
                     </>
                   );
-                  if (!snapshot.linearConnected) return <h3>Linear isn’t connected</h3>;
                   const options = snapshot === activeLoopSnapshot && !scopeDraft.awaitingProject ? linearOptions : {};
                   const matchedProject = resolveLinearProjectOption(projectId, options);
                   const project = matchedProject?.name ?? projectId;
@@ -1926,11 +1916,11 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   ? "your tracked projects"
                   : (activeLoopProject?.label ?? "this project");
                 const anyAvailable = scopedLoopSnapshots.length > 0
-                  ? scopedLoopSnapshots.some((snap) => resolveTrackerAvailability(snap)[filter])
+                  ? scopedLoopSnapshots.some((snap) => resolveFactoryTrackerAvailability(snap)[filter])
                   : undefined;
                 const anyWatched = scopedLoopSnapshots.length > 0
                   ? scopedLoopSnapshots.some((snap) => {
-                    const avail = resolveTrackerAvailability(snap);
+                    const avail = resolveFactoryTrackerAvailability(snap);
                     const enabled = snap.config.enabledTrackers ?? FACTORY_TRACKER_KINDS;
                     return avail[filter] && enabled.includes(filter);
                   })

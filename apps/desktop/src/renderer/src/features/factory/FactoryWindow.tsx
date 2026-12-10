@@ -4063,6 +4063,7 @@ function FactoryWorkspace(props: {
                 setupProjectName={primaryProject?.label}
                 setupSelectedStep={activeSetupStepPane}
                 setupRemoteOwnerLabel={primaryProject?.remoteOnly ? guided.setupReceipt?.owner.label : undefined}
+                setupLocalOnly={primaryLocalOnly}
                 onSelectSetupStep={(stepId) => {
                   setSelectedReceiptId(undefined);
                   setSelectedProblemKey(undefined);
@@ -4256,7 +4257,7 @@ function FactoryWorkspace(props: {
                       localOnly={primaryLocalOnly}
                       openPrAuthority={primaryOpenPr}
                       openPrRequest={primaryRepoWorkflow ? factoryOpenPrAuthority(primaryRepoWorkflow.steps.find((step) => step.kind === "open_pr")) : undefined}
-                      localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref.replace(/^refs\/heads\//, "")}
+                      localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref}
                       verifyCommands={autopilotSnapshots[primaryProject.key]?.policy.verify.commands}
                       openPrCeiling={projectWorkflowLibrary.assignments[primaryProject.key]?.openPrAuthority ?? primaryOpenPr}
                       resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
@@ -4381,7 +4382,7 @@ function FactoryWorkspace(props: {
                           }
                         })();
                       }}
-                      onConnectIntake={() => props.openPolicyOverlay(primaryProject.key)}
+                      onEditWorkflow={() => props.openPolicyOverlay(primaryProject.key)}
                       onRerunPlan={props.deliveryLoop
                         ? () => {
                           void deliveryLoopState.runCommand({
