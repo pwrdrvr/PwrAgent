@@ -6090,10 +6090,15 @@ class DesktopAppServerService {
     }
   }
 
-  /** The local branch Local delivery lands into; undefined for a project with a GitHub origin. */
-  async resolveFactoryLocalBaseRef(projectKey: string): Promise<string | undefined> {
+  /**
+   * The branch Autopilot reads a project's policy from: Local delivery's local
+   * base branch, the GitHub remote Factory delivers through when it is not
+   * origin, or undefined for origin's default branch.
+   */
+  async resolveFactoryPolicySelection(projectKey: string): Promise<string | { remote: string } | undefined> {
     const project = await this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true }).catch(() => undefined);
-    if (!project?.path || project.origin || project.remoteOnly) return undefined;
+    if (!project?.path || project.remoteOnly) return undefined;
+    if (project.origin) return project.origin.remoteName ? { remote: project.origin.remoteName } : undefined;
     return await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
   }
 

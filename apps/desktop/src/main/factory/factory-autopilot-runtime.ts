@@ -418,8 +418,11 @@ export interface FactoryAutopilotRuntimeOptions {
   leaseHeld(): boolean;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
   resolveProjectRepository?: (projectKey: string) => Promise<string | undefined>;
-  /** The local branch Local delivery lands into, for a project without a GitHub origin. */
-  resolveLocalBaseRef?: (projectKey: string) => Promise<string | undefined>;
+  /**
+   * Where the project delivers: the local branch Local delivery lands into, a
+   * GitHub remote other than origin, or undefined for origin's default branch.
+   */
+  resolvePolicySelection?: (projectKey: string) => Promise<string | { remote: string } | undefined>;
   policyReader?: DefaultBranchPolicyReader;
   requireExactHeadReview?: () => boolean;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
@@ -1277,11 +1280,12 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     if (!projectDir) {
       throw new Error("Select a registered first-party Factory project.");
     }
-    // Local delivery reads FACTORY.md from the branch it lands into, as the
-    // effective project policies do, not from a non-GitHub remote's branch.
-    const localBaseRef = await options.resolveLocalBaseRef?.(projectKey).catch(() => undefined);
-    const parsed = localBaseRef
-      ? await policyReader.readDefaultBranchPolicy(projectDir, localBaseRef)
+    // Read FACTORY.md from the branch the project delivers into, as the
+    // effective project policies do: Local delivery's local base branch, or
+    // the default branch of the GitHub remote Factory delivers through.
+    const selection = await options.resolvePolicySelection?.(projectKey).catch(() => undefined);
+    const parsed = selection
+      ? await policyReader.readDefaultBranchPolicy(projectDir, selection)
       : await policyReader.readDefaultBranchPolicy(projectDir);
     const result = effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
     if (!options.requireExactHeadReview?.()) return result;

@@ -647,6 +647,30 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(readHook.result.current.health.sources[0]!.ok).toBe(true);
   });
 
+  it("names a local-only receipt's branch as the local branch Local delivery lands into", () => {
+    const localOnlyProject: FactoryProjectOption = {
+      key: "directory:/Users/dev/scratch",
+      label: "scratch",
+      path: "/Users/dev/scratch",
+      isGitRepository: true,
+      tracked: true,
+    };
+    const { result } = renderHook(() => useFactoryGuidedWorkspace({
+      primaryProject: localOnlyProject,
+      localMachineLabel: "This Mac",
+      // A policy that fell back to the remote default ref still lands into local main.
+      autopilotSnapshot: makeAutopilotSnapshot(localOnlyProject.key),
+      localItems: [],
+      queueItems: [],
+      readHealth: { sources: [] },
+      readHealthBySource: {},
+      attemptsByItem: {},
+    }));
+
+    expect(result.current.setupReceipt?.localOnly).toBe(true);
+    expect(result.current.setupReceipt?.checkout.branch).toBe("main");
+  });
+
   it("handles Stuck problem recovery actions on background PRs via itemById and opens pre-filled fix Brief", async () => {
     const failedPrProjection: FactoryProjectProjection = {
       ...makeEmptyProjection(LOCAL_PROJECT.key),
