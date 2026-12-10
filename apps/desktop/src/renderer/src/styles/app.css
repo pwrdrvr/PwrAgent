@@ -24019,6 +24019,41 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
+/* An Atlassian connection still on the retiring v1 endpoint. A line in the
+   row's detail, not a panel: the warning tone rides on the label alone, and
+   the label states the date, so the notice never rests on color. */
+.settings-mcp-row__notice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.settings-mcp-row__notice-label {
+  color: var(--status-warning-text);
+  font-weight: 600;
+}
+
+.settings-mcp-row__notice-url {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.settings-mcp-row__notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.settings-mcp-row__notice-actions .button {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
 .settings-mcp-create__constraint {
   max-width: 72ch;
   margin: -4px 0 0;

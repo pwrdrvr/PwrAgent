@@ -40,6 +40,7 @@ import {
   resolveMcpConnectionSetup,
   summarizeMcpConnectionReadiness,
 } from "@pwragent/shared/contracts/mcp-connections";
+import { atlassianMcpConnectionUsesV1Endpoint } from "@pwragent/shared/atlassian-mcp";
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { isSuggestedMcpConnection, orderManagedMcpConnections } from "@pwragent/shared/mcp-connection-order";
 import { McpInventoryLine } from "../../components/McpInventoryLine";
@@ -67,6 +68,7 @@ import {
   type LocalCommandDraft,
 } from "./LocalCommandConnectionForm";
 import { AgentMcpImportView } from "./AgentMcpImportView";
+import { AtlassianEndpointNotice } from "./AtlassianEndpointNotice";
 import {
   McpAddServerCard,
   connectionsAtAddress,
@@ -4233,6 +4235,13 @@ function ManagedMcpConnectionRow(props: {
             )}
           </>
         )}
+        {atlassianMcpConnectionUsesV1Endpoint(connection) ? (
+          <AtlassianEndpointNotice
+            desktopApi={props.desktopApi}
+            disabled={props.disabled}
+            {...(editAndRemoveButtons ? { onEdit: props.onEdit } : {})}
+          />
+        ) : null}
         {props.authorizationError ? (
           <p
             className="settings-mcp-row__error settings-mcp-row__error--sign-in"

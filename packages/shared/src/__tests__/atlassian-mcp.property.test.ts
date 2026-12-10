@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   ATLASSIAN_ROVO_MCP_V2_URL,
   atlassianMcpConnectionUrl,
+  atlassianMcpConnectionUsesV1Endpoint,
   atlassianMcpEndpointVersion,
   isAtlassianMcpConnection,
   isAtlassianMcpServerUrl,
@@ -15,6 +16,7 @@ declare const URL: new (value: string) => {
   username: string;
   password: string;
   port: string;
+  pathname: string;
 };
 
 /**
@@ -122,5 +124,51 @@ describe("Atlassian connection recognition", () => {
       displayName: "Atlassian",
       serverUrl: ATLASSIAN_ROVO_MCP_V2_URL,
     })).toBe(false);
+  });
+});
+
+/**
+ * Oracle for the Settings notice: Atlassian's server, reached at a path whose
+ * first segment names a v1 endpoint (`/v1/...`, or the unversioned `/sse` and
+ * `/mcp` that Atlassian serves as v1).
+ */
+function oracleIsV1(value: string): boolean {
+  if (!oracleIsAtlassian(value)) return false;
+  const first = new URL(value.trim()).pathname.split("/").filter(Boolean)[0]?.toLowerCase();
+  return first === "v1" || first === "sse" || first === "mcp";
+}
+
+describe("Atlassian v1 endpoint notice", () => {
+  it("asks to move exactly the configured, enabled Atlassian connections on a v1 endpoint", () => {
+    fc.assert(
+      fc.property(
+        urls,
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        (url, enabled, configured, viaProxy) => {
+          const connection = viaProxy
+            ? { enabled, configured, displayName: "Atlassian", serverUrl: "", stdio: { args: ["-y", "mcp-remote", url] } }
+            : { enabled, configured, displayName: "Atlassian", serverUrl: url };
+          // A proxy only names a URL inside its arguments when it is an https
+          // URL the embedded-URL scan can find, so the oracle reads the same
+          // https-only address.
+          const reachable = viaProxy ? url.startsWith("https://") && !/\s/.test(url) : true;
+          const expected = enabled && configured && reachable && oracleIsV1(url);
+          expect(atlassianMcpConnectionUsesV1Endpoint(connection)).toBe(expected);
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("stays silent for v2, unknown paths, and connections that only carry an Atlassian name", () => {
+    const base = { enabled: true, configured: true, displayName: "Atlassian" };
+    expect(atlassianMcpConnectionUsesV1Endpoint({ ...base, serverUrl: "https://mcp.atlassian.com/v1/sse" })).toBe(true);
+    expect(atlassianMcpConnectionUsesV1Endpoint({ ...base, serverUrl: "https://mcp.atlassian.com/sse" })).toBe(true);
+    expect(atlassianMcpConnectionUsesV1Endpoint({ ...base, serverUrl: ATLASSIAN_ROVO_MCP_V2_URL })).toBe(false);
+    expect(atlassianMcpConnectionUsesV1Endpoint({ ...base, serverUrl: "https://mcp.atlassian.com/v3/mcp" })).toBe(false);
+    expect(atlassianMcpConnectionUsesV1Endpoint({ ...base, serverUrl: "https://jira.example/v1/sse" })).toBe(false);
+    expect(atlassianMcpConnectionUsesV1Endpoint({ ...base, serverUrl: "", stdio: { args: ["serve"] } })).toBe(false);
   });
 });
