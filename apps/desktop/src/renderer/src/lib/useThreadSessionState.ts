@@ -8628,16 +8628,21 @@ export function useThreadSessionState(params: {
             && (skipsProviderTurns || (!pageSharesPreviousTurn && pageTurnIds.size > 0));
           // The viewer can miss a turn/completed and the next turn/started
           // (a dropped stream). When this page restarted history behind its
-          // cursor, holds none of the viewer's active turn, and the owner
+          // cursor, shows none of the viewer's active turn, and the owner
           // reports a different turn in progress, that active turn ended
           // behind the cursor. Keeping it would exempt its rows from pruning
-          // and render them below the page's newer turn.
+          // and render them below the page's newer turn. A child turn whose
+          // root is the active turn (a split review or a steer) continues
+          // that turn, and the live turn/started path keeps the root active.
+          const activeTurnId = current.activeTurnId;
           const supersedesSkippedActiveTurn =
             droppedSkippedTurns
             && trailingInProgressTurn !== undefined
-            && current.activeTurnId !== undefined
-            && current.activeTurnId !== trailingInProgressTurn.id
-            && !pageTurnIds.has(current.activeTurnId);
+            && activeTurnId !== undefined
+            && activeTurnId !== trailingInProgressTurn.id
+            && current.turnRootIds?.get(trailingInProgressTurn.id) !== activeTurnId
+            && !responseWithRetainedTail.replay.entries.some((entry) =>
+              entry.turn?.id === activeTurnId || entry.turn?.rootTurnId === activeTurnId);
           const shouldAdoptHydratedTurn =
             trailingInProgressTurn !== undefined
             && (supersedesSkippedActiveTurn

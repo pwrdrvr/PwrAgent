@@ -496,7 +496,11 @@ function assertTranscriptInvariants(
 
 async function replayScenario(
   scenario: Scenario,
-  onFinal?: (entries: AppServerThreadEntry[], owner: PaginatedOwnerModel) => void,
+  onFinal?: (
+    entries: AppServerThreadEntry[],
+    owner: PaginatedOwnerModel,
+    session: ReturnType<typeof useThreadSessionState>,
+  ) => void,
 ): Promise<void> {
   const owner = new PaginatedOwnerModel(
     scenario.remote,
@@ -697,7 +701,7 @@ async function replayScenario(
     }
     await settle();
     assertTranscriptInvariants("final", result.current.entries, owner);
-    onFinal?.(result.current.entries, owner);
+    onFinal?.(result.current.entries, owner, result.current);
   } finally {
     unmount();
     vi.restoreAllMocks();
@@ -931,6 +935,132 @@ describe("paginated multi-turn transcript order", () => {
         expect(entries.map((entry) => entry.id)).toContain("user:turn-1");
       },
     );
+  });
+
+  // The same reload must hand the active turn to turn 1, so turn 1's
+  // completion settles the thread instead of leaving the stale turn 0 active.
+  it("settles the adopted turn when it completes after a reload skipped the stale active turn", async () => {
+    await replayScenario(
+      {
+        remote: false,
+        pageSizeTurns: 1,
+        viewerClockSkewMs: -5_000,
+        commands: [
+          { kind: "startTurn" },
+          { kind: "item", itemKind: "reasoning" },
+          { kind: "disconnect" },
+          { kind: "completeTurn", withOutput: false },
+          { kind: "startTurn" },
+          { kind: "reconnect" },
+          { kind: "completeTurn", withOutput: false },
+        ],
+      },
+      (entries, _owner, session) => {
+        expect(entries.map((entry) => entry.turn?.id)).not.toContain("turn-0");
+        expect(session.activeTurnId).toBeUndefined();
+      },
+    );
+  });
+
+  // A split review (or a steer) runs a child turn whose rootTurnId is the
+  // active turn, and the live turn/started path keeps the root active. A
+  // paginated reload that shows only the child turn, with the root behind the
+  // cursor, must not hand the active turn to the child.
+  it.each([
+    { label: "page rows carry the root", entryRoot: true },
+    { label: "only the live turn/started carried the root", entryRoot: false },
+  ])("keeps the root turn active when a paginated reload shows only its child turn ($label)", async ({ entryRoot }) => {
+    vi.useFakeTimers();
+    let ownerNow = 1_796_400_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => ownerNow);
+    let serveChildPage = false;
+    const childTurn = {
+      id: "turn-inner",
+      status: "in_progress" as const,
+      startedAt: ownerNow + 2_000,
+      ...(entryRoot ? { rootTurnId: "turn-outer" } : {}),
+    };
+    const readThread = vi.fn<NonNullable<DesktopApi["readThread"]>>(async () => {
+      const entries: AppServerThreadEntry[] = serveChildPage
+        ? [{
+            type: "message",
+            id: "user:turn-inner",
+            role: "user",
+            text: "Review the branch",
+            createdAt: childTurn.startedAt,
+            turn: childTurn,
+          }]
+        : [];
+      return {
+        backend: "claude",
+        fetchedAt: ownerNow,
+        threadId: "thread-1",
+        threadStatus: serveChildPage ? "active" : "idle",
+        display: { revision: `rev-${serveChildPage ? 1 : 0}`, pricing: buildThreadPricingDisplay({}) },
+        replay: {
+          entries,
+          messages: entries
+            .filter((entry): entry is AppServerThreadMessageEntry => entry.type === "message")
+            .map(({ type: _type, ...message }) => message),
+          pagination: serveChildPage
+            ? { supportsPagination: true, hasPreviousPage: true, previousCursor: "user:turn-inner" }
+            : { supportsPagination: true, hasPreviousPage: false },
+        },
+      };
+    });
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const emit = (method: string, params: Record<string, unknown>) => {
+      for (const listener of listeners) {
+        listener({ backend: "claude", notification: { method, params } } as AgentEvent);
+      }
+    };
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      readThread,
+    };
+
+    const { result, unmount } = renderHook(
+      () => useThreadSessionState({ desktopApi, thread: buildThread(1_000, false) }),
+    );
+    const settle = async () => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    };
+    try {
+      await settle();
+      act(() => {
+        emit("turn/started", {
+          threadId: "thread-1",
+          turn: { id: "turn-outer", status: "in_progress", startedAt: ownerNow },
+        });
+        emit("item/completed", {
+          threadId: "thread-1",
+          turnId: "turn-outer",
+          item: { id: "user:turn-outer", type: "userMessage", text: "Start the review" },
+        });
+        ownerNow += 2_000;
+        emit("turn/started", {
+          threadId: "thread-1",
+          turn: { id: "turn-inner", rootTurnId: "turn-outer", status: "in_progress", startedAt: ownerNow },
+        });
+      });
+      await settle();
+      expect(result.current.activeTurnId).toBe("turn-outer");
+
+      serveChildPage = true;
+      await act(async () => {
+        await result.current.reload();
+      });
+      await settle();
+
+      expect(result.current.activeTurnId).toBe("turn-outer");
+    } finally {
+      unmount();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 
   // Review finding 4 (in-flight read race): live reasoning and tool rows
