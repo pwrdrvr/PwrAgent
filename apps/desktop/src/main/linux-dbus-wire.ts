@@ -448,14 +448,17 @@ export function encodeMessage(message: DBusMessage): Buffer {
  * The byte length of the first message in `buffer`, or `undefined` while
  * its fixed header has not fully arrived.
  */
-export function messageByteLength(buffer: Uint8Array): number | undefined {
+export function messageByteLength(
+  buffer: Uint8Array,
+  maxMessageBytes = MAX_MESSAGE_BYTES,
+): number | undefined {
   if (buffer.length < 16) return undefined;
   const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
   const littleEndian = endianness(view);
   const bodyLength = view.getUint32(4, littleEndian);
   const fieldsLength = view.getUint32(12, littleEndian);
   const total = 16 + fieldsLength + ((8 - (fieldsLength % 8)) % 8) + bodyLength;
-  if (total > MAX_MESSAGE_BYTES) throw new DBusWireError("message is larger than D-Bus allows");
+  if (total > maxMessageBytes) throw new DBusWireError(`message of ${total} bytes is over the ${maxMessageBytes}-byte limit`);
   return total;
 }
 
@@ -507,15 +510,22 @@ export function decodeMessage(bytes: Uint8Array): DBusMessage {
 /**
  * Collects stream chunks into whole messages; a message may arrive split
  * across chunks, or several in one.
+ *
+ * Each chunk is appended to everything still pending, so a message split
+ * into k chunks costs O(k * size) in copying. `maxMessageBytes` bounds that:
+ * a message announcing a larger size is refused from its 16-byte fixed
+ * header, before any of its body is buffered.
  */
 export class DBusMessageFramer {
   private pending = Buffer.alloc(0);
+
+  constructor(private readonly maxMessageBytes = MAX_MESSAGE_BYTES) {}
 
   push(chunk: Uint8Array): DBusMessage[] {
     this.pending = this.pending.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.pending, chunk]);
     const messages: DBusMessage[] = [];
     for (;;) {
-      const length = messageByteLength(this.pending);
+      const length = messageByteLength(this.pending, this.maxMessageBytes);
       if (length === undefined || this.pending.length < length) return messages;
       messages.push(decodeMessage(this.pending.subarray(0, length)));
       this.pending = this.pending.subarray(length);

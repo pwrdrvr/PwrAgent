@@ -48,6 +48,12 @@ interface Scenario {
   portal: PortalBehavior;
   /** Where the bus splits its output into chunks. */
   chunkSizes: number[];
+  /**
+   * Traffic a real bus also sends this connection, before each reply:
+   * NameAcquired after Hello, a peer's method call, and replies to serials
+   * the client never used. None of it may change the outcome.
+   */
+  noise: boolean;
 }
 
 /** What the client must report for a scenario. */
@@ -104,8 +110,21 @@ class FakeSessionBus {
       signature,
       body,
     });
+    if (this.scenario.noise) this.sendNoise();
     if (call.member === "Hello") {
       reply("s", [UNIQUE_NAME]);
+      if (this.scenario.noise) {
+        this.message({
+          type: DBUS_MESSAGE_TYPE.signal,
+          flags: 1,
+          path: "/org/freedesktop/DBus",
+          interface: "org.freedesktop.DBus",
+          member: "NameAcquired",
+          destination: UNIQUE_NAME,
+          signature: "s",
+          body: [UNIQUE_NAME],
+        }, "org.freedesktop.DBus");
+      }
       return;
     }
     if (call.member === "AddMatch") {
@@ -141,6 +160,30 @@ class FakeSessionBus {
       }, signal.from === "portal" ? PORTAL_UNIQUE_NAME : ":1.99");
     }
     if (portal.then === "hang-up") this.flush(() => this.stream.push(null));
+  }
+
+  private sendNoise(): void {
+    this.message({
+      type: DBUS_MESSAGE_TYPE.methodCall,
+      flags: 0,
+      path: "/",
+      interface: "org.freedesktop.DBus.Peer",
+      member: "Ping",
+      destination: UNIQUE_NAME,
+      signature: "",
+      body: [],
+    }, ":1.99");
+    for (const replySerial of [998, 999]) {
+      this.message({
+        type: replySerial === 998 ? DBUS_MESSAGE_TYPE.error : DBUS_MESSAGE_TYPE.methodReturn,
+        flags: 1,
+        errorName: replySerial === 998 ? "org.freedesktop.DBus.Error.Failed" : undefined,
+        replySerial,
+        destination: UNIQUE_NAME,
+        signature: "o",
+        body: [RENAMED],
+      }, ":1.99");
+    }
   }
 
   private message(message: Omit<DBusMessage, "serial">, sender = PORTAL_UNIQUE_NAME): void {
@@ -192,6 +235,7 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
     }),
   ),
   chunkSizes: fc.array(fc.integer({ min: 1, max: 64 }), { maxLength: 12 }),
+  noise: fc.boolean(),
 });
 
 async function run(scenario: Scenario): Promise<{ result: PortalOpenUriResult; bus: FakeSessionBus }> {
@@ -243,6 +287,7 @@ describe("openUriThroughPortal", () => {
       auth: "ok",
       portal: { kind: "accepts", handle: "predicted", signals: [{ on: "own", from: "portal", response: 2 }], then: "wait" },
       chunkSizes: [],
+      noise: false,
     });
     expect(result).toEqual({ kind: "responded", response: 2 });
   });
@@ -252,6 +297,7 @@ describe("openUriThroughPortal", () => {
       auth: "ok",
       portal: { kind: "accepts", handle: "renamed", signals: [{ on: "own", from: "portal", response: 1 }], then: "wait" },
       chunkSizes: [],
+      noise: false,
     });
     expect(result).toEqual({ kind: "responded", response: 1 });
     expect(bus.received.at(-1)?.body[0]).toContain(`path='${RENAMED}'`);
@@ -262,6 +308,7 @@ describe("openUriThroughPortal", () => {
       auth: "ok",
       portal: { kind: "accepts", handle: "predicted", signals: [{ on: "other", from: "portal", response: 0 }], then: "wait" },
       chunkSizes: [3],
+      noise: false,
     });
     expect(result).toEqual({ kind: "no-response" });
   });
@@ -276,6 +323,7 @@ describe("openUriThroughPortal", () => {
         then: "wait",
       },
       chunkSizes: [],
+      noise: false,
     });
     expect(result).toEqual({ kind: "responded", response: 2 });
   });
@@ -285,6 +333,7 @@ describe("openUriThroughPortal", () => {
       auth: "ok",
       portal: { kind: "accepts", handle: "predicted", signals: [{ on: "own", from: "portal", response: 0 }], then: "wait" },
       chunkSizes: [],
+      noise: false,
     });
     const tried: string[] = [];
     const result = await openUriThroughPortal(URL, {
@@ -303,6 +352,32 @@ describe("openUriThroughPortal", () => {
     });
     expect(tried).toEqual(["/run/user/1000/gone", "/run/user/1000/bus"]);
     expect(result).toEqual({ kind: "responded", response: 0 });
+  });
+
+  it("refuses an oversized message from its header instead of buffering it", async () => {
+    // After OK, the bus announces a 64 MiB message and sends only its header.
+    const header = Buffer.alloc(16);
+    header.write("l", 0, "latin1");
+    header.writeUInt8(DBUS_MESSAGE_TYPE.signal, 1);
+    header.writeUInt8(1, 3);
+    header.writeUInt32LE(64 * 1024 * 1024, 4);
+    header.writeUInt32LE(1, 8);
+    const oversized = new Duplex({
+      read: () => {},
+      write: (chunk: Buffer, _encoding, callback) => {
+        if (chunk.toString("latin1").startsWith("\0AUTH")) {
+          setImmediate(() => oversized.push(Buffer.concat([Buffer.from("OK 0123456789abcdef0123456789abcdef\r\n"), header])));
+        }
+        callback();
+      },
+    });
+    const result = await openUriThroughPortal(URL, { XDG_RUNTIME_DIR: "/run/user/1000" }, {
+      connect: () => oversized,
+      uid: 1000,
+      callTimeoutMs: 1000,
+    });
+    expect(result.kind).toBe("failed");
+    expect(result.kind === "failed" && result.message).toContain("over the 1048576-byte limit");
   });
 
   it("fails without a session bus address", async () => {

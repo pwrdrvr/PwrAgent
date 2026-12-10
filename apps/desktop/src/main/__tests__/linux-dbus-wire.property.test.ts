@@ -85,6 +85,28 @@ describe("decodeMessage on captured bus traffic", () => {
   });
 });
 
+describe("DBusMessageFramer size limit", () => {
+  // Each chunk is appended to everything still pending, so the copying a
+  // message costs grows with its size times its chunk count: 8 MiB in
+  // 64 KiB chunks copied ~524 MiB. The limit refuses a message before any
+  // of its body is buffered.
+  const reply = bytes(OPEN_URI_REPLY);
+
+  it("accepts a message exactly at the limit", () => {
+    expect(new DBusMessageFramer(reply.length).push(reply).map((message) => message.body[0]))
+      .toEqual([PREDICTED_HANDLE]);
+  });
+
+  it("refuses a larger one from its 16-byte fixed header", () => {
+    expect(() => new DBusMessageFramer(reply.length - 1).push(reply.subarray(0, 16)))
+      .toThrow(DBusWireError);
+    // A header announcing a 64 MiB body is refused just as early.
+    const huge = Buffer.from(reply.subarray(0, 16));
+    huge.writeUInt32LE(64 * 1024 * 1024, 4);
+    expect(() => new DBusMessageFramer(1024 * 1024).push(huge)).toThrow(DBusWireError);
+  });
+});
+
 /** A complete type paired with a value of that type. */
 interface Typed {
   type: string;

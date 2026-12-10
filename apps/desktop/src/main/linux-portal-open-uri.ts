@@ -69,6 +69,12 @@ const CALL_TIMEOUT_MS = 5000;
  */
 const RESPONSE_TIMEOUT_MS = 30_000;
 const AUTH_LINE_LIMIT = 512;
+/**
+ * The portal's replies and signals are a few hundred bytes. A larger
+ * message is not one this client waits for, and refusing it bounds what a
+ * misbehaving bus can make the main process buffer and copy.
+ */
+const MAX_MESSAGE_BYTES = 1024 * 1024;
 
 /** The request handle the portal will create for this caller and token. */
 export function portalRequestPath(uniqueName: string, token: string): string {
@@ -154,7 +160,7 @@ function openUriOnBus(
     };
 
     let authText = "";
-    const framer = new DBusMessageFramer();
+    const framer = new DBusMessageFramer(MAX_MESSAGE_BYTES);
     /** Handles to accept `Response` on: the predicted one, then the returned one. */
     const handles = new Set<string>();
     /**
