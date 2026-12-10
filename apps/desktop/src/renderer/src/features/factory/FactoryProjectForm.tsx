@@ -7,7 +7,7 @@ import { RefreshIcon } from "../../icons";
 import { ProjectPicker } from "../composer/ProjectPicker";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 
-export type FactorySurfaceMode = "board" | "policy" | "delivery_loop";
+type FactorySurfaceMode = "board" | "policy" | "delivery_loop";
 
 export type FactoryScope = Pick<FactoryProjectReadRequest, "projectKey" | "repository">;
 

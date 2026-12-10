@@ -259,6 +259,9 @@ export function FactoryDeliveryLoopSafeguards(props: {
     : undefined;
   const attempts = selectedIssue?.attempts;
   const disarmedInfo = selectedIssue?.autoMergeDisarmed ?? selectedPlanned?.autoMergeDisarmed;
+  // The planner records a planned disarm in every mode; a dry run executes nothing, so only a
+  // persisted disarm may be described as done.
+  const disarmIsDryRun = !selectedIssue?.autoMergeDisarmed && lastTick?.dryRun === true;
   const latestUntrustedComment: FactoryDeliveryLoopQuotedComment | undefined = (
     selectedPlanned?.quotedUntrustedComments[0]
     ?? selectedIssue?.untrustedComments?.[0]
@@ -327,6 +330,12 @@ export function FactoryDeliveryLoopSafeguards(props: {
     setAddingLogin(false);
   }
 
+  function toggleExpanded() {
+    // A command error belongs to the open session; collapsing dismisses it.
+    if (expanded) setError(undefined);
+    onToggle();
+  }
+
   function closeLoginForm() {
     setAddingLogin(false);
     setLoginInput("");
@@ -358,7 +367,7 @@ export function FactoryDeliveryLoopSafeguards(props: {
           aria-expanded={expanded}
           aria-controls={bodyId}
           aria-label={expanded ? "Hide safeguards" : "Safeguards details"}
-          onClick={onToggle}
+          onClick={toggleExpanded}
         >
           {expanded ? "Hide" : "Details"}
         </button>
@@ -493,7 +502,16 @@ export function FactoryDeliveryLoopSafeguards(props: {
                 <div className="factory-dl-sect__h">
                   <h4>Auto-merge</h4>
                 </div>
-                {disarmedInfo ? (
+                {disarmedInfo && disarmIsDryRun ? (
+                  <div className="factory-dl-callout" data-tone="info">
+                    <ShieldIcon size={14} />
+                    <span>
+                      <strong>Dry run would disarm #{disarmedInfo.prNumber}.</strong>{" "}
+                      In live mode, Factory disarms auto-merge on head{" "}
+                      <code>{disarmedInfo.currentHeadOid.slice(0, 7)}</code> before dispatching the fix. Nothing was changed.
+                    </span>
+                  </div>
+                ) : disarmedInfo ? (
                   <div className="factory-dl-callout" data-tone="warning">
                     <ShieldIcon size={14} />
                     <span>
