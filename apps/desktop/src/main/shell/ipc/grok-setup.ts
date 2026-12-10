@@ -1,4 +1,5 @@
-import { ipcMain, shell } from "electron";
+import { ipcMain } from "electron";
+import { openExternal } from "../open-external";
 import { GROK_SETUP_CHANNEL } from "../../../shared/ipc";
 import type { GrokSetupRequest, GrokSetupResult } from "../../../shared/grok-setup";
 import {
@@ -164,7 +165,7 @@ export function registerGrokSetupIpc(options: {
       return await updateExternal();
     }
     if (request?.action === "install-guide") {
-      await shell.openExternal(GROK_INSTALL_GUIDE_URL);
+      await openExternal(GROK_INSTALL_GUIDE_URL);
       return accepted;
     }
     return failed("Invalid Grok Build setup request.");

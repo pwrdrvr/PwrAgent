@@ -300,6 +300,8 @@ export default defineConfig({
             // instead of a temporary directory or repository.
             "apps/desktop/src/main/__tests__/setup/checkout-git-spawn-guard.ts",
             "apps/desktop/src/main/__tests__/setup/owner-host-fixture.ts",
+            // Keeps link opens on each test's Electron `shell` mock on Linux.
+            "apps/desktop/src/main/__tests__/setup/electron-link-opener.ts",
             // Fails a test that makes a real outbound HTTP request — the step
             // that runs *before* the probe the guard above catches.
             "apps/desktop/src/test-setup/outbound-fetch-guard.ts",

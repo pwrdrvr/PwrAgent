@@ -1,4 +1,5 @@
-import { ipcMain, shell } from "electron";
+import { ipcMain } from "electron";
+import { openExternal } from "../open-external";
 import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
 import { FEDERATION_SERVICES_CHANNEL } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
@@ -64,7 +65,7 @@ export function registerFederationServicesIpc(): void {
     if (input.action === "open") {
       const forward = result.forwards.find((entry) => entry.forwardId === input.forwardId);
       if (!forward?.url || !/^https?:\/\/127\.0\.0\.1:[0-9]+\/$/.test(forward.url)) throw new Error("Connect an HTTP or HTTPS service before opening it.");
-      await shell.openExternal(forward.url);
+      await openExternal(forward.url);
     }
     return result;
   });

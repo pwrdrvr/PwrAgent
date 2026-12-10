@@ -19,7 +19,8 @@ import {
   codexConfigHomesFromProfiles,
   scanCodexModelProviderImports,
 } from "../../settings/codex-model-provider-import";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { openExternal } from "../open-external";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type {
   AcpAgentPreference,
@@ -283,7 +284,7 @@ function attachCodexLoginManager(profile: string, generation: number): CodexLogi
   const entry = activeCodexLogins.get(profile);
   if (!entry || entry.generation !== generation) return undefined;
   const manager = new CodexLoginManager({
-    openExternal: (url: string) => shell.openExternal(url),
+    openExternal: (url: string) => openExternal(url),
     logger: getMainLogger("pwragent:codex-login"),
   });
   entry.manager = manager;
@@ -2837,7 +2838,7 @@ export function registerSettingsIpcHandlers(
         if (!isSafeExternalOpenUrl(url)) {
           throw new Error("Refused to open an unsafe Slack app URL.");
         }
-        await shell.openExternal(url);
+        await openExternal(url);
         opened = true;
       }
       return {
@@ -2861,7 +2862,7 @@ export function registerSettingsIpcHandlers(
       if (!isSafeExternalOpenUrl(target.url)) {
         throw new Error("Refused to open an unsafe Slack app URL.");
       }
-      await shell.openExternal(target.url);
+      await openExternal(target.url);
       return target;
     },
   );
@@ -2888,7 +2889,7 @@ export function registerSettingsIpcHandlers(
       const appLink = slackProvider.buildSlackAppDeepLink({ appId, teamId });
       if (appLink && isSlackAppDeepLink(appLink) && hasProtocolHandler(appLink)) {
         try {
-          await shell.openExternal(appLink);
+          await openExternal(appLink);
           return { url: appLink, workspaceKnown: true, desktopApp: true };
         } catch (error) {
           settingsIpcLog.warn("slack desktop app link failed; opening the browser", {
@@ -2900,7 +2901,7 @@ export function registerSettingsIpcHandlers(
       if (!isSafeExternalOpenUrl(url)) {
         throw new Error("Refused to open an unsafe Slack URL.");
       }
-      await shell.openExternal(url);
+      await openExternal(url);
       return {
         url,
         workspaceKnown: new URL(url).searchParams.has("team"),
@@ -2974,7 +2975,7 @@ export function registerSettingsIpcHandlers(
         if (!isSafeExternalOpenUrl(url)) {
           throw new Error("Refused to open an unsafe Discord permission URL.");
         }
-        await shell.openExternal(url);
+        await openExternal(url);
         opened = true;
       }
       return { opened, url };

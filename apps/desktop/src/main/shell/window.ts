@@ -7,11 +7,11 @@ import {
   BrowserWindow,
   clipboard,
   Menu,
-  shell,
   type ContextMenuParams,
   type MenuItemConstructorOptions,
   type WebPreferences,
 } from "electron";
+import { openExternal } from "./open-external";
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -206,7 +206,7 @@ export function getRendererEntry(): RendererEntry {
  *
  * - `setWindowOpenHandler` denies renderer-driven new-window creation.
  *   Safelisted external URLs (https / mailto / file / loopback http)
- *   open in the user's default browser via `shell.openExternal`.
+ *   open in the user's default browser via `openExternal`.
  * - `will-navigate` prevents the existing window from being navigated
  *   away — only the bundled index.html and the dev server origin are
  *   allowed (the app's own entry / hot-reload), everything else is blocked.
@@ -219,7 +219,12 @@ export function applyWindowSecurityHardening(window: BrowserWindow): void {
   const log = getMainLogger("pwragent:window-guards");
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalOpenUrl(url)) {
-      void shell.openExternal(url);
+      // A new-window request has no caller to report a failed open to.
+      void openExternal(url).catch((error: unknown) => {
+        log.warn("renderer external URL open failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     } else {
       log.warn("blocked renderer external URL open");
     }

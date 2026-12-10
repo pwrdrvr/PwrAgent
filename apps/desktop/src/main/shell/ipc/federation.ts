@@ -1,6 +1,7 @@
 import { flushRendererAgentEvents } from "../renderer-agent-event-delivery";
 import { disposeFederationServicesIpc, registerFederationServicesIpc } from "./federation-services";
-import { BrowserWindow, ipcMain, shell } from "electron";
+import { BrowserWindow, ipcMain } from "electron";
+import { openExternal } from "../open-external";
 import { hostname } from "node:os";
 import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
 import { REMOTE_PROJECT_METHODS } from "../../federation/federation-backend-bridge";
@@ -357,7 +358,7 @@ export function registerFederationIpcHandlers(): void {
         throw new Error("Invalid Tailscale link target.");
       }
       const url = FEDERATION_TAILSCALE_LINK_URLS[request.target];
-      await shell.openExternal(url);
+      await openExternal(url);
       return { opened: true };
     },
   );
