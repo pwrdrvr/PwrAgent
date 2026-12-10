@@ -7,7 +7,7 @@ import fc from "fast-check";
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
-  return { ...actual, default: { ...actual.default, spawn: vi.fn() } };
+  return { ...actual, default: { ...actual, spawn: vi.fn() } };
 });
 
 type UpdateEventHandler = (info?: {
