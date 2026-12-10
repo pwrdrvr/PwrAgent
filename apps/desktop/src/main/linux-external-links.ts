@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { stripParentPwrAgentDevAndElectronEnv } from "./child-process-env";
+import { openUriThroughPortal, type PortalOpenUri, type PortalOpenUriResult } from "./linux-portal-open-uri";
 
 /**
  * Opens links on Linux without Electron's `shell.openExternal`.
@@ -13,9 +14,11 @@ import { stripParentPwrAgentDevAndElectronEnv } from "./child-process-env";
  *
  * The desktop portal (`org.freedesktop.portal.OpenURI`) is the session's own
  * service. It starts the default browser in the session's environment, so
- * PwrAgent's process state cannot reach the browser. `xdg-open` remains the
- * fallback for desktops without a portal. It gets the operator's desktop
- * environment back and PwrAgent waits for its result. A link that no
+ * PwrAgent's process state cannot reach the browser. Its answer arrives
+ * after the call returns, as a `Response` signal, so PwrAgent waits for that
+ * answer rather than trusting the call. `xdg-open` is the fallback for
+ * desktops without a portal and for links the portal did not open. It gets
+ * the operator's desktop environment back and PwrAgent waits for its result. A link that no
  * launcher accepted rejects, so callers can report it.
  */
 
@@ -35,24 +38,20 @@ export interface LinuxLauncherRequest {
 
 export type LinuxLauncherRun = (request: LinuxLauncherRequest) => Promise<LinuxLauncherResult>;
 
-export interface LinuxLinkAttempt {
-  launcher: "portal" | "xdg-open";
-  result: LinuxLauncherResult;
-}
+export type LinuxLinkAttempt =
+  | { launcher: "portal"; result: PortalOpenUriResult }
+  | { launcher: "xdg-open"; result: LinuxLauncherResult };
 
 export interface OpenExternalOnLinuxOptions {
   env: NodeJS.ProcessEnv;
+  /** Asks the desktop portal; the session bus by default. */
+  portal?: PortalOpenUri;
+  /** Starts `xdg-open`; a detached child process by default. */
   run?: LinuxLauncherRun;
   /** Receives every launcher that did not take the link, in order. */
   onAttemptFailed?: (attempt: LinuxLinkAttempt) => void;
 }
 
-const PORTAL_DESTINATION = "org.freedesktop.portal.Desktop";
-const PORTAL_OBJECT_PATH = "/org/freedesktop/portal/desktop";
-const PORTAL_METHOD = "org.freedesktop.portal.OpenURI.OpenURI";
-/** gdbus's own reply timeout, in seconds. */
-const PORTAL_REPLY_TIMEOUT_SECONDS = 5;
-const PORTAL_SETTLE_MS = (PORTAL_REPLY_TIMEOUT_SECONDS + 2) * 1000;
 /**
  * `xdg-open` returns once the desktop has launched the handler. Without a
  * recognised desktop it runs `$BROWSER` in the foreground, so a launcher
@@ -94,6 +93,7 @@ export async function openExternalOnLinux(
   if (link === undefined) {
     throw new LinuxLinkOpenError([], "PwrAgent could not open that link because it is not a web address.");
   }
+  const portal = options.portal ?? openUriThroughPortal;
   const run = options.run ?? runLinuxLauncher;
   const env = desktopLaunchEnvironment(options.env);
   const attempts: LinuxLinkAttempt[] = [];
@@ -102,16 +102,13 @@ export async function openExternalOnLinux(
     options.onAttemptFailed?.(attempt);
   };
 
-  const portal = await run({
-    command: "gdbus",
-    args: portalOpenUriArgs(link),
-    env,
-    settleAfterMs: PORTAL_SETTLE_MS,
-  });
-  if (portal.kind === "exited" && portal.code === 0) return;
-  // A portal call still waiting past gdbus's own timeout has not been
-  // accepted; trying xdg-open risks a second tab, not a lost link.
-  fail({ launcher: "portal", result: portal });
+  // Only an answer of 0 means the portal started a handler for the link. A
+  // cancelled chooser, a link it rejected or could not launch, or no answer
+  // at all falls through to xdg-open. The portal withdraws a request it did
+  // not answer when the connection closes, so the link is not opened twice.
+  const portalResult = await portal(link, env);
+  if (portalResult.kind === "responded" && portalResult.response === 0) return;
+  fail({ launcher: "portal", result: portalResult });
 
   const xdgOpen = await run({
     command: "xdg-open",
@@ -123,47 +120,6 @@ export async function openExternalOnLinux(
   fail({ launcher: "xdg-open", result: xdgOpen });
 
   throw new LinuxLinkOpenError(attempts);
-}
-
-/** `gdbus call` arguments for the portal's OpenURI method. */
-export function portalOpenUriArgs(url: string): string[] {
-  return [
-    "call",
-    "--session",
-    "--timeout",
-    String(PORTAL_REPLY_TIMEOUT_SECONDS),
-    "--dest",
-    PORTAL_DESTINATION,
-    "--object-path",
-    PORTAL_OBJECT_PATH,
-    "--method",
-    PORTAL_METHOD,
-    // No parent window: PwrAgent has no portal window handle to give.
-    "''",
-    gvariantStringLiteral(url),
-    // Typed, so the call parses even where the portal is not introspectable.
-    "@a{sv} {}",
-  ];
-}
-
-/**
- * A GVariant text-format string literal. `gdbus call` parses each argument
- * as GVariant text, so an unquoted URL with a quote or backslash in it would
- * be misread or refused.
- */
-export function gvariantStringLiteral(value: string): string {
-  let literal = "'";
-  for (const char of value) {
-    const codePoint = char.codePointAt(0)!;
-    if (char === "\\" || char === "'") {
-      literal += `\\${char}`;
-    } else if (codePoint < 0x20 || codePoint === 0x7f) {
-      literal += `\\u${codePoint.toString(16).padStart(4, "0")}`;
-    } else {
-      literal += char;
-    }
-  }
-  return `${literal}'`;
 }
 
 /**
@@ -188,6 +144,17 @@ export function desktopLaunchEnvironment(env: NodeJS.ProcessEnv): NodeJS.Process
 
 /** Describes a failed attempt for the log, without the link itself. */
 export function describeLinuxLinkAttempt(attempt: LinuxLinkAttempt, url: string): string {
+  if (attempt.launcher === "portal") {
+    const { result } = attempt;
+    switch (result.kind) {
+      case "responded":
+        return `portal: ${PORTAL_RESPONSES[result.response] ?? `response ${result.response}`}`;
+      case "no-response":
+        return "portal: no answer";
+      case "failed":
+        return `portal: ${redactUrl(result.message, url)}`;
+    }
+  }
   const { result } = attempt;
   switch (result.kind) {
     case "spawn-failed":
@@ -201,6 +168,11 @@ export function describeLinuxLinkAttempt(attempt: LinuxLinkAttempt, url: string)
     }
   }
 }
+
+const PORTAL_RESPONSES: Record<number, string> = {
+  1: "cancelled",
+  2: "could not open the link",
+};
 
 function redactUrl(text: string, url: string): string {
   // Launchers saw the normalized link, which can differ from what was asked.

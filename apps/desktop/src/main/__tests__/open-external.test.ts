@@ -28,7 +28,10 @@ function onPlatform(platform: NodeJS.Platform): void {
 }
 
 const url = "https://claude.ai/oauth/authorize";
-const portalMissing = { launcher: "portal" as const, result: { kind: "spawn-failed" as const, message: "spawn gdbus ENOENT" } };
+const portalMissing = {
+  launcher: "portal" as const,
+  result: { kind: "failed" as const, message: "connect ENOENT /run/user/1000/bus" },
+};
 const xdgOpenFailed = {
   launcher: "xdg-open" as const,
   result: { kind: "exited" as const, code: 4, signal: null, stderr: "no handler" },
@@ -74,7 +77,7 @@ describe("openExternal", () => {
     });
     await expect(openExternal(url)).rejects.toBe(failure);
     expect(warn.mock.calls.map(([, fields]) => fields.detail)).toEqual([
-      "portal: could not start (spawn gdbus ENOENT)",
+      "portal: connect ENOENT /run/user/1000/bus",
       "xdg-open: exit 4: no handler",
     ]);
     expect(JSON.stringify(warn.mock.calls)).not.toContain(url);
