@@ -2,11 +2,18 @@ import { formatTokenUsageMicrosAsUsd } from "@pwragent/shared/token-usage-pricin
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIcon,
+  BellIcon,
   BranchIcon,
+  ClockIcon,
   CommitIcon,
+  ContinueAfterIcon,
   CopyIcon,
+  DraftIcon,
   EditsIcon,
   FolderIcon,
+  HourglassIcon,
+  LockIcon,
+  PauseIcon,
   PricingIcon,
   PullRequestIcon,
   ServerIcon,
@@ -131,6 +138,7 @@ export function ThreadInfoCard(props: {
   onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
   onShowTodos?: () => void;
+  onManageContinueAfter?: () => void;
   /** The row the pointer is on in the sidebar row: its chip's card row is marked. */
   pointedFact?: ThreadInfoFact;
   /** Flips on each arrival, so the mark's one glow plays again. */
@@ -190,6 +198,7 @@ export function ThreadInfoCard(props: {
         onCopyFolder={props.onCopyFolder}
         onOpenPullRequest={props.onOpenPullRequest}
         onShowTodos={props.onShowTodos}
+        onManageContinueAfter={props.onManageContinueAfter}
         pointedFact={props.pointedFact}
         pointedPulse={props.pointedPulse}
       />
@@ -315,6 +324,13 @@ export function ThreadInfoCard(props: {
   );
 }
 
+/** What the queue row says for each state of the thread's next message. */
+const QUEUE_FACT: Record<NonNullable<ThreadInfoRowFacts["queue"]>, string> = {
+  held: "Message held: open the thread to retry or delete it",
+  scheduled: "Message scheduled to send",
+  queued: "Message queued to send",
+};
+
 /**
  * "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main", then a
  * fork's parent ("4 behind upstream/main") and commits on no remote
@@ -368,6 +384,7 @@ function ThreadInfoRowLayout(props: {
   onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
   onShowTodos?: () => void;
+  onManageContinueAfter?: () => void;
   pointedFact?: ThreadInfoFact;
   pointedPulse?: "odd" | "even";
 }) {
@@ -408,10 +425,21 @@ function ThreadInfoRowLayout(props: {
     : undefined;
   const [primary, ...attached] = row.folders;
   const phase = props.phase ? props.phase[0].toUpperCase() + props.phase.slice(1) : undefined;
-  const eyebrow = [phase, row.backendLabel, props.subAgentWorking ? "sub-agent working" : undefined]
+  const eyebrow = [
+    phase,
+    row.backendLabel,
+    props.subAgentWorking ? "sub-agent working" : undefined,
+    row.commandRunning ? "command running" : undefined,
+  ]
     .filter(Boolean)
     .join(" · ");
   const pr = row.pr;
+  const continueAfter = row.continueAfter;
+  const continueAfterValue = continueAfter
+    ? `${continueAfter.after ? "After " : ""}${continueAfter.lead}${
+        continueAfter.more > 0 ? ` +${continueAfter.more.toLocaleString()}` : ""
+      }`
+    : undefined;
   const prState = pr ? resolveLifecycleState(pr.pr) : undefined;
   // The glyphs the row's chips use: the checkout is a folder or a worktree,
   // the branch is always a branch.
@@ -487,6 +515,24 @@ function ThreadInfoRowLayout(props: {
           <span className="thread-info-card__fact-value" data-tooltip-clip="">{row.machine.label}</span>
           <span className="thread-info-card__fact-meta">{row.machine.local ? "this machine" : "peer"}</span>
         </FactRow>
+        {row.lock ? (
+          <FactRow {...fact("lock")} tooltip={row.lock.note ? { text: row.lock.note, clipped: true } : undefined}>
+            <LockIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--clamp" data-tooltip-clip="">
+              {row.lock.note ?? "Locked"}
+            </span>
+            {FACT_TEXT_GAP}
+            {/* A note fills the value, so the meta says what it is. */}
+            <span className="thread-info-card__fact-meta">{row.lock.note ? "locked" : null}</span>
+          </FactRow>
+        ) : null}
+        {row.movedTo ? (
+          <FactRow {...fact("moved")} tooltip={{ text: `Moved to ${row.movedTo}`, clipped: true }}>
+            <ServerIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value" data-tooltip-clip="">Moved to {row.movedTo}</span>
+            <span />
+          </FactRow>
+        ) : null}
         {row.branch ? (
           <FactTarget
             {...fact("branch")}
@@ -562,6 +608,57 @@ function ThreadInfoRowLayout(props: {
               {formatOpenItemCount(row.todos)}
             </span>
           </FactTarget>
+        ) : null}
+        {continueAfter && continueAfterValue ? (
+          <FactTarget
+            {...fact("continueAfter")}
+            tooltip={{ text: continueAfter.details }}
+            shows={`${continueAfterValue}, ${continueAfter.status}`}
+            action="Manage Continue After"
+            onActivate={props.onManageContinueAfter}
+          >
+            <ContinueAfterIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--clamp">
+              {continueAfter.after ? <span className="thread-info-card__aside">After </span> : null}
+              {continueAfter.lead}
+              {continueAfter.more > 0 ? (
+                <span className="thread-info-card__aside"> +{continueAfter.more.toLocaleString()}</span>
+              ) : null}
+            </span>
+            {FACT_TEXT_GAP}
+            <span
+              className={`thread-info-card__fact-meta${
+                continueAfter.alert ? " thread-info-card__fact-meta--unread" : ""
+              }`}
+            >
+              {continueAfter.status}
+            </span>
+          </FactTarget>
+        ) : null}
+        {row.queue ? (
+          <FactRow {...fact("queue")}>
+            {row.queue === "held" ? <PauseIcon aria-hidden="true" size={13} />
+              : row.queue === "scheduled" ? <ClockIcon aria-hidden="true" size={13} />
+              : <HourglassIcon aria-hidden="true" size={13} />}
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--wrap">
+              {QUEUE_FACT[row.queue]}
+            </span>
+            <span />
+          </FactRow>
+        ) : null}
+        {row.draft ? (
+          <FactRow {...fact("draft")}>
+            <DraftIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value">Unsent text in the composer</span>
+            <span />
+          </FactRow>
+        ) : null}
+        {row.woke ? (
+          <FactRow {...fact("woke")}>
+            <BellIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value">Woke from snooze</span>
+            <span />
+          </FactRow>
         ) : null}
         {pr ? (
           <FactTarget

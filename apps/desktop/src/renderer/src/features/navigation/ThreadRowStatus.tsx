@@ -125,6 +125,22 @@ export function isThreadNeedingAttention(
   );
 }
 
+/**
+ * A command that outlived its turn. The scanner already says "working"
+ * during a turn, so this holds only once the thread is otherwise idle. The
+ * owner's row flag covers threads this window has never listed; the window's
+ * own map covers the moment before the owner's list read lands.
+ */
+export function isAgentCommandRunning(
+  thread: NavigationThreadSummary,
+  threadKey: string,
+  status: ThreadRowStatusKind | undefined,
+  agentCommandThreadKeys?: Record<string, boolean>,
+): boolean {
+  return status !== "thinking"
+    && (thread.hasAgentCommands === true || agentCommandThreadKeys?.[threadKey] === true);
+}
+
 export function getThreadRowStatus(
   thread: NavigationThreadSummary,
   thinkingThreadKeys?: Record<string, boolean>

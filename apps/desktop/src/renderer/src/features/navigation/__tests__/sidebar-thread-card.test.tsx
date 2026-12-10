@@ -26,6 +26,9 @@ import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
 import { OperatorWaitsContext } from "../../operator-requests/useOperatorRequests";
 import { ThreadTodoRevealContext } from "../../thread-todos/thread-todo-reveal";
+import { ThreadDependencyIndicatorsContext } from "../../thread-dependencies/useThreadDependencyIndicators";
+import type { ThreadQueuedMessageState } from "../../../lib/useThreadQueuedMessageIndicators";
+import * as threadInfo from "../../thread-detail/thread-info";
 import { ThreadTodoCountsContext } from "../../thread-todos/useThreadTodos";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 
@@ -134,6 +137,9 @@ type SidebarParams = {
   contextWindows?: NavigationContextWindows;
   selectedItemKey?: string;
   readOpenThreadContext?: () => { threadKey: string; totalTokens: number; modelContextWindow: number };
+  draftThreadKeys?: Record<string, boolean>;
+  queuedMessageThreadKeys?: Record<string, ThreadQueuedMessageState>;
+  thinkingThreadKeys?: Record<string, boolean>;
 };
 
 function renderSidebar(params: SidebarParams) {
@@ -154,6 +160,9 @@ function sidebarElement(params: SidebarParams) {
       contextWindows={params.contextWindows}
       selectedItemKey={params.selectedItemKey}
       readOpenThreadContext={params.readOpenThreadContext}
+      draftThreadKeys={params.draftThreadKeys}
+      queuedMessageThreadKeys={params.queuedMessageThreadKeys}
+      thinkingThreadKeys={params.thinkingThreadKeys}
       localMachineLabel="Studio-Mac"
       platform="darwin"
       onBrowseModeChange={() => undefined}
@@ -1461,6 +1470,172 @@ describe("sidebar thread card", () => {
       fireEvent.focus(chip);
       expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("2 open to-dos, 1 unread");
     });
+  });
+
+  describe("the Continue After fact row", () => {
+    const indicator = {
+      count: 1,
+      label: "0 of 3",
+      alert: false,
+      mergeHeld: false,
+      tooltip: "Continue after all of:\n○ Fix telemetry finishes its turn",
+      card: { after: true, lead: "Fix telemetry", more: 2 },
+    };
+
+    function renderWithContinueAfter(open = vi.fn()) {
+      render(
+        <ThreadDependencyIndicatorsContext.Provider value={{ byThreadKey: new Map([["codex:a", indicator]]), open }}>
+          {sidebarElement({ threads: [thread("a")] })}
+        </ThreadDependencyIndicatorsContext.Provider>,
+      );
+      return open;
+    }
+
+    it("says what the chip waits on, then opens Continue After and closes, as the chip does", () => {
+      const open = renderWithContinueAfter();
+      const shown = hoverOpen("a");
+      const fact = within(shown).getByRole("button", {
+        name: "After Fix telemetry +2, 0 of 3. Manage Continue After",
+        hidden: true,
+      });
+      expect(fact).toHaveAttribute("data-tooltip", indicator.tooltip);
+      fireEvent.click(fact);
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }));
+      expect(card()).toBeNull();
+    });
+
+    it("opens no tooltip beside the card from the chip, but keeps it for keyboard focus", () => {
+      renderWithContinueAfter();
+      const chip = within(row("a")).getByRole("button", { name: "Continue after: 0 of 3" });
+      move(document.querySelector(".sidebar")!, chip);
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+      expect(card()?.querySelector("[data-fact='continueAfter']"))
+        .toHaveClass("thread-info-card__fact--pointed");
+      expect(document.querySelector(".viewport-tooltip")).toBeNull();
+
+      const matches = HTMLElement.prototype.matches;
+      vi.spyOn(HTMLElement.prototype, "matches").mockImplementation(function (this: HTMLElement, selector: string) {
+        return selector === ":focus-visible" ? this === chip : matches.call(this, selector);
+      });
+      fireEvent.focus(chip);
+      expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("Click to manage");
+    });
+  });
+
+  describe("an open card follows its row's marks", () => {
+    const indicator = {
+      count: 1,
+      label: "Waiting",
+      alert: false,
+      mergeHeld: false,
+      tooltip: "Continue after:\n○ Producer finishes its turn",
+      card: { after: true, lead: "Producer", more: 0 },
+    };
+    type Marks = {
+      draft: boolean;
+      queue?: ThreadQueuedMessageState;
+      dependency: boolean;
+      thinking: boolean;
+    };
+    // One list for the whole run: a mark change alone must reach the card,
+    // without the list re-presenting its rows.
+    const threads = [thread("a", { hasAgentCommands: true })];
+    const element = (marks: Marks) => (
+      <ThreadDependencyIndicatorsContext.Provider
+        value={{ byThreadKey: new Map(marks.dependency ? [["codex:a", indicator]] : []), open: vi.fn() }}
+      >
+        {sidebarElement({
+          threads,
+          draftThreadKeys: marks.draft ? { "codex:a": true } : {},
+          queuedMessageThreadKeys: marks.queue ? { "codex:a": marks.queue } : {},
+          thinkingThreadKeys: marks.thinking ? { "codex:a": true } : {},
+        })}
+      </ThreadDependencyIndicatorsContext.Provider>
+    );
+
+    // Rule: while the card is up, it has a row for a mark exactly while the
+    // row shows that mark, the `>_` mark and "command running" agree, and
+    // pointing at a mark marks its row. Draft, queue and Continue After reach
+    // the card by three different paths (props, props, context).
+    it("for any sequence of draft, queue, Continue After and turn changes", () => {
+      fc.assert(
+        fc.property(
+          fc.array(
+            fc.oneof(
+              fc.constant({ kind: "draft" as const }),
+              fc.constantFrom<ThreadQueuedMessageState | undefined>(undefined, "held", "scheduled", "queued")
+                .map((queue) => ({ kind: "queue" as const, queue })),
+              fc.constant({ kind: "dependency" as const }),
+              fc.constant({ kind: "thinking" as const }),
+            ),
+            { minLength: 4, maxLength: 10, size: "max" },
+          ),
+          (commands) => {
+            const marks: Marks = { draft: false, dependency: false, thinking: false };
+            const view = render(element(marks));
+            try {
+              hoverOpen("a");
+              for (const command of commands) {
+                if (command.kind === "draft") marks.draft = !marks.draft;
+                if (command.kind === "queue") marks.queue = command.queue;
+                if (command.kind === "dependency") marks.dependency = !marks.dependency;
+                if (command.kind === "thinking") marks.thinking = !marks.thinking;
+                view.rerender(element(marks));
+                const shown = card();
+                expect(shown, "card stays up").not.toBeNull();
+                const named = new Set(
+                  [...row("a").querySelectorAll<HTMLElement>("[data-card-fact]")].map((mark) => mark.dataset.cardFact),
+                );
+                for (const fact of ["draft", "queue", "continueAfter"]) {
+                  expect(shown!.querySelector(`[data-fact='${fact}']`) !== null, `${fact} row`).toBe(named.has(fact));
+                }
+                const commandMark = row("a").querySelector(".thread-row__agent-command") !== null;
+                expect(commandMark).toBe(!marks.thinking);
+                expect(shown!.querySelector(".thread-info-card__eyebrow-text")?.textContent?.includes("command running"))
+                  .toBe(commandMark);
+                for (const fact of ["draft", "queue", "continueAfter"].filter((name) => named.has(name))) {
+                  const mark = row("a").querySelector<HTMLElement>(`.thread-row__chips [data-card-fact='${fact}']`)!;
+                  move(rowTitle("a"), mark);
+                  expect(card()!.querySelector(`[data-fact='${fact}']`)).toHaveClass("thread-info-card__fact--pointed");
+                  move(mark, rowTitle("a"));
+                }
+              }
+            } finally {
+              view.unmount();
+            }
+          },
+        ),
+        { numRuns: 5 },
+      );
+    });
+  });
+
+  // The card's options now change with every turn start and end, draft and
+  // queued message anywhere in the list. A closed card must build nothing for
+  // them, and an open one must rebuild only its own row's facts, whatever the
+  // list's length.
+  it.each([10, 20, 40])("rebuilds no card facts per list change beyond the open row's (%i rows)", (count) => {
+    const threads = Array.from({ length: count }, (_, index) => thread(`t${index}`, { updatedAt: count - index }));
+    const element = (step: number) => sidebarElement({
+      threads,
+      thinkingThreadKeys: { [`codex:t${step % count}`]: true },
+      draftThreadKeys: { [`codex:t${(step + 1) % count}`]: step % 2 === 0 },
+      queuedMessageThreadKeys: { [`codex:t${(step + 2) % count}`]: "queued" },
+    });
+    const view = render(element(0));
+    const facts = vi.spyOn(threadInfo, "threadInfoRowFacts");
+    for (let step = 1; step <= 8; step++) view.rerender(element(step));
+    const closed = facts.mock.calls.length;
+    hoverOpen("t0");
+    facts.mockClear();
+    for (let step = 9; step <= 16; step++) view.rerender(element(step));
+    const open = facts.mock.calls.length;
+    if (process.env.CARD_FACTS_SCALING_REPORT) console.info({ count, closed, open });
+    // Measured 2 per change at 10, 20 and 40 rows, the same as before the
+    // card read these maps (the list's own re-presentation also redraws it).
+    expect(closed).toBe(0);
+    expect(open).toBeLessThanOrEqual(2 * 8);
   });
 
   describe("the PR fact row", () => {

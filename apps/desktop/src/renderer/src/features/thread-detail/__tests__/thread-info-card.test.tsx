@@ -502,3 +502,87 @@ describe("ThreadInfoCard messaging and hidden values", () => {
     expect(title).toHaveAttribute("data-tooltip-clip");
   });
 });
+
+describe("ThreadInfoCard row marks", () => {
+  function renderMarks(
+    extra: Partial<Parameters<typeof threadInfoRowFacts>[1]> & {
+      continueAfter?: NonNullable<Parameters<typeof ThreadInfoCard>[0]["row"]>["continueAfter"];
+      woke?: boolean;
+    },
+    onManageContinueAfter = vi.fn(),
+  ) {
+    const { continueAfter, woke, ...options } = extra;
+    const thread = summary({
+      lock: {
+        lockedAt: 0,
+        source: "handoff",
+        note: "Audit fixes first",
+        continuation: { instanceId: "peer", backend: "codex", threadId: "t2", handoffId: "h", instanceLabel: "Lab Mac", movedAt: 0 },
+      },
+    });
+    const row = threadInfoRowFacts(thread, {
+      backendLabel: "Codex",
+      machine: { label: "M5 Max", local: true },
+      ...options,
+    });
+    const view = render(
+      <ThreadInfoCard
+        link={{ backend: "codex", threadId: THREAD_ID, title: "" }}
+        label="Thread title"
+        info={{ facts: threadInfoFacts(thread), factsState: "ready", cost: { state: "idle" } }}
+        row={{ ...row, ...(continueAfter ? { continueAfter } : {}), ...(woke ? { woke } : {}) }}
+        onManageContinueAfter={onManageContinueAfter}
+      />,
+    );
+    return { ...view, onManageContinueAfter };
+  }
+
+  it("says what Continue After waits on, keeps the full list as its tooltip, and opens the dialog", () => {
+    const { container, onManageContinueAfter } = renderMarks({
+      continueAfter: {
+        after: true,
+        lead: "Fix telemetry advisor",
+        more: 2,
+        status: "0 of 3",
+        alert: false,
+        details: "Continue after all of:\n○ Fix telemetry advisor finishes its turn",
+      },
+    });
+    const row = container.querySelector<HTMLButtonElement>("button[data-fact='continueAfter']")!;
+    expect(row).toHaveTextContent("After Fix telemetry advisor +2 0 of 3");
+    expect(row).toHaveAccessibleName("After Fix telemetry advisor +2, 0 of 3. Manage Continue After");
+    // The card never prints the prerequisites, so the tooltip always shows.
+    expect(row).toHaveAttribute("data-tooltip", "Continue after all of:\n○ Fix telemetry advisor finishes its turn");
+    expect(row).not.toHaveAttribute("data-tooltip-if-clipped");
+    expect(checkLabelContentNameMatch(container)).toEqual([]);
+    fireEvent.click(row);
+    expect(onManageContinueAfter).toHaveBeenCalledTimes(1);
+  });
+
+  it("flags a delivery to review in the Continue After row", () => {
+    const { container } = renderMarks({
+      continueAfter: { after: false, lead: "Delivery needs review", more: 0, status: "Check delivery", alert: true, details: "1 delivery needs review." },
+    });
+    const row = container.querySelector<HTMLElement>("[data-fact='continueAfter']")!;
+    expect(row).toHaveTextContent("Delivery needs review Check delivery");
+    expect(row.querySelector(".thread-info-card__fact-meta--unread")).toHaveTextContent("Check delivery");
+  });
+
+  it.each([
+    ["held", "Message held: open the thread to retry or delete it"],
+    ["scheduled", "Message scheduled to send"],
+    ["queued", "Message queued to send"],
+  ] as const)("says what the %s message is waiting for", (queue, text) => {
+    const { container } = renderMarks({ queue });
+    expect(container.querySelector("[data-fact='queue']")).toHaveTextContent(text);
+  });
+
+  it("shows the draft, the wake, the lock note, the move and a running command", () => {
+    const { container } = renderMarks({ draft: true, commandRunning: true, woke: true });
+    expect(container.querySelector("[data-fact='draft']")).toHaveTextContent("Unsent text in the composer");
+    expect(container.querySelector("[data-fact='woke']")).toHaveTextContent("Woke from snooze");
+    expect(container.querySelector("[data-fact='lock']")).toHaveTextContent("Audit fixes first locked");
+    expect(container.querySelector("[data-fact='moved']")).toHaveTextContent("Moved to Lab Mac");
+    expect(container.querySelector(".thread-info-card__eyebrow-text")).toHaveTextContent("command running");
+  });
+});
