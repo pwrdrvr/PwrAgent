@@ -13,6 +13,8 @@ const fsModel = vi.hoisted(() => ({
   removed: new Set<string>(),
   aliases: new Map<string, string>(),
   realpathCalls: 0,
+  /** Probes of a `/contrived` path that reached the real filesystem. */
+  realAccessCalls: 0,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -37,6 +39,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         return toNative(resolved);
       }
       return await actual.realpath(filePath);
+    }),
+    access: vi.fn(async (filePath: Parameters<typeof actual.access>[0], mode?: Parameters<typeof actual.access>[1]) => {
+      if (typeof filePath === "string" && toModel(filePath).startsWith("/contrived")) fsModel.realAccessCalls += 1;
+      return await actual.access(filePath, mode);
     }),
     stat: vi.fn(async (filePath: Parameters<typeof actual.stat>[0], options?: Parameters<typeof actual.stat>[1]) => {
       if (typeof filePath === "string" && toModel(filePath).startsWith("/contrived")) {
@@ -848,6 +854,7 @@ describe("bulk archive background cleanup with overlapping active listings", () 
     vi.useFakeTimers();
     fsModel.removed.clear();
     fsModel.aliases.clear();
+    fsModel.realAccessCalls = 0;
     const claudeId = "11111111-1111-4111-8111-111111111111";
     const claudeWt = "/contrived/worktrees/claude-target";
     const codexSeeds = Array.from({ length: 6 }, (_, index) => `codex-seed-${index}`);
@@ -907,6 +914,10 @@ describe("bulk archive background cleanup with overlapping active listings", () 
       expect(result?.cleanup[0]?.skippedReason).toBeUndefined();
       expect(result?.cleanup[0]?.removedWorktree).toBe(true);
       expect(fsModel.removed.has(claudeWt)).toBe(true);
+      // The wait above counts fake-timer steps. A real filesystem probe on
+      // the Claude row's path finishes in wall-clock time instead, so a slow
+      // runner spent every step before the cleanup completed.
+      expect(fsModel.realAccessCalls).toBe(0);
     } finally {
       await fixture.registry.close();
     }

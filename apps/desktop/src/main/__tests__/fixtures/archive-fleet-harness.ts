@@ -268,6 +268,11 @@ export function buildFleetRegistry(fs: ArchiveFleetFs, fleet: Fleet, checkpoint:
   vi.spyOn(claudeStore, "list").mockImplementation(async () => { counts.claudeLists += 1; return []; });
   const registry = createDesktopBackendRegistry({ codexClient: client as never, overlayStore: store as never,
     claudeBackendOptions: { store: claudeStore }, archiveCleanupCheckpointStore: checkpoint,
+    // A Claude or ACP row's cwd resolves through this, not the simulated
+    // enrichment above. The real resolver walks the real filesystem for a
+    // `.git` that no `/contrived` path has, in wall-clock time the fake
+    // timers driving the queue cannot advance; it answers no repository.
+    acpWorktreeRepositoryResolver: async () => undefined,
     runtimeInstanceId: options.instanceId ?? "scaling-fixture", resolveLiveProfileRuntimeInstanceIds: () => [options.instanceId ?? "scaling-fixture"],
     worktreeArchiveService: { archive } as never, threadTitleGenerationService: null });
   const receiveProviderNotification = async (notification: AppServerNotification) => {
