@@ -1,17 +1,19 @@
 import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openPath } from "../shell/open-external";
 
-const { spawn, electronOpenPath } = vi.hoisted(() => ({
+const { spawn, electronOpenPath, warn } = vi.hoisted(() => ({
   spawn: vi.fn(),
   electronOpenPath: vi.fn(async () => ""),
+  warn: vi.fn(),
 }));
 
 // Exercise the real shell adapter instead of the workspace's Electron shim.
 vi.unmock("../shell/open-external");
 vi.mock("electron", () => ({ shell: { openPath: electronOpenPath } }));
-vi.mock("../log", () => ({ getMainLogger: () => ({ warn: vi.fn() }) }));
+vi.mock("../log", () => ({ getMainLogger: () => ({ warn }) }));
 vi.mock("node:child_process", async (importOriginal) => ({
   ...await importOriginal<typeof import("node:child_process")>(),
   spawn,
@@ -32,11 +34,15 @@ function simulateLinuxLaunch() {
   vi.stubEnv("WAYLAND_DISPLAY", "wayland-0");
 }
 
-function xdgOpenExits(code: number | null, signal: NodeJS.Signals | null = null) {
+function xdgOpenExits(code: number | null, signal: NodeJS.Signals | null = null, stderr?: string) {
   spawn.mockReset();
   spawn.mockImplementation(() => {
-    const child = new EventEmitter();
-    queueMicrotask(() => child.emit("exit", code, signal));
+    const stream = stderr === undefined ? undefined : new PassThrough();
+    const child = Object.assign(new EventEmitter(), { stderr: stream });
+    queueMicrotask(() => {
+      stream?.end(stderr);
+      child.emit("exit", code, signal);
+    });
     return child;
   });
 }
@@ -51,7 +57,9 @@ describe("openPath", () => {
       fc.oneof(fc.constant(0), fc.integer({ min: 1, max: 127 }), fc.constant(null)),
       async (name, code) => {
         const path = `/home/operator/${name}.html`;
-        xdgOpenExits(code, code === null ? "SIGTERM" : null);
+        const signal = code === null ? "SIGTERM" : null;
+        warn.mockClear();
+        xdgOpenExits(code, signal, `gio: file:///home/operator/${encodeURIComponent(name)}.html: launch failed`);
         const error = await openPath(path);
         expect(typeof error).toBe("string");
         expect(error === "").toBe(code === 0);
@@ -66,8 +74,20 @@ describe("openPath", () => {
         expect(env).not.toHaveProperty("CHROME_DESKTOP");
         expect(env).not.toHaveProperty("ELECTRON_RENDERER_URL");
         expect(electronOpenPath).not.toHaveBeenCalled();
+        if (code === 0) {
+          expect(warn).not.toHaveBeenCalled();
+        } else {
+          expect(warn).toHaveBeenCalledExactlyOnceWith("path-open-failed", { outcome: "exited", exitCode: code, signal });
+        }
       },
     ));
+  });
+
+  it("logs launcher status without the encoded file URI from GIO", async () => {
+    simulateLinuxLaunch();
+    xdgOpenExits(4, null, "gio: file:///home/operator/report%20draft.pdf: launch failed");
+    expect(await openPath("/home/operator/report draft.pdf")).not.toBe("");
+    expect(warn).toHaveBeenCalledExactlyOnceWith("path-open-failed", { outcome: "exited", exitCode: 4, signal: null });
   });
 
   it("returns an error when xdg-open is terminated after starting", async () => {

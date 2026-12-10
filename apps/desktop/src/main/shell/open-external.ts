@@ -22,7 +22,9 @@ export async function openPath(path: string): Promise<string> {
   if (xdgOpenAccepted(result)) return "";
 
   getMainLogger("pwragent:external-links").warn("path-open-failed", {
-    detail: describeLinuxLinkAttempt({ launcher: "xdg-open", result }, target),
+    // Launcher diagnostics may include the path in multiple encodings.
+    outcome: result.kind,
+    ...(result.kind === "exited" ? { exitCode: result.code, signal: result.signal } : {}),
   });
   return "PwrAgent could not open the path with the default application.";
 }
