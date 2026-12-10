@@ -3276,8 +3276,12 @@ describe("Atlassian v1 endpoint notice", () => {
     const api = createDesktopApi([]);
     api.listMcpConnections = vi.fn().mockResolvedValue({ connections });
     render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    // Wait for each row by its own id: a row that never rendered would
+    // otherwise pass every "no notice here" check below.
     await waitFor(() => {
-      expect(document.querySelectorAll(`[data-connection-id]`).length).toBeGreaterThanOrEqual(connections.length);
+      for (const connection of connections) {
+        expect(document.querySelector(`[data-connection-id="${connection.id}"]`), connection.id).not.toBeNull();
+      }
     });
   }
 
