@@ -10254,8 +10254,9 @@ export function useThreadNavigation(
       const [first] = notArchived;
       if (notArchived.length === 1 && first) setArchiveThreadError({ message: first.message, ...first.context });
       else if (first) {
-        setArchiveThreadError([`${notArchived.length} threads were not archived.`, ...notArchived.map(({ message, context }) =>
-          `${context.threadLink?.title ?? "Thread"}: ${message}`)].join("\n"));
+        // The notice links the first thread that was not archived.
+        setArchiveThreadError({ ...first.context, message: [`${notArchived.length} threads were not archived.`,
+          ...notArchived.map(({ message, context }) => `${context.threadLink?.title ?? "Thread"}: ${message}`)].join("\n") });
       }
       report();
     };
