@@ -88,6 +88,43 @@ it("starts folded, below Unpinned, with its rows out of Unpinned", () => {
   for (const child of list.children) expect(child).toHaveAttribute("role", "listitem");
 });
 
+it.each([true, false])("keeps Unpinned reachable after settling the last pin (folded: %s)", (folded) => {
+  const { directories, threads: [pinned, unpinned] } = buildLargeDirectoryFixture({
+    pinnedThreadsPerDirectory: 1,
+    unpinnedThreadsPerDirectory: 1,
+    directoryThreadsCollapsed: folded,
+  });
+  const { pinnedRank: _pin, ...formerlyPinned } = pinned!;
+  const settled = { ...formerlyPinned, settledAt: 1_000 };
+  const setCollapsed = vi.fn(async () => undefined);
+  const project = (first: NonNullable<typeof pinned>, collapsed: boolean) => (
+    <DirectoriesList
+      directories={directories.map((directory) => ({ ...directory, directoryThreadsCollapsed: collapsed }))}
+      threads={[first, unpinned!]}
+      onOpenLaunchpad={async () => undefined}
+      onOpenThreadContextMenu={() => undefined}
+      onSelectThread={() => undefined}
+      onSetDirectoryThreadsCollapsed={setCollapsed}
+    />
+  );
+  const view = render(project(pinned!, folded));
+  fireEvent.click(screen.getByRole("button", { name: "Project 1" }));
+  const list = () => within(screen.getByRole("list", { name: "Threads in Project 1" }));
+  const unpinnedLabel = `${folded ? "Show" : "Hide"} unpinned threads for Project 1`;
+  expect(list().getByRole("button", { name: unpinnedLabel })).toBeInTheDocument();
+
+  view.rerender(project(settled, folded));
+  const disclosure = list().getByRole("button", { name: unpinnedLabel });
+  expect(disclosure).toHaveAttribute("aria-expanded", String(!folded));
+  expect(list().getByRole("button", { name: "Show settled threads for Project 1" })).toBeInTheDocument();
+  expect(Boolean(list().queryByText(unpinned!.title))).toBe(!folded);
+
+  fireEvent.click(disclosure);
+  expect(setCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: directories[0]!.key }), !folded);
+  view.rerender(project(settled, !folded));
+  expect(Boolean(list().queryByText(unpinned!.title))).toBe(folded);
+});
+
 it("lists settled roots once the section is opened, and folds it on its own key", () => {
   const { list, order, onSetDirectorySettledCollapsed, onSetDirectoryThreadsCollapsed } = renderProject({ settled: 2, settledCollapsed: false });
   expect(order()).toEqual(["thread 1", "[unpinned]", "thread 2", "thread 3", "[settled]", "thread 4", "thread 5"]);

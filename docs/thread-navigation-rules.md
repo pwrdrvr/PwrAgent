@@ -177,8 +177,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
   - The **Pinned** and **Keep at Top** check items toggle in place and keep
     the menu open. Return or a click outside closes it.
 - Sort unpinned directory threads by thread creation time.
-- A project with pins shows its other threads under an **Unpinned**
-  divider: the disclosure that opens and closes them. It sticks under the
+- A project with unpinned threads shows the **Unpinned** divider when it
+  has pins, has a Snoozed or Settled section, or its unpinned rows are
+  folded. The divider opens and closes those rows. It sticks under the
   project header while the unpinned rows scroll past, and to the bottom of
   the list while the project's pinned rows run past it, so in a project
   with hundreds of pins the section is one click away, open or closed.

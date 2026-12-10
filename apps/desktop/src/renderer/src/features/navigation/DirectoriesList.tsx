@@ -2505,8 +2505,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
 
                     {renderStartingRootThreads("selected")}
                     {selectedUnpinnedThreads.map(renderUnpinnedRow)}
-                    {(directory.pinnedRootCount ?? 0) > 0 &&
-                    (directoryUnpinnedThreadCount > 0
+                    {((directory.pinnedRootCount ?? 0) > 0 || hasLowerSection || directoryThreadsCollapsed)
+                    && (directoryUnpinnedThreadCount > 0
                       || (startingRootSlot === "unpinned" && startingRootThreads.length > 0))
                       ? renderSectionDivider("unpinned") : null}
 
