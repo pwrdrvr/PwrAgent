@@ -253,6 +253,38 @@ describe("createQuitManager", () => {
     expect(manager.isQuitAllowed()).toBe(true);
   });
 
+  // Rule: an idle quit that waited on an install never ends work that
+  // started during the install without the confirmation that work gets.
+  // Exhaustive over work starting, the confirmation setting and the answer.
+  it.each([true, false].flatMap((workStarts) => [true, false].flatMap((confirmationEnabled) =>
+    (["manual-confirm", "manual-cancel"] as const).map((answer) => ({ workStarts, confirmationEnabled, answer })))))(
+    "rechecks work after an async update install: %o",
+    async ({ workStarts, confirmationEnabled, answer }) => {
+      let running = 0;
+      const confirm = vi.fn(async () => answer);
+      const performQuit = vi.fn();
+      const manager = createQuitManager({
+        getConfirmationEnabled: () => confirmationEnabled,
+        getQuitBlockers: () => ({ count: running, terminalSessionCount: 0, terminalThreadKeys: [],
+          threadIds: running ? ["started-during-install"] : [], actionRunCount: 0, items: [] }),
+        confirm, performQuit, log: {},
+      });
+      let finishInstall!: (ok: boolean) => void;
+      const beforeQuit = vi.fn(() => new Promise<boolean>((resolve) => { finishInstall = resolve; }));
+      const updateQuit = manager.requestQuit({ source: "update-install", beforeQuit });
+      if (workStarts) running = 1;
+      finishInstall(true);
+      const asked = workStarts && confirmationEnabled;
+      const committed = !asked || answer === "manual-confirm";
+      await expect(updateQuit).resolves.toBe(committed);
+      expect(confirm).toHaveBeenCalledTimes(asked ? 1 : 0);
+      expect(performQuit).toHaveBeenCalledTimes(committed ? 1 : 0);
+      // The package installed once; the recheck never repeats it.
+      expect(beforeQuit).toHaveBeenCalledOnce();
+      expect(manager.isQuitAllowed()).toBe(committed);
+    },
+  );
+
   it("releases an idle quit when an async update install fails", async () => {
     const performQuit = vi.fn();
     const manager = createQuitManager({

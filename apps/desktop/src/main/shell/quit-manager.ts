@@ -206,11 +206,22 @@ export function createQuitManager(
         // An asynchronous authorization (a Linux package install) keeps this
         // decision open: other requests are refused until it settles.
         decidedSynchronously = false;
-        return authorized
-          .then((ok) => ok && commitImmediateQuit())
-          .finally(() => {
+        return authorized.then(
+          (ok) => {
             immediateDecisionInProgress = false;
-          });
+            if (!ok) return false;
+            // The app stayed usable while the package installed, so work may
+            // have started since the idle check. Decide again, without
+            // repeating the install: idle still commits without yielding,
+            // and new work gets the ordinary confirmation.
+            dependencies.log.info?.("rechecking quit after asynchronous authorization", { source: options.source });
+            return requestQuit({ ...options, beforeQuit: undefined });
+          },
+          (error: unknown) => {
+            immediateDecisionInProgress = false;
+            throw error;
+          },
+        );
       } finally {
         if (decidedSynchronously) immediateDecisionInProgress = false;
       }

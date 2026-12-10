@@ -2396,6 +2396,16 @@ async function runDownloadedAppUpdateInstall(options?: {
       const quitAccepted = await options.requestQuit(performQuit, beforeQuit);
       if (!quitAccepted) {
         if (installFailure) return installFailure;
+        // Work started while the package installed and the operator kept
+        // it: the new version is on disk and applies at the next restart.
+        if (packageAuthorized) {
+          return {
+            status: "error",
+            message: `v${version} is installed. Restart PwrAgent to finish updating.`,
+            canceled: true,
+            installed: true,
+          };
+        }
         return {
           status: "error",
           message: "Update restart cancelled.",

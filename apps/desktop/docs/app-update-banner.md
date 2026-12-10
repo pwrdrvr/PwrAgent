@@ -170,6 +170,15 @@ the card's last slot is Cancel, and canceling is not an error. Once
 authorization is requested, the root package manager owns the install and
 Dismiss returns to that slot, disabled.
 
+The app stays usable during the install, so work can start after the quit
+manager found none. When an idle quit's install finishes, the quit manager
+decides again without repeating the install: still idle restarts at once, and
+new work gets the ordinary confirmation. If the operator keeps that work, the
+package is already on disk. The install answers `canceled` and `installed`,
+and the card and Settings show "vX is installed. Restart PwrAgent to finish
+updating." as a note, not an error. The next Restart finds the package
+installed and skips the password prompt.
+
 ## The dev fake is the only way to see any of this
 
 Real auto-update runs in packaged production builds only, so

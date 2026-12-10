@@ -1785,7 +1785,14 @@ describe("auto updater", () => {
             return false;
           },
         });
-        expect(result).toMatchObject({ status: "error" });
+        // Keeping the app open is not a failure: the package is on disk and
+        // the next restart applies it.
+        expect(result).toEqual({
+          status: "error",
+          message: "v1.0.0-beta.8 is installed. Restart PwrAgent to finish updating.",
+          canceled: true,
+          installed: true,
+        });
         expect(installProgressEvents()).toEqual([
           { version: "1.0.0-beta.8", phase: "installing", cancelable: false },
           null,

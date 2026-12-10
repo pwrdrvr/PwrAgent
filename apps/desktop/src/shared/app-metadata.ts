@@ -180,6 +180,11 @@ export type AppUpdateInstallResult =
       manualUpdate?: AppManualUpdateInstructions;
       /** The operator canceled; not a failure to show (see the update banner guide). */
       canceled?: true;
+      /**
+       * A Linux package installed but the operator kept the app running; the
+       * message says to restart when ready, and is a note rather than an error.
+       */
+      installed?: true;
     };
 
 export type AppUpdateReleaseInfo = {

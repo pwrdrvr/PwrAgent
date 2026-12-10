@@ -174,6 +174,28 @@ describe("AppUpdateBanner", () => {
     expect(screen.queryByText(/Waiting for Ubuntu/)).not.toBeInTheDocument();
   });
 
+  it("says an installed update needs a restart when the operator kept running work", async () => {
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateCheckResult: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn(() => vi.fn()),
+      installAppUpdate: vi.fn(async () => ({
+        status: "error" as const,
+        message: "v1.6.17 is installed. Restart PwrAgent to finish updating.",
+        canceled: true as const,
+        installed: true as const,
+      })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    const note = await screen.findByText("v1.6.17 is installed. Restart PwrAgent to finish updating.");
+    // A note beside the Restart that finishes the job, not an error.
+    expect(note).toHaveClass("app-update-banner__detail");
+    expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
+  });
+
   it("explains an install another surface started", async () => {
     let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
     const desktopApi = {

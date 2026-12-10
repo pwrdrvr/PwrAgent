@@ -94,6 +94,7 @@ export function AppUpdateBanner(props: {
   });
   const [dismissedVersion, setDismissedVersion] = useState<string | undefined>();
   const [restartError, setRestartError] = useState<string | undefined>();
+  const [restartNote, setRestartNote] = useState<string | undefined>();
   const [restarting, setRestarting] = useState(false);
   // A check the operator asked for is running. Only then does the live card
   // show: hourly background checks move the same statuses and must stay
@@ -255,6 +256,7 @@ export function AppUpdateBanner(props: {
       return;
     }
     setRestartError(undefined);
+    setRestartNote(undefined);
     setRestarting(false);
   }, [dismissedVersion, version]);
 
@@ -265,6 +267,7 @@ export function AppUpdateBanner(props: {
     }
     setRestarting(true);
     setRestartError(undefined);
+    setRestartNote(undefined);
     setCancelingInstall(false);
     const result = await desktopApi.installAppUpdate();
     if (result.status === "error") {
@@ -272,6 +275,8 @@ export function AppUpdateBanner(props: {
       setCancelingInstall(false);
       setRestarting(false);
       // A cancel is not an error: the operator got what they asked for.
+      // An installed package still needs the restart, so say so.
+      if (result.installed) setRestartNote(result.message);
       if (result.canceled) return;
       setRestartError(result.message);
       if (result.manualUpdate) {
@@ -429,6 +434,8 @@ export function AppUpdateBanner(props: {
             </p>
             {installCopy ? (
               <p className="app-update-banner__detail">{installCopy.message}</p>
+            ) : restartNote ? (
+              <p className="app-update-banner__detail">{restartNote}</p>
             ) : null}
             {restartError ? (
               <p className="app-update-banner__error">{restartError}</p>
