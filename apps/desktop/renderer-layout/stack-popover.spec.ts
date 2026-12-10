@@ -23,7 +23,10 @@ type RowBox = {
 };
 
 async function measureRows(surface: Locator) {
-  return surface.evaluate((element) => {
+  return surface.evaluate(async (element) => {
+    // Geist can replace the fallback font between opening the two popovers.
+    await document.fonts.ready;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     const box = (node: Element | null | undefined) => node?.getBoundingClientRect().toJSON() as DOMRect | undefined;
     const rows = [...element.querySelectorAll(".stack-display__list > .stack-display__layer")].map((row) => {
       const chip = row.querySelector<HTMLElement>(".pr-chip");

@@ -3027,7 +3027,7 @@ export class AcpSessionReplayNormalizer {
         summary: existing?.type === "activity" ? existing.summary : label,
         status,
         details: [{
-          id: `${id}:detail`,
+          id,
           kind: "command",
           label,
           command: {
@@ -3094,7 +3094,7 @@ export class AcpSessionReplayNormalizer {
       summary: label,
       status,
       details: [{
-        id: `${id}:detail`,
+        id,
         kind: "command",
         label,
         command: {

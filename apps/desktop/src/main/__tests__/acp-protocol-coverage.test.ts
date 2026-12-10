@@ -1433,6 +1433,7 @@ describe("PR #4756 transcript compatibility, Messaging/Federation & MBT/scaling 
       receivedAt: 7,
     });
     const midTerm = normalizer.replay().entries.find((e) => e.id === "acp-terminal:s1:term-utf8");
+    expect(midTerm).toMatchObject({ details: [{ id: "acp-terminal:s1:term-utf8" }] });
     expect(midTerm?.type === "activity" ? midTerm.details[0]?.command?.output : "").toBe("hello ");
 
     normalizer.apply({
