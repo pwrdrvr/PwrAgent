@@ -33,8 +33,8 @@ async function waitForSettingsLayout(page: Page) {
   });
   // Nothing loaded would mean no rule names a bundled face, and the wait
   // above proved nothing.
-  expect(faces.loaded).toBeGreaterThan(0);
-  expect(faces.pending).toEqual([]);
+  expect(faces.loaded, "no bundled face matched the Settings screen's fonts").toBeGreaterThan(0);
+  expect(faces.pending, "bundled faces still loading after the font wait").toEqual([]);
 }
 
 async function openNav(page: Page, options: { theme?: Theme; height?: number } = {}) {
@@ -88,10 +88,10 @@ test("every section row sits one lane gap below the row above it, caret or not",
 });
 
 test("an open sublist starts one lane gap below its row and leaves none when it closes", async ({ page }) => {
-  // Hold the bundled faces back, as a loaded CI runner does. On the Ubuntu
-  // runner the rows are 25px in the fallback face and 26px in Geist, so a
-  // `before` measured ahead of the swap compares the settled rows against
-  // the wrong pitch. `openNav` has to wait the faces out.
+  // Hold the bundled faces back, as a loaded CI runner does, so without the
+  // wait in `waitForSettingsLayout` the `before` rows are likely measured in
+  // the fallback face. Likely, not certain: a slow first render can still let
+  // Geist land first.
   await page.route("**/*.{woff,woff2}", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 500));
     await route.continue();
