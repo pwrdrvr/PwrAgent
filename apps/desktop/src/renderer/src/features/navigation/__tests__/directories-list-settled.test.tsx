@@ -125,6 +125,30 @@ it.each([true, false])("keeps Unpinned reachable after settling the last pin (fo
   expect(Boolean(list().queryByText(unpinned!.title))).toBe(folded);
 });
 
+it("leaves unlinked threads visible without an unsavable Unpinned toggle", () => {
+  const { directories: [directory], threads } = buildLargeDirectoryFixture({
+    pinnedThreadsPerDirectory: 0,
+    unpinnedThreadsPerDirectory: 2,
+    directoryThreadsCollapsed: false,
+  });
+  const [ordinary, settled] = threads.map((thread) => ({ ...thread, linkedDirectories: [] }));
+  render(
+    <DirectoriesList
+      directories={[{ ...directory!, key: "unlinked", kind: "unlinked", label: "No linked directory" }]}
+      threads={[ordinary!, { ...settled!, settledAt: 1_000 }]}
+      selectedItemKey={threadSummaryIdentityKey(ordinary!)}
+      onOpenLaunchpad={async () => undefined}
+      onOpenThreadContextMenu={() => undefined}
+      onSelectThread={() => undefined}
+      onSetDirectoryThreadsCollapsed={async () => undefined}
+    />,
+  );
+  const list = within(screen.getByRole("list", { name: "Threads in No linked directory" }));
+  expect(list.getByText(ordinary!.title)).toBeInTheDocument();
+  expect(list.getByRole("button", { name: "Show settled threads for No linked directory" })).toBeInTheDocument();
+  expect(list.queryByRole("button", { name: /unpinned threads/i })).toBeNull();
+});
+
 it("lists settled roots once the section is opened, and folds it on its own key", () => {
   const { list, order, onSetDirectorySettledCollapsed, onSetDirectoryThreadsCollapsed } = renderProject({ settled: 2, settledCollapsed: false });
   expect(order()).toEqual(["thread 1", "[unpinned]", "thread 2", "thread 3", "[settled]", "thread 4", "thread 5"]);
