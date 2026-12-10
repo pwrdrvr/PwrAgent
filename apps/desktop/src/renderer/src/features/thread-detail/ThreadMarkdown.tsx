@@ -170,6 +170,12 @@ type ThreadMarkdownProps = {
   fileViewerContext?: MarkdownFileViewerContext;
   imageParts?: AppServerThreadImagePart[];
   onOpenImage?: (image: AppServerThreadImagePart) => void;
+  /**
+   * Absolute folder a relative link starts from: a viewed document's own
+   * folder. Without it, relative links resolve against the thread's working
+   * directory, as quoted bare paths do.
+   */
+  relativeLinkBase?: string;
   skills?: AppServerSkillSummary[];
   text: string;
   threadLinkSource?: ThreadLinkSource;
@@ -345,11 +351,14 @@ function TranscriptCode(props: {
     ? undefined
     : candidateUrl;
   const canReferenceFile = !isBlockCode && !insideLink && !props.skill && !candidateUrl;
+  const relativeLinkBase = renderState?.relativeLinkBase;
   const quotedLink = useMemo(
-    () => (canReferenceFile ? quotedFileLink(inlineText) : undefined),
-    [canReferenceFile, inlineText],
+    () => (canReferenceFile ? markdownLinkFileReference(inlineText, relativeLinkBase) : undefined),
+    [canReferenceFile, inlineText, relativeLinkBase],
   );
   useTranscriptFileReference(quotedLink?.reference ?? inlineText, canReferenceFile);
+  const quotedLinkFile = quotedLink ? renderState?.inlineFiles.get(quotedLink.reference) : undefined;
+  const quotedLinkHref = quotedLinkFile ? quotedLink?.href || resolvedFileHref(quotedLinkFile) : "";
 
   // Only inline code on a navigation-capable surface can become a chip; skip
   // the text extraction entirely on block code and on the Activity/Changelog/
@@ -377,11 +386,11 @@ function TranscriptCode(props: {
     return <code className="transcript-message__code" dir="ltr">{props.children}</code>;
   }
 
-  if (quotedLink && renderState?.inlineFiles.has(quotedLink.reference)) {
+  if (quotedLink && quotedLinkHref) {
     // The owner found the file, so the span renders as the link the model
     // meant to write, without the backticks.
     return (
-      <MarkdownExternalAnchor href={quotedLink.href}>
+      <MarkdownExternalAnchor href={quotedLinkHref}>
         {quotedLink.labelIsCode
           ? <code className="transcript-message__code" dir="ltr">{quotedLink.label}</code>
           : quotedLink.label}
@@ -557,6 +566,7 @@ type MarkdownRenderState = {
   skillsByToken: Map<string, AppServerSkillSummary & { path: string }>;
   sharedSkillNames: ReturnType<typeof findSharedSkillNames>;
   inlineFiles: Map<string, ResolvedTranscriptFile>;
+  relativeLinkBase?: string;
   viewLocalFile: (target: MarkdownViewerTarget) => void;
   viewTable: (target: TableDocumentTarget) => void;
   openLocalFileInEditor: (target: LocalFileTarget) => boolean;
@@ -632,6 +642,8 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
     viewSkillMarkdown,
     openLocalFileLink,
     openFileLinkContextMenu,
+    inlineFiles,
+    relativeLinkBase,
   } = useContext(MarkdownRenderContext)!;
   // Navigation membership affects these links, not the parsed document.
   // Subscribe in the leaf so unchanged Markdown is not parsed again.
@@ -645,6 +657,19 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
   const skillPath = localTarget?.path;
   const label = extractTextContent(anchorProps.children).trim();
   const source = sourceForNode(readSource().markdownText, anchorProps.node);
+  // A relative destination has no URL of its own. Once the owner finds the
+  // file it names, the link opens that file.
+  const relativeLink = useMemo(
+    () => (!href && source ? markdownLinkFileReference(source, relativeLinkBase) : undefined),
+    [href, source, relativeLinkBase],
+  );
+  useTranscriptFileReference(relativeLink?.reference ?? "", Boolean(relativeLink));
+  const relativeLinkFile = relativeLink ? inlineFiles.get(relativeLink.reference) : undefined;
+  // Guarded: an empty href would land back in this branch.
+  const relativeLinkHref = relativeLinkFile ? resolvedFileHref(relativeLinkFile) : "";
+  if (relativeLinkHref) {
+    return <MarkdownExternalAnchor {...anchorProps} href={relativeLinkHref} />;
+  }
   const linkedImage = findMarkdownLinkedImagePart(
     imagePartsByPath,
     windowsMarkdownDestinationFromSource(source) ?? href,
@@ -1581,6 +1606,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     skillsByToken,
     sharedSkillNames,
     inlineFiles,
+    relativeLinkBase: props.relativeLinkBase,
     viewLocalFile,
     viewTable: setTableViewerTarget,
     openLocalFileInEditor,
@@ -1601,6 +1627,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     skillsByToken,
     sharedSkillNames,
     inlineFiles,
+    props.relativeLinkBase,
     viewLocalFile,
     openLocalFileInEditor,
     openLocalFileLink,
@@ -1878,6 +1905,7 @@ function MarkdownDocumentModal(props: {
               desktopApi={props.desktopApi}
               directoryPaths={props.directoryPaths}
               fileViewerContext={props.fileViewerContext}
+              relativeLinkBase={splitFilePath(props.target.path).folder || undefined}
               skills={props.skills}
               text={loadState.content}
             />
@@ -2288,34 +2316,45 @@ function localFilePathFromHref(href: string): string | undefined {
   return href.startsWith("/") ? href : undefined;
 }
 
-type QuotedFileLink = {
+type MarkdownLinkFileReference = {
   label: string;
   labelIsCode: boolean;
+  // Empty for a relative destination, which has a URL only once the owner
+  // resolves the file it names.
   href: string;
   reference: string;
 };
 
-type QuotedLinkNode = {
+type MarkdownLinkNode = {
   type: string;
   url?: string;
   value?: string;
-  children?: QuotedLinkNode[];
+  children?: MarkdownLinkNode[];
 };
 
 /**
- * Some models put a whole file link in a code span:
- * `[app.rs](file:///repo/app.rs#L5)`. CommonMark keeps that literal, so the
- * link's path goes to the owner as a file reference, just as a quoted bare
- * path does. The span is parsed as Markdown, so its destination gets the same
- * escapes and percent-encoding as the unquoted link's, and a confirmed file
- * opens the same target.
+ * The local file a single inline Markdown link names, as a reference for the
+ * owner to resolve. Two callers need it:
+ *
+ * - Some models put a whole file link in a code span:
+ *   `[app.rs](file:///repo/app.rs#L5)`. CommonMark keeps that literal.
+ * - A relative link, `[app.rs](src/app.rs)`, has no URL the transcript can
+ *   open until the owner finds the file.
+ *
+ * The text is parsed as Markdown, so the destination gets the same escapes
+ * and percent-encoding as an unquoted link's. A relative destination starts
+ * from `relativeBase` when given, otherwise from the thread's working
+ * directory on the owner.
  */
-function quotedFileLink(text: string): QuotedFileLink | undefined {
-  // Skip the parser unless the whole span could be one inline link.
+function markdownLinkFileReference(
+  text: string,
+  relativeBase: string | undefined,
+): MarkdownLinkFileReference | undefined {
+  // Skip the parser unless the whole text could be one inline link.
   if (!text.startsWith("[") || !text.endsWith(")") || text.includes("\n")) {
     return undefined;
   }
-  const paragraphs = (fromMarkdown(text) as unknown as QuotedLinkNode).children;
+  const paragraphs = (fromMarkdown(text) as unknown as MarkdownLinkNode).children;
   const link = paragraphs?.length === 1 && paragraphs[0]?.type === "paragraph"
     && paragraphs[0].children?.length === 1
     ? paragraphs[0].children[0]
@@ -2330,10 +2369,52 @@ function quotedFileLink(text: string): QuotedFileLink | undefined {
     return undefined;
   }
   const href = normalizeMarkdownUrlValue(link.url);
-  const reference = localFilePathFromHref(href);
+  const reference = href
+    ? localFilePathFromHref(href)
+    : relativeFileReference(link.url, relativeBase);
   return reference
     ? { label, labelIsCode: labelNode?.type === "inlineCode", href, reference }
     : undefined;
+}
+
+function relativeFileReference(
+  destination: string,
+  base: string | undefined,
+): string | undefined {
+  const path = decodeMarkdownDestination(destination.trim());
+  // Only a plain relative path: no scheme, root, home, query, or fragment.
+  // `app.rs:12` is a line suffix, not an `app.rs:` scheme.
+  const withoutLine = path.replace(/:\d+(?:[-:]\d+)?$/, "");
+  if (
+    !withoutLine
+    || /^(?:[a-z][a-z\d+.-]*:|[/\\~#?])/i.test(withoutLine)
+    || isWindowsFilesystemPath(withoutLine)
+  ) {
+    return undefined;
+  }
+  if (!base) {
+    // A link names a file, so it skips the owner's guess at whether a bare
+    // quoted word such as `aéa.rs` is one.
+    return /[\\/]/.test(path) ? path : `./${path}`;
+  }
+  if (!isWindowsFilesystemPath(base)) {
+    return normalizePosixPath(`${base}/${path}`);
+  }
+  return /^[\\/]{2}/.test(base)
+    ? normalizeWindowsUncPath(`${base}/${path}`)
+    : normalizeWindowsDrivePath(`${base}/${path}`);
+}
+
+/** A link to a file the owner resolved, keeping its line or range. */
+function resolvedFileHref(file: ResolvedTranscriptFile): string {
+  const location = file.line === undefined
+    ? ""
+    : file.endLine !== undefined
+      ? `#L${file.line}-L${file.endLine}`
+      : file.column !== undefined
+        ? `#L${file.line}C${file.column}`
+        : `#L${file.line}`;
+  return `${normalizeMarkdownUrlValue(file.path)}${location}`;
 }
 
 function windowsMarkdownDestinationFromSource(source: string | undefined): string | undefined {

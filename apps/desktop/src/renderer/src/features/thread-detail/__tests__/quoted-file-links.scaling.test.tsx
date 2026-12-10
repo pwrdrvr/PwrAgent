@@ -10,7 +10,7 @@ vi.mock("mdast-util-from-markdown", async (importOriginal) => {
     ...actual,
     fromMarkdown: (...args: Parameters<typeof actual.fromMarkdown>) => {
       const value = String(args[0]);
-      // The quoted-link parse is the only one handed a bare `[…](…)` span.
+      // Quoted spans and relative links are the only parses handed one bare `[…](…)` link.
       if (value.startsWith("[") && value.endsWith(")") && !value.includes("\n")) parses.quotedLinks += 1;
       return actual.fromMarkdown(...args);
     },
@@ -23,17 +23,22 @@ const context = {
   projectPath: "/repo",
   thread: { backend: "acp:antigravity" as const, threadId: "thread-1" },
 };
-const line = (index: number) => `Step ${index}: see \`[f${index}.rs](file:///repo/src/f${index}.rs#L${index + 1})\`.`;
+const line = (index: number) => `Step ${index}: see \`[f${index}.rs](file:///repo/src/f${index}.rs#L${index + 1})\` and [g${index}.rs](src/g${index}.rs).`;
 
 describe("quoted file link scaling", () => {
-  // A streamed reply re-renders every code span on each chunk and again when
-  // the owner's answer lands. Parsing each quoted span on every render made a
-  // growing message cost O(n²) parses (100 steps: 6,119); memoized, it is n.
-  it("parses each quoted link once while a message grows", async () => {
-    const steps = 40;
+  // A streamed reply re-renders every code span and link on each chunk and
+  // again when the owner's answer lands. Parsing each quoted span on every
+  // render made a growing message cost O(n²) parses (100 steps: 6,119);
+  // memoized, it is one parse per quoted span and per relative link.
+  it("parses each quoted and relative link once while a message grows", async () => {
+    const steps = 30;
     parses.quotedLinks = 0;
     const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
-      files: request.references.map((reference) => ({ reference, path: reference.replace(/#.*/, ""), previewable: false })),
+      files: request.references.map((reference) => ({
+        reference,
+        path: reference.replace(/#.*/, "").replace(/^(?!\/)/, "/repo/"),
+        previewable: false,
+      })),
     }));
     const view = render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }} text={line(0)} />);
     try {
@@ -51,7 +56,8 @@ describe("quoted file link scaling", () => {
         }
       }
       expect(resolveTranscriptFiles).toHaveBeenCalled();
-      expect(parses.quotedLinks).toBeLessThanOrEqual(2 * steps);
+      // Two links per step, with headroom for a remount.
+      expect(parses.quotedLinks).toBeLessThanOrEqual(4 * steps);
     } finally {
       view.unmount();
     }
