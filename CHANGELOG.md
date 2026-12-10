@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.17 - 2026-12-09
+
+- Threads - Keep Unpinned reachable after settling the last pinned thread, and let Codex follow-ups proceed when thread listings are stale.
+- Factory and Forge - Preserve focus after purging a Factory item and keep generated branch names valid. Isolate merge preflight checks, report forge cooldowns, and reduce REST requests during watches.
+- Federation and Linear - Avoid duplicate Federation launch notifications and keep simultaneous Linear paste sessions from revoking each other.
+- Settings and Transcript - Keep Settings selects styled consistently, improve card spacing, and align transcript chip labels with surrounding text.
+
 ## v1.6.16 - 2026-12-09
 
 - Factory - Adopt work managed outside Factory, scope intake to Linear projects, and search beyond the first 30 projects. Reuse build caches through a bounded worktree pool and support opening pull requests through local delivery.
