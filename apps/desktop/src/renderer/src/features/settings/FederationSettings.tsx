@@ -3,6 +3,7 @@ import { Select, type SelectOption } from "../../components/Select";
 import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationPeerCapabilities } from "./FederationPeerCapabilities";
+import { OutpostModelProxiesSettings } from "./OutpostModelProxiesSettings";
 import { usePendingIds } from "./usePendingIds";
 import { useActionErrors } from "./useActionErrors";
 import { FederationTailscaleSection } from "./FederationTailscaleSection";
@@ -1876,6 +1877,20 @@ export function FederationSettings(props: FederationSettingsProps) {
         )}
         {transferTooltip.tooltipNode}
       </SettingsSection>
+
+      <OutpostModelProxiesSettings
+        desktopApi={props.desktopApi}
+        snapshot={props.snapshot}
+        peers={effectiveHealth.peers}
+        initialRuntime={
+          effectiveHealth.outpostModelProxies
+            ? { proxies: effectiveHealth.outpostModelProxies }
+            : undefined
+        }
+        saving={props.saving}
+        onWriteConfig={props.onWriteConfig}
+        onSettingsChanged={props.onSettingsChanged}
+      />
 
       <SettingsSection
         sectionId="activity"

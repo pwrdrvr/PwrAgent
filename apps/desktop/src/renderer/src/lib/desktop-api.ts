@@ -827,6 +827,9 @@ import type {
   ReadFederationDiagnosticsResponse,
   ReadOutpostHostPolicyRequest,
   ReadOutpostHostPolicyResponse,
+  ReadOutpostModelProxiesResponse,
+  SetOutpostModelProxyPlaceholderRequest,
+  SetOutpostModelProxyPlaceholderResponse,
   ReadFederationPinImpactRequest,
   ReadFederationPinImpactResponse,
   ReadFederationTailscaleStatusRequest,
@@ -1297,6 +1300,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openFederationActivity?: () => Promise<void>;
   setFederationActivityTopmost?: (enabled: boolean) => Promise<boolean>;
   readOutpostHostPolicy?: (request: ReadOutpostHostPolicyRequest) => Promise<ReadOutpostHostPolicyResponse>;
+  readOutpostModelProxies?: () => Promise<ReadOutpostModelProxiesResponse>;
+  reconcileOutpostModelProxies?: () => Promise<ReadOutpostModelProxiesResponse>;
+  setOutpostModelProxyPlaceholder?: (
+    request: SetOutpostModelProxyPlaceholderRequest,
+  ) => Promise<SetOutpostModelProxyPlaceholderResponse>;
   readFederationHealth?: (
     request?: ReadFederationHealthRequest,
   ) => Promise<ReadFederationHealthResponse>;

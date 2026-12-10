@@ -1,0 +1,466 @@
+/**
+ * Host-owned model key proxy contracts, validation, and migration helpers
+ * for contained PwrAgent Outposts.
+ *
+ * Security invariants:
+ * - Real upstream API keys live ONLY in host PwrAgent Secure Storage
+ *   (`[[api_keys.keys]]` -> encrypted `state.db` slot `apiKey:<id>`).
+ * - Proxy placeholder tokens live ONLY in host PwrAgent Secure Storage
+ *   (`outpostModelProxyPlaceholders`) and in the authorized Outpost's
+ *   provider `base_url`. They are NEVER written to host `config.toml`,
+ *   snapshots, logs, diagnostics, or launch arguments.
+ * - `OutpostModelProxyConfig` (in host `config.toml` under
+ *   `[[federation.outpost_model_proxies]]`) holds ONLY non-secret routing
+ *   and authorization metadata.
+ * - Wildcard listen hosts (`0.0.0.0`, `::`, `*`) are forbidden so the proxy
+ *   is never accidentally exposed to an untrusted LAN.
+ */
+
+import { isValidApiKeyId } from "./api-keys";
+import { isFederationInstanceId, type FederationPeerRole } from "./contracts/federation";
+
+// `packages/shared` compiles without DOM or Node types; every target runtime
+// provides the WHATWG URL global.
+type ParsedUrl = {
+  protocol: string;
+  hostname: string;
+  port: string;
+  pathname: string;
+  username: string;
+  password: string;
+  search: string;
+  hash: string;
+  origin: string;
+  toString(): string;
+};
+declare const URL: new (input: string) => ParsedUrl;
+
+export const OUTPOST_MODEL_PROXY_LIMIT = 16;
+export const DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST = "127.0.0.1";
+export const DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT = 8787;
+export const MIN_OUTPOST_MODEL_PROXY_PLACEHOLDER_LENGTH = 8;
+export const MAX_OUTPOST_MODEL_PROXY_PLACEHOLDER_LENGTH = 256;
+
+const PROXY_ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+const WILDCARD_LISTEN_HOSTS = new Set(["0.0.0.0", "::", "[::]", "*", "0:0:0:0:0:0:0:0"]);
+const IPV4_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const IPV6_PATTERN = /^[0-9a-fA-F:]+$/;
+
+/** Non-secret configuration stored in host `config.toml` under `[[federation.outpost_model_proxies]]`. */
+export type OutpostModelProxyConfig = {
+  /** Stable proxy id, e.g. `refuseless`. */
+  id: string;
+  /** Human display name, e.g. `Refuseless`. */
+  name: string;
+  /** Whether host PwrAgent should serve this proxy. Defaults to true. */
+  enabled?: boolean;
+  /** Federation instance ID of the single authorized Outpost. */
+  authorizedPeerId: string;
+  /** Upstream OpenAI Responses-compatible base URL (no credentials/query/hash). */
+  upstreamUrl: string;
+  /** Host bind address (loopback or explicit non-wildcard interface IP; default `127.0.0.1`). */
+  listenHost?: string;
+  /** Host TCP port (`1..65535`; default `8787`). */
+  listenPort?: number;
+  /** Named API key id from `[[api_keys.keys]]` stored in host Secure Storage. */
+  apiKeyId?: string;
+  /** Display-only masked fingerprint of the stored placeholder (never the token). */
+  placeholderFingerprint?: string;
+};
+
+/** Renderer-safe settings snapshot entry. Never carries raw API keys or placeholders. */
+export type DesktopOutpostModelProxySnapshotEntry = OutpostModelProxyConfig & {
+  hasPlaceholder: boolean;
+  placeholderError?: string;
+  hasApiKey: boolean;
+  apiKeyError?: string;
+};
+
+export type OutpostModelProxyStatusCode =
+  | "listening"
+  | "disabled"
+  | "standby"
+  | "federation_disabled"
+  | "missing_api_key"
+  | "api_key_unreadable"
+  | "api_key_ineligible"
+  | "missing_placeholder"
+  | "placeholder_unreadable"
+  | "peer_not_enrolled"
+  | "peer_revoked"
+  | "duplicate_placeholder"
+  | "bind_failed";
+
+export type OutpostModelProxyStatusEntry = {
+  id: string;
+  name: string;
+  authorizedPeerId: string;
+  authorizedPeerLabel?: string;
+  authorizedPeerRole?: FederationPeerRole;
+  authorizedPeerConnected?: boolean;
+  upstreamOrigin: string;
+  listenHost: string;
+  listenPort: number;
+  boundPort?: number;
+  state: "listening" | "degraded" | "stopped";
+  code: OutpostModelProxyStatusCode;
+  /** Actionable operator-facing guidance. Never contains credentials or placeholders. */
+  actionableMessage: string;
+  lastStartedAt?: number;
+  lastRequestAt?: number;
+  requestCount: number;
+  rejectedCount: number;
+  lastRejectionReason?: string;
+  lastRejectionAt?: number;
+  lastError?: string;
+};
+
+export type OutpostModelProxyRuntimeSnapshot = {
+  proxies: OutpostModelProxyStatusEntry[];
+};
+
+export function isValidOutpostModelProxyId(value: unknown): value is string {
+  return typeof value === "string" && PROXY_ID_PATTERN.test(value);
+}
+
+export function suggestOutpostModelProxyId(
+  base: string,
+  taken: ReadonlySet<string>,
+): string {
+  const stem = base
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/gu, "-")
+    .replace(/^[^a-z]+/u, "")
+    .replace(/-+$/u, "")
+    .slice(0, 32)
+    .replace(/-+$/u, "") || "proxy";
+  const free = (id: string) => isValidOutpostModelProxyId(id) && !taken.has(id);
+  if (free(stem)) return stem;
+  for (let suffix = 2; ; suffix += 1) {
+    const tail = `-${suffix}`;
+    const id = `${stem.slice(0, 32 - tail.length).replace(/-+$/u, "")}${tail}`;
+    if (free(id)) return id;
+  }
+}
+
+export function validateOutpostModelProxyUpstreamUrl(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error("An Outpost model proxy needs an upstream URL.");
+  }
+  let url: ParsedUrl;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new Error("The upstream URL is not a valid URL.");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("The upstream URL must use http or https.");
+  }
+  if (url.username || url.password) {
+    throw new Error("Store the API key in Secure Storage, not in the upstream URL.");
+  }
+  if (url.search || url.hash) {
+    throw new Error("The upstream URL cannot include a query string or fragment.");
+  }
+  return url.toString().replace(/\/+$/, "");
+}
+
+function isValidIpv4(host: string): boolean {
+  const match = IPV4_PATTERN.exec(host);
+  if (!match) return false;
+  return match.slice(1).every((octet) => {
+    const n = Number(octet);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function isValidIpv6(host: string): boolean {
+  const stripped = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  return stripped.includes(":") && IPV6_PATTERN.test(stripped);
+}
+
+/**
+ * Validate the host bind address. Loopback (`127.0.0.1`, `::1`, `localhost`)
+ * and explicit non-wildcard interface IPs (such as a Docker bridge IP on Linux)
+ * are allowed. Wildcards (`0.0.0.0`, `::`, `*`) are refused so the proxy is
+ * never exposed to an untrusted LAN.
+ */
+export function validateOutpostModelProxyListenHost(value: unknown): string {
+  if (value === undefined || value === null || value === "") {
+    return DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
+  }
+  if (typeof value !== "string") {
+    throw new Error("Listen host must be a string.");
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
+  const lowered = trimmed.toLowerCase();
+  if (WILDCARD_LISTEN_HOSTS.has(lowered)) {
+    throw new Error("Listen host cannot be a wildcard address (0.0.0.0 or ::). Use 127.0.0.1 or a specific bridge IP.");
+  }
+  if (/[\s/?#\\\0\r\n]/u.test(trimmed)) {
+    throw new Error("Listen host contains invalid characters.");
+  }
+  if (lowered === "localhost") return "127.0.0.1";
+  if (isValidIpv4(trimmed)) return trimmed;
+  if (isValidIpv6(trimmed)) {
+    return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  }
+  throw new Error("Listen host must be 127.0.0.1, ::1, or a specific IP address.");
+}
+
+export function validateOutpostModelProxyListenPort(value: unknown): number {
+  if (value === undefined || value === null || value === "") {
+    return DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
+  }
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 65_535) {
+    throw new Error("Listen port must be a whole number from 1 to 65535.");
+  }
+  return value;
+}
+
+/**
+ * Validate a placeholder token for an Outpost model proxy.
+ * Placeholders appear as the first path segment of the Outpost provider's
+ * `base_url` (`http://<egress>:<port>/<placeholder>/v1`), so they must be
+ * single, non-empty URL path segments without traversal or control characters.
+ */
+export function validateOutpostModelProxyPlaceholder(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new Error("Placeholder token must be a string.");
+  }
+  const trimmed = value.trim();
+  if (trimmed.length < MIN_OUTPOST_MODEL_PROXY_PLACEHOLDER_LENGTH) {
+    throw new Error(`Placeholder token must be at least ${MIN_OUTPOST_MODEL_PROXY_PLACEHOLDER_LENGTH} characters.`);
+  }
+  if (trimmed.length > MAX_OUTPOST_MODEL_PROXY_PLACEHOLDER_LENGTH) {
+    throw new Error(`Placeholder token must be at most ${MAX_OUTPOST_MODEL_PROXY_PLACEHOLDER_LENGTH} characters.`);
+  }
+  if (trimmed === "." || trimmed === ".." || /[\s/?#%\\\0\r\n]/u.test(trimmed)) {
+    throw new Error("Placeholder token must be a single URL-safe token without spaces, slashes, or percent escapes.");
+  }
+  return trimmed;
+}
+
+export function validateOutpostModelProxies(value: unknown): OutpostModelProxyConfig[] {
+  if (!Array.isArray(value) || value.length > OUTPOST_MODEL_PROXY_LIMIT) {
+    throw new Error(`federation.outpost_model_proxies must contain at most ${OUTPOST_MODEL_PROXY_LIMIT} proxies.`);
+  }
+  const seen = new Set<string>();
+  return value.map((raw, index) => {
+    const label = `federation.outpost_model_proxies[${index}]`;
+    const entry = raw && typeof raw === "object" && !Array.isArray(raw)
+      ? raw as Record<string, unknown>
+      : undefined;
+    if (!entry) throw new Error(`${label} must be a table.`);
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!isValidOutpostModelProxyId(id)) {
+      throw new Error(`${label}.id must start with a lowercase letter and use only lowercase letters, digits, _ or -.`);
+    }
+    if (seen.has(id)) throw new Error(`${label}.id "${id}" is used twice.`);
+    seen.add(id);
+    const name = typeof entry.name === "string" && entry.name.trim()
+      ? entry.name.trim().slice(0, 60)
+      : id;
+    const enabled = entry.enabled === undefined ? true : Boolean(entry.enabled);
+    const authorizedPeerId = typeof entry.authorizedPeerId === "string" ? entry.authorizedPeerId.trim() : "";
+    if (!isFederationInstanceId(authorizedPeerId)) {
+      throw new Error(`${label}.authorizedPeerId must be a valid Federation instance ID.`);
+    }
+    const upstreamUrl = validateOutpostModelProxyUpstreamUrl(entry.upstreamUrl);
+    const listenHost = validateOutpostModelProxyListenHost(entry.listenHost);
+    const listenPort = validateOutpostModelProxyListenPort(entry.listenPort);
+    const apiKeyId = typeof entry.apiKeyId === "string" ? entry.apiKeyId.trim() : undefined;
+    if (apiKeyId !== undefined && apiKeyId !== "" && !isValidApiKeyId(apiKeyId)) {
+      throw new Error(`${label}.apiKeyId must be a valid API key id.`);
+    }
+    const placeholderFingerprint = typeof entry.placeholderFingerprint === "string"
+      && entry.placeholderFingerprint.trim().length > 0
+      && entry.placeholderFingerprint.trim().length <= 64
+      && !/[\0\r\n]/u.test(entry.placeholderFingerprint)
+      ? entry.placeholderFingerprint.trim()
+      : undefined;
+    return {
+      id,
+      name,
+      enabled,
+      authorizedPeerId,
+      upstreamUrl,
+      listenHost,
+      listenPort,
+      ...(apiKeyId ? { apiKeyId } : {}),
+      ...(placeholderFingerprint ? { placeholderFingerprint } : {}),
+    };
+  });
+}
+
+export type LegacyOutpostModelProxyMigrationParse = {
+  id?: string;
+  name?: string;
+  upstreamUrl?: string;
+  listenHost?: string;
+  listenPort?: number;
+  /** Extracted placeholder token (secret; caller must persist only in Secure Storage). */
+  placeholder?: string;
+  warnings: string[];
+};
+
+function stripOptionalQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith("\"") && trimmed.endsWith("\""))
+    || (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function parseProviderBaseUrlForMigration(rawUrl: string): {
+  listenPort?: number;
+  placeholder?: string;
+} {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return {};
+    const port = parsed.port ? Number(parsed.port) : undefined;
+    const listenPort = port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65_535
+      ? port
+      : undefined;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const candidate = segments[0];
+    if (!candidate) return { ...(listenPort ? { listenPort } : {}) };
+    const decoded = decodeURIComponent(candidate);
+    const placeholder = validateOutpostModelProxyPlaceholder(decoded);
+    return {
+      ...(listenPort ? { listenPort } : {}),
+      placeholder,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Parse an existing Outpost proxy configuration for one-step migration into
+ * host PwrAgent ownership. Accepts any combination of:
+ * - Legacy `.env` lines (`MODEL_PROXY_UPSTREAM`, `MODEL_PROXY_PLACEHOLDER`, `MODEL_PROXY_LISTEN`)
+ * - Outpost `config.toml` `[[models.codex.providers]]` block (`id`, `name`, `base_url`)
+ * - A standalone Outpost provider `base_url` (`http://pwragent-outpost-egress:8787/<placeholder>/v1`)
+ * - A standalone placeholder token (`ph_...`)
+ *
+ * Security: never extracts or returns a raw `MODEL_PROXY_API_KEY` into non-secret
+ * fields; emits a warning reminding the operator to store the key in PwrAgent's
+ * Secure Storage (API Keys) instead.
+ */
+export function parseLegacyOutpostModelProxyInput(rawInput: string): LegacyOutpostModelProxyMigrationParse {
+  const result: LegacyOutpostModelProxyMigrationParse = { warnings: [] };
+  const trimmed = rawInput.trim();
+  if (!trimmed) return result;
+
+  const lines = trimmed.split(/\r?\n/u);
+  let matchedStructured = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("[")) continue;
+
+    // Key = value (TOML or .env)
+    const eqIndex = line.indexOf("=");
+    if (eqIndex > 0) {
+      const key = line.slice(0, eqIndex).trim();
+      const rawValue = stripOptionalQuotes(line.slice(eqIndex + 1));
+      if (!rawValue) continue;
+
+      if (key === "MODEL_PROXY_API_KEY" || key === "MODEL_PROXY_API_KEY_FILE") {
+        matchedStructured = true;
+        result.warnings.push(
+          `Ignored ${key} from pasted text. Add the real upstream API key directly in PwrAgent Secure Storage (API Keys) and remove any plaintext key from .env files.`,
+        );
+        continue;
+      }
+      if (key === "MODEL_PROXY_UPSTREAM") {
+        matchedStructured = true;
+        try {
+          result.upstreamUrl = validateOutpostModelProxyUpstreamUrl(rawValue);
+        } catch (error) {
+          result.warnings.push(error instanceof Error ? error.message : "Invalid MODEL_PROXY_UPSTREAM.");
+        }
+        continue;
+      }
+      if (key === "MODEL_PROXY_PLACEHOLDER") {
+        matchedStructured = true;
+        try {
+          result.placeholder = validateOutpostModelProxyPlaceholder(rawValue);
+        } catch (error) {
+          result.warnings.push(error instanceof Error ? error.message : "Invalid MODEL_PROXY_PLACEHOLDER.");
+        }
+        continue;
+      }
+      if (key === "MODEL_PROXY_LISTEN") {
+        matchedStructured = true;
+        const lastColon = rawValue.lastIndexOf(":");
+        if (lastColon > 0) {
+          const hostPart = rawValue.slice(0, lastColon);
+          const portPart = Number(rawValue.slice(lastColon + 1));
+          try {
+            result.listenHost = validateOutpostModelProxyListenHost(hostPart);
+          } catch (error) {
+            result.warnings.push(
+              `${error instanceof Error ? error.message : "Invalid listen host."} Defaulting to ${DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST}.`,
+            );
+            result.listenHost = DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
+          }
+          try {
+            result.listenPort = validateOutpostModelProxyListenPort(portPart);
+          } catch (error) {
+            result.warnings.push(error instanceof Error ? error.message : "Invalid listen port.");
+          }
+        }
+        continue;
+      }
+      if (key === "id") {
+        matchedStructured = true;
+        if (isValidOutpostModelProxyId(rawValue)) result.id = rawValue;
+        continue;
+      }
+      if (key === "name") {
+        matchedStructured = true;
+        result.name = rawValue.slice(0, 60);
+        continue;
+      }
+      if (key === "base_url") {
+        matchedStructured = true;
+        const parsed = parseProviderBaseUrlForMigration(rawValue);
+        if (parsed.listenPort && result.listenPort === undefined) result.listenPort = parsed.listenPort;
+        if (parsed.placeholder && result.placeholder === undefined) result.placeholder = parsed.placeholder;
+        continue;
+      }
+    }
+  }
+
+  // Fallback for single-line URL or single-line raw placeholder token.
+  if (!matchedStructured && lines.length === 1) {
+    if (/^https?:\/\//iu.test(trimmed)) {
+      const parsed = parseProviderBaseUrlForMigration(trimmed);
+      if (parsed.listenPort !== undefined) result.listenPort = parsed.listenPort;
+      if (parsed.placeholder !== undefined) result.placeholder = parsed.placeholder;
+    } else {
+      try {
+        result.placeholder = validateOutpostModelProxyPlaceholder(trimmed);
+      } catch (error) {
+        result.warnings.push(error instanceof Error ? error.message : "Could not parse input.");
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Redact the leading placeholder segment from a proxy request path so logs and
+ * diagnostics never contain the bearer placeholder token.
+ */
+export function redactOutpostModelProxyPath(rawUrl: string | undefined): string {
+  return (rawUrl || "").replace(/^\/[^/?#]+/u, "/<token>");
+}

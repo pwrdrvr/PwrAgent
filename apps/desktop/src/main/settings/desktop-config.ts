@@ -62,6 +62,10 @@ import {
   validateCodexModelProviders,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import {
+  validateOutpostModelProxies,
+  type OutpostModelProxyConfig,
+} from "@pwragent/shared/outpost-model-proxy";
 import { validateLocalModelIds } from "@pwragent/shared/local-model-pricing";
 import {
   MATHOS_PLATFORM_DEFAULT_ORIGIN,
@@ -89,6 +93,7 @@ import {
   parseApiKeyConfigRecords,
   unbindCodexProviderKeysOnOriginChange,
   unbindDecisionLocalKeyOnOriginChange,
+  unbindOutpostModelProxyKeysOnOriginChange,
 } from "./api-keys-config";
 import { parseTelegramConnections, telegramConnectionConfigRows } from "./telegram-connections-config";
 import { normalizeOpenAIDecisionsAccountId } from "@pwragent/shared/openai-decisions";
@@ -365,6 +370,7 @@ export type DesktopSettingsConfig = {
     cloudflareAccessServiceAuthEnabled?: boolean;
     cloudflareAccessOAuthEnabled?: boolean;
     cloudflareGatewayEnabled?: boolean;
+    outpostModelProxies?: OutpostModelProxyConfig[];
   };
   messaging?: {
     enabled?: boolean;
@@ -1894,6 +1900,13 @@ export function desktopSettingsPatchToEdits(
       });
     }
   }
+  if (patch.federation?.outpostModelProxies !== undefined) {
+    const validated = unbindOutpostModelProxyKeysOnOriginChange(
+      validateOutpostModelProxies(patch.federation.outpostModelProxies),
+      currentTables?.["federation"]?.outpost_model_proxies,
+    );
+    edits.push(...outpostModelProxyTableEdits(validated));
+  }
 
   if (patch.messaging?.inputDebounceMs !== undefined) {
     set(["messaging", "input_debounce_ms"], patch.messaging.inputDebounceMs);
@@ -3073,6 +3086,9 @@ function normalizeDesktopConfig(
       ),
       cloudflareAccessOAuthEnabled: readBoolean(
         federation?.cloudflare_access_oauth_enabled,
+      ),
+      outpostModelProxies: readOutpostModelProxies(
+        federation?.outpost_model_proxies,
       ),
     },
     messaging: {
@@ -5339,6 +5355,55 @@ function codexModelProviderTableEdits(
     metadataRows.length
       ? { op: "setTableArray", path: ["models", "codex", "provider_model_metadata"], value: metadataRows }
       : { op: "deleteTableArray", path: ["models", "codex", "provider_model_metadata"] },
+  ];
+}
+
+function readOutpostModelProxies(
+  value: unknown,
+): OutpostModelProxyConfig[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error("federation.outpost_model_proxies must be a table array.");
+  }
+  const rows = validateOutpostModelProxies(value.map((row) => {
+    const entry = row && typeof row === "object" && !Array.isArray(row)
+      ? row as Record<string, unknown>
+      : {};
+    return {
+      id: entry.id,
+      name: entry.name,
+      ...(entry.enabled === undefined ? {} : { enabled: entry.enabled }),
+      authorizedPeerId: entry.authorized_peer_id,
+      upstreamUrl: entry.upstream_url,
+      ...(entry.listen_host === undefined ? {} : { listenHost: entry.listen_host }),
+      ...(entry.listen_port === undefined ? {} : { listenPort: entry.listen_port }),
+      ...(entry.api_key_id === undefined ? {} : { apiKeyId: entry.api_key_id }),
+      ...(entry.placeholder_fingerprint === undefined
+        ? {}
+        : { placeholderFingerprint: entry.placeholder_fingerprint }),
+    };
+  }));
+  return rows.length > 0 ? rows : undefined;
+}
+
+function outpostModelProxyTableEdits(
+  proxies: readonly OutpostModelProxyConfig[],
+): TomlEdit[] {
+  const rows = proxies.map((proxy) => ({
+    id: proxy.id,
+    name: proxy.name,
+    ...(proxy.enabled === false ? { enabled: false } : {}),
+    authorized_peer_id: proxy.authorizedPeerId,
+    upstream_url: proxy.upstreamUrl,
+    ...(proxy.listenHost ? { listen_host: proxy.listenHost } : {}),
+    ...(proxy.listenPort !== undefined ? { listen_port: proxy.listenPort } : {}),
+    ...(proxy.apiKeyId ? { api_key_id: proxy.apiKeyId } : {}),
+    ...(proxy.placeholderFingerprint ? { placeholder_fingerprint: proxy.placeholderFingerprint } : {}),
+  }));
+  return [
+    rows.length
+      ? { op: "setTableArray", path: ["federation", "outpost_model_proxies"], value: rows }
+      : { op: "deleteTableArray", path: ["federation", "outpost_model_proxies"] },
   ];
 }
 

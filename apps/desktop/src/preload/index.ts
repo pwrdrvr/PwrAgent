@@ -950,6 +950,9 @@ import type {
   ReadFederationHealthResponse,
   ReadOutpostHostPolicyRequest,
   ReadOutpostHostPolicyResponse,
+  ReadOutpostModelProxiesResponse,
+  SetOutpostModelProxyPlaceholderRequest,
+  SetOutpostModelProxyPlaceholderResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -1319,6 +1322,9 @@ import {
   FEDERATION_GET_HEALTH_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
   FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
+  FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL,
+  FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
+  FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_GENERATE_INVITE_CHANNEL,
   FEDERATION_IMPORT_INVITE_CHANNEL,
@@ -2288,6 +2294,14 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FEDERATION_GET_HEALTH_CHANNEL, request),
   readOutpostHostPolicy: async (request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> =>
     await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL, request),
+  readOutpostModelProxies: async (): Promise<ReadOutpostModelProxiesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL),
+  reconcileOutpostModelProxies: async (): Promise<ReadOutpostModelProxiesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL),
+  setOutpostModelProxyPlaceholder: async (
+    request: SetOutpostModelProxyPlaceholderRequest,
+  ): Promise<SetOutpostModelProxyPlaceholderResponse> =>
+    await ipcRenderer.invoke(FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL, request),
   remoteProject: ((instanceId, request) =>
     ipcRenderer.invoke(FEDERATION_REMOTE_PROJECT_CHANNEL, instanceId, request)) satisfies InvokeRemoteProject,
   readFederationInstanceLoad: async (

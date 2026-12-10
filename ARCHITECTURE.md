@@ -943,6 +943,16 @@ before the host closes profile state. Both hosts use the profile file heartbeat,
 and the portable Outpost bundle loads its pinned native SQLite dependency at
 runtime. Configured enablement and effective runtime ownership remain separate.
 
+Host-owned Outpost model proxies (`OutpostModelProxyManager` /
+`OutpostModelProxyListener`) run directly in-process inside
+`DesktopFederationRuntime` under that same federation lease: host PwrAgent
+reads the upstream API key (`outpost_model_proxy` feature in the API Key Vault)
+and placeholder token from host Secure Storage, binds only explicit non-wildcard
+host addresses, reconciles in-place on key/placeholder/peer updates without
+restarting peer WebSocket sessions, enforces live Outpost peer enrollment and
+revocation on every HTTP request and WebSocket upgrade, and stops listeners
+before releasing the federation lease.
+
 The earlier Outpost runtime's v81 migration added owner-job acceptance and
 outcome metadata. It validated host identity, backed up legacy jobs and threads,
 and imported both in one FULL-durability transaction before retiring the matching

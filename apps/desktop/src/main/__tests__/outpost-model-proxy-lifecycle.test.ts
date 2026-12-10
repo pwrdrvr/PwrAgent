@@ -1,0 +1,467 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import net, { type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
+import {
+  parseLegacyOutpostModelProxyInput,
+  type OutpostModelProxyConfig,
+} from "@pwragent/shared/outpost-model-proxy";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  OutpostModelProxyManager,
+  type OutpostModelProxyFederationGate,
+  type OutpostModelProxyPeerCheck,
+} from "../federation/outpost-model-proxy-manager";
+import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
+import { DesktopSettingsService } from "../settings/desktop-settings-service";
+import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
+import { StateDb } from "../state/state-db";
+
+const AUTHORIZED_OUTPOST_ID = "4f9b407d-2bb9-4893-9b98-28b88952a3de";
+const OTHER_OUTPOST_ID = "88888888-2bb9-4893-9b98-28b88952a3de";
+const REAL_UPSTREAM_KEY = "sk-refuseless-host-owned-secret-0123456789";
+const MIGRATED_PLACEHOLDER = "ph_existing9876543210abcdef";
+
+function createTestEncryption() {
+  return {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => "safeStorage",
+    encryptString: (value: string) => Buffer.from(`enc:${Buffer.from(value, "utf8").toString("base64")}`, "utf8"),
+    decryptString: (ciphertext: Buffer) => {
+      const text = ciphertext.toString("utf8");
+      if (!text.startsWith("enc:")) throw new Error("invalid ciphertext");
+      return Buffer.from(text.slice(4), "base64").toString("utf8");
+    },
+  };
+}
+
+function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+async function httpJsonRequest(
+  url: string,
+  options: { method?: string; body?: string; headers?: Record<string, string> } = {},
+): Promise<{ status: number; body: string }> {
+  const target = new URL(url);
+  return await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: target.hostname,
+        port: Number(target.port),
+        method: options.method ?? "GET",
+        path: `${target.pathname}${target.search}`,
+        headers: options.headers,
+        agent: false,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => { body += chunk; });
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      },
+    );
+    req.on("error", reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+describe("durable host-owned Outpost model proxy lifecycle", () => {
+  let rootDir: string;
+  let upstreamServer: http.Server;
+  let upstreamUrl: string;
+  let upstreamSeen: Array<{ method: string; url: string; authorization?: string; body: string }>;
+  const cleanup: Array<() => Promise<void> | void> = [];
+
+  beforeEach(async () => {
+    rootDir = mkdtempSync(path.join(tmpdir(), "pwragent-outpost-proxy-"));
+    upstreamSeen = [];
+    upstreamServer = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk: string) => { body += chunk; });
+      req.on("end", () => {
+        upstreamSeen.push({
+          method: req.method ?? "GET",
+          url: req.url ?? "",
+          authorization: req.headers.authorization,
+          body,
+        });
+        if (req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "refuseless-benign-1" }] }));
+          return;
+        }
+        if (req.url === "/v1/responses") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: "resp_1", output_text: "ok-from-mock-upstream" }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    upstreamUrl = `http://127.0.0.1:${upstreamPort}/v1`;
+  });
+
+  afterEach(async () => {
+    for (const fn of cleanup.splice(0).reverse()) {
+      await fn();
+    }
+    await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    rmSync(rootDir, { force: true, recursive: true });
+  });
+
+  function openHostProfile(options: {
+    profileDir: string;
+    gate?: () => OutpostModelProxyFederationGate;
+    peers: Map<string, { label: string; role: FederationPeerRole; revoked?: boolean; connected?: boolean }>;
+    encryptionAvailable?: boolean;
+  }) {
+    const configPath = path.join(options.profileDir, "config.toml");
+    const dbPath = path.join(options.profileDir, "state", "state.db");
+    const stateDb = StateDb.open(dbPath);
+    const encryption = createTestEncryption();
+    if (options.encryptionAvailable === false) {
+      encryption.isEncryptionAvailable = () => false;
+    }
+    const secretStore = new DbBackedSafeStorageSecretStore(encryption, stateDb);
+    const configStore = new DesktopConfigStore({
+      configPath,
+      appVersion: "1.6.16",
+    });
+    const settings = new DesktopSettingsService({
+      configStore,
+      configPath,
+      secretStore,
+    });
+    const logEvents: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const manager = new OutpostModelProxyManager({
+      readConfigs: () => settings.resolveOutpostModelProxies(),
+      readPlaceholder: (proxyId) => settings.readOutpostModelProxyPlaceholder(proxyId),
+      resolveApiKey: (proxy) => settings.resolveOutpostModelProxyApiKey(proxy),
+      readFederationGate: options.gate ?? (() => ({ allowed: true })),
+      authorizePeer: (peerId): OutpostModelProxyPeerCheck => {
+        const peer = options.peers.get(peerId);
+        if (!peer) return { authorized: false, code: "peer_not_enrolled" };
+        if (peer.revoked) {
+          return { authorized: false, code: "peer_revoked", label: peer.label, role: peer.role, connected: false };
+        }
+        return { authorized: true, label: peer.label, role: peer.role, connected: peer.connected ?? true };
+      },
+      log: (event, fields) => {
+        logEvents.push({ event, fields });
+      },
+    });
+    const unsubscribeSecrets = settings.onOutpostModelProxySecretsChanged(() => {
+      void manager.reconcile();
+    });
+
+    const closeHost = async () => {
+      unsubscribeSecrets();
+      await manager.stop();
+      configStore.dispose();
+      stateDb.close();
+    };
+    cleanup.push(closeHost);
+    return { configPath, settings, manager, logEvents, closeHost };
+  }
+
+  it("migrates from a disposable worktree, survives worktree removal plus host and Outpost restarts, and enforces Outpost authorization", async () => {
+    const hostProfileDir = path.join(rootDir, "host-profile");
+    const disposableWorktreeDir = path.join(rootDir, "disposable-worktree");
+    const outpostConfigPath = path.join(rootDir, "outpost-config.toml");
+    const proxyPort = await allocateFreePort();
+
+    // 1. Seed a disposable worktree with legacy .env + an Outpost retaining its proxy URL & placeholder.
+    mkdtempSync(path.join(rootDir, "tmp-"));
+    writeFileSync(
+      outpostConfigPath,
+      [
+        "[[models.codex.providers]]",
+        'id = "refuseless"',
+        'name = "Refuseless (key proxy)"',
+        `base_url = "http://127.0.0.1:${proxyPort}/${MIGRATED_PLACEHOLDER}/v1"`,
+      ].join("\n"),
+      "utf8",
+    );
+    const legacyEnvContent = [
+      `MODEL_PROXY_UPSTREAM=${upstreamUrl}`,
+      `MODEL_PROXY_PLACEHOLDER=${MIGRATED_PLACEHOLDER}`,
+      `MODEL_PROXY_LISTEN=127.0.0.1:${proxyPort}`,
+      `MODEL_PROXY_API_KEY=${REAL_UPSTREAM_KEY}`,
+    ].join("\n");
+    const worktreeRoot = mkdtempSync(path.join(rootDir, "worktree-"));
+    writeFileSync(path.join(worktreeRoot, ".env"), legacyEnvContent, "utf8");
+    writeFileSync(path.join(worktreeRoot, "model-key-proxy.mjs"), "// disposable script\n", "utf8");
+
+    // 2. Migrate into host PwrAgent Secure Storage + durable host profile config.toml.
+    const peers = new Map<string, { label: string; role: FederationPeerRole; revoked?: boolean; connected?: boolean }>([
+      [AUTHORIZED_OUTPOST_ID, { label: "research-outpost", role: "contained", connected: true }],
+      [OTHER_OUTPOST_ID, { label: "other-outpost", role: "contained", connected: true }],
+    ]);
+    const host1 = openHostProfile({ profileDir: hostProfileDir, peers });
+
+    const migrated = parseLegacyOutpostModelProxyInput(readFileSync(path.join(worktreeRoot, ".env"), "utf8"));
+    expect(migrated.upstreamUrl).toBe(upstreamUrl);
+    expect(migrated.placeholder).toBe(MIGRATED_PLACEHOLDER);
+    expect(migrated.listenPort).toBe(proxyPort);
+    expect(migrated.warnings.some((w) => w.includes("MODEL_PROXY_API_KEY"))).toBe(true);
+
+    const createdKey = await host1.settings.createApiKey({
+      provider: "custom",
+      name: "Refuseless Outpost Key",
+      value: REAL_UPSTREAM_KEY,
+      baseUrl: upstreamUrl,
+      allowedFeatures: ["outpost_model_proxy"],
+    });
+    expect(createdKey.key?.id).toBeDefined();
+
+    const proxyConfig: OutpostModelProxyConfig = {
+      id: "refuseless",
+      name: "Refuseless",
+      enabled: true,
+      authorizedPeerId: AUTHORIZED_OUTPOST_ID,
+      upstreamUrl: migrated.upstreamUrl!,
+      listenHost: migrated.listenHost!,
+      listenPort: migrated.listenPort!,
+      apiKeyId: createdKey.key!.id,
+    };
+    await host1.settings.writeConfigPatchTargeted({
+      federation: { outpostModelProxies: [proxyConfig] },
+    });
+    await host1.settings.setOutpostModelProxyPlaceholder("refuseless", migrated.placeholder!);
+
+    const status1 = await host1.manager.reconcile();
+    expect(status1.proxies).toHaveLength(1);
+    expect(status1.proxies[0]).toMatchObject({
+      id: "refuseless",
+      state: "listening",
+      code: "listening",
+      boundPort: proxyPort,
+      authorizedPeerId: AUTHORIZED_OUTPOST_ID,
+      authorizedPeerRole: "contained",
+    });
+
+    // Host config.toml and settings projection must NEVER contain the real key or placeholder.
+    const hostConfigToml = readFileSync(host1.configPath, "utf8");
+    expect(hostConfigToml).not.toContain(REAL_UPSTREAM_KEY);
+    expect(hostConfigToml).not.toContain(MIGRATED_PLACEHOLDER);
+    const projection = await host1.settings.readSettingsProjection();
+    expect(JSON.stringify(projection)).not.toContain(REAL_UPSTREAM_KEY);
+    expect(JSON.stringify(projection)).not.toContain(MIGRATED_PLACEHOLDER);
+    expect(projection.federation.outpostModelProxies?.[0]).toMatchObject({
+      id: "refuseless",
+      hasApiKey: true,
+      hasPlaceholder: true,
+    });
+
+    // 3. Remove the disposable source worktree completely.
+    rmSync(worktreeRoot, { force: true, recursive: true });
+    rmSync(disposableWorktreeDir, { force: true, recursive: true });
+
+    // Benign Outpost reads ONLY its own config.toml (no real key anywhere in Outpost).
+    const readOutpostBaseUrl = () => {
+      const content = readFileSync(outpostConfigPath, "utf8");
+      expect(content).not.toContain(REAL_UPSTREAM_KEY);
+      const match = /base_url = "([^"]+)"/u.exec(content);
+      return match![1]!;
+    };
+
+    const modelsBeforeRestart = await httpJsonRequest(`${readOutpostBaseUrl()}/models`);
+    expect(modelsBeforeRestart.status).toBe(200);
+    expect(JSON.parse(modelsBeforeRestart.body)).toEqual({ data: [{ id: "refuseless-benign-1" }] });
+    expect(upstreamSeen.at(-1)?.authorization).toBe(`Bearer ${REAL_UPSTREAM_KEY}`);
+
+    // 4. Simulate host PwrAgent shutdown -> Outpost fails while host is down -> host restarts + Outpost restarts.
+    await host1.closeHost();
+    await expect(httpJsonRequest(`${readOutpostBaseUrl()}/models`)).rejects.toThrow();
+
+    // Fresh host PwrAgent boot from durable profile state (source worktree stays deleted).
+    const host2 = openHostProfile({ profileDir: hostProfileDir, peers });
+    const statusAfterHostRestart = await host2.manager.reconcile();
+    expect(statusAfterHostRestart.proxies[0]).toMatchObject({
+      id: "refuseless",
+      state: "listening",
+      code: "listening",
+      boundPort: proxyPort,
+      authorizedPeerRole: "contained",
+    });
+
+    // Simulated Outpost restart: re-reads its retained config.toml and sends a /responses turn.
+    const turnAfterRestart = await httpJsonRequest(`${readOutpostBaseUrl()}/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer outpost-placeholder-or-spoof" },
+      body: JSON.stringify({ model: "refuseless-benign-1", input: "ping" }),
+    });
+    expect(turnAfterRestart.status).toBe(200);
+    expect(JSON.parse(turnAfterRestart.body)).toEqual({ id: "resp_1", output_text: "ok-from-mock-upstream" });
+    expect(upstreamSeen.at(-1)?.authorization).toBe(`Bearer ${REAL_UPSTREAM_KEY}`);
+
+    // 5. Unauthorized callers (wrong placeholder / other Outpost) are refused.
+    const seenBeforeUnauthorized = upstreamSeen.length;
+    const wrongToken = await httpJsonRequest(`http://127.0.0.1:${proxyPort}/ph_other_outpost_wrong/v1/models`);
+    expect(wrongToken.status).toBe(403);
+    expect(upstreamSeen).toHaveLength(seenBeforeUnauthorized);
+
+    // 6. Revoking the authorized Outpost in Federation immediately refuses requests even with its valid placeholder.
+    peers.set(AUTHORIZED_OUTPOST_ID, { label: "research-outpost", role: "contained", revoked: true, connected: false });
+    const revokedRes = await httpJsonRequest(`${readOutpostBaseUrl()}/models`);
+    expect(revokedRes.status).toBe(403);
+    expect(upstreamSeen).toHaveLength(seenBeforeUnauthorized);
+
+    const statusWhenRevoked = await host2.manager.reconcile();
+    expect(statusWhenRevoked.proxies[0]).toMatchObject({
+      id: "refuseless",
+      state: "degraded",
+      code: "peer_revoked",
+    });
+    expect(statusWhenRevoked.proxies[0]?.actionableMessage).toMatch(/revoked/i);
+
+    // Zero secret leakage across all host logs and status snapshots.
+    const allOutput = JSON.stringify([host1.logEvents, host2.logEvents, statusAfterHostRestart, statusWhenRevoked]);
+    expect(allOutput).not.toContain(REAL_UPSTREAM_KEY);
+    expect(allOutput).not.toContain(MIGRATED_PLACEHOLDER);
+  });
+
+  it("reports actionable errors for missing credentials, origin-changed keys, port conflicts, and duplicate placeholders, and recovers cleanly", async () => {
+    const hostProfileDir = path.join(rootDir, "host-errors-profile");
+    const peers = new Map<string, { label: string; role: FederationPeerRole; revoked?: boolean; connected?: boolean }>([
+      [AUTHORIZED_OUTPOST_ID, { label: "outpost-a", role: "contained", connected: true }],
+      [OTHER_OUTPOST_ID, { label: "outpost-b", role: "contained", connected: true }],
+    ]);
+    let gate: OutpostModelProxyFederationGate = { allowed: true };
+    const host = openHostProfile({
+      profileDir: hostProfileDir,
+      peers,
+      gate: () => gate,
+    });
+    const proxyPort = await allocateFreePort();
+
+    // Missing placeholder & missing API key -> actionable missing_placeholder first, then missing_api_key.
+    await host.settings.writeConfigPatchTargeted({
+      federation: {
+        outpostModelProxies: [{
+          id: "refuseless",
+          name: "Refuseless",
+          authorizedPeerId: AUTHORIZED_OUTPOST_ID,
+          upstreamUrl,
+          listenHost: "127.0.0.1",
+          listenPort: proxyPort,
+        }],
+      },
+    });
+    let snap = await host.manager.reconcile();
+    expect(snap.proxies[0]).toMatchObject({ state: "degraded", code: "missing_placeholder" });
+    expect(snap.proxies[0]?.actionableMessage).toMatch(/placeholder/i);
+
+    const generated = await host.settings.generateOutpostModelProxyPlaceholder("refuseless");
+    expect(generated.placeholder).toMatch(/^ph_[0-9a-f]{32}$/u);
+    snap = await host.manager.reconcile();
+    expect(snap.proxies[0]).toMatchObject({ state: "degraded", code: "missing_api_key" });
+    expect(snap.proxies[0]?.actionableMessage).toMatch(/API key/i);
+
+    // Bind an API key, but occupy the port with a leftover manual process -> actionable EADDRINUSE.
+    const createdKey = await host.settings.createApiKey({
+      provider: "custom",
+      name: "Refuseless Key",
+      value: REAL_UPSTREAM_KEY,
+      baseUrl: upstreamUrl,
+      allowedFeatures: ["outpost_model_proxy"],
+    });
+    await host.settings.writeConfigPatchTargeted({
+      federation: {
+        outpostModelProxies: [{
+          id: "refuseless",
+          name: "Refuseless",
+          authorizedPeerId: AUTHORIZED_OUTPOST_ID,
+          upstreamUrl,
+          listenHost: "127.0.0.1",
+          listenPort: proxyPort,
+          apiKeyId: createdKey.key!.id,
+          placeholderFingerprint: generated.fingerprint,
+        }],
+      },
+    });
+
+    const blocker = net.createServer();
+    await new Promise<void>((resolve) => blocker.listen(proxyPort, "127.0.0.1", () => resolve()));
+    try {
+      snap = await host.manager.reconcile();
+      expect(snap.proxies[0]).toMatchObject({ state: "degraded", code: "bind_failed" });
+      expect(snap.proxies[0]?.actionableMessage).toMatch(/EADDRINUSE/);
+      expect(snap.proxies[0]?.actionableMessage).toMatch(/model-key-proxy\.mjs/);
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+
+    // Reconcile after stopping the blocker -> recovers immediately.
+    snap = await host.manager.reconcile();
+    expect(snap.proxies[0]).toMatchObject({ state: "listening", code: "listening", boundPort: proxyPort });
+
+    // Origin change on upstreamUrl automatically unbinds apiKeyId so the secret never redirects.
+    await host.settings.writeConfigPatchTargeted({
+      federation: {
+        outpostModelProxies: [{
+          id: "refuseless",
+          name: "Refuseless",
+          authorizedPeerId: AUTHORIZED_OUTPOST_ID,
+          upstreamUrl: "https://other-host.invalid/v1",
+          listenHost: "127.0.0.1",
+          listenPort: proxyPort,
+          apiKeyId: createdKey.key!.id,
+        }],
+      },
+    });
+    expect(host.settings.resolveOutpostModelProxies()[0]?.apiKeyId).toBeUndefined();
+    snap = await host.manager.reconcile();
+    expect(snap.proxies[0]).toMatchObject({ state: "degraded", code: "missing_api_key" });
+
+    // Two proxies sharing a port with identical placeholders fail closed on both.
+    await host.settings.writeConfigPatchTargeted({
+      federation: {
+        outpostModelProxies: [
+          {
+            id: "proxy-a",
+            name: "Proxy A",
+            authorizedPeerId: AUTHORIZED_OUTPOST_ID,
+            upstreamUrl,
+            listenHost: "127.0.0.1",
+            listenPort: proxyPort,
+            apiKeyId: createdKey.key!.id,
+          },
+          {
+            id: "proxy-b",
+            name: "Proxy B",
+            authorizedPeerId: OTHER_OUTPOST_ID,
+            upstreamUrl,
+            listenHost: "127.0.0.1",
+            listenPort: proxyPort,
+            apiKeyId: createdKey.key!.id,
+          },
+        ],
+      },
+    });
+    await host.settings.setOutpostModelProxyPlaceholder("proxy-a", "ph_duplicate_token_123456");
+    await host.settings.setOutpostModelProxyPlaceholder("proxy-b", "ph_duplicate_token_123456");
+    snap = await host.manager.reconcile();
+    expect(snap.proxies.map((p) => p.code)).toEqual(["duplicate_placeholder", "duplicate_placeholder"]);
+
+    // Standby gate (another PwrAgent instance holds the federation lease) stops listeners cleanly.
+    gate = { allowed: false, reason: "standby", detail: "Another active PwrAgent instance holds the Federation lease." };
+    snap = await host.manager.reconcile();
+    expect(snap.proxies.map((p) => p.code)).toEqual(["standby", "standby"]);
+  });
+});

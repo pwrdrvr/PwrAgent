@@ -5,6 +5,7 @@ import {
   type ApiKeyRecord,
 } from "@pwragent/shared/api-keys";
 import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
+import type { OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
 import {
   DECISION_LOCAL_DEFAULT_ENDPOINT,
   type DesktopDecisionModelSettings,
@@ -137,4 +138,44 @@ export function unbindDecisionLocalKeyOnOriginChange(
     ...next,
     ...(Object.keys(localRest).length > 0 ? { local: localRest } : { local: undefined }),
   };
+}
+
+/**
+ * Origin-change safety for `[[federation.outpost_model_proxies]]`: if a
+ * proxy's `upstreamUrl` changes origin and keeps its previously bound
+ * `apiKeyId`, unbind `apiKeyId` so the real upstream key is never silently
+ * redirected to a different host.
+ */
+export function unbindOutpostModelProxyKeysOnOriginChange(
+  nextProxies: readonly OutpostModelProxyConfig[],
+  existingRows: unknown,
+): OutpostModelProxyConfig[] {
+  if (!Array.isArray(existingRows) || existingRows.length === 0) {
+    return [...nextProxies];
+  }
+  const previousById = new Map<string, { upstreamUrl?: string; apiKeyId?: string }>();
+  for (const raw of existingRows) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const row = raw as Record<string, unknown>;
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    if (!id) continue;
+    previousById.set(id, {
+      upstreamUrl: typeof row.upstream_url === "string" ? row.upstream_url : undefined,
+      apiKeyId: typeof row.api_key_id === "string" && isValidApiKeyId(row.api_key_id)
+        ? row.api_key_id
+        : undefined,
+    });
+  }
+  return nextProxies.map((proxy) => {
+    const previous = previousById.get(proxy.id);
+    if (
+      previous?.apiKeyId
+      && proxy.apiKeyId === previous.apiKeyId
+      && didEndpointOriginChange(previous.upstreamUrl, proxy.upstreamUrl)
+    ) {
+      const { apiKeyId: _dropped, ...rest } = proxy;
+      return rest;
+    }
+    return proxy;
+  });
 }

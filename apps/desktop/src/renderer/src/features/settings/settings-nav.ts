@@ -161,6 +161,7 @@ export const FEDERATION_NAV_SECTIONS: ReadonlyArray<{ sub: string; label: string
   { sub: "encryption", label: "Encryption" },
   { sub: "connection", label: "Connection" },
   { sub: "instances", label: "Instances" },
+  { sub: "outpost-proxies", label: "Outpost Proxies" },
   { sub: "activity", label: "Activity" },
   { sub: "cloudflare", label: "Cloudflare Access" },
 ];

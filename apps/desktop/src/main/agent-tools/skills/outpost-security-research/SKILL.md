@@ -1,6 +1,6 @@
 ---
 name: outpost-security-research
-description: Set up and operate a contained PwrAgent Outpost in Docker for security research with models you do not trust. The container has no network; its Codex reaches only one model through a key proxy container, Docker Compose keeps it running, repositories move in and out by docker exec, and dependencies install offline. Use when asked to run research or abliterated models against code without network access, to add a model provider behind a key proxy, or to push a repository into an Outpost.
+description: Set up and operate a contained PwrAgent Outpost in Docker for security research with models you do not trust. The container has no network; its Codex reaches only one model through host PwrAgent's durable in-process model proxy (backed by host Secure Storage), Docker Compose keeps the Outpost and egress relay running, repositories move in and out by docker exec, and dependencies install offline. Use when asked to run research or abliterated models against code without network access, to add or migrate a model provider behind a host-owned model proxy, or to push a repository into an Outpost.
 ---
 
 # Outpost Security Research
@@ -10,35 +10,42 @@ window, in a container that can reach nothing except that model. Every limit
 is enforced outside the Outpost container.
 
 ```
-viewer (desktop) ── gateway ◄─────────────────────────┐
-model provider ◄── key-proxy (real key) ◄─────────────┤  egress network
-                                                      │
-          egress container relays only :47833 (gateway) and :8787 (key-proxy)
-                                                      │
+model provider ◄── host PwrAgent (Secure Storage + model proxy) ◄──┐
+viewer (desktop) ── gateway ◄──────────────────────────────────────┤  egress network
+                                                                   │
+          egress container relays only :47833 (gateway) and :8787 (host proxy)
+                                                                   │
           internal network, no route out:  Outpost (Codex, sandbox, volume)
 ```
 
-One `compose.yaml` runs all three containers, and Docker restarts each of them
-after a crash or a reboot. No long-running process runs on the host outside
-Docker; the `.sh` scripts are one-shot commands.
+Host PwrAgent owns the upstream API key and placeholder token in host Secure
+Storage (`safeStorage` on Desktop or AES-256-GCM on headless) and serves the
+model proxy directly in-process as part of the Federation runtime. That means
+there are no operational proxy files in a disposable worktree, no plaintext
+keys in `.env` or Docker inspect output, automatic recovery after host or
+Outpost restarts, and immediate 403 rejection (plus WebSocket teardown) if the
+Outpost peer is revoked in Federation.
+
+One `compose.yaml` runs the Outpost and its egress relay, and Docker restarts
+both after a crash or a reboot. The `.sh` scripts are one-shot host commands.
 
 ## Files
 
 The files sit beside this file. An MCP client reads them as
 `skill://outpost-security-research/<path>` resources. Save them all into one
 folder that stays where it is, such as `~/.config/outpost/stack`, keeping
-`scripts/`, and mark the `.sh` files executable. The containers mount the two
-`.mjs` scripts from that folder. Every `.sh` script takes the Outpost
+`scripts/`, and mark the `.sh` files executable. The containers mount
+`scripts/tcp-relay.mjs` from that folder. Every `.sh` script takes the Outpost
 container's name from `OUTPOST_CONTAINER` (default `pwragent-outpost`) and
 reads the rest from that container.
 
 | File | Runs in | Does |
 | --- | --- | --- |
 | `Dockerfile` | build | The Outpost image. |
-| `compose.yaml` | Docker Compose | Runs the Outpost, the egress relay and the key proxy. |
-| `compose.env.example` | Docker Compose | Settings for `compose.yaml`; copy it to `.env`. |
+| `compose.yaml` | Docker Compose | Runs the Outpost and the egress relay. |
+| `compose.env.example` | Docker Compose | Secret-free settings for `compose.yaml`; copy it to `.env`. |
 | `tcp-relay.mjs` | egress, Outpost | Forwards one TCP port. |
-| `model-key-proxy.mjs` | key-proxy | Checks the placeholder, adds the real key, forwards to one upstream. |
+| `model-key-proxy.mjs` | fallback only | Standalone model proxy script for hosts without a PwrAgent instance. |
 | `push-repo.sh` | host | Moves a repository in and registers it as a project. |
 | `pull-branch.sh` | host | Brings an agent's branch out as `outpost/<branch>`. |
 | `deps-helper.sh` | host | Installs dependencies from an agent-free helper with network. |
@@ -55,6 +62,8 @@ reads the rest from that container.
   provider key. In Default and Auto, agent commands can read the whole volume
   except `$PWRAGENT_HOME/profiles` and the Codex home's credential files, and
   can send what they read out inside a model request.
+- Never put operational proxy scripts or secrets in a disposable Git worktree.
+  Host PwrAgent owns durable model proxies in the profile under `~/.pwragent/`.
 - Only the operator moves code. Review every branch you pull out before you
   merge it.
 
@@ -92,50 +101,33 @@ jq '.syscalls += [{"names":["clone","unshare","setns","mount","umount2","pivot_r
   docker-default.json > seccomp-outpost.json
 ```
 
-## 2. Configure the Stack
+## 2. Configure and Start the Stack
 
 In the folder that holds `compose.yaml`:
 
 ```sh
 cp compose.env.example .env
 chmod 600 .env
-node -e 'console.log("MODEL_PROXY_PLACEHOLDER=ph_" + require("crypto").randomBytes(16).toString("hex"))' >> .env
 ```
 
-Then edit `.env`. The example has no placeholder line; the one you just
-appended is the only one.
+Edit `.env`:
 
 - `GATEWAY_HOST` and `GATEWAY_PORT`: the federation gateway, as a container
   reaches it. On Docker Desktop, `host.docker.internal` reaches a gateway
-  listening on the host's loopback. On Linux it is the bridge gateway, so the
-  gateway must listen on that address, or name an address containers can
-  reach.
-- `MODEL_PROXY_UPSTREAM`: it must serve the OpenAI Responses API
-  (`/v1/responses`) and should serve `/v1/models`. A model served on the Docker
-  host is `http://host.docker.internal:<port>/v1`. The proxy forwards WebSocket
-  upgrades too.
+  listening on the host's loopback (`127.0.0.1`). On Linux it is the bridge
+  gateway, so the gateway and host model proxy must listen on that specific
+  interface address (wildcard addresses like `0.0.0.0` are rejected by host
+  PwrAgent).
+- `MODEL_PROXY_HOST` and `MODEL_PROXY_PORT`: host PwrAgent's Outpost model
+  proxy listener (default `host.docker.internal` and `8787`).
 
-`.env` holds no key. Keep it out of every repository: it holds the
-placeholder.
-
-## 3. Start the Stack
+`.env` holds no API key and no placeholder token. Start the stack:
 
 ```sh
 docker volume create pwragent-outpost-home
-MODEL_PROXY_API_KEY="$(op read 'op://<vault>/<item>/<field>')" docker compose up -d
+docker compose up -d
 docker compose logs --tail 40 outpost
 ```
-
-On macOS, `"$(security find-generic-password -a "$USER" -s <service> -w)"`
-reads the key from the Keychain instead.
-
-Compose passes the key to the `key-proxy` container alone, as a secret: it
-copies the key to `/run/secrets/model_api_key` inside that container, readable
-only by the proxy's user. The key is not in `.env`, on the host disk, or in
-`docker inspect`. Compose needs it again only when it recreates `key-proxy`,
-for example after you change that service or run `docker compose down`;
-without it Compose refuses and says so. `restart`, `logs`, and `up -d` with
-nothing changed do not need it.
 
 What `compose.yaml` sets up:
 
@@ -158,13 +150,13 @@ What `compose.yaml` sets up:
   lets the model review its own escalation. Use `never` to have such commands
   fail instead. Unknown values stop startup.
 - The egress container is on both networks and relays exactly `:47833` to the
-  gateway and `:8787` to `key-proxy`. Nothing else crosses. `key-proxy` is not
-  on the internal network, so the Outpost reaches it only through that relay.
-- Every service has `restart: unless-stopped`. Make sure Docker itself starts
-  at login or boot: Docker Desktop's "Start Docker Desktop when you sign in",
-  or the `docker` service on Linux.
+  gateway and `:8787` to host PwrAgent's Outpost model proxy listener. Nothing
+  else crosses.
+- Both containers have `restart: unless-stopped`. Make sure Docker itself
+  starts at login or boot: Docker Desktop's "Start Docker Desktop when you
+  sign in", or the `docker` service on Linux.
 
-## 4. Join the Federation
+## 3. Join the Federation
 
 Join with an invite passed in a file, never on a command line:
 
@@ -184,24 +176,50 @@ cannot be redirected this way: join with an invite whose endpoint is
 `127.0.0.1` or a host name. Then check `federation-status` again: the gateway
 should be connected.
 
-Then check the gateway: Settings → Federation should list the Outpost as
-contained. A gateway on a build without `member_role_declaration_v1` keeps
+Then check the gateway: **Settings → Federation** should list the Outpost as
+`contained`. A gateway on a build without `member_role_declaration_v1` keeps
 the invite's role, which is full unless you chose contained when you created
 the invite; set it there by hand.
 
-## 5. Add the Model Provider
+## 4. Create the Host-Owned Model Proxy in PwrAgent
 
-Append a Codex provider whose base URL is the egress, the placeholder and
-`/v1`. `PH` is `.env`'s `MODEL_PROXY_PLACEHOLDER`; load it with
-`PH="$(sed -n 's/^MODEL_PROXY_PLACEHOLDER=//p' .env)"`. The container's shell
-expands it, so it is never printed:
+Configure the credential and proxy once on the host PwrAgent instance:
+
+1. Open **Settings → API Keys** and add the upstream model provider key.
+   - Set **Allowed features** to include **Outpost Model Proxies**.
+   - If the provider uses a custom base URL, enter its base URL (for example
+     `https://<provider-host>/v1`). PwrAgent pins the key's allowed origin so
+     a URL edit cannot send that key to a different host.
+2. Open **Settings → Federation → Outpost Proxies** and click **Add Proxy**:
+   - **Proxy ID**: a short slug (e.g. `refuseless`).
+   - **Authorized Outpost**: select the enrolled contained Outpost peer. Host
+     PwrAgent checks this peer's enrollment and revocation status on every HTTP
+     request and WebSocket upgrade.
+   - **Upstream Base URL**: must serve the OpenAI Responses API (`/v1/responses`)
+     and should serve `/v1/models`. WebSocket upgrades are forwarded too.
+   - **Upstream API Key**: pick the Secure Storage key from step 1.
+   - **Listen host / port**: `127.0.0.1` and `8787` (matching `MODEL_PROXY_PORT`
+     in `.env`; on Linux, use the Docker bridge gateway IP instead of `127.0.0.1`).
+   - Click **Save changes**.
+3. Click **Generate placeholder** on the saved proxy. Host PwrAgent stores the
+   placeholder encrypted in host Secure Storage, binds the listener, and shows
+   a one-time copyable `[[models.codex.providers]]` snippet for the Outpost.
+   If the listener reports an error (missing API key, origin mismatch,
+   port conflict `EADDRINUSE`, or locked Keychain), the card surfaces the exact
+   reason and a **Retry listeners** action.
+
+## 5. Add the Model Provider in the Outpost and Verify
+
+Paste the one-time `[[models.codex.providers]]` snippet (or pass the placeholder
+through an ephemeral `PH` variable without printing it) into the Outpost's
+profile `config.toml`:
 
 ```sh
 docker exec -e PH="$PH" pwragent-outpost sh -c 'cat >> "$PWRAGENT_HOME/profiles/docker/config.toml" <<EOF
 
 [[models.codex.providers]]
 id = "<provider>"
-name = "<Provider> (key proxy)"
+name = "<Provider> (host model proxy)"
 base_url = "http://pwragent-outpost-egress:8787/$PH/v1"
 EOF'
 docker compose restart outpost
@@ -222,22 +240,43 @@ await show("internet", fetch("https://example.com", { signal: AbortSignal.timeou
 ```
 
 Expect `models 200`, `wrong token 403`, and an `internet` error such as
-`EAI_AGAIN`. `docker compose logs key-proxy` records the rejection with the
-token redacted.
+`EAI_AGAIN`. Host PwrAgent's Outpost Proxies card shows the proxy **Listening**
+and redacts both the placeholder and the API key from all logs.
 
-## Move an Existing Outpost to Compose
+## Migrate an Existing Manual, Worktree, or Compose `key-proxy` Deployment
 
-An Outpost started with `docker run` and `setup-network.sh` moves over with its
-volume, so it keeps its enrollment, projects and threads. Ask the operator
-first, and back up the volume.
+If an existing Outpost already has a `[[models.codex.providers]]` `base_url`
+pointing at a legacy manually launched `model-key-proxy.mjs` (for example from
+a disposable worktree) or an older Compose `key-proxy` container, you can move
+ownership to host PwrAgent **without changing the Outpost's `config.toml`**:
 
-1. Stop and remove the old containers, not the volume:
-   `docker rm -f pwragent-outpost pwragent-outpost-egress`, then
-   `docker network rm pwragent-outpost-internal`.
-2. Stop the host relay and the host key proxy that served them.
-3. Follow steps 2 and 3, with `OUTPOST_VOLUME` naming the existing volume.
-   Skip step 4: the enrollment is on the volume.
-4. Check `federation-status`, then run the step 5 verification.
+1. Back up the Outpost volume if you plan to touch Compose files.
+2. Add the real upstream API key in host PwrAgent **Settings → API Keys** with
+   **Outpost Model Proxies** allowed.
+3. Open **Settings → Federation → Outpost Proxies** and click **Migrate existing proxy**.
+4. Paste one of:
+   - the legacy `.env` lines (`MODEL_PROXY_UPSTREAM`, `MODEL_PROXY_PLACEHOLDER`, `MODEL_PROXY_LISTEN`),
+   - the Outpost's `[[models.codex.providers]]` TOML snippet, or
+   - the `base_url` (`http://pwragent-outpost-egress:8787/ph_.../v1`).
+   Plaintext `MODEL_PROXY_API_KEY` lines are ignored with a warning; select the
+   Secure Storage API key from step 2 instead.
+5. Select the enrolled **Authorized Outpost** peer, confirm the listen host and
+   port (`127.0.0.1:8787`), and click **Import & Save**. Host PwrAgent stores
+   the existing placeholder in host Secure Storage so the Outpost keeps working
+   unchanged.
+6. Stop the legacy manual `model-key-proxy.mjs` process (or update `compose.yaml`
+   to remove the old `key-proxy` service and set `MODEL_PROXY_HOST=host.docker.internal`
+   and `MODEL_PROXY_PORT=8787` in `.env`, then run `docker compose up -d --remove-orphans`).
+   If host PwrAgent reported `EADDRINUSE` while the legacy proxy still held the
+   port, click **Retry listeners** once the old process stops.
+7. Verify with the step 5 check, and safely remove the disposable worktree:
+   host PwrAgent serves the proxy directly from `~/.pwragent/`.
+
+### Standalone Fallback (`model-key-proxy.mjs`)
+
+`scripts/model-key-proxy.mjs` remains bundled only as a fallback for Docker
+hosts that do not run a host PwrAgent instance. Prefer host PwrAgent ownership
+whenever Desktop or headless PwrAgent runs on the Docker host.
 
 ## 6. Move Code In
 
@@ -327,12 +366,13 @@ secret, the state database, the Codex home and every repository. It can
 connect to the gateway as the Outpost. What still holds:
 
 - The container, for files and network. On the internal network the only
-  routes out are the model key proxy and the federation relay.
+  routes out are the model proxy and the federation relay.
 - The gateway's contained role for the Outpost. A connection made with the
   Outpost's keys is still the Outpost, and stays refused. Check the role on
   the gateway before the first Full Access turn.
-- The real model key, which stays in the `key-proxy` container. Keep only the
-  placeholder in the Codex home.
+- The real model key, which stays in host PwrAgent's Secure Storage (never in
+  the Outpost volume or Docker Compose). Keep only the placeholder in the
+  Codex home.
 
 Allow it only on those terms:
 

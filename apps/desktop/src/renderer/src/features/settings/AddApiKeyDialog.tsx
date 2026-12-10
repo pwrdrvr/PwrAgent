@@ -69,6 +69,7 @@ function isFeatureCurrentlyUnbound(
     case "research_harness_model":
       return !snapshot.research?.harness?.apiKeyId && !snapshot.research?.harness?.apiKeyEnv;
     case "codex_model_provider":
+    case "outpost_model_proxy":
       return false;
   }
 }
