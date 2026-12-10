@@ -3,6 +3,7 @@ import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import {
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST,
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT,
+  validateOutpostModelProxyListenHost,
   type OutpostModelProxyConfig,
   type OutpostModelProxyRuntimeSnapshot,
   type OutpostModelProxyStatusCode,
@@ -12,8 +13,17 @@ import {
   createActiveOutpostProxyRoute,
   OutpostModelProxyListener,
   type ActiveOutpostProxyRoute,
+  type OutpostProxyActivityHooks,
   type OutpostProxyLogFn,
+  type OutpostProxyPeerAuthorization,
 } from "./outpost-model-proxy-server";
+
+export type OutpostModelProxyListenerHandle = {
+  readonly boundPort: number | undefined;
+  start(): Promise<{ boundPort: number }>;
+  updateRoutes(nextRoutes: readonly ActiveOutpostProxyRoute[]): void;
+  stop(): Promise<void>;
+};
 
 export type OutpostModelProxyPeerCheck = {
   authorized: boolean;
@@ -34,12 +44,28 @@ export type OutpostModelProxyApiKeyLookup =
 export type OutpostModelProxyManagerDeps = {
   readConfigs: () => readonly OutpostModelProxyConfig[];
   readPlaceholder: (proxyId: string) => Promise<{ value?: string; error?: string }>;
+  /**
+   * Optional batch placeholder reader invoked at most once per reconcile pass
+   * to avoid O(P) Secure Storage decryptions when multiple proxies are configured.
+   */
+  readPlaceholders?: () => Promise<{ placeholders: Record<string, string>; error?: string }>;
   resolveApiKey: (proxy: OutpostModelProxyConfig) => Promise<OutpostModelProxyApiKeyLookup>;
   readFederationGate: () => OutpostModelProxyFederationGate;
   authorizePeer: (peerId: string) => OutpostModelProxyPeerCheck;
   log?: OutpostProxyLogFn;
   onStatusChanged?: (snapshot: OutpostModelProxyRuntimeSnapshot) => void;
   now?: () => number;
+  /** Optional listener factory used by deterministic simulation tests. */
+  createListener?: (
+    listenHost: string,
+    listenPort: number,
+    initialRoutes: readonly ActiveOutpostProxyRoute[],
+    options: {
+      authorizePeer: (peerId: string) => OutpostProxyPeerAuthorization;
+      log: OutpostProxyLogFn;
+      activity?: OutpostProxyActivityHooks;
+    },
+  ) => OutpostModelProxyListenerHandle;
 };
 
 type ProxyMetrics = {
@@ -67,6 +93,64 @@ function samePlaceholder(a: Buffer, b: Buffer): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+function statusEntriesEqual(
+  prev: OutpostModelProxyStatusEntry | undefined,
+  next: OutpostModelProxyStatusEntry,
+): boolean {
+  if (!prev) return false;
+  return (
+    prev.id === next.id
+    && prev.name === next.name
+    && prev.authorizedPeerId === next.authorizedPeerId
+    && prev.authorizedPeerLabel === next.authorizedPeerLabel
+    && prev.authorizedPeerRole === next.authorizedPeerRole
+    && prev.authorizedPeerConnected === next.authorizedPeerConnected
+    && prev.upstreamOrigin === next.upstreamOrigin
+    && prev.listenHost === next.listenHost
+    && prev.listenPort === next.listenPort
+    && prev.boundPort === next.boundPort
+    && prev.state === next.state
+    && prev.code === next.code
+    && prev.actionableMessage === next.actionableMessage
+    && prev.lastError === next.lastError
+  );
+}
+
+function statusesChanged(
+  prevOrderedIds: readonly string[],
+  prevStatus: ReadonlyMap<string, OutpostModelProxyStatusEntry>,
+  nextOrderedIds: readonly string[],
+  nextStatus: ReadonlyMap<string, OutpostModelProxyStatusEntry>,
+): boolean {
+  if (prevOrderedIds.length !== nextOrderedIds.length) return true;
+  for (let i = 0; i < nextOrderedIds.length; i += 1) {
+    const id = nextOrderedIds[i]!;
+    if (prevOrderedIds[i] !== id) return true;
+    const nextEntry = nextStatus.get(id);
+    if (!nextEntry || !statusEntriesEqual(prevStatus.get(id), nextEntry)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+type PendingStopTask = {
+  kind: "stop";
+  generation: number;
+  resolveStop: Array<() => void>;
+  supersededReconciles: Array<(snapshot: OutpostModelProxyRuntimeSnapshot) => void>;
+};
+
+type PendingReconcileTask = {
+  kind: "reconcile";
+  generation: number;
+  promise: Promise<OutpostModelProxyRuntimeSnapshot>;
+  resolve: (snapshot: OutpostModelProxyRuntimeSnapshot) => void;
+  reject: (error: unknown) => void;
+};
+
+type PendingManagerTask = PendingStopTask | PendingReconcileTask;
+
 function formatBindError(host: string, port: number, error: unknown): string {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   const detail = code || (error instanceof Error ? error.message : String(error));
@@ -89,14 +173,34 @@ function formatBindError(host: string, port: number, error: unknown): string {
  * Storage, enforcing per-Outpost Federation peer authorization on every request.
  */
 export class OutpostModelProxyManager {
-  private readonly listeners = new Map<string, OutpostModelProxyListener>();
+  private readonly listeners = new Map<string, OutpostModelProxyListenerHandle>();
   private readonly metricsByProxyId = new Map<string, ProxyMetrics>();
   private statusByProxyId = new Map<string, OutpostModelProxyStatusEntry>();
   private orderedIds: string[] = [];
-  private queue: Promise<void> = Promise.resolve();
+  private readonly pendingTasks: PendingManagerTask[] = [];
+  private pumpRunning = false;
+  private generation = 0;
   private stopped = false;
 
   constructor(private readonly deps: OutpostModelProxyManagerDeps) {}
+
+  /**
+   * Returns all configured and currently bound TCP ports owned by Outpost
+   * model proxies so Federation port-forwarding can refuse forwarding to them.
+   */
+  activeAndConfiguredPorts(): number[] {
+    const ports = new Set<number>();
+    for (const config of this.deps.readConfigs()) {
+      const port = config.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
+      if (port > 0) ports.add(port);
+    }
+    for (const listener of this.listeners.values()) {
+      if (listener.boundPort !== undefined && listener.boundPort > 0) {
+        ports.add(listener.boundPort);
+      }
+    }
+    return [...ports];
+  }
 
   snapshot(): OutpostModelProxyRuntimeSnapshot {
     const proxies: OutpostModelProxyStatusEntry[] = [];
@@ -118,21 +222,93 @@ export class OutpostModelProxyManager {
   }
 
   reconcile(): Promise<OutpostModelProxyRuntimeSnapshot> {
-    this.stopped = false;
-    const run = this.queue
-      .catch(() => undefined)
-      .then(() => this.reconcileNow());
-    this.queue = run.then(() => undefined, () => undefined);
-    return run;
+    const last = this.pendingTasks[this.pendingTasks.length - 1];
+    if (last?.kind === "reconcile") {
+      return last.promise;
+    }
+    if (this.stopped) {
+      this.stopped = false;
+      this.generation += 1;
+    }
+    let resolve!: (snapshot: OutpostModelProxyRuntimeSnapshot) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<OutpostModelProxyRuntimeSnapshot>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.pendingTasks.push({
+      kind: "reconcile",
+      generation: this.generation,
+      promise,
+      resolve,
+      reject,
+    });
+    this.ensurePumpRunning();
+    return promise;
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
     this.stopped = true;
-    const run = this.queue
-      .catch(() => undefined)
-      .then(() => this.stopAllListeners());
-    this.queue = run;
-    await run;
+    this.generation += 1;
+    const superseded: Array<(snapshot: OutpostModelProxyRuntimeSnapshot) => void> = [];
+    const last = this.pendingTasks[this.pendingTasks.length - 1];
+    if (last?.kind === "reconcile") {
+      this.pendingTasks.pop();
+      superseded.push(last.resolve);
+    }
+    const existingStop = this.pendingTasks[this.pendingTasks.length - 1];
+    if (existingStop?.kind === "stop") {
+      existingStop.generation = this.generation;
+      existingStop.supersededReconciles.push(...superseded);
+      return new Promise<void>((resolve) => {
+        existingStop.resolveStop.push(resolve);
+      });
+    }
+    return new Promise<void>((resolve) => {
+      this.pendingTasks.push({
+        kind: "stop",
+        generation: this.generation,
+        resolveStop: [resolve],
+        supersededReconciles: superseded,
+      });
+      this.ensurePumpRunning();
+    });
+  }
+
+  private ensurePumpRunning(): void {
+    if (this.pumpRunning) return;
+    this.pumpRunning = true;
+    void this.runPump();
+  }
+
+  private async runPump(): Promise<void> {
+    try {
+      while (this.pendingTasks.length > 0) {
+        const task = this.pendingTasks.shift()!;
+        if (task.kind === "stop") {
+          await this.stopAllListeners();
+          const stoppedSnapshot = this.snapshot();
+          for (const resolveReconcile of task.supersededReconciles) {
+            resolveReconcile(stoppedSnapshot);
+          }
+          for (const resolveStop of task.resolveStop) {
+            resolveStop();
+          }
+          continue;
+        }
+        try {
+          const snapshot = await this.reconcileNow(task.generation);
+          task.resolve(snapshot);
+        } catch (error) {
+          task.reject(error);
+        }
+      }
+    } finally {
+      this.pumpRunning = false;
+      if (this.pendingTasks.length > 0) {
+        this.ensurePumpRunning();
+      }
+    }
   }
 
   private now(): number {
@@ -169,13 +345,13 @@ export class OutpostModelProxyManager {
     }
   }
 
-  private async reconcileNow(): Promise<OutpostModelProxyRuntimeSnapshot> {
-    if (this.stopped) {
-      await this.stopAllListeners();
+  private async reconcileNow(runGeneration: number): Promise<OutpostModelProxyRuntimeSnapshot> {
+    if (runGeneration !== this.generation || this.stopped) {
       return this.snapshot();
     }
 
-    const hadState = this.orderedIds.length > 0 || this.listeners.size > 0;
+    const previousOrderedIds = this.orderedIds;
+    const previousStatus = this.statusByProxyId;
     const configs = this.deps.readConfigs();
     const validIds = new Set(configs.map((config) => config.id));
     for (const id of [...this.metricsByProxyId.keys()]) {
@@ -226,8 +402,16 @@ export class OutpostModelProxyManager {
 
     if (!gate.allowed) {
       await this.stopAllListeners();
+      if (runGeneration !== this.generation) {
+        return this.snapshot();
+      }
       for (const config of configs) {
-        const listenHost = config.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
+        let listenHost = config.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
+        try {
+          listenHost = validateOutpostModelProxyListenHost(config.listenHost);
+        } catch {
+          // Keep raw string for display while stopped/degraded.
+        }
         const listenPort = config.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
         const peer = this.deps.authorizePeer(config.authorizedPeerId);
         if (config.enabled === false) {
@@ -244,10 +428,11 @@ export class OutpostModelProxyManager {
           actionableMessage: gate.detail,
         }));
       }
+      const changed = statusesChanged(previousOrderedIds, previousStatus, nextOrderedIds, nextStatus);
       this.orderedIds = nextOrderedIds;
       this.statusByProxyId = nextStatus;
       const snapshot = this.snapshot();
-      if (hadState || nextOrderedIds.length > 0) {
+      if (changed) {
         this.deps.onStatusChanged?.(snapshot);
       }
       return snapshot;
@@ -261,11 +446,25 @@ export class OutpostModelProxyManager {
       route: ActiveOutpostProxyRoute;
     };
     const pendingByEndpoint = new Map<string, PendingRoute[]>();
+    let batchPlaceholders: { placeholders: Record<string, string>; error?: string } | undefined;
 
     for (const config of configs) {
-      const listenHost = config.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
       const listenPort = config.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
       const peer = this.deps.authorizePeer(config.authorizedPeerId);
+      let listenHost: string;
+      try {
+        listenHost = validateOutpostModelProxyListenHost(config.listenHost);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const rawHost = config.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
+        nextStatus.set(config.id, makeStatus(config, rawHost, listenPort, peer, {
+          state: config.enabled === false ? "stopped" : "degraded",
+          code: config.enabled === false ? "disabled" : "bind_failed",
+          actionableMessage: config.enabled === false ? "Proxy is disabled in settings." : message,
+          ...(config.enabled === false ? {} : { lastError: message }),
+        }));
+        continue;
+      }
 
       if (config.enabled === false) {
         nextStatus.set(config.id, makeStatus(config, listenHost, listenPort, peer, {
@@ -290,7 +489,23 @@ export class OutpostModelProxyManager {
         continue;
       }
 
-      const placeholderResult = await this.deps.readPlaceholder(config.id);
+      let placeholderResult: { value?: string; error?: string };
+      if (this.deps.readPlaceholders) {
+        if (!batchPlaceholders) {
+          batchPlaceholders = await this.deps.readPlaceholders();
+          if (runGeneration !== this.generation) {
+            return this.snapshot();
+          }
+        }
+        placeholderResult = batchPlaceholders.error
+          ? { error: batchPlaceholders.error }
+          : { value: batchPlaceholders.placeholders[config.id] };
+      } else {
+        placeholderResult = await this.deps.readPlaceholder(config.id);
+        if (runGeneration !== this.generation) {
+          return this.snapshot();
+        }
+      }
       if (placeholderResult.error) {
         nextStatus.set(config.id, makeStatus(config, listenHost, listenPort, peer, {
           state: "degraded",
@@ -310,6 +525,9 @@ export class OutpostModelProxyManager {
       }
 
       const apiKeyResult = await this.deps.resolveApiKey(config);
+      if (runGeneration !== this.generation) {
+        return this.snapshot();
+      }
       if (apiKeyResult.status !== "ok") {
         const code: OutpostModelProxyStatusCode =
           apiKeyResult.status === "missing"
@@ -386,11 +604,17 @@ export class OutpostModelProxyManager {
       if (!runnableByEndpoint.has(key)) {
         this.listeners.delete(key);
         await listener.stop().catch(() => undefined);
+        if (runGeneration !== this.generation) {
+          return this.snapshot();
+        }
       }
     }
 
     // Start or update listeners for each endpoint with runnable routes.
     for (const [key, entries] of runnableByEndpoint) {
+      if (runGeneration !== this.generation) {
+        return this.snapshot();
+      }
       const { listenHost, listenPort } = entries[0]!;
       const routes = entries.map((entry) => entry.route);
       let listener = this.listeners.get(key);
@@ -413,21 +637,24 @@ export class OutpostModelProxyManager {
       if (listener) {
         this.listeners.delete(key);
         await listener.stop().catch(() => undefined);
+        if (runGeneration !== this.generation) {
+          return this.snapshot();
+        }
       }
 
-      listener = new OutpostModelProxyListener(listenHost, listenPort, routes, {
-        authorizePeer: (peerId) => {
+      const listenerOptions = {
+        authorizePeer: (peerId: string) => {
           const check = this.deps.authorizePeer(peerId);
           return { authorized: check.authorized, ...(check.code ? { code: check.code } : {}) };
         },
         log: this.log,
         activity: {
-          onRequestForwarded: (proxyId) => {
+          onRequestForwarded: (proxyId: string) => {
             const metrics = this.metricsFor(proxyId);
             metrics.requestCount += 1;
             metrics.lastRequestAt = this.now();
           },
-          onRequestRejected: (proxyId, reason) => {
+          onRequestRejected: (proxyId: string | undefined, reason: string) => {
             if (!proxyId) return;
             const metrics = this.metricsFor(proxyId);
             metrics.rejectedCount += 1;
@@ -435,11 +662,14 @@ export class OutpostModelProxyManager {
             metrics.lastRejectionAt = this.now();
           },
         },
-      });
+      };
+      listener = this.deps.createListener
+        ? this.deps.createListener(listenHost, listenPort, routes, listenerOptions)
+        : new OutpostModelProxyListener(listenHost, listenPort, routes, listenerOptions);
 
       try {
         const { boundPort } = await listener.start();
-        if (this.stopped) {
+        if (runGeneration !== this.generation) {
           await listener.stop().catch(() => undefined);
           return this.snapshot();
         }
@@ -458,6 +688,9 @@ export class OutpostModelProxyManager {
         }
       } catch (error) {
         await listener.stop().catch(() => undefined);
+        if (runGeneration !== this.generation) {
+          return this.snapshot();
+        }
         const message = formatBindError(listenHost, listenPort, error);
         this.log("bind_failed", {
           listenHost,
@@ -476,10 +709,14 @@ export class OutpostModelProxyManager {
       }
     }
 
+    if (runGeneration !== this.generation) {
+      return this.snapshot();
+    }
+    const changed = statusesChanged(previousOrderedIds, previousStatus, nextOrderedIds, nextStatus);
     this.orderedIds = nextOrderedIds;
     this.statusByProxyId = nextStatus;
     const snapshot = this.snapshot();
-    if (hadState || nextOrderedIds.length > 0) {
+    if (changed) {
       this.deps.onStatusChanged?.(snapshot);
     }
     return snapshot;

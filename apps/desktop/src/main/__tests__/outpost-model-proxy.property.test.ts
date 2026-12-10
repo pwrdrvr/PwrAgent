@@ -5,6 +5,7 @@ import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   createActiveOutpostProxyRoute,
+  matchOutpostModelProxyRoute,
   OutpostModelProxyListener,
 } from "../federation/outpost-model-proxy-server";
 
@@ -166,6 +167,85 @@ describe("host in-process OutpostModelProxyListener", () => {
     expect(serialized).not.toContain(encodeURIComponent(PLACEHOLDER));
     expect(serialized).not.toContain(API_KEY);
   });
+
+  it("normalizes empty upstream paths to '/' for root-path upstreams and rejects control characters", () => {
+    const rootRoute = createActiveOutpostProxyRoute({
+      id: "root-upstream",
+      authorizedPeerId: AUTHORIZED_PEER,
+      upstreamUrl: "https://api.example.com",
+      apiKey: API_KEY,
+      placeholder: PLACEHOLDER,
+    });
+    expect(matchOutpostModelProxyRoute(`/${PLACEHOLDER}`, [rootRoute])?.upstreamPath).toBe("/");
+    expect(matchOutpostModelProxyRoute(`/${PLACEHOLDER}/v1`, [rootRoute])?.upstreamPath).toBe("/");
+    expect(matchOutpostModelProxyRoute(`/${PLACEHOLDER}/v1?ping=1`, [rootRoute])?.upstreamPath).toBe("/?ping=1");
+    expect(matchOutpostModelProxyRoute(`/${PLACEHOLDER}/v1/responses`, [rootRoute])?.upstreamPath).toBe("/responses");
+    expect(matchOutpostModelProxyRoute(`/${PLACEHOLDER}/v1/responses\r\nX-Injected: 1`, [rootRoute])).toBeUndefined();
+    expect(matchOutpostModelProxyRoute(`/${PLACEHOLDER}/v1/responses\0`, [rootRoute])).toBeUndefined();
+  });
+
+  it("strips RFC 7230 Connection-nominated hop-by-hop headers before forwarding upstream", async () => {
+    peerAuthorized = true;
+    const seenHeaders: http.IncomingHttpHeaders[] = [];
+    const headerUpstream = http.createServer((req, res) => {
+      seenHeaders.push(req.headers);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+    const headerUpstreamPort = await listen(headerUpstream);
+    const headerListener = new OutpostModelProxyListener(
+      "127.0.0.1",
+      0,
+      [
+        createActiveOutpostProxyRoute({
+          id: "hop-test",
+          authorizedPeerId: AUTHORIZED_PEER,
+          upstreamUrl: `http://127.0.0.1:${headerUpstreamPort}`,
+          apiKey: API_KEY,
+          placeholder: PLACEHOLDER,
+        }),
+      ],
+      {
+        authorizePeer: () => ({ authorized: true }),
+        log: () => {},
+      },
+    );
+    const { boundPort } = await headerListener.start();
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: boundPort,
+            method: "GET",
+            path: `/${PLACEHOLDER}/v1`,
+            headers: {
+              connection: "keep-alive, x-secret-hop, x-other-hop",
+              "x-secret-hop": "must-not-forward",
+              "x-other-hop": "also-strip",
+              "x-keep-me": "forwarded",
+            },
+            agent: false,
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(status).toBe(200);
+      expect(seenHeaders).toHaveLength(1);
+      expect(seenHeaders[0]!["x-secret-hop"]).toBeUndefined();
+      expect(seenHeaders[0]!["x-other-hop"]).toBeUndefined();
+      expect(seenHeaders[0]!["x-keep-me"]).toBe("forwarded");
+      expect(seenHeaders[0]!.authorization).toBe(`Bearer ${API_KEY}`);
+    } finally {
+      await headerListener.stop();
+      await close(headerUpstream);
+    }
+  });
 });
 
 describe("host OutpostModelProxyListener streaming and WebSocket teardown", () => {
@@ -277,6 +357,74 @@ describe("host OutpostModelProxyListener streaming and WebSocket teardown", () =
     // Removing the route (e.g. peer revoked) immediately destroys the active WS tunnel.
     listener.updateRoutes([]);
     await Promise.all([closed, upstreamClosed]);
+  });
+
+  it("terminates active HTTP/SSE streams immediately when the route is revoked or removed", async () => {
+    let upstreamResClosed!: () => void;
+    const upstreamClosedPromise = new Promise<void>((resolve) => {
+      upstreamResClosed = resolve;
+    });
+    const sseUpstream = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.flushHeaders();
+      res.write("data: first-event\n\n");
+      res.on("close", () => upstreamResClosed());
+    });
+    const upstreamPort = await listen(sseUpstream);
+    const sseRoute = createActiveOutpostProxyRoute({
+      id: "sse-revoke",
+      authorizedPeerId: AUTHORIZED_PEER,
+      upstreamUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      apiKey: API_KEY,
+      placeholder: PLACEHOLDER,
+    });
+    const sseListener = new OutpostModelProxyListener("127.0.0.1", 0, [sseRoute], {
+      authorizePeer: () => ({ authorized: true }),
+      log: () => {},
+    });
+    const { boundPort } = await sseListener.start();
+    try {
+      const outcome = await new Promise<"aborted" | "clean-end">((resolve, reject) => {
+        const req = http.get(
+          {
+            host: "127.0.0.1",
+            port: boundPort,
+            path: `/${PLACEHOLDER}/v1/responses`,
+            agent: false,
+          },
+          (res) => {
+            let resolved = false;
+            const done = (value: "aborted" | "clean-end") => {
+              if (resolved) return;
+              resolved = true;
+              resolve(value);
+            };
+            res.once("data", () => {
+              // Revoke/remove the route mid-stream; both client and upstream must abort immediately.
+              sseListener.updateRoutes([]);
+            });
+            res.on("aborted", () => done("aborted"));
+            res.on("error", () => done("aborted"));
+            res.on("close", () => done(res.complete ? "clean-end" : "aborted"));
+          },
+        );
+        req.on("error", (err) => {
+          // Connection reset after headers is expected when the proxy aborts the stream.
+          if ((err as NodeJS.ErrnoException).code === "ECONNRESET") {
+            resolve("aborted");
+            return;
+          }
+          reject(err);
+        });
+      });
+
+      expect(outcome).toBe("aborted");
+      await upstreamClosedPromise;
+    } finally {
+      await sseListener.stop();
+      sseUpstream.closeAllConnections();
+      await close(sseUpstream);
+    }
   });
 
   it("keeps a steady-state error listener on http.Server after bind and scrubs secrets from server_error logs", async () => {

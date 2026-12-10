@@ -242,6 +242,54 @@ function isWildcardIpv6(hextets: readonly number[]): boolean {
 }
 
 /**
+ * Format 8 IPv6 hextets into their RFC 5952 canonical representation so
+ * equivalent spellings (`::1`, `[::1]`, `::0001`, `0:0:0:0:0:0:0:1`) always
+ * collapse to the same endpoint key and listener.
+ */
+function formatCanonicalIpv6(hextets: readonly number[]): string {
+  // RFC 5952 §5: IPv4-mapped IPv6 addresses use dotted-quad notation.
+  if (
+    hextets[0] === 0
+    && hextets[1] === 0
+    && hextets[2] === 0
+    && hextets[3] === 0
+    && hextets[4] === 0
+    && hextets[5] === 0xffff
+  ) {
+    const a = (hextets[6]! >> 8) & 0xff;
+    const b = hextets[6]! & 0xff;
+    const c = (hextets[7]! >> 8) & 0xff;
+    const d = hextets[7]! & 0xff;
+    return `::ffff:${a}.${b}.${c}.${d}`;
+  }
+
+  // RFC 5952 §4.2: shorten the first longest run of >= 2 zero hextets.
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if (hextets[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen += 1;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    return hextets.map((group) => group.toString(16)).join(":");
+  }
+  const left = hextets.slice(0, bestStart).map((group) => group.toString(16)).join(":");
+  const right = hextets.slice(bestStart + bestLen).map((group) => group.toString(16)).join(":");
+  return `${left}::${right}`;
+}
+
+/**
  * Validate the host bind address. Loopback (`127.0.0.1`, `::1`, `localhost`)
  * and explicit non-wildcard interface IPs (such as a Docker bridge IP on Linux)
  * are allowed. Wildcards (`0.0.0.0`, `::`, `*`, alternate all-zero encodings,
@@ -280,7 +328,7 @@ export function validateOutpostModelProxyListenHost(value: unknown): string {
     if (isWildcardIpv6(ipv6)) {
       throw new Error("Listen host cannot be a wildcard address (0.0.0.0 or ::). Use 127.0.0.1 or a specific bridge IP.");
     }
-    return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+    return formatCanonicalIpv6(ipv6);
   }
   throw new Error("Listen host must be 127.0.0.1, ::1, or a specific IP address.");
 }

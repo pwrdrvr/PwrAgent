@@ -15,6 +15,14 @@ import * as runtimeFederationLeaseModule from "../runtime-federation-lease";
 // federation-runtime module first resolves them) can reach these fns.
 const mocks = vi.hoisted(() => ({
   readFederationConfig: vi.fn(),
+  resolveOutpostModelProxies: vi.fn(() => [] as Array<{
+    id: string;
+    name: string;
+    authorizedPeerId: string;
+    upstreamUrl: string;
+    listenHost?: string;
+    listenPort?: number;
+  }>),
   collectHostInfo: vi.fn(async () => undefined),
   getNoiseKeyPair: vi.fn(),
   getIdentityKeyPair: vi.fn(),
@@ -40,6 +48,7 @@ const GatewayServerCtorMock = vi.hoisted(() =>
 vi.mock("../settings/desktop-settings-singleton", () => ({
   getDesktopSettingsService: vi.fn(() => ({
     readFederationConfig: mocks.readFederationConfig,
+    resolveOutpostModelProxies: mocks.resolveOutpostModelProxies,
     getOrCreateFederationNoiseStaticKeyPair: mocks.getNoiseKeyPair,
     getOrCreateFederationIdentityKeyPair: mocks.getIdentityKeyPair,
   })),
@@ -70,6 +79,7 @@ vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: vi.fn(() => ({
     onEvent: mocks.registryOnEvent,
     listThreads: vi.fn(async () => []),
+    isThreadActiveForService: vi.fn(async () => true),
   })),
 }));
 
@@ -132,6 +142,8 @@ function deferred<T>(): {
 
 beforeEach(() => {
   mocks.readFederationConfig.mockReturnValue(fakeSettings);
+  mocks.resolveOutpostModelProxies.mockReset();
+  mocks.resolveOutpostModelProxies.mockReturnValue([]);
   mocks.collectHostInfo.mockReset();
   mocks.collectHostInfo.mockResolvedValue(undefined);
   mocks.getNoiseKeyPair.mockReset();
@@ -527,5 +539,78 @@ describe("Invite endpoints for an OS-assigned gateway port", () => {
         }
       },
     ), { numRuns: 10 });
+  });
+});
+
+describe("Outpost model proxy port blocking and peer-relevance filtering", () => {
+  it("blocks Federation port forwarding from advertising configured Outpost model proxy ports", async () => {
+    mocks.resolveOutpostModelProxies.mockReturnValue([
+      {
+        id: "refuseless",
+        name: "Refuseless",
+        authorizedPeerId: "4f9b407d-2bb9-4893-9b98-28b88952a3de",
+        upstreamUrl: "https://api.example.invalid/v1",
+        listenHost: "127.0.0.1",
+        listenPort: 8799,
+      },
+    ]);
+    const runtime = new DesktopFederationRuntime();
+    const services = runtime.threadServices();
+    const thread = { backend: "codex" as const, threadId: "t-1" };
+    await expect(
+      services.advertise(thread, {
+        name: "blocked-proxy",
+        protocol: "http",
+        port: 8799,
+      }),
+    ).rejects.toThrow(/cannot be advertised/i);
+    // Gateway listen port remains blocked too.
+    await expect(
+      services.advertise(thread, {
+        name: "blocked-gateway",
+        protocol: "http",
+        port: fakeSettings.listenPort,
+      }),
+    ).rejects.toThrow(/cannot be advertised/i);
+    // An unrelated non-blocked port succeeds.
+    await expect(
+      services.advertise(thread, {
+        name: "allowed-dev-server",
+        protocol: "http",
+        port: 9123,
+      }),
+    ).resolves.toMatchObject({ port: 9123, name: "allowed-dev-server" });
+    services.dispose();
+  });
+
+  it("skips Outpost model proxy reconciliation when unrelated peer directory entries churn", () => {
+    const authorizedPeerId = "4f9b407d-2bb9-4893-9b98-28b88952a3de";
+    const unrelatedPeerA = "11111111-1111-4111-8111-111111111111";
+    const unrelatedPeerB = "22222222-2222-4222-8222-222222222222";
+    mocks.resolveOutpostModelProxies.mockReturnValue([
+      {
+        id: "refuseless",
+        name: "Refuseless",
+        authorizedPeerId,
+        upstreamUrl: "https://api.example.invalid/v1",
+        listenHost: "127.0.0.1",
+        listenPort: 8787,
+      },
+    ]);
+    const runtime = new DesktopFederationRuntime();
+    const reconcileSpy = vi.spyOn(runtime, "reconcileOutpostModelProxies").mockResolvedValue({ proxies: [] });
+    const internal = runtime as unknown as {
+      scheduleOutpostModelProxyReconcileIfConfigured(affectedPeerIds?: Iterable<string>): void;
+    };
+
+    // Unrelated peers never trigger a reconcile.
+    internal.scheduleOutpostModelProxyReconcileIfConfigured([unrelatedPeerA]);
+    internal.scheduleOutpostModelProxyReconcileIfConfigured([unrelatedPeerA, unrelatedPeerB]);
+    internal.scheduleOutpostModelProxyReconcileIfConfigured([]);
+    expect(reconcileSpy).toHaveBeenCalledTimes(0);
+
+    // An event touching the authorized peer triggers reconciliation.
+    internal.scheduleOutpostModelProxyReconcileIfConfigured([unrelatedPeerA, authorizedPeerId]);
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
   });
 });

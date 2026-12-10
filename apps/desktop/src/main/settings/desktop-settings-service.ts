@@ -3198,6 +3198,9 @@ export class DesktopSettingsService {
   ): Promise<DesktopSettingsSecretState> {
     if (secret.startsWith("telegramBotToken:")) throw new Error("Use Telegram connection setup to save this credential.");
     if (isApiKeySecretName(secret)) throw new Error("Use API Keys settings to manage named API keys.");
+    if (secret === "outpostModelProxyPlaceholders") {
+      throw new Error("Use Outpost Model Proxies settings to manage proxy placeholder tokens.");
+    }
     if (isMessagingRuntimeSecret(secret)) {
       this.configStore.requireSavedMessagingSafetyAcknowledgment();
     }
@@ -3222,6 +3225,9 @@ export class DesktopSettingsService {
   ): Promise<DesktopSettingsSecretState> {
     if (secret.startsWith("telegramBotToken:")) throw new Error("Use Telegram connection settings to remove this credential.");
     if (isApiKeySecretName(secret)) throw new Error("Use API Keys settings to remove named API keys.");
+    if (secret === "outpostModelProxyPlaceholders") {
+      throw new Error("Use Outpost Model Proxies settings to remove proxy placeholder tokens.");
+    }
     if (secret === "telegramBotToken" && this.readConfiguredTelegramConnections() !== undefined) {
       throw new Error("Disable the Telegram connection to stop using it.");
     }
@@ -4748,6 +4754,15 @@ export class DesktopSettingsService {
     }
     await this.readOutpostModelProxyPlaceholderMap();
     return this.outpostModelProxyPlaceholderIds ?? new Set();
+  }
+
+  async readOutpostModelProxyPlaceholders(): Promise<{
+    placeholders: Record<string, string>;
+    error?: string;
+  }> {
+    const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
+    if (error) return { placeholders: {}, error };
+    return { placeholders: { ...placeholders } };
   }
 
   async readOutpostModelProxyPlaceholder(

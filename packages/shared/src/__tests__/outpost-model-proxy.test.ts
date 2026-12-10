@@ -19,11 +19,47 @@ describe("outpost-model-proxy validation", () => {
     expect(validateOutpostModelProxyListenHost("localhost")).toBe("127.0.0.1");
     expect(validateOutpostModelProxyListenHost("::1")).toBe("::1");
     expect(validateOutpostModelProxyListenHost("[::1]")).toBe("::1");
+    expect(validateOutpostModelProxyListenHost("::0001")).toBe("::1");
+    expect(validateOutpostModelProxyListenHost("[0:0:0:0:0:0:0:1]")).toBe("::1");
     expect(validateOutpostModelProxyListenHost("fe80::1")).toBe("fe80::1");
+    expect(validateOutpostModelProxyListenHost("FE80:0000:0000:0000:0000:0000:0000:0001")).toBe("fe80::1");
+    expect(validateOutpostModelProxyListenHost("2001:0db8:0000:0001:0001:0001:0001:0001")).toBe("2001:db8:0:1:1:1:1:1");
+    expect(validateOutpostModelProxyListenHost("2001:db8:0:0:1:0:0:1")).toBe("2001:db8::1:0:0:1");
     expect(validateOutpostModelProxyListenHost("::ffff:127.0.0.1")).toBe("::ffff:127.0.0.1");
+    expect(validateOutpostModelProxyListenHost("::ffff:7f00:0001")).toBe("::ffff:127.0.0.1");
     expect(validateOutpostModelProxyListenHost("172.17.0.1")).toBe("172.17.0.1");
     expect(validateOutpostModelProxyListenPort(undefined)).toBe(DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT);
     expect(validateOutpostModelProxyListenPort(8787)).toBe(8787);
+  });
+
+  it("canonicalizes equivalent IPv6 spellings to a single RFC 5952 representation", () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.integer({ min: 0, max: 0xffff }), { minLength: 8, maxLength: 8 }),
+        fc.boolean(),
+        (hextets, uppercase) => {
+          // Exclude unspecified / IPv4-mapped unspecified wildcards.
+          const isAllZero = hextets.every((g) => g === 0);
+          const isMappedZero =
+            hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0
+            && hextets[4] === 0 && hextets[5] === 0xffff && hextets[6] === 0 && hextets[7] === 0;
+          fc.pre(!isAllZero && !isMappedZero);
+
+          const padded = hextets
+            .map((g) => g.toString(16).padStart(4, "0"))
+            .join(":");
+          const unpadded = hextets
+            .map((g) => g.toString(16))
+            .join(":");
+          const variant = uppercase ? `[${padded.toUpperCase()}]` : padded;
+          const a = validateOutpostModelProxyListenHost(variant);
+          const b = validateOutpostModelProxyListenHost(unpadded);
+          expect(a).toBe(b);
+          // Idempotent.
+          expect(validateOutpostModelProxyListenHost(a)).toBe(a);
+        },
+      ),
+    );
   });
 
   it.each([

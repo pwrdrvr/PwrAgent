@@ -97,7 +97,8 @@ export function matchOutpostModelProxyRoute(
   rawUrl: string | undefined,
   routes: readonly ActiveOutpostProxyRoute[],
 ): { route: ActiveOutpostProxyRoute; upstreamPath: string } | undefined {
-  const match = /^\/([^/?#]+)(\/v1)?(\/[^?#]*)?(\?.*)?$/u.exec(rawUrl || "");
+  if (!rawUrl || /[\r\n\0]/u.test(rawUrl)) return undefined;
+  const match = /^\/([^/?#]+)(\/v1)?(\/[^?#]*)?(\?.*)?$/u.exec(rawUrl);
   if (!match) return undefined;
   let token: string;
   try {
@@ -136,10 +137,26 @@ export function matchOutpostModelProxyRoute(
   })) {
     return undefined;
   }
+  const basePath = `${matchedRoute.upstreamBase}${rest}` || "/";
   return {
     route: matchedRoute,
-    upstreamPath: `${matchedRoute.upstreamBase}${rest}${match[4] || ""}`,
+    upstreamPath: `${basePath}${match[4] || ""}`,
   };
+}
+
+function collectConnectionHopHeaders(
+  connectionHeader: string | string[] | undefined,
+): Set<string> {
+  const nominated = new Set<string>();
+  if (!connectionHeader) return nominated;
+  const rawValues = Array.isArray(connectionHeader) ? connectionHeader : [connectionHeader];
+  for (const raw of rawValues) {
+    for (const token of raw.split(",")) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized) nominated.add(normalized);
+    }
+  }
+  return nominated;
 }
 
 function buildForwardHeaders(
@@ -148,10 +165,17 @@ function buildForwardHeaders(
   forUpgrade: boolean,
 ): Record<string, string | string[]> {
   const blocked = forUpgrade ? WS_HOP_HEADERS : HTTP_HOP_HEADERS;
+  const nominated = collectConnectionHopHeaders(incoming.connection);
+  if (forUpgrade) {
+    // Preserve `Upgrade` for WebSocket handshakes even though clients send
+    // `Connection: Upgrade`.
+    nominated.delete("upgrade");
+  }
   const out: Record<string, string | string[]> = {};
   for (const [name, value] of Object.entries(incoming)) {
     if (value === undefined) continue;
-    if (!blocked.has(name.toLowerCase())) {
+    const lower = name.toLowerCase();
+    if (!blocked.has(lower) && !nominated.has(lower)) {
       out[name] = value;
     }
   }
@@ -167,6 +191,7 @@ export class OutpostModelProxyListener {
   private readonly server: http.Server;
   private routes: readonly ActiveOutpostProxyRoute[];
   private readonly activeSocketsByProxy = new Map<string, Set<net.Socket>>();
+  private readonly activeHttpTeardownsByProxy = new Map<string, Set<() => void>>();
   private boundPortValue: number | undefined;
   private closed = false;
   private readonly handleServerError = (error: NodeJS.ErrnoException) => {
@@ -246,18 +271,31 @@ export class OutpostModelProxyListener {
 
   destroyProxySockets(proxyId: string): void {
     const sockets = this.activeSocketsByProxy.get(proxyId);
-    if (!sockets) return;
-    for (const socket of sockets) {
-      socket.destroy();
+    if (sockets) {
+      for (const socket of [...sockets]) {
+        socket.destroy();
+      }
+      sockets.clear();
+      this.activeSocketsByProxy.delete(proxyId);
     }
-    sockets.clear();
-    this.activeSocketsByProxy.delete(proxyId);
+    const teardowns = this.activeHttpTeardownsByProxy.get(proxyId);
+    if (teardowns) {
+      for (const teardown of [...teardowns]) {
+        teardown();
+      }
+      teardowns.clear();
+      this.activeHttpTeardownsByProxy.delete(proxyId);
+    }
   }
 
   async stop(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    for (const proxyId of [...this.activeSocketsByProxy.keys()]) {
+    const activeProxyIds = new Set<string>([
+      ...this.activeSocketsByProxy.keys(),
+      ...this.activeHttpTeardownsByProxy.keys(),
+    ]);
+    for (const proxyId of activeProxyIds) {
       this.destroyProxySockets(proxyId);
     }
     this.server.closeAllConnections?.();
@@ -280,6 +318,21 @@ export class OutpostModelProxyListener {
       if (!existing) return;
       existing.delete(socket);
       if (existing.size === 0) this.activeSocketsByProxy.delete(proxyId);
+    };
+  }
+
+  private trackHttpTeardown(proxyId: string, teardown: () => void): () => void {
+    let set = this.activeHttpTeardownsByProxy.get(proxyId);
+    if (!set) {
+      set = new Set();
+      this.activeHttpTeardownsByProxy.set(proxyId, set);
+    }
+    set.add(teardown);
+    return () => {
+      const existing = this.activeHttpTeardownsByProxy.get(proxyId);
+      if (!existing) return;
+      existing.delete(teardown);
+      if (existing.size === 0) this.activeHttpTeardownsByProxy.delete(proxyId);
     };
   }
 
@@ -345,6 +398,8 @@ export class OutpostModelProxyListener {
     const started = Date.now();
     let bytesIn = 0;
     let bytesOut = 0;
+    let tornDown = false;
+    let activeUpstreamRes: http.IncomingMessage | undefined;
     const outgoing = (route.secure ? https : http).request(
       {
         host: route.connectHost,
@@ -354,6 +409,11 @@ export class OutpostModelProxyListener {
         headers: buildForwardHeaders(req.headers, route, false),
       },
       (upstreamRes) => {
+        if (tornDown) {
+          upstreamRes.destroy();
+          return;
+        }
+        activeUpstreamRes = upstreamRes;
         const statusCode = upstreamRes.statusCode || 502;
         res.writeHead(statusCode, upstreamRes.headers);
         upstreamRes.on("data", (chunk: Buffer) => {
@@ -362,7 +422,8 @@ export class OutpostModelProxyListener {
         // A stream the upstream broke must reach the client broken so Codex
         // retries instead of hanging or treating a truncated stream as complete.
         upstreamRes.on("close", () => {
-          if (upstreamRes.complete) return;
+          untrackHttp();
+          if (tornDown || upstreamRes.complete) return;
           this.emitLog("upstream_error", {
             proxyId: route.id,
             path: upstreamPath,
@@ -372,6 +433,8 @@ export class OutpostModelProxyListener {
         });
         upstreamRes.pipe(res);
         upstreamRes.on("end", () => {
+          untrackHttp();
+          if (tornDown) return;
           this.options.activity?.onRequestForwarded?.(route.id, statusCode);
           this.emitLog("request", {
             proxyId: route.id,
@@ -386,7 +449,18 @@ export class OutpostModelProxyListener {
       },
     );
 
+    const untrackHttp = this.trackHttpTeardown(route.id, () => {
+      if (tornDown) return;
+      tornDown = true;
+      untrackHttp();
+      activeUpstreamRes?.destroy();
+      outgoing.destroy();
+      if (!res.destroyed) res.destroy();
+    });
+
     outgoing.on("error", (error: NodeJS.ErrnoException) => {
+      untrackHttp();
+      if (tornDown) return;
       this.emitLog("upstream_error", {
         proxyId: route.id,
         path: upstreamPath,
@@ -403,8 +477,20 @@ export class OutpostModelProxyListener {
     req.on("data", (chunk: Buffer) => {
       bytesIn += chunk.length;
     });
+    req.on("error", () => {
+      untrackHttp();
+      outgoing.destroy();
+    });
     req.pipe(outgoing);
-    res.on("close", () => outgoing.destroy());
+    res.on("finish", () => {
+      untrackHttp();
+    });
+    res.on("close", () => {
+      untrackHttp();
+      if (!res.writableEnded) {
+        outgoing.destroy();
+      }
+    });
   }
 
   private handleUpgrade(

@@ -511,5 +511,17 @@ describe("durable host-owned Outpost model proxy lifecycle", () => {
     expect(await settings.readOutpostModelProxyPlaceholder("proxy-a")).toEqual({
       value: "ph_recovered0123456789",
     });
+
+    // Generic replaceSecret / clearSecret must refuse direct mutations to the
+    // dedicated placeholder map so the cached ID set cannot drift or wipe keys.
+    await expect(
+      settings.replaceSecret("outpostModelProxyPlaceholders", "{}"),
+    ).rejects.toThrow(/Outpost Model Proxies settings/i);
+    await expect(
+      settings.clearSecret("outpostModelProxyPlaceholders"),
+    ).rejects.toThrow(/Outpost Model Proxies settings/i);
+    expect(await settings.readOutpostModelProxyPlaceholder("proxy-a")).toEqual({
+      value: "ph_recovered0123456789",
+    });
   });
 });
