@@ -32,7 +32,8 @@ import {
  * - a failed Jira read never retires a persisted Jira row (fail closed);
  * - only a complete, unfiltered read of the configured project retires rows,
  *   and never rows that belong to a different Jira project or site;
- * - a coarse Jira status never regresses a more specific local state;
+ * - a coarse Jira status keeps a more specific local state only while the
+ *   issue still has the Jira status Factory moved it to; a person's move wins;
  * - a machine without Atlassian opens no session and reports no Jira data.
  */
 
@@ -94,6 +95,47 @@ function toFakeIssues(entries: ReadonlyArray<{ number: number; status: { name: s
     status: status.name,
     category: status.category,
   }));
+}
+
+const FALLBACK_SUBSTATES: FactoryDeliveryLoopState[] = [
+  "pending_ci",
+  "ready_for_owner_review",
+  "external_review_required",
+  "applying_feedback",
+  "approved",
+  "deferred",
+  "waiting_on_subtasks",
+];
+
+/** Factory moves the issue through the delivery-loop port, as a live tick does. */
+async function factoryMoves(
+  wiring: ReturnType<typeof wiringFor>["wiring"],
+  key: string,
+  nextState: FactoryDeliveryLoopState,
+) {
+  return await wiring.ports.transitionIssueState!({
+    projectKey: PROJECT_KEY,
+    issueId: persistedJira(key, nextState).id,
+    issueKey: key,
+    source: "atlassian",
+    nextState,
+    reason: "test",
+  });
+}
+
+/** The row a live tick persists after that move: the new state plus what the port reported. */
+function rowAfterFactoryMove(
+  key: string,
+  state: FactoryDeliveryLoopState,
+  moved: Awaited<ReturnType<typeof factoryMoves>>,
+): FactoryDeliveryLoopIssueInput {
+  return persistedJira(key, state, moved?.statusName ? { jiraStatusName: moved.statusName } : {});
+}
+
+function personMoves(rovo: ReturnType<typeof wiringFor>["rovo"], key: string, status: { name: string; category: FakeJiraIssue["category"] }) {
+  const issue = rovo.issues.get(key)!;
+  issue.status = status.name;
+  issue.category = status.category;
 }
 
 async function sync(
@@ -205,18 +247,10 @@ describe("Factory delivery loop over Jira (Atlassian Rovo MCP)", () => {
     expect(unknown.issues.map((issue) => issue.id)).toContain(stale.id);
   });
 
-  it("never regresses a specific local state to a coarse Jira status it stands in for", async () => {
-    const localStates: FactoryDeliveryLoopState[] = [
-      "pending_ci",
-      "ready_for_owner_review",
-      "external_review_required",
-      "applying_feedback",
-      "approved",
-      "deferred",
-      "waiting_on_subtasks",
-    ];
+  it("keeps a specific local state on a coarse Jira status when the row records no Jira status", async () => {
+    // Rows persisted before Factory recorded the status it moved an issue to.
     await fc.assert(
-      fc.asyncProperty(fc.constantFrom(...localStates), statusArb, async (localState, status) => {
+      fc.asyncProperty(fc.constantFrom(...FALLBACK_SUBSTATES), statusArb, async (localState, status) => {
         const jiraState = mapJiraStatusToDeliveryLoopState(status.name, status.category);
         const { wiring } = wiringFor({
           issues: [jiraIssue({ key: "ACME-5", status: status.name, category: status.category })],
@@ -227,8 +261,73 @@ describe("Factory delivery loop over Jira (Atlassian Rovo MCP)", () => {
           expect(row?.state).toBe(localState);
         }
       }),
+      { numRuns: 20 },
+    );
+  });
+
+  it("keeps a local substate exactly while Jira shows the status Factory moved the issue to", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(...FALLBACK_SUBSTATES),
+        statusArb,
+        statusArb,
+        async (localState, start, current) => {
+          const { rovo, wiring } = wiringFor({
+            issues: [jiraIssue({ key: "ACME-12", status: start.name, category: start.category })],
+          });
+          const move = await factoryMoves(wiring, "ACME-12", localState)
+            .then((result) => ({ ok: true as const, result }), () => ({ ok: false as const }));
+          fc.pre(move.ok);
+          const factorySet = rovo.issues.get("ACME-12")!.status;
+          const persisted = rowAfterFactoryMove("ACME-12", localState, move.ok ? move.result : undefined);
+
+          // Someone else may move the issue (or leave it where Factory put it).
+          personMoves(rovo, "ACME-12", current);
+          const synced = await sync(wiring, [persisted]);
+          const row = synced.issues.find((issue) => issue.key === "ACME-12")!;
+          const jiraState = mapJiraStatusToDeliveryLoopState(current.name, current.category);
+
+          const survives = current.name === factorySet || jiraState === localState;
+          expect(row.state).toBe(survives ? localState : jiraState);
+
+          // Whatever the sync settled on holds on the next sync.
+          const again = await sync(wiring, [row]);
+          expect(again.issues.find((issue) => issue.key === "ACME-12")?.state).toBe(row.state);
+        },
+      ),
       { numRuns: 40 },
     );
+  });
+
+  it("lets a teammate move a deferred issue from Factory's Backlog to To Do", async () => {
+    const { rovo, wiring } = wiringFor({ issues: [jiraIssue({ key: "ACME-12", status: "To Do", category: "new" })] });
+    const moved = await factoryMoves(wiring, "ACME-12", "deferred");
+    expect(rovo.issues.get("ACME-12")?.status).toBe("Backlog");
+    const deferred = rowAfterFactoryMove("ACME-12", "deferred", moved);
+
+    // Factory's own move keeps the finer local state.
+    const unchanged = await sync(wiring, [deferred]);
+    expect(unchanged.issues.find((issue) => issue.key === "ACME-12")?.state).toBe("deferred");
+
+    personMoves(rovo, "ACME-12", { name: "To Do", category: "new" });
+    const synced = await sync(wiring, [deferred]);
+    const row = synced.issues.find((issue) => issue.key === "ACME-12");
+    expect(row?.state).toBe("todo");
+    expect(row?.jiraStatusName).toBe("To Do");
+  });
+
+  it("lets a person move an approved issue back to In Progress", async () => {
+    const { rovo, wiring } = wiringFor({
+      issues: [jiraIssue({ key: "ACME-14", status: "In Progress", category: "indeterminate" })],
+    });
+    const moved = await factoryMoves(wiring, "ACME-14", "approved");
+    const factorySet = rovo.issues.get("ACME-14")?.status;
+    expect(factorySet).not.toBe("In Progress");
+    const approved = rowAfterFactoryMove("ACME-14", "approved", moved);
+
+    personMoves(rovo, "ACME-14", { name: "In Progress", category: "indeterminate" });
+    const synced = await sync(wiring, [approved]);
+    expect(synced.issues.find((issue) => issue.key === "ACME-14")?.state).toBe("in_progress");
   });
 
   it("hydrates Jira 'is blocked by' links as blockers", async () => {

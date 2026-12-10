@@ -6,6 +6,7 @@ import {
   type FactoryTrackerFetchCandidatesInput,
   type FactoryTrackerFetchResult,
   type FactoryTrackerRelationRef,
+  type FactoryTrackerTransitionResult,
   type FactoryTrackerWorkItem,
 } from "@pwragent/owner-core/factory-tracker";
 import { ATLASSIAN_ROVO_MCP_V2_URL, isAtlassianMcpConnection } from "@pwragent/shared/atlassian-mcp";
@@ -134,11 +135,12 @@ export interface FactoryAtlassianClient {
     ids: readonly string[];
     signal: AbortSignal;
   }): Promise<{ issues: ParsedJiraIssue[]; complete: boolean; warnings: string[] }>;
+  /** Resolves to the Jira status the issue now has, when Jira names it. */
   transitionIssue(input: {
     issueId: string;
     nextState: FactoryDeliveryLoopState;
     signal: AbortSignal;
-  }): Promise<void>;
+  }): Promise<FactoryTrackerTransitionResult>;
   addComment(input: { issueId: string; body: string; signal: AbortSignal }): Promise<void>;
   addLabel(input: {
     issueId: string;
@@ -472,6 +474,7 @@ export function parseJiraIssue(raw: unknown, site: string): ParsedJiraIssue | un
     source: "atlassian",
     kind: "issue",
     state: status.state,
+    ...(status.name ? { statusName: status.name } : {}),
     labels,
     ...(url ? { url } : {}),
     priority: mapJiraPriorityToNormalized(fields?.priority),
@@ -582,7 +585,8 @@ const JIRA_TRANSITION_FALLBACKS: Record<FactoryDeliveryLoopState, readonly Facto
 /**
  * True when `jiraState` is a coarse Jira stand-in for the more specific local
  * `localState` (Factory moved the issue to "In Progress" for `pending_ci`), so
- * a sync must keep the local state rather than regress it.
+ * a sync may keep the local state rather than regress it. The sync keeps it
+ * only while the issue still has the Jira status Factory left it in.
  */
 export function isJiraFallbackState(
   localState: FactoryDeliveryLoopState,
@@ -591,9 +595,16 @@ export function isJiraFallbackState(
   return localState !== jiraState && JIRA_TRANSITION_FALLBACKS[localState].slice(1).includes(jiraState);
 }
 
+/** Jira status names compare without case or surrounding space. */
+export function sameJiraStatusName(left: string, right: string): boolean {
+  return left.trim().toLowerCase() === right.trim().toLowerCase();
+}
+
 export interface JiraTransitionOption {
   id: string;
   name: string;
+  /** The destination status name; absent when Jira named only the transition. */
+  toStatusName?: string;
   state: FactoryDeliveryLoopState;
 }
 
@@ -607,11 +618,13 @@ export function parseJiraTransitions(raw: unknown): JiraTransitionOption[] {
     if (!record || !id) continue;
     if (record.isAvailable === false) continue;
     const to = asRecord(record.to);
-    const toName = nonEmptyString(to?.name) ?? nonEmptyString(record.name);
+    const toStatusName = nonEmptyString(to?.name);
+    const toName = toStatusName ?? nonEmptyString(record.name);
     const categoryKey = nonEmptyString(asRecord(to?.statusCategory)?.key);
     options.push({
       id,
       name: toName ?? id,
+      ...(toStatusName ? { toStatusName } : {}),
       state: mapJiraStatusToDeliveryLoopState(toName, categoryKey),
     });
   }
@@ -1116,7 +1129,7 @@ export function createFactoryAtlassianClient(
 
     async transitionIssue({ issueId, nextState, signal }) {
       const { site, issueIdOrKey } = requireIssueId(issueId);
-      await withSession(signal, async (session, toolNames) => {
+      return await withSession(signal, async (session, toolNames): Promise<FactoryTrackerTransitionResult> => {
         const listTool = requireTool(toolNames, TOOLS.transitions);
         const transitionTool = requireTool(toolNames, TOOLS.transition);
         const options = parseJiraTransitions(await callJson(session, listTool, {
@@ -1130,12 +1143,14 @@ export function createFactoryAtlassianClient(
             issueIdOrKey,
             transition: { id: choice.id },
           }, signal);
-          return;
+          return choice.toStatusName ? { statusName: choice.toStatusName } : {};
         }
         // Jira lists no transition into the issue's current status. When the
         // issue is already in an acceptable status there is nothing to do.
         const current = readStatus(asRecord((await getIssue(session, toolNames, site, issueIdOrKey, ["status", "resolution"], signal))?.fields));
-        if (JIRA_TRANSITION_FALLBACKS[nextState].includes(current.state)) return;
+        if (JIRA_TRANSITION_FALLBACKS[nextState].includes(current.state)) {
+          return current.name ? { statusName: current.name } : {};
+        }
         throw new Error(
           `No Jira transition from "${current.name ?? "its current status"}" leads to a status for ${nextState.replace(/_/g, " ")}.`,
         );
@@ -1441,8 +1456,8 @@ export function createAtlassianFactoryTracker(client: FactoryAtlassianClient): F
       };
     },
 
-    async transitionState(input): Promise<void> {
-      await client.transitionIssue({
+    async transitionState(input): Promise<FactoryTrackerTransitionResult> {
+      return await client.transitionIssue({
         issueId: input.issueId,
         nextState: input.nextState,
         signal: input.signal,

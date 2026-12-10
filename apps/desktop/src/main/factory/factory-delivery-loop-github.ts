@@ -29,7 +29,7 @@ import {
   type HydratedLinearIssue,
   type LinearWorkflowStatus,
 } from "./factory-delivery-loop-linear";
-import { isJiraFallbackState } from "./factory-tracker-atlassian";
+import { isJiraFallbackState, sameJiraStatusName } from "./factory-tracker-atlassian";
 
 const DELIVERY_LOOP_PR_FIELDS = `
   id
@@ -913,9 +913,19 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     // external_review_required, approved, input_required, deferred, waiting_on_subtasks)
     // when Linear only has coarse fallback workflow buckets and lacks a dedicated status.
     // Jira workflows are per project and not read here, so a coarse Jira
-    // status always keeps the finer local state it is a fallback for.
+    // status keeps the finer local state it is a fallback for, but only while
+    // Jira still shows the status that state was reconciled with (normally
+    // the one Factory moved it to). Any other status means a person moved
+    // the issue, and Jira wins. A row with no recorded status, or a read
+    // without a status name, keeps the local state.
+    const currentJiraStatus = jira ? linear.statusName?.trim() || undefined : undefined;
+    const jiraMovedElsewhere = Boolean(
+      currentJiraStatus
+      && prev?.jiraStatusName
+      && !sameJiraStatusName(prev.jiraStatusName, currentJiraStatus),
+    );
     const preserveFallbackSubstate = jira
-      ? Boolean(prev && isJiraFallbackState(prev.state, linear.state))
+      ? Boolean(prev && isJiraFallbackState(prev.state, linear.state) && !jiraMovedElsewhere)
       : Boolean(
         prev
         && isLinearFallbackCoarseState(prev.state, linear.state)
@@ -926,6 +936,13 @@ export function mergeHydratedDeliveryLoopIssues(input: {
         ),
       );
     const resolvedState = preserveFallbackSubstate && prev ? prev.state : linear.state;
+    // The status the resolved state is now reconciled with: unchanged while a
+    // substate survives, otherwise the status just read from Jira.
+    const nextJiraStatusName = !jira
+      ? undefined
+      : preserveFallbackSubstate
+        ? prev?.jiraStatusName ?? currentJiraStatus
+        : currentJiraStatus;
     const operatorReply = input.operatorReplies?.get(linear.id);
     const nextOperatorReplyAt = operatorReply
       ? Math.max(operatorReply.at, prev?.operatorReplyAt ?? 0)
@@ -980,6 +997,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       ...(jira ? { source: "atlassian" as const } : prev?.source ? { source: prev.source } : {}),
       ...(linear.url ? { externalUrl: linear.url } : prev?.externalUrl ? { externalUrl: prev.externalUrl } : {}),
       state: resolvedState,
+      ...(nextJiraStatusName ? { jiraStatusName: nextJiraStatusName } : {}),
       labels: linear.labels,
       ...(linear.branchName ? { branchName: linear.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
       ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),

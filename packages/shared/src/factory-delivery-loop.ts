@@ -575,6 +575,13 @@ export interface FactoryDeliveryLoopIssueInput {
   /** Optional raising thread reference for local work items. */
   sourceThreadUrl?: string;
   state: FactoryDeliveryLoopState;
+  /**
+   * Jira only: the Jira status `state` was last reconciled with, normally
+   * the one Factory moved the issue to. A finer local state survives a sync
+   * only while Jira still shows this status; any other status means someone
+   * moved the issue, and Jira wins.
+   */
+  jiraStatusName?: string;
   labels: string[];
   branchName?: string;
   releasedAt?: number;

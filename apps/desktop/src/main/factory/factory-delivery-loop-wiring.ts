@@ -782,6 +782,7 @@ function trackerItemToHydratedLinearIssue(item: FactoryTrackerWorkItem): Hydrate
     title: item.title,
     ...(item.description ? { description: item.description } : {}),
     state: item.state,
+    ...(item.statusName ? { statusName: item.statusName } : {}),
     labels: [...item.labels],
     ...(item.branchName ? { branchName: item.branchName } : {}),
     updatedAt: item.updatedAt,
@@ -1353,7 +1354,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       reason,
     }) => {
       const controller = new AbortController();
-      await compositeTracker.transitionState({
+      return await compositeTracker.transitionState({
         projectKey,
         issueId,
         issueKey,

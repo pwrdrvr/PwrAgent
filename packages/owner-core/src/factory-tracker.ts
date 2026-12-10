@@ -35,6 +35,8 @@ export interface FactoryTrackerWorkItem {
   sourceTodoId?: string;
   sourceThreadUrl?: string;
   state: FactoryDeliveryLoopState;
+  /** The tracker's own status name behind `state` (Jira), when the read returned one. */
+  statusName?: string;
   /** When true, overrides persisted delivery-loop state (e.g. closed externally or todo dismissed). */
   forceStateOverride?: boolean;
   labels: string[];
@@ -51,6 +53,11 @@ export interface FactoryTrackerWorkItem {
   relationsHydrated?: boolean;
   preflightStatus?: FactoryDeliveryLoopPreflightStatus;
   redMain?: FactoryDeliveryLoopRedMainMetadata;
+}
+
+export interface FactoryTrackerTransitionResult {
+  /** The tracker status the issue now has (Jira), when the tracker reports one. */
+  statusName?: string;
 }
 
 export interface FactoryTrackerFetchCandidatesInput {
@@ -131,7 +138,7 @@ export interface FactoryTracker {
   }): Promise<boolean>;
   fetchCandidates(input: FactoryTrackerFetchCandidatesInput): Promise<FactoryTrackerFetchResult>;
   fetchByIds(input: FactoryTrackerFetchByIdsInput): Promise<FactoryTrackerFetchResult>;
-  transitionState(input: FactoryTrackerTransitionStateInput): Promise<void>;
+  transitionState(input: FactoryTrackerTransitionStateInput): Promise<FactoryTrackerTransitionResult | void>;
   postComment(input: FactoryTrackerPostCommentInput): Promise<void>;
   applyLabel(input: FactoryTrackerApplyLabelInput): Promise<void>;
 }
@@ -228,7 +235,7 @@ export interface CompositeFactoryTracker {
   fetchByIds(input: FactoryTrackerFetchByIdsInput & {
     kind?: FactoryTrackerKind;
   }): Promise<FactoryTrackerFetchResult>;
-  transitionState(input: FactoryTrackerTransitionStateInput): Promise<void>;
+  transitionState(input: FactoryTrackerTransitionStateInput): Promise<FactoryTrackerTransitionResult | void>;
   postComment(input: FactoryTrackerPostCommentInput): Promise<void>;
   applyLabel(input: FactoryTrackerApplyLabelInput): Promise<void>;
 }
@@ -465,10 +472,10 @@ export function createCompositeFactoryTracker(
       return { items, complete: allComplete && warnings.length === 0, warnings };
     },
 
-    async transitionState(input): Promise<void> {
+    async transitionState(input): Promise<FactoryTrackerTransitionResult | void> {
       const adapter = resolveAdapter(input.source);
       if (!adapter) return;
-      await adapter.transitionState(input);
+      return await adapter.transitionState(input);
     },
 
     async postComment(input): Promise<void> {
