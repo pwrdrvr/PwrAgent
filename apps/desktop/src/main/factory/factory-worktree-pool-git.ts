@@ -122,6 +122,18 @@ export async function resolveFactoryPoolBase(
       : undefined;
     const prefix = `refs/remotes/${deliveryRemote}/`;
     branch = remoteHead?.startsWith(prefix) ? remoteHead.slice(prefix.length) : undefined;
+    // A remote added with `git remote add` before Git 2.48 has no HEAD ref;
+    // its main or master tracking branch still names the delivery branch,
+    // where the main checkout's own branch may be a feature branch.
+    if (deliveryRemote && !branch) {
+      for (const name of ["main", "master"]) {
+        const tracking = `${prefix}${name}^{commit}`;
+        if (await gitOptional(repository, ["rev-parse", "--verify", "--quiet", "--end-of-options", tracking]) !== undefined) {
+          branch = name;
+          break;
+        }
+      }
+    }
     branch ??= (await gitOptional(repository, ["symbolic-ref", "--quiet", "HEAD"]))?.replace(/^refs\/heads\//, "");
   }
   if (!branch) throw new Error("Cannot identify the Factory base branch.");

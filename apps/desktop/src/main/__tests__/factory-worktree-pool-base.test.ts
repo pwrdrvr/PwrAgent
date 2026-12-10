@@ -76,6 +76,37 @@ describe("pool base follows the delivery remote", () => {
     expect(tracked).not.toBe(originTip);
   });
 
+  // Before Git 2.48 (and with remote.<name>.followRemoteHEAD=never),
+  // `git remote add upstream … && git fetch upstream` records no
+  // refs/remotes/upstream/HEAD. The base must still be upstream's default
+  // branch, not whichever branch the main checkout has checked out.
+  it.each([
+    ["main", undefined],
+    ["main", "refs/remotes/upstream/HEAD"],
+    ["master", undefined],
+    ["master", "refs/remotes/upstream/HEAD"],
+  ])("uses the delivery remote's %s branch when the remote has no HEAD ref (policy ref %s)", async (defaultBranch, policyRef) => {
+    const label = `no-head-${defaultBranch}-${String(policyRef).replace(/\W/g, "-")}`;
+    const upstream = path.join(root, `${label}-upstream`);
+    await mkdir(upstream);
+    await runGitCommand(upstream, ["init", "-b", defaultBranch]);
+    await commit(upstream, "shared\n");
+    await runGitCommand(upstream, ["checkout", "-b", "feature"]);
+    await commit(upstream, "feature work\n");
+    await runGitCommand(upstream, ["checkout", defaultBranch]);
+    const remoteTip = await commit(upstream, "default ahead\n");
+
+    const fork = path.join(root, `${label}-fork`);
+    await runGitCommand(root, ["clone", "--origin", "fork-origin", "--branch", "feature", upstream, fork]);
+    await runGitCommand(fork, ["remote", "add", "upstream", upstream]);
+    await runGitCommand(fork, ["fetch", "upstream"]);
+    // Git 2.48+ creates the ref on fetch; remove it to match older Git.
+    await runGitCommand(fork, ["remote", "set-head", "upstream", "--delete"]);
+    expect((await runGitCommand(fork, ["for-each-ref", "refs/remotes/upstream/HEAD"])).stdout).toBe("");
+
+    await expect(resolveFactoryPoolBase(fork, policyRef, "upstream")).resolves.toBe(remoteTip);
+  });
+
   it("fails closed when the delivery remote is not configured", async () => {
     await expect(resolveFactoryPoolBase(repository, "refs/heads/main", "upstream")).rejects.toThrow(/upstream/);
   });

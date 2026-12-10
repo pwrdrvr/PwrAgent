@@ -363,7 +363,9 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
 async function resolveDefaultBranchTip(projectDir: string, remote?: string): Promise<{ ref: string; oid: string } | undefined> {
   const remotePrefix = `refs/remotes/${remote ?? "origin"}/`;
   const remoteHead = `${remotePrefix}HEAD`;
-  const candidates = remote ? [remoteHead] : DEFAULT_BRANCH_CANDIDATES;
+  // A remote added with `git remote add` before Git 2.48 has no HEAD ref, so
+  // fall back to its main or master tracking branch as for origin.
+  const candidates = remote ? [remoteHead, `${remotePrefix}main`, `${remotePrefix}master`] : DEFAULT_BRANCH_CANDIDATES;
   // Resolve all candidate refs (including `refs/remotes/origin/HEAD` symref target & commit OID)
   // in a single Git subprocess instead of up to 6 sequential spawns.
   const output = await git(projectDir, [
