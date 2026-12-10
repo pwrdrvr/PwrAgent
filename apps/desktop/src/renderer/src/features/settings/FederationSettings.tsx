@@ -56,6 +56,8 @@ import {
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
+  settingsChipClassName,
+  type SettingsChipTone,
 } from "./SettingsLayout";
 import { FederationShortNameField } from "./FederationShortNameField";
 import { FormSecretInput } from "./FormSecretInput";
@@ -1552,13 +1554,17 @@ export function FederationSettings(props: FederationSettingsProps) {
           <SettingsField
             label="Runtime role"
             sub="Role advertised by the federation health surface."
-            control={<span>{roleLabel(effectiveHealth.role)}</span>}
+            control={<span className="settings-field__value">{roleLabel(effectiveHealth.role)}</span>}
           />
           {effectiveHealth.memberContainment ? (
             <SettingsField
               label="Containment"
               sub="A contained instance cannot operate other instances, and its models get only the contained agent tools."
-              control={<span>{containmentLabel(effectiveHealth.memberContainment)}</span>}
+              control={
+                <span className="settings-field__value">
+                  {containmentLabel(effectiveHealth.memberContainment)}
+                </span>
+              }
             />
           ) : null}
           <SettingsField
@@ -1576,27 +1582,30 @@ export function FederationSettings(props: FederationSettingsProps) {
             sub="Outbound candidates used by client mode. Startup and reconnects always try endpoints in configured order. The active endpoint carries the current session."
             control={
               gatewayEndpointStatuses.length === 0 ? (
-                <span>Not configured</span>
+                <span className="settings-field__value">Not configured</span>
               ) : (
-                <div className="federation-peer-summary">
+                <ul className="federation-endpoints" aria-label="Gateway endpoint status">
                   {gatewayEndpointStatuses.map((endpoint) => (
-                    <span
-                      key={endpoint.url}
-                      className="federation-peer-summary"
-                    >
-                      <code>{endpoint.url}</code>
-                      <span>
-                        {endpointStateLabel(endpoint.state)}
-                        {endpoint.lastConnectedAt
-                          ? ` · Connected ${formatTimestamp(endpoint.lastConnectedAt)}`
-                          : ""}
+                    <li key={endpoint.url} className="federation-endpoints__item">
+                      <span className="federation-endpoints__head">
+                        <code>{endpoint.url}</code>
+                        <span className={settingsChipClassName(endpointChipTone(endpoint.state))}>
+                          {endpointStateLabel(endpoint.state)}
+                        </span>
                       </span>
-                      {endpoint.lastError ? (
-                        <span>{endpoint.lastError}</span>
+                      {endpoint.lastConnectedAt ? (
+                        <span className="federation-endpoints__meta">
+                          {`Connected ${formatTimestamp(endpoint.lastConnectedAt)}`}
+                        </span>
                       ) : null}
-                    </span>
+                      {endpoint.lastError ? (
+                        <span className="federation-endpoints__error">
+                          {endpoint.lastError}
+                        </span>
+                      ) : null}
+                    </li>
                   ))}
-                </div>
+                </ul>
               )
             }
           />
@@ -2338,6 +2347,19 @@ function parseGatewayEndpoints(text: string): string[] {
     endpoints.push(trimmed);
   }
   return endpoints;
+}
+
+function endpointChipTone(state: FederationEndpointStatus["state"]): SettingsChipTone {
+  switch (state) {
+    case "active":
+      return "ok";
+    case "connecting":
+      return "warn";
+    case "failed":
+      return "err";
+    case "idle":
+      return "default";
+  }
 }
 
 function endpointStateLabel(state: FederationEndpointStatus["state"]): string {

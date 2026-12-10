@@ -79,9 +79,9 @@ const SETTINGS_CARD_FULL_BLEED = [
   ".settings-panel__header",
   ".settings-section__body-clip",
   ".settings-section__body",
-  // Rows divided by a top border that spans the card; their text is still
-  // measured.
-  ".settings-field",
+  // The card's own rows, divided by a top border that spans it; their text is
+  // still measured. A field nested in a control is not exempt.
+  ".settings-section__body > .settings-fields > .settings-field",
   ".federation-security-note",
   ".tailscale-setup__disclosure",
 ].join(", ");

@@ -973,14 +973,18 @@ describe("FederationSettings", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(screen.getByText("ws://192.168.1.20:47830")).toBeInTheDocument();
-    expect(screen.getByText(/^Failed/)).toBeInTheDocument();
-    expect(screen.getByText("connect_failed")).toBeInTheDocument();
-    expect(screen.getByText(/^Active · Connected/)).toBeInTheDocument();
+    const endpoints = within(
+      screen.getByRole("list", { name: "Gateway endpoint status" }),
+    );
+    expect(endpoints.getByText("ws://192.168.1.20:47830")).toBeInTheDocument();
+    expect(endpoints.getByText("Failed")).toBeInTheDocument();
+    expect(endpoints.getByText("connect_failed")).toBeInTheDocument();
+    expect(endpoints.getByText("Active")).toBeInTheDocument();
+    expect(endpoints.getByText(/^Connected /)).toBeInTheDocument();
     expect(
-      screen.getByText("wss://federation.example.com"),
+      endpoints.getByText("wss://federation.example.com"),
     ).toBeInTheDocument();
-    expect(screen.getByText("Idle")).toBeInTheDocument();
+    expect(endpoints.getByText("Idle")).toBeInTheDocument();
   });
 
   it("falls back to the settings snapshot when diagnostics are unavailable", () => {

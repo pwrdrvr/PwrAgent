@@ -1128,10 +1128,13 @@ export function checkNoBrowserDefaultSelectChrome(
   root: Element,
   options: { surface: string },
 ): { violations: InvariantViolation[]; checked: number } {
+  // On `body` with every author declaration reverted, so a surface's own
+  // `button` rule cannot stand in for the user agent's chrome.
   const reference = document.createElement("button");
   reference.type = "button";
   reference.textContent = "Reference";
-  root.appendChild(reference);
+  reference.style.setProperty("all", "revert");
+  document.body.appendChild(reference);
   const referenceStyle = getComputedStyle(reference);
   const browserFill = referenceStyle.backgroundColor;
   const browserBorder = referenceStyle.borderTopStyle;

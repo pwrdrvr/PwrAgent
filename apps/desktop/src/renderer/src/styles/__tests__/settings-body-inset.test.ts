@@ -35,7 +35,13 @@ describe("Settings card body inset contract", () => {
     expect(cssRuleBody(".settings-license-actions")).not.toMatch(/\bpadding:\s*14px\s+18px\b/);
     expect(cssRuleBody(".settings-license-actions > .settings-row__error")).toMatch(/\bpadding:\s*0\s+18px\s*[;}]?/);
     const federationRule = cssRuleBody(".settings-section__body > .federation-connections");
-    expect(federationRule.trim().split("\n")).toHaveLength(2);
-    expect(federationRule).toMatch(/\bpadding:\s*14px\s+18px\s*[;}]?/);
+    // The inset, plus the card's value type size; a bare summary inherited
+    // the body's.
+    expect(federationRule.trim().split("\n").map((line) => line.trim())).toEqual([
+      "margin: 0;",
+      "padding: 14px 18px;",
+      "font-size: 13px;",
+      "line-height: 1.45;",
+    ]);
   });
 });
