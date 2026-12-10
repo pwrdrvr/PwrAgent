@@ -17,7 +17,7 @@ import { BrandLockup } from "../chrome/BrandLockup";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { FilePreviewBody, FilePreviewCopyButton } from "./FilePreview";
-import { FileViewerHeader } from "./FileViewerHeader";
+import { FileViewerHeader, splitFilePath } from "./FileViewerHeader";
 import { HtmlFilePreview } from "./HtmlFilePreview";
 import { PdfFilePreview } from "./PdfFilePreview";
 
@@ -359,6 +359,7 @@ export function MarkdownFilesWindow() {
                   desktopApi={viewerApi}
                   directoryPaths={viewerDirectoryPaths}
                   fileViewerContext={snapshot?.context}
+                  relativeLinkBase={selectedPath ? splitFilePath(selectedPath).folder || undefined : undefined}
                   text={loadState.content}
                 />
               )) : null}
