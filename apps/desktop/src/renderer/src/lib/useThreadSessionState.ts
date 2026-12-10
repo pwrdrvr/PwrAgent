@@ -1,6 +1,7 @@
 import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { recordTranscriptPrefix } from "./transcript-append";
+import { projectOpaqueLiveToolReplay, retainUnacknowledgedLiveToolDetails } from "./live-tool-replay";
 import { appendAssistantText } from "./assistant-text-stream";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
 import {
@@ -2365,6 +2366,8 @@ type ActivityDetailIndex = {
   detailById: Map<string, AppServerThreadActivityDetail>;
   inProgressIds: Set<string>;
   terminalIds: Set<string>;
+  hasOpaqueCommandIds: boolean;
+  completedOutputFiles?: AppServerThreadActivityDetail[];
 };
 
 const activityDetailIndexes = new WeakMap<
@@ -2398,15 +2401,24 @@ function getActivityDetailIndex(
   const detailById = new Map<string, AppServerThreadActivityDetail>();
   const inProgressIds = new Set<string>();
   const terminalIds = new Set<string>();
+  let hasOpaqueCommandIds = false;
+  let completedOutputFiles: AppServerThreadActivityDetail[] | undefined;
   for (const detail of entry.details) {
     detailById.set(detail.id, detail);
+    hasOpaqueCommandIds ||= hasOpaqueCommandId(detail);
+    if (detail.outputFiles?.length && detail.status === "completed") {
+      completedOutputFiles ??= [];
+      completedOutputFiles.push(detail);
+    }
     if (readActivityDetailStatus(entry, detail) === "in_progress") {
       inProgressIds.add(detail.id);
     } else if (isReplayDetailTerminal(entry, detail)) {
       terminalIds.add(detail.id);
     }
   }
-  const index: ActivityDetailIndex = { detailById, inProgressIds, terminalIds };
+  const index: ActivityDetailIndex = {
+    detailById, inProgressIds, terminalIds, hasOpaqueCommandIds, completedOutputFiles,
+  };
   activityDetailIndexes.set(entry, index);
   return index;
 }
@@ -2600,8 +2612,9 @@ function pruneOptimisticEntries(
   const updatesByRow = new Map<AppServerThreadActivityEntry, AppServerThreadActivityDetail[]>();
   for (const entry of optimisticEntries) {
     if (entry.type !== "activity") continue;
-    for (const detail of entry.details) {
-      if (!detail.outputFiles?.length || detail.status !== "completed") continue;
+    const outputFiles = getActivityDetailIndex(entry).completedOutputFiles;
+    if (!outputFiles) continue;
+    for (const detail of outputFiles) {
       const match = (
         replayIndex.byDetailId.get(detail.id)
         ?? replayIndex.byDetailId.get(firstReplayDetailId(detail))
@@ -2626,12 +2639,10 @@ function pruneOptimisticEntries(
     // both the replay row and the live row.
     const acknowledged = completedReplayToolDetails(response.replay.entries)
       .get(entry.turn?.id ?? "");
-    if (!acknowledged && !mergedFileDetails.size) {
-      return entry;
-    }
-    const details = entry.details.filter((detail) =>
-      !hasAcknowledgedDetailId(acknowledged, detail) && !mergedFileDetails.has(detail)
-    );
+    const unacknowledged = retainUnacknowledgedLiveToolDetails(entry.details, acknowledged);
+    const details = mergedFileDetails.size
+      ? unacknowledged.filter((detail) => !mergedFileDetails.has(detail))
+      : unacknowledged;
     return details.length === entry.details.length ? entry : {
       ...entry,
       details,
@@ -2716,16 +2727,21 @@ function pruneOptimisticEntries(
       if (isProviderResponseBlockEntry(entry)) {
         return !hasMatchingReplayActivity(response.replay.entries, entry);
       }
-      // Both inferences below read the response as a snapshot taken after
-      // this row. A row observed after its read was issued cannot be in that
-      // read, however complete its turn now looks: turn/completed restamps
-      // the stored rows. Only an exact replay match settles such a row.
-      const seenAfterCapture = options.seenAfterCapture?.(entry) ?? false;
       if (isSupersededOlderTurn(entry)) {
         return false;
       }
 
-      if (!seenAfterCapture && isLiveToolRowSettledByReplay(response, entry)) {
+      // The terminal-ID pass above already removed acknowledged ACP calls.
+      // Keep live details available to project onto any still-running replay rows.
+      if (response.backend.startsWith("acp:") && entry.id.startsWith("live-tools-")
+        && getActivityDetailIndex(entry).hasOpaqueCommandIds) {
+        return true;
+      }
+      // A row observed after a read was issued cannot be in that snapshot.
+      // Only an exact replay match settles it, even if turn/completed has
+      // since restamped the stored rows.
+      const seenAfterCapture = options.seenAfterCapture?.(entry) ?? false;
+      if (!seenAfterCapture && isLiveToolRowSettledByReplay(response.replay.entries, entry)) {
         return false;
       }
 
@@ -2746,15 +2762,6 @@ function pruneOptimisticEntries(
 }
 
 const completedReplayToolDetailCache = new WeakMap<AppServerThreadEntry[], Map<string, Set<string>>>();
-
-function hasAcknowledgedDetailId(
-  acknowledged: ReadonlySet<string> | undefined,
-  detail: AppServerThreadActivityDetail,
-): boolean {
-  return Boolean(
-    acknowledged && (acknowledged.has(detail.id) || acknowledged.has(firstReplayDetailId(detail))),
-  );
-}
 
 function completedReplayToolDetails(entries: AppServerThreadEntry[]): Map<string, Set<string>> {
   const cached = completedReplayToolDetailCache.get(entries);
@@ -2821,17 +2828,13 @@ function liveRowsSeenAfterCapture(
 }
 
 function isLiveToolRowSettledByReplay(
-  response: AppServerReadThreadResponse,
+  entries: AppServerThreadEntry[],
   entry: AppServerThreadActivityEntry,
 ): boolean {
   const turnId = entry.turn?.id;
   if (!turnId || !entry.id.startsWith("live-tools-")) {
     return false;
   }
-  // A settled turn can still be missing a provider command. Opaque IDs
-  // are acknowledged individually by pruneOptimisticEntries.
-  if (response.backend.startsWith("acp:") && entry.details.some(hasOpaqueCommandId)) return false;
-  const entries = response.replay.entries;
   let settled = replaySettledToolTurnIds.get(entries);
   if (!settled) {
     settled = new Set();
@@ -12604,17 +12607,24 @@ export function useThreadSessionState(params: {
     tailDisplayEntries,
   ]);
 
+  const replayResponse = selectedSession?.response;
+  const projectedTailDisplayEntries = useMemo(() => (
+    replayResponse?.backend.startsWith("acp:")
+      ? projectOpaqueLiveToolReplay(overlaidTailDisplayEntries, getReplayActivityIndex(replayResponse.replay.entries).byDetailId)
+      : overlaidTailDisplayEntries
+  ), [overlaidTailDisplayEntries, replayResponse]);
+
   const entries = useMemo(
     () =>
       combineTranscriptEntries(
         selectedSession?.loadedHistory,
         selectedHistoryIndex,
-        overlaidTailDisplayEntries,
+        projectedTailDisplayEntries,
         reviewPresentation,
         selectedRetainedLiveEntries,
       ),
     [
-      overlaidTailDisplayEntries,
+      projectedTailDisplayEntries,
       reviewPresentation,
       selectedHistoryIndex,
       selectedSession?.loadedHistory,

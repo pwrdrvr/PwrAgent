@@ -91,15 +91,19 @@ async function openActiveTurn(initial: AppServerThreadActivityEntry[]) {
     backend,
   }).flatMap((item) => item.type === "entry" ? [item.entry]
     : item.type === "workPhaseGroup" ? item.entries : []);
+  const renderedCommandDetails = (id: string) => renderedEntries().flatMap((entry) =>
+    entry.type === "activity" ? entry.details.filter((detail) => detail.id === id) : []);
   return {
     commands: () => readCommands(view.result.current.entries),
     renderedCommands: () => readCommands(renderedEntries()),
-    renderedCommandStatus: (id: string) => renderedEntries().flatMap((entry) =>
-      entry.type === "activity" ? entry.details.filter((detail) => detail.id === id).map((detail) => detail.status) : []),
-    start: ({ id, text }: typeof progress) => notify({
+    renderedCommandDetails,
+    renderedCommandStatus: (id: string) => renderedCommandDetails(id).map((detail) => detail.status),
+    start: ({ id, text, output, startedAtMs }: typeof progress & { output?: string; startedAtMs?: number }) => notify({
       method: "item/started",
       params: { threadId: thread.id, turnId: turn.id, item: {
         id, type: "commandExecution", status: "in_progress", command: text, commandSource: "shell",
+        ...(output !== undefined ? { data: { output } } : {}),
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
       } },
     }),
     complete: ({ id, text, output }: typeof progress & { output?: string }) => sendItem({
@@ -265,6 +269,80 @@ it("does not compare repeated command text across replay rows on a lagging read"
     expect(candidateMatches.mock.calls.length).toBe(0);
   } finally {
     candidateMatches.mockRestore();
+    view.unmount();
+  }
+});
+
+it.each(["in_progress", "completed"] as const)(
+  "projects a %s live command in its own replay row when a read splits the live bucket",
+  async (status) => {
+    const earlier = { id: "earlier-command", text: "initialize" };
+    const second = { id: "independent-tool", text: "save-progress" };
+    const running = (command: typeof progress): AppServerThreadActivityEntry => {
+      const row = completedCommand(command);
+      return {
+        ...row,
+        status: "in_progress",
+        details: [{ ...row.details[0]!, status: "in_progress" }],
+      };
+    };
+    const view = await openActiveTurn([completedCommand(earlier)]);
+    try {
+      act(() => view.start(progress));
+      act(() => view.start(second));
+      await view.reload([completedCommand(earlier), running(second)]);
+      expect(view.renderedCommands()).toHaveLength(3);
+
+      const expectedSecond = status === "completed" ? { ...second, output: "saved" } : second;
+      if (status === "completed") act(() => view.complete(expectedSecond));
+      await view.reload([completedCommand(earlier), running(second), running(progress)]);
+      const expected = [earlier, expectedSecond, progress];
+      expect(view.commands()).toEqual(expected);
+      expect(view.renderedCommands()).toEqual(expected);
+      expect(view.renderedCommandStatus(second.id)).toEqual([status]);
+      expect(view.renderedCommandStatus(progress.id)).toEqual(["in_progress"]);
+    } finally {
+      view.unmount();
+    }
+  },
+);
+
+it("keeps live output and timing when the matching replay command is still running", async () => {
+  const earlier = { id: "earlier-command", text: "initialize" };
+  const live = { ...progress, output: "Checking the benchmark" };
+  const view = await openActiveTurn([completedCommand(earlier)]);
+  try {
+    act(() => view.start({ ...live, startedAtMs: 1_500 }));
+    const running = completedCommand(progress);
+    running.status = "in_progress";
+    running.details[0]!.status = "in_progress";
+    await view.reload([completedCommand(earlier), running]);
+    expect(view.commands()).toEqual([earlier, live]);
+    expect(view.renderedCommandDetails(progress.id)).toEqual([
+      expect.objectContaining({ status: "in_progress", startedAtMs: 1_500 }),
+    ]);
+  } finally {
+    view.unmount();
+  }
+});
+
+it("bounds repeated detail-ID resolution across a live command burst", async () => {
+  const count = 32;
+  const earlier = { id: "earlier-command", text: "check-progress" };
+  const commands = Array.from({ length: count }, (_, index) => ({
+    id: `live-${index}`, text: progress.text,
+  }));
+  const view = await openActiveTurn([completedCommand(earlier)]);
+  const resolveId = vi.spyOn(activityDetailMatch, "firstReplayDetailId");
+  try {
+    for (const [index, command] of commands.entries()) {
+      act(() => view.complete(command));
+      if (index % 2 === 1) act(() => view.separateCommands(`reasoning-${index}`));
+    }
+    expect(view.commands()).toEqual([earlier, ...commands]);
+    expect(resolveId.mock.calls.length).toBeLessThanOrEqual(4 * count);
+  } finally {
+    resolveId.mockRestore();
     view.unmount();
   }
 });
