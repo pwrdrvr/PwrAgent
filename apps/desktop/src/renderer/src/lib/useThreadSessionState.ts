@@ -2360,6 +2360,14 @@ const activityDetailIndexes = new WeakMap<
   ActivityDetailIndex
 >();
 
+function readActivityDetailStatus(
+  entry: AppServerThreadActivityEntry,
+  detail: AppServerThreadActivityDetail,
+): AppServerThreadActivityDetail["status"] {
+  // ACP replay can put the status on the row instead of its single detail.
+  return detail.status ?? (entry.details.length === 1 ? entry.status : undefined);
+}
+
 function getActivityDetailIndex(
   entry: AppServerThreadActivityEntry,
 ): ActivityDetailIndex {
@@ -2372,9 +2380,7 @@ function getActivityDetailIndex(
   const terminalIds = new Set<string>();
   for (const detail of entry.details) {
     detailById.set(detail.id, detail);
-    // ACP replay can put the status on the row instead of its single detail.
-    const status = detail.status ?? (entry.details.length === 1 ? entry.status : undefined);
-    if (status === "in_progress") {
+    if (readActivityDetailStatus(entry, detail) === "in_progress") {
       inProgressIds.add(detail.id);
     } else if (isTerminalActivityStatus(detail.status)) {
       terminalIds.add(detail.id);
@@ -2398,7 +2404,7 @@ function replayCandidateLacksLiveDetail(
     // Keep its override until the read carries the observed status and dates.
     const saved = sameRow ? detailById.get(detail.id) : undefined;
     if (saved && (
-      (saved.status === undefined && detail.status !== undefined)
+      (readActivityDetailStatus(candidate, saved) === undefined && detail.status !== undefined)
       || (saved.startedAtMs === undefined && detail.startedAtMs !== undefined)
       || (saved.completedAtMs === undefined && detail.completedAtMs !== undefined)
     )) {
@@ -5159,7 +5165,7 @@ function upsertLiveActivityEntry(
   params: {
     details: AppServerThreadActivityDetail[];
     now: number;
-    protocolItemId?: string;
+    codexItemId?: string;
     threadId: string;
     turn?: AppServerThreadTurnMetadata;
   }
@@ -5180,7 +5186,7 @@ function upsertLiveActivityEntry(
     if (
       params.details.some((detail) =>
         detailById.has(detail.id)
-        || (!isLiveTools && detailById.has(firstReplayDetailId(detail))),
+        || (params.codexItemId !== undefined && !isLiveTools && detailById.has(firstReplayDetailId(detail))),
       )
     ) {
       matchingIndex = index;
@@ -5230,7 +5236,7 @@ function upsertLiveActivityEntry(
         if (
           params.turn?.id
           && candidate.turn?.id === params.turn.id
-          && (detailId === params.protocolItemId
+          && (detailId === params.codexItemId
             || getActivityDetailIndex(candidate).inProgressIds.has(detailId))
         ) {
           return candidate;
@@ -5239,10 +5245,14 @@ function upsertLiveActivityEntry(
       return undefined;
     };
     for (const incomingDetail of params.details) {
-      const expandedId = firstReplayDetailId(incomingDetail);
       replayedMatch =
-        matchCandidateBucket(replayIndex.byDetailId.get(incomingDetail.id), incomingDetail.id)
-        ?? matchCandidateBucket(replayIndex.byDetailId.get(expandedId), expandedId);
+        matchCandidateBucket(replayIndex.byDetailId.get(incomingDetail.id), incomingDetail.id);
+      if (!replayedMatch && params.codexItemId !== undefined) {
+        const expandedId = firstReplayDetailId(incomingDetail);
+        if (expandedId !== incomingDetail.id) {
+          replayedMatch = matchCandidateBucket(replayIndex.byDetailId.get(expandedId), expandedId);
+        }
+      }
       if (replayedMatch) {
         break;
       }
@@ -10021,7 +10031,7 @@ export function useThreadSessionState(params: {
           });
           return upsertLiveActivityEntry(activeItemSession, {
             details,
-            protocolItemId: event.backend === "codex" && typeof item?.id === "string" ? item.id : undefined,
+            codexItemId: event.backend === "codex" && typeof item?.id === "string" ? item.id : undefined,
             now: nextLastTouchedAt,
             threadId: notificationThreadId,
             turn,
@@ -10752,7 +10762,7 @@ export function useThreadSessionState(params: {
             }
             return upsertLiveActivityEntry(current, {
               details,
-              protocolItemId: event.backend === "codex" && typeof item?.id === "string" ? item.id : undefined,
+              codexItemId: event.backend === "codex" && typeof item?.id === "string" ? item.id : undefined,
               now: nextLastTouchedAt,
               threadId: notificationThreadId,
               turn,
