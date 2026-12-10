@@ -1,6 +1,7 @@
 import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { recordTranscriptPrefix } from "./transcript-append";
+import { projectOpaqueLiveToolReplay, retainUnacknowledgedLiveToolDetails } from "./live-tool-replay";
 import { appendAssistantText } from "./assistant-text-stream";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
 import {
@@ -24,7 +25,13 @@ import {
   type ThreadPendingInteractionState,
 } from "./thread-session-transitions";
 import { useCodexBackgroundTerminals, type BackgroundTerminalView } from "./useCodexBackgroundTerminals";
-import { activityDetailsMatch, canHaveCommandActions, firstReplayDetailId } from "./activity-detail-match";
+import {
+  activityDetailsMatch,
+  canHaveCommandActions,
+  firstReplayDetailId,
+  hasOpaqueCommandId,
+  normalizeCommandDetailIds,
+} from "./activity-detail-match";
 import {
   safetyReviewStatusText,
   transitionSafetyBuffering,
@@ -1978,7 +1985,7 @@ function normalizeMessageImageBoundaryText<
 
 const normalizedReadResponses = new WeakSet<AppServerReadThreadResponse>();
 
-function normalizeResponseImageBoundaryText(
+function normalizeReadThreadResponse(
   response: AppServerReadThreadResponse
 ): AppServerReadThreadResponse {
   if (normalizedReadResponses.has(response)) {
@@ -1986,6 +1993,12 @@ function normalizeResponseImageBoundaryText(
   }
   let changed = Boolean(response.display);
   const entries = response.replay.entries.map((entry) => {
+    if (entry.type === "activity") {
+      const details = normalizeCommandDetailIds(response.backend, entry.details, entry);
+      if (details === entry.details) return entry;
+      changed = true;
+      return { ...entry, details };
+    }
     if (entry.type !== "message") {
       return entry;
     }
@@ -2030,7 +2043,7 @@ export function resolveConditionalThreadReadResponse(
     }
     const base = normalizedReadResponses.has(previousResponse)
       ? previousResponse
-      : normalizeResponseImageBoundaryText(previousResponse);
+      : normalizeReadThreadResponse(previousResponse);
     const resolved: AppServerReadThreadResponse = {
       ...base,
       fetchedAt: fetchedResponse.fetchedAt,
@@ -2056,9 +2069,9 @@ export function resolveConditionalThreadReadResponse(
     }
     const base = normalizedReadResponses.has(previousResponse)
       ? previousResponse
-      : normalizeResponseImageBoundaryText(previousResponse);
+      : normalizeReadThreadResponse(previousResponse);
     const { replayDelta: _replayDelta, ...normalizedDelta } =
-      normalizeResponseImageBoundaryText(fetchedResponse);
+      normalizeReadThreadResponse(fetchedResponse);
     const preservesWholePreviousEntries = preservedPrefixCount === base.replay.entries.length;
     const entries = preservesWholePreviousEntries && normalizedDelta.replay.entries.length === 0
       ? base.replay.entries
@@ -2094,7 +2107,7 @@ export function resolveConditionalThreadReadResponse(
     normalizedReadResponses.add(resolved);
     return resolved;
   }
-  return normalizeResponseImageBoundaryText(fetchedResponse);
+  return normalizeReadThreadResponse(fetchedResponse);
 }
 
 function hasImageParts(
@@ -2321,7 +2334,7 @@ function getReplayActivityIndex(entries: AppServerThreadEntry[]): ReplayActivity
     }
     for (const detail of entry.details) {
       pushActivityBucket(index.byDetailId, detail.id, entry);
-      if (detail.command?.displayCommand) {
+      if (detail.command?.displayCommand && !hasOpaqueCommandId(detail)) {
         pushActivityBucket(index.byCommand, detail.command.displayCommand, entry);
       }
       if (detail.fileDiff?.diff) {
@@ -2353,6 +2366,8 @@ type ActivityDetailIndex = {
   detailById: Map<string, AppServerThreadActivityDetail>;
   inProgressIds: Set<string>;
   terminalIds: Set<string>;
+  hasOpaqueCommandIds: boolean;
+  completedOutputFiles?: AppServerThreadActivityDetail[];
 };
 
 const activityDetailIndexes = new WeakMap<
@@ -2368,6 +2383,14 @@ function readActivityDetailStatus(
   return detail.status ?? (entry.details.length === 1 ? entry.status : undefined);
 }
 
+function isReplayDetailTerminal(
+  entry: AppServerThreadActivityEntry,
+  detail: AppServerThreadActivityDetail,
+): boolean {
+  const status = hasOpaqueCommandId(detail) ? readActivityDetailStatus(entry, detail) : detail.status;
+  return isTerminalActivityStatus(status);
+}
+
 function getActivityDetailIndex(
   entry: AppServerThreadActivityEntry,
 ): ActivityDetailIndex {
@@ -2378,15 +2401,24 @@ function getActivityDetailIndex(
   const detailById = new Map<string, AppServerThreadActivityDetail>();
   const inProgressIds = new Set<string>();
   const terminalIds = new Set<string>();
+  let hasOpaqueCommandIds = false;
+  let completedOutputFiles: AppServerThreadActivityDetail[] | undefined;
   for (const detail of entry.details) {
     detailById.set(detail.id, detail);
+    hasOpaqueCommandIds ||= hasOpaqueCommandId(detail);
+    if (detail.outputFiles?.length && detail.status === "completed") {
+      completedOutputFiles ??= [];
+      completedOutputFiles.push(detail);
+    }
     if (readActivityDetailStatus(entry, detail) === "in_progress") {
       inProgressIds.add(detail.id);
-    } else if (isTerminalActivityStatus(detail.status)) {
+    } else if (isReplayDetailTerminal(entry, detail)) {
       terminalIds.add(detail.id);
     }
   }
-  const index: ActivityDetailIndex = { detailById, inProgressIds, terminalIds };
+  const index: ActivityDetailIndex = {
+    detailById, inProgressIds, terminalIds, hasOpaqueCommandIds, completedOutputFiles,
+  };
   activityDetailIndexes.set(entry, index);
   return index;
 }
@@ -2505,9 +2537,11 @@ function hasMatchingReplayActivity(
   } else if (optimistic.details.length > 0) {
     const firstDetail = optimistic.details[0]!;
     const exactById = index.byDetailId.get(firstDetail.id);
-    const expandedById = index.byDetailId.get(firstReplayDetailId(firstDetail));
-    const byFallback = firstDetail.command?.displayCommand
-      ? index.byCommand.get(firstDetail.command.displayCommand)
+    const expandedId = firstReplayDetailId(firstDetail);
+    const expandedById = expandedId === firstDetail.id ? undefined : index.byDetailId.get(expandedId);
+    const command = firstDetail.command?.displayCommand;
+    const byFallback = command
+      ? (hasOpaqueCommandId(firstDetail) ? undefined : index.byCommand.get(command))
       : firstDetail.fileDiff?.diff
         ? index.byDiffHash.get(hashReplayKeyString(firstDetail.fileDiff.diff))
         : undefined;
@@ -2578,8 +2612,9 @@ function pruneOptimisticEntries(
   const updatesByRow = new Map<AppServerThreadActivityEntry, AppServerThreadActivityDetail[]>();
   for (const entry of optimisticEntries) {
     if (entry.type !== "activity") continue;
-    for (const detail of entry.details) {
-      if (!detail.outputFiles?.length || detail.status !== "completed") continue;
+    const outputFiles = getActivityDetailIndex(entry).completedOutputFiles;
+    if (!outputFiles) continue;
+    for (const detail of outputFiles) {
       const match = (
         replayIndex.byDetailId.get(detail.id)
         ?? replayIndex.byDetailId.get(firstReplayDetailId(detail))
@@ -2604,12 +2639,10 @@ function pruneOptimisticEntries(
     // both the replay row and the live row.
     const acknowledged = completedReplayToolDetails(response.replay.entries)
       .get(entry.turn?.id ?? "");
-    if (!acknowledged && !mergedFileDetails.size) {
-      return entry;
-    }
-    const details = entry.details.filter((detail) =>
-      !hasAcknowledgedDetailId(acknowledged, detail) && !mergedFileDetails.has(detail)
-    );
+    const unacknowledged = retainUnacknowledgedLiveToolDetails(entry.details, acknowledged);
+    const details = mergedFileDetails.size
+      ? unacknowledged.filter((detail) => !mergedFileDetails.has(detail))
+      : unacknowledged;
     return details.length === entry.details.length ? entry : {
       ...entry,
       details,
@@ -2694,15 +2727,20 @@ function pruneOptimisticEntries(
       if (isProviderResponseBlockEntry(entry)) {
         return !hasMatchingReplayActivity(response.replay.entries, entry);
       }
-      // Both inferences below read the response as a snapshot taken after
-      // this row. A row observed after its read was issued cannot be in that
-      // read, however complete its turn now looks: turn/completed restamps
-      // the stored rows. Only an exact replay match settles such a row.
-      const seenAfterCapture = options.seenAfterCapture?.(entry) ?? false;
       if (isSupersededOlderTurn(entry)) {
         return false;
       }
 
+      // The terminal-ID pass above already removed acknowledged ACP calls.
+      // Keep live details available to project onto any still-running replay rows.
+      if (response.backend.startsWith("acp:") && entry.id.startsWith("live-tools-")
+        && getActivityDetailIndex(entry).hasOpaqueCommandIds) {
+        return true;
+      }
+      // A row observed after a read was issued cannot be in that snapshot.
+      // Only an exact replay match settles it, even if turn/completed has
+      // since restamped the stored rows.
+      const seenAfterCapture = options.seenAfterCapture?.(entry) ?? false;
       if (!seenAfterCapture && isLiveToolRowSettledByReplay(response.replay.entries, entry)) {
         return false;
       }
@@ -2725,15 +2763,6 @@ function pruneOptimisticEntries(
 
 const completedReplayToolDetailCache = new WeakMap<AppServerThreadEntry[], Map<string, Set<string>>>();
 
-function hasAcknowledgedDetailId(
-  acknowledged: ReadonlySet<string> | undefined,
-  detail: AppServerThreadActivityDetail,
-): boolean {
-  return Boolean(
-    acknowledged && (acknowledged.has(detail.id) || acknowledged.has(firstReplayDetailId(detail))),
-  );
-}
-
 function completedReplayToolDetails(entries: AppServerThreadEntry[]): Map<string, Set<string>> {
   const cached = completedReplayToolDetailCache.get(entries);
   if (cached) {
@@ -2743,7 +2772,7 @@ function completedReplayToolDetails(entries: AppServerThreadEntry[]): Map<string
   for (const entry of entries) {
     if (entry.type !== "activity" || !entry.turn?.id) continue;
     for (const detail of entry.details) {
-      if (!isTerminalActivityStatus(detail.status)) continue;
+      if (!isReplayDetailTerminal(entry, detail)) continue;
       const ids = byTurn.get(entry.turn.id) ?? new Set<string>();
       ids.add(detail.id);
       byTurn.set(entry.turn.id, ids);
@@ -2792,6 +2821,7 @@ function liveRowsSeenAfterCapture(
         if ((observedVersions.get(detail.id) ?? 0) > capture) {
           return true;
         }
+        if (hasOpaqueCommandId(detail)) return false;
         const parentId = detail.id.replace(/-\d+$/, "");
         return parentId !== detail.id && (observedVersions.get(parentId) ?? 0) > capture;
       }));
@@ -2959,7 +2989,7 @@ function logicalTranscriptMatchKeys(
       if (tokenUsage) {
         keys.add(JSON.stringify(["activity-detail-label", detail.label]));
       }
-      if (detail.command?.displayCommand) {
+      if (detail.command?.displayCommand && !hasOpaqueCommandId(detail)) {
         keys.add(JSON.stringify([
           "activity-command",
           detail.command.displayCommand,
@@ -3390,7 +3420,7 @@ function carryForwardTranscriptEntryOrder(
     const ownersByDetailId = getSourceDetailOwners();
     let sequence: number | undefined;
     for (const detail of entry.details) {
-      const parentId = detail.id.replace(/-\d+$/, "");
+      const parentId = hasOpaqueCommandId(detail) ? detail.id : detail.id.replace(/-\d+$/, "");
       const owners =
         ownersByDetailId.get(detail.id)
         ?? (parentId !== detail.id ? ownersByDetailId.get(parentId) : undefined);
@@ -3666,7 +3696,7 @@ function retainUnreplayedLiveToolDetails(
       }
       return hasTranscriptFileDiff(detail)
         ? hasTranscriptFileDiff(replayed)
-        : isTerminalActivityStatus(replayed.status);
+        : isReplayDetailTerminal(owner, replayed);
     };
     const exactOwners = readDetailOwners.get(detail.id);
     if (exactOwners) {
@@ -4823,7 +4853,7 @@ function settleTurnActivity(
   let matchedLiveUpdates: AppServerThreadActivityDetail[] | undefined;
   if (terminalLiveDetailsById?.size) {
     for (const detail of entry.details) {
-      if (detail.status !== "in_progress") {
+      if (readActivityDetailStatus(entry, detail) !== "in_progress") {
         continue;
       }
       const parentId = commandActionParentId(detail);
@@ -10016,7 +10046,9 @@ export function useThreadSessionState(params: {
               turn,
             });
           }
-          const details = item ? buildLiveToolDetails(item, undefined, event.notification.method) : [];
+          const details = item ? normalizeCommandDetailIds(
+            event.backend, buildLiveToolDetails(item, undefined, event.notification.method),
+          ) : [];
           if (details.length === 0) {
             return sessionForStartedItem;
           }
@@ -10740,7 +10772,9 @@ export function useThreadSessionState(params: {
             });
           }
 
-          const details = item ? buildLiveToolDetails(item, event.rendererImageParts, event.notification.method) : [];
+          const details = item ? normalizeCommandDetailIds(
+            event.backend, buildLiveToolDetails(item, event.rendererImageParts, event.notification.method),
+          ) : [];
           if (details.length > 0) {
             const turn = buildTurnMetadata({
               fallbackId:
@@ -11603,7 +11637,9 @@ export function useThreadSessionState(params: {
         before: selectedPagination.previousCursor,
         limit: THREAD_HISTORY_PAGE_LIMIT,
       });
-      const olderResponse = fetchedOlderResponse.display ? normalizeResponseImageBoundaryText(fetchedOlderResponse) : fetchedOlderResponse;
+      const olderResponse = fetchedOlderResponse.display || fetchedOlderResponse.backend === "acp:antigravity"
+        ? normalizeReadThreadResponse(fetchedOlderResponse)
+        : fetchedOlderResponse;
       const hasAuthoritativeTurnUsage = olderResponse.pricing?.lines.some(
         (line) =>
           Boolean(line.turnId)
@@ -12571,17 +12607,24 @@ export function useThreadSessionState(params: {
     tailDisplayEntries,
   ]);
 
+  const replayResponse = selectedSession?.response;
+  const projectedTailDisplayEntries = useMemo(() => (
+    replayResponse?.backend.startsWith("acp:")
+      ? projectOpaqueLiveToolReplay(overlaidTailDisplayEntries, getReplayActivityIndex(replayResponse.replay.entries).byDetailId)
+      : overlaidTailDisplayEntries
+  ), [overlaidTailDisplayEntries, replayResponse]);
+
   const entries = useMemo(
     () =>
       combineTranscriptEntries(
         selectedSession?.loadedHistory,
         selectedHistoryIndex,
-        overlaidTailDisplayEntries,
+        projectedTailDisplayEntries,
         reviewPresentation,
         selectedRetainedLiveEntries,
       ),
     [
-      overlaidTailDisplayEntries,
+      projectedTailDisplayEntries,
       reviewPresentation,
       selectedHistoryIndex,
       selectedSession?.loadedHistory,

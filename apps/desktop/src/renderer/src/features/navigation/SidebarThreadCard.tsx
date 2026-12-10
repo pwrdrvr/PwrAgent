@@ -14,7 +14,10 @@ import {
 import { measureContextWindowBudget } from "@pwragent/shared/auto-compaction";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
-import { buildThreadSnoozePresets, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
+import {
+  buildThreadSnoozePresets,
+  isThreadSnoozed,
+} from "@pwragent/shared/contracts/thread-snooze";
 import {
   ArchiveIcon,
   CheckIcon,
@@ -51,6 +54,7 @@ import { ThreadInfoCard, type ThreadInfo } from "../thread-detail/ThreadInfoCard
 import {
   readThreadInfoCost,
   threadInfoFacts,
+  threadInfoMarkFacts,
   type ThreadInfoContext,
   type ThreadInfoCost,
   type ThreadInfoFact,
@@ -61,6 +65,10 @@ import { useOperatorWaitsContext } from "../operator-requests/useOperatorRequest
 import { summarizeOpenItems } from "../thread-todos/open-item-summary";
 import { useThreadTodoReveal } from "../thread-todos/thread-todo-reveal";
 import { useThreadTodosForKey } from "../thread-todos/useThreadTodos";
+import {
+  readThreadDependencyIndicator,
+  useThreadDependencyIndicatorsContext,
+} from "../thread-dependencies/useThreadDependencyIndicators";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "./ProjectHeaderCard";
 import type { ThreadCardOpenTarget } from "./thread-card-open-targets";
 import type { ThreadCardSettleButtonState } from "./thread-card-settle";
@@ -702,6 +710,10 @@ function SidebarThreadCardContent(props: {
     [openTodos, waits, waitsContext?.seenKeys],
   );
   const revealTodos = useThreadTodoReveal();
+  // The row's Continue After chip, said in place of its tooltip.
+  const dependencies = useThreadDependencyIndicatorsContext();
+  const dependency = readThreadDependencyIndicator(dependencies, thread);
+  const manageContinueAfter = dependencies?.open;
   const info: ThreadInfo = { facts: threadInfoFacts(thread), factsState: "ready", cost };
   const now = props.snoozeClockNow ?? Date.now();
   const settled = thread.settledAt !== undefined;
@@ -717,6 +729,7 @@ function SidebarThreadCardContent(props: {
         ...(settled ? { settled: true } : {}),
         ...(snoozed ? { snoozed: true } : {}),
         ...(todos ? { todos } : {}),
+        ...threadInfoMarkFacts(thread, { dependency, now }),
       }}
       pointedFact={props.pointedFact}
       pointedPulse={props.pointedPulse}
@@ -725,6 +738,13 @@ function SidebarThreadCardContent(props: {
             // As the row's chip does: open the thread with its cards in view.
             onDone();
             revealTodos(thread);
+          }
+        : undefined}
+      onManageContinueAfter={manageContinueAfter
+        ? () => {
+            // As the row's chip does: the dialog takes over from the card.
+            onDone();
+            manageContinueAfter(thread);
           }
         : undefined}
       onCopyBranch={actions.copyBranch}

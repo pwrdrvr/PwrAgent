@@ -9599,7 +9599,8 @@ button.stack-display__thread,
 
 /* A locked thread: the padlock follows the title, before the pin, in the
    accent the pin uses. Hoverable through the header's pointer transparency
-   so the viewport tooltip can show the lock note. */
+   so pointing at it marks the lock row of the row's card, which shows the
+   lock note. */
 .thread-row__lock {
   display: inline-flex;
   flex: 0 0 auto;
@@ -9641,7 +9642,7 @@ button.stack-display__thread,
   font-weight: 500;
   line-height: 1;
   /* Like the status indicator: hoverable through the header's pointer
-     transparency so its native `title` explains the mark. */
+     transparency. The row's card says "command running" in its header. */
   pointer-events: auto;
   cursor: pointer;
 }

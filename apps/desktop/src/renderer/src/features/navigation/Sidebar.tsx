@@ -266,6 +266,7 @@ import { useHoverStableSnapshot } from "./useHoverStableSnapshot";
 import {
   formatReviewThreadCount,
   getThreadRowStatus,
+  isAgentCommandRunning,
   isThreadRemoteWorkHere,
 } from "./ThreadRowStatus";
 import { SelectedThreadDock } from "./SelectedThreadDock";
@@ -3167,14 +3168,24 @@ function SidebarContent(props: SidebarProps) {
       ? thread.federation?.instanceLabel ?? target.instanceId
       : federationTarget ? federationLabel ?? "another machine" : undefined;
     const openContext = thread.contextWindow ? undefined : props.readOpenThreadContext?.();
+    const threadKey = threadSummaryIdentityKey(thread);
     const context = thread.contextWindow
-      ?? (openContext?.threadKey === threadSummaryIdentityKey(thread) ? openContext : undefined);
+      ?? (openContext?.threadKey === threadKey ? openContext : undefined);
     return threadInfoRowFacts(thread, {
       backendLabel: formatBackendLabel(thread.source, [...threadBackends(thread)]),
       machine: peerLabel
         ? { label: peerLabel, local: false }
         : { label: props.localMachineLabel ?? thisMachineLabel(props.platform), local: true },
       context,
+      // What the row's Queued / Held, Draft and `>_` marks say.
+      queue: props.queuedMessageThreadKeys?.[threadKey],
+      draft: props.draftThreadKeys?.[threadKey] === true,
+      commandRunning: isAgentCommandRunning(
+        thread,
+        threadKey,
+        getThreadRowStatus(thread, props.thinkingThreadKeys),
+        props.agentCommandThreadKeys,
+      ),
     });
   });
   const threadCardActions = useEventCallback((
@@ -3187,10 +3198,12 @@ function SidebarContent(props: SidebarProps) {
     readThread: readThreadForCard,
     rowFacts: threadCardRowFacts,
     actionsFor: threadCardActions,
-    // Refresh the open card when the row, its owner backend, snooze clock, or handlers change.
+    // Refresh the open card when the row, its owner backend, snooze clock,
+    // row marks (queued, draft, command), or handlers change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [
     presentedByKey, props.contextWindows, props.snoozeClockNow, props.backends, props.remoteBackends,
+    props.queuedMessageThreadKeys, props.draftThreadKeys, props.thinkingThreadKeys, props.agentCommandThreadKeys,
     props.onStopThread, props.onSetThreadSettled, props.onSetThreadSnooze, props.federationOwnerSettle,
     readThreadForCard, threadCardActions, threadCardRowFacts,
   ]);
