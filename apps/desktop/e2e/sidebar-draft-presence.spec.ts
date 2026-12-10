@@ -22,8 +22,14 @@ test("draft presence keeps lens membership, metadata and tooltip behavior", asyn
     const draft = page.locator('.sidebar [data-thread-draft="unsent"]');
     await expect(draft).toHaveCount(1);
     await expect(draft).toHaveAttribute("aria-label", "Unsent draft");
+    // The row's card says it: pointing at the chip marks the card's draft row,
+    // and the chip opens no tooltip of its own beside the card.
     await draft.hover();
-    await expect(page.getByRole("tooltip").filter({ hasText: "This thread has composer text you have not sent." })).toBeVisible();
+    const draftFact = page.locator(".sidebar-thread-card [data-fact='draft']");
+    await expect(draftFact).toHaveText("Unsent text in the composer");
+    await expect(draftFact).toHaveClass(/thread-info-card__fact--pointed/);
+    await expect(page.getByRole("tooltip").filter({ hasText: "This thread has composer text you have not sent." }))
+      .toHaveCount(0);
     await page.mouse.move(1100, 850);
     await expect.poll(otherMetadata).toEqual(before);
 
