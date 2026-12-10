@@ -83,7 +83,7 @@ function loopSnapshot(linearConnected: boolean): FactoryDeliveryLoopSnapshot {
     projectKey,
     linearConnected,
     githubConnected: false,
-    availableTrackers: { local: true, github: false, linear: linearConnected },
+    availableTrackers: { local: true, github: false, linear: linearConnected, atlassian: false },
     liveExecutionAvailable: true,
     config: {
       ...defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "PWR", now: NOW }),
