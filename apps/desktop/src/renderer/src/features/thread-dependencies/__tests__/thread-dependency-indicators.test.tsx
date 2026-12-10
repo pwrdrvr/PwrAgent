@@ -97,7 +97,9 @@ describe("summarizeThreadDependencies", () => {
     })).toBe("CI repair");
     expect(one({ status: "dispatching" })).toBe("Continuing");
     expect(summarizeThreadDependencies([waiting, { ...waiting, id: "waiting-2", createdAt: 3 }]).get("codex:consumer"))
-      .toMatchObject({ count: 2, label: "2 waiting", card: { after: false, lead: "2 active waits", more: 0 } });
+      // The card leads with the earliest wait's first prerequisite and counts
+      // the rest across both; the chip's label already counts registrations.
+      .toMatchObject({ count: 2, label: "2 waiting", card: { after: true, lead: "Split settings schema", more: 3 } });
   });
 
   it("says in the tooltip when a registration reminds the operator instead of resuming", () => {

@@ -9869,7 +9869,7 @@ describe("Sidebar", () => {
     const onContinueAfter = vi.fn();
     render(
       <ThreadDependencyIndicatorsContext.Provider value={{
-        byThreadKey: new Map([[threadSummaryIdentityKey(sharedThread), { count: 2, label: "2 waiting", alert: false, tooltip: "", mergeHeld: false, card: { after: false, lead: "2 active waits", more: 0 } }]]),
+        byThreadKey: new Map([[threadSummaryIdentityKey(sharedThread), { count: 2, label: "2 waiting", alert: false, tooltip: "", mergeHeld: false, card: { after: true, lead: "Producer", more: 1 } }]]),
       }}>
         <Sidebar
           backends={backends}

@@ -613,6 +613,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
       {!leadWait && hasApprovalRequest ? (
         <span
           aria-label="Waiting for approval"
+          role="img"
           className="thread-row__chip thread-row__chip--approval thread-row__chip--essential"
         >
           Waiting for approval
@@ -622,6 +623,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
       {!leadWait && hasInputRequest ? (
         <span
           aria-label="Input needed"
+          role="img"
           className="thread-row__chip thread-row__chip--input thread-row__chip--essential"
         >
           Input needed
@@ -631,6 +633,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
       {thread.snoozedUntil !== undefined && isThreadWoken(thread, snoozeClockNow ?? Date.now()) ? (
         <span
           aria-label="Woke from snooze"
+          role="img"
           className="thread-row__chip thread-row__chip--woke thread-row__chip--persistent"
           data-card-fact="woke"
           data-thread-woke="true"
@@ -645,6 +648,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
       ) : thread.snoozedUntil !== undefined && isThreadSnoozed(thread, snoozeClockNow ?? Date.now()) ? (
         <span
           aria-label={`Snoozed until ${formatSnoozeWakeTime(thread.snoozedUntil, snoozeClockNow ?? Date.now())}`}
+          role="img"
           className="thread-row__chip thread-row__chip--snoozed thread-row__chip--persistent"
           data-thread-snoozed="true"
           onMouseEnter={(event) => showCardFactTooltip(

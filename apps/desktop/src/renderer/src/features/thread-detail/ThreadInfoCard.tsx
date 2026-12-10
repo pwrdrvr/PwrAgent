@@ -522,7 +522,8 @@ function ThreadInfoRowLayout(props: {
               {row.lock.note ?? "Locked"}
             </span>
             {FACT_TEXT_GAP}
-            <span className="thread-info-card__fact-meta">locked</span>
+            {/* A note fills the value, so the meta says what it is. */}
+            <span className="thread-info-card__fact-meta">{row.lock.note ? "locked" : null}</span>
           </FactRow>
         ) : null}
         {row.movedTo ? (

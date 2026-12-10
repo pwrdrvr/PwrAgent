@@ -26,6 +26,7 @@ import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
 import { OperatorWaitsContext } from "../../operator-requests/useOperatorRequests";
 import { ThreadTodoRevealContext } from "../../thread-todos/thread-todo-reveal";
+import { ThreadDependencyIndicatorsContext } from "../../thread-dependencies/useThreadDependencyIndicators";
 import { ThreadTodoCountsContext } from "../../thread-todos/useThreadTodos";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 
@@ -1460,6 +1461,57 @@ describe("sidebar thread card", () => {
       });
       fireEvent.focus(chip);
       expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("2 open to-dos, 1 unread");
+    });
+  });
+
+  describe("the Continue After fact row", () => {
+    const indicator = {
+      count: 1,
+      label: "0 of 3",
+      alert: false,
+      mergeHeld: false,
+      tooltip: "Continue after all of:\n○ Fix telemetry finishes its turn",
+      card: { after: true, lead: "Fix telemetry", more: 2 },
+    };
+
+    function renderWithContinueAfter(open = vi.fn()) {
+      render(
+        <ThreadDependencyIndicatorsContext.Provider value={{ byThreadKey: new Map([["codex:a", indicator]]), open }}>
+          {sidebarElement({ threads: [thread("a")] })}
+        </ThreadDependencyIndicatorsContext.Provider>,
+      );
+      return open;
+    }
+
+    it("says what the chip waits on, then opens Continue After and closes, as the chip does", () => {
+      const open = renderWithContinueAfter();
+      const shown = hoverOpen("a");
+      const fact = within(shown).getByRole("button", {
+        name: "After Fix telemetry +2, 0 of 3. Manage Continue After",
+        hidden: true,
+      });
+      expect(fact).toHaveAttribute("data-tooltip", indicator.tooltip);
+      fireEvent.click(fact);
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }));
+      expect(card()).toBeNull();
+    });
+
+    it("opens no tooltip beside the card from the chip, but keeps it for keyboard focus", () => {
+      renderWithContinueAfter();
+      const chip = within(row("a")).getByRole("button", { name: "Continue after: 0 of 3" });
+      move(document.querySelector(".sidebar")!, chip);
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+      expect(card()?.querySelector("[data-fact='continueAfter']"))
+        .toHaveClass("thread-info-card__fact--pointed");
+      expect(document.querySelector(".viewport-tooltip")).toBeNull();
+
+      const matches = HTMLElement.prototype.matches;
+      vi.spyOn(HTMLElement.prototype, "matches").mockImplementation(function (this: HTMLElement, selector: string) {
+        return selector === ":focus-visible" ? this === chip : matches.call(this, selector);
+      });
+      fireEvent.focus(chip);
+      expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("Click to manage");
     });
   });
 

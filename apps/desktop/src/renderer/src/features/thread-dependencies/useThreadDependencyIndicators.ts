@@ -32,9 +32,9 @@ export type ThreadDependencyIndicator = {
   /** Bounded preview; Continue After contains the full registrations. */
   tooltip: string;
   /**
-   * The thread card's row: what it waits on first, and how many more. One
-   * registration names its first prerequisite ("After"); several are counted;
-   * a delivery to review says so.
+   * The thread card's row: what it waits on first (the earliest
+   * registration's first prerequisite, "After"), and how many prerequisites
+   * more across every registration. A delivery to review says so instead.
    */
   card: { after: boolean; lead: string; more: number };
   /** A waiting registration holds this thread's merges. */
@@ -230,10 +230,11 @@ function describeCardLead(
       more: 0,
     };
   }
-  if (items.length > 1) return { after: false, lead: `${items.length} active waits`, more: 0 };
-  const [first, ...rest] = items[0]!.conditions;
+  // The chip's label already counts several registrations ("2 waiting").
+  const first = items.find((item) => item.conditions.length > 0)?.conditions[0];
+  const total = items.reduce((sum, item) => sum + item.conditions.length, 0);
   return first
-    ? { after: true, lead: conditionName(first), more: rest.length }
+    ? { after: true, lead: conditionName(first), more: total - 1 }
     : { after: false, lead: "Waiting", more: 0 };
 }
 
