@@ -324,8 +324,6 @@ describe("Factory dropdown, popover, menu, and surface interaction invariants (j
             onSelectHomeView={vi.fn()}
             queueCount={6}
             backlogCount={2}
-            boardViewMode="kanban"
-            onSelectBoardViewMode={vi.fn()}
             onOpenBrief={vi.fn()}
             observedAt={NOW}
             busy={false}
@@ -784,8 +782,6 @@ describe("Factory dropdown, popover, menu, and surface interaction invariants (j
         onSelectHomeView={vi.fn()}
         queueCount={6}
         backlogCount={2}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={vi.fn()}
         onOpenBrief={vi.fn()}
         observedAt={NOW}
         busy={false}

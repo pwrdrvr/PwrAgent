@@ -19,10 +19,11 @@ import {
 } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
-import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
+import type { FactoryHomeView } from "./factory-view-preferences";
 import { FactoryFleetHealthStrip } from "./FactoryFleetHealthStrip";
 import type { FactoryDeliveryLoopExternalThread } from "@pwragent/shared/factory-delivery-loop";
 import { FactoryReadHealthStatus } from "./FactoryStallRecovery";
+import { useFactoryViewBarLayout } from "./factory-viewbar-layout";
 import { factoryCheckoutPathHints, partitionFactoryScopeProjects } from "./factory-scope-projects";
 import {
   factoryScopeFilterState,
@@ -121,8 +122,6 @@ export interface FactoryViewBarProps {
   onSelectHomeView: (next: FactoryHomeView) => void;
   queueCount: number;
   backlogCount: number;
-  boardViewMode: FactoryViewMode;
-  onSelectBoardViewMode: (next: FactoryViewMode) => void;
   onOpenBrief?: () => void;
   observedAt?: number;
   readHealth?: FactoryReadHealth;
@@ -164,8 +163,6 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectHomeView,
     queueCount,
     backlogCount,
-    boardViewMode,
-    onSelectBoardViewMode,
     onOpenBrief,
     observedAt,
     readHealth,
@@ -182,6 +179,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onOpenShortcuts,
   } = props;
 
+  const barRef = useRef<HTMLElement>(null);
+  useFactoryViewBarLayout(barRef);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
@@ -380,7 +379,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
   }, [hasRefreshFailure, observedAt, readHealth, refreshFailureText]);
 
   return (
-    <nav className="factory-viewbar" aria-label="Factory">
+    <nav ref={barRef} className="factory-viewbar" aria-label="Factory">
       <div className="factory-viewbar__left">
         <button
           ref={triggerRef}
@@ -699,27 +698,6 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
       </div>
 
       <div className="factory-viewbar__right">
-        {homeView === "board" ? (
-          <div className="factory-segmented factory-segmented--sm" role="tablist" aria-label="Board layout" data-testid="factory-board-mode">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={boardViewMode === "kanban"}
-              onClick={() => onSelectBoardViewMode("kanban")}
-            >
-              Kanban
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={boardViewMode === "timeline"}
-              onClick={() => onSelectBoardViewMode("timeline")}
-            >
-              Timeline
-            </button>
-          </div>
-        ) : null}
-
         {fleetHealth ? (
           <FactoryFleetHealthStrip
             fleet={fleetHealth}
