@@ -1,3 +1,4 @@
+import childProcess from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import fc from "fast-check";
@@ -1529,6 +1530,9 @@ describe("bootstrapApp", async () => {
 
   it("exits for a Linux secret-store relaunch before initializing app state", async () => {
     vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
+    const successor = Object.assign(new childProcess.ChildProcess(), { pid: 1001, unref: vi.fn() });
+    const spawn = vi.spyOn(childProcess, "spawn").mockReturnValue(successor);
+    onTestFinished(() => { spawn.mockRestore(); });
     const pwragentRoot = resolve("another-linux-secret-store");
     vi.stubEnv("PWRAGENT_HOME", pwragentRoot);
     isEncryptionAvailableMock.mockReturnValue(false);
@@ -1548,7 +1552,10 @@ describe("bootstrapApp", async () => {
       encryptionAvailable: false,
       backend: "basic_text",
     }));
-    expect(relaunchMock).toHaveBeenCalledWith({ args: ["--password-store=gnome-libsecret"] });
+    expect(relaunchMock).not.toHaveBeenCalled();
+    expect(spawn).toHaveBeenCalledExactlyOnceWith("/bin/sh",
+      ["-c", expect.any(String), "pwragent-relaunch", process.execPath, "--password-store=gnome-libsecret"],
+      { detached: true, stdio: ["pipe", "ignore", "ignore"] });
     expect(exitMock).toHaveBeenCalledWith(0);
     expect(StartupCpuProfilerMock).not.toHaveBeenCalled();
     expect(initializeAppStateMock).not.toHaveBeenCalled();

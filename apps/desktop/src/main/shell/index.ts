@@ -248,6 +248,7 @@ import {
   type QuitRequestSource,
 } from "./quit-manager";
 import { retryQuitAfterDispatch } from "./quit-retry";
+import { relaunchDesktop } from "./desktop-relaunch";
 import { watchSystemShutdown } from "./system-shutdown";
 import {
   createCachedFederatedImageResolver,
@@ -1627,9 +1628,7 @@ export function bootstrapApp(): void {
       selectedStore: rememberedLinuxPasswordStore,
       encryptionAvailable: safeStorage.isEncryptionAvailable(),
       backend: safeStorage.getSelectedStorageBackend?.() ?? null,
-      relaunch: (args) => {
-        app.relaunch({ args });
-      },
+      relaunch: relaunchDesktop,
       exit: (code) => {
         app.exit(code);
       },
