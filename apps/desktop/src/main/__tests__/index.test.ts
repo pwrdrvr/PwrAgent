@@ -281,6 +281,7 @@ const getDesktopSettingsServiceMock = vi.fn(() => ({
   refreshStartupDiscovery: refreshStartupDiscoveryMock,
   resolveCodexCommand: resolveCodexCommandMock,
   resolveMcpGatewayEnabled: resolveMcpGatewayEnabledMock,
+  onOutpostModelProxySecretsChanged: vi.fn(() => () => undefined),
 }));
 const profileFocusRequestWatcherStopMock = vi.fn();
 const resolveActiveProfileNameMock = vi.fn(() => "default");

@@ -12,6 +12,9 @@ export const THREAD_SEARCH_CANCEL_CHANNEL = "thread-search:cancel";
 export const FEDERATION_OPEN_WINDOW_CHANNEL = "federation:open-window";
 export const FEDERATION_GET_HEALTH_CHANNEL = "federation:get-health";
 export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outpost-host-policy";
+export const FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:read-outpost-model-proxies";
+export const FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:reconcile-outpost-model-proxies";
+export const FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL = "federation:set-outpost-model-proxy-placeholder";
 export const FEDERATION_REMOTE_PROJECT_CHANNEL = "federation:remote-project";
 export const FEDERATION_READ_INSTANCE_LOAD_CHANNEL =
   "federation:read-instance-load";

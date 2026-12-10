@@ -10448,6 +10448,7 @@ describe("SettingsScreen", () => {
       "Encryption",
       "Connection",
       "Instances",
+      "Outpost Proxies",
       "Activity",
       "Cloudflare Access",
     ]);

@@ -69,6 +69,12 @@ import {
   isValidCodexModelProviderId,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import {
+  isValidOutpostModelProxyId,
+  validateOutpostModelProxyPlaceholder,
+  type DesktopOutpostModelProxySnapshotEntry,
+  type OutpostModelProxyConfig,
+} from "@pwragent/shared/outpost-model-proxy";
 import { normalizeCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
 import { normalizeThreadArchivePolicy } from "@pwragent/shared/thread-archive-policy";
 import { bundledGitDirectory, bundledGitExecutable, bundledGitLfsExecutable } from "../bundled-git";
@@ -1035,6 +1041,13 @@ export class DesktopSettingsService {
     const codexModelProviderKeyIds = secretStorage.available && config.models?.codex?.providers?.length
       ? await this.readCodexModelProviderKeyIds()
       : new Set<string>();
+    const configuredOutpostProxies = config.federation?.outpostModelProxies ?? [];
+    const outpostProxyPlaceholderIds = secretStorage.available && configuredOutpostProxies.length > 0
+      ? await this.readOutpostModelProxyPlaceholderIds()
+      : new Set<string>();
+    const outpostProxyPlaceholderError = configuredOutpostProxies.length > 0
+      ? this.options.secretStore.getSecretAccessError?.("outpostModelProxyPlaceholders")
+      : undefined;
     const apiKeysSnapshot = await this.buildApiKeysSnapshot(config, secretStorage.available, {
       audioTranscription: legacyAudioTranscriptionApiKey.configured && legacyAudioTranscriptionApiKey.source === "keychain",
       openaiDecisions: legacyOpenaiDecisionsApiKey.source === "keychain"
@@ -1617,6 +1630,28 @@ export class DesktopSettingsService {
         cloudflareClientPrivateKey: federationCloudflareClientPrivateKey,
         cloudflareAccessClientId: federationCloudflareAccessClientId,
         cloudflareAccessClientSecret: federationCloudflareAccessClientSecret,
+        ...(configuredOutpostProxies.length > 0
+          ? {
+              outpostModelProxies: configuredOutpostProxies.map((proxy): DesktopOutpostModelProxySnapshotEntry => {
+                const boundKey = proxy.apiKeyId ? apiKeysById.get(proxy.apiKeyId) : undefined;
+                const eligibleKey = boundKey
+                  ? evaluateApiKeyEligibility(boundKey, "outpost_model_proxy", proxy.upstreamUrl).eligible
+                  : false;
+                const hasApiKey = Boolean(boundKey?.secretStored && eligibleKey);
+                const apiKeyError = boundKey?.secretError
+                  ?? (!secretStorage.available && proxy.apiKeyId
+                    ? secretStorage.unavailableReason ?? "Secret storage is unavailable."
+                    : undefined);
+                return {
+                  ...proxy,
+                  hasPlaceholder: outpostProxyPlaceholderIds.has(proxy.id),
+                  ...(outpostProxyPlaceholderError ? { placeholderError: outpostProxyPlaceholderError } : {}),
+                  hasApiKey,
+                  ...(apiKeyError ? { apiKeyError } : {}),
+                };
+              }),
+            }
+          : {}),
       },
       messaging: {
         enabled: this.resolveConfigBoolean(config.messaging?.enabled, true),
@@ -3070,6 +3105,10 @@ export class DesktopSettingsService {
     if (patch.models?.codex?.providers !== undefined) {
       this.emitCodexModelProviderKeysChanged();
     }
+    if (patch.federation?.outpostModelProxies !== undefined) {
+      const validIds = new Set(patch.federation.outpostModelProxies.map((entry) => entry.id));
+      await this.pruneOutpostModelProxyPlaceholders(validIds);
+    }
     if (
       patch.models?.codex?.path !== undefined
       || managedCodexPatched
@@ -3159,6 +3198,9 @@ export class DesktopSettingsService {
   ): Promise<DesktopSettingsSecretState> {
     if (secret.startsWith("telegramBotToken:")) throw new Error("Use Telegram connection setup to save this credential.");
     if (isApiKeySecretName(secret)) throw new Error("Use API Keys settings to manage named API keys.");
+    if (secret === "outpostModelProxyPlaceholders") {
+      throw new Error("Use Outpost Model Proxies settings to manage proxy placeholder tokens.");
+    }
     if (isMessagingRuntimeSecret(secret)) {
       this.configStore.requireSavedMessagingSafetyAcknowledgment();
     }
@@ -3183,6 +3225,9 @@ export class DesktopSettingsService {
   ): Promise<DesktopSettingsSecretState> {
     if (secret.startsWith("telegramBotToken:")) throw new Error("Use Telegram connection settings to remove this credential.");
     if (isApiKeySecretName(secret)) throw new Error("Use API Keys settings to remove named API keys.");
+    if (secret === "outpostModelProxyPlaceholders") {
+      throw new Error("Use Outpost Model Proxies settings to remove proxy placeholder tokens.");
+    }
     if (secret === "telegramBotToken" && this.readConfiguredTelegramConnections() !== undefined) {
       throw new Error("Disable the Telegram connection to stop using it.");
     }
@@ -4646,6 +4691,243 @@ export class DesktopSettingsService {
         // A listener failure must not undo a saved key.
       }
     }
+  }
+
+  resolveOutpostModelProxies(): OutpostModelProxyConfig[] {
+    return [...(this.readFederationConfig().outpostModelProxies ?? [])];
+  }
+
+  private outpostModelProxyPlaceholderIds?: Set<string>;
+  private outpostModelProxyPlaceholderWrites: Promise<void> = Promise.resolve();
+  private readonly outpostModelProxySecretListeners = new Set<() => void>();
+
+  onOutpostModelProxySecretsChanged(listener: () => void): () => void {
+    this.outpostModelProxySecretListeners.add(listener);
+    return () => this.outpostModelProxySecretListeners.delete(listener);
+  }
+
+  private emitOutpostModelProxySecretsChanged(): void {
+    for (const listener of this.outpostModelProxySecretListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener failure must not undo a saved secret.
+      }
+    }
+  }
+
+  private async readOutpostModelProxyPlaceholderMap(): Promise<{
+    placeholders: Record<string, string>;
+    error?: string;
+    errorKind?: "storage_unavailable" | "access_error" | "malformed";
+  }> {
+    const storageState = this.options.secretStore.describe();
+    if (!storageState.available) {
+      return {
+        placeholders: {},
+        error: storageState.unavailableReason ?? "Host Secure Storage is unavailable.",
+        errorKind: "storage_unavailable",
+      };
+    }
+    const raw = await this.options.secretStore.getSecret("outpostModelProxyPlaceholders");
+    const accessError = this.options.secretStore.getSecretAccessError?.("outpostModelProxyPlaceholders");
+    if (accessError) {
+      return { placeholders: {}, error: accessError, errorKind: "access_error" };
+    }
+    try {
+      const parsed = parseStringSecretMap(raw);
+      this.outpostModelProxyPlaceholderIds = new Set(Object.keys(parsed));
+      return { placeholders: parsed };
+    } catch {
+      return {
+        placeholders: {},
+        error: "Stored Outpost model proxy placeholders are malformed; re-save or rotate the placeholder.",
+        errorKind: "malformed",
+      };
+    }
+  }
+
+  private async readOutpostModelProxyPlaceholderIds(): Promise<Set<string>> {
+    if (this.outpostModelProxyPlaceholderIds) return this.outpostModelProxyPlaceholderIds;
+    if (!await this.options.secretStore.hasSecret("outpostModelProxyPlaceholders").catch(() => false)) {
+      return new Set();
+    }
+    await this.readOutpostModelProxyPlaceholderMap();
+    return this.outpostModelProxyPlaceholderIds ?? new Set();
+  }
+
+  async readOutpostModelProxyPlaceholders(): Promise<{
+    placeholders: Record<string, string>;
+    error?: string;
+  }> {
+    const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
+    if (error) return { placeholders: {}, error };
+    return { placeholders: { ...placeholders } };
+  }
+
+  async readOutpostModelProxyPlaceholder(
+    proxyId: string,
+  ): Promise<{ value?: string; error?: string }> {
+    if (!isValidOutpostModelProxyId(proxyId)) return {};
+    const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
+    if (error) return { error };
+    return { value: placeholders[proxyId] };
+  }
+
+  async setOutpostModelProxyPlaceholder(
+    proxyId: string,
+    placeholder: string | undefined,
+  ): Promise<{ fingerprint?: string }> {
+    if (!isValidOutpostModelProxyId(proxyId)) {
+      throw new Error("Unknown Outpost model proxy id.");
+    }
+    const validated = placeholder === undefined || placeholder.trim() === ""
+      ? undefined
+      : validateOutpostModelProxyPlaceholder(placeholder);
+    let fingerprint: string | undefined;
+    const write = this.outpostModelProxyPlaceholderWrites
+      .catch(() => undefined)
+      .then(async () => {
+        const { placeholders, error, errorKind } = await this.readOutpostModelProxyPlaceholderMap();
+        if (error) {
+          // Never wipe existing secrets on Secure Storage unavailability or
+          // transient decryption/Keychain access errors (for either set or clear).
+          // Allow replacing malformed JSON when setting/rotating a new placeholder.
+          if (errorKind !== "malformed" || validated === undefined) {
+            throw new Error(error);
+          }
+        }
+        if (validated) {
+          placeholders[proxyId] = validated;
+          fingerprint = deriveApiKeyFingerprint(validated);
+        } else {
+          delete placeholders[proxyId];
+        }
+        if (Object.keys(placeholders).length > 0) {
+          await this.options.secretStore.setSecret(
+            "outpostModelProxyPlaceholders",
+            JSON.stringify(placeholders),
+          );
+        } else {
+          await this.options.secretStore.deleteSecret("outpostModelProxyPlaceholders");
+        }
+        this.outpostModelProxyPlaceholderIds = new Set(Object.keys(placeholders));
+      });
+    this.outpostModelProxyPlaceholderWrites = write;
+    await write;
+    const configured = this.resolveOutpostModelProxies();
+    if (configured.some((entry) => entry.id === proxyId)) {
+      const nextProxies = configured.map((entry) => {
+        if (entry.id !== proxyId) return entry;
+        const { placeholderFingerprint: _old, ...rest } = entry;
+        return fingerprint ? { ...rest, placeholderFingerprint: fingerprint } : rest;
+      });
+      await this.writeConfigPatchTargeted({
+        federation: { outpostModelProxies: nextProxies },
+      });
+    }
+    this.emitOutpostModelProxySecretsChanged();
+    return { fingerprint };
+  }
+
+  async generateOutpostModelProxyPlaceholder(
+    proxyId: string,
+  ): Promise<{ placeholder: string; fingerprint: string }> {
+    const placeholder = `ph_${randomBytes(16).toString("hex")}`;
+    const { fingerprint } = await this.setOutpostModelProxyPlaceholder(proxyId, placeholder);
+    return {
+      placeholder,
+      fingerprint: fingerprint ?? deriveApiKeyFingerprint(placeholder),
+    };
+  }
+
+  async pruneOutpostModelProxyPlaceholders(validProxyIds: ReadonlySet<string>): Promise<void> {
+    const write = this.outpostModelProxyPlaceholderWrites
+      .catch(() => undefined)
+      .then(async () => {
+        if (!await this.options.secretStore.hasSecret("outpostModelProxyPlaceholders").catch(() => false)) {
+          this.outpostModelProxyPlaceholderIds = new Set();
+          return;
+        }
+        const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
+        if (error) return;
+        let changed = false;
+        for (const id of Object.keys(placeholders)) {
+          if (!validProxyIds.has(id)) {
+            delete placeholders[id];
+            changed = true;
+          }
+        }
+        if (!changed) return;
+        if (Object.keys(placeholders).length > 0) {
+          await this.options.secretStore.setSecret(
+            "outpostModelProxyPlaceholders",
+            JSON.stringify(placeholders),
+          );
+        } else {
+          await this.options.secretStore.deleteSecret("outpostModelProxyPlaceholders");
+        }
+        this.outpostModelProxyPlaceholderIds = new Set(Object.keys(placeholders));
+        this.emitOutpostModelProxySecretsChanged();
+      });
+    this.outpostModelProxyPlaceholderWrites = write;
+    await write;
+  }
+
+  async resolveOutpostModelProxyApiKey(
+    proxy: OutpostModelProxyConfig,
+  ): Promise<
+    | { status: "ok"; value: string; keyId: string }
+    | { status: "missing" | "unreadable" | "ineligible"; reason: string }
+  > {
+    if (!proxy.apiKeyId) {
+      return {
+        status: "missing",
+        reason: "No API key is bound in Secure Storage. Select or add a key in Settings → Federation.",
+      };
+    }
+    const storageState = this.options.secretStore.describe();
+    if (!storageState.available) {
+      return {
+        status: "unreadable",
+        reason: storageState.unavailableReason ?? "Host Secure Storage is unavailable.",
+      };
+    }
+    const record = this.readApiKeyRecords().find((entry) => entry.id === proxy.apiKeyId);
+    if (!record) {
+      return {
+        status: "missing",
+        reason: "The bound API key no longer exists. Select or add a replacement key in Settings → Federation.",
+      };
+    }
+    const eligibility = evaluateApiKeyEligibility(record, "outpost_model_proxy", proxy.upstreamUrl);
+    if (!eligibility.eligible) {
+      const detail = eligibility.originMismatch
+        ? "does not match the proxy's upstream origin"
+        : !eligibility.enabled
+          ? "is not enabled for Outpost model proxies"
+          : "is not compatible with Outpost model proxies";
+      return {
+        status: "ineligible",
+        reason: `Bound API key "${record.name}" ${detail}. Update the key or select another in Settings → Federation.`,
+      };
+    }
+    const slot = apiKeySecretName(record.id);
+    const value = await this.options.secretStore.getSecret(slot);
+    const accessError = this.options.secretStore.getSecretAccessError?.(slot);
+    if (accessError) {
+      return {
+        status: "unreadable",
+        reason: `Could not read API key "${record.name}" from Secure Storage: ${accessError}`,
+      };
+    }
+    if (!value?.trim()) {
+      return {
+        status: "missing",
+        reason: `API key "${record.name}" has no secret stored in Secure Storage. Rotate or re-enter it in Settings → API Keys.`,
+      };
+    }
+    return { status: "ok", value: value.trim(), keyId: record.id };
   }
 
   private readonly codexModelProviderCatalogRefreshers = new Set<(providerIds?: readonly string[]) => Promise<void>>();
@@ -6351,6 +6633,7 @@ export class DesktopSettingsService {
     }
 
     const snapshot = await this.readSettingsProjection();
+    this.emitOutpostModelProxySecretsChanged();
     const key = snapshot.apiKeys?.keys.find((entry) => entry.id === id);
     return { key, snapshot };
   }
@@ -6471,6 +6754,7 @@ export class DesktopSettingsService {
       ...unbindPatch,
       apiKeys: { keys: nextKeys },
     });
+    this.emitOutpostModelProxySecretsChanged();
     const snapshot = await this.readSettingsProjection();
     return {
       key: snapshot.apiKeys?.keys.find((entry) => entry.id === current.id),
@@ -6555,6 +6839,7 @@ export class DesktopSettingsService {
     if (bindings.some((binding) => binding.feature === "codex_model_provider")) {
       this.emitCodexModelProviderKeysChanged();
     }
+    this.emitOutpostModelProxySecretsChanged();
     const snapshot = await this.readSettingsProjection();
     return {
       key: snapshot.apiKeys?.keys.find((entry) => entry.id === current.id),
@@ -6585,6 +6870,7 @@ export class DesktopSettingsService {
     });
     await this.options.secretStore.deleteSecret(apiKeySecretName(request.id));
     this.apiKeyAuthErrors.delete(request.id);
+    this.emitOutpostModelProxySecretsChanged();
     return { snapshot: await this.readSettingsProjection() };
   }
 
@@ -6632,6 +6918,8 @@ export class DesktopSettingsService {
       }
       case "research_harness_model":
         throw new Error("Research bridge model uses an environment variable, not a legacy stored secret.");
+      case "outpost_model_proxy":
+        throw new Error("Outpost model proxies use named API keys directly, not a legacy stored secret.");
     }
 
     if (!rawValue?.trim()) {
@@ -6749,6 +7037,7 @@ export class DesktopSettingsService {
   private readCurrentConfigObject(): DesktopSettingsConfig {
     return {
       apiKeys: this.configStore.read("apiKeys"),
+      federation: this.configStore.read("federation"),
       models: this.configStore.read("models"),
       research: this.configStore.read("research"),
     };
@@ -6820,6 +7109,7 @@ function secretEnvironmentKey(
     case "typesafeJevApiKey":
     case "openaiTranscriptionApiKey":
     case "codexModelProviderKeys":
+    case "outpostModelProxyPlaceholders":
     case "mathosPlatformApiKey":
       return undefined;
     case "openaiDecisionsApiKey":
@@ -6828,6 +7118,10 @@ function secretEnvironmentKey(
 }
 
 function parseCodexModelProviderKeys(value: string | undefined): Record<string, string> {
+  return parseStringSecretMap(value);
+}
+
+function parseStringSecretMap(value: string | undefined): Record<string, string> {
   if (!value) return {};
   const parsed = JSON.parse(value) as unknown;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};

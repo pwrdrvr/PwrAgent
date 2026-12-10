@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Select, type SelectOption } from "../../components/Select";
 import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationPeerCapabilities } from "./FederationPeerCapabilities";
+import { OutpostModelProxiesSettings } from "./OutpostModelProxiesSettings";
 import { usePendingIds } from "./usePendingIds";
 import { useActionErrors } from "./useActionErrors";
 import { FederationTailscaleSection } from "./FederationTailscaleSection";
@@ -356,6 +357,13 @@ export function FederationSettings(props: FederationSettingsProps) {
       peers: [],
     } satisfies FederationHealthStatus);
   const gatewayEndpointStatuses = effectiveHealth.gatewayEndpoints ?? [];
+  const outpostProxyInitialRuntime = useMemo(
+    () =>
+      effectiveHealth.outpostModelProxies
+        ? { proxies: effectiveHealth.outpostModelProxies }
+        : undefined,
+    [effectiveHealth.outpostModelProxies],
+  );
   const now = Date.now();
   // The switch holds this instance's own setting. Its gateway can contain
   // it as well (member-containment.ts), and only the gateway's operator can
@@ -1886,6 +1894,16 @@ export function FederationSettings(props: FederationSettingsProps) {
         )}
         {transferTooltip.tooltipNode}
       </SettingsSection>
+
+      <OutpostModelProxiesSettings
+        desktopApi={props.desktopApi}
+        snapshot={props.snapshot}
+        peers={effectiveHealth.peers}
+        initialRuntime={outpostProxyInitialRuntime}
+        saving={props.saving}
+        onWriteConfig={props.onWriteConfig}
+        onSettingsChanged={props.onSettingsChanged}
+      />
 
       <SettingsSection
         sectionId="activity"

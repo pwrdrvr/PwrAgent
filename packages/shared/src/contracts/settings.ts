@@ -26,6 +26,10 @@ import type {
   CodexModelProviderSettings,
   DesktopCodexModelProvider,
 } from "../codex-model-providers";
+import type {
+  DesktopOutpostModelProxySnapshotEntry,
+  OutpostModelProxyConfig,
+} from "../outpost-model-proxy";
 import type { ThreadTodoMergeMethod } from "./thread-todos";
 import type {
   DiscoveredForgeHost,
@@ -872,6 +876,8 @@ export type DesktopSettingsSecretName =
   | "openaiTranscriptionApiKey"
   /** Codex model provider API keys, one JSON object keyed by provider id. */
   | "codexModelProviderKeys"
+  /** Host-owned Outpost model proxy placeholders, one JSON object keyed by proxy id. */
+  | "outpostModelProxyPlaceholders"
   /** MathOS Platform API key. Only the owner's MathOS Platform client reads it, to sign in to the platform. */
   | "mathosPlatformApiKey"
   /** Per-key encrypted vault slot (`apiKey:<id>`). Secret values live only in `state.db`. */
@@ -927,6 +933,7 @@ export function isMessagingRuntimeSecret(
     case "openaiDecisionsApiKey":
     case "openaiTranscriptionApiKey":
     case "codexModelProviderKeys":
+    case "outpostModelProxyPlaceholders":
     case "mathosPlatformApiKey":
       return false;
     default:
@@ -1547,6 +1554,8 @@ export type DesktopFederationSettingsSnapshot = {
   cloudflareClientPrivateKey: DesktopSettingsSecretState;
   cloudflareAccessClientId: DesktopSettingsSecretState;
   cloudflareAccessClientSecret: DesktopSettingsSecretState;
+  /** Host-owned model proxies serving contained Outposts. Never carry raw keys or placeholders. */
+  outpostModelProxies?: DesktopOutpostModelProxySnapshotEntry[];
 };
 
 /** Accounting is read on demand, independently of configuration snapshots. */
@@ -2244,6 +2253,7 @@ export type DesktopSettingsConfigPatch = {
     cloudflareAccessServiceAuthEnabled?: boolean;
     cloudflareAccessOAuthEnabled?: boolean;
     cloudflareGatewayEnabled?: boolean;
+    outpostModelProxies?: OutpostModelProxyConfig[];
   };
   messaging?: {
     enabled?: boolean;

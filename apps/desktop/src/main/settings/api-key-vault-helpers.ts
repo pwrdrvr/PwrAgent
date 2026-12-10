@@ -56,6 +56,13 @@ export function indexApiKeyBindings(
     feature: "research_harness_model",
     label: API_KEY_FEATURE_META.research_harness_model.label,
   });
+  for (const proxy of config.federation?.outpostModelProxies ?? []) {
+    add(proxy.apiKeyId, {
+      feature: "outpost_model_proxy",
+      targetId: proxy.id,
+      label: `Outpost proxy · ${proxy.name}`,
+    });
+  }
   return byKeyId;
 }
 
@@ -92,6 +99,10 @@ export function buildBindFeaturesPatch(
   let openaiDecisionsDirty = false;
   const codexProviders = config.models?.codex?.providers ? structuredClone(config.models.codex.providers) : undefined;
   let codexDirty = false;
+  const outpostProxies = config.federation?.outpostModelProxies
+    ? structuredClone(config.federation.outpostModelProxies)
+    : undefined;
+  let outpostProxiesDirty = false;
 
   for (const target of targets) {
     const force = target.force === true;
@@ -171,6 +182,18 @@ export function buildBindFeaturesPatch(
         };
         break;
       }
+      case "outpost_model_proxy": {
+        if (!target.targetId || !outpostProxies) break;
+        const index = outpostProxies.findIndex((entry) => entry.id === target.targetId);
+        if (index === -1) break;
+        const proxy = outpostProxies[index]!;
+        if (!evaluateApiKeyEligibility(key, "outpost_model_proxy", proxy.upstreamUrl).eligible) break;
+        const alreadyBound = Boolean(proxy.apiKeyId);
+        if (!force && alreadyBound) break;
+        outpostProxies[index] = { ...proxy, apiKeyId: key.id };
+        outpostProxiesDirty = true;
+        break;
+      }
     }
   }
 
@@ -184,6 +207,12 @@ export function buildBindFeaturesPatch(
     patch.models = {
       ...(patch.models ?? {}),
       codex: { ...(patch.models?.codex ?? {}), providers: codexProviders },
+    };
+  }
+  if (outpostProxiesDirty && outpostProxies) {
+    patch.federation = {
+      ...(patch.federation ?? {}),
+      outpostModelProxies: outpostProxies,
     };
   }
   return { patch, touchedCodexProviders };
@@ -272,6 +301,21 @@ export function buildClearInvalidBindingsPatch(
     patch.research = {
       ...(patch.research ?? {}),
       harness: rest,
+    };
+  }
+
+  const outpostProxies = config.federation?.outpostModelProxies;
+  if (outpostProxies?.some((p) => p.apiKeyId === keyId && shouldClear("outpost_model_proxy", p.upstreamUrl))) {
+    const nextProxies = outpostProxies.map((proxy) => {
+      if (proxy.apiKeyId === keyId && shouldClear("outpost_model_proxy", proxy.upstreamUrl)) {
+        const { apiKeyId: _dropped, ...rest } = proxy;
+        return rest;
+      }
+      return proxy;
+    });
+    patch.federation = {
+      ...(patch.federation ?? {}),
+      outpostModelProxies: nextProxies,
     };
   }
 

@@ -74,6 +74,7 @@ export async function handleOutpostCommand(services: Services, method: string, p
     case "release": return registry.releaseQueuedTurnWithDisposition(String(params.queueEntryId));
     case "interrupt": return registry.controlActiveTurn(params as Parameters<typeof registry.controlActiveTurn>[0]);
     case "federation-status": return federation.health();
+    case "outpost-model-proxy-status": return federation.readOutpostModelProxies();
     case "federation-join": return federation.importInvite(String(params.invite));
     case "federation-revoke": return federation.revokePeer(String(params.peer));
     case "federation-invite": {

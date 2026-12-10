@@ -1,5 +1,9 @@
 import type { CelestialIconId } from "./celestial";
 import type {
+  OutpostModelProxyRuntimeSnapshot,
+  OutpostModelProxyStatusEntry,
+} from "../outpost-model-proxy";
+import type {
   AppServerBackendKind,
   AppServerBackendScope,
   AppServerThreadSummary,
@@ -837,6 +841,24 @@ export type FederationHealthStatus = {
   clientEnrollment?: FederationClientEnrollment;
   /** This instance's own containment as a federation member. */
   memberContainment?: FederationMemberContainment;
+  /** Live status of host-owned Outpost model proxies when configured. */
+  outpostModelProxies?: OutpostModelProxyStatusEntry[];
+};
+
+export type ReadOutpostModelProxiesResponse = OutpostModelProxyRuntimeSnapshot;
+
+export type SetOutpostModelProxyPlaceholderRequest = {
+  proxyId: string;
+  mode: "set" | "generate" | "clear";
+  /** Required when `mode === "set"`. Stored only in host Secure Storage. */
+  placeholder?: string;
+};
+
+export type SetOutpostModelProxyPlaceholderResponse = {
+  runtime: OutpostModelProxyRuntimeSnapshot;
+  /** Returned once when `mode === "generate"` so the local operator can configure the Outpost. */
+  generatedPlaceholder?: string;
+  fingerprint?: string;
 };
 
 export type ReadFederationHealthRequest = Record<string, never>;
