@@ -21,13 +21,13 @@ vi.mock("../log", () => ({ getMainLogger: () => ({ info: vi.fn(), warn: vi.fn(),
 const io = vi.hoisted(() => ({ renameDelayMs: 0 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return {
-    ...actual,
-    rename: async (...args: Parameters<typeof actual.rename>) => {
-      if (io.renameDelayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, io.renameDelayMs));
-      return await actual.rename(...args);
-    },
+  const rename = async (...args: Parameters<typeof actual.rename>) => {
+    if (io.renameDelayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, io.renameDelayMs));
+    return await actual.rename(...args);
   };
+  // `import fs from "node:fs/promises"` reaches rename through the default export.
+  const { default: defaultExport } = actual as typeof actual & { default?: typeof actual };
+  return { ...actual, rename, ...(defaultExport ? { default: { ...defaultExport, rename } } : {}) };
 });
 
 /*
@@ -83,9 +83,12 @@ async function replay(commands: Command[], options: { slowInspect?: boolean; slo
   const world: { account: Account; contextWindow?: ContextWindow } = { account: "account" };
   const pendingDiscoveries: Array<() => void> = [];
   let discoveryRequested = Promise.withResolvers<void>();
-  const discoverModels = vi.fn(((params: Parameters<typeof discoverClaudeModels>[0]) => new Promise<BackendModelOption[]>((resolve) => {
+  const discoverModels = vi.fn(((params: Parameters<typeof discoverClaudeModels>[0]) => new Promise<BackendModelOption[]>((resolve, reject) => {
     // Discovery never disables 1M in env; defaultContextWindow marks the active default.
     expect(params.env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    // Closing the backend aborts discovery, as it stops Claude Code. Without
+    // this, a failed assertion leaves close() draining an unanswered query.
+    params.signal?.addEventListener("abort", () => reject(new Error("Claude model discovery aborted.")), { once: true });
     const answer = catalogFor(world.account, params.defaultContextWindow ?? "1m");
     pendingDiscoveries.push(() => resolve(answer));
     discoveryRequested.resolve();
@@ -137,19 +140,30 @@ async function replay(commands: Command[], options: { slowInspect?: boolean; slo
   };
   // Work the backend starts on its own, such as the refresh after a finished
   // gateway sign-in, belongs to no fired call; the backend tracks it here.
-  const ownedWork = (backend as unknown as { discoveryOperations: Set<Promise<unknown>> }).discoveryOperations;
+  // A catalog refresh keeps its promise in `modelDiscovery`; wait on it too,
+  // in case a refresh is started without an owned operation awaiting it.
+  const internals = backend as unknown as {
+    discoveryOperations: Set<Promise<unknown>>;
+    modelDiscovery?: { promise: Promise<void> };
+  };
+  const ownedWork = internals.discoveryOperations;
   expect(ownedWork).toBeInstanceOf(Set);
   const settle = async () => {
     // Answer every discovery, oldest first. With none waiting, wait for a
     // fired call or owned operation to finish, or for a new discovery, until
     // nothing is left. Real file I/O ends when it ends, not after N turns.
+    // Each answer is progress, not elapsed time, so a cap on answers trips
+    // only when discoveries keep asking for more, never on a slow host.
+    let answered = 0;
     for (;;) {
       const next = pendingDiscoveries.shift();
       if (next) {
+        expect(++answered, "discoveries answered in one settle").toBeLessThanOrEqual(1_000);
         next();
         continue;
       }
-      const outstanding = [...running, ...ownedWork];
+      const catalogRefresh = internals.modelDiscovery?.promise;
+      const outstanding = [...running, ...ownedWork, ...(catalogRefresh ? [catalogRefresh] : [])];
       if (outstanding.length === 0) break;
       discoveryRequested = Promise.withResolvers<void>();
       await Promise.race([discoveryRequested.promise, ...outstanding.map((promise) => promise.then(() => {}, () => {}))]);
