@@ -14041,6 +14041,56 @@ describe("Sidebar thread shortcuts", () => {
     });
   };
 
+  it.each([
+    ["threads.settle", "settle", true],
+    ["threads.subthread_same_worktree", "subthread", "same-worktree"],
+    ["threads.subthread_new_worktree", "subthread", "new-worktree"],
+    ["threads.fork_same_worktree", "fork", "same-worktree"],
+    ["threads.fork_new_worktree", "fork", "new-worktree"],
+    ["threads.unlink_from_parent", "unlink", undefined],
+  ] as const)("dispatches %s after a binding is set", async (action, handler, argument) => {
+    const { _resetKeybindingsStoreForTests } = await import("../../../lib/keybindings-store");
+    const handlers = {
+      settle: vi.fn(async () => undefined),
+      subthread: vi.fn(async () => undefined),
+      fork: vi.fn(async () => undefined),
+      unlink: vi.fn(async () => undefined),
+    };
+    const thread = action === "threads.unlink_from_parent"
+      ? { ...sharedThread, parentThreadId: secondThread.id }
+      : sharedThread;
+    const readThreadWorktreeAvailability = vi.fn(async () => ({ available: true, thread }));
+    renderShortcutSidebar({
+      backends: [{ ...backends[0]!, capabilities: { ...backends[0]!.capabilities, forkThread: true } }],
+      threads: [thread, secondThread],
+      inboxThreads: [thread, secondThread],
+      readThreadWorktreeAvailability,
+      onSetThreadSettled: handlers.settle,
+      onCreateSubthread: handlers.subthread,
+      onForkThread: handlers.fork,
+      onSetThreadParent: handlers.unlink,
+    });
+    const chord = { key: "F8", code: "F8" };
+    await pressAndSettle(document.body, chord);
+    expect(handlers[handler]).not.toHaveBeenCalled();
+
+    try {
+      act(() => _resetKeybindingsStoreForTests({
+        overrides: { [action]: ["F8"] },
+        filePath: "/tmp/keybindings.toml",
+      }));
+      if (argument === "new-worktree") {
+        readThreadWorktreeAvailability.mockResolvedValueOnce({ available: false, thread });
+        await pressAndSettle(document.body, chord);
+        expect(handlers[handler]).not.toHaveBeenCalled();
+      }
+      await pressAndSettle(document.body, chord);
+      expect(handlers[handler]).toHaveBeenCalledExactlyOnceWith(thread, argument);
+    } finally {
+      act(() => _resetKeybindingsStoreForTests());
+    }
+  });
+
   it("renames the open thread in its row from the Rename shortcut", () => {
     const onRenameThread = vi.fn(async () => undefined);
     renderShortcutSidebar({ onRenameThread });
