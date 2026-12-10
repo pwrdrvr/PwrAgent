@@ -119,6 +119,7 @@ export async function buildOwnerFixture(
         export const broadcastAgentEvent = () => {}, broadcastCodexEnvironmentSetupProgress = () => {}, broadcastAppearanceChange = () => {}, syncThemedDockIcon = () => {};
         export const requestShowThread = () => {}, requestOpenThreadMaintenance = () => false;
         export const checkForAppUpdatesNow = () => {}, installDownloadedAppUpdate = () => {}, readAppUpdateStatus = () => {}, requestQuit = () => {};
+        export const relaunchDesktop = () => { throw new Error("The built owner fixture cannot relaunch the desktop"); };
         export const readAppUpdateStateToken = () => "fixture", reserveAppUpdateQuit = () => () => {};
         export const readMessagingInstallTarget = () => undefined, getCurrentQuitBlockers = () => ({ count: 0 });
         export const subscribeAppUpdateNotices = () => () => {};

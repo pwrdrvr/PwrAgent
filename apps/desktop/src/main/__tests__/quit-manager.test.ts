@@ -1,5 +1,6 @@
+import childProcess from "node:child_process";
 import { createQuitManager, type QuitManagerDependencies } from "../shell/quit-manager";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const backendRegistryMock = vi.hoisted(() => ({
   getArchiveCleanupCountForQuit: vi.fn(() => 0),
@@ -178,11 +179,14 @@ describe("createQuitManager", () => {
     const errors: string[] = [];
     updater.on("error", (error: Error) => errors.push(error.message));
     let authorized = false;
+    const install = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => ({
+      status: authorized ? 0 : 127,
+      stderr: authorized ? "" : "Not authorized",
+      pid: 1001, output: [], stdout: "", signal: null,
+    }));
+    onTestFinished(() => { install.mockRestore(); });
     Object.assign(updater, {
       downloadedUpdateHelper: { file: "/fixture/PwrAgent.deb", downloadedFileInfo: {} },
-      hasCommand: () => true,
-      detectPackageManager: () => "dpkg",
-      runCommandWithSudoIfNeeded: () => { if (!authorized) throw new Error("Not authorized"); },
     });
     const resumeDispatch = vi.fn();
     const cancelShutdown = vi.fn();
