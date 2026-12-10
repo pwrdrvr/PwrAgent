@@ -76,6 +76,50 @@ describe("inline file links", () => {
     expect(screen.queryByRole("link", { name: "gone.rs" })).toBeNull();
   });
 
+  // Shrunk counterexamples from quoted-file-links.property.test.tsx.
+  it.each([
+    {
+      name: "a code label inside a double-backtick span, with a link title",
+      text: "``[`a a.md`](<file:///repo/a a/a a.md> \"Open\")``",
+      path: "/repo/a a/a a.md",
+      label: "a a.md",
+      labelIsCode: true,
+    },
+    {
+      name: "an unencoded non-ASCII destination",
+      text: "`[A.rs](file:///repo/aéa/a+a/A.rs)`",
+      path: "/repo/aéa/a+a/A.rs",
+      label: "A.rs",
+      labelIsCode: false,
+    },
+  ])("unwraps $name to the link the parser would build", async ({ text, path, label, labelIsCode }) => {
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references.map((reference) => ({ reference, path, previewable: false })),
+    }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }} text={text} />);
+    const link = await screen.findByRole("link", { name: label });
+    expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ references: [path] }));
+    expect(link).toHaveTextContent(new RegExp(`^${label}$`));
+    expect(Boolean(link.querySelector("code"))).toBe(labelIsCode);
+  });
+
+  it("keeps a quoted link literal when a stray escape keeps its path encoded", async () => {
+    // `%aa` is not UTF-8, so decoding the destination fails as a whole and its
+    // `#L5` stays `%23L5`. The owner is asked about that spelling, finds
+    // nothing, and the span stays code instead of opening another file.
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references
+        .filter((reference) => reference === "/repo/a%aa.rs#L5")
+        .map((reference) => ({ reference, path: "/repo/a%aa.rs", line: 5, previewable: false })),
+    }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }} text="See `[a.rs](/repo/a%aa.rs#L5)`." />);
+    await waitFor(() => expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({
+      references: ["/repo/a%aa.rs%23L5"],
+    })));
+    expect(screen.queryByRole("link", { name: "a.rs" })).toBeNull();
+    expect(screen.getByText("[a.rs](/repo/a%aa.rs#L5)").tagName).toBe("CODE");
+  });
+
   it("hydrates the reported relative Markdown paths and opens preview and detached viewers", async () => {
     const reference = "research/pwr-video-pilot/NOTES.md";
     const path = `/owner/project/${reference}`;

@@ -345,7 +345,10 @@ function TranscriptCode(props: {
     ? undefined
     : candidateUrl;
   const canReferenceFile = !isBlockCode && !insideLink && !props.skill && !candidateUrl;
-  const quotedLink = canReferenceFile ? quotedFileLink(inlineText) : undefined;
+  const quotedLink = useMemo(
+    () => (canReferenceFile ? quotedFileLink(inlineText) : undefined),
+    [canReferenceFile, inlineText],
+  );
   useTranscriptFileReference(quotedLink?.reference ?? inlineText, canReferenceFile);
 
   // Only inline code on a navigation-capable surface can become a chip; skip
@@ -379,7 +382,9 @@ function TranscriptCode(props: {
     // meant to write, without the backticks.
     return (
       <MarkdownExternalAnchor href={quotedLink.href}>
-        {quotedLink.label}
+        {quotedLink.labelIsCode
+          ? <code className="transcript-message__code" dir="ltr">{quotedLink.label}</code>
+          : quotedLink.label}
       </MarkdownExternalAnchor>
     );
   }
@@ -2283,23 +2288,52 @@ function localFilePathFromHref(href: string): string | undefined {
   return href.startsWith("/") ? href : undefined;
 }
 
+type QuotedFileLink = {
+  label: string;
+  labelIsCode: boolean;
+  href: string;
+  reference: string;
+};
+
+type QuotedLinkNode = {
+  type: string;
+  url?: string;
+  value?: string;
+  children?: QuotedLinkNode[];
+};
+
 /**
  * Some models put a whole file link in a code span:
  * `[app.rs](file:///repo/app.rs#L5)`. CommonMark keeps that literal, so the
  * link's path goes to the owner as a file reference, just as a quoted bare
- * path does. The destination is normalized the same way as an unquoted link's,
- * so a confirmed file opens the same target.
+ * path does. The span is parsed as Markdown, so its destination gets the same
+ * escapes and percent-encoding as the unquoted link's, and a confirmed file
+ * opens the same target.
  */
-function quotedFileLink(
-  text: string,
-): { label: string; href: string; reference: string } | undefined {
-  const match = /^\[([^[\]\n]+)\]\(([^()\s]+)\)$/.exec(text);
-  if (!match?.[1]?.trim() || !match[2]) {
+function quotedFileLink(text: string): QuotedFileLink | undefined {
+  // Skip the parser unless the whole span could be one inline link.
+  if (!text.startsWith("[") || !text.endsWith(")") || text.includes("\n")) {
     return undefined;
   }
-  const href = normalizeMarkdownUrlValue(match[2]);
+  const paragraphs = (fromMarkdown(text) as unknown as QuotedLinkNode).children;
+  const link = paragraphs?.length === 1 && paragraphs[0]?.type === "paragraph"
+    && paragraphs[0].children?.length === 1
+    ? paragraphs[0].children[0]
+    : undefined;
+  const labelNode = link?.type === "link" && link.children?.length === 1
+    ? link.children[0]
+    : undefined;
+  const label = labelNode?.type === "text" || labelNode?.type === "inlineCode"
+    ? labelNode.value?.trim()
+    : undefined;
+  if (!label || typeof link?.url !== "string") {
+    return undefined;
+  }
+  const href = normalizeMarkdownUrlValue(link.url);
   const reference = localFilePathFromHref(href);
-  return reference ? { label: match[1], href, reference } : undefined;
+  return reference
+    ? { label, labelIsCode: labelNode?.type === "inlineCode", href, reference }
+    : undefined;
 }
 
 function windowsMarkdownDestinationFromSource(source: string | undefined): string | undefined {
