@@ -24,6 +24,7 @@ import {
   relaunchForLinuxSecretStore,
 } from "./linux-password-store";
 import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, session, shell } from "electron";
+import { openExternal } from "./open-external";
 import { performance } from "node:perf_hooks";
 
 
@@ -1077,7 +1078,7 @@ function installApplicationMenu(): void {
         requestOpenMainView("automations");
       },
       openDocumentation: async () => {
-        await shell.openExternal(PWRAGENT_DOCUMENTATION_URL);
+        await openExternal(PWRAGENT_DOCUMENTATION_URL);
       },
       openFederationWindow: (peer) => {
         const connectedPeer = getDesktopFederationRuntime()
@@ -1090,7 +1091,7 @@ function installApplicationMenu(): void {
         createFederationWindow({ peer: connectedPeer });
       },
       openIssueReporter: async () => {
-        await shell.openExternal(PWRAGENT_ISSUE_REPORTER_URL);
+        await openExternal(PWRAGENT_ISSUE_REPORTER_URL);
       },
       openNewProfile: () => {
         requestOpenSettings("profiles", PROFILES_SETTINGS_CREATE_SUBSECTION);
@@ -1105,13 +1106,13 @@ function installApplicationMenu(): void {
         requestOpenSettings("profiles");
       },
       openSecurityReporter: async () => {
-        await shell.openExternal(PWRAGENT_SECURITY_REPORTER_URL);
+        await openExternal(PWRAGENT_SECURITY_REPORTER_URL);
       },
       openSettings: () => {
         requestOpenSettings();
       },
       openSource: async () => {
-        await shell.openExternal(PWRAGENT_SOURCE_URL);
+        await openExternal(PWRAGENT_SOURCE_URL);
       },
       openThreadMaintenance: () => {
         requestOpenThreadMaintenance();
@@ -1123,7 +1124,7 @@ function installApplicationMenu(): void {
         requestOpenMainView("search");
       },
       openWebsite: async () => {
-        await shell.openExternal(PWRAGENT_HOMEPAGE_URL);
+        await openExternal(PWRAGENT_HOMEPAGE_URL);
       },
       pasteWithoutFormatting: requestPasteWithoutFormatting,
       undoThreadAction: () => {
