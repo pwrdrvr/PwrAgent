@@ -335,7 +335,8 @@ function TranscriptCode(props: {
   const insideLink = useContext(MarkdownLinkContext);
   const isBlockCode = insideCodeBlock || (props.className?.includes("language-") ?? false);
   const inlineText = !isBlockCode && !insideLink ? extractTextContent(props.children) : "";
-  const threadLinkSource = useContext(MarkdownRenderContext)?.threadLinkSource;
+  const renderState = useContext(MarkdownRenderContext);
+  const threadLinkSource = renderState?.threadLinkSource;
   const candidateUrl = inlineText ? inlineCodeLinkUrl(inlineText) : undefined;
   // A thread URL opens only when it names a thread this surface can show.
   // Otherwise the span stays copyable code rather than an inert link.
@@ -343,7 +344,9 @@ function TranscriptCode(props: {
     && !(threadLinks && resolveThreadHref(candidateUrl, threadLinks, threadLinkSource))
     ? undefined
     : candidateUrl;
-  useTranscriptFileReference(inlineText, !isBlockCode && !insideLink && !props.skill && !candidateUrl);
+  const canReferenceFile = !isBlockCode && !insideLink && !props.skill && !candidateUrl;
+  const quotedLink = canReferenceFile ? quotedFileLink(inlineText) : undefined;
+  useTranscriptFileReference(quotedLink?.reference ?? inlineText, canReferenceFile);
 
   // Only inline code on a navigation-capable surface can become a chip; skip
   // the text extraction entirely on block code and on the Activity/Changelog/
@@ -369,6 +372,16 @@ function TranscriptCode(props: {
 
   if (insideLink) {
     return <code className="transcript-message__code" dir="ltr">{props.children}</code>;
+  }
+
+  if (quotedLink && renderState?.inlineFiles.has(quotedLink.reference)) {
+    // The owner found the file, so the span renders as the link the model
+    // meant to write, without the backticks.
+    return (
+      <MarkdownExternalAnchor href={quotedLink.href}>
+        {quotedLink.label}
+      </MarkdownExternalAnchor>
+    );
   }
 
   if (linkUrl) {
@@ -2250,6 +2263,12 @@ function withLeadingFileIcon(icon: ReactNode, children: ReactNode): ReactNode {
 function localFileTargetFromHref(
   href: string
 ): LocalFileTarget | undefined {
+  const localPath = localFilePathFromHref(href);
+  return localPath === undefined ? undefined : splitFileLineSuffix(localPath);
+}
+
+/** The local path a link opens, with any `#L…` or `:line` suffix kept. */
+function localFilePathFromHref(href: string): string | undefined {
   if (/^file:\/\//i.test(href)) {
     let localPath = decodeMarkdownDestination(href.replace(/^file:\/\//i, ""));
     if (/^localhost(?=[\\/])/i.test(localPath)) {
@@ -2258,14 +2277,29 @@ function localFileTargetFromHref(
     if (/^\/[a-z]:[\\/]/i.test(localPath)) {
       localPath = localPath.slice(1);
     }
-    return splitFileLineSuffix(localPath);
+    return localPath;
   }
 
-  if (href.startsWith("/")) {
-    return splitFileLineSuffix(href);
-  }
+  return href.startsWith("/") ? href : undefined;
+}
 
-  return undefined;
+/**
+ * Some models put a whole file link in a code span:
+ * `[app.rs](file:///repo/app.rs#L5)`. CommonMark keeps that literal, so the
+ * link's path goes to the owner as a file reference, just as a quoted bare
+ * path does. The destination is normalized the same way as an unquoted link's,
+ * so a confirmed file opens the same target.
+ */
+function quotedFileLink(
+  text: string,
+): { label: string; href: string; reference: string } | undefined {
+  const match = /^\[([^[\]\n]+)\]\(([^()\s]+)\)$/.exec(text);
+  if (!match?.[1]?.trim() || !match[2]) {
+    return undefined;
+  }
+  const href = normalizeMarkdownUrlValue(match[2]);
+  const reference = localFilePathFromHref(href);
+  return reference ? { label: match[1], href, reference } : undefined;
 }
 
 function windowsMarkdownDestinationFromSource(source: string | undefined): string | undefined {

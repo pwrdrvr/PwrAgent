@@ -50,6 +50,32 @@ describe("inline file links", () => {
     expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ references: ["research/pwr-video-pilot/NOTES.md", "code.ts:3:2"] }));
   });
 
+  it("renders a file link quoted in a code span as that link once the owner finds the file", async () => {
+    // Gemini-family models quote whole links, and CommonMark keeps the span literal.
+    const path = "/owner/project/src/app.rs";
+    const reference = `${path}#L5-L9`;
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references
+        .filter((candidate) => candidate === reference)
+        .map(() => ({ reference, path, line: 5, endLine: 9, previewable: true })),
+    }));
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles }} text={[
+      "In `[app.rs](file:///owner/project/src/app.rs#L5-L9)`,",
+      "`[gone.rs](file:///owner/project/src/gone.rs)`, and `[docs](https://example.com/a.md)`.",
+    ].join(" ")} />);
+    const link = await screen.findByRole("link", { name: "app.rs" });
+    expect(link).toHaveAttribute("href", "file:///owner/project/src/app.rs#L5-L9");
+    expect(link.closest("code")).toBeNull();
+    expect(link.querySelector("code")).toBeNull();
+    expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({
+      references: [reference, "/owner/project/src/gone.rs"],
+    }));
+    // A missing file and a web link stay the code the model wrote.
+    expect(screen.getByText("[gone.rs](file:///owner/project/src/gone.rs)").tagName).toBe("CODE");
+    expect(screen.getByText("[docs](https://example.com/a.md)").tagName).toBe("CODE");
+    expect(screen.queryByRole("link", { name: "gone.rs" })).toBeNull();
+  });
+
   it("hydrates the reported relative Markdown paths and opens preview and detached viewers", async () => {
     const reference = "research/pwr-video-pilot/NOTES.md";
     const path = `/owner/project/${reference}`;
