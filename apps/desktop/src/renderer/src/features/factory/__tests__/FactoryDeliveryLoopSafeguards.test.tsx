@@ -264,15 +264,22 @@ describe("FactoryDeliveryLoopSafeguards", () => {
   });
 
   it.each([
-    { dryRun: true, shown: /Dry run would disarm #428\./, hidden: /Disarmed on #428\./ },
-    { dryRun: false, shown: /Disarmed on #428\./, hidden: /Dry run would disarm/ },
-  ])("describes a planned-only disarm as executed only outside a dry run (dryRun=$dryRun)", async (example) => {
+    { dryRun: true, shown: /Dry run would disarm #428\./, hidden: /Disarmed on #428\./, head: "7c1e2b0" },
+    // A live tick keeps its planned disarm even when the disarm call failed; the PR is still armed.
+    { dryRun: false, shown: /Armed on #428\./, hidden: /Disarmed on #428\.|Dry run would disarm/, head: "0ff1ce0" },
+  ])("never claims a planned-only disarm happened (dryRun=$dryRun)", async (example) => {
     const base = buildContrivedSnapshot();
     const plannedDisarm = base.issues.find((issue) => issue.id === "iss-228")!.autoMergeDisarmed!;
     const snapshot: FactoryDeliveryLoopSnapshot = {
       ...base,
       issues: base.issues.map((issue) => (
-        issue.id === "iss-228" ? { ...issue, autoMergeDisarmed: undefined } : issue
+        issue.id === "iss-228"
+          ? {
+            ...issue,
+            autoMergeDisarmed: undefined,
+            pr: { ...issue.pr!, autoMergeArmed: true, headOid: "0ff1ce0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e" },
+          }
+          : issue
       )),
       lastTick: {
         ...base.lastTick!,
@@ -296,7 +303,16 @@ describe("FactoryDeliveryLoopSafeguards", () => {
     const autoMerge = screen.getByRole("region", { name: "Auto-merge" });
     expect(within(autoMerge).getByText(example.shown)).toBeVisible();
     expect(within(autoMerge).queryByText(example.hidden)).toBeNull();
-    expect(within(autoMerge).getByText("7c1e2b0")).toBeVisible();
+    expect(within(autoMerge).getByText(example.head)).toBeVisible();
+  });
+
+  it("keeps each meter's aria-valuenow inside its range when usage passes a lowered cap", () => {
+    render(<Harness snapshot={buildContrivedSnapshot({ ciFixCap: 2 })} />);
+
+    const meter = screen.getByRole("meter", { name: "CI fixes (failed checks, conflicts)" });
+    expect(meter).toHaveAttribute("aria-valuemax", "2");
+    expect(meter).toHaveAttribute("aria-valuenow", "2");
+    expect(meter).toHaveAttribute("aria-valuetext", "3 of 2, 2 refunded, escalates");
   });
 
   it("adds and removes trusted reviewer logins and toggles pre-flight", async () => {

@@ -151,14 +151,16 @@ export function useFactoryDeliveryLoops(options: {
     };
 
     void Promise.all(Array.from({ length: concurrency }, worker));
+    // The ref holds one Map for the hook's lifetime; the cleanup edits that same Map.
+    const fetchedSignatures = fetchedSignatureByKeyRef.current;
     return () => {
       active = false;
       for (const entry of pending) {
         if (
           !committedKeys.has(entry.projectKey)
-          && fetchedSignatureByKeyRef.current.get(entry.projectKey) === entry.signature
+          && fetchedSignatures.get(entry.projectKey) === entry.signature
         ) {
-          fetchedSignatureByKeyRef.current.delete(entry.projectKey);
+          fetchedSignatures.delete(entry.projectKey);
         }
       }
     };

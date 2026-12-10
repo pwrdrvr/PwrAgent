@@ -4,7 +4,7 @@ import {
   createEmptyDeliveryLoopAttempts,
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
-import { capMeterCells, deliveryLoopSafeguardIssues } from "../FactoryDeliveryLoopSafeguards";
+import { autoMergeCallout, capMeterCells, deliveryLoopSafeguardIssues } from "../FactoryDeliveryLoopSafeguards";
 
 const MAX_METER_CELLS = 25;
 
@@ -91,4 +91,33 @@ describe("deliveryLoopSafeguardIssues", () => {
       }),
     );
   });
+});
+
+describe("autoMergeCallout", () => {
+  const persisted = { prNumber: 428, currentHeadOid: "a".repeat(40), reason: "fix", disarmedAt: 1 };
+  const plannedDisarm = { prNumber: 428, currentHeadOid: "b".repeat(40), reason: "fix", disarmedAt: 2 };
+  const cases = [false, true].flatMap((hasPersisted) => [false, true].flatMap((hasPlanned) => (
+    [false, true].flatMap((dryRun) => [false, true].map((prArmed) => ({ hasPersisted, hasPlanned, dryRun, prArmed })))
+  )));
+
+  it.each(cases)(
+    "claims a disarm only from persisted state (persisted=$hasPersisted planned=$hasPlanned dryRun=$dryRun armed=$prArmed)",
+    ({ hasPersisted, hasPlanned, dryRun, prArmed }) => {
+      const [issue] = buildIssues([{ state: "pending_ci", disarmed: false, hasPr: true, total: 1 }]);
+      const subject: FactoryDeliveryLoopIssueInput = {
+        ...issue!,
+        autoMergeDisarmed: hasPersisted ? persisted : undefined,
+        pr: { number: 428, headOid: "c".repeat(40), autoMergeArmed: prArmed } as FactoryDeliveryLoopIssueInput["pr"],
+      };
+      const callout = autoMergeCallout(subject, hasPlanned ? { autoMergeDisarmed: plannedDisarm } : undefined, dryRun);
+
+      // Done is claimed exactly when the runtime persisted the disarm, and it names that disarm.
+      expect(callout.kind === "disarmed").toBe(hasPersisted);
+      if (callout.kind === "disarmed") expect(callout.disarm).toBe(persisted);
+      // A planned disarm is only ever described as what a dry run would do.
+      expect(callout.kind === "dry_run_disarm").toBe(!hasPersisted && hasPlanned && dryRun);
+      // The PR's real armed state shows whenever no disarm statement replaces it.
+      expect(callout.kind === "armed").toBe(prArmed && !hasPersisted && !(hasPlanned && dryRun));
+    },
+  );
 });

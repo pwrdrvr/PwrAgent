@@ -1,9 +1,11 @@
 import { useId, useMemo, useState, type FormEvent } from "react";
 import type {
   FactoryDeliveryLoopAttemptCategory,
+  FactoryDeliveryLoopAutoMergeDisarm,
   FactoryDeliveryLoopCaps,
   FactoryDeliveryLoopCommand,
   FactoryDeliveryLoopIssueInput,
+  FactoryDeliveryLoopPlannedAction,
   FactoryDeliveryLoopQuotedComment,
   FactoryDeliveryLoopSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
@@ -130,6 +132,29 @@ export function capMeterCells(used: number, cap: number, refunded: number): {
   return { cellCount, filled, refunded: refundedCells };
 }
 
+export type AutoMergeCallout =
+  | { kind: "disarmed"; disarm: FactoryDeliveryLoopAutoMergeDisarm }
+  | { kind: "dry_run_disarm"; disarm: FactoryDeliveryLoopAutoMergeDisarm }
+  | { kind: "armed"; prNumber: number; headOid: string }
+  | { kind: "none" };
+
+/**
+ * What the Auto-merge section may claim. Only the issue's persisted disarm
+ * proves auto-merge was disarmed: the runtime persists it after the disarm
+ * succeeds, while the last tick keeps the planned disarm even when the call
+ * failed. A planned disarm is shown only as what a dry run would have done.
+ */
+export function autoMergeCallout(
+  issue: FactoryDeliveryLoopIssueInput | undefined,
+  planned: Pick<FactoryDeliveryLoopPlannedAction, "autoMergeDisarmed"> | undefined,
+  dryRun: boolean,
+): AutoMergeCallout {
+  if (issue?.autoMergeDisarmed) return { kind: "disarmed", disarm: issue.autoMergeDisarmed };
+  if (dryRun && planned?.autoMergeDisarmed) return { kind: "dry_run_disarm", disarm: planned.autoMergeDisarmed };
+  if (issue?.pr?.autoMergeArmed) return { kind: "armed", prNumber: issue.pr.number, headOid: issue.pr.headOid };
+  return { kind: "none" };
+}
+
 function CapMeterRow(props: {
   label: string;
   used: number;
@@ -180,7 +205,7 @@ function CapMeterRow(props: {
         aria-label={props.label}
         aria-valuemin={0}
         aria-valuemax={props.cap}
-        aria-valuenow={props.used}
+        aria-valuenow={Math.min(Math.max(props.used, 0), props.cap)}
         aria-valuetext={valueText}
       >
         {cells.map((index) => (
@@ -258,10 +283,7 @@ export function FactoryDeliveryLoopSafeguards(props: {
     ? lastTick?.actions.find((action) => action.issueId === selectedIssue.id)
     : undefined;
   const attempts = selectedIssue?.attempts;
-  const disarmedInfo = selectedIssue?.autoMergeDisarmed ?? selectedPlanned?.autoMergeDisarmed;
-  // The planner records a planned disarm in every mode; a dry run executes nothing, so only a
-  // persisted disarm may be described as done.
-  const disarmIsDryRun = !selectedIssue?.autoMergeDisarmed && lastTick?.dryRun === true;
+  const callout = autoMergeCallout(selectedIssue, selectedPlanned, lastTick?.dryRun === true);
   const latestUntrustedComment: FactoryDeliveryLoopQuotedComment | undefined = (
     selectedPlanned?.quotedUntrustedComments[0]
     ?? selectedIssue?.untrustedComments?.[0]
@@ -502,30 +524,30 @@ export function FactoryDeliveryLoopSafeguards(props: {
                 <div className="factory-dl-sect__h">
                   <h4>Auto-merge</h4>
                 </div>
-                {disarmedInfo && disarmIsDryRun ? (
+                {callout.kind === "dry_run_disarm" ? (
                   <div className="factory-dl-callout" data-tone="info">
                     <ShieldIcon size={14} />
                     <span>
-                      <strong>Dry run would disarm #{disarmedInfo.prNumber}.</strong>{" "}
+                      <strong>Dry run would disarm #{callout.disarm.prNumber}.</strong>{" "}
                       In live mode, Factory disarms auto-merge on head{" "}
-                      <code>{disarmedInfo.currentHeadOid.slice(0, 7)}</code> before dispatching the fix. Nothing was changed.
+                      <code>{callout.disarm.currentHeadOid.slice(0, 7)}</code> before dispatching the fix. Nothing was changed.
                     </span>
                   </div>
-                ) : disarmedInfo ? (
+                ) : callout.kind === "disarmed" ? (
                   <div className="factory-dl-callout" data-tone="warning">
                     <ShieldIcon size={14} />
                     <span>
-                      <strong>Disarmed on #{disarmedInfo.prNumber}.</strong>{" "}
+                      <strong>Disarmed on #{callout.disarm.prNumber}.</strong>{" "}
                       Factory disarmed auto-merge before dispatching the fix. New head{" "}
-                      <code>{disarmedInfo.currentHeadOid.slice(0, 7)}</code> must pass required CI and an independent agent review before it is re-armed.
+                      <code>{callout.disarm.currentHeadOid.slice(0, 7)}</code> must pass required CI and an independent agent review before it is re-armed.
                     </span>
                   </div>
-                ) : selectedIssue?.pr?.autoMergeArmed ? (
+                ) : callout.kind === "armed" ? (
                   <div className="factory-dl-callout" data-tone="info">
                     <ShieldIcon size={14} />
                     <span>
-                      <strong>Armed on #{selectedIssue.pr.number}.</strong>{" "}
-                      Bound to exact head <code>{selectedIssue.pr.headOid.slice(0, 7)}</code>; disarmed automatically before any fix push.
+                      <strong>Armed on #{callout.prNumber}.</strong>{" "}
+                      Bound to exact head <code>{callout.headOid.slice(0, 7)}</code>; disarmed automatically before any fix push.
                     </span>
                   </div>
                 ) : (
