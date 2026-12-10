@@ -175,6 +175,7 @@ export class OutpostModelProxyManager {
       return this.snapshot();
     }
 
+    const hadState = this.orderedIds.length > 0 || this.listeners.size > 0;
     const configs = this.deps.readConfigs();
     const validIds = new Set(configs.map((config) => config.id));
     for (const id of [...this.metricsByProxyId.keys()]) {
@@ -246,7 +247,9 @@ export class OutpostModelProxyManager {
       this.orderedIds = nextOrderedIds;
       this.statusByProxyId = nextStatus;
       const snapshot = this.snapshot();
-      this.deps.onStatusChanged?.(snapshot);
+      if (hadState || nextOrderedIds.length > 0) {
+        this.deps.onStatusChanged?.(snapshot);
+      }
       return snapshot;
     }
 
@@ -476,7 +479,9 @@ export class OutpostModelProxyManager {
     this.orderedIds = nextOrderedIds;
     this.statusByProxyId = nextStatus;
     const snapshot = this.snapshot();
-    this.deps.onStatusChanged?.(snapshot);
+    if (hadState || nextOrderedIds.length > 0) {
+      this.deps.onStatusChanged?.(snapshot);
+    }
     return snapshot;
   }
 }

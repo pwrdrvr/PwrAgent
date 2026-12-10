@@ -214,10 +214,6 @@ export function getDesktopSettingsService(): DesktopSettingsService {
   return desktopSettingsService;
 }
 
-export function isDesktopSettingsServiceInitialized(): boolean {
-  return Boolean(desktopSettingsService);
-}
-
 export function resetDesktopSettingsServiceForTests(): void {
   disposeDesktopSettingsService();
 }

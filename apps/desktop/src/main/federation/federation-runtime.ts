@@ -541,10 +541,7 @@ import {
   openDesktopApplication,
 } from "../settings/application-discovery";
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
-import {
-  getDesktopSettingsService,
-  isDesktopSettingsServiceInitialized,
-} from "../settings/desktop-settings-singleton";
+import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { isAppStateInitialized } from "../storage/desktop-runtime-storage";
 import { desktopFederationState, createFederationStorage, createDurableTurnRequestStorage, type FederationStorage } from "../storage/desktop-federation-storage";
 import { DurableTurnRequestService, DurableTurnRequestError } from "@pwragent/owner-core/durable-turn-request-service";
@@ -1997,10 +1994,7 @@ export class DesktopFederationRuntime {
   private services?: FederationServices;
   private readonly serviceForwarder = new FederationServiceForwarder();
   private readonly outpostModelProxyManager = new OutpostModelProxyManager({
-    readConfigs: () =>
-      isDesktopSettingsServiceInitialized()
-        ? getDesktopSettingsService().resolveOutpostModelProxies()
-        : [],
+    readConfigs: () => this.readConfiguredOutpostModelProxies(),
     readPlaceholder: (proxyId) =>
       getDesktopSettingsService().readOutpostModelProxyPlaceholder(proxyId),
     resolveApiKey: (proxy) =>
@@ -3024,11 +3018,19 @@ export class DesktopFederationRuntime {
     return { authorized: false, code: "peer_not_enrolled" };
   }
 
+  private readConfiguredOutpostModelProxies() {
+    try {
+      const settings = getDesktopSettingsService();
+      return typeof settings.resolveOutpostModelProxies === "function"
+        ? settings.resolveOutpostModelProxies()
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
   private scheduleOutpostModelProxyReconcileIfConfigured(): void {
-    if (
-      !isDesktopSettingsServiceInitialized()
-      || getDesktopSettingsService().resolveOutpostModelProxies().length === 0
-    ) {
+    if (this.readConfiguredOutpostModelProxies().length === 0) {
       return;
     }
     void this.reconcileOutpostModelProxies().catch((error) => {

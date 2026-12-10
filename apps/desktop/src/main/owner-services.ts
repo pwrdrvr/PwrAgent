@@ -2084,15 +2084,17 @@ wireOwnerRendererEvents();
       });
     },
   ));
-  ownerSubscriptions.add(settings.onOutpostModelProxySecretsChanged(() => {
-    void getExistingDesktopFederationRuntime()
-      ?.reconcileOutpostModelProxies()
-      .catch((error) => {
-        mainLog.error("outpost model proxy refresh failed", {
-          error: error instanceof Error ? error.message : String(error),
+  if (typeof settings.onOutpostModelProxySecretsChanged === "function") {
+    ownerSubscriptions.add(settings.onOutpostModelProxySecretsChanged(() => {
+      void getExistingDesktopFederationRuntime()
+        ?.reconcileOutpostModelProxies()
+        .catch((error) => {
+          mainLog.error("outpost model proxy refresh failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
-  }));
+    }));
+  }
 
   const federationStarted = getDesktopFederationRuntime().restart().catch((error) => {
     mainLog.error("federation runtime failed during startup", {
