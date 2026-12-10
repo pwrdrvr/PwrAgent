@@ -65,6 +65,8 @@ export const MAX_JIRA_LINKS_PER_ISSUE = 50;
 export const MAX_JIRA_LINK_ENTRIES_SCANNED = 500;
 const MAX_JIRA_LABELS = 50;
 const SCOPE_OPTIONS_TTL_MS = 5 * 60_000;
+/** Bounds a shared scope-options load, which no single caller's signal can cancel. */
+const SCOPE_OPTIONS_LOAD_TIMEOUT_MS = 60_000;
 const MAX_SCOPE_OPTION_CACHE_ENTRIES = 32;
 const MAX_SCOPE_OPTION_PAGES = 4;
 const SCOPE_OPTIONS_PAGE_SIZE = 50;
@@ -181,6 +183,25 @@ function abortError(): Error {
 
 function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw abortError();
+}
+
+/** Waits for a shared promise, settling with `fallback` as soon as this caller's signal aborts. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal, fallback: T): Promise<T> {
+  if (signal.aborted) return Promise.resolve(fallback);
+  return new Promise<T>((resolve) => {
+    const onAbort = () => resolve(fallback);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(fallback);
+      },
+    );
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +763,18 @@ function requireTool(available: readonly string[], name: string): string {
   return tool;
 }
 
+const WRITE_TOOLS = [TOOLS.transition, TOOLS.comment, TOOLS.edit, TOOLS.link] as const;
+
+/**
+ * Sessions that sent a Jira write. A write may have landed even when its call
+ * failed, so a failure after one is never retried on another connection.
+ */
+const sessionsWithWrites = new WeakSet<SandboxerCleanupTransport>();
+
+function isWriteTool(tool: string): boolean {
+  return WRITE_TOOLS.some((name) => findTool([tool], name) !== undefined);
+}
+
 async function callJson(
   session: SandboxerCleanupTransport,
   tool: string,
@@ -749,6 +782,7 @@ async function callJson(
   signal: AbortSignal,
 ): Promise<unknown> {
   throwIfAborted(signal);
+  if (isWriteTool(tool)) sessionsWithWrites.add(session);
   let result: Awaited<ReturnType<SandboxerCleanupTransport["callTool"]>>;
   try {
     result = await session.callTool(tool, args);
@@ -838,6 +872,7 @@ export function createFactoryAtlassianClient(
         return await fn(session, toolNames);
       } catch (error) {
         if (signal.aborted) throw abortError();
+        if (session && sessionsWithWrites.has(session)) throw error;
         lastError = error;
       } finally {
         session?.close();
@@ -1132,7 +1167,11 @@ export function createFactoryAtlassianClient(
           const editTool = requireTool(toolNames, TOOLS.edit);
           const issue = await getIssue(session, toolNames, site, issueIdOrKey, ["labels"], signal);
           const existing = asRecord(issue?.fields)?.labels;
-          const labels = Array.isArray(existing) ? existing.filter((entry): entry is string => typeof entry === "string") : [];
+          // The edit replaces the whole label list, so unread labels would be erased.
+          if (!Array.isArray(existing)) {
+            throw new Error(`Jira did not return the labels of ${issueIdOrKey}, so Factory left them unchanged.`);
+          }
+          const labels = existing.filter((entry): entry is string => typeof entry === "string");
           if (!labels.includes(jiraLabel)) {
             await callJson(session, editTool, {
               cloudId: site,
@@ -1160,7 +1199,7 @@ export function createFactoryAtlassianClient(
       const normalizedSite = site ? normalizeAtlassianSite(site) : undefined;
       const key = JSON.stringify([connectionIds, normalizedSite ?? null]);
       const cached = scopeOptionsCache.get(key);
-      if (cached && cached.expiresAt > now()) return await cached.result;
+      if (cached && cached.expiresAt > now()) return await untilAborted(cached.result, signal, {});
       scopeOptionsCache.delete(key);
       if (scopeOptionsCache.size >= MAX_SCOPE_OPTION_CACHE_ENTRIES) {
         const oldest = scopeOptionsCache.keys().next().value;
@@ -1168,7 +1207,9 @@ export function createFactoryAtlassianClient(
       }
       const entry = {
         expiresAt: Infinity,
-        result: loadScopeOptions(normalizedSite, signal, connectionIds).then(
+        // Every concurrent caller shares this load, so no one caller's abort
+        // may cancel it; each caller stops waiting on its own signal instead.
+        result: loadScopeOptions(normalizedSite, AbortSignal.timeout(SCOPE_OPTIONS_LOAD_TIMEOUT_MS), connectionIds).then(
           (result) => {
             entry.expiresAt = now() + SCOPE_OPTIONS_TTL_MS;
             return result;
@@ -1180,7 +1221,7 @@ export function createFactoryAtlassianClient(
         ),
       };
       scopeOptionsCache.set(key, entry);
-      return await entry.result;
+      return await untilAborted(entry.result, signal, {});
     },
 
     async readPrdContext({ site, policyPages, issue, signal }) {
@@ -1217,6 +1258,8 @@ export function createFactoryAtlassianClient(
           return { excerpts: [], warnings: [...warnings, `The Atlassian MCP connection does not offer ${TOOLS.page}.`] };
         }
         const excerpts: ConfluencePrdExcerpt[] = [];
+        // A bare page ID and a URL can name the same page once the site is known.
+        const readPages = new Set<string>();
         let budget = MAX_PRD_TOTAL_CHARS;
         for (const ref of refs) {
           if (budget <= 0) break;
@@ -1225,6 +1268,9 @@ export function createFactoryAtlassianClient(
             warnings.push(`Confluence page ${ref.pageId} needs an Atlassian site.`);
             continue;
           }
+          const pageKey = confluencePageRefKey({ site: pageSite, pageId: ref.pageId });
+          if (readPages.has(pageKey)) continue;
+          readPages.add(pageKey);
           try {
             const excerpt = await readPrdPage(session, pageTool, pageSite, ref, signal);
             if (!excerpt.excerpt) continue;

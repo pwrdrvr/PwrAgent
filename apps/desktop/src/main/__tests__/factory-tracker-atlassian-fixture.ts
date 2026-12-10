@@ -50,6 +50,8 @@ export interface FakeRovoOptions {
   failures?: Record<string, string>;
   /** Called before each tool call returns; may await to interleave. */
   beforeCall?: (name: string, args: Record<string, unknown>) => Promise<void> | void;
+  /** Replace a tool's JSON response; return undefined to keep the fake's own. */
+  respond?: (name: string, args: Record<string, unknown>) => unknown;
 }
 
 export const ROVO_TOOLS = [
@@ -140,6 +142,8 @@ export function createFakeRovo(options: FakeRovoOptions = {}): FakeRovo {
     await options.beforeCall?.(name, args);
     const failure = options.failures?.[name];
     if (failure) return { isError: true, content: [{ type: "text", text: failure }] };
+    const override = options.respond?.(name, args);
+    if (override !== undefined) return json(override);
     switch (name) {
       case "getAccessibleAtlassianResources":
         return json(options.sites ?? [

@@ -52,6 +52,7 @@ import {
 import { hydratedGithubIssueToTrackerWorkItem } from "./factory-tracker-github";
 import {
   createAtlassianFactoryTracker,
+  parseAtlassianIssueId,
   readPrdPromptContext,
   resolveAtlassianScope,
   type FactoryAtlassianClient,
@@ -973,12 +974,23 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const atlassianIssues = atlassianTrackerItems.map(trackerItemToHydratedLinearIssue);
     const atlassianIssueCounts = fetched.atlassianIssueCounts;
     const jiraPrefix = atlassianScope.projectKey ? `${atlassianScope.projectKey}-` : undefined;
+    // Project keys repeat across sites, so a row is only covered by this read
+    // when it is on the site that was read: the configured one, or the one the
+    // fetched issues name. With neither, no persisted row is provably covered.
+    const atlassianReadSite = atlassianScope.site
+      ?? (atlassianTrackerItems[0] ? parseAtlassianIssueId(atlassianTrackerItems[0].id)?.site : undefined);
+    const atlassianSitePrefix = atlassianReadSite ? `atlassian:${atlassianReadSite}:` : undefined;
     // Like Linear: only a complete, unfiltered read of the configured project
-    // may retire persisted Jira rows, and never rows from another project.
+    // may retire persisted Jira rows, and never rows from another project or site.
     const atlassianFullSync = atlassianSucceeded && fetched.completeByKind.atlassian && !atlassianScope.jql
       && input.persistedIssues.every((issue) => (
         issue.source !== "atlassian"
-        || (jiraPrefix !== undefined && issue.key.toUpperCase().startsWith(jiraPrefix))
+        || (
+          jiraPrefix !== undefined
+          && issue.key.toUpperCase().startsWith(jiraPrefix)
+          && atlassianSitePrefix !== undefined
+          && issue.id.startsWith(atlassianSitePrefix)
+        )
       ));
 
     const linearIssues = linearTrackerItems.map(trackerItemToHydratedLinearIssue);

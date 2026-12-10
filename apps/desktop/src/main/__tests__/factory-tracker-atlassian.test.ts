@@ -343,6 +343,45 @@ describe("Jira writes", () => {
     });
   });
 
+  it("refuses to label an issue whose labels Jira did not return, rather than erasing them", async () => {
+    const rovo = createFakeRovo({
+      issues: [jiraIssue({ key: "ACME-1", labels: ["triage"] })],
+      respond: (name) => (name === "getJiraIssue" ? { id: "10001", key: "ACME-1", fields: { summary: "x" } } : undefined),
+    });
+    await expect(trackerFor(rovo).applyLabel({ ...write, label: "agent-ready" })).rejects.toThrow(/labels/);
+    expect(rovo.calls.filter((call) => call.name === "editJiraIssue")).toEqual([]);
+    expect(rovo.issues.get("ACME-1")?.labels).toEqual(["triage"]);
+  });
+
+  // A write that fails may still have landed, so it is never replayed on
+  // another connection: each write tool runs at most once per operation.
+  it("never repeats a failed write on another connection", async () => {
+    type WriteCase = { tool: string; run: (tracker: ReturnType<typeof trackerFor>) => Promise<void> };
+    const cases: WriteCase[] = [
+      { tool: "transitionJiraIssue", run: (tracker) => tracker.transitionState({ ...write, nextState: "in_progress", reason: "x" }) },
+      { tool: "addCommentToJiraIssue", run: (tracker) => tracker.postComment({ ...write, body: "hello" }) },
+      { tool: "editJiraIssue", run: (tracker) => tracker.applyLabel({ ...write, label: "agent-ready" }) },
+      { tool: "createIssueLink", run: (tracker) => tracker.applyLabel({ ...write, duplicateOf: atlassianIssueId(ACME_SITE, "10002") }) },
+    ];
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom(...cases),
+      fc.integer({ min: 2, max: 3 }),
+      async (writeCase, connectionCount) => {
+        const rovo = createFakeRovo({
+          connections: Array.from({ length: connectionCount }, (_, i) => atlassianConnection({ id: `atlassian-${i}` })),
+          issues: [jiraIssue({ key: "ACME-1" }), jiraIssue({ key: "ACME-2" })],
+          beforeCall: (name) => {
+            if (name !== writeCase.tool) return;
+            throw new Error("connection reset");
+          },
+        });
+        await expect(writeCase.run(trackerFor(rovo))).rejects.toThrow();
+        expect(rovo.calls.filter((call) => call.name === writeCase.tool)).toHaveLength(1);
+        expect(rovo.closed).toBe(rovo.opened);
+      },
+    ), { numRuns: 12 });
+  });
+
   it("posts markdown comments and refuses ids it did not issue", async () => {
     const rovo = createFakeRovo({ issues: [jiraIssue({ key: "ACME-1" })] });
     const tracker = trackerFor(rovo);
@@ -385,6 +424,23 @@ describe("Atlassian scope options", () => {
     await client.readScopeOptions({ signal: signal() });
     expect(failing.opened).toBe(2);
   });
+
+  it("finishes a shared load for every other caller when the first caller aborts", async () => {
+    const first = new AbortController();
+    const rovo = createFakeRovo({
+      beforeCall: (name) => {
+        if (name === "getAccessibleAtlassianResources") first.abort();
+      },
+    });
+    const client = createFactoryAtlassianClient(rovo.provider);
+    const [abandoned, waiting] = await Promise.all([
+      client.readScopeOptions({ signal: first.signal }),
+      client.readScopeOptions({ signal: signal() }),
+    ]);
+    expect(abandoned).toEqual({});
+    expect(waiting).toEqual({ sites: [{ id: ACME_CLOUD_ID, site: ACME_SITE, name: "acme" }] });
+    expect(rovo.opened).toBe(1);
+  });
 });
 
 describe("Confluence PRD context", () => {
@@ -418,6 +474,32 @@ describe("Confluence PRD context", () => {
     // The cache serves the same pages again without asking Confluence.
     await client.readPrdContext({ site: ACME_SITE, policyPages: ["111"], signal: signal() });
     expect(rovo.calls.filter((call) => call.name === "getConfluencePage")).toHaveLength(3);
+  });
+
+  // Each page appears once, however many ways it is named: a bare ID resolves
+  // to the issue's site, so it can equal a URL of the same page.
+  it("reads a page once when a bare ID and a URL name it", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.uniqueArray(fc.constantFrom("111", "222", "333"), { minLength: 1, maxLength: 3 }),
+      fc.subarray(["111", "222", "333"], { minLength: 1 }),
+      async (policyPages, linked) => {
+        const rovo = createFakeRovo({
+          pages: { 111: { title: "A", body: "a" }, 222: { title: "B", body: "b" }, 333: { title: "C", body: "c" } },
+        });
+        const result = await createFactoryAtlassianClient(rovo.provider).readPrdContext({
+          site: ACME_SITE,
+          policyPages,
+          issue: {
+            id: atlassianIssueId(ACME_SITE, "10001"),
+            description: linked.map((id) => `https://${ACME_SITE}/wiki/spaces/PRD/pages/${id}/Page`).join(" "),
+          },
+          signal: signal(),
+        });
+        const pageIds = result.excerpts.map((excerpt) => excerpt.pageId);
+        expect(pageIds).toEqual([...new Set(pageIds)]);
+        expect(new Set(pageIds)).toEqual(new Set([...policyPages, ...linked]));
+      },
+    ), { numRuns: 20 });
   });
 
   it("opens no session when there is nothing to read", async () => {

@@ -31,7 +31,7 @@ import {
  * - a sync shows exactly the in-scope Jira issues, with mapped states;
  * - a failed Jira read never retires a persisted Jira row (fail closed);
  * - only a complete, unfiltered read of the configured project retires rows,
- *   and never rows that belong to a different Jira project;
+ *   and never rows that belong to a different Jira project or site;
  * - a coarse Jira status never regresses a more specific local state;
  * - a machine without Atlassian opens no session and reports no Jira data.
  */
@@ -150,35 +150,59 @@ describe("Factory delivery loop over Jira (Atlassian Rovo MCP)", () => {
     );
   });
 
-  it("retires persisted rows only after a complete unfiltered read of the same project", async () => {
+  it("retires persisted rows only after a complete unfiltered read of the same project and site", async () => {
     await fc.assert(
       fc.asyncProperty(
         issueSetArb,
         fc.uniqueArray(fc.integer({ min: 61, max: 90 }), { minLength: 1, maxLength: 4 }),
         fc.boolean(),
         fc.boolean(),
-        async (entries, staleNumbers, withJql, withForeignRow) => {
+        fc.boolean(),
+        fc.boolean(),
+        async (entries, staleNumbers, withJql, withForeignRow, withOtherSiteRow, siteConfigured) => {
           const fake = toFakeIssues(entries);
           const stale = staleNumbers.map((number) => persistedJira(`ACME-${number}`, "todo"));
           const foreign = withForeignRow ? [persistedJira("OPS-7", "todo")] : [];
+          // Project keys repeat across sites: ACME-95 on another site is not this project.
+          const otherSite = withOtherSiteRow
+            ? [persistedJira("ACME-95", "todo", { id: atlassianIssueId("other.atlassian.net", "10095") })]
+            : [];
           const { wiring } = wiringFor({ issues: fake });
           const synced = await sync(
             wiring,
-            [...stale, ...foreign],
-            scopedConfig(withJql ? { atlassianJql: "labels = factory" } : {}),
+            [...stale, ...foreign, ...otherSite],
+            scopedConfig({
+              ...(withJql ? { atlassianJql: "labels = factory" } : {}),
+              ...(siteConfigured ? {} : { atlassianSite: undefined }),
+            }),
           );
           const ids = new Set(synced.issues.map((issue) => issue.id));
-          const mayRetire = !withJql && !withForeignRow;
+          // Without a configured site, only the fetched issues say which site was read.
+          const readSiteKnown = siteConfigured || fake.length > 0;
+          const mayRetire = !withJql && !withForeignRow && !withOtherSiteRow && readSiteKnown;
           for (const row of stale) {
             expect(ids.has(row.id)).toBe(!mayRetire);
           }
-          for (const row of foreign) {
+          for (const row of [...foreign, ...otherSite]) {
             expect(ids.has(row.id)).toBe(true);
           }
         },
       ),
-      { numRuns: 40 },
+      { numRuns: 60 },
     );
+  });
+
+  it("keeps a same-key row from another site, and every row when the read site is unknown", async () => {
+    const otherSite = persistedJira("ACME-95", "todo", { id: atlassianIssueId("other.atlassian.net", "10095") });
+    const { wiring } = wiringFor({ issues: [jiraIssue({ key: "ACME-1" })] });
+    const synced = await sync(wiring, [otherSite]);
+    expect(synced.issues.map((issue) => issue.id)).toContain(otherSite.id);
+
+    // No configured site and no fetched issue: nothing says which site was read.
+    const stale = persistedJira("ACME-61", "todo");
+    const empty = wiringFor({ issues: [] });
+    const unknown = await sync(empty.wiring, [stale], scopedConfig({ atlassianSite: undefined }));
+    expect(unknown.issues.map((issue) => issue.id)).toContain(stale.id);
   });
 
   it("never regresses a specific local state to a coarse Jira status it stands in for", async () => {
