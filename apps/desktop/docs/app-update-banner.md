@@ -142,6 +142,34 @@ follows the status:
 A held switch back (`direction: "downgrade"`) is never replaced this way, and
 neither is a held version that does not parse as semver.
 
+## A Linux install waits for the package manager, never on the main process
+
+Native Linux packages install through the system package manager under a
+privilege prompt. electron-updater does this with `spawnSync` from a
+synchronous `install()`, which froze PwrAgent for the whole password prompt
+and install. Its Debian path also ran `dpkg -i`, which fails at once while
+Ubuntu's unattended-upgrades holds the dpkg lock (usually just after boot or
+resume, when an update has just downloaded). It then ran a second elevated
+`apt-get install -f`, which prompted again and did not wait either. The
+operator saw "pkexec exited with code 127" and no reason.
+
+[linux-package-updater.ts](../src/main/shell/linux-package-updater.ts) runs
+one elevated command asynchronously instead: for a `.deb`, one `apt-get
+install` that resolves dependencies and waits on the lock
+(`DPkg::Lock::Timeout`). Before asking for a password, `auto-updater.ts`
+waits, cancelably, until
+[linux-package-locks.ts](../src/main/shell/linux-package-locks.ts) finds no
+holder of the dpkg locks in `/proc/locks`, which needs no privileges. The
+quit manager accepts a `beforeQuit` that returns a promise and keeps the quit
+decision open until the install settles.
+
+Progress goes out on `app:update-install-progress-event`, not on the status
+channel. The offer card shows it whichever surface started the install, and
+names the lock holder. While the install waits before the password prompt,
+the card's last slot is Cancel, and canceling is not an error. Once
+authorization is requested, the root package manager owns the install and
+Dismiss returns to that slot, disabled.
+
 ## The dev fake is the only way to see any of this
 
 Real auto-update runs in packaged production builds only, so

@@ -1,6 +1,5 @@
-import childProcess from "node:child_process";
 import { createQuitManager, type QuitManagerDependencies } from "../shell/quit-manager";
-import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const backendRegistryMock = vi.hoisted(() => ({
   getArchiveCleanupCountForQuit: vi.fn(() => 0),
@@ -166,7 +165,8 @@ describe("createQuitManager", () => {
   });
 
   it("keeps production quit state usable when the native DEB updater denies authorization", async () => {
-    const { ManagedDebUpdater } = await import("../shell/linux-package-updater");
+    const { EventEmitter } = await import("node:events");
+    const { ManagedDebUpdater, setLinuxPackageSpawnForTests } = await import("../shell/linux-package-updater");
     const relaunch = vi.fn();
     const nativeQuit = vi.fn();
     const updater = new ManagedDebUpdater(null, {
@@ -179,14 +179,19 @@ describe("createQuitManager", () => {
     const errors: string[] = [];
     updater.on("error", (error: Error) => errors.push(error.message));
     let authorized = false;
-    const install = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => ({
-      status: authorized ? 0 : 127,
-      stderr: authorized ? "" : "Not authorized",
-      pid: 1001, output: [], stdout: "", signal: null,
-    }));
-    onTestFinished(() => { install.mockRestore(); });
     Object.assign(updater, {
       downloadedUpdateHelper: { file: "/fixture/PwrAgent.deb", downloadedFileInfo: {} },
+      hasCommand: () => true,
+      isRunningAsRoot: () => false,
+      determineSudoCommand: () => "pkexec",
+    });
+    const spawned: string[][] = [];
+    setLinuxPackageSpawnForTests((file, args) => {
+      spawned.push([file, ...args]);
+      const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+      // pkexec exits 126 when the password dialog is dismissed.
+      setImmediate(() => child.emit("close", authorized ? 0 : 126, null));
+      return child as never;
     });
     const resumeDispatch = vi.fn();
     const cancelShutdown = vi.fn();
@@ -200,7 +205,10 @@ describe("createQuitManager", () => {
       quiesceAutomationDispatch: () => resumeDispatch,
       confirm, cancelShutdown, commitShutdown, performQuit, log: {},
     });
-    const request = { source: "update-install" as const, beforeQuit: () => updater.authorizeInstall() };
+    const request = {
+      source: "update-install" as const,
+      beforeQuit: async () => (await updater.installPackage({ downgrade: false, onPhase: () => undefined })).ok,
+    };
     expect(await manager.requestQuit(request)).toBe(false);
     expect(manager.isQuitAllowed()).toBe(false);
     expect(resumeDispatch).toHaveBeenCalledOnce();
@@ -215,6 +223,72 @@ describe("createQuitManager", () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(relaunch).not.toHaveBeenCalled();
     expect(nativeQuit).not.toHaveBeenCalled();
+    setLinuxPackageSpawnForTests(undefined);
+    // One elevated command per attempt: no second prompt for a fallback.
+    expect(spawned).toHaveLength(2);
+    expect(spawned[0]).toEqual(["pkexec", "--disable-internal-agent", "apt-get", "install", "-y", "--allow-downgrades",
+      "-o", "DPkg::Lock::Timeout=300", "/fixture/PwrAgent.deb"]);
+  });
+
+  it("holds an idle quit open while an async update install runs, then commits once", async () => {
+    const performQuit = vi.fn();
+    const manager = createQuitManager({
+      getConfirmationEnabled: () => true,
+      getQuitBlockers: () => ({ count: 0, terminalSessionCount: 0, terminalThreadKeys: [], threadIds: [], actionRunCount: 0, items: [] }),
+      performQuit,
+      log: {},
+    });
+    let finishInstall!: (ok: boolean) => void;
+    const beforeQuit = vi.fn(() => new Promise<boolean>((resolve) => { finishInstall = resolve; }));
+    const updateQuit = manager.requestQuit({ source: "update-install", beforeQuit });
+    // The main process is free while the install runs; a second quit is
+    // refused rather than slipping past the pending decision.
+    await expect(manager.requestQuit({ source: "menu" })).resolves.toBe(false);
+    expect(manager.isQuitAllowed()).toBe(false);
+    expect(performQuit).not.toHaveBeenCalled();
+    finishInstall(true);
+    await expect(updateQuit).resolves.toBe(true);
+    expect(beforeQuit).toHaveBeenCalledOnce();
+    expect(performQuit).toHaveBeenCalledOnce();
+    expect(manager.isQuitAllowed()).toBe(true);
+  });
+
+  it("releases an idle quit when an async update install fails", async () => {
+    const performQuit = vi.fn();
+    const manager = createQuitManager({
+      getConfirmationEnabled: () => true,
+      getQuitBlockers: () => ({ count: 0, terminalSessionCount: 0, terminalThreadKeys: [], threadIds: [], actionRunCount: 0, items: [] }),
+      performQuit,
+      log: {},
+    });
+    await expect(manager.requestQuit({ source: "update-install", beforeQuit: async () => false })).resolves.toBe(false);
+    expect(performQuit).not.toHaveBeenCalled();
+    await expect(manager.requestQuit({ source: "menu" })).resolves.toBe(true);
+    expect(performQuit).toHaveBeenCalledOnce();
+  });
+
+  it("commits a confirmed quit only after an async update install succeeds", async () => {
+    const commitShutdown = vi.fn();
+    const cancelShutdown = vi.fn();
+    const performQuit = vi.fn();
+    const manager = createQuitManager({
+      getConfirmationEnabled: () => true,
+      getQuitBlockers: () => ({ count: 1, terminalSessionCount: 0, terminalThreadKeys: [], threadIds: ["active"], actionRunCount: 0, items: [] }),
+      confirm: async () => "manual-confirm",
+      commitShutdown, cancelShutdown, performQuit, log: {},
+    });
+    let finishInstall!: (ok: boolean) => void;
+    const updateQuit = manager.requestQuit({
+      source: "update-install",
+      beforeQuit: () => new Promise<boolean>((resolve) => { finishInstall = resolve; }),
+    });
+    await vi.waitFor(() => expect(finishInstall).toBeDefined());
+    expect(commitShutdown).not.toHaveBeenCalled();
+    finishInstall(false);
+    await expect(updateQuit).resolves.toBe(false);
+    expect(commitShutdown).not.toHaveBeenCalled();
+    expect(cancelShutdown).toHaveBeenCalledOnce();
+    expect(performQuit).not.toHaveBeenCalled();
   });
 
   it("resumes dispatch and cancels federation shutdown when authorization throws", async () => {

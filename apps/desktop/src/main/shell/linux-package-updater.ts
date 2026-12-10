@@ -1,96 +1,292 @@
-import childProcess from "node:child_process";
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import electronUpdater, { type AppUpdater } from "electron-updater";
+import {
+  describeLinuxPackageInstallFailure,
+  parseAptLockWait,
+  type PackageLockHolder,
+} from "./linux-package-locks";
 
-const APT_GET = "/usr/bin/apt-get";
-const PKEXEC = "/usr/bin/pkexec";
+// electron-updater installs Linux packages with spawnSync from a synchronous
+// `install()`, which freezes the main process for the password prompt and
+// the install. Its Debian path also runs `dpkg -i`, which never waits for the
+// dpkg lock, then retries as a second elevated `apt-get install -f` that
+// prompts again and does not wait either. These subclasses run one elevated
+// command asynchronously instead, and report its progress.
 
-// BaseUpdater.install performs the synchronous authorization and installation
-// without arming a relaunch or scheduling a quit. Reset its retry guard when
-// authorization fails, as BaseUpdater.quitAndInstall normally would.
-export class ManagedDebUpdater extends electronUpdater.DebUpdater {
-  authorizeInstall(): boolean {
-    const installed = this.install(false, false);
-    if (!installed) this.quitAndInstallCalled = false;
-    return installed;
+/** How long apt-get waits on the dpkg lock once authorized. The install first
+ *  waits, cancelably, for the lock to come free before it asks for a
+ *  password, so this only covers another package manager starting in between. */
+export const APT_LOCK_TIMEOUT_SECONDS = 300;
+
+export type LinuxPackageInstallPhase =
+  | { phase: "authorizing" }
+  | { phase: "installing" }
+  | { phase: "waiting-for-package-manager"; holder: PackageLockHolder };
+
+export type LinuxPackageInstallResult = { ok: true } | { ok: false; message: string };
+
+export type LinuxPackageInstallOptions = {
+  downgrade: boolean;
+  onPhase: (phase: LinuxPackageInstallPhase) => void;
+};
+
+export type SpawnPackageCommand = (
+  file: string,
+  args: string[],
+  options: { env: NodeJS.ProcessEnv; shell: boolean; stdio: ["ignore", "pipe", "pipe"] },
+) => ChildProcess;
+
+let spawnPackageCommand: SpawnPackageCommand = nodeSpawn;
+
+/** Test seam: the process spawner for elevated package commands. */
+export function setLinuxPackageSpawnForTests(spawn: SpawnPackageCommand | undefined): void {
+  spawnPackageCommand = spawn ?? nodeSpawn;
+}
+
+export function debInstallCommand(installerPath: string, hasAptGet: boolean): string[] {
+  // One apt-get resolves dependencies itself, accepts the channel's
+  // downgrades, and waits for the dpkg lock rather than failing on it.
+  return hasAptGet
+    ? [
+        "apt-get",
+        "install",
+        "-y",
+        "--allow-downgrades",
+        "-o",
+        `DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT_SECONDS}`,
+        installerPath,
+      ]
+    : ["dpkg", "-i", installerPath];
+}
+
+export function rpmInstallCommand(packageManager: string, installerPath: string, downgrade: boolean): string[] {
+  let command: string[] | undefined;
+  electronUpdater.RpmUpdater.installWithCommandRunner(
+    packageManager as "zypper" | "dnf" | "yum" | "rpm",
+    installerPath,
+    (commandWithArgs) => { command ??= [...commandWithArgs]; },
+    { info: () => undefined, warn: () => undefined, error: () => undefined },
+  );
+  if (!command) throw new Error(`Package manager ${packageManager} not supported`);
+  if (downgrade) {
+    if (command[0] === "rpm") command.splice(2, 0, "--oldpackage");
+    if (command[0] === "dnf" || command[0] === "yum") command[1] = "downgrade";
+    // zypper's -f already permits downgrades.
   }
+  return command;
+}
 
-  protected override get installerPath(): string | null {
-    // The upstream Linux getter shell-escapes paths. APT takes this as one argument.
-    return this.downloadedUpdateHelper?.file ?? null;
+export function pacmanInstallCommand(installerPath: string): string[] {
+  return ["pacman", "-U", "--noconfirm", installerPath];
+}
+
+type Elevation = {
+  runningAsRoot: boolean;
+  sudo: string;
+  appName: string;
+  sanitizePath: (path: string) => string;
+};
+
+/** The spawn for `command` under the platform's privilege prompt. */
+export function elevatedPackageCommand(command: string[], elevation: Elevation): {
+  file: string;
+  args: string[];
+  shell: boolean;
+  elevatedWith?: string;
+} {
+  const [file = "", ...args] = command;
+  if (elevation.runningAsRoot) return { file, args, shell: false };
+  if (/pkexec/i.test(elevation.sudo)) {
+    return { file: elevation.sudo, args: ["--disable-internal-agent", ...command], shell: false, elevatedWith: "pkexec" };
   }
+  // The legacy graphical sudos take one shell command line. Build it the way
+  // electron-updater does so they behave as before.
+  const shellCommand = `/bin/bash -c ${shellQuote(command.join(" "))}`;
+  const comment = `"${elevation.appName.replace(/["`$\\!\n\r;|&<>(){}*?[\]#~]/g, "")} would like to update"`;
+  if (/kdesudo/i.test(elevation.sudo)) {
+    return { file: [elevation.sudo, "--comment", comment, "-c", `"${shellCommand}"`].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
+  }
+  if (/gksudo/i.test(elevation.sudo)) {
+    return { file: [elevation.sudo, "--message", comment, `"${shellCommand}"`].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
+  }
+  if (elevation.sudo === "sudo") {
+    return { file: [elevation.sudo, shellCommand].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
+  }
+  return { file: [elevation.sudo, `"${shellCommand}"`].join(" "), args: [], shell: true, elevatedWith: elevation.sudo };
+}
 
-  protected override doInstall(options: { isForceRunAfter: boolean }): boolean {
-    const installerPath = this.installerPath;
-    if (installerPath === null) return false;
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
 
-    // Install the archive and resolve its dependencies in a single transaction
-    // and authorization. A generic apt-get repair can succeed without updating it.
-    const result = childProcess.spawnSync(PKEXEC, [
-      "--disable-internal-agent", APT_GET, "install", "-y", "--allow-downgrades", installerPath,
-    ], {
-      shell: false,
-      encoding: "utf-8",
-      stdio: ["ignore", "ignore", "pipe"],
-      // Use stable diagnostics and avoid forwarding shell or APT configuration.
-      env: { LC_ALL: "C" },
-    });
-    const diagnostic = result.stderr?.trim();
-    if (diagnostic) this._logger[result.status === 0 ? "info" : "error"](diagnostic);
+const OUTPUT_TAIL_BYTES = 16 * 1024;
 
-    // apt-get exits with 0 or 100. Polkit uses 126 for a dismissed prompt,
-    // and 127 for both authorization and launch errors.
-    if (result.error) {
-      const message = (result.error as NodeJS.ErrnoException).code === "ENOENT"
-        ? `The authorization command ${PKEXEC} was not found.`
-        : `Could not start ${PKEXEC}: ${result.error.message}`;
-      throw new Error(message, { cause: result.error });
-    }
-    if (result.status === 126) throw new Error("The authorization dialog was dismissed.");
-    if (result.status === 127) {
-      const missingInstaller = `${APT_GET}: No such file or directory`;
-      if (diagnostic === `Error accessing ${missingInstaller}` || diagnostic === `Error executing ${missingInstaller}`) {
-        throw new Error(`The installer command ${APT_GET} was not found.`);
+/**
+ * Runs one elevated package command without blocking the main process,
+ * reporting the password prompt, apt's lock waits and the install itself.
+ */
+export async function runElevatedPackageCommand(options: {
+  command: string[];
+  elevation: Elevation;
+  env: NodeJS.ProcessEnv;
+  onPhase: (phase: LinuxPackageInstallPhase) => void;
+  log?: (message: string) => void;
+}): Promise<LinuxPackageInstallResult> {
+  const spawnSpec = elevatedPackageCommand(options.command, options.elevation);
+  const env = { ...options.env, PATH: options.elevation.sanitizePath(options.env.PATH ?? "") };
+  options.log?.(`Executing: ${[spawnSpec.file, ...spawnSpec.args].join(" ")}`);
+  let phase: LinuxPackageInstallPhase["phase"] = spawnSpec.elevatedWith ? "authorizing" : "installing";
+  options.onPhase(phase === "authorizing" ? { phase } : { phase: "installing" });
+  let output = "";
+  let partialLine = "";
+  const onChunk = (chunk: Buffer | string): void => {
+    const text = chunk.toString();
+    output = (output + text).slice(-OUTPUT_TAIL_BYTES);
+    const lines = (partialLine + text).split(/[\r\n]/);
+    partialLine = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const holder = parseAptLockWait(line);
+      if (holder) {
+        phase = "waiting-for-package-manager";
+        options.onPhase({ phase, holder });
+      } else if (phase !== "installing") {
+        // Any other output means authorization succeeded and the package
+        // manager has the lock.
+        phase = "installing";
+        options.onPhase({ phase });
       }
-      throw new Error(`Could not authorize or start the update (pkexec exited with code 127)${diagnostic ? `: ${diagnostic}` : "."}`);
     }
-    if (result.status !== 0) {
-      throw new Error(diagnostic || `APT installation failed (${result.signal ?? `exit code ${result.status}`}).`);
+  };
+  return await new Promise<LinuxPackageInstallResult>((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawnPackageCommand(spawnSpec.file, spawnSpec.args, {
+        env,
+        shell: spawnSpec.shell,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      resolve({ ok: false, message: error instanceof Error ? error.message : String(error) });
+      return;
     }
-    if (options.isForceRunAfter) this.app.relaunch();
-    return true;
+    let settled = false;
+    const settle = (result: LinuxPackageInstallResult): void => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    child.stdout?.on("data", onChunk);
+    child.stderr?.on("data", onChunk);
+    child.once("error", (error) => {
+      settle({ ok: false, message: error.message });
+    });
+    child.once("close", (code, signal) => {
+      if (code === 0) {
+        settle({ ok: true });
+        return;
+      }
+      options.log?.(`Package install failed (code ${code}, signal ${signal}): ${output.slice(-2_000)}`);
+      settle({
+        ok: false,
+        message: describeLinuxPackageInstallFailure({
+          elevatedWith: spawnSpec.elevatedWith,
+          exitCode: code,
+          signal,
+          output,
+          lockWaitSeconds: APT_LOCK_TIMEOUT_SECONDS,
+        }),
+      });
+    });
+  });
+}
+
+const MISSING_INSTALLER: LinuxPackageInstallResult = { ok: false, message: "No downloaded update package is ready to install." };
+
+export class ManagedDebUpdater extends electronUpdater.DebUpdater {
+  async installPackage(options: LinuxPackageInstallOptions): Promise<LinuxPackageInstallResult> {
+    const installerPath = this.downloadedUpdateHelper?.downloadedFileInfo ? this.downloadedUpdateHelper.file : null;
+    if (!installerPath || this.quitAndInstallCalled) return MISSING_INSTALLER;
+    this.quitAndInstallCalled = true;
+    const result = await runElevatedPackageCommand({
+      command: debInstallCommand(installerPath, this.hasCommand("apt-get")),
+      elevation: this.elevation(),
+      env: process.env,
+      onPhase: options.onPhase,
+      log: (message) => this._logger.info(message),
+    });
+    if (!result.ok) this.quitAndInstallCalled = false;
+    return result;
+  }
+
+  private elevation(): Elevation {
+    return {
+      runningAsRoot: this.isRunningAsRoot(),
+      sudo: this.determineSudoCommand(),
+      appName: this.app.name,
+      sanitizePath: (path) => this.sanitizeEnvPath(path),
+    };
   }
 }
 
 export class ManagedPacmanUpdater extends electronUpdater.PacmanUpdater {
-  authorizeInstall(): boolean {
-    const installed = this.install(false, false);
-    if (!installed) this.quitAndInstallCalled = false;
-    return installed;
+  async installPackage(options: LinuxPackageInstallOptions): Promise<LinuxPackageInstallResult> {
+    const installerPath = this.downloadedUpdateHelper?.downloadedFileInfo ? this.downloadedUpdateHelper.file : null;
+    if (!installerPath || this.quitAndInstallCalled) return MISSING_INSTALLER;
+    this.quitAndInstallCalled = true;
+    const result = await runElevatedPackageCommand({
+      command: pacmanInstallCommand(installerPath),
+      elevation: this.elevation(),
+      env: process.env,
+      onPhase: options.onPhase,
+      log: (message) => this._logger.info(message),
+    });
+    if (!result.ok) this.quitAndInstallCalled = false;
+    return result;
+  }
+
+  private elevation(): Elevation {
+    return {
+      runningAsRoot: this.isRunningAsRoot(),
+      sudo: this.determineSudoCommand(),
+      appName: this.app.name,
+      sanitizePath: (path) => this.sanitizeEnvPath(path),
+    };
   }
 }
 
 export class ManagedRpmUpdater extends electronUpdater.RpmUpdater {
-  private installingDowngrade = false;
-
-  authorizeInstall(downgrade: boolean): boolean {
-    this.installingDowngrade = downgrade;
+  async installPackage(options: LinuxPackageInstallOptions): Promise<LinuxPackageInstallResult> {
+    const installerPath = this.downloadedUpdateHelper?.downloadedFileInfo ? this.downloadedUpdateHelper.file : null;
+    if (!installerPath || this.quitAndInstallCalled) return MISSING_INSTALLER;
+    this.quitAndInstallCalled = true;
+    let result: LinuxPackageInstallResult;
     try {
-      const installed = this.install(false, false);
-      if (!installed) this.quitAndInstallCalled = false;
-      return installed;
-    } finally {
-      this.installingDowngrade = false;
+      result = await runElevatedPackageCommand({
+        command: rpmInstallCommand(
+          this.detectPackageManager(["zypper", "dnf", "yum", "rpm"]),
+          installerPath,
+          options.downgrade,
+        ),
+        elevation: this.elevation(),
+        env: process.env,
+        onPhase: options.onPhase,
+        log: (message) => this._logger.info(message),
+      });
+    } catch (error) {
+      result = { ok: false, message: error instanceof Error ? error.message : String(error) };
     }
+    if (!result.ok) this.quitAndInstallCalled = false;
+    return result;
   }
 
-  protected runCommandWithSudoIfNeeded(commandWithArgs: string[]): string {
-    const command = [...commandWithArgs];
-    if (this.installingDowngrade) {
-      if (command[0] === "rpm") command.splice(2, 0, "--oldpackage");
-      if (command[0] === "dnf" || command[0] === "yum") command[1] = "downgrade";
-      // Upstream already passes zypper's -f, which permits downgrades.
-    }
-    return super.runCommandWithSudoIfNeeded(command);
+  private elevation(): Elevation {
+    return {
+      runningAsRoot: this.isRunningAsRoot(),
+      sudo: this.determineSudoCommand(),
+      appName: this.app.name,
+      sanitizePath: (path) => this.sanitizeEnvPath(path),
+    };
   }
 }
 
@@ -102,10 +298,17 @@ export function createLinuxPackageUpdater(updater: AppUpdater): AppUpdater {
   return updater;
 }
 
-export function authorizeLinuxPackageUpdate(updater: AppUpdater, downgrade: boolean): boolean {
-  if (updater instanceof ManagedRpmUpdater) return updater.authorizeInstall(downgrade);
-  if (updater instanceof ManagedDebUpdater || updater instanceof ManagedPacmanUpdater) {
-    return updater.authorizeInstall();
+/** Installs the downloaded native package. Never blocks the main process. */
+export async function installLinuxPackageUpdate(
+  updater: AppUpdater,
+  options: LinuxPackageInstallOptions,
+): Promise<LinuxPackageInstallResult> {
+  if (
+    updater instanceof ManagedDebUpdater
+    || updater instanceof ManagedRpmUpdater
+    || updater instanceof ManagedPacmanUpdater
+  ) {
+    return await updater.installPackage(options);
   }
   throw new Error("Unsupported Linux package updater");
 }

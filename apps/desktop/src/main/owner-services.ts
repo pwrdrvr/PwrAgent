@@ -2805,7 +2805,15 @@ function wireMessagingAppUpdates(options: {
             busy = !release;
             return release;
           },
-          beforeQuit: () => sameTarget(target, messagingInstallTarget()) && beforeQuit?.() === true && beforeHandoff(),
+          beforeQuit: () => {
+            if (!sameTarget(target, messagingInstallTarget())) return false;
+            const authorized = beforeQuit?.() ?? false;
+            // A Linux package install settles later; once it has, the
+            // package is on disk and the handoff must proceed.
+            return typeof authorized === "boolean"
+              ? authorized && beforeHandoff()
+              : authorized.then((ok) => ok && beforeHandoff());
+          },
         }),
       });
       return result.status === "restarting" ? "accepted" : busy ? "busy" : "refused";

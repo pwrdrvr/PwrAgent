@@ -1212,9 +1212,11 @@ import {
   APP_METADATA_READ_CHANNEL,
   APP_THIRD_PARTY_NOTICES_WINDOW_OPEN_CHANNEL,
   APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL,
+  APP_UPDATE_CANCEL_INSTALL_CHANNEL,
   APP_UPDATE_CHECK_CHANNEL,
   APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
   APP_UPDATE_INSTALL_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL,
   APP_UPDATE_NOTICE_AGENTS_CHANNEL,
   APP_UPDATE_NOTICE_AGENT_SET_CHANNEL,
   APP_UPDATE_RELEASES_READ_CHANNEL,
@@ -1666,6 +1668,7 @@ import type {
   AppMetadata,
   AppUpdateCancelResult,
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateInstallResult,
   AppUpdateNoticeAgent,
   AppUpdateNoticeAgentIdentity,
@@ -2138,6 +2141,20 @@ const desktopApi = Object.freeze({
   },
   installAppUpdate: async (): Promise<AppUpdateInstallResult> =>
     await ipcRenderer.invoke(APP_UPDATE_INSTALL_CHANNEL),
+  cancelAppUpdateInstall: async (): Promise<boolean> =>
+    await ipcRenderer.invoke(APP_UPDATE_CANCEL_INSTALL_CHANNEL),
+  onAppUpdateInstallProgress: (
+    callback: (progress: AppUpdateInstallProgress | null) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: AppUpdateInstallProgress | null,
+    ) => callback(payload);
+    ipcRenderer.on(APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL, listener);
+    };
+  },
   listAutomations: async (
     request?: ListAutomationsRequest,
   ): Promise<ListAutomationsResponse> =>

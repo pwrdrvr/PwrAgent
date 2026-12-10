@@ -1151,6 +1151,13 @@ export const APP_UPDATE_INSTALL_CHANNEL = "app:install-update";
 export const APP_UPDATE_RELEASES_READ_CHANNEL = "app:read-update-releases";
 export const APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL =
   "app:cancel-update-download";
+/** Renderer → main: stop waiting for the system package manager before a
+ *  Linux update install asks for a password. */
+export const APP_UPDATE_CANCEL_INSTALL_CHANNEL = "app:cancel-update-install";
+/** Main → renderer push: `AppUpdateInstallProgress | null` while a Linux
+ *  package install runs after Restart. */
+export const APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL =
+  "app:update-install-progress-event";
 export const PROFILES_LIST_CHANNEL = "profiles:list";
 export const PROFILES_OPEN_CHANNEL = "profiles:open";
 export const PROFILES_CREATE_CHANNEL = "profiles:create";

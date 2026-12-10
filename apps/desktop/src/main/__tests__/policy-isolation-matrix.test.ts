@@ -30,6 +30,7 @@ import {
   AGENT_EVENT_CHANNEL,
   AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL,
   APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL,
   APP_UPDATE_STATUS_EVENT_CHANNEL,
   APPEARANCE_CHANGED_EVENT_CHANNEL,
   AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL,
@@ -199,6 +200,7 @@ const EXPECTED_CONTAINED_NOTIFICATION_ALLOWLIST = new Set<string>([
 const EXPECTED_LOCAL_ONLY_PUSH_CHANNELS = [
   APP_UPDATE_STATUS_EVENT_CHANNEL,
   APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL,
   AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL,
   BUNDLED_GIT_LFS_ADVISORY_EVENT_CHANNEL,
   CODEX_RESTART_STATUS_CHANGED_EVENT_CHANNEL,
@@ -313,7 +315,7 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
     _resetWindowChannelsForTests();
   });
 
-  it("exhaustively verifies remote viewer isolation across all 15 window kinds, all 49 main-window push channels, and defense-in-depth subscriber filtering", () => {
+  it("exhaustively verifies remote viewer isolation across all 15 window kinds, all 50 main-window push channels, and defense-in-depth subscriber filtering", () => {
     const localChannels = new Set(mainWindowEventChannels(undefined));
     const viewerChannels = new Set(mainWindowEventChannels(REMOTE_TARGET));
 

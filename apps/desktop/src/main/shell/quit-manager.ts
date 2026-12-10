@@ -56,8 +56,12 @@ export type QuitRequestSource =
 
 export type RequestQuitOptions = {
   performQuit?: () => void;
-  /** Authorize an update after confirmation, before committing shutdown. */
-  beforeQuit?: () => boolean;
+  /**
+   * Authorize an update after confirmation, before committing shutdown. A
+   * promise keeps the quit decision open, without blocking the main process,
+   * until it settles; a boolean decides without yielding.
+   */
+  beforeQuit?: () => boolean | Promise<boolean>;
   source: QuitRequestSource;
   /** Use bounded checkpoint-and-continue after the normal quit decision. */
   quietRestart?: boolean;
@@ -152,7 +156,7 @@ export function createQuitManager(
   let quitAllowed = false;
   let committedPerformQuit: (() => void) | undefined;
   let immediateDecisionInProgress = false;
-  let pendingBeforeQuit: (() => boolean) | undefined;
+  let pendingBeforeQuit: (() => boolean | Promise<boolean>) | undefined;
   let pendingPerformQuit: (() => void) | undefined;
   let promptPromise: Promise<boolean> | undefined;
   let activePromptId = 0;
@@ -187,16 +191,28 @@ export function createQuitManager(
       return await promptPromise;
     }
 
-    const immediateQuit = (): boolean => {
+    const commitImmediateQuit = (): true => {
+      committedPerformQuit = options.performQuit ?? dependencies.performQuit;
+      quitAllowed = true;
+      committedPerformQuit();
+      return true;
+    };
+    const immediateQuit = (): boolean | Promise<boolean> => {
       immediateDecisionInProgress = true;
+      let decidedSynchronously = true;
       try {
-        if (options.beforeQuit && !options.beforeQuit()) return false;
-        committedPerformQuit = options.performQuit ?? dependencies.performQuit;
-        quitAllowed = true;
-        committedPerformQuit();
-        return true;
+        const authorized = options.beforeQuit?.() ?? true;
+        if (typeof authorized === "boolean") return authorized && commitImmediateQuit();
+        // An asynchronous authorization (a Linux package install) keeps this
+        // decision open: other requests are refused until it settles.
+        decidedSynchronously = false;
+        return authorized
+          .then((ok) => ok && commitImmediateQuit())
+          .finally(() => {
+            immediateDecisionInProgress = false;
+          });
       } finally {
-        immediateDecisionInProgress = false;
+        if (decidedSynchronously) immediateDecisionInProgress = false;
       }
     };
 
@@ -211,15 +227,22 @@ export function createQuitManager(
           releaseIdleUpdateAdmission = holdIdleUpdateAdmission();
           if (!releaseIdleUpdateAdmission || dependencies.getQuitBlockers().count > 0) return false;
         }
-        if (options.beforeQuit && !options.beforeQuit()) return false;
+        if (options.beforeQuit) {
+          // A boolean answer decides without yielding; only an install awaits.
+          const authorized = options.beforeQuit();
+          if (!(typeof authorized === "boolean" ? authorized : await authorized)) return false;
+        }
         if (options.quietRestart) {
           await dependencies.quietForRestart?.();
           quietPrepared = true;
         }
         // The idle path checks authorization, holds admission and commits
         // without yielding between the blocker snapshot and native handoff.
-        if (!holdIdleUpdateAdmission && options.authorizeAgent
-          && (!await options.authorizeAgent() || (options.beforeQuit && !options.beforeQuit()))) return false;
+        if (!holdIdleUpdateAdmission && options.authorizeAgent) {
+          if (!await options.authorizeAgent()) return false;
+          const authorized = options.beforeQuit?.() ?? true;
+          if (!(typeof authorized === "boolean" ? authorized : await authorized)) return false;
+        }
         dependencies.commitShutdown?.();
         committedPerformQuit = pendingPerformQuit;
         quitAllowed = true;
@@ -327,7 +350,8 @@ export function createQuitManager(
         ? (): Promise<boolean> => quietPromise ??= (async (): Promise<boolean> => {
             // Publish ownership before any host callback can re-enter quit.
             await Promise.resolve();
-            if (pendingBeforeQuit && !pendingBeforeQuit()) return false;
+            const authorized = pendingBeforeQuit?.() ?? true;
+            if (!(typeof authorized === "boolean" ? authorized : await authorized)) return false;
             beforeQuitAuthorized = true;
             try {
               await quietForRestart();
@@ -371,9 +395,9 @@ export function createQuitManager(
           && resolution !== "move-work"
           && !beforeQuitAuthorized
           && pendingBeforeQuit
-          && !pendingBeforeQuit()
         ) {
-          resolution = "manual-cancel";
+          const authorized = pendingBeforeQuit();
+          if (!(typeof authorized === "boolean" ? authorized : await authorized)) resolution = "manual-cancel";
         }
       } catch (error) {
         dependencies.cancelShutdown?.();

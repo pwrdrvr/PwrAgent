@@ -55,14 +55,21 @@ class RpmUpdaterMock {}
 class PacmanUpdaterMock {}
 class AppImageUpdaterMock {}
 
-let installErrorListener: ((error: Error) => void) | undefined;
 const appQuitMock = vi.fn();
 const appRelaunchMock = vi.fn();
-const authorizeInstallMock = vi.fn<(...args: unknown[]) => boolean>(() => true);
+type PackageInstallResult = { ok: true } | { ok: false; message: string };
+const authorizeInstallMock = vi.fn<(...args: unknown[]) => Promise<PackageInstallResult>>(async () => ({ ok: true }));
+type LockWaitOptions = { signal: AbortSignal; onWaiting: (holder: { pid?: number; name?: string }) => void };
+const waitForPackageLocksMock = vi.fn<(options: LockWaitOptions) => Promise<"released" | "canceled">>(async () => "released");
 
 vi.mock("../shell/linux-package-updater", () => ({
   createLinuxPackageUpdater: (updater: unknown) => updater,
-  authorizeLinuxPackageUpdate: (...args: unknown[]) => authorizeInstallMock(...args),
+  installLinuxPackageUpdate: (...args: unknown[]) => authorizeInstallMock(...args),
+}));
+
+vi.mock("../shell/linux-package-locks", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../shell/linux-package-locks")>(),
+  waitForPackageLocksReleased: (options: LockWaitOptions) => waitForPackageLocksMock(options),
 }));
 
 const autoUpdaterMock = {
@@ -77,8 +84,8 @@ const autoUpdaterMock = {
     updateEventHandlers.set(event, handler);
   }),
   quitAndInstall: vi.fn(),
-  once: vi.fn((_event: string, listener: (error: Error) => void) => { installErrorListener = listener; }),
-  removeListener: vi.fn(() => { installErrorListener = undefined; }),
+  once: vi.fn(),
+  removeListener: vi.fn(),
   setFeedURL: setFeedURLMock,
 };
 
@@ -248,6 +255,13 @@ function broadcastStatuses(): Array<{ status: string; percent?: number }> {
     .map(([, payload]) => payload as { status: string; percent?: number });
 }
 
+/** Every `app:update-install-progress-event` payload broadcast so far. */
+function installProgressEvents(): unknown[] {
+  return windowSendMock.mock.calls
+    .filter(([channel]) => channel === "app:update-install-progress-event")
+    .map(([, payload]) => payload);
+}
+
 /** Every `app:update-check-result-event` payload broadcast so far. */
 function broadcastCheckResults(): Array<{ status: string }> {
   return windowSendMock.mock.calls
@@ -309,11 +323,12 @@ describe("auto updater", () => {
     autoUpdaterMock.logger = undefined;
     autoUpdaterMock.on.mockClear();
     autoUpdaterMock.quitAndInstall.mockReset();
-    installErrorListener = undefined;
     appQuitMock.mockReset();
     appRelaunchMock.mockReset();
     authorizeInstallMock.mockReset();
-    authorizeInstallMock.mockReturnValue(true);
+    authorizeInstallMock.mockResolvedValue({ ok: true });
+    waitForPackageLocksMock.mockReset();
+    waitForPackageLocksMock.mockResolvedValue("released");
     markUpdateInstallInProgressMock.mockReset();
     markUpdateInstallUpdaterQuitReadyMock.mockReset();
     prepareForUpdateInstallMock.mockReset();
@@ -1631,12 +1646,13 @@ describe("auto updater", () => {
         updater.initAutoUpdater();
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
-        authorizeInstallMock.mockImplementationOnce(() => {
-          installErrorListener?.(new Error("Not authorized"));
-          return false;
-        });
+        authorizeInstallMock.mockResolvedValueOnce({ ok: false, message: "Authorization was canceled." });
         const result = await updater.installDownloadedAppUpdate();
-        expect(result).toMatchObject({ status: "error", manualUpdate: { command: expect.stringContaining("sudo apt install") } });
+        expect(result).toMatchObject({
+          status: "error",
+          message: "Could not install v1.0.0-beta.8. Authorization was canceled.",
+          manualUpdate: { command: expect.stringContaining("sudo apt install") },
+        });
         expect(prepareForUpdateInstallMock).not.toHaveBeenCalled();
         expect(markUpdateInstallInProgressMock).not.toHaveBeenCalled();
         expect(appQuitMock).not.toHaveBeenCalled();
@@ -1653,10 +1669,10 @@ describe("auto updater", () => {
         updater.initAutoUpdater();
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
-        authorizeInstallMock.mockReturnValueOnce(false);
+        authorizeInstallMock.mockResolvedValueOnce({ ok: false, message: "Authorization failed." });
         let deferredQuit: (() => void) | undefined;
-        const requestQuit = vi.fn(async (performQuit: () => void, beforeQuit?: () => boolean) => {
-          if (beforeQuit && !beforeQuit()) return false;
+        const requestQuit = vi.fn(async (performQuit: () => void, beforeQuit?: () => boolean | Promise<boolean>) => {
+          if (beforeQuit && !await beforeQuit()) return false;
           deferredQuit = performQuit;
           return true;
         });
@@ -1685,7 +1701,7 @@ describe("auto updater", () => {
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
         expect(await updater.installDownloadedAppUpdate()).toEqual({ status: "restarting" });
-        expect(authorizeInstallMock).toHaveBeenCalledWith(autoUpdaterMock, false);
+        expect(authorizeInstallMock).toHaveBeenCalledWith(autoUpdaterMock, expect.objectContaining({ downgrade: false }));
         expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
         await vi.waitFor(() => expect(appQuitMock).toHaveBeenCalledOnce());
         expect(prepareForUpdateInstallMock).toHaveBeenCalledOnce();
@@ -1710,13 +1726,68 @@ describe("auto updater", () => {
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
         expect(await updater.installDownloadedAppUpdate({ requestQuit: async (performQuit, beforeQuit) => {
-          expect(beforeQuit?.()).toBe(true);
-          expect(beforeQuit?.()).toBe(true);
+          expect(await beforeQuit?.()).toBe(true);
+          expect(await beforeQuit?.()).toBe(true);
           performQuit();
           return true;
         } })).toEqual({ status: "restarting" });
         expect(authorizeInstallMock).toHaveBeenCalledOnce();
         await vi.waitFor(() => expect(appQuitMock).toHaveBeenCalledOnce());
+      } finally {
+        fixture.restore();
+      }
+    });
+
+    it("waits for the dpkg lock before asking for authorization and says who holds it", async () => {
+      const fixture = useLinuxPackage("deb");
+      try {
+        const updater = await importAutoUpdater();
+        updater.initAutoUpdater();
+        await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
+        let release!: () => void;
+        waitForPackageLocksMock.mockImplementationOnce(async ({ onWaiting }) => {
+          onWaiting({ pid: 1243062, name: "unattended-upgr" });
+          await new Promise<void>((resolve) => { release = resolve; });
+          return "released";
+        });
+        const installing = updater.installDownloadedAppUpdate();
+        await vi.waitFor(() => expect(installProgressEvents()).toContainEqual({
+          version: "1.0.0-beta.8",
+          phase: "waiting-for-package-manager",
+          lockHolder: "Ubuntu's automatic updates (unattended-upgrades, process 1243062)",
+          cancelable: true,
+        }));
+        expect(authorizeInstallMock).not.toHaveBeenCalled();
+        release();
+        expect(await installing).toEqual({ status: "restarting" });
+        expect(authorizeInstallMock).toHaveBeenCalledOnce();
+        expect(installProgressEvents().at(-1)).toBeNull();
+      } finally {
+        fixture.restore();
+      }
+    });
+
+    it("cancels the dpkg lock wait without asking for authorization", async () => {
+      const fixture = useLinuxPackage("deb");
+      try {
+        const updater = await importAutoUpdater();
+        updater.registerAppUpdateIpcHandlers();
+        updater.initAutoUpdater();
+        await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
+        waitForPackageLocksMock.mockImplementationOnce(async ({ signal, onWaiting }) => {
+          onWaiting({ pid: 7, name: "apt-get" });
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          return "canceled";
+        });
+        const installing = updater.installDownloadedAppUpdate();
+        await vi.waitFor(() => expect(installProgressEvents()).toHaveLength(1));
+        await expect(ipcHandlers.get("app:cancel-update-install")?.({})).resolves.toBe(true);
+        expect(await installing).toEqual({ status: "error", message: "Update installation canceled." });
+        expect(authorizeInstallMock).not.toHaveBeenCalled();
+        expect(appQuitMock).not.toHaveBeenCalled();
+        await expect(ipcHandlers.get("app:cancel-update-install")?.({})).resolves.toBe(false);
       } finally {
         fixture.restore();
       }

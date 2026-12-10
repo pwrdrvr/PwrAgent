@@ -15845,6 +15845,7 @@ button.stack-display__thread,
 }
 
 .app-update-banner__message,
+.app-update-banner__detail,
 .app-update-banner__error {
   margin: 0;
   white-space: pre-wrap;
@@ -16343,6 +16344,11 @@ button.stack-display__thread,
 
 .quit-blocker-queue__empty {
   margin: 0;
+}
+
+.app-update-banner__detail {
+  margin-top: 8px;
+  color: var(--text-secondary);
 }
 
 .app-update-banner__error {
