@@ -81,12 +81,15 @@ import {
   collectFederationLoadStatus,
 } from "./federation-host-info";
 import { defaultInstanceLabel } from "./federation-instance-label";
+import { CreatedThreadPublication } from "./turn-input-viewers";
+import { rememberBoundedMap } from "../bounded-map";
 import {
   getDesktopFederationRuntime,
   type DesktopFederationRuntime,
 } from "./federation-runtime";
 
 const DEFAULT_INSTANCE_PAGE_SIZE = 25;
+const MAX_TRACKED_LAUNCH_PUBLICATIONS = 512;
 const log = getMainLogger("pwragent:federation-agent-tools");
 
 /**
@@ -116,23 +119,29 @@ type GroupingParent = {
   instanceId: FederationInstanceId;
 };
 
+type LaunchPublication = {
+  state: CreatedThreadPublication;
+  parent: GroupingParent | undefined;
+  recordedTranscript?: boolean;
+};
+
 type FederationAgentThreadStore = RemoteThreadTargetStore & {
-  addRemoteThreadPin?: (params: {
+  recordRemoteLaunchTargetOnce?: (params: Parameters<RemoteThreadTargetStore["rememberRemoteThreadTarget"]>[0]) => Promise<void>;
+  addRemoteChildMountOnce?: (params: {
     ref: FederatedThreadRef;
     instanceLabel: string;
-    pinnedVia?: "child";
     summary?: NavigationThreadSummary;
     localInstanceId?: string;
     onLocalParentSubthreadOrderUpdated?: (parent: {
       backend: PwrAgentFederationContext["backend"];
       parentThreadId: string;
     }) => void;
-  }) => Promise<unknown>;
-  appendLaunchedThread?: (params: {
+  }) => Promise<boolean>;
+  recordLaunchedThreadOnce?: (params: {
     backend: PwrAgentFederationContext["backend"];
     threadId: string;
     launch: ThreadLaunchedThread;
-  }) => Promise<unknown>;
+  }) => Promise<boolean>;
 };
 
 /**
@@ -208,6 +217,7 @@ export function createFederationAgentToolsHandler(
   const collectLoadStatus =
     options.collectLoadStatus ?? collectFederationLoadStatus;
   const cursors = new Map<string, InstanceListCursorEntry>();
+  const publications = new Map<string, LaunchPublication>();
   return async (request) => {
     try {
       const normalized = normalizePwrAgentFederationRequest(request);
@@ -274,6 +284,7 @@ export function createFederationAgentToolsHandler(
           options.resolveSourceTurnAttachments,
           messageOrigin,
           options.operatorApproved === true,
+          publications,
           async (effectiveArgs, origin) => {
             const usesOperatorDefaults = options.operatorProjectDefaults && args.executionMode === undefined;
             const denial = options.operatorApproved ? undefined : await options.placementDenial?.(caller, effectiveArgs, origin);
@@ -677,6 +688,7 @@ async function createInstanceThread(
   ) => AppServerTurnInputItem[] | Promise<AppServerTurnInputItem[]>) | undefined,
   messageOrigin: AppServerThreadMessageOrigin,
   operatorApproved: boolean,
+  publications: Map<string, LaunchPublication>,
   validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
@@ -814,8 +826,17 @@ async function createInstanceThread(
     },
     { messageOrigin },
   );
-  const mountDisposition = groupingParent && localInstanceId
-    ? await mountRemoteChildAtGroupingRoot(
+  const publicationKey = JSON.stringify([context.backend, context.threadId, context.turnId,
+    instance.instanceId, response.backend, response.threadId]);
+  let published = publications.get(publicationKey);
+  if (!published) {
+    published = { state: new CreatedThreadPublication(), parent: groupingParent };
+    rememberBoundedMap(publications, publicationKey, published, MAX_TRACKED_LAUNCH_PUBLICATIONS);
+  }
+  const { state: publication, parent } = published;
+  const groupingRoot = parent && parent.instanceId !== instance.instanceId ? parent : undefined;
+  const rootMounted = groupingRoot && localInstanceId
+    ? await publication.mountOnce(groupingRoot.instanceId, () => mountRemoteChildAtGroupingRoot(
         runtime,
         targetStore,
         onRemoteChildMounted,
@@ -825,29 +846,27 @@ async function createInstanceThread(
           childInstanceLabel: instance.label,
           childThreadId: response.threadId,
           localInstanceId,
-          parent: groupingParent,
+          parent: groupingRoot,
           title: directory.label,
         },
-      )
-    : "none";
+      ))
+    : false;
   // The operator who asked this turn for a thread sees it in their own
   // window, wherever it was created. Not awaited: a slow viewer must not hold
   // the agent's tool call, and the mount never fails it.
-  const createdOn = instance.isLocal ? localInstanceId ?? (await runtime.health()).instanceId : instance.instanceId;
-  if (createdOn) {
-    void runtime.mountCreatedThreadOnTurnViewers({
-      turn: context,
-      created: {
-        backend: response.backend,
-        threadId: response.threadId,
-        instanceId: createdOn,
-        instanceLabel: instance.label,
-        title: directory.label,
-        ...(groupingParent ? { parent: groupingParent } : {}),
-      },
-      ...(mountDisposition === "remote" && groupingParent ? { alreadyMountedOn: groupingParent.instanceId } : {}),
-    });
-  }
+  void runtime.mountCreatedThreadOnTurnViewers({
+    turn: context,
+    publication,
+    created: {
+      backend: response.backend,
+      threadId: response.threadId,
+      instanceId: instance.instanceId,
+      instanceLabel: instance.label,
+      title: directory.label,
+      ...(parent ? { parent } : {}),
+    },
+    ...(rootMounted && groupingRoot ? { alreadyMountedOn: groupingRoot.instanceId } : {}),
+  });
   if (!instance.isLocal) {
     const remoteTarget = {
       instanceId: instance.instanceId,
@@ -855,8 +874,8 @@ async function createInstanceThread(
       backend: response.backend,
       threadId: response.threadId,
     };
-    if (mountDisposition !== "local") {
-      await rememberTarget(targetStore, remoteTarget);
+    if (!rootMounted || groupingRoot?.instanceId !== localInstanceId) {
+      await publication.publishOnce("target", () => rememberTarget(targetStore, remoteTarget));
     }
   }
   const threadLinkRef = {
@@ -868,63 +887,78 @@ async function createInstanceThread(
     !operatorApproved
     && messageOrigin.kind === "agent"
     && messageOrigin.sourceThread
-    && targetStore?.appendLaunchedThread
+    && targetStore?.recordLaunchedThreadOnce
   ) {
     const sourceThread = messageOrigin.sourceThread;
     const launchId = `create_instance_thread:${instance.instanceId}:${response.backend}:${response.threadId}`;
-    const rawInput = args.input ?? "";
-    // Derive only a compact title from a bounded prefix; never store prompt text in threads.payload.
-    let inputStart = 0;
-    while (inputStart < rawInput.length && rawInput.charCodeAt(inputStart) <= 32) {
-      inputStart += 1;
-    }
-    const titlePrefix = inputStart < rawInput.length
-      ? rawInput.slice(inputStart, inputStart + 512).replace(/[\uD800-\uDBFF]$/u, "")
-      : "";
-    const title =
-      (titlePrefix ? shortenDerivedThreadTitle(titlePrefix) : undefined)
-      || directory.label;
-    try {
-      await targetStore.appendLaunchedThread({
-        backend: sourceThread.backend,
-        threadId: sourceThread.threadId,
-        launch: {
-          id: launchId,
-          source: "create_instance_thread",
-          occurredAt: Date.now(),
-          title,
-          projectLabel: directory.label,
-          startedThread: {
-            backend: response.backend,
-            threadId: response.threadId,
-            ...(!instance.isLocal
-              ? {
-                  instanceId: instance.instanceId,
-                  instanceLabel: instance.label,
-                }
-              : {}),
-            ...(response.codexEnvironmentStartupFailure?.message
-              ? { setupFailure: response.codexEnvironmentStartupFailure.message }
+    await publication.publishOnce("transcript", async () => {
+      const rawInput = args.input ?? "";
+      // Derive only a compact title from a bounded prefix; never store prompt text in threads.payload.
+      let inputStart = 0;
+      while (inputStart < rawInput.length && rawInput.charCodeAt(inputStart) <= 32) {
+        inputStart += 1;
+      }
+      const titlePrefix = inputStart < rawInput.length
+        ? rawInput.slice(inputStart, inputStart + 512).replace(/[\uD800-\uDBFF]$/u, "")
+        : "";
+      const title =
+        (titlePrefix ? shortenDerivedThreadTitle(titlePrefix) : undefined)
+        || directory.label;
+      try {
+        published.recordedTranscript = await targetStore.recordLaunchedThreadOnce!({
+          backend: sourceThread.backend,
+          threadId: sourceThread.threadId,
+          launch: {
+            id: launchId,
+            source: "create_instance_thread",
+            occurredAt: publication.occurredAt,
+            title,
+            projectLabel: directory.label,
+            startedThread: {
+              backend: response.backend,
+              threadId: response.threadId,
+              ...(!instance.isLocal
+                ? {
+                    instanceId: instance.instanceId,
+                    instanceLabel: instance.label,
+                  }
+                : {}),
+              ...(response.codexEnvironmentStartupFailure?.message
+                ? { setupFailure: response.codexEnvironmentStartupFailure.message }
+                : {}),
+            },
+            groupingMode,
+            ...(response.workMode ? { workspaceMode: response.workMode } : {}),
+            ...(response.turnStartFailure
+              ? { turnStartFailure: response.turnStartFailure.message }
               : {}),
           },
-          groupingMode,
-          ...(response.workMode ? { workspaceMode: response.workMode } : {}),
-          ...(response.turnStartFailure
-            ? { turnStartFailure: response.turnStartFailure.message }
-            : {}),
-        },
-      });
-      await onLaunchedThreadRecorded?.({
-        backend: sourceThread.backend,
-        threadId: sourceThread.threadId,
-        launchId,
-      });
-    } catch (error) {
-      log.warn("failed to record create_instance_thread launched thread", {
-        backend: sourceThread.backend,
-        error: error instanceof Error ? error.message : String(error),
-        launchId,
-        threadId: sourceThread.threadId,
+        });
+        return true;
+      } catch (error) {
+        log.warn("failed to record create_instance_thread launched thread", {
+          backend: sourceThread.backend,
+          error: error instanceof Error ? error.message : String(error),
+          launchId,
+          threadId: sourceThread.threadId,
+        });
+        return false;
+      }
+    });
+    if (published.recordedTranscript && onLaunchedThreadRecorded) {
+      await publication.publishOnce("transcript-notification", async () => {
+        try {
+          await onLaunchedThreadRecorded({ backend: sourceThread.backend, threadId: sourceThread.threadId, launchId });
+          return true;
+        } catch (error) {
+          log.warn("failed to publish create_instance_thread launched thread", {
+            backend: sourceThread.backend,
+            error: error instanceof Error ? error.message : String(error),
+            launchId,
+            threadId: sourceThread.threadId,
+          });
+          return false;
+        }
       });
     }
   }
@@ -1433,14 +1467,19 @@ function classifyFederationToolError(error: unknown): PwrAgentFederationErrorCod
 }
 
 async function rememberTarget(
-  targetStore: RemoteThreadTargetStore | undefined,
+  targetStore: FederationAgentThreadStore | undefined,
   target: Parameters<RemoteThreadTargetStore["rememberRemoteThreadTarget"]>[0],
-): Promise<void> {
+): Promise<boolean> {
   if (!targetStore) {
-    return;
+    return true;
   }
   try {
-    await targetStore.rememberRemoteThreadTarget(target);
+    if (targetStore.recordRemoteLaunchTargetOnce) {
+      await targetStore.recordRemoteLaunchTargetOnce(target);
+    } else {
+      await targetStore.rememberRemoteThreadTarget(target);
+    }
+    return true;
   } catch (error) {
     log.warn("failed to remember remote thread target", {
       backend: target.backend,
@@ -1448,6 +1487,7 @@ async function rememberTarget(
       instanceId: target.instanceId,
       threadId: target.threadId,
     });
+    return false;
   }
 }
 
@@ -1472,10 +1512,7 @@ async function mountRemoteChildAtGroupingRoot(
     parent: GroupingParent;
     title: string;
   },
-): Promise<"inherent" | "local" | "none" | "remote"> {
-  if (params.parent.instanceId === params.childInstanceId) {
-    return "inherent";
-  }
+): Promise<boolean> {
   const pinParams = {
     instanceId: params.childInstanceId,
     instanceLabel: params.childInstanceLabel,
@@ -1497,9 +1534,10 @@ async function mountRemoteChildAtGroupingRoot(
       params.localInstanceId,
       (parent) => updatedParentOrders.push(parent),
     );
-    if (!mounted) {
-      return "none";
+    if (mounted === undefined) {
+      return false;
     }
+    if (!mounted) return true;
     try {
       await onRemoteChildMounted?.({
         instanceId: params.childInstanceId,
@@ -1515,7 +1553,7 @@ async function mountRemoteChildAtGroupingRoot(
         threadId: params.childThreadId,
       });
     }
-    return "local";
+    return true;
   }
 
   try {
@@ -1527,7 +1565,7 @@ async function mountRemoteChildAtGroupingRoot(
       instanceLabel: params.childInstanceLabel,
       summary: buildRemoteChildSummary(pinParams),
     });
-    return "remote";
+    return true;
   } catch (error) {
     log.warn("failed to mount child on remote group root", {
       childInstanceId: params.childInstanceId,
@@ -1536,7 +1574,7 @@ async function mountRemoteChildAtGroupingRoot(
       parentInstanceId: params.parent.instanceId,
       parentThreadId: params.parent.threadId,
     });
-    return "none";
+    return false;
   }
 }
 
@@ -1577,20 +1615,18 @@ async function rememberRemoteChildPin(
     backend: PwrAgentFederationContext["backend"];
     parentThreadId: string;
   }) => void,
-): Promise<boolean> {
-  if (!targetStore?.addRemoteThreadPin) {
-    return false;
+): Promise<boolean | undefined> {
+  if (!targetStore?.addRemoteChildMountOnce) {
+    return undefined;
   }
   try {
-    await targetStore.addRemoteThreadPin({
+    return await targetStore.addRemoteChildMountOnce({
       ref: buildFederatedThreadRef(params),
       instanceLabel: params.instanceLabel,
-      pinnedVia: "child",
       summary: buildRemoteChildSummary(params),
       ...(localInstanceId ? { localInstanceId } : {}),
       ...(onLocalParentSubthreadOrderUpdated ? { onLocalParentSubthreadOrderUpdated } : {}),
     });
-    return true;
   } catch (error) {
     log.warn("failed to mount remotely created child thread", {
       backend: params.backend,
@@ -1598,6 +1634,6 @@ async function rememberRemoteChildPin(
       instanceId: params.instanceId,
       threadId: params.threadId,
     });
-    return false;
+    return undefined;
   }
 }

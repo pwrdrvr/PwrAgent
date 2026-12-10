@@ -14,12 +14,15 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { MockBackendClient } from "./helpers/backend-registry-fixture";
 import { createTempStateDb } from "./sqlite-test-utils";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
 let stateDb: StateDb;
 let store: SqliteOverlayStore;
 let tempDir: string;
 
 beforeEach(() => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const fixture = createTempStateDb("pwragent-launched-threads-test-");
   tempDir = fixture.tempDir;
   stateDb = StateDb.open(fixture.dbPath);
@@ -28,6 +31,7 @@ beforeEach(() => {
 
 afterEach(() => {
   stateDb.close();
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -132,17 +136,54 @@ describe("SqliteOverlayStore - launchedThreadLog", () => {
 });
 
 describe("create_instance_thread launchedThreadLog recording", () => {
+  it.each([false, true])("completes a child mount once and preserves viewer preferences (placeholder=%s)", async (placeholder) => {
+    const request = {
+      ref: { backend: "codex" as const, threadId: "new-child", target: { scope: "remote" as const, instanceId: "child-owner" } },
+      instanceLabel: "Child owner", localInstanceId: "viewer",
+      summary: { source: "codex" as const, id: "new-child", title: "Test child", titleSource: "fallback" as const, linkedDirectories: [], inbox: { inInbox: false },
+        parentThreadId: "local-parent", parentThreadBackend: "codex" as const, parentThreadInstanceId: "viewer" },
+      onLocalParentSubthreadOrderUpdated: vi.fn(),
+    };
+    const mount = () => store.addRemoteChildMountOnce(request);
+    if (placeholder) {
+      await store.addRemoteThreadPin({ ref: request.ref, instanceLabel: request.instanceLabel });
+      await store.setRemoteThreadLocalPin({ ref: request.ref, pinned: true });
+    }
+    const priorPin = await store.readRemoteThreadPin(request.ref);
+    const first = await measureSqliteWrites(mount);
+    if (!placeholder) await store.setRemoteThreadLocalPin({ ref: request.ref, pinned: true });
+    const initialPin = await store.readRemoteThreadPin(request.ref);
+    const redelivery = await measureSqliteWrites(mount);
+    expect(first.result).toBe(true);
+    expect(first.writes.commits).toBe(1);
+    expect(initialPin?.summary).toEqual(request.summary);
+    if (placeholder) {
+      expectSqliteWriteBudget({ scenario: "federation-child-mount-complete-placeholder", writes: first.writes,
+        note: "Hydrate the existing link-only pin and add it to the parent's order in one commit." });
+      expect(priorPin?.localPinnedRank).toBeDefined();
+      expect(initialPin?.localPinnedRank).toBe(priorPin?.localPinnedRank);
+      expect(initialPin?.pinnedVia).toBe(priorPin?.pinnedVia);
+      expect(initialPin?.mountToken).toBe(priorPin?.mountToken);
+      expect(initialPin?.addedAt).toBe(priorPin?.addedAt);
+    }
+    expect(await store.getThreadOverlayState({ backend: "codex", threadId: "local-parent" }))
+      .toMatchObject({ subthreadOrder: ["new-child"] });
+    expect(redelivery.result).toBe(false);
+    expect(await store.readRemoteThreadPin(request.ref)).toEqual(initialPin);
+    expect(request.onLocalParentSubthreadOrderUpdated).toHaveBeenCalledOnce();
+    expectSqliteWriteBudget({ scenario: "federation-child-mount-redelivery", writes: redelivery.writes,
+      note: "A lost acknowledgement repeats the mount RPC, but the existing viewer pin costs zero writes." });
+  });
+
   function buildFederationCase(options?: {
     operatorApproved?: boolean;
     resolveMessageOrigin?: () => { kind: "pwragent" };
+    useRealStore?: true;
+    useRealTarget?: true;
+    placementDenial?: () => Promise<string | null>;
   }) {
-    const appendLaunchedThread = vi.fn<
-      (params: {
-        backend: string;
-        threadId: string;
-        launch: ThreadLaunchedThread;
-      }) => Promise<void>
-    >(async () => undefined);
+    const recordLaunchedThreadOnce = vi.fn(async (params: Parameters<SqliteOverlayStore["recordLaunchedThreadOnce"]>[0]) =>
+      options?.useRealStore ? store.recordLaunchedThreadOnce(params) : true);
     const onLaunchedThreadRecorded = vi.fn(async () => undefined);
     const materializeDirectoryLaunchpad = vi.fn(async () => ({
       backend: "claude" as const,
@@ -206,21 +247,27 @@ describe("create_instance_thread launchedThreadLog recording", () => {
       }),
       targetStore: {
         listRemoteThreadTargets: vi.fn(async () => []),
-        rememberRemoteThreadTarget: vi.fn(async (params) => ({
-          ...params,
-          observedAt: params.observedAt ?? 1_000,
-        })),
-        appendLaunchedThread,
+        rememberRemoteThreadTarget: vi.fn(async (params) => options?.useRealTarget
+          ? store.rememberRemoteThreadTarget(params)
+          : { ...params, firstSeenAt: 1_000, lastSeenAt: 1_000 }),
+        ...(options?.useRealTarget ? {
+          recordRemoteLaunchTargetOnce: (params: Parameters<SqliteOverlayStore["recordRemoteLaunchTargetOnce"]>[0]) =>
+            store.recordRemoteLaunchTargetOnce(params),
+        } : {}),
+        recordLaunchedThreadOnce,
       },
       onLaunchedThreadRecorded,
       resolveCallerExecutionMode: () => "default",
+      placementDenial: options?.placementDenial,
       ...(options?.operatorApproved ? { operatorApproved: true } : {}),
       ...(options?.resolveMessageOrigin ? { resolveMessageOrigin: options.resolveMessageOrigin } : {}),
     });
 
     return {
-      appendLaunchedThread,
+      recordLaunchedThreadOnce,
       onLaunchedThreadRecorded,
+      materializeDirectoryLaunchpad,
+      mountCreatedThreadOnTurnViewers: runtime.mountCreatedThreadOnTurnViewers,
       invoke: () =>
         handler({
           operation: "create_instance_thread",
@@ -228,6 +275,7 @@ describe("create_instance_thread launchedThreadLog recording", () => {
             backend: "codex",
             threadId: "parent-thread-1",
             turnId: "turn-1",
+            callId: "call-1",
           },
           args: {
             instanceId: "peer-m3",
@@ -238,12 +286,83 @@ describe("create_instance_thread launchedThreadLog recording", () => {
     };
   }
 
+  it("keeps one transcript write and event when the destination repeats its launch receipt", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    onTestFinished(() => { now.mockRestore(); });
+    const scenario = buildFederationCase({ useRealStore: true });
+    const source = { backend: "codex" as const, threadId: "parent-thread-1" };
+    const first = await measureSqliteWrites(() => scenario.invoke());
+    const before = await store.getThreadOverlayState(source);
+    now.mockReturnValue(2_000);
+    const coldSource = buildFederationCase({ useRealStore: true });
+    const replay = await measureSqliteWrites(() => Promise.all([scenario.invoke(), scenario.invoke(), coldSource.invoke()]));
+    const burst = await measureSqliteWrites(() => Promise.all(Array.from({ length: 16 }, coldSource.invoke)));
+    const after = await store.getThreadOverlayState(source);
+    expect(before?.launchedThreadLog?.map(({ occurredAt }) => occurredAt)).toEqual([1_000]);
+    expect(after?.launchedThreadLog).toEqual(before?.launchedThreadLog);
+    expect(replay.result).toEqual([first.result, first.result, first.result]);
+    expect(burst.result).toEqual(Array.from({ length: 16 }, () => first.result));
+    expect(burst.writes.commits).toBe(0);
+    expect(scenario.onLaunchedThreadRecorded).toHaveBeenCalledOnce();
+    expect(coldSource.onLaunchedThreadRecorded).not.toHaveBeenCalled();
+    expectSqliteWriteBudget({ scenario: "federation-launch-record-first", writes: first.writes,
+      note: "One source transcript commit for an accepted launch, about 1.65 MB/day at 100 starts/day." });
+    expectSqliteWriteBudget({ scenario: "federation-launch-record-redelivery", writes: replay.writes,
+      note: "Concurrent redeliveries, including from a cold source handler, write zero source transcript commits." });
+  });
+
+  it("checks placement again before replay can reach the owner or publish", async () => {
+    const placementDenial = vi.fn<() => Promise<string | null>>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue("Messaging placement is no longer authorized");
+    const scenario = buildFederationCase({ placementDenial });
+    expect(await scenario.invoke()).toMatchObject({ ok: true });
+    expect(await scenario.invoke()).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    expect(placementDenial).toHaveBeenCalledTimes(2);
+    expect(scenario.materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
+    expect(scenario.mountCreatedThreadOnTurnViewers).toHaveBeenCalledOnce();
+    expect(scenario.onLaunchedThreadRecorded).toHaveBeenCalledOnce();
+  });
+
+  it("retries a rejected transcript notification once across concurrent receipts with zero SQLite writes", async () => {
+    const scenario = buildFederationCase({ useRealStore: true });
+    scenario.onLaunchedThreadRecorded.mockRejectedValueOnce(new Error("Publication failed"));
+    const first = await scenario.invoke();
+    expect(first).toMatchObject({ ok: true });
+    const source = { backend: "codex" as const, threadId: "parent-thread-1" };
+    const original = await store.getThreadOverlayState(source);
+    const replay = await measureSqliteWrites(() => Promise.all([scenario.invoke(), scenario.invoke()]));
+    expect(replay.result).toEqual([first, first]);
+    expect(scenario.onLaunchedThreadRecorded).toHaveBeenCalledTimes(2);
+    expect(scenario.recordLaunchedThreadOnce).toHaveBeenCalledOnce();
+    expect(await store.getThreadOverlayState(source)).toEqual(original);
+    expect(replay.writes.commits).toBe(0);
+    expect(await scenario.invoke()).toEqual(first);
+    expect(scenario.onLaunchedThreadRecorded).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the exact remote link target without a second SQLite commit on cold replay", async () => {
+    const options = { useRealStore: true, useRealTarget: true } as const;
+    const first = await measureSqliteWrites(() => buildFederationCase(options).invoke());
+    expect(first.result).toMatchObject({ ok: true });
+    expectSqliteWriteBudget({ scenario: "federation-launch-remote-first", writes: first.writes,
+      note: "First remote launch writes its route and source transcript, about 2.89 MB/day at 100 starts/day." });
+    const identity = { backend: "claude", threadId: "remote-child-7" } as const;
+    const original = await store.listRemoteThreadTargets(identity);
+    expect(original).toEqual([expect.objectContaining({ instanceId: "peer-m3" })]);
+    const coldReplay = await measureSqliteWrites(() => buildFederationCase(options).invoke());
+    expect(coldReplay.result).toMatchObject({ ok: true });
+    expectSqliteWriteBudget({ scenario: "federation-launch-remote-cold-redelivery", writes: coldReplay.writes,
+      note: "Cold replay writes zero source commits, including the exact remote link target." });
+    expect(await store.listRemoteThreadTargets(identity)).toEqual(original);
+  });
+
   it("records compact launchedThreadLog metadata (never prompt text) and emits notification for agent calls", async () => {
     const scenario = buildFederationCase();
     const response = await scenario.invoke();
     expect(response).toMatchObject({ ok: true });
-    expect(scenario.appendLaunchedThread).toHaveBeenCalledTimes(1);
-    const recordedCall = scenario.appendLaunchedThread.mock.calls[0]?.[0];
+    expect(scenario.recordLaunchedThreadOnce).toHaveBeenCalledTimes(1);
+    const recordedCall = scenario.recordLaunchedThreadOnce.mock.calls[0]?.[0];
     expect(recordedCall).toBeDefined();
     expect(recordedCall).toMatchObject({
       backend: "codex",
@@ -267,14 +386,14 @@ describe("create_instance_thread launchedThreadLog recording", () => {
   it("skips launchedThreadLog recording for operator to-do dispatch and ephemeral Star Map intake", async () => {
     const todoDispatch = buildFederationCase({ operatorApproved: true });
     expect(await todoDispatch.invoke()).toMatchObject({ ok: true });
-    expect(todoDispatch.appendLaunchedThread).not.toHaveBeenCalled();
+    expect(todoDispatch.recordLaunchedThreadOnce).not.toHaveBeenCalled();
     expect(todoDispatch.onLaunchedThreadRecorded).not.toHaveBeenCalled();
 
     const intake = buildFederationCase({
       resolveMessageOrigin: () => ({ kind: "pwragent" }),
     });
     expect(await intake.invoke()).toMatchObject({ ok: true });
-    expect(intake.appendLaunchedThread).not.toHaveBeenCalled();
+    expect(intake.recordLaunchedThreadOnce).not.toHaveBeenCalled();
     expect(intake.onLaunchedThreadRecorded).not.toHaveBeenCalled();
   });
 });
