@@ -398,7 +398,7 @@ describe("Jira writes", () => {
   // A write that fails may still have landed, so it is never replayed on
   // another connection: each write tool runs at most once per operation.
   it("never repeats a failed write on another connection", async () => {
-    type WriteCase = { tool: string; run: (tracker: ReturnType<typeof trackerFor>) => Promise<void> };
+    type WriteCase = { tool: string; run: (tracker: ReturnType<typeof trackerFor>) => Promise<unknown> };
     const cases: WriteCase[] = [
       { tool: "transitionJiraIssue", run: (tracker) => tracker.transitionState({ ...write, nextState: "in_progress", reason: "x" }) },
       { tool: "addCommentToJiraIssue", run: (tracker) => tracker.postComment({ ...write, body: "hello" }) },
