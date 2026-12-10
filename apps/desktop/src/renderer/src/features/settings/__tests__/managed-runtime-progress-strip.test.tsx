@@ -33,7 +33,7 @@ describe("ManagedRuntimeProgressStrip", () => {
       "aria-valuenow",
       "25",
     );
-    expect(screen.getByText("Downloading")).toBeInTheDocument();
+    expect(screen.getByText("· 25%")).toBeVisible();
     expect(screen.getByText("v1")).toBeInTheDocument();
     expect(screen.getByRole("listitem", { current: "step" })).toHaveAccessibleName(
       "Download, in progress",

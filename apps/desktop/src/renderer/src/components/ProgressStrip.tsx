@@ -36,7 +36,7 @@ const STEP_STATE_LABEL = {
 
 export function ProgressStrip(props: {
   tone: ProgressStripTone;
-  eyebrow: string;
+  eyebrow: ReactNode;
   /** Version or release tag, beside the eyebrow once one is known. */
   tag?: string;
   /** The phase message, or the byte meter when `lineIsMeter`. */

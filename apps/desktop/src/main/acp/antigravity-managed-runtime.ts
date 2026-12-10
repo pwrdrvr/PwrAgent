@@ -233,11 +233,19 @@ async function* fetchBody(
   byteLimit: number,
   signal: AbortSignal,
   fetchRelease: typeof globalThis.fetch,
+  onContentLength?: (bytes: number) => void,
 ): AsyncGenerator<Buffer> {
   const response = await fetchRelease(url, { redirect: "error", signal });
-  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > byteLimit) {
+  const contentLength = Number(response.headers.get("content-length"));
+  if (!response.ok || !response.body || contentLength > byteLimit) {
     await response.body?.cancel();
     throw new Error(`Antigravity release download failed or exceeded its size limit (HTTP ${response.status}).`);
+  }
+  const encoding = response.headers.get("content-encoding");
+  // Fetch may decode the response, so an encoded length may differ from the streamed bytes.
+  if (Number.isSafeInteger(contentLength) && contentLength > 0
+    && (encoding === null || encoding.toLowerCase() === "identity")) {
+    onContentLength?.(contentLength);
   }
   const body = Readable.fromWeb(response.body as unknown as NodeReadableStream<Uint8Array>, { signal });
   let bytesRead = 0;
@@ -256,8 +264,10 @@ async function downloadArchive(
   progress?: ManagedRuntimeProgressReporter,
 ): Promise<void> {
   const hash = createHash("sha512");
-  const reportBytes = progress?.downloading(release.version);
-  const source = fetchBody(release.url, MAX_RUNTIME_BYTES, signal, fetchRelease);
+  let reportBytes = progress?.downloading(release.version);
+  const source = fetchBody(release.url, MAX_RUNTIME_BYTES, signal, fetchRelease, (contentLength) => {
+    reportBytes = progress?.downloading(release.version, contentLength);
+  });
   await pipeline(source, async function* (chunks) {
     for await (const chunk of chunks) {
       hash.update(chunk);

@@ -8,6 +8,7 @@ import path from "node:path";
 import fc from "fast-check";
 import { create } from "tar";
 import { describe, expect, it, vi } from "vitest";
+import type { ManagedRuntimeProgress } from "../../shared/managed-runtime-progress";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import { discoverLocalAcpAgentRecords } from "../acp/acp-instance-discovery";
 import {
@@ -18,6 +19,7 @@ import {
   type ManagedAntigravityRuntime,
 } from "../acp/antigravity-managed-runtime";
 import { pruneAntigravityRuntime, withAntigravityRuntimeLock } from "../acp/antigravity-runtime-retention";
+import { createManagedRuntimeProgressReporter, subscribeManagedRuntimeProgress } from "../managed-runtime-progress";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 
 const appleSilicon = { platform: "darwin", arch: "arm64" } as const;
@@ -74,6 +76,43 @@ it("keeps unsupported platforms off the release feed", async () => {
 });
 
 describe.skipIf(process.platform === "win32")("managed Antigravity activation", () => {
+  it.each(["known", "missing", "encoded"] as const)("reports download bytes with a %s archive length", async (length) => {
+    await withRuntimeRoot(async (directory) => {
+      const archive = await makeArchive(directory);
+      const version = "1.5.28";
+      const fetchRelease = releaseFetch(archive, version);
+      const fetch: typeof globalThis.fetch = async (request, init) => {
+        const response = await fetchRelease(request, init);
+        if (request !== manifestUrl && length !== "missing") {
+          response.headers.set("content-length", String(length === "encoded" ? 1 : archive.byteLength));
+          if (length === "encoded") response.headers.set("content-encoding", "gzip");
+        }
+        return response;
+      };
+      let now = 0;
+      const progress = createManagedRuntimeProgressReporter("antigravity", () => {
+        now += 250;
+        return now;
+      });
+      const onProgress = vi.fn<(event: ManagedRuntimeProgress) => void>();
+      const unsubscribe = subscribeManagedRuntimeProgress(onProgress);
+      try {
+        await installManagedAntigravityRuntime({
+          ...appleSilicon, rootDir: path.join(directory, "managed"), fetch, progress, verify: async () => {},
+        });
+        const downloads = onProgress.mock.calls.map(([event]) => event).filter((event) => event.phase === "downloading");
+        expect(downloads.at(-1)).toMatchObject({
+          runtime: "antigravity", tag: version, receivedBytes: archive.byteLength,
+        });
+        // Only the length of the bytes delivered to the installer can determine download progress.
+        expect(downloads.at(-1)?.totalBytes).toBe(length === "known" ? archive.byteLength : undefined);
+      } finally {
+        unsubscribe();
+        progress.idle();
+      }
+    });
+  });
+
   it("protects relative profile pins resolved through a different login-shell PATH", async () => {
     await withRuntimeRoot(async (directory) => {
       const archive = await makeArchive(directory);

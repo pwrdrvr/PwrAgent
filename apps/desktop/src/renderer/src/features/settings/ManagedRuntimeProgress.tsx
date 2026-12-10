@@ -117,7 +117,12 @@ export function ManagedRuntimeProgressStrip(props: {
   const busy = copy.tone === "busy";
   return (
     <ProgressStrip
-      eyebrow={copy.eyebrow}
+      eyebrow={(
+        <>
+          {copy.eyebrow}
+          {copy.percent === undefined ? null : <span aria-hidden="true">{` · ${copy.percent}%`}</span>}
+        </>
+      )}
       line={copy.message ?? copy.meter}
       lineIsMeter={copy.message === undefined && copy.meter !== undefined}
       reservedLines={managedRuntimeStatusLines(props.progress.runtime)}
