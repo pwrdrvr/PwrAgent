@@ -9,15 +9,19 @@ import { expect, test, type Page } from "@playwright/test";
 
 type Theme = "dark" | "light";
 
-async function openNav(page: Page, options: { theme?: Theme; height?: number } = {}) {
-  await page.setViewportSize({ width: 1200, height: options.height ?? 1100 });
-  await page.goto(`/settings-nav.html?theme=${options.theme ?? "dark"}`);
-  await expect(page.locator(".settings-nav__button").first()).toBeVisible();
-  // Expanding a group must compare against the same font metrics as its collapsed baseline.
+async function waitForSettingsLayout(page: Page) {
+  // The baseline and the post-interaction layout must use the same font metrics.
   await page.evaluate(async () => {
     await document.fonts.ready;
     await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
   });
+}
+
+async function openNav(page: Page, options: { theme?: Theme; height?: number } = {}) {
+  await page.setViewportSize({ width: 1200, height: options.height ?? 1100 });
+  await page.goto(`/settings-nav.html?theme=${options.theme ?? "dark"}`);
+  await expect(page.locator(".settings-nav__button").first()).toBeVisible();
+  await waitForSettingsLayout(page);
 }
 
 type RowBox = { label: string; category: string; top: number; bottom: number };
@@ -192,6 +196,7 @@ async function openSearch(
   await page.goto(`/settings-nav.html?${query}`);
   const field = page.getByRole("combobox", { name: "Search settings" });
   await expect(field).toBeVisible();
+  await waitForSettingsLayout(page);
   return field;
 }
 
