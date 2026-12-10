@@ -79,12 +79,10 @@ async function openActiveTurn(initial: AppServerThreadActivityEntry[]) {
   const view = renderHook(() => useThreadSessionState({ desktopApi, thread }));
   await act(async () => {});
   expect(view.result.current.activeTurnId).toBe(turn.id);
-  const sendItem = (item: Record<string, unknown>) => emit({
-    backend,
-    notification: {
-      method: "item/completed",
-      params: { threadId: thread.id, turnId: turn.id, item },
-    },
+  const notify = (notification: AgentEvent["notification"]) => emit({ backend, notification });
+  const sendItem = (item: { id: string; type: string } & Record<string, unknown>) => notify({
+    method: "item/completed",
+    params: { threadId: thread.id, turnId: turn.id, item },
   });
   return {
     commands: () => readCommands(view.result.current.entries),
@@ -94,8 +92,17 @@ async function openActiveTurn(initial: AppServerThreadActivityEntry[]) {
       backend,
     }).flatMap((item) => item.type === "entry" ? [item.entry]
       : item.type === "workPhaseGroup" ? item.entries : [])),
-    complete: ({ id, text }: typeof progress) => sendItem({
+    complete: ({ id, text, output }: typeof progress & { output?: string }) => sendItem({
       id, type: "commandExecution", status: "completed", command: text, commandSource: "shell",
+      ...(output !== undefined ? { data: { output } } : {}),
+    }),
+    finishTurn: () => notify({
+      method: "turn/completed",
+      params: {
+        threadId: thread.id,
+        turnId: turn.id,
+        turn: { ...turn, status: "completed", output: [{ type: "text", text: "Benchmark checked." }] },
+      },
     }),
     separateCommands: (id: string) => sendItem({ id, type: "reasoning", summary: ["Checking results"] }),
     reload: async (entries: AppServerThreadActivityEntry[]) => {
@@ -140,6 +147,44 @@ it("keeps a repeated Antigravity command through a lagging read until its ID is 
     acknowledged.details[0]!.status = undefined;
     await view.reload([completedCommand(earlier), acknowledged]);
     expect(view.commands()).toEqual([earlier, { ...progress, output }]);
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps live Antigravity command output when a row-only running snapshot settles", async () => {
+  const running = completedCommand(progress, "starting");
+  running.status = "in_progress";
+  running.details[0]!.status = undefined;
+  const view = await openActiveTurn([running]);
+  try {
+    await view.reload([{ ...running, details: [...running.details] }]);
+    const completed = { ...progress, output: "starting\nfinished" };
+
+    act(() => view.complete(completed));
+    expect(view.commands()).toEqual([completed]);
+
+    // The last read only saw a running command. The live completion owns its
+    // terminal output when the turn ends before another read acknowledges it.
+    act(() => view.finishTurn());
+    expect(view.commands()).toEqual([completed]);
+  } finally {
+    view.unmount();
+  }
+});
+
+it.each(["", ":detail"])("deduplicates a live terminal after replay with detail suffix %j", async (suffix) => {
+  const terminal = { id: `acp-terminal:${thread.id}:term-1`, text: "pnpm test" };
+  const replayed = completedCommand(terminal, "all green");
+  replayed.details[0]!.id += suffix;
+  const view = await openActiveTurn([completedCommand(progress)]);
+  try {
+    act(() => view.complete(terminal));
+    expect(view.commands()).toEqual([progress, terminal]);
+
+    await view.reload([completedCommand(progress), replayed]);
+    expect(view.commands()).toEqual([progress, { ...terminal, output: "all green" }]);
+    expect(view.renderedCommands()).toEqual(view.commands());
   } finally {
     view.unmount();
   }

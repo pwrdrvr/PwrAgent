@@ -29,7 +29,7 @@ import {
   canHaveCommandActions,
   firstReplayDetailId,
   hasOpaqueCommandId,
-  markAntigravityCommandIds,
+  normalizeCommandDetailIds,
 } from "./activity-detail-match";
 import {
   safetyReviewStatusText,
@@ -1993,7 +1993,7 @@ function normalizeReadThreadResponse(
   let changed = Boolean(response.display);
   const entries = response.replay.entries.map((entry) => {
     if (entry.type === "activity") {
-      const details = markAntigravityCommandIds(response.backend, entry.details);
+      const details = normalizeCommandDetailIds(response.backend, entry.details, entry.id);
       if (details === entry.details) return entry;
       changed = true;
       return { ...entry, details };
@@ -4846,7 +4846,7 @@ function settleTurnActivity(
   let matchedLiveUpdates: AppServerThreadActivityDetail[] | undefined;
   if (terminalLiveDetailsById?.size) {
     for (const detail of entry.details) {
-      if (detail.status !== "in_progress") {
+      if (readActivityDetailStatus(entry, detail) !== "in_progress") {
         continue;
       }
       const parentId = commandActionParentId(detail);
@@ -10039,7 +10039,7 @@ export function useThreadSessionState(params: {
               turn,
             });
           }
-          const details = item ? markAntigravityCommandIds(
+          const details = item ? normalizeCommandDetailIds(
             event.backend, buildLiveToolDetails(item, undefined, event.notification.method),
           ) : [];
           if (details.length === 0) {
@@ -10765,7 +10765,7 @@ export function useThreadSessionState(params: {
             });
           }
 
-          const details = item ? markAntigravityCommandIds(
+          const details = item ? normalizeCommandDetailIds(
             event.backend, buildLiveToolDetails(item, event.rendererImageParts, event.notification.method),
           ) : [];
           if (details.length > 0) {

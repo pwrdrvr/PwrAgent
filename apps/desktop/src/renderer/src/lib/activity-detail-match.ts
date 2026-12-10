@@ -12,16 +12,23 @@ export function hasOpaqueCommandId(detail: AppServerThreadActivityDetail & Comma
   return detail[opaqueCommandId] === true;
 }
 
-export function markAntigravityCommandIds(
+export function normalizeCommandDetailIds(
   backend: AppServerBackendKind,
   details: AppServerThreadActivityDetail[],
+  replayEntryId?: string,
 ): AppServerThreadActivityDetail[] {
-  if (backend !== "acp:antigravity") return details;
+  if (!backend.startsWith("acp:")) return details;
+  const isAntigravity = backend === "acp:antigravity";
   let marked: AppServerThreadActivityDetail[] | undefined;
   for (const [index, detail] of details.entries()) {
-    if (detail.kind === "write" || hasOpaqueCommandId(detail)) continue;
+    const isAcpTerminal = detail.kind === "command" && detail.id.startsWith("acp-terminal:");
+    if (detail.kind === "write" || (!isAntigravity && !isAcpTerminal)) continue;
+    // Older owners can still send the synthetic detail suffix on replay.
+    const id = isAcpTerminal && replayEntryId && detail.id === `${replayEntryId}:detail`
+      ? replayEntryId : detail.id;
+    if (id === detail.id && hasOpaqueCommandId(detail)) continue;
     marked ??= details.slice();
-    const next: AppServerThreadActivityDetail & CommandIdentity = { ...detail, [opaqueCommandId]: true };
+    const next: AppServerThreadActivityDetail & CommandIdentity = { ...detail, id, [opaqueCommandId]: true };
     marked[index] = next;
   }
   return marked ?? details;
