@@ -219,9 +219,12 @@ export function applyWindowSecurityHardening(window: BrowserWindow): void {
   const log = getMainLogger("pwragent:window-guards");
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalOpenUrl(url)) {
-      // openExternal logs a link no browser accepted; a new-window request
-      // has no caller to report it to.
-      void openExternal(url).catch(() => {});
+      // A new-window request has no caller to report a failed open to.
+      void openExternal(url).catch((error: unknown) => {
+        log.warn("renderer external URL open failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     } else {
       log.warn("blocked renderer external URL open");
     }
