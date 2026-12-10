@@ -33,11 +33,22 @@ describe("ManagedRuntimeProgressStrip", () => {
       "aria-valuenow",
       "25",
     );
-    expect(screen.getByText("Downloading")).toBeInTheDocument();
+    expect(screen.getByText("· 25%")).toBeVisible();
     expect(screen.getByText("v1")).toBeInTheDocument();
     expect(screen.getByRole("listitem", { current: "step" })).toHaveAccessibleName(
       "Download, in progress",
     );
+  });
+
+  it("shows 99% at 199 of 200 bytes and 100% once all bytes arrive", () => {
+    const { rerender } = render(
+      <ManagedRuntimeProgressStrip progress={progress({ receivedBytes: 199, totalBytes: 200 })} />,
+    );
+    expect(screen.getByText("· 99%")).toBeVisible();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "99");
+
+    rerender(<ManagedRuntimeProgressStrip progress={progress({ receivedBytes: 200, totalBytes: 200 })} />);
+    expect(screen.getByText("· 100%")).toBeVisible();
   });
 
   it("gives a sweep an indeterminate progressbar, named for the phase, with no value", () => {

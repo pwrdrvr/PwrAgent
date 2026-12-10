@@ -55,8 +55,8 @@ function publish(
 
 export type ManagedRuntimeProgressReporter = {
   checking(): void;
-  /** Begin the download phase; returns the meter the archive stream feeds. */
-  downloading(tag: string, totalBytes?: number): (chunkBytes: number) => void;
+  /** Begin the download phase. The meter can learn the total from the archive stream. */
+  downloading(tag: string, totalBytes?: number): (chunkBytes: number, totalBytes?: number) => void;
   verifying(tag: string): void;
   unpacking(tag: string): void;
   activating(tag: string): void;
@@ -88,9 +88,10 @@ export function createManagedRuntimeProgressReporter(
       phase = "checking";
       publish(runtime, { phase: "checking" }, now());
     },
-    downloading(tag, totalBytes) {
+    downloading(tag, initialTotalBytes) {
       phase = "downloading";
       const startedAt = now();
+      let totalBytes = initialTotalBytes;
       let received = 0;
       let lastReportAt = startedAt;
       let lastReportBytes = 0;
@@ -109,7 +110,8 @@ export function createManagedRuntimeProgressReporter(
         );
       };
       report(startedAt);
-      return (chunkBytes) => {
+      return (chunkBytes, archiveBytes) => {
+        totalBytes ??= archiveBytes;
         received += chunkBytes;
         const at = now();
         if (at - lastReportAt < DOWNLOAD_REPORT_INTERVAL_MS) return;
