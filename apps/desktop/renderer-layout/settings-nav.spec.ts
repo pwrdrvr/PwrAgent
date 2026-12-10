@@ -13,6 +13,11 @@ async function openNav(page: Page, options: { theme?: Theme; height?: number } =
   await page.setViewportSize({ width: 1200, height: options.height ?? 1100 });
   await page.goto(`/settings-nav.html?theme=${options.theme ?? "dark"}`);
   await expect(page.locator(".settings-nav__button").first()).toBeVisible();
+  // Expanding a group must compare against the same font metrics as its collapsed baseline.
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
 }
 
 type RowBox = { label: string; category: string; top: number; bottom: number };
