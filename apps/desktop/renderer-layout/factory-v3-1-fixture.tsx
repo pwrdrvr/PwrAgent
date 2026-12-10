@@ -47,6 +47,9 @@ const LINEAR_PROJECT_NAMES = [
   "Vesper", "Willow", "Xenon", "Yarrow", "Zephyr", "Alder", "Basalt", "Cobalt", "Delta", "Ember",
 ];
 const selectedLinearProject = new Map<string, string | null>();
+// A machine with Atlassian Rovo MCP configured; without it the fixture shows no Jira at all.
+const atlassianFixture = params.get("atlassian") === "1";
+const selectedAtlassianScope = new Map<string, { site: string | null; project: string | null }>();
 const errorBanner = params.get("errorBanner") === "1";
 const withLocalItem = params.get("local") === "1";
 const withSpecRun = params.get("spec") === "1";
@@ -658,7 +661,51 @@ const api: Partial<DesktopApi> = {
     }
     : { teams: [{ key: "AST", name: "Aster Engineering" }] }
     : undefined,
+  readFactoryAtlassianScopeOptions: atlassianFixture ? async (site) => site
+    ? {
+      projects: site === "acme-ops.atlassian.net"
+        ? [{ key: "OPS", name: "Operations" }]
+        : [{ key: "ACME", name: "Acme Web" }, { key: "MOB", name: "Acme Mobile" }],
+    }
+    : {
+      sites: [
+        { id: "c-acme", site: "acme.atlassian.net", name: "Acme" },
+        { id: "c-ops", site: "acme-ops.atlassian.net", name: "Acme Operations" },
+      ],
+    }
+    : undefined,
   factoryDeliveryLoop: async (req) => {
+    if (atlassianFixture) {
+      const scope = selectedAtlassianScope.get(req.projectKey) ?? { site: "acme.atlassian.net", project: "ACME" };
+      if (req.action === "set_atlassian_scope") {
+        if (req.atlassianSite !== undefined) scope.site = req.atlassianSite;
+        if (req.atlassianProjectKey !== undefined) scope.project = req.atlassianProjectKey;
+      }
+      selectedAtlassianScope.set(req.projectKey, scope);
+      return {
+        projectKey: req.projectKey,
+        linearConnected: false,
+        githubConnected: true,
+        atlassianConnected: true,
+        availableTrackers: { local: true, github: true, linear: false, atlassian: true },
+        liveExecutionAvailable: true,
+        config: {
+          ...defaultFactoryDeliveryLoopConfig(req.projectKey),
+          atlassianSite: scope.site,
+          atlassianProjectKey: scope.project,
+          enrolled: true,
+          mode: "live",
+          enabledTrackers: ["local", "atlassian"],
+        },
+        atlassianIssueCounts: {
+          todo: 0,
+          otherStatuses: [{ name: "Backlog", count: 4 }, { name: "In Progress", count: 2 }],
+          truncated: false,
+        },
+        atlassianPrdScope: { confluenceSpace: "PRD", prdPages: ["327681", "327702"] },
+        issues: [],
+      };
+    }
     if (linearScopeFixture) {
       if (req.action === "set_linear_scope" && req.linearProjectId !== undefined) {
         selectedLinearProject.set(req.projectKey, req.linearProjectId);

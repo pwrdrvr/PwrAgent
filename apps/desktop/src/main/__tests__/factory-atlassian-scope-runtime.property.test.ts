@@ -1,0 +1,285 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import type { FactoryDeliveryLoopStore } from "@pwragent/owner-core/factory-delivery-loop";
+import { parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import {
+  createEmptyDeliveryLoopAttempts,
+  type FactoryDeliveryLoopCommand,
+  type FactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopIssueInput,
+  type FactoryDeliveryLoopTrackerAvailability,
+} from "@pwragent/shared/factory-delivery-loop";
+import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
+
+const PROJECT_KEY = "directory:/example/aster";
+const SOURCE = { ref: "refs/remotes/origin/main", commitOid: "b".repeat(40), found: true };
+const PRD_URL = "https://acme.atlassian.net/wiki/spaces/ENG/pages/123456/Checkout+PRD";
+
+type ScopeField = "atlassianSite" | "atlassianProjectKey" | "atlassianJql";
+const SCOPE_FIELDS: readonly ScopeField[] = ["atlassianSite", "atlassianProjectKey", "atlassianJql"];
+
+interface RepoScope {
+  atlassianSite?: string;
+  atlassianProjectKey?: string;
+  atlassianJql?: string;
+  confluenceSpace?: string;
+  prdPages?: string[];
+}
+
+function createMemoryStore(seed: FactoryDeliveryLoopIssueInput[] = []): FactoryDeliveryLoopStore & {
+  configs: Map<string, FactoryDeliveryLoopConfig>;
+} {
+  const configs = new Map<string, FactoryDeliveryLoopConfig>();
+  const issues = new Map<string, FactoryDeliveryLoopIssueInput[]>([[PROJECT_KEY, seed]]);
+  return {
+    configs,
+    readConfig: (projectKey) => configs.get(projectKey),
+    updateConfig: (projectKey, update) => {
+      const current = configs.get(projectKey);
+      const config = update(current);
+      if (config === current) return { config, changed: false };
+      configs.set(projectKey, config);
+      return { config, changed: true };
+    },
+    saveConfig: (config) => {
+      configs.set(config.projectKey, config);
+      return true;
+    },
+    listIssues: (projectKey) => issues.get(projectKey) ?? [],
+    saveIssuesBatch: (projectKey, next) => {
+      issues.set(projectKey, [...(issues.get(projectKey) ?? []), ...next]);
+      return next.length;
+    },
+  };
+}
+
+function repoPolicy(scope: RepoScope): ParsedFactoryPolicy {
+  const lines = ["---", "intake:"];
+  if (scope.atlassianSite) lines.push(`  atlassian_site: ${scope.atlassianSite}`);
+  if (scope.atlassianProjectKey) lines.push(`  atlassian_project: ${scope.atlassianProjectKey}`);
+  if (scope.atlassianJql) lines.push(`  atlassian_jql: '${scope.atlassianJql}'`);
+  if (scope.confluenceSpace) lines.push(`  confluence_space: ${scope.confluenceSpace}`);
+  if (scope.prdPages) lines.push(`  atlassian_prd_pages: [${scope.prdPages.map((page) => `"${page}"`).join(", ")}]`);
+  lines.push("  label: agent-ready", "---", "");
+  return parseFactoryPolicy(lines.join("\n"), SOURCE);
+}
+
+function availability(atlassian: boolean): FactoryDeliveryLoopTrackerAvailability {
+  return { local: true, github: true, linear: false, atlassian };
+}
+
+function createRuntime(options: {
+  policy: () => ParsedFactoryPolicy;
+  atlassian?: boolean;
+  seed?: FactoryDeliveryLoopIssueInput[];
+}) {
+  const store = createMemoryStore(options.seed);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    readRepoPolicy: async () => options.policy(),
+    now: () => ++clock,
+    ports: { dispatchTask: async () => undefined },
+    ...(options.atlassian !== undefined
+      ? { checkTrackerAvailability: async () => availability(options.atlassian!) }
+      : {}),
+  });
+  return { store, runtime };
+}
+
+async function enrollLive(runtime: ReturnType<typeof createRuntime>["runtime"]) {
+  await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+  await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+}
+
+const repoScope: fc.Arbitrary<RepoScope> = fc.record(
+  {
+    atlassianSite: fc.constantFrom("acme.atlassian.net", "lab.atlassian.net"),
+    atlassianProjectKey: fc.constantFrom("ACME", "OPS"),
+    atlassianJql: fc.constantFrom("labels = factory", "component = Web"),
+  },
+  { requiredKeys: [] },
+);
+
+/** One operator scope edit: set or clear one field, or reset to repository defaults. */
+type ScopeEdit =
+  | { kind: "set"; field: ScopeField; value: string }
+  | { kind: "clear"; field: ScopeField }
+  | { kind: "reset" }
+  | { kind: "unrelated"; command: FactoryDeliveryLoopCommand };
+
+const fieldValue: Record<ScopeField, fc.Arbitrary<string>> = {
+  atlassianSite: fc.constantFrom("acme.atlassian.net", "beta.atlassian.net"),
+  atlassianProjectKey: fc.constantFrom("ACME", "BETA", "WEB2"),
+  atlassianJql: fc.constantFrom("labels = factory", "priority = High"),
+};
+
+const scopeEdit: fc.Arbitrary<ScopeEdit> = fc.oneof(
+  fc.constantFrom(...SCOPE_FIELDS).chain((field) => fieldValue[field].map<ScopeEdit>((value) => ({ kind: "set", field, value }))),
+  fc.constantFrom(...SCOPE_FIELDS).map<ScopeEdit>((field) => ({ kind: "clear", field })),
+  fc.constant<ScopeEdit>({ kind: "reset" }),
+  fc.oneof(
+    fc.integer({ min: 1, max: 9 }).map<ScopeEdit>((implement) => ({
+      kind: "unrelated",
+      command: { action: "update_caps", projectKey: PROJECT_KEY, caps: { perTick: { implement } } },
+    })),
+    fc.boolean().map<ScopeEdit>((enabled) => ({
+      kind: "unrelated",
+      command: { action: "set_preflight", projectKey: PROJECT_KEY, enabled },
+    })),
+  ),
+);
+
+function toCommand(edit: ScopeEdit): FactoryDeliveryLoopCommand {
+  switch (edit.kind) {
+    case "set":
+      return { action: "set_atlassian_scope", projectKey: PROJECT_KEY, [edit.field]: edit.value };
+    case "clear":
+      return { action: "set_atlassian_scope", projectKey: PROJECT_KEY, [edit.field]: null };
+    case "reset":
+      return { action: "set_atlassian_scope", projectKey: PROJECT_KEY, usePolicyDefaults: true };
+    case "unrelated":
+      return edit.command;
+  }
+}
+
+function jiraRow(key: string): FactoryDeliveryLoopIssueInput {
+  return {
+    id: `atlassian:acme.atlassian.net:${key}`,
+    key,
+    title: `Deliver ${key}`,
+    source: "atlassian",
+    state: "todo",
+    labels: [],
+    updatedAt: 1,
+    blockedBy: [],
+    preflightStatus: "none",
+    attempts: createEmptyDeliveryLoopAttempts(),
+  };
+}
+
+describe("set_atlassian_scope runtime command", () => {
+  it("agrees with the stored-override model and never leaves Live or enrollment", async () => {
+    await fc.assert(fc.asyncProperty(
+      repoScope,
+      fc.array(scopeEdit, { minLength: 1, maxLength: 8 }),
+      async (repo, edits) => {
+        const policy = repoPolicy(repo);
+        const { store, runtime } = createRuntime({ policy: () => policy });
+        await enrollLive(runtime);
+        // Model: the profile stores a field only after an explicit edit; null is a stored clear.
+        const stored = new Map<ScopeField, string | null>();
+        for (const edit of edits) {
+          if (edit.kind === "set") stored.set(edit.field, edit.value);
+          if (edit.kind === "clear") stored.set(edit.field, null);
+          if (edit.kind === "reset") stored.clear();
+          const result = await runtime.command(toCommand(edit));
+          expect(result.config).toMatchObject({ enrolled: true, mode: "live" });
+
+          const persisted = store.configs.get(PROJECT_KEY);
+          const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+          for (const field of SCOPE_FIELDS) {
+            expect(persisted?.[field]).toBe(stored.has(field) ? stored.get(field) : undefined);
+            const effective = stored.has(field) ? stored.get(field) : repo[field];
+            expect(snapshot.config[field]).toBe(effective);
+            if (edit.kind !== "unrelated") expect(result.config[field]).toBe(effective);
+          }
+          const repoDeclares = SCOPE_FIELDS.some((field) => repo[field] !== undefined);
+          expect(snapshot.configSources?.atlassianScope).toBe(
+            stored.size > 0 ? "profile" : repoDeclares ? "repo" : undefined,
+          );
+          expect(snapshot.configSources?.atlassianScopeOverridesPolicy).toBe(
+            stored.size > 0 && repoDeclares ? true : undefined,
+          );
+        }
+      },
+    ), { numRuns: 40 });
+  });
+
+  it("rejects malformed scope values without changing the stored config", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom<Record<string, unknown>>(
+        { atlassianSite: "https://evil.example/phish" },
+        { atlassianSite: 42 },
+        { atlassianProjectKey: "acme project" },
+        { atlassianProjectKey: "1ACME" },
+        { atlassianJql: "project = ACME ORDER BY created" },
+        { atlassianJql: "(unbalanced" },
+        {},
+        { usePolicyDefaults: true, atlassianProjectKey: "ACME" },
+      ),
+      async (fields) => {
+        const { store, runtime } = createRuntime({ policy: () => repoPolicy({ atlassianProjectKey: "ACME" }) });
+        await enrollLive(runtime);
+        await runtime.command({ action: "set_atlassian_scope", projectKey: PROJECT_KEY, atlassianProjectKey: "OPS" });
+        const before = structuredClone(store.configs.get(PROJECT_KEY));
+        await expect(runtime.command({
+          action: "set_atlassian_scope",
+          projectKey: PROJECT_KEY,
+          ...fields,
+        } as unknown as FactoryDeliveryLoopCommand)).rejects.toThrow();
+        expect(store.configs.get(PROJECT_KEY)).toEqual(before);
+      },
+    ), { numRuns: 8 });
+  });
+
+  it("treats a blank JQL filter as a clear", async () => {
+    const { store, runtime } = createRuntime({ policy: () => repoPolicy({ atlassianJql: "labels = factory" }) });
+    await enrollLive(runtime);
+    const result = await runtime.command({ action: "set_atlassian_scope", projectKey: PROJECT_KEY, atlassianJql: "   " });
+    expect(store.configs.get(PROJECT_KEY)?.atlassianJql).toBeNull();
+    expect(result.config).toMatchObject({ mode: "live", atlassianJql: null });
+  });
+});
+
+describe("Atlassian snapshot visibility", () => {
+  const policyWithPrd = () => repoPolicy({
+    atlassianSite: "acme.atlassian.net",
+    atlassianProjectKey: "ACME",
+    confluenceSpace: "ENG",
+    prdPages: [PRD_URL],
+  });
+
+  it("emits Atlassian fields only when this machine has an Atlassian connection", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom<boolean | undefined>(true, false, undefined),
+      async (atlassian) => {
+        const { runtime } = createRuntime({ policy: policyWithPrd, ...(atlassian !== undefined ? { atlassian } : {}) });
+        await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+        const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+        if (atlassian === true) {
+          expect(snapshot.atlassianConnected).toBe(true);
+          expect(snapshot.atlassianPrdScope).toEqual({ confluenceSpace: "ENG", prdPages: [PRD_URL] });
+        } else {
+          expect(snapshot).not.toHaveProperty("atlassianConnected");
+          expect(snapshot).not.toHaveProperty("atlassianPrdScope");
+          expect(snapshot).not.toHaveProperty("atlassianIssueCounts");
+          expect(snapshot).not.toHaveProperty("atlassianReadFailed");
+        }
+      },
+    ), { numRuns: 6 });
+  });
+
+  it("hides persisted Jira rows outside the configured Jira project", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.uniqueArray(fc.constantFrom("ACME-1", "ACME-2", "OPS-3", "ACMEX-4", "acme-5"), { minLength: 1 }),
+      fc.constantFrom<string | null>("ACME", "OPS", null),
+      async (keys, projectKey) => {
+        const { runtime } = createRuntime({
+          policy: () => repoPolicy({ atlassianSite: "acme.atlassian.net" }),
+          atlassian: true,
+          seed: keys.map(jiraRow),
+        });
+        await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+        await runtime.command({ action: "set_atlassian_scope", projectKey: PROJECT_KEY, atlassianProjectKey: projectKey });
+        const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+        const shown = snapshot.issues.filter((issue) => issue.source === "atlassian").map((issue) => issue.key).sort();
+        const expected = projectKey === null
+          ? []
+          : keys.filter((key) => key.toUpperCase().startsWith(`${projectKey}-`)).sort();
+        expect(shown).toEqual(expected);
+      },
+    ), { numRuns: 30 });
+  });
+});

@@ -1,4 +1,16 @@
-import { isFactoryWorktreePoolSize } from "@pwragent/shared/factory-delivery-loop";
+import {
+  MAX_ATLASSIAN_PRD_PAGES,
+  normalizeAtlassianJql,
+  normalizeAtlassianSite,
+  normalizeConfluenceSpaceKey,
+  normalizeJiraProjectKey,
+  parseConfluencePageRef,
+} from "@pwragent/shared/factory-atlassian-scope";
+import {
+  FACTORY_TRACKER_KINDS,
+  isFactoryWorktreePoolSize,
+  type FactoryTrackerKind,
+} from "@pwragent/shared/factory-delivery-loop";
 import {
   createFactoryGlobMatcher,
   FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
@@ -54,7 +66,8 @@ const MAX_POLICY_MARKDOWN_BYTES = 128 * 1024;
 const MAX_FACTORY_INSTRUCTIONS_LENGTH = 64 * 1024;
 const MAX_YAML_DEPTH = 16;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const VALID_INTAKE_TRACKERS = new Set(["local", "github", "linear"]);
+const VALID_INTAKE_TRACKERS = new Set<string>(FACTORY_TRACKER_KINDS);
+const INTAKE_TRACKER_NAMES = "local, github, linear, or atlassian";
 const REPO_FORBIDDEN_AUTHORITY_KEYS = [
   "standing_merge",
   "standing_authority",
@@ -408,15 +421,15 @@ export function parseFactoryPolicy(
     if (intake.trackers !== undefined) {
       const rawTrackers = asStringArray(intake.trackers);
       if (rawTrackers) {
-        const validTrackers: Array<"local" | "github" | "linear"> = [];
+        const validTrackers: FactoryTrackerKind[] = [];
         for (const entry of rawTrackers) {
           const normalized = entry.trim().toLowerCase();
           if (VALID_INTAKE_TRACKERS.has(normalized)) {
-            if (!validTrackers.includes(normalized as "local" | "github" | "linear")) {
-              validTrackers.push(normalized as "local" | "github" | "linear");
+            if (!validTrackers.includes(normalized as FactoryTrackerKind)) {
+              validTrackers.push(normalized as FactoryTrackerKind);
             }
           } else {
-            warnings.push(`intake.trackers entry '${entry}' is not recognized (expected local, github, or linear).`);
+            warnings.push(`intake.trackers entry '${entry}' is not recognized (expected ${INTAKE_TRACKER_NAMES}).`);
           }
         }
         if ((validTrackers.length > 0 || rawTrackers.length === 0) && local?.enabledTrackers === undefined) {
@@ -424,7 +437,7 @@ export function parseFactoryPolicy(
           base.intake.trackersSource = "repo";
         }
       } else {
-        warnings.push("intake.trackers must be a list of tracker names (local, github, linear).");
+        warnings.push("intake.trackers must be a list of tracker names (local, github, linear, atlassian).");
       }
     }
     if (intake.github_labels !== undefined) {
@@ -435,6 +448,7 @@ export function parseFactoryPolicy(
         warnings.push("intake.github_labels must be a list of label strings.");
       }
     }
+    parseRepoAtlassianIntake(intake, base.intake, warnings);
   }
 
   const triage = asMapping(root.triage);
@@ -895,6 +909,73 @@ function mergeStageWipCapsWithCeiling(
     reservedReviewSlots,
     maxTotalConcurrent,
   };
+}
+
+/**
+ * Jira and Confluence scope from `.pwragent/FACTORY.md` `intake`. Each key is
+ * validated by the same shared normalizer the runtime command and agent tool
+ * use; an invalid value is dropped with a warning instead of widening scope.
+ */
+function parseRepoAtlassianIntake(
+  intake: YamlMapping,
+  target: FactoryPolicy["intake"],
+  warnings: string[],
+): void {
+  if (intake.atlassian_site !== undefined) {
+    const site = normalizeAtlassianSite(intake.atlassian_site);
+    if (site) {
+      target.atlassianSite = site;
+    } else {
+      warnings.push("intake.atlassian_site must be an Atlassian site such as example.atlassian.net, or a cloud ID.");
+    }
+  }
+  if (intake.atlassian_project !== undefined) {
+    const projectKey = normalizeJiraProjectKey(intake.atlassian_project);
+    if (projectKey) {
+      target.atlassianProject = projectKey;
+    } else {
+      warnings.push("intake.atlassian_project must be a Jira project key such as PROJ.");
+    }
+  }
+  if (intake.atlassian_jql !== undefined) {
+    const jql = normalizeAtlassianJql(intake.atlassian_jql);
+    if (jql) {
+      target.atlassianJql = jql;
+    } else {
+      warnings.push(
+        "intake.atlassian_jql must be balanced JQL of at most 1000 characters without ORDER BY; Factory sets the order.",
+      );
+    }
+  }
+  if (intake.confluence_space !== undefined) {
+    const space = normalizeConfluenceSpaceKey(intake.confluence_space);
+    if (space) {
+      target.confluenceSpace = space;
+    } else {
+      warnings.push("intake.confluence_space must be a Confluence space key.");
+    }
+  }
+  if (intake.atlassian_prd_pages !== undefined) {
+    const rawPages = asStringArray(intake.atlassian_prd_pages);
+    if (!rawPages) {
+      warnings.push("intake.atlassian_prd_pages must be a list of Confluence page URLs or page IDs.");
+      return;
+    }
+    const pages: string[] = [];
+    for (const entry of rawPages) {
+      if (!parseConfluencePageRef(entry)) {
+        warnings.push(`intake.atlassian_prd_pages entry '${entry.slice(0, 120)}' is not a Confluence page URL or ID.`);
+        continue;
+      }
+      if (pages.includes(entry)) continue;
+      if (pages.length >= MAX_ATLASSIAN_PRD_PAGES) {
+        warnings.push(`intake.atlassian_prd_pages lists more than ${MAX_ATLASSIAN_PRD_PAGES} pages; extra pages are ignored.`);
+        break;
+      }
+      pages.push(entry);
+    }
+    target.atlassianPrdPages = pages;
+  }
 }
 
 function asMapping(value: YamlValue | undefined): YamlMapping | undefined {

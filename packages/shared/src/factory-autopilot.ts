@@ -1,3 +1,4 @@
+import type { FactoryTrackerKind } from "./factory-delivery-loop";
 import type {
   FactoryDeliveryLoopStageWipCaps,
   FactoryPlacementPolicy,
@@ -120,7 +121,7 @@ export interface FactoryLocalProjectPolicy {
   /** Profile-local max concurrent runs ceiling; repo .pwragent/FACTORY.md can never raise this. */
   maxConcurrentRuns?: number;
   /** Profile-local tracker selection override. */
-  enabledTrackers?: Array<"local" | "github" | "linear">;
+  enabledTrackers?: FactoryTrackerKind[];
   /** Profile-local standing merge authority toggle; repo .pwragent/FACTORY.md can never grant this. */
   standingMergeAuthority?: boolean;
   /** Profile-local Semi-auto post-merge continuation toggle for multi-PR threads. */
@@ -172,13 +173,23 @@ export interface FactoryPolicy {
     label: string;
     redMain: boolean;
     /** Optional repo-declared tracker sources (e.g. ["github", "local"]). */
-    trackers?: Array<"local" | "github" | "linear">;
+    trackers?: FactoryTrackerKind[];
     /** Set when `trackers` came from the profile (`config.toml`) or the repo file. */
     trackersSource?: "profile" | "repo";
     /** Set when the repo file declared `intake.red_main`. */
     redMainSource?: "repo";
     /** Optional additional GitHub issue filter labels. */
     githubLabels?: string[];
+    /** Repo-declared Atlassian cloud site (`example.atlassian.net`) or cloud ID. */
+    atlassianSite?: string;
+    /** Repo-declared Jira project key. */
+    atlassianProject?: string;
+    /** Repo-declared extra JQL ANDed onto the Jira project scope. */
+    atlassianJql?: string;
+    /** Repo-declared Confluence space key holding PRDs. */
+    confluenceSpace?: string;
+    /** Repo-declared Confluence PRD page IDs or URLs. */
+    atlassianPrdPages?: string[];
   };
   triage: {
     specNeededThreshold: number;

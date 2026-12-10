@@ -112,7 +112,7 @@ function makeDryRunSnapshot(projectKey = "directory:/repo/pwragent"): FactoryDel
     projectKey,
     linearConnected: true,
     githubConnected: true,
-    availableTrackers: { local: true, github: true, linear: true },
+    availableTrackers: { local: true, github: true, linear: true, atlassian: false },
     liveExecutionAvailable: true,
     config,
     issues,

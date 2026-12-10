@@ -1,4 +1,4 @@
-import { isFactoryWorktreePoolSize } from "@pwragent/shared/factory-delivery-loop";
+import { FACTORY_TRACKER_KINDS, isFactoryWorktreePoolSize } from "@pwragent/shared/factory-delivery-loop";
 import type { TomlEdit, TomlEditScalar, TomlValue } from "./toml-editor";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import { isFactoryProjectKey, normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
@@ -16,8 +16,10 @@ const nonNegNumber: Validator = (value) => typeof value === "number" && Number.i
 const integer = (min: number, max = Number.MAX_SAFE_INTEGER): Validator =>
   (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 const oneOf = (...values: string[]): Validator => (value) => typeof value === "string" && values.includes(value);
-const trackerKind = oneOf("local", "github", "linear");
-const trackerList: Validator = (value) => Array.isArray(value) && value.length <= 3 && value.every(trackerKind);
+const trackerKind = oneOf(...FACTORY_TRACKER_KINDS);
+const trackerList: Validator = (value) => (
+  Array.isArray(value) && value.length <= FACTORY_TRACKER_KINDS.length && value.every(trackerKind)
+);
 
 function matchesFields(value: unknown, fields: Record<string, Validator>): boolean {
   return value !== null && typeof value === "object" && !Array.isArray(value)

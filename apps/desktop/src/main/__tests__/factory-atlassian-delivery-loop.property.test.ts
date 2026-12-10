@@ -1,0 +1,237 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import {
+  createEmptyDeliveryLoopAttempts,
+  defaultFactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopIssueInput,
+  type FactoryDeliveryLoopState,
+} from "@pwragent/shared/factory-delivery-loop";
+import { createFactoryDeliveryLoopOwnerWiring } from "../factory/factory-delivery-loop-wiring";
+import {
+  atlassianIssueId,
+  createFactoryAtlassianClient,
+  isJiraFallbackState,
+  mapJiraStatusToDeliveryLoopState,
+} from "../factory/factory-tracker-atlassian";
+import {
+  ACME_SITE,
+  DEFAULT_WORKFLOW,
+  blockedByLink,
+  createFakeRovo,
+  jiraIssue,
+  type FakeJiraIssue,
+  type FakeRovoOptions,
+} from "./factory-tracker-atlassian-fixture";
+
+/**
+ * Rules for Jira rows in the delivery loop:
+ * - a sync shows exactly the in-scope Jira issues, with mapped states;
+ * - a failed Jira read never retires a persisted Jira row (fail closed);
+ * - only a complete, unfiltered read of the configured project retires rows,
+ *   and never rows that belong to a different Jira project;
+ * - a coarse Jira status never regresses a more specific local state;
+ * - a machine without Atlassian opens no session and reports no Jira data.
+ */
+
+const PROJECT_KEY = "directory:/tmp/acme-web";
+
+function scopedConfig(overrides: Partial<FactoryDeliveryLoopConfig> = {}): FactoryDeliveryLoopConfig {
+  return {
+    ...defaultFactoryDeliveryLoopConfig(PROJECT_KEY),
+    atlassianSite: ACME_SITE,
+    atlassianProjectKey: "ACME",
+    ...overrides,
+  };
+}
+
+function wiringFor(options: FakeRovoOptions) {
+  const rovo = createFakeRovo(options);
+  const wiring = createFactoryDeliveryLoopOwnerWiring({
+    atlassianClient: createFactoryAtlassianClient(rovo.provider),
+    githubClient: {
+      fetchPullRequests: async () => [],
+      armAutoMerge: async () => {},
+      disarmAutoMerge: async () => {},
+    },
+    dispatchThread: async () => ({ threadId: "t-1" }),
+  });
+  return { rovo, wiring };
+}
+
+function persistedJira(
+  key: string,
+  state: FactoryDeliveryLoopState,
+  overrides: Partial<FactoryDeliveryLoopIssueInput> = {},
+): FactoryDeliveryLoopIssueInput {
+  const number = Number(key.split("-")[1] ?? "1");
+  return {
+    id: atlassianIssueId(ACME_SITE, String(10_000 + number)),
+    key,
+    title: `Acme task ${key}`,
+    source: "atlassian",
+    state,
+    labels: [],
+    updatedAt: 1,
+    blockedBy: [],
+    preflightStatus: "skipped",
+    attempts: createEmptyDeliveryLoopAttempts(),
+    ...overrides,
+  } as FactoryDeliveryLoopIssueInput;
+}
+
+const statusArb = fc.constantFrom(...DEFAULT_WORKFLOW);
+const issueSetArb = fc.uniqueArray(
+  fc.record({ number: fc.integer({ min: 1, max: 60 }), status: statusArb }),
+  { selector: (entry) => entry.number, minLength: 0, maxLength: 12 },
+);
+
+function toFakeIssues(entries: ReadonlyArray<{ number: number; status: { name: string; category: FakeJiraIssue["category"] } }>) {
+  return entries.map(({ number, status }) => jiraIssue({
+    key: `ACME-${number}`,
+    status: status.name,
+    category: status.category,
+  }));
+}
+
+async function sync(
+  wiring: ReturnType<typeof wiringFor>["wiring"],
+  persistedIssues: FactoryDeliveryLoopIssueInput[],
+  config = scopedConfig(),
+) {
+  return await wiring.syncProjectIssues({
+    projectKey: PROJECT_KEY,
+    config,
+    persistedIssues,
+    signal: new AbortController().signal,
+  });
+}
+
+describe("Factory delivery loop over Jira (Atlassian Rovo MCP)", () => {
+  it("shows exactly the in-scope Jira issues with mapped states and counts", async () => {
+    await fc.assert(
+      fc.asyncProperty(issueSetArb, async (entries) => {
+        const fake = toFakeIssues(entries);
+        const { wiring } = wiringFor({ issues: fake });
+        const synced = await sync(wiring, []);
+        const jira = synced.issues.filter((issue) => issue.source === "atlassian");
+        expect(jira.map((issue) => issue.key).sort()).toEqual(fake.map((issue) => issue.key).sort());
+        for (const issue of fake) {
+          const row = jira.find((candidate) => candidate.key === issue.key);
+          expect(row?.state).toBe(mapJiraStatusToDeliveryLoopState(issue.status, issue.category));
+        }
+        expect(synced.atlassianReadFailed).toBeUndefined();
+        expect(synced.atlassianIssueCounts).toBeDefined();
+      }),
+      { numRuns: 40 },
+    );
+  });
+
+  it("fails closed: a failed Jira read keeps every persisted Jira row and reports the failure", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.uniqueArray(fc.integer({ min: 1, max: 60 }), { minLength: 1, maxLength: 8 }),
+        fc.constantFrom<FactoryDeliveryLoopState>("todo", "in_progress", "pending_ci", "ready_for_owner_review"),
+        fc.constantFrom("Unauthorized: token expired", "Rate limit exceeded", "Internal server error"),
+        async (numbers, state, failure) => {
+          const persisted = numbers.map((number) => persistedJira(`ACME-${number}`, state));
+          const { wiring } = wiringFor({ failures: { searchJiraIssuesUsingJql: failure } });
+          const synced = await sync(wiring, persisted);
+          expect(synced.atlassianReadFailed).toBe(true);
+          expect(synced.issues.map((issue) => issue.id).sort()).toEqual(persisted.map((issue) => issue.id).sort());
+          for (const issue of synced.issues) {
+            expect(issue.state).toBe(state);
+          }
+        },
+      ),
+      { numRuns: 30 },
+    );
+  });
+
+  it("retires persisted rows only after a complete unfiltered read of the same project", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        issueSetArb,
+        fc.uniqueArray(fc.integer({ min: 61, max: 90 }), { minLength: 1, maxLength: 4 }),
+        fc.boolean(),
+        fc.boolean(),
+        async (entries, staleNumbers, withJql, withForeignRow) => {
+          const fake = toFakeIssues(entries);
+          const stale = staleNumbers.map((number) => persistedJira(`ACME-${number}`, "todo"));
+          const foreign = withForeignRow ? [persistedJira("OPS-7", "todo")] : [];
+          const { wiring } = wiringFor({ issues: fake });
+          const synced = await sync(
+            wiring,
+            [...stale, ...foreign],
+            scopedConfig(withJql ? { atlassianJql: "labels = factory" } : {}),
+          );
+          const ids = new Set(synced.issues.map((issue) => issue.id));
+          const mayRetire = !withJql && !withForeignRow;
+          for (const row of stale) {
+            expect(ids.has(row.id)).toBe(!mayRetire);
+          }
+          for (const row of foreign) {
+            expect(ids.has(row.id)).toBe(true);
+          }
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
+
+  it("never regresses a specific local state to a coarse Jira status it stands in for", async () => {
+    const localStates: FactoryDeliveryLoopState[] = [
+      "pending_ci",
+      "ready_for_owner_review",
+      "external_review_required",
+      "applying_feedback",
+      "approved",
+      "deferred",
+      "waiting_on_subtasks",
+    ];
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom(...localStates), statusArb, async (localState, status) => {
+        const jiraState = mapJiraStatusToDeliveryLoopState(status.name, status.category);
+        const { wiring } = wiringFor({
+          issues: [jiraIssue({ key: "ACME-5", status: status.name, category: status.category })],
+        });
+        const synced = await sync(wiring, [persistedJira("ACME-5", localState)]);
+        const row = synced.issues.find((issue) => issue.key === "ACME-5");
+        if (isJiraFallbackState(localState, jiraState)) {
+          expect(row?.state).toBe(localState);
+        }
+      }),
+      { numRuns: 40 },
+    );
+  });
+
+  it("hydrates Jira 'is blocked by' links as blockers", async () => {
+    const { wiring } = wiringFor({
+      issues: [
+        jiraIssue({ key: "ACME-1" }),
+        jiraIssue({ key: "ACME-2", issuelinks: [blockedByLink("ACME-1", { name: "To Do", category: "new" })] }),
+      ],
+    });
+    const synced = await sync(wiring, []);
+    const blocked = synced.issues.find((issue) => issue.key === "ACME-2");
+    expect(blocked?.blockedBy.map((ref) => ref.key)).toEqual(["ACME-1"]);
+  });
+
+  it("opens no session and reports no Jira data when no Atlassian connection is configured", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.boolean(), async (scoped) => {
+        const { rovo, wiring } = wiringFor({ connections: [] });
+        const synced = await sync(
+          wiring,
+          [],
+          scoped ? scopedConfig() : defaultFactoryDeliveryLoopConfig(PROJECT_KEY),
+        );
+        expect(rovo.opened).toBe(0);
+        expect(synced.issues.some((issue) => issue.source === "atlassian")).toBe(false);
+        expect(synced.atlassianIssueCounts).toBeUndefined();
+        if (!scoped) expect(synced.atlassianReadFailed).toBeUndefined();
+      }),
+      { numRuns: 4 },
+    );
+  });
+});
