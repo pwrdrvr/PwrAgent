@@ -108,6 +108,27 @@ describe("factory-delivery-loop-runtime", () => {
     expect(dispatchTask).not.toHaveBeenCalled();
   });
 
+  it("keeps the recorded Jira status on issues an evaluate_tick command supplies", async () => {
+    // The command parser rebuilds each supplied issue field by field; a
+    // dropped jiraStatusName would make the next sync miss a person's move.
+    // (This project has no Jira scope, so the row is not an Atlassian one.)
+    const projectKey = "directory:/example/acme";
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: createMemoryStore(), leaseHeld: () => true, readRepoThreads: async () => [], ports: {},
+    });
+    await runtime.command({ action: "enroll", projectKey });
+    const snapshot = await runtime.command({
+      action: "evaluate_tick",
+      projectKey,
+      issues: [{
+        id: "acme-12", key: "ACME-12", title: "Work", state: "deferred", jiraStatusName: "Backlog",
+        labels: [], updatedAt: 1, blockedBy: [], preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      }],
+    });
+    expect(snapshot.issues.find((issue) => issue.key === "ACME-12")?.jiraStatusName).toBe("Backlog");
+  });
+
   it("serializes adoption with a scheduled or manual tick while reading the tracker", async () => {
     await fc.assert(fc.asyncProperty(fc.scheduler(), async (scheduler) => {
       const projectKey = "directory:/example/aster";

@@ -357,7 +357,8 @@ export interface FactoryDeliveryLoopLivePorts {
     previousState?: FactoryDeliveryLoopState;
     nextState: FactoryDeliveryLoopState;
     reason: string;
-  }) => Promise<void>;
+    /** `statusName` is the tracker status the issue now has (Jira), when known. */
+  }) => Promise<{ statusName?: string } | void>;
   postEscalationComment?: (input: {
     projectKey: string;
     issueId: string;
@@ -1197,6 +1198,9 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
         ? { redMain: parseRedMainMetadata(input.redMain, prefix) }
         : {}),
       state: parseState(input.state, `${prefix}.state`),
+      ...(input.jiraStatusName !== undefined
+        ? { jiraStatusName: requireText(input.jiraStatusName, `${prefix}.jiraStatusName`, 256) }
+        : {}),
       labels,
       ...(input.branchName !== undefined ? { branchName: requireText(input.branchName, `${prefix}.branchName`, 256) } : {}),
       ...(input.releasedAt !== undefined ? { releasedAt: parseFiniteNumber(input.releasedAt, `${prefix}.releasedAt`) } : {}),
@@ -1696,6 +1700,23 @@ function formatTriageCommentBody(
     ...(triage.duplicateOf ? [`Duplicate of: ${triage.duplicateOf}`] : []),
     ...(triage.labelApplied ? [`Label applied: \`${triage.labelApplied}\``] : []),
   ].join("\n");
+}
+
+/**
+ * Records the Jira status a successful tracker transition left the issue in,
+ * so a later sync can tell Factory's own coarse move from a person's. Rides
+ * the same issue write as the state change. A transition that reports no
+ * status clears the record, which falls back to keeping the local state.
+ */
+function recordTrackerTransitionStatus(
+  issue: FactoryDeliveryLoopIssueInput,
+  transition: { statusName?: string } | undefined,
+): FactoryDeliveryLoopIssueInput {
+  if (!transition || issue.source !== "atlassian") return issue;
+  const statusName = transition.statusName?.trim() || undefined;
+  if (issue.jiraStatusName === statusName) return issue;
+  const { jiraStatusName: _previous, ...rest } = issue;
+  return statusName ? { ...rest, jiraStatusName: statusName } : rest;
 }
 
 interface PartialPortProgress {
@@ -2971,6 +2992,8 @@ export function createFactoryDeliveryLoopRuntime(
         let dispatchSucceeded = false;
         let placementBlocked: { reason: FactoryPlacementBlockReason; detail?: string } | undefined;
         let transitionSucceeded = false;
+        // Set only when the tracker port itself moved the issue.
+        let trackerTransition: { statusName?: string } | undefined;
         let labelApplied: string | undefined;
         let createdSubtasks: FactoryDeliveryLoopBlockingIssueRef[] | undefined;
         let triagePartial: PartialPortProgress["triagePartial"];
@@ -3118,7 +3141,7 @@ export function createFactoryDeliveryLoopRuntime(
 
               if (targetState !== issue.state && ports.transitionIssueState) {
                 assertCurrentScope();
-                await ports.transitionIssueState({
+                trackerTransition = (await ports.transitionIssueState({
                   projectKey: input.projectKey,
                   issueId: issue.id,
                   issueKey: issue.key,
@@ -3128,7 +3151,7 @@ export function createFactoryDeliveryLoopRuntime(
                   previousState: issue.state,
                   nextState: targetState,
                   reason: decision.reason,
-                });
+                })) ?? {};
                 transitionSucceeded = true;
               } else if (targetState !== issue.state && !ports.transitionIssueState) {
                 transitionSucceeded = true;
@@ -3220,7 +3243,7 @@ export function createFactoryDeliveryLoopRuntime(
 
                 if (planned.nextState !== planned.state && ports.transitionIssueState) {
                   assertCurrentScope();
-                  await ports.transitionIssueState({
+                  trackerTransition = (await ports.transitionIssueState({
                     projectKey: input.projectKey,
                     issueId: issue.id,
                     issueKey: issue.key,
@@ -3230,7 +3253,7 @@ export function createFactoryDeliveryLoopRuntime(
                     previousState: planned.state,
                     nextState: planned.nextState,
                     reason: planned.reason,
-                  });
+                  })) ?? {};
                   transitionSucceeded = true;
                 } else if (planned.nextState !== planned.state && !ports.transitionIssueState) {
                   transitionSucceeded = true;
@@ -3303,7 +3326,7 @@ export function createFactoryDeliveryLoopRuntime(
         if (issuePortError !== undefined) {
           // Persist crash-safe partial progress for this issue without starving
           // independent issues later in the tick.
-          const applied = applyPartialIssueProgressOnPortError({
+          const applied = recordTrackerTransitionStatus(applyPartialIssueProgressOnPortError({
             issue,
             planned,
             evaluatedAt,
@@ -3319,7 +3342,7 @@ export function createFactoryDeliveryLoopRuntime(
               triagePartial,
             },
             allocateDispatchSeq: () => ++dispatchRunSeq,
-          });
+          }), trackerTransition);
           if (applied !== issue || preTickLeaseMutations.has(issue.id)) {
             recordMutatedIssue(applied);
           }
@@ -3388,7 +3411,10 @@ export function createFactoryDeliveryLoopRuntime(
             ...(placementBlocked ? { placementBlocked } : {}),
           }
           : undefined;
-        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq, mergedExtras);
+        const applied = recordTrackerTransitionStatus(
+          applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq, mergedExtras),
+          trackerTransition,
+        );
         const changed = applied !== issue
           || preTickLeaseMutations.has(applied.id)
           || changedAfterHydration(applied);
