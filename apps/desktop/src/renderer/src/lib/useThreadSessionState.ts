@@ -24,7 +24,13 @@ import {
   type ThreadPendingInteractionState,
 } from "./thread-session-transitions";
 import { useCodexBackgroundTerminals, type BackgroundTerminalView } from "./useCodexBackgroundTerminals";
-import { activityDetailsMatch, canHaveCommandActions, firstReplayDetailId } from "./activity-detail-match";
+import {
+  activityDetailsMatch,
+  canHaveCommandActions,
+  firstReplayDetailId,
+  hasOpaqueCommandId,
+  markAntigravityCommandIds,
+} from "./activity-detail-match";
 import {
   safetyReviewStatusText,
   transitionSafetyBuffering,
@@ -1978,7 +1984,7 @@ function normalizeMessageImageBoundaryText<
 
 const normalizedReadResponses = new WeakSet<AppServerReadThreadResponse>();
 
-function normalizeResponseImageBoundaryText(
+function normalizeReadThreadResponse(
   response: AppServerReadThreadResponse
 ): AppServerReadThreadResponse {
   if (normalizedReadResponses.has(response)) {
@@ -1986,6 +1992,12 @@ function normalizeResponseImageBoundaryText(
   }
   let changed = Boolean(response.display);
   const entries = response.replay.entries.map((entry) => {
+    if (entry.type === "activity") {
+      const details = markAntigravityCommandIds(response.backend, entry.details);
+      if (details === entry.details) return entry;
+      changed = true;
+      return { ...entry, details };
+    }
     if (entry.type !== "message") {
       return entry;
     }
@@ -2030,7 +2042,7 @@ export function resolveConditionalThreadReadResponse(
     }
     const base = normalizedReadResponses.has(previousResponse)
       ? previousResponse
-      : normalizeResponseImageBoundaryText(previousResponse);
+      : normalizeReadThreadResponse(previousResponse);
     const resolved: AppServerReadThreadResponse = {
       ...base,
       fetchedAt: fetchedResponse.fetchedAt,
@@ -2056,9 +2068,9 @@ export function resolveConditionalThreadReadResponse(
     }
     const base = normalizedReadResponses.has(previousResponse)
       ? previousResponse
-      : normalizeResponseImageBoundaryText(previousResponse);
+      : normalizeReadThreadResponse(previousResponse);
     const { replayDelta: _replayDelta, ...normalizedDelta } =
-      normalizeResponseImageBoundaryText(fetchedResponse);
+      normalizeReadThreadResponse(fetchedResponse);
     const preservesWholePreviousEntries = preservedPrefixCount === base.replay.entries.length;
     const entries = preservesWholePreviousEntries && normalizedDelta.replay.entries.length === 0
       ? base.replay.entries
@@ -2094,7 +2106,7 @@ export function resolveConditionalThreadReadResponse(
     normalizedReadResponses.add(resolved);
     return resolved;
   }
-  return normalizeResponseImageBoundaryText(fetchedResponse);
+  return normalizeReadThreadResponse(fetchedResponse);
 }
 
 function hasImageParts(
@@ -2321,7 +2333,7 @@ function getReplayActivityIndex(entries: AppServerThreadEntry[]): ReplayActivity
     }
     for (const detail of entry.details) {
       pushActivityBucket(index.byDetailId, detail.id, entry);
-      if (detail.command?.displayCommand) {
+      if (detail.command?.displayCommand && !hasOpaqueCommandId(detail)) {
         pushActivityBucket(index.byCommand, detail.command.displayCommand, entry);
       }
       if (detail.fileDiff?.diff) {
@@ -2368,6 +2380,14 @@ function readActivityDetailStatus(
   return detail.status ?? (entry.details.length === 1 ? entry.status : undefined);
 }
 
+function isReplayDetailTerminal(
+  entry: AppServerThreadActivityEntry,
+  detail: AppServerThreadActivityDetail,
+): boolean {
+  const status = hasOpaqueCommandId(detail) ? readActivityDetailStatus(entry, detail) : detail.status;
+  return isTerminalActivityStatus(status);
+}
+
 function getActivityDetailIndex(
   entry: AppServerThreadActivityEntry,
 ): ActivityDetailIndex {
@@ -2382,7 +2402,7 @@ function getActivityDetailIndex(
     detailById.set(detail.id, detail);
     if (readActivityDetailStatus(entry, detail) === "in_progress") {
       inProgressIds.add(detail.id);
-    } else if (isTerminalActivityStatus(detail.status)) {
+    } else if (isReplayDetailTerminal(entry, detail)) {
       terminalIds.add(detail.id);
     }
   }
@@ -2505,9 +2525,11 @@ function hasMatchingReplayActivity(
   } else if (optimistic.details.length > 0) {
     const firstDetail = optimistic.details[0]!;
     const exactById = index.byDetailId.get(firstDetail.id);
-    const expandedById = index.byDetailId.get(firstReplayDetailId(firstDetail));
-    const byFallback = firstDetail.command?.displayCommand
-      ? index.byCommand.get(firstDetail.command.displayCommand)
+    const expandedId = firstReplayDetailId(firstDetail);
+    const expandedById = expandedId === firstDetail.id ? undefined : index.byDetailId.get(expandedId);
+    const command = firstDetail.command?.displayCommand;
+    const byFallback = command
+      ? (hasOpaqueCommandId(firstDetail) ? undefined : index.byCommand.get(command))
       : firstDetail.fileDiff?.diff
         ? index.byDiffHash.get(hashReplayKeyString(firstDetail.fileDiff.diff))
         : undefined;
@@ -2743,7 +2765,7 @@ function completedReplayToolDetails(entries: AppServerThreadEntry[]): Map<string
   for (const entry of entries) {
     if (entry.type !== "activity" || !entry.turn?.id) continue;
     for (const detail of entry.details) {
-      if (!isTerminalActivityStatus(detail.status)) continue;
+      if (!isReplayDetailTerminal(entry, detail)) continue;
       const ids = byTurn.get(entry.turn.id) ?? new Set<string>();
       ids.add(detail.id);
       byTurn.set(entry.turn.id, ids);
@@ -2792,6 +2814,7 @@ function liveRowsSeenAfterCapture(
         if ((observedVersions.get(detail.id) ?? 0) > capture) {
           return true;
         }
+        if (hasOpaqueCommandId(detail)) return false;
         const parentId = detail.id.replace(/-\d+$/, "");
         return parentId !== detail.id && (observedVersions.get(parentId) ?? 0) > capture;
       }));
@@ -2959,7 +2982,7 @@ function logicalTranscriptMatchKeys(
       if (tokenUsage) {
         keys.add(JSON.stringify(["activity-detail-label", detail.label]));
       }
-      if (detail.command?.displayCommand) {
+      if (detail.command?.displayCommand && !hasOpaqueCommandId(detail)) {
         keys.add(JSON.stringify([
           "activity-command",
           detail.command.displayCommand,
@@ -3390,7 +3413,7 @@ function carryForwardTranscriptEntryOrder(
     const ownersByDetailId = getSourceDetailOwners();
     let sequence: number | undefined;
     for (const detail of entry.details) {
-      const parentId = detail.id.replace(/-\d+$/, "");
+      const parentId = hasOpaqueCommandId(detail) ? detail.id : detail.id.replace(/-\d+$/, "");
       const owners =
         ownersByDetailId.get(detail.id)
         ?? (parentId !== detail.id ? ownersByDetailId.get(parentId) : undefined);
@@ -3666,7 +3689,7 @@ function retainUnreplayedLiveToolDetails(
       }
       return hasTranscriptFileDiff(detail)
         ? hasTranscriptFileDiff(replayed)
-        : isTerminalActivityStatus(replayed.status);
+        : isReplayDetailTerminal(owner, replayed);
     };
     const exactOwners = readDetailOwners.get(detail.id);
     if (exactOwners) {
@@ -10016,7 +10039,9 @@ export function useThreadSessionState(params: {
               turn,
             });
           }
-          const details = item ? buildLiveToolDetails(item, undefined, event.notification.method) : [];
+          const details = item ? markAntigravityCommandIds(
+            event.backend, buildLiveToolDetails(item, undefined, event.notification.method),
+          ) : [];
           if (details.length === 0) {
             return sessionForStartedItem;
           }
@@ -10740,7 +10765,9 @@ export function useThreadSessionState(params: {
             });
           }
 
-          const details = item ? buildLiveToolDetails(item, event.rendererImageParts, event.notification.method) : [];
+          const details = item ? markAntigravityCommandIds(
+            event.backend, buildLiveToolDetails(item, event.rendererImageParts, event.notification.method),
+          ) : [];
           if (details.length > 0) {
             const turn = buildTurnMetadata({
               fallbackId:
@@ -11603,7 +11630,9 @@ export function useThreadSessionState(params: {
         before: selectedPagination.previousCursor,
         limit: THREAD_HISTORY_PAGE_LIMIT,
       });
-      const olderResponse = fetchedOlderResponse.display ? normalizeResponseImageBoundaryText(fetchedOlderResponse) : fetchedOlderResponse;
+      const olderResponse = fetchedOlderResponse.display || fetchedOlderResponse.backend === "acp:antigravity"
+        ? normalizeReadThreadResponse(fetchedOlderResponse)
+        : fetchedOlderResponse;
       const hasAuthoritativeTurnUsage = olderResponse.pricing?.lines.some(
         (line) =>
           Boolean(line.turnId)
