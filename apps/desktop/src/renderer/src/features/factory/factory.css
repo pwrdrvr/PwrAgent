@@ -8510,12 +8510,23 @@
   font-size: 12.5px;
   font-weight: 500;
   list-style: none;
+  min-width: 0;
 }
 
+/* Step labels stay whole, but a long base branch in the Rebase label wraps
+ * inside the strip instead of widening it past the step pane. */
 .factory-local-chain li {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
   white-space: nowrap;
+}
+
+.factory-local-chain li > span {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .factory-local-chain__sep {

@@ -110,6 +110,39 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
     }
   });
 
+  test("a long local base branch wraps inside the delivery strip instead of overflowing it", async ({ page }) => {
+    const branch = "release/2026-q4/factory-delivery-train/very-long-integration-branch-for-local-landing";
+    for (const width of [1000, 650, 440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(
+        `/factory-guided-setup.html?scene=setup-local-delivery&theme=dark&localBase=${encodeURIComponent(`refs/remotes/origin/${branch}`)}`,
+      );
+      const strip = page.getByRole("list", { name: "Local delivery steps" });
+      await expect(strip).toContainText(`Rebase onto ${branch}`);
+      const geometry = await strip.evaluate((list) => {
+        const box = list.getBoundingClientRect();
+        const style = getComputedStyle(list);
+        const contentRight = box.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
+        const contentLeft = box.left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth);
+        const items = [...list.querySelectorAll(":scope > li, :scope > li *")].map((el) => el.getBoundingClientRect())
+          .filter((rect) => rect.width > 0);
+        const pane = list.closest('[data-testid="factory-setup-step-workflow"]')!.getBoundingClientRect();
+        return {
+          overflow: list.scrollWidth - list.clientWidth,
+          outside: items.filter((rect) => rect.right > contentRight + 0.5 || rect.left < contentLeft - 0.5).length,
+          stripRight: box.right,
+          paneRight: pane.right,
+          pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      });
+      expect(geometry.overflow, `strip scrolls horizontally at ${width}px`).toBeLessThanOrEqual(0);
+      expect(geometry.outside, `strip text leaves the strip at ${width}px`).toBe(0);
+      expect(geometry.stripRight, `strip leaves the step pane at ${width}px`).toBeLessThanOrEqual(geometry.paneRight + 0.5);
+      expect(geometry.pageOverflow, `page scrolls horizontally at ${width}px`).toBeLessThanOrEqual(0);
+      expect(await page.evaluate(() => window.guidedSetupInvariants!.checkGeometry("local-delivery-long-branch"))).toEqual([]);
+    }
+  });
+
   test("PWR-377 local landing shows four proof tiles and both landing methods", async ({ page }) => {
     for (const theme of ["light", "dark"]) {
       for (const width of [1200, 650]) {

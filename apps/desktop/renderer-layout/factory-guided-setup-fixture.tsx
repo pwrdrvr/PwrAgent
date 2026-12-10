@@ -63,6 +63,8 @@ if (atlassianFixture) {
       : { sites: [{ id: "c-acme", site: "acme.atlassian.net", name: "Acme" }] },
   };
 }
+/** The ref Local delivery lands into; a long one checks the delivery strip wraps. */
+const localBaseRef = params.get("localBase") ?? "refs/remotes/origin/main";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 
@@ -749,7 +751,7 @@ function GuidedSetupSceneApp() {
                       gates={gates}
                       autopilotMode={authority ? "semi_auto" : "off"}
                       localOnly={localDelivery}
-                      localBaseBranch={localDelivery ? "refs/remotes/origin/main" : "main"}
+                      localBaseBranch={localDelivery ? localBaseRef : "main"}
                       worktreePoolSize={localDelivery ? 0 : undefined}
                       verifyCommands={["pnpm lint", "pnpm test"]}
                       openPrAuthority="ask"

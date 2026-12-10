@@ -6097,6 +6097,19 @@ class DesktopAppServerService {
     return await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
   }
 
+  /**
+   * The remote Factory delivers through: `origin` or another GitHub remote, or
+   * null for Local delivery. Reads the checkout fresh so a pool base never comes
+   * from a stale delivery mode, and rejects when the project cannot be read.
+   */
+  async resolveFactoryDeliveryRemoteName(projectKey: string): Promise<string | null> {
+    const project = await this.resolveFactoryProject(projectKey, createScopedSshResolver(), {
+      fallbackToCachedOriginOnThrottle: true,
+    });
+    if (!project?.path || project.remoteOnly) throw new Error("The Factory project has no local checkout.");
+    return project.origin ? project.origin.remoteName ?? "origin" : null;
+  }
+
   async resolveFactoryProjectOrigin(projectKey: string): Promise<string | undefined> {
     const project = await this.resolveFactoryProject(projectKey, undefined, {
       fallbackToCachedOriginOnThrottle: true,

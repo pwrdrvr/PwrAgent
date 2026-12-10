@@ -92,28 +92,43 @@ export async function factoryPoolBranchExists(repository: string, branch: string
   return await gitOptional(repository, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${branch}^{commit}`]) !== undefined;
 }
 
-export async function resolveFactoryPoolBase(repository: string, policyRef?: string): Promise<string> {
-  const origin = await gitOptional(repository, ["config", "--get", "remote.origin.url"]);
-  let branch = policyRef?.replace(/^refs\/remotes\/origin\/|^refs\/heads\/|^origin\//, "");
-  if (!origin && branch?.startsWith("refs/remotes/")) {
-    // Without origin, Factory delivers locally: a ref under another remote
-    // names the local branch of the same name.
-    const remotes = (await git(repository, ["remote"])).split(/\r?\n/).filter(Boolean)
-      .sort((left, right) => right.length - left.length);
+/**
+ * The commit a pool checkout starts from. `deliveryRemote` is the remote Factory
+ * delivers through (`origin` or another GitHub remote); `null` means Local
+ * delivery, which lands into this checkout's own branch and never fetches.
+ */
+export async function resolveFactoryPoolBase(
+  repository: string, policyRef: string | undefined, deliveryRemote: string | null,
+): Promise<string> {
+  // Longest first, so a remote named `a/b` wins over `a` for refs/remotes/a/b/main.
+  const remotes = (await git(repository, ["remote"])).split(/\r?\n/).filter(Boolean)
+    .sort((left, right) => right.length - left.length);
+  if (deliveryRemote !== null && (deliveryRemote.startsWith("-") || !remotes.includes(deliveryRemote))) {
+    throw new Error(`Factory delivery remote ${deliveryRemote} is not configured in this checkout.`);
+  }
+  let branch = policyRef;
+  if (branch?.startsWith("refs/heads/")) {
+    branch = branch.slice("refs/heads/".length);
+  } else if (branch?.startsWith("refs/remotes/")) {
+    // A ref under any remote names the delivery branch of the same name.
     const remote = remotes.find((name) => branch?.startsWith(`refs/remotes/${name}/`));
     branch = remote ? branch.slice(`refs/remotes/${remote}/`.length) : undefined;
+  } else if (deliveryRemote && branch?.startsWith(`${deliveryRemote}/`)) {
+    branch = branch.slice(deliveryRemote.length + 1);
   }
   if (!branch || branch === "HEAD") {
-    branch = origin
-      ? (await gitOptional(repository, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]))?.replace(/^refs\/remotes\/origin\//, "")
+    const remoteHead = deliveryRemote
+      ? await gitOptional(repository, ["symbolic-ref", "--quiet", `refs/remotes/${deliveryRemote}/HEAD`])
       : undefined;
+    const prefix = `refs/remotes/${deliveryRemote}/`;
+    branch = remoteHead?.startsWith(prefix) ? remoteHead.slice(prefix.length) : undefined;
     branch ??= (await gitOptional(repository, ["symbolic-ref", "--quiet", "HEAD"]))?.replace(/^refs\/heads\//, "");
   }
   if (!branch) throw new Error("Cannot identify the Factory base branch.");
   const source = `refs/heads/${branch}`;
   await git(repository, ["check-ref-format", source]);
-  const base = origin ? `refs/remotes/origin/${branch}` : source;
-  if (origin) await git(repository, ["fetch", "--no-tags", "origin", `+${source}:${base}`]);
+  const base = deliveryRemote ? `refs/remotes/${deliveryRemote}/${branch}` : source;
+  if (deliveryRemote) await git(repository, ["fetch", "--no-tags", deliveryRemote, `+${source}:${base}`]);
   return (await git(repository, ["rev-parse", "--verify", "--end-of-options", `${base}^{commit}`])).trim();
 }
 

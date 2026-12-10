@@ -2273,6 +2273,7 @@ wireOwnerRendererEvents();
       registry, deliveryLoopStore,
       leaseHeld: () => isRunning() && federationLease.snapshot().leaseHeld,
       readRepoPolicy: factoryAutopilot ? (projectKey) => factoryAutopilot.readPolicy(projectKey) : undefined,
+      readDeliveryRemote: (projectKey) => service.resolveFactoryDeliveryRemoteName(projectKey),
     });
     ownerSubscriptions.add(unsubscribe);
     void federationStarted.then(recoverPool);
