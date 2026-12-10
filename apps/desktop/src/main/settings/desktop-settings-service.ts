@@ -4713,18 +4713,20 @@ export class DesktopSettingsService {
   private async readOutpostModelProxyPlaceholderMap(): Promise<{
     placeholders: Record<string, string>;
     error?: string;
+    errorKind?: "storage_unavailable" | "access_error" | "malformed";
   }> {
     const storageState = this.options.secretStore.describe();
     if (!storageState.available) {
       return {
         placeholders: {},
         error: storageState.unavailableReason ?? "Host Secure Storage is unavailable.",
+        errorKind: "storage_unavailable",
       };
     }
     const raw = await this.options.secretStore.getSecret("outpostModelProxyPlaceholders");
     const accessError = this.options.secretStore.getSecretAccessError?.("outpostModelProxyPlaceholders");
     if (accessError) {
-      return { placeholders: {}, error: accessError };
+      return { placeholders: {}, error: accessError, errorKind: "access_error" };
     }
     try {
       const parsed = parseStringSecretMap(raw);
@@ -4734,6 +4736,7 @@ export class DesktopSettingsService {
       return {
         placeholders: {},
         error: "Stored Outpost model proxy placeholders are malformed; re-save or rotate the placeholder.",
+        errorKind: "malformed",
       };
     }
   }
@@ -4770,9 +4773,14 @@ export class DesktopSettingsService {
     const write = this.outpostModelProxyPlaceholderWrites
       .catch(() => undefined)
       .then(async () => {
-        const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
-        if (error && validated !== undefined) {
-          throw new Error(error);
+        const { placeholders, error, errorKind } = await this.readOutpostModelProxyPlaceholderMap();
+        if (error) {
+          // Never wipe existing secrets on Secure Storage unavailability or
+          // transient decryption/Keychain access errors (for either set or clear).
+          // Allow replacing malformed JSON when setting/rotating a new placeholder.
+          if (errorKind !== "malformed" || validated === undefined) {
+            throw new Error(error);
+          }
         }
         if (validated) {
           placeholders[proxyId] = validated;

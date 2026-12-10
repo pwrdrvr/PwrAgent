@@ -169,6 +169,13 @@ export class OutpostModelProxyListener {
   private readonly activeSocketsByProxy = new Map<string, Set<net.Socket>>();
   private boundPortValue: number | undefined;
   private closed = false;
+  private readonly handleServerError = (error: NodeJS.ErrnoException) => {
+    this.emitLog("server_error", {
+      listenHost: this.listenHost,
+      listenPort: this.boundPortValue ?? this.listenPort,
+      error: error.code || error.message,
+    });
+  };
 
   constructor(
     private readonly listenHost: string,
@@ -199,6 +206,7 @@ export class OutpostModelProxyListener {
       };
       const onListening = () => {
         this.server.off("error", onError);
+        this.server.on("error", this.handleServerError);
         const address = this.server.address() as AddressInfo | null;
         this.boundPortValue = address?.port ?? this.listenPort;
         this.emitLog("listening", {
@@ -256,6 +264,7 @@ export class OutpostModelProxyListener {
     await new Promise<void>((resolve) => {
       this.server.close(() => resolve());
     });
+    this.server.off("error", this.handleServerError);
     this.boundPortValue = undefined;
   }
 

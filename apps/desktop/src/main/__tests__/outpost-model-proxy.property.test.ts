@@ -278,4 +278,39 @@ describe("host OutpostModelProxyListener streaming and WebSocket teardown", () =
     listener.updateRoutes([]);
     await Promise.all([closed, upstreamClosed]);
   });
+
+  it("keeps a steady-state error listener on http.Server after bind and scrubs secrets from server_error logs", async () => {
+    const serverLogs: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const steadyListener = new OutpostModelProxyListener(
+      "127.0.0.1",
+      0,
+      [
+        createActiveOutpostProxyRoute({
+          id: "steady",
+          authorizedPeerId: AUTHORIZED_PEER,
+          upstreamUrl: "http://127.0.0.1:9999/v1",
+          apiKey: API_KEY,
+          placeholder: PLACEHOLDER,
+        }),
+      ],
+      {
+        authorizePeer: () => ({ authorized: true }),
+        log: (event, fields) => serverLogs.push({ event, fields }),
+      },
+    );
+    await steadyListener.start();
+    try {
+      const server = (steadyListener as unknown as { server: http.Server }).server;
+      expect(server.listenerCount("error")).toBeGreaterThan(0);
+      expect(() => {
+        server.emit("error", Object.assign(new Error(`accept error ${API_KEY} ${PLACEHOLDER}`), { code: "EMFILE" }));
+      }).not.toThrow();
+      const serialized = JSON.stringify(serverLogs);
+      expect(serialized).toContain("server_error");
+      expect(serialized).not.toContain(API_KEY);
+      expect(serialized).not.toContain(PLACEHOLDER);
+    } finally {
+      await steadyListener.stop();
+    }
+  });
 });

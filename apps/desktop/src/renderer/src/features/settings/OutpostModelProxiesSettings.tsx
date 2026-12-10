@@ -306,6 +306,15 @@ export function OutpostModelProxiesSettings(props: {
         return false;
       }
 
+      // The proxy is now saved under `id`. Switch the open draft into edit mode
+      // before saving the placeholder so a failed Secure Storage call does not
+      // leave a duplicate "new" card or trigger a duplicate-ID error on retry.
+      if (!draft.existingId) {
+        setDraft((current) =>
+          current ? { ...current, existingId: id, id, idEdited: true } : current,
+        );
+      }
+
       if (draft.placeholderMode === "set" && placeholderToSave && props.desktopApi?.setOutpostModelProxyPlaceholder) {
         const res = await props.desktopApi.setOutpostModelProxyPlaceholder({
           proxyId: id,

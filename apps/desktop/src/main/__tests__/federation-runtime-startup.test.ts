@@ -8,6 +8,8 @@ import {
 } from "@pwragent/shared/contracts/federation";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import type { FederationRuntimeConfig } from "../federation/federation-runtime-config";
+import * as appStateModule from "../state/app-state";
+import * as runtimeFederationLeaseModule from "../runtime-federation-lease";
 
 // vi.hoisted so the mock factories (which run when the statically imported
 // federation-runtime module first resolves them) can reach these fns.
@@ -365,6 +367,57 @@ describe("DesktopFederationRuntime session toggle", () => {
 
     await runtime.setEnabledForSession(true);
     expect(events.filter((method) => method === FEDERATION_HEALTH_CHANGED_METHOD)).toHaveLength(2);
+  });
+
+  it("keeps Outpost model proxies running when Cloudflare gateway is disabled and distinguishes standby/disabled gates while stopping", async () => {
+    const runtime = new DesktopFederationRuntime();
+    const internal = runtime as unknown as {
+      stopping: boolean;
+      outpostModelProxyManager: { stop: () => Promise<void> };
+      readOutpostModelProxyGate: () =>
+        | { allowed: true }
+        | { allowed: false; reason: "federation_disabled" | "standby"; detail: string };
+    };
+    const proxyStop = vi.spyOn(internal.outpostModelProxyManager, "stop");
+
+    mocks.readFederationConfig.mockReturnValue({ ...fakeSettings, cloudflareGatewayEnabled: false });
+    await runtime.applyCloudflareGatewaySetting();
+    expect(proxyStop).not.toHaveBeenCalled();
+
+    // Even when `this.stopping` is still true (as in `restartNow()` before `startAfterLeaseAcquired()`),
+    // disabled mode and lease-held standby must not be shadowed by "Federation runtime is stopped.".
+    internal.stopping = true;
+    mocks.readFederationConfig.mockReturnValue({ ...fakeSettings, mode: "disabled" });
+    const disabledGate = internal.readOutpostModelProxyGate();
+    expect(disabledGate).toEqual({
+      allowed: false,
+      reason: "federation_disabled",
+      detail: expect.stringMatching(/Enable Federation/i),
+    });
+
+    mocks.readFederationConfig.mockReturnValue({ ...fakeSettings, mode: "gateway" });
+    const appStateSpy = vi.spyOn(appStateModule, "isAppStateInitialized").mockReturnValue(true);
+    const leaseSpy = vi.spyOn(
+      runtimeFederationLeaseModule,
+      "getExistingRuntimeFederationLeaseCoordinator",
+    ).mockReturnValue({
+      snapshot: () => ({
+        leaseHeld: false,
+        disabledReasonKind: "lease_held",
+        disabledReason: "Another instance holds the Federation lease.",
+      }),
+    } as unknown as ReturnType<typeof runtimeFederationLeaseModule.getExistingRuntimeFederationLeaseCoordinator>);
+    try {
+      const standbyGate = internal.readOutpostModelProxyGate();
+      expect(standbyGate).toEqual({
+        allowed: false,
+        reason: "standby",
+        detail: expect.stringMatching(/Federation lease/i),
+      });
+    } finally {
+      appStateSpy.mockRestore();
+      leaseSpy.mockRestore();
+    }
   });
 });
 

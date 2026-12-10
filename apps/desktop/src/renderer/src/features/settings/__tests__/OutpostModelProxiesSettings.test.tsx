@@ -211,4 +211,68 @@ describe("OutpostModelProxiesSettings", () => {
       placeholder: "ph_legacy0123456789abcdef",
     });
   });
+
+  it("switches a newly created proxy draft into edit mode after config save so retrying a failed placeholder save does not hit duplicate-ID", async () => {
+    const savedProxies: NonNullable<DesktopSettingsSnapshot["federation"]["outpostModelProxies"]> = [];
+    const setPlaceholder = vi.fn()
+      .mockRejectedValueOnce(new Error("Keychain locked"))
+      .mockResolvedValueOnce({
+        runtime: { proxies: [] },
+        generatedPlaceholder: "ph_retry0123456789abcdef",
+        fingerprint: "ph_r…cdef",
+      });
+
+    const rerenderRef: { current?: (ui: React.ReactElement) => void } = {};
+    const onWriteConfig = vi.fn(async (patch: { federation?: { outpostModelProxies?: Array<{ id: string; name: string; authorizedPeerId: string; upstreamUrl: string; listenHost?: string; listenPort?: number; apiKeyId?: string }> } }) => {
+      savedProxies.length = 0;
+      for (const entry of patch.federation?.outpostModelProxies ?? []) {
+        savedProxies.push({
+          ...entry,
+          enabled: true,
+          listenHost: entry.listenHost ?? "127.0.0.1",
+          listenPort: entry.listenPort ?? 8787,
+          hasApiKey: Boolean(entry.apiKeyId),
+          hasPlaceholder: false,
+        });
+      }
+      rerenderRef.current?.(
+        <OutpostModelProxiesSettings
+          desktopApi={{ setOutpostModelProxyPlaceholder: setPlaceholder }}
+          snapshot={makeSnapshot({ outpostModelProxies: [...savedProxies] })}
+          peers={PEERS}
+          saving={false}
+          onWriteConfig={onWriteConfig}
+          onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+      return true;
+    });
+
+    const rendered = render(
+      <OutpostModelProxiesSettings
+        desktopApi={{ setOutpostModelProxyPlaceholder: setPlaceholder }}
+        snapshot={makeSnapshot()}
+        peers={PEERS}
+        saving={false}
+        onWriteConfig={onWriteConfig}
+        onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    rerenderRef.current = rendered.rerender;
+
+    fireEvent.click(screen.getByRole("button", { name: "Add Outpost proxy" }));
+    fireEvent.change(screen.getByPlaceholderText("Refuseless"), { target: { value: "Refuseless" } });
+    fireEvent.change(screen.getByPlaceholderText("https://api.example.com/v1"), {
+      target: { value: "https://api.refuseless.invalid/v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save proxy" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Keychain locked/));
+    expect(screen.queryByText("New Outpost model proxy")).toBeNull();
+
+    // Retry Save proxy: must NOT fail with `Proxy ID "refuseless" is already used.`
+    fireEvent.click(screen.getByRole("button", { name: "Save proxy" }));
+    await waitFor(() => expect(setPlaceholder).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -463,5 +463,53 @@ describe("durable host-owned Outpost model proxy lifecycle", () => {
     gate = { allowed: false, reason: "standby", detail: "Another active PwrAgent instance holds the Federation lease." };
     snap = await host.manager.reconcile();
     expect(snap.proxies.map((p) => p.code)).toEqual(["standby", "standby"]);
+  });
+
+  it("preserves other proxies on transient Secure Storage read errors during clear and recovers from malformed JSON on set", async () => {
+    const profileDir = path.join(rootDir, "host-placeholder-storage-safety");
+    mkdirSync(profileDir, { recursive: true });
+    const configPath = path.join(profileDir, "config.toml");
+    const store = new DesktopConfigStore({ configPath });
+    const backing = new Map<string, string>();
+    let accessError: string | undefined;
+
+    const secretStore: ConstructorParameters<typeof DesktopSettingsService>[0]["secretStore"] = {
+      describe: () => ({ available: true, backend: "safeStorage", encrypted: true }),
+      getSecret: async (name) => (accessError ? undefined : backing.get(name)),
+      getSecretAccessError: (name) => (name === "outpostModelProxyPlaceholders" ? accessError : undefined),
+      hasSecret: async (name) => backing.has(name),
+      setSecret: async (name, value) => {
+        backing.set(name, value);
+      },
+      deleteSecret: async (name) => {
+        backing.delete(name);
+      },
+    };
+    const settings = new DesktopSettingsService({ configStore: store, secretStore });
+    cleanup.push(() => store.dispose());
+
+    await settings.setOutpostModelProxyPlaceholder("proxy-a", "ph_aaaa0123456789abcdef");
+    await settings.setOutpostModelProxyPlaceholder("proxy-b", "ph_bbbb0123456789abcdef");
+
+    // Transient Keychain/storage error during clear MUST throw and MUST NOT wipe proxy-b.
+    accessError = "macOS Keychain is locked";
+    await expect(settings.setOutpostModelProxyPlaceholder("proxy-a", undefined)).rejects.toThrow(/Keychain is locked/);
+    accessError = undefined;
+    expect(await settings.readOutpostModelProxyPlaceholder("proxy-a")).toEqual({
+      value: "ph_aaaa0123456789abcdef",
+    });
+    expect(await settings.readOutpostModelProxyPlaceholder("proxy-b")).toEqual({
+      value: "ph_bbbb0123456789abcdef",
+    });
+
+    // Malformed stored JSON rejects clear, but allows recovery via set or generate.
+    backing.set("outpostModelProxyPlaceholders", "{corrupt-json");
+    await expect(settings.setOutpostModelProxyPlaceholder("proxy-a", undefined)).rejects.toThrow(/malformed/i);
+    await expect(
+      settings.setOutpostModelProxyPlaceholder("proxy-a", "ph_recovered0123456789"),
+    ).resolves.toMatchObject({ fingerprint: expect.any(String) });
+    expect(await settings.readOutpostModelProxyPlaceholder("proxy-a")).toEqual({
+      value: "ph_recovered0123456789",
+    });
   });
 });

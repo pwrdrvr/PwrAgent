@@ -21,6 +21,7 @@ test("--version and version print the package manifest's version without a daemo
   assert.equal(command.status, 0, command.stderr);
   assert.equal(command.stdout.trim(), formatVersion(versionInfo(manifest)));
   assert.match(run(["--help"]).stdout, /pwragent status \| list \| --version/);
+  assert.match(run(["--help"]).stdout, /\boutpost-model-proxy-status\b/);
   const badFlags = run(["version", "--id", "x"]);
   assert.equal(badFlags.status, 1);
   assert.match(badFlags.stderr, /Unknown option/);

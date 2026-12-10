@@ -42,9 +42,8 @@ export const MIN_OUTPOST_MODEL_PROXY_PLACEHOLDER_LENGTH = 8;
 export const MAX_OUTPOST_MODEL_PROXY_PLACEHOLDER_LENGTH = 256;
 
 const PROXY_ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
-const WILDCARD_LISTEN_HOSTS = new Set(["0.0.0.0", "::", "[::]", "*", "0:0:0:0:0:0:0:0"]);
-const IPV4_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-const IPV6_PATTERN = /^[0-9a-fA-F:]+$/;
+const IPV4_PATTERN = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
+const IPV6_GROUP_PATTERN = /^[0-9a-fA-F]{1,4}$/;
 
 /** Non-secret configuration stored in host `config.toml` under `[[federation.outpost_model_proxies]]`. */
 export type OutpostModelProxyConfig = {
@@ -165,25 +164,89 @@ export function validateOutpostModelProxyUpstreamUrl(value: unknown): string {
   return url.toString().replace(/\/+$/, "");
 }
 
-function isValidIpv4(host: string): boolean {
+function parseIpv4Octets(
+  host: string,
+): { octets: [number, number, number, number]; hasLeadingZeros: boolean } | undefined {
   const match = IPV4_PATTERN.exec(host);
-  if (!match) return false;
-  return match.slice(1).every((octet) => {
-    const n = Number(octet);
-    return Number.isInteger(n) && n >= 0 && n <= 255;
-  });
+  if (!match) return undefined;
+  const rawOctets = match.slice(1);
+  const octets: number[] = [];
+  let hasLeadingZeros = false;
+  for (const raw of rawOctets) {
+    if (raw.length > 1 && raw.startsWith("0")) hasLeadingZeros = true;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return undefined;
+    octets.push(n);
+  }
+  return {
+    octets: octets as [number, number, number, number],
+    hasLeadingZeros,
+  };
 }
 
-function isValidIpv6(host: string): boolean {
+function parseIpv6Hextets(host: string): number[] | undefined {
   const stripped = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  return stripped.includes(":") && IPV6_PATTERN.test(stripped);
+  if (!stripped || !stripped.includes(":")) return undefined;
+  const halves = stripped.split("::");
+  if (halves.length > 2) return undefined;
+
+  const parseSide = (side: string, allowEmbeddedIpv4: boolean): number[] | undefined => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const result: number[] = [];
+    for (let index = 0; index < parts.length; index += 1) {
+      const part = parts[index];
+      if (!part) return undefined;
+      if (allowEmbeddedIpv4 && index === parts.length - 1 && part.includes(".")) {
+        const ipv4 = parseIpv4Octets(part);
+        if (!ipv4) return undefined;
+        // Reject leading-zero IPv4 tails unless all-zero (which is caught as wildcard below).
+        if (ipv4.hasLeadingZeros && !ipv4.octets.every((octet) => octet === 0)) return undefined;
+        result.push((ipv4.octets[0] << 8) | ipv4.octets[1]);
+        result.push((ipv4.octets[2] << 8) | ipv4.octets[3]);
+      } else {
+        if (!IPV6_GROUP_PATTERN.test(part)) return undefined;
+        result.push(Number.parseInt(part, 16));
+      }
+    }
+    return result;
+  };
+
+  if (halves.length === 1) {
+    const groups = parseSide(halves[0], true);
+    if (!groups || groups.length !== 8) return undefined;
+    return groups;
+  }
+
+  const left = parseSide(halves[0], false);
+  const right = parseSide(halves[1], true);
+  if (!left || !right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isWildcardIpv6(hextets: readonly number[]): boolean {
+  if (hextets.every((group) => group === 0)) return true;
+  // IPv4-mapped unspecified address ::ffff:0.0.0.0 / ::ffff:0:0
+  return (
+    hextets[0] === 0
+    && hextets[1] === 0
+    && hextets[2] === 0
+    && hextets[3] === 0
+    && hextets[4] === 0
+    && hextets[5] === 0xffff
+    && hextets[6] === 0
+    && hextets[7] === 0
+  );
 }
 
 /**
  * Validate the host bind address. Loopback (`127.0.0.1`, `::1`, `localhost`)
  * and explicit non-wildcard interface IPs (such as a Docker bridge IP on Linux)
- * are allowed. Wildcards (`0.0.0.0`, `::`, `*`) are refused so the proxy is
- * never exposed to an untrusted LAN.
+ * are allowed. Wildcards (`0.0.0.0`, `::`, `*`, alternate all-zero encodings,
+ * and `::ffff:0.0.0.0`) are refused so the proxy is never exposed to an
+ * untrusted LAN.
  */
 export function validateOutpostModelProxyListenHost(value: unknown): string {
   if (value === undefined || value === null || value === "") {
@@ -195,15 +258,28 @@ export function validateOutpostModelProxyListenHost(value: unknown): string {
   const trimmed = value.trim();
   if (!trimmed) return DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
   const lowered = trimmed.toLowerCase();
-  if (WILDCARD_LISTEN_HOSTS.has(lowered)) {
+  if (lowered === "*") {
     throw new Error("Listen host cannot be a wildcard address (0.0.0.0 or ::). Use 127.0.0.1 or a specific bridge IP.");
   }
   if (/[\s/?#\\\0\r\n]/u.test(trimmed)) {
     throw new Error("Listen host contains invalid characters.");
   }
   if (lowered === "localhost") return "127.0.0.1";
-  if (isValidIpv4(trimmed)) return trimmed;
-  if (isValidIpv6(trimmed)) {
+  const ipv4 = parseIpv4Octets(trimmed);
+  if (ipv4) {
+    if (ipv4.octets.every((octet) => octet === 0)) {
+      throw new Error("Listen host cannot be a wildcard address (0.0.0.0 or ::). Use 127.0.0.1 or a specific bridge IP.");
+    }
+    if (ipv4.hasLeadingZeros) {
+      throw new Error("Listen host must be a canonical IPv4 address without leading zeros.");
+    }
+    return trimmed;
+  }
+  const ipv6 = parseIpv6Hextets(trimmed);
+  if (ipv6) {
+    if (isWildcardIpv6(ipv6)) {
+      throw new Error("Listen host cannot be a wildcard address (0.0.0.0 or ::). Use 127.0.0.1 or a specific bridge IP.");
+    }
     return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
   }
   throw new Error("Listen host must be 127.0.0.1, ::1, or a specific IP address.");

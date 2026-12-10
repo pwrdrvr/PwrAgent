@@ -186,24 +186,26 @@ the invite; set it there by hand.
 Configure the credential and proxy once on the host PwrAgent instance:
 
 1. Open **Settings → API Keys** and add the upstream model provider key.
-   - Set **Allowed features** to include **Outpost Model Proxies**.
+   - Set **Allowed features** to include **Outpost model proxy**.
    - If the provider uses a custom base URL, enter its base URL (for example
      `https://<provider-host>/v1`). PwrAgent pins the key's allowed origin so
      a URL edit cannot send that key to a different host.
-2. Open **Settings → Federation → Outpost Proxies** and click **Add Proxy**:
-   - **Proxy ID**: a short slug (e.g. `refuseless`).
+2. Open **Settings → Federation → Outpost Proxies** and click **Add Outpost proxy**:
+   - **Display name** and **Proxy ID**: a name and short slug (e.g. `refuseless`).
    - **Authorized Outpost**: select the enrolled contained Outpost peer. Host
      PwrAgent checks this peer's enrollment and revocation status on every HTTP
      request and WebSocket upgrade.
-   - **Upstream Base URL**: must serve the OpenAI Responses API (`/v1/responses`)
+   - **Upstream base URL**: must serve the OpenAI Responses API (`/v1/responses`)
      and should serve `/v1/models`. WebSocket upgrades are forwarded too.
-   - **Upstream API Key**: pick the Secure Storage key from step 1.
-   - **Listen host / port**: `127.0.0.1` and `8787` (matching `MODEL_PROXY_PORT`
+   - **Upstream API key**: pick the Secure Storage key from step 1.
+   - **Host listen address**: `127.0.0.1` and port `8787` (matching `MODEL_PROXY_PORT`
      in `.env`; on Linux, use the Docker bridge gateway IP instead of `127.0.0.1`).
-   - Click **Save changes**.
-3. Click **Generate placeholder** on the saved proxy. Host PwrAgent stores the
-   placeholder encrypted in host Secure Storage, binds the listener, and shows
-   a one-time copyable `[[models.codex.providers]]` snippet for the Outpost.
+   - **Outpost placeholder token**: keep **Generate new** selected (or pick
+     **Set custom** if you already have a placeholder to reuse).
+   - Click **Save proxy**.
+3. Host PwrAgent saves the proxy configuration, stores the generated placeholder
+   encrypted in host Secure Storage, binds the listener, and displays a one-time
+   `[[models.codex.providers]]` snippet with a **Copy Outpost config** button.
    If the listener reports an error (missing API key, origin mismatch,
    port conflict `EADDRINUSE`, or locked Keychain), the card surfaces the exact
    reason and a **Retry listeners** action.
@@ -252,16 +254,16 @@ ownership to host PwrAgent **without changing the Outpost's `config.toml`**:
 
 1. Back up the Outpost volume if you plan to touch Compose files.
 2. Add the real upstream API key in host PwrAgent **Settings → API Keys** with
-   **Outpost Model Proxies** allowed.
+   **Outpost model proxy** allowed.
 3. Open **Settings → Federation → Outpost Proxies** and click **Migrate existing proxy**.
 4. Paste one of:
    - the legacy `.env` lines (`MODEL_PROXY_UPSTREAM`, `MODEL_PROXY_PLACEHOLDER`, `MODEL_PROXY_LISTEN`),
    - the Outpost's `[[models.codex.providers]]` TOML snippet, or
-   - the `base_url` (`http://pwragent-outpost-egress:8787/ph_.../v1`).
-   Plaintext `MODEL_PROXY_API_KEY` lines are ignored with a warning; select the
-   Secure Storage API key from step 2 instead.
+   - the `base_url` (`http://pwragent-outpost-egress:8787/ph_.../v1`),
+   then click **Parse legacy config**. Plaintext `MODEL_PROXY_API_KEY` lines are
+   ignored with a warning; select the Secure Storage API key from step 2 instead.
 5. Select the enrolled **Authorized Outpost** peer, confirm the listen host and
-   port (`127.0.0.1:8787`), and click **Import & Save**. Host PwrAgent stores
+   port (`127.0.0.1:8787`), and click **Save proxy**. Host PwrAgent stores
    the existing placeholder in host Secure Storage so the Outpost keeps working
    unchanged.
 6. Stop the legacy manual `model-key-proxy.mjs` process (or update `compose.yaml`

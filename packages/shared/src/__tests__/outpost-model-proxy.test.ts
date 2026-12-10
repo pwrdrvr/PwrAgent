@@ -18,17 +18,58 @@ describe("outpost-model-proxy validation", () => {
     expect(validateOutpostModelProxyListenHost("")).toBe("127.0.0.1");
     expect(validateOutpostModelProxyListenHost("localhost")).toBe("127.0.0.1");
     expect(validateOutpostModelProxyListenHost("::1")).toBe("::1");
+    expect(validateOutpostModelProxyListenHost("[::1]")).toBe("::1");
+    expect(validateOutpostModelProxyListenHost("fe80::1")).toBe("fe80::1");
+    expect(validateOutpostModelProxyListenHost("::ffff:127.0.0.1")).toBe("::ffff:127.0.0.1");
     expect(validateOutpostModelProxyListenHost("172.17.0.1")).toBe("172.17.0.1");
     expect(validateOutpostModelProxyListenPort(undefined)).toBe(DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT);
     expect(validateOutpostModelProxyListenPort(8787)).toBe(8787);
   });
 
-  it.each(["0.0.0.0", "::", "[::]", "*", "0:0:0:0:0:0:0:0"])(
+  it.each([
+    "0.0.0.0",
+    "00.0.0.0",
+    "0.0.0.00",
+    "::",
+    "[::]",
+    "::0",
+    "[::0]",
+    "0::0",
+    "0000::",
+    "*",
+    "0:0:0:0:0:0:0:0",
+    "[0:0:0:0:0:0:0:0]",
+    "::0.0.0.0",
+    "::ffff:0.0.0.0",
+    "::ffff:0:0",
+    "0:0:0:0:0:ffff:0.0.0.0",
+  ])(
     "rejects wildcard listen host %s so proxies are never exposed to the LAN",
     (host) => {
       expect(() => validateOutpostModelProxyListenHost(host)).toThrow(/wildcard/i);
     },
   );
+
+  it.each([":::", "1::2::3", "1:2:3", "gggg::1", "0127.0.0.1", "256.0.0.1"])(
+    "rejects malformed or non-canonical IP listen host %s",
+    (host) => {
+      expect(() => validateOutpostModelProxyListenHost(host)).toThrow();
+    },
+  );
+
+  it("rejects every zero-padded IPv6 unspecified address representation", () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom("0", "00", "000", "0000"), { minLength: 8, maxLength: 8 }),
+        fc.boolean(),
+        (groups, bracketed) => {
+          const raw = groups.join(":");
+          const candidate = bracketed ? `[${raw}]` : raw;
+          expect(() => validateOutpostModelProxyListenHost(candidate)).toThrow(/wildcard/i);
+        },
+      ),
+    );
+  });
 
   it("rejects upstream URLs with credentials, query strings, fragments, or non-http schemes", () => {
     expect(validateOutpostModelProxyUpstreamUrl("https://api.example.com/v1/")).toBe("https://api.example.com/v1");

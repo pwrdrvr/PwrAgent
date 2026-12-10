@@ -2683,7 +2683,6 @@ export class DesktopFederationRuntime {
     if (getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) {
       this.server?.closeCloudflareConnections();
       await this.cloudflareGateway.stop();
-    await this.outpostModelProxyManager.stop();
     } else if ((await loadCloudflareSetup())?.dnsId) {
       await this.cloudflareGateway.start();
     }
@@ -2946,13 +2945,6 @@ export class DesktopFederationRuntime {
   private readOutpostModelProxyGate():
     | { allowed: true }
     | { allowed: false; reason: "federation_disabled" | "standby"; detail: string } {
-    if (this.stopping) {
-      return {
-        allowed: false,
-        reason: "federation_disabled",
-        detail: "Federation runtime is stopped.",
-      };
-    }
     const config = this.readRuntimeConfig();
     if (config.mode === "disabled") {
       return {
@@ -2963,13 +2955,20 @@ export class DesktopFederationRuntime {
     }
     if (isAppStateInitialized()) {
       const lease = getExistingRuntimeFederationLeaseCoordinator()?.snapshot();
-      if (lease && !lease.leaseHeld) {
+      if (lease && !lease.leaseHeld && lease.disabledReasonKind === "lease_held") {
         return {
           allowed: false,
           reason: "standby",
           detail: "Another active PwrAgent instance for this profile holds the Federation lease and serves this proxy.",
         };
       }
+    }
+    if (this.stopping) {
+      return {
+        allowed: false,
+        reason: "federation_disabled",
+        detail: "Federation runtime is stopped.",
+      };
     }
     return { allowed: true };
   }
