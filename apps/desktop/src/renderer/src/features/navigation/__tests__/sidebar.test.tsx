@@ -8123,16 +8123,18 @@ describe("Sidebar", () => {
   });
 
   it.each([
-    { name: "stuck to the bottom", stuck: true },
-    { name: "in its place", stuck: false },
-  ])("opens Unpinned from the divider $name", async ({ stuck }) => {
+    { name: "stuck to the bottom below pins", stuck: true, pinned: true },
+    { name: "in its place below pins", stuck: false, pinned: true },
+    { name: "stuck to the bottom without pins", stuck: true, pinned: false },
+    { name: "in its place without pins", stuck: false, pinned: false },
+  ])("opens Unpinned from the divider $name", async ({ stuck, pinned }) => {
     // A project with hundreds of pins keeps its Unpinned divider stuck to
     // the bottom of the list while the pins run past. Opening it there
     // added every row out of sight below the divider, so the project
     // scrolls to the start of the section once the owner renders it open.
     // Opened in its place, the rows appear right under it: nothing moves.
-    const pinnedThread = { ...updatedSinceSeenThread, pinnedRank: "1024" };
-    const directoryWithPinnedThread = {
+    const selectedThread = { ...updatedSinceSeenThread, ...(pinned ? { pinnedRank: "1024" } : {}) };
+    const directory = {
       ...directories[0],
       threadKeys: ["codex:thread-1", "codex:thread-updated"],
     };
@@ -8140,12 +8142,12 @@ describe("Sidebar", () => {
       <Sidebar
         backends={backends}
         browseMode="directories"
-        directories={[{ ...directoryWithPinnedThread, directoryThreadsCollapsed }]}
+        directories={[{ ...directory, directoryThreadsCollapsed }]}
         inboxThreads={[sharedThread]}
         loading={false}
         creatingThread={undefined}
         selectedItemKey="codex:thread-updated"
-        threads={[sharedThread, pinnedThread]}
+        threads={[sharedThread, selectedThread]}
         onBrowseModeChange={() => undefined}
         onCreateThread={async () => undefined}
         onOpenLaunchpad={async () => undefined}
@@ -8176,12 +8178,15 @@ describe("Sidebar", () => {
     vi.spyOn(divider, "getBoundingClientRect").mockImplementation(() =>
       divider.style.position === "static" || !stuck ? rectAt(restingTop, 24) : rectAt(456, 24));
 
+    act(() => divider.focus());
+    expect(divider).toHaveFocus();
     await clickElement(divider);
     // The owner has not opened it yet: nothing moves.
     expect(scrollTo).not.toHaveBeenCalled();
 
     rerender(renderSidebar(false));
     expect(screen.getByRole("button", { name: "Hide unpinned threads for PwrAgent" })).toBe(divider);
+    expect(divider).toHaveFocus();
     if (stuck) {
       // The divider rests right under the header: 900 + 2400 - (80 + 24).
       expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 3196, behavior: "smooth" });

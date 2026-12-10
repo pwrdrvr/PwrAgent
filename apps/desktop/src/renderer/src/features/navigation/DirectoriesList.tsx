@@ -1754,6 +1754,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const snoozedSectionDrawn = directorySnoozedThreadCount > 0;
     const settledSectionDrawn = directorySettledThreadCount > 0;
     const hasLowerSection = snoozedSectionDrawn || settledSectionDrawn;
+    // The synthetic bucket cannot save folds. An explicit fold preference
+    // keeps the divider mounted across opening, so focus and scroll can follow it.
+    const canShowUnpinnedDivider = directory.kind !== "unlinked"
+      && ((directory.pinnedRootCount ?? 0) > 0 || hasLowerSection || directory.directoryThreadsCollapsed !== undefined);
     // Starting threads, placed where the owner will put each one. A sub-thread
     // lands under its parent wherever that row renders. A top-level thread
     // lands in its project: newest first among the unpinned rows, or before
@@ -2505,8 +2509,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
 
                     {renderStartingRootThreads("selected")}
                     {selectedUnpinnedThreads.map(renderUnpinnedRow)}
-                    {(directory.pinnedRootCount ?? 0) > 0 &&
-                    (directoryUnpinnedThreadCount > 0
+                    {canShowUnpinnedDivider
+                    && (directoryUnpinnedThreadCount > 0
                       || (startingRootSlot === "unpinned" && startingRootThreads.length > 0))
                       ? renderSectionDivider("unpinned") : null}
 
