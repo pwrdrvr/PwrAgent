@@ -1660,6 +1660,29 @@ describe("TranscriptList", () => {
     expect(loadOlder).toHaveBeenCalledTimes(1);
   });
 
+  it("skips underflow geometry while an older page is loading", () => {
+    const entries: AppServerThreadEntry[] = [
+      { type: "message", id: "current", role: "assistant", text: "Current page" },
+    ];
+    const props = {
+      entries,
+      loading: false,
+      pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: "older" },
+      onLoadOlder: vi.fn(() => new Promise<void>(() => {})),
+    };
+    const view = render(<TranscriptList {...props} loadingMore={false} />);
+    const list = screen.getByRole("list");
+    list.scrollTop = 0;
+    fireEvent.scroll(list);
+    expect(props.onLoadOlder).toHaveBeenCalledTimes(1);
+
+    const readViewport = vi.spyOn(list, "clientHeight", "get");
+    const readContent = vi.spyOn(list, "scrollHeight", "get");
+    view.rerender(<TranscriptList {...props} loadingMore />);
+    expect(readViewport).not.toHaveBeenCalled();
+    expect(readContent).not.toHaveBeenCalled();
+  });
+
   it("loads older history when the transcript is too short to scroll", async () => {
     scrollHeight = 200;
     clientHeight = 240;
