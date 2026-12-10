@@ -17,8 +17,16 @@ import { repositoryUrl } from "../pr-status/forge-tool-contract";
  * The wait ends when every check on that commit has finished.
  */
 
+/** Optional cache controls for merge-build REST GETs. */
+export type MergeBuildGetOptions = {
+  /** Bypass any TTL-cached entry and fetch a fresh response from the forge. */
+  bypassCache?: boolean;
+  /** Invoked when a read was served from a cached entry rather than a fresh forge request. */
+  onCacheHit?: () => void;
+};
+
 /** One admitted forge REST GET, relative to the API root. */
-export type MergeBuildGet = (repository: ForgeRepository, path: string) => Promise<unknown>;
+export type MergeBuildGet = (repository: ForgeRepository, path: string, options?: MergeBuildGetOptions) => Promise<unknown>;
 
 export type MergeBuildTarget = {
   repository: ForgeRepository;
@@ -43,6 +51,114 @@ export const MERGE_BUILD_NO_CHECKS_MS = 20 * 60_000;
 export const MERGE_BUILD_GONE_CHECKS = 3;
 /** Any failure that lasts this long ends the wait, so no wait polls forever. */
 export const MERGE_BUILD_UNREADABLE_MS = 24 * 60 * 60_000;
+/** Post-merge builds cannot decide within the first minute, so poll every 60 s for ten minutes, then every 2 min. */
+export const MERGE_BUILD_POLL_FAST_MS = 60_000;
+export const MERGE_BUILD_POLL_SLOW_MS = 120_000;
+export const MERGE_BUILD_READ_CACHE_TTL_MS = 55_000;
+const MERGE_BUILD_READ_CACHE_MAX_ENTRIES = 256;
+
+export function mergeBuildPollDelay(firstCheckedAt: number, now: number): number {
+  return now - firstCheckedAt < 10 * 60_000 ? MERGE_BUILD_POLL_FAST_MS : MERGE_BUILD_POLL_SLOW_MS;
+}
+
+const IMMUTABLE_GITHUB_COMPARE_PATTERN = /\/compare\/[0-9a-f]{40}(?:[0-9a-f]{24})?\.\.\.[0-9a-f]{40}(?:[0-9a-f]{24})?(?:\?|$)/i;
+const IMMUTABLE_GITLAB_MERGE_BASE_PATTERN = /\/repository\/merge_base\?refs%5B%5D=[0-9a-f]{40}(?:[0-9a-f]{24})?&refs%5B%5D=[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+function isImmutableAncestryPath(path: string): boolean {
+  return IMMUTABLE_GITHUB_COMPARE_PATTERN.test(path) || IMMUTABLE_GITLAB_MERGE_BASE_PATTERN.test(path);
+}
+
+/**
+ * Coalesces duplicate merge-build reads across concurrent or back-to-back
+ * merged PRs watching the same `(repository, sha)` or branch head. Mutable
+ * reads stay cached just under one poll interval so a single watch still
+ * refreshes every tick, and immediately expire if the wall clock jumps
+ * backward; SHA-to-SHA ancestry checks are immutable. Callers that would act
+ * terminally on a cached branch head re-read with `bypassCache: true`.
+ * Rejected reads are never cached.
+ */
+export class MergeBuildReadCache {
+  private readonly entries = new Map<string, { value: unknown; storedAt: number; expiresAt: number; seq: number }>();
+  private readonly inFlight = new Map<string, Promise<unknown>>();
+  private generation = 0;
+  private dispatchSeq = 0;
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly now: () => number;
+
+  constructor(options: { ttlMs?: number; maxEntries?: number; now?: () => number } = {}) {
+    this.ttlMs = options.ttlMs ?? MERGE_BUILD_READ_CACHE_TTL_MS;
+    this.maxEntries = options.maxEntries ?? MERGE_BUILD_READ_CACHE_MAX_ENTRIES;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  wrap(get: MergeBuildGet): MergeBuildGet {
+    return (repository, path, options) => this.read(repository, path, get, options);
+  }
+
+  read(repository: ForgeRepository, path: string, get: MergeBuildGet, options?: MergeBuildGetOptions): Promise<unknown> {
+    const key = `${repository.provider}:${repository.host.toLowerCase()}/${repository.owner.toLowerCase()}/${repository.repo.toLowerCase()}:${path}`;
+    const bypass = options?.bypassCache === true;
+    const now = this.now();
+    if (!bypass) {
+      const cached = this.entries.get(key);
+      if (cached) {
+        const fresh = cached.expiresAt === Number.POSITIVE_INFINITY
+          || (cached.storedAt <= now && cached.expiresAt > now);
+        if (fresh) {
+          this.entries.delete(key);
+          this.entries.set(key, cached);
+          options?.onCacheHit?.();
+          return Promise.resolve(cached.value);
+        }
+        this.entries.delete(key);
+      }
+      const existing = this.inFlight.get(key);
+      if (existing) return existing;
+    } else {
+      this.entries.delete(key);
+    }
+    const generation = this.generation;
+    const seq = ++this.dispatchSeq;
+    const immutable = isImmutableAncestryPath(path);
+    const pending = Promise.resolve().then(() => get(repository, path)).then((value) => {
+      if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
+      if (generation === this.generation) {
+        const current = this.entries.get(key);
+        if (!current || current.seq <= seq) {
+          const storedAt = this.now();
+          this.entries.delete(key);
+          this.entries.set(key, {
+            value,
+            storedAt,
+            expiresAt: immutable ? Number.POSITIVE_INFINITY : storedAt + this.ttlMs,
+            seq,
+          });
+          while (this.entries.size > this.maxEntries) {
+            const oldest = this.entries.keys().next().value;
+            if (oldest === undefined) break;
+            this.entries.delete(oldest);
+          }
+        }
+      }
+      return value;
+    }, (error) => {
+      if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
+      throw error;
+    });
+    if (!bypass || !this.inFlight.has(key)) {
+      this.inFlight.set(key, pending);
+    }
+    return pending;
+  }
+
+  clear(): void {
+    this.generation += 1;
+    this.entries.clear();
+    this.inFlight.clear();
+  }
+}
+
 /** Checks run at most 2 min apart; a longer gap starts a new failure streak. */
 const STREAK_GAP_MS = 15 * 60_000;
 /** Up to 300 check runs on one commit. */
@@ -132,17 +248,17 @@ export async function readMergeBuild(get: MergeBuildGet, target: MergeBuildTarge
   }
 }
 
-/**
- * The target branch's head, when it is newer than `sha` and contains the
- * merge commit. Asked only when a build was cancelled, so at most a few times
- * per merge.
- */
-async function readNewerBranchHead(get: MergeBuildGet, target: MergeBuildTarget, sha: string): Promise<string | undefined> {
+async function readBranchHeadForMerge(
+  get: MergeBuildGet,
+  target: MergeBuildTarget,
+  sha: string,
+  options?: MergeBuildGetOptions,
+): Promise<string | undefined> {
   const { repository, mergeCommitSha, baseBranch } = target;
   if (!baseBranch) return undefined;
   if (repository.provider === "gitlab") {
     const project = `projects/${encodeURIComponent(`${repository.owner}/${repository.repo}`)}`;
-    const branch = record(await get(repository, `${project}/repository/branches/${encodeURIComponent(baseBranch)}`));
+    const branch = record(await get(repository, `${project}/repository/branches/${encodeURIComponent(baseBranch)}`, options));
     const head = commitId(record(branch.commit ?? {}).id);
     if (!head || head === sha) return undefined;
     const query = new URLSearchParams();
@@ -153,11 +269,27 @@ async function readNewerBranchHead(get: MergeBuildGet, target: MergeBuildTarget,
     return commitId(base.id) === mergeCommitSha ? head : undefined;
   }
   const repo = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}`;
-  const branch = record(await get(repository, `${repo}/branches/${encodeURIComponent(baseBranch)}`));
+  const branch = record(await get(repository, `${repo}/branches/${encodeURIComponent(baseBranch)}`, options));
   const head = commitId(record(branch.commit ?? {}).sha);
   if (!head || head === sha) return undefined;
   const compare = record(await get(repository, `${repo}/compare/${encodeURIComponent(mergeCommitSha)}...${encodeURIComponent(head)}?per_page=1`));
   return compare.status === "ahead" ? head : undefined;
+}
+
+/**
+ * The target branch's head, when it is newer than `sha` and contains the
+ * merge commit. Asked only when a build was cancelled, so at most a few times
+ * per merge. If a cached branch head would stop following (because it matches
+ * `sha` or no longer contains the merge), re-reads fresh from the forge before
+ * giving up.
+ */
+async function readNewerBranchHead(get: MergeBuildGet, target: MergeBuildTarget, sha: string): Promise<string | undefined> {
+  let fromCache = false;
+  const head = await readBranchHeadForMerge(get, target, sha, {
+    onCacheHit: () => { fromCache = true; },
+  });
+  if (head || !fromCache) return head;
+  return await readBranchHeadForMerge(get, target, sha, { bypassCache: true });
 }
 
 /** The forge answered that a ref, or a comparison of two, does not exist. */
@@ -188,6 +320,11 @@ async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sh
       });
     }
     if (rows.length < 100 || typeof body.total_count !== "number" || checks.length >= body.total_count) break;
+  }
+  // A merge build never decides while any check run is still queued or running,
+  // so defer the combined commit-status read until check runs finish.
+  if (checks.some((check) => check.state === "running" || check.state === "queued")) {
+    return checks;
   }
   // Commit statuses from other CI systems. The combined endpoint lists the
   // latest status per context.
