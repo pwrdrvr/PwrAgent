@@ -24,7 +24,12 @@ import {
 import { newThreadModelSettingsRecent } from "./model-settings-recents";
 import { useLockedArchiveWorktreeNotice } from "./useLockedArchiveWorktreeNotice";
 import { lockChangedBeforeHandoffNotice } from "./locked-worktree-notice";
-import { BackgroundArchiveCleanupReport, BACKGROUND_CLEANUP_REPORT_INTERVAL_MS } from "./background-archive-cleanup-report";
+import {
+  BackgroundArchiveCleanupReport,
+  BACKGROUND_CLEANUP_REPORT_INTERVAL_MS,
+  BACKGROUND_CLEANUP_SUMMARY_ID,
+} from "./background-archive-cleanup-report";
+import { ArchiveActionSummary } from "./archive-action-summary";
 import { resolveBackgroundCleanupThread } from "./background-archive-cleanup-thread";
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
@@ -257,8 +262,12 @@ export type ArchiveBatchReporter = {
     thread: ArchiveBatchThread,
     result: { key: string; cleanup: ArchiveThreadCleanupResult[]; cleanupPending: boolean },
   ) => void;
-  /** A pending cleanup finished. `error` means it failed outright. */
-  cleanupCompleted: (key: string, completion: { cleanup: ArchiveThreadCleanupResult[]; error?: string }) => void;
+  /** A pending cleanup finished. `error` means it failed outright. `thread`
+   * names it as the completion did, which can be before `archived`. */
+  cleanupCompleted: (
+    key: string,
+    completion: { cleanup: ArchiveThreadCleanupResult[]; error?: string; thread?: ArchiveBatchThread },
+  ) => void;
   /** The thread was not archived. */
   failed: (thread: ArchiveBatchThread, message: string) => void;
   /** Read before each sequential archive; true leaves the rest unarchived. */
@@ -4060,6 +4069,8 @@ export function useThreadNavigation(
   const [archiveThreadNotice, setArchiveThreadNotice] = useState<ArchiveThreadNotice>();
   const {
     present: presentArchiveCleanup,
+    collect: collectLockedWorktrees,
+    showCollected: showCollectedLockedArchiveWorktrees,
     reset: resetLockedArchiveWorktrees,
   } = useLockedArchiveWorktreeNotice({ desktopApi, setNotice: setArchiveThreadNotice });
   const archiveCleanupContexts = useRef(new Map<string, ThreadActionErrorContext>());
@@ -5783,10 +5794,14 @@ export function useThreadNavigation(
         const batchReporter = background ? undefined : archiveBatchReporters.current.get(completedKey);
         if (batchReporter) {
           archiveBatchReporters.current.delete(completedKey);
+          const title = completion.threadTitle ?? archiveCleanupContexts.current.get(completedKey)?.threadLink?.title;
           archiveCleanupContexts.current.delete(completedKey);
           batchReporter.cleanupCompleted(completedKey, {
             cleanup: completion.cleanup,
             ...(completion.error ? { error: completion.error } : {}),
+            thread: { id: completion.threadId, source: event.backend,
+              ...(title && title !== completion.threadId ? { title } : {}),
+              ...(event.federationTarget ? { federationTarget: event.federationTarget } : {}) },
           });
           return;
         }
@@ -5802,7 +5817,9 @@ export function useThreadNavigation(
           // Stable identity also keeps the report out of transient toast history.
           backgroundCleanupReportTimer.current = window.setTimeout(() => {
             backgroundCleanupReportTimer.current = undefined;
-            setArchiveCleanupSummaryNotice(backgroundCleanupReport.notice());
+            // Nothing to report keeps a bulk archive's summary on screen.
+            const notice = backgroundCleanupReport.notice();
+            if (notice) setArchiveCleanupSummaryNotice(notice);
           }, BACKGROUND_CLEANUP_REPORT_INTERVAL_MS);
         }
         if (!background && completion.error) setArchiveThreadError({ message: completion.error, ...context,
@@ -10188,6 +10205,63 @@ export function useThreadNavigation(
     setSelectedItemKey,
   ]);
 
+  /**
+   * The reporter for an archive of several threads that brought none of its
+   * own. A thread's cleanup result is counted instead of raising, clearing
+   * and replacing a notice per thread, which strobed while a bulk archive's
+   * cleanups finished. `finish` ends archiving; the counts show once every
+   * cleanup the action started has reported.
+   */
+  const startArchiveActionSummary = useCallback(() => {
+    setArchiveThreadError(undefined);
+    setArchiveThreadNotice(undefined);
+    resetLockedArchiveWorktrees();
+    const summary = new ArchiveActionSummary((ref) =>
+      resolveBackgroundCleanupThread(ref, loadedThreadRows(stateRef.current.rows), readRendererFederationTarget()));
+    const notArchived: Array<{ message: string; context: ThreadActionErrorContext }> = [];
+    const describe = (thread: ArchiveBatchThread, cleanup: readonly ArchiveThreadCleanupResult[]) => {
+      const federationTarget = thread.federationTarget ?? thread.federation?.ref.target ?? readRendererFederationTarget();
+      collectLockedWorktrees(cleanup, { backend: thread.source, threadId: thread.id,
+        ...(thread.title ? { threadTitle: thread.title } : {}), ...(federationTarget ? { federationTarget } : {}) });
+      return { backend: thread.source, threadId: thread.id, cleanup,
+        ...(thread.title ? { threadTitle: thread.title } : {}),
+        context: threadActionErrorContext(thread, federationTarget) };
+    };
+    const report = (): void => {
+      if (!summary.settled) return;
+      const notice = summary.takeNotice();
+      if (notice) setArchiveCleanupSummaryNotice(notice);
+      showCollectedLockedArchiveWorktrees();
+    };
+    const reporter: ArchiveBatchReporter = {
+      archived: (thread, result) => {
+        summary.archived(result.key, { ...describe(thread, result.cleanup), cleanupPending: result.cleanupPending });
+        report();
+      },
+      cleanupCompleted: (key, completion) => {
+        const thread = completion.thread ?? { id: key, source: "codex" as const };
+        summary.cleanupCompleted(key, { ...describe(thread, completion.cleanup),
+          ...(completion.error ? { error: completion.error } : {}) });
+        report();
+      },
+      failed: (thread, message) => {
+        notArchived.push({ message, context: threadActionErrorContext(thread,
+          thread.federationTarget ?? thread.federation?.ref.target ?? readRendererFederationTarget()) });
+      },
+    };
+    const finish = (): void => {
+      summary.finishArchiving();
+      const [first] = notArchived;
+      if (notArchived.length === 1 && first) setArchiveThreadError({ message: first.message, ...first.context });
+      else if (first) {
+        setArchiveThreadError([`${notArchived.length} threads were not archived.`, ...notArchived.map(({ message, context }) =>
+          `${context.threadLink?.title ?? "Thread"}: ${message}`)].join("\n"));
+      }
+      report();
+    };
+    return { reporter, finish };
+  }, [collectLockedWorktrees, resetLockedArchiveWorktrees, showCollectedLockedArchiveWorktrees]);
+
   const archiveThread = useCallback(
     async (
       thread: NavigationThreadSummary,
@@ -10201,7 +10275,7 @@ export function useThreadNavigation(
       }
       // A working thread stays, and the notice says why; the owner checks
       // again, since this row can lag its work.
-      const reporter = options?.reporter;
+      let reporter = options?.reporter;
       const refusal = threadSettleRefusal(thread);
       if (refusal) {
         if (reporter) reporter.failed(thread, threadArchiveRefusalText(refusal));
@@ -10229,6 +10303,9 @@ export function useThreadNavigation(
           threadSummaryIdentityKey(target)
         )
       );
+      // A thread archived with its sub-threads reports like any bulk archive.
+      const actionSummary = !reporter && targetThreads.length > 1 ? startArchiveActionSummary() : undefined;
+      if (actionSummary) reporter = actionSummary.reporter;
       const deferRemoval = !options?.includeSubthreads && deferNestedArchiveRemoval(thread);
       // Discovery and the operator's confirmation can take minutes. Choose the
       // fallback selection from the rows and launch on screen now.
@@ -10462,12 +10539,14 @@ export function useThreadNavigation(
           for (const { target, error: failure } of failed) {
             reporter.failed(target, failure instanceof Error ? failure.message : String(failure));
           }
+          if (actionSummary && failed.length === 0) setArchiveThreadError(error instanceof Error ? error.message : String(error));
         } else {
           setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
             ...(archiveTarget ? threadActionErrorContext(archiveTarget, archiveTarget.federationTarget ?? archiveTarget.federation?.ref.target ?? readRendererFederationTarget()) : {}) });
         }
         await refreshAfterArchive(archivedKeys.has(threadKey) ? undefined : threadKey, undefined, !archivedKeys.has(threadKey), refreshOptions);
       } finally {
+        actionSummary?.finish();
         // The caller offers the Undo card right after this returns.
         if (awaitingUndoKeys.length) {
           setArchivesAwaitingUndo((current) => {
@@ -10491,6 +10570,7 @@ export function useThreadNavigation(
       resetLockedArchiveWorktrees,
       setSelectedItemKey,
       snapshotReadSequences,
+      startArchiveActionSummary,
     ]
   );
 
@@ -10510,20 +10590,24 @@ export function useThreadNavigation(
         : requestOptions;
     };
     archiveRefreshBatchesRef.current++;
+    // Several threads report once for the action, never a notice apiece.
+    const actionSummary = !options?.reporter && threads.length > 1 ? startArchiveActionSummary() : undefined;
+    const memberOptions = actionSummary ? { ...options, reporter: actionSummary.reporter } : options;
     let results: ArchivedThreadRef[][];
     try {
-      if (options?.sequential) {
+      if (memberOptions?.sequential) {
         const batch = await runSequentialArchiveBatch(
           threads,
-          options.prerequisiteKeysByThreadKey,
+          memberOptions.prerequisiteKeysByThreadKey,
           // Stop leaves the rest unarchived; a skip also skips its dependents.
-          (thread) => options.reporter?.stopRequested?.() ? Promise.resolve([]) : archiveThread(thread, options, collectRefresh),
+          (thread) => memberOptions.reporter?.stopRequested?.() ? Promise.resolve([]) : archiveThread(thread, memberOptions, collectRefresh),
         );
         results = [batch.archived];
       } else {
-        results = await Promise.all(threads.map((thread) => archiveThread(thread, options, collectRefresh)));
+        results = await Promise.all(threads.map((thread) => archiveThread(thread, memberOptions, collectRefresh)));
       }
     } finally {
+      actionSummary?.finish();
       archiveRefreshBatchesRef.current--;
       const eventOwners = [...archiveEventRefreshOwnersRef.current.values()];
       archiveEventRefreshOwnersRef.current.clear();
@@ -10541,7 +10625,7 @@ export function useThreadNavigation(
       }
     }
     return results.flat();
-  }, [archiveThread, refresh, setSelectedItemKey]);
+  }, [archiveThread, refresh, setSelectedItemKey, startArchiveActionSummary]);
 
   /**
    * Restore every member, even if one fails. Reopen the prior selection only
@@ -12266,11 +12350,14 @@ export function useThreadNavigation(
   }, [archiveCleanupProgress]);
 
   const dismissArchiveCleanupSummaryNotice = useCallback((): void => {
-    backgroundCleanupReport.dismiss();
-    window.clearTimeout(backgroundCleanupReportTimer.current);
-    backgroundCleanupReportTimer.current = undefined;
+    // Dismissing a bulk archive's summary leaves background reports on.
+    if (archiveCleanupSummaryNotice?.id === BACKGROUND_CLEANUP_SUMMARY_ID) {
+      backgroundCleanupReport.dismiss();
+      window.clearTimeout(backgroundCleanupReportTimer.current);
+      backgroundCleanupReportTimer.current = undefined;
+    }
     setArchiveCleanupSummaryNotice(undefined);
-  }, [backgroundCleanupReport]);
+  }, [archiveCleanupSummaryNotice, backgroundCleanupReport]);
 
   return {
     browseMode: shownBrowseMode,

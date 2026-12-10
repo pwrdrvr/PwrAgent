@@ -143,3 +143,75 @@ it("stops between threads when the reporter asks, leaving the rest unarchived", 
   expect(archived).toEqual(["settled-0", "settled-1"]);
   hook.unmount();
 });
+
+// Oracle: the sidebar's archive of several threads brings no reporter of its
+// own. It still never raises a notice per thread (each one replaced the last,
+// and the stack strobed while cleanups finished). Its cleanup counts show
+// once, only after the last cleanup it started has reported.
+async function sidebarBulkArchive(fates: readonly { fate: Fate; timing: Timing }[], sequential: boolean) {
+  let receive!: (event: AgentEvent) => void;
+  const later: AgentEvent[] = [];
+  const onThreadActionError = vi.fn<(event: ThreadActionErrorEvent) => void>();
+  const api: DesktopApi = {
+    onAgentEvent: (listener) => { receive = listener; return () => {}; },
+    archiveThread: async ({ threadId }) => {
+      const { fate, timing } = fates[Number(threadId.split("-")[1])]!;
+      if (fate === "throws") throw new Error("Provider refused the archive.");
+      if (fate === "clean") return { backend: "codex", threadId, archivedAt: 1, cleanup: [REMOVED] };
+      if (fate === "skipped") return { backend: "codex", threadId, archivedAt: 1, cleanup: [SKIPPED] };
+      if (timing === "beforeReply") receive(completed(threadId, fate));
+      else later.push(completed(threadId, fate));
+      return { backend: "codex", threadId, archivedAt: 1, cleanup: [], cleanupPending: true };
+    },
+  };
+  const notices: unknown[] = [];
+  const hook = renderHook(() => {
+    const navigation = useThreadNavigation(api, { onThreadActionError });
+    notices.push(navigation.archiveThreadNotice);
+    return navigation;
+  });
+  const count = (...wanted: Fate[]) => fates.filter(({ fate }) => wanted.includes(fate)).length;
+  try {
+    await act(async () => {
+      await hook.result.current.archiveThreads(fates.map((_, index) => thread(index)), sequential ? { sequential: true } : undefined);
+    });
+    for (const event of later) {
+      expect(hook.result.current.archiveCleanupSummaryNotice).toBeUndefined();
+      act(() => receive(event));
+    }
+    expect(notices.filter(Boolean)).toEqual([]);
+    const errors = onThreadActionError.mock.calls.filter(([event]) => event.kind === "archive-thread" && event.message);
+    expect(errors).toHaveLength(count("throws") ? 1 : 0);
+    const removed = count("clean", "pendingClean");
+    const kept = count("skipped", "pendingSkipped");
+    const failed = count("pendingError");
+    const summary = hook.result.current.archiveCleanupSummaryNotice;
+    if (removed + kept + failed === 0) expect(summary).toBeUndefined();
+    else {
+      expect(summary?.title).toBe("Worktree cleanup finished");
+      expect(summary?.message).toBe(`${fates.length - count("throws")} cleanup results · ${removed} worktrees removed · ${kept} kept · ${failed} failed.`);
+      expect(summary?.autoDismiss).toBe(kept + failed === 0);
+    }
+  } finally { hook.unmount(); }
+}
+
+it("reports a sidebar bulk archive once, after its last cleanup, with no notice per thread", async () => {
+  await sidebarBulkArchive([
+    { fate: "skipped", timing: "afterBatch" },
+    { fate: "pendingSkipped", timing: "beforeReply" },
+    { fate: "pendingSkipped", timing: "afterBatch" },
+    { fate: "throws", timing: "afterBatch" },
+    { fate: "pendingError", timing: "afterBatch" },
+    { fate: "clean", timing: "afterBatch" },
+  ], false);
+});
+
+it("never shows a per-thread notice for a sidebar bulk archive whatever its cleanups and their order", async () => {
+  const fate = fc.record({
+    fate: fc.constantFrom<Fate>("clean", "skipped", "pendingClean", "pendingSkipped", "pendingError", "throws"),
+    timing: fc.constantFrom<Timing>("beforeReply", "afterBatch"),
+  });
+  await fc.assert(fc.asyncProperty(fc.array(fate, { minLength: 2, maxLength: 12 }), fc.boolean(), async (fates, sequential) => {
+    await sidebarBulkArchive(fates, sequential);
+  }), { numRuns: 5 });
+});
