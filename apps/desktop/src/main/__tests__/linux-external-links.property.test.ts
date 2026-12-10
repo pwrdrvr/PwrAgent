@@ -2,15 +2,17 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   captureStartupEnvironment,
+  restoreStartupEnvironment,
+  type StartupEnvironment,
+} from "../chromium-startup-environment";
+import {
   desktopLaunchEnvironment,
   describeLinuxLinkAttempt,
   LinuxLinkOpenError,
   openExternalOnLinux,
-  restoreStartupEnvironment,
   runLinuxLauncher,
   type LinuxLauncherRequest,
   type LinuxLauncherResult,
-  type StartupEnvironment,
 } from "../linux-external-links";
 import type { PortalOpenUriResult } from "../linux-portal-open-uri";
 

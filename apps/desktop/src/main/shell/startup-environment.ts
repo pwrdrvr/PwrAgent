@@ -2,7 +2,7 @@ import {
   captureStartupEnvironment,
   restoreStartupEnvironment,
   type StartupEnvironment,
-} from "../linux-external-links";
+} from "../chromium-startup-environment";
 
 /**
  * PwrAgent's environment as the operator started it. This module is
