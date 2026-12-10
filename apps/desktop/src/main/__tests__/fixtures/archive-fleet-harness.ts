@@ -23,6 +23,10 @@ import type { ArchiveCleanupCheckpointStore } from "../../state/archive-cleanup-
  * The test file must mock `node:fs/promises` so that `realpath` and `stat`
  * consult its `ArchiveFleetFs` for paths under `/contrived` (see
  * archive-cleanup-scaling.test.ts).
+ *
+ * A Claude or ACP row's repository resolves to none, as the real
+ * `acpWorktreeRepositoryResolver` would for a `/contrived` path, without
+ * the real filesystem walk.
  */
 export type ArchiveFleetFs = {
   removed: Set<string>;
