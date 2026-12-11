@@ -1,13 +1,22 @@
 import { app, autoUpdater as electronNativeUpdater, BrowserWindow, ipcMain } from "electron";
 import electronUpdater from "electron-updater";
 import { relaunchDesktop } from "./desktop-relaunch";
-import { authorizeLinuxPackageUpdate, createLinuxPackageUpdater } from "./linux-package-updater";
+import {
+  createLinuxPackageUpdater,
+  installLinuxPackageUpdate,
+  isLinuxPackageUpdateInstalled,
+  type LinuxPackageInstallPhase,
+} from "./linux-package-updater";
+import { describePackageLockHolder, waitForPackageLocksReleased } from "./linux-package-locks";
 const autoUpdater = createLinuxPackageUpdater(electronUpdater.autoUpdater);
 import {
   APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL,
+  APP_UPDATE_CANCEL_INSTALL_CHANNEL,
   APP_UPDATE_CHECK_CHANNEL,
   APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
   APP_UPDATE_INSTALL_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL,
   APP_UPDATE_RELEASES_READ_CHANNEL,
   APP_UPDATE_STATUS_EVENT_CHANNEL,
   APP_UPDATE_STATUS_READ_CHANNEL,
@@ -16,6 +25,7 @@ import type {
   AppUpdateCancelResult,
   AppUpdateCheckResult,
   AppUpdateDirection,
+  AppUpdateInstallProgress,
   AppUpdateInstallResult,
   AppUpdateNotice,
   AppManualUpdateInstructions,
@@ -2193,9 +2203,67 @@ export function reserveAppUpdateQuit(): () => void {
   };
 }
 
+let installProgress: AppUpdateInstallProgress | null = null;
+let installLockWait: AbortController | undefined;
+
+function setInstallProgress(next: AppUpdateInstallProgress | null): void {
+  if (JSON.stringify(next) === JSON.stringify(installProgress)) return;
+  installProgress = next;
+  broadcastUpdateEvent(APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL, next);
+}
+
+/** The Linux install progress now, for a window that opens mid-install. */
+export function readAppUpdateInstallProgress(): AppUpdateInstallProgress | null {
+  return installProgress;
+}
+
+function linuxInstallProgress(version: string, phase: LinuxPackageInstallPhase): AppUpdateInstallProgress {
+  return phase.phase === "waiting-for-package-manager"
+    ? { version, phase: phase.phase, lockHolder: describePackageLockHolder(phase.holder), cancelable: false }
+    : { version, phase: phase.phase, cancelable: false };
+}
+
+/**
+ * Stops waiting for the system package manager before a Linux install asks
+ * for a password. Once authorization is requested the install is the root
+ * package manager's, and there is nothing left here to cancel.
+ */
+export function cancelAppUpdateInstallWait(): boolean {
+  if (!installLockWait || installLockWait.signal.aborted) return false;
+  installLockWait.abort();
+  return true;
+}
+
+/**
+ * Debian packages install under the dpkg lock, which Ubuntu's automatic
+ * updates hold for minutes at a time. Wait for it here, cancelably and before
+ * any password prompt, rather than inside the quit decision.
+ */
+async function waitForDebianPackageLocks(version: string): Promise<"released" | "canceled"> {
+  const controller = new AbortController();
+  installLockWait = controller;
+  try {
+    return await waitForPackageLocksReleased({
+      signal: controller.signal,
+      onWaiting: (holder) => {
+        log.info("waiting for the system package manager before installing", { version, holderPid: holder.pid, holderName: holder.name });
+        setInstallProgress({
+          version,
+          phase: "waiting-for-package-manager",
+          lockHolder: describePackageLockHolder(holder),
+          cancelable: true,
+        });
+      },
+    });
+  } finally {
+    if (installLockWait === controller) installLockWait = undefined;
+    setInstallProgress(null);
+  }
+}
+
 export async function installDownloadedAppUpdate(options?: {
   expectedVersion?: string;
-  requestQuit?: (performQuit: () => void, beforeQuit?: () => boolean) => Promise<boolean>;
+  requestQuit?: (performQuit: () => void, beforeQuit?: () => boolean | Promise<boolean>) => Promise<boolean>;
 }): Promise<AppUpdateInstallResult> {
   if (updateInstallReserved) {
     return { status: "error", message: "An update restart is already in progress." };
@@ -2210,13 +2278,18 @@ export async function installDownloadedAppUpdate(options?: {
     accepted = result.status === "restarting";
     return result;
   } finally {
-    if (!accepted) release();
+    if (!accepted) {
+      release();
+      // Even a package that installed must not leave the card claiming an
+      // install is still running once the restart was refused.
+      setInstallProgress(null);
+    }
   }
 }
 
 async function runDownloadedAppUpdateInstall(options?: {
   expectedVersion?: string;
-  requestQuit?: (performQuit: () => void, beforeQuit?: () => boolean) => Promise<boolean>;
+  requestQuit?: (performQuit: () => void, beforeQuit?: () => boolean | Promise<boolean>) => Promise<boolean>;
 }): Promise<AppUpdateInstallResult> {
   const eligibleDownload = downloadedUpdateMatchesChannel(
     currentUpdateSelectionKey(),
@@ -2253,31 +2326,49 @@ async function runDownloadedAppUpdateInstall(options?: {
     let updateHandoffPromise: Promise<void> | undefined;
     let installFailure: Extract<AppUpdateInstallResult, { status: "error" }> | undefined;
     const linuxUpdater = linuxPackageUpdater();
+    // A package that already installed, its restart refused, needs neither
+    // the lock nor another password.
+    if (linuxUpdater && linuxUpdateFormat() === "deb" && !isLinuxPackageUpdateInstalled(linuxUpdater)) {
+      if (await waitForDebianPackageLocks(version) === "canceled") {
+        return { status: "error", message: "Update installation canceled.", canceled: true };
+      }
+      if (!stillEligible()) {
+        return { status: "error", message: "The downloaded update or selected channel changed. Restart cancelled." };
+      }
+    }
     let packageAuthorized = false;
-    const beforeQuit = (): boolean => {
+    let packageInstall: Promise<boolean> | undefined;
+    const beforeQuit = (): boolean | Promise<boolean> => {
+      // Once the package is on disk the restart must go ahead, whatever
+      // changed while it installed.
+      if (packageAuthorized) return true;
+      if (packageInstall) return packageInstall;
       if (!stillEligible()) {
         installFailure = { status: "error", message: "The downloaded update or selected channel changed. Restart cancelled." };
         return false;
       }
       if (!linuxUpdater) return true;
-      if (packageAuthorized) return true;
-      let installError: Error | undefined;
-      const captureError = (error: Error): void => { installError = error; };
-      linuxUpdater.once("error", captureError);
-      let installed: boolean;
-      try {
-        installed = authorizeLinuxPackageUpdate(linuxUpdater, eligibleDownload.direction === "downgrade");
-      } finally {
-        linuxUpdater.removeListener("error", captureError);
-      }
-      if (!installed) {
-        installFailure = withLinuxUpdateHelp({
-          status: "error" as const,
-          message: installError ? summarizeUpdateError(installError) : "Package installation did not complete.",
-        }, `v${version}`);
-      }
-      packageAuthorized = installed;
-      return installed;
+      // The password prompt and the install run in the background; the quit
+      // decision stays open until they finish.
+      packageInstall = installLinuxPackageUpdate(linuxUpdater, {
+        downgrade: eligibleDownload.direction === "downgrade",
+        onPhase: (phase) => setInstallProgress(linuxInstallProgress(version, phase)),
+      })
+        .catch((error: unknown) => ({ ok: false as const, message: error instanceof Error ? error.message : String(error) }))
+        .then((result) => {
+          if (!result.ok) {
+            log.warn("Linux package install failed", { version, message: result.message });
+            installFailure = withLinuxUpdateHelp({
+              status: "error" as const,
+              message: `Could not install v${version}. ${result.message}`,
+            }, `v${version}`);
+            setInstallProgress(null);
+          }
+          packageAuthorized = result.ok;
+          packageInstall = undefined;
+          return result.ok;
+        });
+      return packageInstall;
     };
     const performQuit = (): void => {
       // The accepted update is now irreversible. Latch immediately so a user
@@ -2314,13 +2405,24 @@ async function runDownloadedAppUpdateInstall(options?: {
       const quitAccepted = await options.requestQuit(performQuit, beforeQuit);
       if (!quitAccepted) {
         if (installFailure) return installFailure;
+        // Work started while the package installed and the operator kept
+        // it: the new version is on disk and applies at the next restart.
+        if (packageAuthorized) {
+          return {
+            status: "error",
+            message: `v${version} is installed. Restart PwrAgent to finish updating.`,
+            canceled: true,
+            installed: true,
+          };
+        }
         return {
           status: "error",
           message: "Update restart cancelled.",
         };
       }
-    } else if (beforeQuit()) {
-      performQuit();
+    } else {
+      const authorized = beforeQuit();
+      if (typeof authorized === "boolean" ? authorized : await authorized) performQuit();
     }
     return installFailure ?? { status: "restarting" };
   } catch (err) {
@@ -2332,13 +2434,27 @@ async function runDownloadedAppUpdateInstall(options?: {
 }
 
 export function registerAppUpdateIpcHandlers(options?: {
-  requestQuit?: (performQuit: () => void, beforeQuit?: () => boolean) => Promise<boolean>;
+  requestQuit?: (performQuit: () => void, beforeQuit?: () => boolean | Promise<boolean>) => Promise<boolean>;
 }): void {
   ipcMain.removeHandler(APP_UPDATE_CHECK_CHANNEL);
   ipcMain.removeHandler(APP_UPDATE_STATUS_READ_CHANNEL);
   ipcMain.removeHandler(APP_UPDATE_INSTALL_CHANNEL);
   ipcMain.removeHandler(APP_UPDATE_RELEASES_READ_CHANNEL);
   ipcMain.removeHandler(APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL);
+  ipcMain.removeHandler(APP_UPDATE_CANCEL_INSTALL_CHANNEL);
+  ipcMain.removeHandler(APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL);
+  ipcMain.handle(
+    APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL,
+    async (event): Promise<AppUpdateInstallProgress | null> =>
+      isFederationWindowWebContents(event?.sender) ? null : readAppUpdateInstallProgress(),
+  );
+  ipcMain.handle(
+    APP_UPDATE_CANCEL_INSTALL_CHANNEL,
+    async (event): Promise<boolean> => {
+      if (isFederationWindowWebContents(event?.sender)) return false;
+      return cancelAppUpdateInstallWait();
+    },
+  );
   ipcMain.handle(
     APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL,
     async (event): Promise<AppUpdateCancelResult> => {

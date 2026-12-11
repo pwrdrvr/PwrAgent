@@ -978,6 +978,7 @@ import type {
   AppMetadata,
   AppUpdateCancelResult,
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateInstallResult,
   AppUpdateNoticeAgent,
   AppUpdateNoticeAgentIdentity,
@@ -1172,6 +1173,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     callback: (event: HotCpuProfileCapturedEvent) => void,
   ) => () => void;
   installAppUpdate?: () => Promise<AppUpdateInstallResult>;
+  cancelAppUpdateInstall?: () => Promise<boolean>;
+  readAppUpdateInstallProgress?: () => Promise<AppUpdateInstallProgress | null>;
+  onAppUpdateInstallProgress?: (
+    callback: (progress: AppUpdateInstallProgress | null) => void,
+  ) => () => void;
   listAutomations?: (
     request?: ListAutomationsRequest,
   ) => Promise<ListAutomationsResponse>;

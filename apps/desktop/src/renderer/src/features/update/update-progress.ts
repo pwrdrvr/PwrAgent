@@ -4,7 +4,10 @@
 // is the wording and the arithmetic, and neither needs a DOM to be checked.
 
 import { releaseNotesUrl } from "@pwragent/shared/release-notes";
-import type { AppUpdateStatus } from "../../../../shared/app-metadata";
+import type {
+  AppUpdateInstallProgress,
+  AppUpdateStatus,
+} from "../../../../shared/app-metadata";
 import type { ProgressStripStep } from "../../components/ProgressStrip";
 import { formatDownloadMeter } from "../../lib/download-meter";
 
@@ -216,4 +219,32 @@ export function updateCheckOutcomeCopy(
     // window to do it, so the link stays for symmetry.
     notesUrl: releaseNotesUrl(result.version),
   };
+}
+
+/**
+ * What the offer card says while a Linux package install runs after Restart.
+ * The install waits for the system package manager before asking for a
+ * password, so the card has to say who it is waiting on rather than look hung.
+ */
+export function updateInstallProgressCopy(progress: AppUpdateInstallProgress): {
+  button: string;
+  message: string;
+} {
+  switch (progress.phase) {
+    case "waiting-for-package-manager":
+      return {
+        button: "Waiting...",
+        message: `Waiting for ${progress.lockHolder ?? "another package manager"} to finish before installing v${progress.version}.`,
+      };
+    case "authorizing":
+      return {
+        button: "Authorizing...",
+        message: `Approve the administrator prompt to install v${progress.version}.`,
+      };
+    case "installing":
+      return {
+        button: "Installing...",
+        message: `Installing v${progress.version}. PwrAgent restarts when it finishes.`,
+      };
+  }
 }

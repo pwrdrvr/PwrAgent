@@ -24,6 +24,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { releaseNotesUrl } from "@pwragent/shared/release-notes";
 import type {
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateStatus,
 } from "../../../../shared/app-metadata";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -35,6 +36,7 @@ import {
   UPDATE_PROGRESS_STATUS_LINES,
   isUpdateCheckInProgress,
   updateCheckOutcomeCopy,
+  updateInstallProgressCopy,
   updateProgressCopy,
 } from "./update-progress";
 
@@ -92,12 +94,17 @@ export function AppUpdateBanner(props: {
   });
   const [dismissedVersion, setDismissedVersion] = useState<string | undefined>();
   const [restartError, setRestartError] = useState<string | undefined>();
+  const [restartNote, setRestartNote] = useState<string | undefined>();
   const [restarting, setRestarting] = useState(false);
   // A check the operator asked for is running. Only then does the live card
   // show: hourly background checks move the same statuses and must stay
   // silent.
   const [watching, setWatching] = useState(false);
   const [canceling, setCanceling] = useState(false);
+  // A Linux package install after Restart: waiting on the system package
+  // manager, the password prompt, then the install itself.
+  const [installProgress, setInstallProgress] = useState<AppUpdateInstallProgress | null>(null);
+  const [cancelingInstall, setCancelingInstall] = useState(false);
   const desktopApi = props.desktopApi;
   // App updates act on this local Electron instance only — never the peer a
   // federation viewer window fronts.
@@ -172,6 +179,28 @@ export function AppUpdateBanner(props: {
     if (isViewerWindow) {
       return;
     }
+    let cancelled = false;
+    let receivedEvent = false;
+    const unsubscribe = desktopApi?.onAppUpdateInstallProgress?.((progress) => {
+      receivedEvent = true;
+      setInstallProgress(progress);
+      // Whichever surface started the install, its end releases Cancel.
+      if (!progress?.cancelable) setCancelingInstall(false);
+    });
+    // A window that opens mid-install, or reloads, missed the events so far.
+    void desktopApi?.readAppUpdateInstallProgress?.().then((progress) => {
+      if (!cancelled && !receivedEvent) setInstallProgress(progress);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [desktopApi, isViewerWindow]);
+
+  useEffect(() => {
+    if (isViewerWindow) {
+      return;
+    }
     const unsubscribe = desktopApi?.onAppUpdateCheckResult?.(
       (result: AppUpdateCheckResult) => {
         if (result.status === "checking") {
@@ -238,6 +267,7 @@ export function AppUpdateBanner(props: {
       return;
     }
     setRestartError(undefined);
+    setRestartNote(undefined);
     setRestarting(false);
   }, [dismissedVersion, version]);
 
@@ -248,14 +278,39 @@ export function AppUpdateBanner(props: {
     }
     setRestarting(true);
     setRestartError(undefined);
+    setRestartNote(undefined);
+    setCancelingInstall(false);
     const result = await desktopApi.installAppUpdate();
     if (result.status === "error") {
-      setRestartError(result.message);
+      setInstallProgress(null);
+      setCancelingInstall(false);
       setRestarting(false);
+      // A cancel is not an error: the operator got what they asked for.
+      // An installed package still needs the restart, so say so.
+      if (result.installed) setRestartNote(result.message);
+      if (result.canceled) return;
+      setRestartError(result.message);
       if (result.manualUpdate) {
         showNoticeRef.current?.({ ...updateCheckOutcomeNotice(result), title: "Update installation failed" });
       }
     }
+  };
+
+  const handleCancelInstall = (): void => {
+    const cancel = desktopApi?.cancelAppUpdateInstall;
+    if (cancelingInstall || !cancel) {
+      return;
+    }
+    setCancelingInstall(true);
+    void cancel()
+      .then((canceled) => {
+        // False: the wait ended as the click landed; the install is already
+        // asking for authorization, and that prompt is the way out now.
+        if (!canceled) setCancelingInstall(false);
+      })
+      .catch(() => {
+        setCancelingInstall(false);
+      });
   };
 
   const handleCancel = (): void => {
@@ -284,6 +339,14 @@ export function AppUpdateBanner(props: {
       ? updateProgressCopy(updateStatus)
       : undefined;
   const offered = version !== undefined && dismissedVersion !== version;
+  // Any install of this version reports here, whichever surface started it:
+  // Settings, an agent or a messaging command can each raise the password
+  // prompt this card explains.
+  const installCopy =
+    installProgress && installProgress.version === version
+      ? updateInstallProgressCopy(installProgress)
+      : undefined;
+  const installing = restarting || installCopy !== undefined;
 
   if (isViewerWindow || (!progress && !offered)) {
     return null;
@@ -380,6 +443,11 @@ export function AppUpdateBanner(props: {
                 ? `Restart to switch to v${version}.`
                 : `Restart to update to v${version}.`}
             </p>
+            {installCopy ? (
+              <p className="app-update-banner__detail">{installCopy.message}</p>
+            ) : restartNote ? (
+              <p className="app-update-banner__detail">{restartNote}</p>
+            ) : null}
             {restartError ? (
               <p className="app-update-banner__error">{restartError}</p>
             ) : null}
@@ -399,28 +467,40 @@ export function AppUpdateBanner(props: {
               <button
                 className="button button--primary app-update-banner__restart"
                 type="button"
-                disabled={restarting}
+                disabled={installing}
                 onClick={() => {
                   void handleRestart();
                 }}
               >
-                {restarting ? "Restarting..." : "Restart"}
+                {installing ? installCopy?.button ?? "Restarting..." : "Restart"}
               </button>
               {/* Last, in the slot Cancel held on the live card. See the
-                  comment on that row. */}
-              <button
-                className="button button--ghost app-update-banner__dismiss"
-                type="button"
-                disabled={restarting}
-                aria-label={
-                  switchingBack
-                    ? "Dismiss channel switch notification"
-                    : "Dismiss update notification"
-                }
-                onClick={() => setDismissedVersion(version)}
-              >
-                Dismiss
-              </button>
+                  comment on that row. While the install waits on the system
+                  package manager, that slot is its way out. */}
+              {installProgress?.cancelable && installCopy ? (
+                <button
+                  className="button button--ghost app-update-banner__cancel"
+                  type="button"
+                  disabled={cancelingInstall}
+                  onClick={handleCancelInstall}
+                >
+                  {cancelingInstall ? "Canceling..." : "Cancel"}
+                </button>
+              ) : (
+                <button
+                  className="button button--ghost app-update-banner__dismiss"
+                  type="button"
+                  disabled={installing}
+                  aria-label={
+                    switchingBack
+                      ? "Dismiss channel switch notification"
+                      : "Dismiss update notification"
+                  }
+                  onClick={() => setDismissedVersion(version)}
+                >
+                  Dismiss
+                </button>
+              )}
             </div>
           </div>
         </div>
