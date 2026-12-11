@@ -70773,6 +70773,125 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 .thread-terminal-panel svg { display: block; width: 14px; height: 14px; }
 
+/* Thread column fit (features/thread-detail/thread-column-fit.ts). While the
+   terminal is open, the transcript keeps a third of the column and at least
+   eight lines. `useThreadColumnFit` writes the steps the other parts give up
+   to `data-column-fit` on `.thread-view__primary`, in this order: the tray
+   becomes a strip, the draft caps at five lines, the terminal paints below
+   its remembered height (`--thread-terminal-fit-max`), and, while focus is in
+   the terminal, the draft folds to a two-line peek. The part with focus
+   never gives up height. */
+.thread-view__primary[data-column-fit~="tray"] .composer__attachments {
+  /* One row of 32px chips. 10px of top padding keeps the remove cookie's
+     overhang and ring, as in the full tray; the row scrolls past one line. */
+  max-height: 46px;
+  gap: 12px;
+}
+.thread-view__primary[data-column-fit~="tray"] .composer__attachment {
+  gap: 0;
+}
+.thread-view__primary[data-column-fit~="tray"] :is(
+  .composer__attachment-thumb,
+  .composer__attachment-open,
+  .composer__attachment-preview,
+  .composer__pdf-preview-placeholder
+) {
+  width: 32px;
+  height: 32px;
+}
+.thread-view__primary[data-column-fit~="tray"] .composer__pdf-preview-placeholder {
+  padding: 2px;
+}
+.thread-view__primary[data-column-fit~="tray"] :is(
+  .composer__attachment-chips,
+  .composer__pdf-preview-label,
+  .composer__pdf-preview-placeholder-label,
+  .composer__pdf-preview-action
+) {
+  display: none;
+}
+.thread-view__primary[data-column-fit~="tray"] .composer__attachment-remove {
+  top: -5px;
+  right: -5px;
+  width: 16px;
+  height: 16px;
+}
+.thread-view__primary[data-column-fit~="tray"] .composer__attachment-remove svg {
+  width: 10px;
+  height: 10px;
+}
+
+.thread-view__primary[data-column-fit~="draft"] .composer-tiptap-input {
+  max-height: min(280px, 34vh, calc(round(down, var(--editor-text-size) * 1.6, 1px) * 5 + 26px));
+}
+
+.thread-view__primary[data-column-fit~="terminal"] .thread-terminal-panel {
+  max-height: var(--thread-terminal-fit-max, none);
+}
+
+/* The peek: the draft's first two lines, faded, with the tray hidden (the
+   pill counts what it holds). Focus never sits in a peeked draft: the column
+   unfolds the moment the composer takes focus. */
+.thread-view__primary[data-column-fit~="peek"] .composer-tiptap-input {
+  max-height: calc(round(down, var(--editor-text-size) * 1.6, 1px) * 2 + 26px);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, var(--text-primary) 55%, transparent);
+  mask-image: linear-gradient(to bottom, var(--text-primary) 55%, transparent);
+}
+.thread-view__primary[data-column-fit~="peek"] .composer__attachments {
+  display: none;
+}
+/* The peek's one control: what the fold hides, and the way back into it. */
+.composer__peek {
+  display: flex;
+  padding: 0 12px 2px;
+}
+.composer__peek-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font: inherit;
+  font-size: var(--control-text-size);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.composer__peek-button:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.composer__peek-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Maximized: the terminal takes the column, the transcript keeps its last
+   three lines (still glued to the latest reply), and the draft peeks. */
+.thread-view__primary[data-terminal-maximized] > .transcript-panel {
+  flex: 0 0 calc(var(--transcript-text-size) * 1.6 * 3 + 20px);
+}
+.thread-view__primary[data-terminal-maximized] .thread-terminal-panel {
+  height: auto;
+  max-height: none;
+  flex: 1 1 auto;
+}
+
+/* A transcript under ten lines tall: rows that pin over the text stand down.
+   The answer's copy row stays at the answer's end instead of covering the
+   last visible line, and the jump-to-latest button moves off the reading
+   column to the right edge. */
+.thread-view__primary[data-transcript-short] .transcript-message .transcript-message__answer-actions {
+  position: static;
+}
+.thread-view__primary[data-transcript-short] .transcript-list__scroll-bottom {
+  right: 16px;
+  left: auto;
+  transform: none;
+}
+
 .thread-terminal-panel__sidebar {
   position: relative;
   width: 40px;

@@ -260,6 +260,8 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
     const next = painted + delta;
     changeHeight(delta >= 0 ? Math.max(next, height) : next);
   };
+  const maximized = Boolean(terminals.maximizedByThread[threadKey]);
+  const toggleMaximized = () => terminals.setMaximized(threadKey, !maximized);
   const resize = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
@@ -267,7 +269,16 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
     const start = event.clientY;
     const target = event.currentTarget;
     const startHeight = paintedHeight(target);
-    const move = (next: globalThis.PointerEvent) => resizeFrom(startHeight, start - next.clientY);
+    // Dragging a maximized terminal gives the column back and sizes from
+    // where it is. Only on movement: a double-click's presses must not.
+    let restored = !maximized;
+    const move = (next: globalThis.PointerEvent) => {
+      if (!restored && next.clientY !== start) {
+        restored = true;
+        terminals.setMaximized(threadKey, false);
+      }
+      resizeFrom(startHeight, start - next.clientY);
+    };
     const end = () => {
       target.removeEventListener("pointermove", move);
       target.removeEventListener("lostpointercapture", end);
@@ -351,11 +362,14 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
       style={{ "--integrated-terminal-height": `${height}px` } as CSSProperties}
       onKeyDown={handlePanelKeyDown}>
       <div className="integrated-terminal__resize-handle" role="separator" tabIndex={0}
-        aria-label="Resize terminal" aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={Math.min(height, painted ?? height)}
-        onPointerDown={resize} onKeyDown={(event) => {
+        aria-label={maximized ? "Resize terminal, maximized" : "Resize terminal"} aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={Math.min(height, painted ?? height)}
+        onPointerDown={resize} onDoubleClick={toggleMaximized} onKeyDown={(event) => {
           if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-            event.preventDefault(); resizeFrom(paintedHeight(event.currentTarget), event.key === "ArrowUp" ? 16 : -16);
+            event.preventDefault();
+            if (maximized) terminals.setMaximized(threadKey, false);
+            resizeFrom(paintedHeight(event.currentTarget), event.key === "ArrowUp" ? 16 : -16);
           }
+          if (event.key === "Enter") { event.preventDefault(); toggleMaximized(); }
         }} />
       <div className="thread-terminal-panel__body">
         <div className="thread-terminal-panel__screens">

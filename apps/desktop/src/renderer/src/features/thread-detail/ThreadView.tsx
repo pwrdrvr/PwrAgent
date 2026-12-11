@@ -37,6 +37,8 @@ import { ThreadServices } from "../federation/ThreadServices";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
+import { ThreadColumnFitContext } from "./useThreadColumnFit";
+import { useThreadTerminalLayout } from "./useThreadTerminalLayout";
 import { useIncrementalMarkdownRenderer } from "../../lib/markdown-rendering-options";
 import { useDismissedOperatorQuestions } from "../operator-requests/useDismissedOperatorQuestions";
 import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
@@ -117,12 +119,7 @@ import {
   readCodexEnvironmentActionRuns,
   withoutSupersededCodexEnvironmentActionRuns,
 } from "@pwragent/shared/codex-environment-action-runs";
-import { resolveThreadTerminalCwd } from "@pwragent/shared/thread-terminal";
 import type { DesktopApi } from "../../lib/desktop-api";
-import {
-  resolveRemoteTerminalDisabledReason,
-  threadTerminalRemote,
-} from "../../lib/thread-terminal-request";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
 import {
   agentEventMatchesThread,
@@ -153,10 +150,7 @@ import {
 import { buildThreadOwnerKey, readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { isThreadRemoteWorkHere } from "../navigation/ThreadRowStatus";
-import type {
-  IntegratedTerminalPaneRemote,
-  IntegratedTerminalsController,
-} from "../../lib/useIntegratedTerminals";
+import type { IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
 import type { ThreadContextWindowState, ThreadViewportState } from "../../lib/useThreadSessionState";
 import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation } from "../../lib/useThreadNavigation";
 import { useTranscriptWindow } from "./useTranscriptWindow";
@@ -2004,33 +1998,20 @@ export function ThreadView(props: ThreadViewProps) {
     directoryPaths: selectedThreadDirectoryPaths,
     fileViewerContext,
   } = useThreadFileViewerContext(selectedThread, selectedThreadKey);
-  const selectedThreadTerminalOpen = selectedThreadKey
-    ? terminals.isPanelOpen(selectedThreadKey)
-    : false;
-  const selectedThreadTerminalRunning = selectedThreadKey
-    ? terminals.liveThreadKeys.has(selectedThreadKey)
-    : false;
-  // A remote thread's terminal attaches to a PTY on the OWNING instance;
-  // the owner resolves shell + cwd from its own thread state, so the viewer
-  // sends no path at all.
-  const selectedThreadTerminalCwd =
-    selectedThread && !selectedThread.federation
-      ? resolveThreadTerminalCwd(selectedThread)
-      : undefined;
-  const selectedThreadTerminalDisabledReason = resolveRemoteTerminalDisabledReason(
-    selectedThread?.federation,
-  );
-  const selectedThreadTerminalRemote = useMemo<
-    IntegratedTerminalPaneRemote | undefined
-  >(() => threadTerminalRemote(selectedThread?.federation), [selectedThread?.federation]);
-  const toggleSelectedThreadTerminal = useEventCallback(() => {
-    if (!selectedThreadKey) return;
-    if (selectedThreadTerminalDisabledReason) return;
-    terminals.togglePanel(
-      selectedThreadKey,
-      selectedThreadTerminalCwd,
-      selectedThreadTerminalRemote,
-    );
+  const {
+    open: selectedThreadTerminalOpen,
+    running: selectedThreadTerminalRunning,
+    cwd: selectedThreadTerminalCwd,
+    disabledReason: selectedThreadTerminalDisabledReason,
+    remote: selectedThreadTerminalRemote,
+    toggle: toggleSelectedThreadTerminal,
+    setColumn: setPrimaryColumn,
+    columnFit,
+  } = useThreadTerminalLayout({
+    terminals,
+    thread: selectedThread,
+    threadKey: selectedThreadKey,
+    threadView,
   });
   const canRunInSelectedThreadTerminal = Boolean(
     selectedThreadKey && !selectedThreadTerminalDisabledReason,
@@ -4001,7 +3982,10 @@ export function ThreadView(props: ThreadViewProps) {
               contextRailPinned ? " has-pinned-context-rail" : ""
             }${contextRailResizing ? " is-resizing-context-rail" : ""}`}
           >
-            <div className={`thread-view__primary${threadLock ? " thread-view__primary--locked" : ""}`}>
+            <div
+              ref={setPrimaryColumn}
+              className={`thread-view__primary${threadLock ? " thread-view__primary--locked" : ""}`}
+            >
               <CelestialWatermark
                 icon={threadView ? celestialWatermarkIcon : launchpadWatermarkIcon}
               />
@@ -4026,7 +4010,9 @@ export function ThreadView(props: ThreadViewProps) {
               {composerReplacedByRecovery ? (
                 <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
               ) : null}
-              {composerSlotElement}
+              <ThreadColumnFitContext.Provider value={columnFit}>
+                {composerSlotElement}
+              </ThreadColumnFitContext.Provider>
               {threadLock ? (
                 <ThreadLockCard
                   lock={threadLock}

@@ -109,6 +109,20 @@ export function matchLayoutChord(
 }
 
 /**
+ * Classify a keydown as a thread-terminal chord, or `null`:
+ *   "toggle"   shows or hides the open thread's terminal (⌘J / ⌃` by default)
+ *   "maximize" gives the terminal the column, or gives it back (⇧⌘J)
+ * Both fire in text fields, the terminal's own included: the terminal passes
+ * them up instead of sending them to the shell.
+ */
+export function matchTerminalChord(event: KeyboardEvent): "toggle" | "maximize" | null {
+  const inField = isEditableTarget(event);
+  if (keydownMatchesAction(event, "layout.toggle_terminal", inField)) return "toggle";
+  if (keydownMatchesAction(event, "layout.maximize_terminal", inField)) return "maximize";
+  return null;
+}
+
+/**
  * Classify a keydown as a history-navigation chord, or `null`. The defaults
  * are ⌘[ / ⌘] (the universal browser binding) and Alt+← / Alt+→ (the
  * Windows/Linux browser convention).

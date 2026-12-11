@@ -49,7 +49,9 @@ export type KeybindingActionId =
   | "navigation.lens_directories"
   | "layout.toggle_sidebar"
   | "layout.toggle_context_rail"
-  | "layout.toggle_project_index";
+  | "layout.toggle_project_index"
+  | "layout.toggle_terminal"
+  | "layout.maximize_terminal";
 
 /**
  * Where an action's chord is listened for.
@@ -356,6 +358,27 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     scope: "global",
     firesInTextFields: false,
     defaults: { mac: ["CmdOrCtrl+Shift+B"], other: ["CmdOrCtrl+Shift+B"] },
+  },
+  // VS Code's keys: ⌘J toggles its panel and ⌃` its terminal on macOS;
+  // Ctrl+` and Ctrl+J elsewhere. bb and t3code also use ⌘J. Both fire from
+  // inside the terminal, which passes them up instead of to the shell.
+  {
+    id: "layout.toggle_terminal",
+    group: "layout",
+    label: "Toggle Terminal",
+    scopeLabel: "For the open thread",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+J", "Ctrl+`"], other: ["Ctrl+`", "Ctrl+J"] },
+  },
+  {
+    id: "layout.maximize_terminal",
+    group: "layout",
+    label: "Maximize Terminal",
+    scopeLabel: "For the open thread; opens the terminal if it is closed",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+Shift+J"], other: ["Ctrl+Shift+J"] },
   },
 ];
 

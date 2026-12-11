@@ -27,6 +27,9 @@ export type IntegratedTerminalsController = {
   hiddenThreadKeys: ReadonlySet<string>;
   panes: IntegratedTerminalPane[];
   heightByThread: Record<string, number>;
+  /** Threads whose terminal takes the column (window-local, not remembered
+   *  across launches). Only meaningful while the panel is open. */
+  maximizedByThread: Readonly<Record<string, boolean>>;
   selectedByThread: Record<string, string>;
   pendingCommandBySession: Readonly<Record<string, PendingTerminalCommand>>;
   selectTerminal: (threadKey: string, sessionId: string) => void;
@@ -45,6 +48,7 @@ export type IntegratedTerminalsController = {
   closeTerminal: (pane: { threadKey: string; sessionId?: string }) => void;
   handleExit: (threadKey: string) => void;
   setHeight: (threadKey: string, height: number) => void;
+  setMaximized: (threadKey: string, maximized: boolean) => void;
 };
 
 /** Main owns lifetime; this App-level mirror owns only window selection/layout.
@@ -53,6 +57,7 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const [sessions, setSessions] = useState<IntegratedTerminalSessionSummary[]>([]);
   const [localPanes, setLocalPanes] = useState<Record<string, LocalPane>>({});
   const [heightByThread, setHeightByThread] = useState<Record<string, number>>({});
+  const [maximizedByThread, setMaximizedByThread] = useState<Readonly<Record<string, boolean>>>({});
   const [selectedByThread, setSelectedByThread] = useState<Record<string, string>>({});
   const [pendingCommandBySession, setPendingCommandBySession] = useState<Record<string, PendingTerminalCommand>>({});
   const nextCommandIdRef = useRef(0);
@@ -258,6 +263,15 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const setHeight = useCallback((threadKey: string, height: number) => {
     setHeightByThread((current) => ({ ...current, [threadKey]: height }));
   }, []);
+  const setMaximized = useCallback((threadKey: string, maximized: boolean) => {
+    setMaximizedByThread((current) => {
+      if (Boolean(current[threadKey]) === maximized) return current;
+      const next = { ...current };
+      if (maximized) next[threadKey] = true;
+      else delete next[threadKey];
+      return next;
+    });
+  }, []);
   useEffect(() => desktopApi?.onIntegratedTerminalReveal?.((event) => {
     if (!sessions.some((session) => session.sessionId === event.sessionId)) return;
     selectTerminal(event.threadKey, event.sessionId);
@@ -265,12 +279,13 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   }), [desktopApi, sessions, selectTerminal]);
 
   return {
-    sessions, liveThreadKeys, hiddenThreadKeys, panes, heightByThread,
+    sessions, liveThreadKeys, hiddenThreadKeys, panes, heightByThread, maximizedByThread,
     selectedByThread, pendingCommandBySession, selectTerminal, createTerminal,
     runInTerminal, consumePendingCommand, renameTerminal,
     isPanelOpen, togglePanel, openPanel, closeTerminal,
     // Natural exit remains a tab containing its last screen.
     handleExit: () => undefined,
     setHeight,
+    setMaximized,
   };
 }
