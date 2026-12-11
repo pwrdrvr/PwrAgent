@@ -55,6 +55,9 @@ export type ArchiveSettledRunView = {
   cleaned: number;
   /** Archived threads whose cleanup the owner is still running. */
   cleaning: number;
+  /** Archived threads whose cleanup result never reached the run. Their
+   * worktrees may still be on disk. */
+  unreported: number;
   /** True once the archive loop ended, whether it finished or stopped. */
   archivingDone: boolean;
   stopRequested: boolean;
@@ -110,6 +113,9 @@ export class ArchiveSettledLedger {
   private readonly failedKeys = new Set<string>();
   private readonly pending = new Set<string>();
   private readonly early = new Map<string, Completion>();
+  /** Cleanups given up on before their archive's reply. */
+  private readonly abandonedEarly = new Set<string>();
+  private readonly unreportedKeys = new Set<string>();
   private readonly settledKeys = new Set<string>();
   private readonly titles = new Map<string, ThreadRef>();
   private readonly groups = new Map<string, Group>();
@@ -136,6 +142,7 @@ export class ArchiveSettledLedger {
     if (this.archivedKeys.has(key)) return;
     this.archivedKeys.add(key);
     this.titles.set(key, thread);
+    const abandoned = this.abandonedEarly.delete(key);
     if (!result.cleanupPending) {
       this.settle(key, { cleanup: result.cleanup });
       return;
@@ -144,6 +151,8 @@ export class ArchiveSettledLedger {
     if (early) {
       this.early.delete(key);
       this.settle(key, early);
+    } else if (abandoned) {
+      this.unreportedKeys.add(key);
     } else {
       this.pending.add(key);
     }
@@ -151,7 +160,17 @@ export class ArchiveSettledLedger {
 
   cleanupCompleted(key: string, completion: Completion): void {
     if (this.pending.delete(key)) this.settle(key, completion);
-    else if (!this.archivedKeys.has(key)) this.early.set(key, completion);
+    else if (!this.archivedKeys.has(key)) {
+      this.abandonedEarly.delete(key);
+      this.early.set(key, completion);
+    }
+  }
+
+  /** A pending cleanup whose result will never reach the run. It stops
+   * holding the run open and counts as unreported. */
+  cleanupAbandoned(key: string): void {
+    if (this.pending.delete(key)) this.unreportedKeys.add(key);
+    else if (!this.archivedKeys.has(key) && !this.early.has(key)) this.abandonedEarly.add(key);
   }
 
   failed(key: string, thread: ThreadRef, message: string): void {
@@ -215,6 +234,7 @@ export class ArchiveSettledLedger {
       failed,
       cleaned: this.settledKeys.size,
       cleaning: this.pending.size,
+      unreported: this.unreportedKeys.size,
       archivingDone: this.archivingDone,
       stopRequested: this.stopRequested,
       finished: this.archivingDone && this.pending.size === 0,
@@ -329,6 +349,11 @@ export function archiveSettledRunText(view: ArchiveSettledRunView, scope: string
     `Archive settled threads · ${scope}`,
     `${view.archived} of ${view.total} archived · ${view.cleaned} cleaned up`,
   ];
+  if (view.unreported) {
+    lines.push(view.unreported === 1
+      ? "1 cleanup result not received; its worktree may still be on disk"
+      : `${view.unreported} cleanup results not received; their worktrees may still be on disk`);
+  }
   if (view.notArchived) lines.push(`${view.notArchived} stayed in Settled`);
   for (const kind of ["failed", "kept"] as const) {
     for (const group of groupOutcomes({ groups: view.allGroups }, kind)) {

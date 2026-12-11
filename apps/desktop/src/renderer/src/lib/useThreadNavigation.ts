@@ -30,6 +30,7 @@ import {
   BACKGROUND_CLEANUP_SUMMARY_ID,
 } from "./background-archive-cleanup-report";
 import { ArchiveActionSummary } from "./archive-action-summary";
+import { ArchiveBatchRoutes } from "./archive-batch-routes";
 import { resolveBackgroundCleanupThread } from "./background-archive-cleanup-thread";
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
@@ -270,6 +271,10 @@ export type ArchiveBatchReporter = {
   ) => void;
   /** The thread was not archived. */
   failed: (thread: ArchiveBatchThread, message: string) => void;
+  /** A pending cleanup's result will not come through `cleanupCompleted`:
+   * its route was dropped, or the batch heard nothing for the idle timeout
+   * after archiving finished. It can come before `archived`. */
+  cleanupAbandoned?: (key: string) => void;
   /** Read before each sequential archive; true leaves the rest unarchived. */
   stopRequested?: () => boolean;
 };
@@ -4076,8 +4081,10 @@ export function useThreadNavigation(
   const archiveCleanupContexts = useRef(new Map<string, ThreadActionErrorContext>());
   // A bulk archive's reporter for each of its threads whose cleanup has not
   // completed, by the same key as the cleanup contexts. Its completion goes
-  // to the reporter, never to a notice.
-  const archiveBatchReporters = useRef(new Map<string, ArchiveBatchReporter>());
+  // to the reporter, never to a notice. A route given up on tells its
+  // reporter, so the batch still settles and reports.
+  const [archiveBatchReporters] = useState(() => new ArchiveBatchRoutes<ArchiveBatchReporter>());
+  useEffect(() => () => archiveBatchReporters.dispose(), [archiveBatchReporters]);
   // Progress keeps its rows across updates: a job stays in its slot until it
   // ends, so a card that runs for minutes never reshuffles or resizes.
   // `ownerKeys` names each running job by its thread identity key, in the
@@ -5756,6 +5763,9 @@ export function useThreadNavigation(
 
       if (method === "archiveCleanup/progress") {
         const progress = event.notification.params as ArchiveCleanupProgress;
+        // A cleanup still running or queued is not lost, however long it
+        // takes, even behind another archive's cleanups.
+        if (progress.active.length > 0 || progress.queued > 0) archiveBatchReporters.touchAll();
         if (dismissedArchiveCleanupBatch.current === progress.batchId) return;
         if (progress.active.length === 0 && progress.queued === 0) {
           setArchiveCleanupProgress(undefined);
@@ -5791,18 +5801,20 @@ export function useThreadNavigation(
         };
         const background = completion.reporting === "background";
         const completedKey = agentEventThreadIdentityKey(event, completion.threadId);
-        const batchReporter = background ? undefined : archiveBatchReporters.current.get(completedKey);
-        if (batchReporter) {
-          archiveBatchReporters.current.delete(completedKey);
+        // One completion answers every batch waiting on this cleanup.
+        const batchReporters = background ? [] : archiveBatchReporters.take(completedKey);
+        if (batchReporters.length > 0) {
           const title = completion.threadTitle ?? archiveCleanupContexts.current.get(completedKey)?.threadLink?.title;
           archiveCleanupContexts.current.delete(completedKey);
-          batchReporter.cleanupCompleted(completedKey, {
-            cleanup: completion.cleanup,
-            ...(completion.error ? { error: completion.error } : {}),
-            thread: { id: completion.threadId, source: event.backend,
-              ...(title && title !== completion.threadId ? { title } : {}),
-              ...(event.federationTarget ? { federationTarget: event.federationTarget } : {}) },
-          });
+          for (const batchReporter of batchReporters) {
+            batchReporter.cleanupCompleted(completedKey, {
+              cleanup: completion.cleanup,
+              ...(completion.error ? { error: completion.error } : {}),
+              thread: { id: completion.threadId, source: event.backend,
+                ...(title && title !== completion.threadId ? { title } : {}),
+                ...(event.federationTarget ? { federationTarget: event.federationTarget } : {}) },
+            });
+          }
           return;
         }
         const completedThread = stateRef.current.rows?.threadRows.get(completedKey)
@@ -6540,6 +6552,7 @@ export function useThreadNavigation(
     setSelectedItemKey,
     backgroundCleanupReport,
     presentArchiveCleanup,
+    archiveBatchReporters,
   ]);
 
   // Subscribe before reading. Live reports may overtake the IPC reply, so
@@ -10256,6 +10269,10 @@ export function useThreadNavigation(
         notArchived.push({ message, context: threadActionErrorContext(thread,
           thread.federationTarget ?? thread.federation?.ref.target ?? readRendererFederationTarget()) });
       },
+      cleanupAbandoned: (key) => {
+        summary.cleanupAbandoned(key);
+        report();
+      },
     };
     const finish = (): void => {
       summary.finishArchiving();
@@ -10425,12 +10442,8 @@ export function useThreadNavigation(
           setArchivesAwaitingUndo((current) => new Set(current).add(cleanupContextKey));
           const context = threadActionErrorContext(target, federationTarget);
           archiveCleanupContexts.current.set(cleanupContextKey, context);
-          if (reporter) {
-            archiveBatchReporters.current.set(cleanupContextKey, reporter);
-            // Bounded like the contexts: a completion that never arrives
-            // (an owner restart) must not keep its batch alive forever.
-            if (archiveBatchReporters.current.size > 1024) archiveBatchReporters.current.delete(archiveBatchReporters.current.keys().next().value!);
-          }
+          // Lives until the completion, or the batch's idle timeout, ends it.
+          if (reporter) archiveBatchReporters.bind(cleanupContextKey, reporter);
           // Optional display metadata must stay bounded if a peer never sends
           // its completion. The event still carries its authoritative id.
           if (archiveCleanupContexts.current.size > 1024) archiveCleanupContexts.current.delete(archiveCleanupContexts.current.keys().next().value!);
@@ -10450,18 +10463,18 @@ export function useThreadNavigation(
           } catch (error) {
             // No archive started, so no completion will ever claim the context.
             archiveCleanupContexts.current.delete(cleanupContextKey);
-            archiveBatchReporters.current.delete(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
             throw error;
           }
           // The owner holds a working thread back; nothing was archived.
           if (response.refusal) {
             archiveCleanupContexts.current.delete(cleanupContextKey);
-            archiveBatchReporters.current.delete(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
             throw new Error(threadArchiveRefusalText(response.refusal));
           }
           if (!response.cleanupPending) {
             archiveCleanupContexts.current.delete(cleanupContextKey);
-            archiveBatchReporters.current.delete(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
           }
           if (reporter) {
             reporter.archived(target, {
@@ -10555,7 +10568,10 @@ export function useThreadNavigation(
         }
         await refreshAfterArchive(archivedKeys.has(threadKey) ? undefined : threadKey, undefined, !archivedKeys.has(threadKey), refreshOptions);
       } finally {
-        actionSummary?.finish();
+        if (actionSummary) {
+          actionSummary.finish();
+          archiveBatchReporters.watch(actionSummary.reporter);
+        }
         // The caller offers the Undo card right after this returns.
         if (awaitingUndoKeys.length) {
           setArchivesAwaitingUndo((current) => {
@@ -10580,6 +10596,7 @@ export function useThreadNavigation(
       setSelectedItemKey,
       snapshotReadSequences,
       startArchiveActionSummary,
+      archiveBatchReporters,
     ]
   );
 
@@ -10617,6 +10634,9 @@ export function useThreadNavigation(
       }
     } finally {
       actionSummary?.finish();
+      // Archiving is over for this batch; a cleanup it never hears about
+      // must not hold its report open forever.
+      if (memberOptions?.reporter) archiveBatchReporters.watch(memberOptions.reporter);
       archiveRefreshBatchesRef.current--;
       const eventOwners = [...archiveEventRefreshOwnersRef.current.values()];
       archiveEventRefreshOwnersRef.current.clear();
@@ -10634,7 +10654,7 @@ export function useThreadNavigation(
       }
     }
     return results.flat();
-  }, [archiveThread, refresh, setSelectedItemKey, startArchiveActionSummary]);
+  }, [archiveBatchReporters, archiveThread, refresh, setSelectedItemKey, startArchiveActionSummary]);
 
   /**
    * Restore every member, even if one fails. Reopen the prior selection only
