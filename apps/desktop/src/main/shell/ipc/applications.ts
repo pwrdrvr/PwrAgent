@@ -1,5 +1,6 @@
 import { access, realpath } from "node:fs/promises";
 import { BrowserWindow, ipcMain, shell } from "electron";
+import { openPath } from "../open-external";
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
@@ -95,8 +96,7 @@ async function openPathWithOsDefault(
   } catch {
     return { opened: false, error: `Path does not exist: ${target}`, missing: true };
   }
-  // `shell.openPath` resolves to "" on success or an error message on failure.
-  const error = await shell.openPath(target);
+  const error = await openPath(target);
   return error ? { opened: false, error } : { opened: true };
 }
 

@@ -7,7 +7,7 @@ import { createOpenThreadInUi } from "./native-voice/open-thread-in-ui";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { createStorageMaintenanceView } from "./storage-maintenance-window";
 import { app, BrowserWindow, dialog, nativeImage, safeStorage, shell } from "electron";
-import { openExternal } from "./open-external";
+import { openExternal, openPath } from "./open-external";
 import type { OwnerHostServices } from "../owner-host";
 import { broadcastAppearanceChange } from "./appearance-broadcast";
 import { syncThemedDockIcon } from "./themed-dock-icon";
@@ -51,7 +51,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
     secrets: tagSecretEncryption(safeStorage, "desktop-safe-storage"),
     links: {
       openExternal: (url) => openExternal(url),
-      openPath: (path) => shell.openPath(path),
+      openPath,
       showItemInFolder: (path) => shell.showItemInFolder(path),
       trashItem: (path) => shell.trashItem(path),
     },

@@ -2,10 +2,33 @@ import { shell } from "electron";
 import { getMainLogger } from "../log";
 import {
   describeLinuxLinkAttempt,
+  desktopLaunchEnvironment,
   openExternalOnLinux,
+  runXdgOpen,
+  xdgOpenAccepted,
   type LinuxLinkAttempt,
 } from "../linux-external-links";
 import { startupEnvironment } from "./startup-environment";
+
+/** Opens a local path and resolves to an empty string on success. */
+export async function openPath(path: string): Promise<string> {
+  if (process.platform !== "linux") return shell.openPath(path);
+  if (!path || path.includes("\0")) return "Invalid file path.";
+
+  // OpenURI excludes file URIs, and OpenFile needs a file descriptor that
+  // gdbus call cannot send. Prefix relative paths so xdg-open reads them as
+  // filenames even when they start with a dash or resemble a URI.
+  const target = path.startsWith("/") ? path : `./${path}`;
+  const result = await runXdgOpen(target, desktopLaunchEnvironment(process.env, startupEnvironment));
+  if (xdgOpenAccepted(result)) return "";
+
+  getMainLogger("pwragent:external-links").warn("path-open-failed", {
+    // Launcher diagnostics may include the path in multiple encodings.
+    outcome: result.kind,
+    ...(result.kind === "exited" ? { exitCode: result.code, signal: result.signal } : {}),
+  });
+  return "PwrAgent could not open the path with the default application.";
+}
 
 /**
  * Opens a link in the operator's browser. Every main-process link open goes

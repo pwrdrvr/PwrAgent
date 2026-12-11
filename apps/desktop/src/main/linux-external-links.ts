@@ -113,16 +113,23 @@ export async function openExternalOnLinux(
   if (portalResult.kind === "responded" && portalResult.response === 0) return;
   fail({ launcher: "portal", result: portalResult });
 
-  const xdgOpen = await run({
-    command: "xdg-open",
-    args: [link],
-    env,
-    settleAfterMs: XDG_OPEN_SETTLE_MS,
-  });
-  if (xdgOpen.kind === "running" || (xdgOpen.kind === "exited" && xdgOpen.code === 0)) return;
+  const xdgOpen = await runXdgOpen(link, env, run);
+  if (xdgOpenAccepted(xdgOpen)) return;
   fail({ launcher: "xdg-open", result: xdgOpen });
 
   throw new LinuxLinkOpenError(attempts);
+}
+
+export function runXdgOpen(
+  target: string,
+  env: NodeJS.ProcessEnv,
+  run: LinuxLauncherRun = runLinuxLauncher,
+): Promise<LinuxLauncherResult> {
+  return run({ command: "xdg-open", args: [target], env, settleAfterMs: XDG_OPEN_SETTLE_MS });
+}
+
+export function xdgOpenAccepted(result: LinuxLauncherResult): boolean {
+  return result.kind === "running" || (result.kind === "exited" && result.code === 0);
 }
 
 /**
