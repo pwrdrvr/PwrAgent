@@ -201,6 +201,40 @@ const terminalDock = {
   toggleMaximized: () => flushSync(() => toggleMaximized()),
   toggle: () => flushSync(() => toggle()),
   /** Marks the live xterm, so a later read can tell it was never rebuilt. */
+  /** The pinned rail panel, the chat column and a right terminal in the
+   *  first frame after a change, before any transition could settle them. */
+  async firstFrame() {
+    await new Promise(requestAnimationFrame);
+    const edges = (selector: string) => {
+      const element = document.querySelector(selector);
+      if (!element) return undefined;
+      const { left, right } = element.getBoundingClientRect();
+      return { left, right };
+    };
+    return {
+      chat: edges(".thread-view__primary")!,
+      railPanel: edges(".context-rail .context-panel"),
+      spine: edges(".context-rail__spine")!,
+      side: edges(".thread-terminal-side.is-open .thread-terminal-panel:not([hidden])"),
+      maximized: document.querySelector(".thread-view__layout")!.hasAttribute("data-terminal-maximized"),
+    };
+  },
+  /** Attribute and style writes on the layout's own boxes over a dozen
+   *  frames. A settled dock writes none; a fit that feeds itself writes on
+   *  every frame. */
+  async idleWrites() {
+    const layout = document.querySelector<HTMLElement>(".thread-view__layout")!;
+    const targets = [layout, layout.parentElement!, ...layout.querySelectorAll<HTMLElement>(
+      ":scope > .thread-view__primary, :scope > .thread-terminal-side",
+    )];
+    let writes = 0;
+    const observer = new MutationObserver((records) => { writes += records.length; });
+    for (const target of targets) observer.observe(target, { attributes: true });
+    for (let frame = 0; frame < 12; frame += 1) await new Promise(requestAnimationFrame);
+    writes += observer.takeRecords().length;
+    observer.disconnect();
+    return writes;
+  },
   tagTerminal() {
     const xterm = document.querySelector<HTMLElement>(".thread-terminal-panel .xterm");
     if (xterm) xterm.dataset.fixtureTag = "original";
@@ -246,6 +280,10 @@ const terminalDock = {
         ? { label: dockButton.getAttribute("aria-label"), fellBack: dockButton.classList.contains("is-fell-back") }
         : undefined,
       grip: panel?.querySelector('[role="separator"]')?.getAttribute("aria-orientation") ?? undefined,
+      dockAttribute: layout.getAttribute("data-terminal-dock"),
+      sideWidthVar: layout.parentElement!.style.getPropertyValue("--thread-terminal-side-width"),
+      railCapVar: layout.parentElement!.style.getPropertyValue("--thread-terminal-rail-cap"),
+      sideOpen: Boolean(document.querySelector(".thread-terminal-side.is-open")),
     };
   },
 };

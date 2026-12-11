@@ -1,4 +1,6 @@
+import { randomInt } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
+import fc from "fast-check";
 import type { TerminalDockScenario } from "./terminal-dock-fixture";
 
 /**
@@ -256,4 +258,202 @@ test("captures the bottom and right docks in both themes", async ({ page }) => {
   await page.locator(".thread-terminal-panel__dock").hover();
   await page.evaluate(() => window.terminalDock.measure());
   await page.screenshot({ path: `${folder}/terminal-dock-fallback-dark.png` });
+});
+
+/**
+ * A model of the dock over sequences the window can produce: resizes,
+ * sidebar and rail toggles, setting changes, open and close, maximize, grip
+ * steps and composer focus. After each step D1-D4 hold once settled, the
+ * pinned rail never covers the chat or a right terminal even in the first
+ * frame, the layout's attribute and CSS variables match the state, and a
+ * settled layout writes nothing more.
+ */
+type DockCommand =
+  | { kind: "window"; width: number }
+  | { kind: "sidebar" }
+  | { kind: "rail" }
+  | { kind: "dock"; dock: "bottom" | "right" }
+  | { kind: "toggle" }
+  | { kind: "maximize" }
+  | { kind: "grip"; key: "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" }
+  | { kind: "focusComposer" };
+
+type DockModel = {
+  width: number;
+  sidebarHidden: boolean;
+  railPinned: boolean;
+  dock: "bottom" | "right";
+  open: boolean;
+  maximized: boolean;
+};
+
+const dockCommand: fc.Arbitrary<DockCommand> = fc.oneof(
+  fc.record({ kind: fc.constant("window" as const), width: fc.integer({ min: 900, max: 1700 }) }),
+  fc.constant({ kind: "sidebar" as const }),
+  fc.constant({ kind: "rail" as const }),
+  fc.record({ kind: fc.constant("dock" as const), dock: fc.constantFrom("bottom" as const, "right" as const) }),
+  fc.constant({ kind: "toggle" as const }),
+  fc.constant({ kind: "maximize" as const }),
+  fc.record({
+    kind: fc.constant("grip" as const),
+    key: fc.constantFrom("ArrowLeft" as const, "ArrowRight" as const, "ArrowUp" as const, "ArrowDown" as const),
+  }),
+  fc.constant({ kind: "focusComposer" as const }),
+);
+
+async function replayDock(page: Page, start: Omit<DockModel, "open" | "maximized">, commands: DockCommand[]) {
+  const model: DockModel = { ...start, open: true, maximized: false };
+  await mount(page, model.width, {
+    dock: model.dock,
+    sidebarHidden: model.sidebarHidden,
+    railPinned: model.railPinned,
+  });
+  for (const [step, command] of commands.entries()) {
+    const label = `step ${step} ${JSON.stringify(command)} in ${JSON.stringify(model)}`;
+    if (command.kind === "window") {
+      model.width = command.width;
+      await page.setViewportSize({ width: command.width, height: WINDOW_HEIGHT });
+    } else if (command.kind === "sidebar") {
+      model.sidebarHidden = !model.sidebarHidden;
+      await page.evaluate((sidebarHidden) => window.terminalDock.update({ sidebarHidden }), model.sidebarHidden);
+    } else if (command.kind === "rail") {
+      model.railPinned = !model.railPinned;
+      await page.evaluate((railPinned) => window.terminalDock.update({ railPinned }), model.railPinned);
+    } else if (command.kind === "dock") {
+      model.dock = command.dock;
+      await page.evaluate((dock) => window.terminalDock.update({ dock }), command.dock);
+    } else if (command.kind === "toggle") {
+      model.open = !model.open;
+      // Closing ends a maximize.
+      if (!model.open) model.maximized = false;
+      await page.evaluate(() => window.terminalDock.toggle());
+    } else if (command.kind === "maximize") {
+      model.maximized = model.open ? !model.maximized : true;
+      model.open = true;
+      await page.evaluate(() => window.terminalDock.toggleMaximized());
+    } else if (command.kind === "grip") {
+      if (!model.open) continue;
+      const grip = page.locator('.thread-terminal-panel:not([hidden]) [role="separator"]');
+      // A step along the grip's own axis gives a maximized terminal its
+      // place back; the other axis's keys do nothing.
+      const vertical = await grip.getAttribute("aria-orientation") === "vertical";
+      if (vertical === (command.key === "ArrowLeft" || command.key === "ArrowRight")) model.maximized = false;
+      await grip.press(command.key);
+    } else {
+      await page.locator(".composer-tiptap-input__editor").focus();
+    }
+
+    const first = await page.evaluate(() => window.terminalDock.firstFrame());
+    // Pinning the rail fades its panel in over a gutter that grows with it;
+    // that is the rail's own entrance, so only other steps are checked.
+    // Every other change of the rail's width (window, sidebar, the dock
+    // setting) moves the panel and its gutter together.
+    if (first.railPanel && command.kind !== "rail") {
+      expect(first.chat.right, `first frame, ${label}: the pinned rail never covers the chat`)
+        .toBeLessThanOrEqual(first.railPanel.left + EPSILON);
+    }
+    if (first.side) {
+      const end = first.railPanel?.left ?? first.spine.left;
+      expect(first.side.right, `first frame, ${label}: a right terminal never runs under the rail`)
+        .toBeLessThanOrEqual(end + EPSILON);
+    }
+
+    const layout = await measure(page);
+    expect(layout.dockAttribute, `${label}: the layout carries the Right setting`)
+      .toBe(model.dock === "right" ? "right" : null);
+    if (!model.open) {
+      expect(layout.terminal, `${label}: closed, no terminal paints`).toBeUndefined();
+      expect([layout.sideWidthVar, layout.railCapVar, layout.sideOpen], `${label}: closed, no right-dock writes`)
+        .toEqual(["", "", false]);
+    } else {
+      expectTerminalSized(layout, label);
+      if (model.dock === "bottom") {
+        expect(layout.placement, `${label}: Bottom set`).toEqual({ dock: "bottom", fellBack: false });
+      }
+      if (layout.placement.dock === "right") {
+        expect(layout.sideWidthVar, `${label}: a right terminal's width is written`).not.toBe("");
+        expect(layout.railCapVar === "", `${label}: the rail cap follows the pin`).toBe(!model.railPinned);
+        if (model.maximized) {
+          expect(layout.terminal!.left, `${label}: maximized, from the layout's left edge`).toBeCloseTo(layout.layout.left, 0);
+          expect(layout.chatVisible, `${label}: maximized, the chat is covered`).toBe(false);
+        } else {
+          expectDockOracles(layout, model.railPinned, label);
+        }
+      } else {
+        expect([layout.sideWidthVar, layout.railCapVar], `${label}: no right-dock writes at the bottom`).toEqual(["", ""]);
+        if (model.dock === "right") expectDockOracles(layout, model.railPinned, label);
+      }
+    }
+    expect(await page.evaluate(() => window.terminalDock.idleWrites()), `${label}: a settled dock writes nothing`).toBe(0);
+  }
+}
+
+test.describe("terminal dock model", () => {
+  // Pinned sequences: each crosses the fallback boundary or the rail cap
+  // while the terminal is maximized, closed or being resized. The first
+  // caught a right terminal with a fixed flex basis running under the rail
+  // for the frame between a window shrink and the next fit.
+  test("a maximized right terminal falls back and returns as the window narrows and widens", async ({ page }) => {
+    const pageErrors = await openFixture(page);
+    await replayDock(page, { width: 1500, sidebarHidden: false, railPinned: true, dock: "right" }, [
+      { kind: "maximize" },
+      { kind: "window", width: 1000 },
+      { kind: "window", width: 1600 },
+      { kind: "grip", key: "ArrowLeft" },
+      { kind: "rail" },
+    ]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  // Caught the pinned rail's panel snapping to a new width while its gutter
+  // animated: widening the window or toggling the sidebar (any dock), and
+  // turning Right off with the terminal open, covered the chat for 160ms.
+  test("the pinned rail's panel moves with its gutter as the window, sidebar and setting change", async ({ page }) => {
+    const pageErrors = await openFixture(page);
+    await replayDock(page, { width: 1014, sidebarHidden: false, railPinned: true, dock: "bottom" }, [
+      { kind: "window", width: 1481 },
+      { kind: "sidebar" },
+      { kind: "dock", dock: "right" },
+      { kind: "dock", dock: "bottom" },
+    ]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("a closed right terminal reopens fitted after the sidebar and rail change", async ({ page }) => {
+    const pageErrors = await openFixture(page);
+    await replayDock(page, { width: 1300, sidebarHidden: true, railPinned: false, dock: "right" }, [
+      { kind: "toggle" },
+      { kind: "sidebar" },
+      { kind: "rail" },
+      { kind: "toggle" },
+      { kind: "dock", dock: "bottom" },
+      { kind: "dock", dock: "right" },
+    ]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  const replaySeed = process.env.PWRAGENT_LAYOUT_SEED;
+  test("generated dock sequences hold the dock oracles", async ({ page }) => {
+    test.skip(
+      process.env.PWRAGENT_TERMINAL_DOCK_SEARCH !== "1" && replaySeed === undefined,
+      "Set PWRAGENT_TERMINAL_DOCK_SEARCH=1 to run the generated dock model",
+    );
+    test.setTimeout(10 * 60_000);
+    const seed = Number(replaySeed ?? randomInt(-(2 ** 31), 2 ** 31));
+    const runs = Number(process.env.MBT_RUNS ?? 5);
+    const pageErrors = await openFixture(page);
+    const cases = fc.sample(fc.record({
+      width: fc.integer({ min: 900, max: 1700 }),
+      sidebarHidden: fc.boolean(),
+      railPinned: fc.boolean(),
+      dock: fc.constantFrom("bottom" as const, "right" as const),
+      commands: fc.array(dockCommand, { minLength: 4, maxLength: 10, size: "max" }),
+    }), { seed, numRuns: runs });
+    for (const [index, { commands, ...start }] of cases.entries()) {
+      await test.step(`dock seed ${seed}, case ${index + 1}: ${JSON.stringify({ start, commands })}`, async () => {
+        await replayDock(page, start, commands);
+        expect(pageErrors).toEqual([]);
+      });
+    }
+  });
 });

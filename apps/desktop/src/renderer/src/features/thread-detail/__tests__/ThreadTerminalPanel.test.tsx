@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IntegratedTerminalPane, IntegratedTerminalsController } from "../../../lib/useIntegratedTerminals";
 
@@ -424,6 +425,65 @@ describe("ThreadTerminalPanel", () => {
       expect(terminals.setMaximized).toHaveBeenLastCalledWith("codex:thread-a", false);
       fireEvent.keyDown(grip, { key: "ArrowLeft" });
       expect(terminals.setMaximized).toHaveBeenLastCalledWith("codex:thread-a", false);
+    });
+  });
+
+  // The panel measures what it paints for its grip's aria-valuenow. Docked at
+  // the bottom that is the height; docked right, the width. Measuring both
+  // re-rendered a bottom panel, every pane in it, on every frame of a
+  // horizontal window resize, which changes only its width.
+  describe("painted-size tracking", () => {
+    function renderMeasured(placement: { dock: "bottom" | "right"; fellBack: boolean }) {
+      let fire: () => void = () => undefined;
+      class ManualResizeObserver {
+        constructor(private readonly callback: () => void) { fire = () => callback(); }
+        observe() { this.callback(); }
+        disconnect() {}
+      }
+      vi.stubGlobal("ResizeObserver", ManualResizeObserver);
+      const box = { width: 900, height: 300 };
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({ ...box } as DOMRect));
+      let commits = 0;
+      render(
+        <Profiler id="panel" onRender={() => { commits += 1; }}>
+          <ThreadTerminalPanel terminals={controller("a")} threadKey="codex:thread-a"
+            panes={[pane("a"), pane("b"), pane("c")]} visible placement={placement} />
+        </Profiler>,
+      );
+      return {
+        resize(next: Partial<typeof box>) {
+          Object.assign(box, next);
+          act(() => fire());
+        },
+        takeCommits() {
+          const taken = commits;
+          commits = 0;
+          return taken;
+        },
+      };
+    }
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it("does not re-render a bottom panel when only its width changes", () => {
+      const panel = renderMeasured({ dock: "bottom", fellBack: false });
+      panel.takeCommits();
+      for (const width of [920, 940, 960, 980]) panel.resize({ width });
+      expect(panel.takeCommits()).toBe(0);
+      panel.resize({ height: 280 });
+      expect(panel.takeCommits()).toBe(1);
+    });
+
+    it("does not re-render a right panel when only its height changes", () => {
+      const panel = renderMeasured({ dock: "right", fellBack: false });
+      panel.takeCommits();
+      for (const height of [320, 340, 360]) panel.resize({ height });
+      expect(panel.takeCommits()).toBe(0);
+      panel.resize({ width: 600 });
+      expect(panel.takeCommits()).toBe(1);
     });
   });
 

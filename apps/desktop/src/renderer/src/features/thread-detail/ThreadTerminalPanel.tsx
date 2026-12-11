@@ -174,22 +174,30 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
     getAnchorRect: getRailTooltipAnchorRect,
     getHorizontalBounds: getRailTooltipHorizontalBounds,
   });
-  /** What the panel paints, which a short window can hold below `height`
-   *  (and a narrow one below the remembered width). */
-  const [painted, setPainted] = useState<{ height: number; width: number }>();
+  /** What the panel paints along its grip's axis: the height at the bottom
+   *  (a short window can hold it below `height`), the width at the right (a
+   *  narrow one can hold it below the remembered width). Only that axis, so a
+   *  resize across it (a bottom panel widening with the window) re-renders
+   *  nothing. */
+  const [painted, setPainted] = useState<number>();
   useEffect(() => {
     const section = sectionRef.current;
     if (!visible || !section || typeof ResizeObserver === "undefined") return;
+    // An unchanged size sets nothing: even a same-value update can cost the
+    // panel a render before React bails out.
+    let last: number | undefined;
     const measure = () => {
       const box = section.getBoundingClientRect();
-      const next = { height: Math.round(box.height), width: Math.round(box.width) };
-      setPainted((current) => current?.height === next.height && current.width === next.width ? current : next);
+      const next = Math.round(side ? box.width : box.height);
+      if (next === last) return;
+      last = next;
+      setPainted(next);
     };
     const observer = new ResizeObserver(measure);
     observer.observe(section);
     measure();
     return () => observer.disconnect();
-  }, [visible]);
+  }, [visible, side]);
   const cancelRenameRef = useRef(false);
   const menuIndex = menu ? panes.findIndex((pane) => pane.sessionId === menu.sessionId) : -1;
   // The menu's terminal can go away under it (closed elsewhere, or a remote
@@ -421,7 +429,7 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
           aria-label={maximized ? "Resize terminal, maximized" : "Resize terminal"} aria-orientation="vertical"
           aria-valuemin={TERMINAL_SIDE_MIN_WIDTH} aria-valuemax={TERMINAL_SIDE_MAX_WIDTH}
           aria-valuenow={clampTerminalSideWidth(Math.min(
-            painted?.width ?? rememberedWidth ?? TERMINAL_SIDE_MIN_WIDTH,
+            painted ?? rememberedWidth ?? TERMINAL_SIDE_MIN_WIDTH,
             rememberedWidth ?? Number.POSITIVE_INFINITY,
           ))}
           onPointerDown={resize} onDoubleClick={toggleMaximized} onKeyDown={(event) => {
@@ -434,7 +442,7 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
           }} />
       ) : (
         <div className="integrated-terminal__resize-handle" role="separator" tabIndex={0}
-          aria-label={maximized ? "Resize terminal, maximized" : "Resize terminal"} aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={Math.min(height, painted?.height ?? height)}
+          aria-label={maximized ? "Resize terminal, maximized" : "Resize terminal"} aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={Math.min(height, painted ?? height)}
           onPointerDown={resize} onDoubleClick={toggleMaximized} onKeyDown={(event) => {
             if (event.key === "ArrowUp" || event.key === "ArrowDown") {
               event.preventDefault();
