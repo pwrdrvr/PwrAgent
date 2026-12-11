@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   DESKTOP_TERMINAL_DOCK_DEFAULT,
@@ -14,6 +14,7 @@ import { useEventCallback } from "../../lib/useEventCallback";
 import type { IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
 import { useThreadColumnFit } from "./useThreadColumnFit";
 import { useThreadTerminalDock } from "./useThreadTerminalDock";
+import type { TerminalPlacement } from "./terminal-dock";
 
 /**
  * The open thread's terminal as the thread column sees it: where it runs,
@@ -31,6 +32,7 @@ export function useThreadTerminalLayout({
   threadView,
   dockPreference = DESKTOP_TERMINAL_DOCK_DEFAULT,
   railPinned = false,
+  onPlacementChange,
 }: {
   terminals: IntegratedTerminalsController;
   thread: NavigationThreadSummary | undefined;
@@ -41,6 +43,8 @@ export function useThreadTerminalLayout({
   dockPreference?: DesktopTerminalDock;
   /** The context rail is pinned, taking layout width beside the chat. */
   railPinned?: boolean;
+  /** Hears where the terminal docks, after the window-width fallback. */
+  onPlacementChange?: (placement: TerminalPlacement) => void;
 }) {
   const open = threadKey ? terminals.isPanelOpen(threadKey) : false;
   const running = threadKey ? terminals.liveThreadKeys.has(threadKey) : false;
@@ -84,6 +88,11 @@ export function useThreadTerminalLayout({
     railPinned,
     preferredWidth: threadKey ? terminals.widthByThread[threadKey] : undefined,
   });
+  // Before paint, so the panel's grip and dock button change in the frame
+  // the terminal moves.
+  useLayoutEffect(() => {
+    onPlacementChange?.(placement);
+  }, [onPlacementChange, placement]);
   // A right terminal leaves the column's height alone, so the column fit
   // only runs for a bottom one.
   const bottom = placement.dock === "bottom";
@@ -102,6 +111,8 @@ export function useThreadTerminalLayout({
     toggle,
     maximized,
     placement,
+    /** The terminal is open in the right slot. */
+    sideOpen: threadView && open && !bottom,
     setColumn,
     setLayout,
   };

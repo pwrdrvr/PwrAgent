@@ -48,7 +48,6 @@ import {
   Fragment,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -2014,6 +2013,7 @@ export function ThreadView(props: ThreadViewProps) {
     toggle: toggleSelectedThreadTerminal,
     maximized: selectedThreadTerminalMaximized,
     placement: terminalPlacement,
+    sideOpen: terminalSideOpen,
     setColumn: setPrimaryColumn,
     setLayout: setThreadLayout,
   } = useThreadTerminalLayout({
@@ -2023,13 +2023,8 @@ export function ThreadView(props: ThreadViewProps) {
     threadView,
     dockPreference: props.terminalDock,
     railPinned: contextRailPinned,
+    onPlacementChange: props.onTerminalPlacementChange,
   });
-  const onTerminalPlacementChange = props.onTerminalPlacementChange;
-  // Before paint, so the panel's grip and dock button change in the frame
-  // the terminal moves.
-  useLayoutEffect(() => {
-    onTerminalPlacementChange?.(terminalPlacement);
-  }, [onTerminalPlacementChange, terminalPlacement]);
   const terminalSideDocked = threadView && terminalPlacement.dock === "right";
   const canRunInSelectedThreadTerminal = Boolean(
     selectedThreadKey && !selectedThreadTerminalDisabledReason,
@@ -4000,13 +3995,9 @@ export function ThreadView(props: ThreadViewProps) {
             className={`thread-view__layout${
               contextRailPinned ? " has-pinned-context-rail" : ""
             }${contextRailResizing ? " is-resizing-context-rail" : ""}`}
-            data-terminal-dock={
-              terminalSideDocked && selectedThreadTerminalOpen ? "right" : undefined
-            }
+            data-terminal-dock={terminalSideOpen ? "right" : undefined}
             data-terminal-maximized={
-              terminalSideDocked && selectedThreadTerminalOpen && selectedThreadTerminalMaximized
-                ? ""
-                : undefined
+              terminalSideOpen && selectedThreadTerminalMaximized ? "" : undefined
             }
           >
             <div
@@ -4073,9 +4064,7 @@ export function ThreadView(props: ThreadViewProps) {
             </div>
             {threadView && props.terminalSlotRef ? (
               <div
-                className={`thread-terminal-side${
-                  terminalSideDocked && selectedThreadTerminalOpen ? " is-open" : ""
-                }`}
+                className={`thread-terminal-side${terminalSideOpen ? " is-open" : ""}`}
                 ref={terminalSideDocked ? props.terminalSlotRef : undefined}
               />
             ) : null}

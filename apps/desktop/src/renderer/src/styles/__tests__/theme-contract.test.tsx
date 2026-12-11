@@ -1561,9 +1561,11 @@ describe("Tangerine Terminal theme contract", () => {
     // is computed once on `.thread-view`, sidebar-aware (not a bare `vw`) so a
     // wide rail can't starve the chat on a narrow window. The panel renders at
     // it and the chat column reserves it (+ the 48px spine) — same value, so
-    // the panel can never render wider than its reserved gutter.
+    // the panel can never render wider than its reserved gutter. A right-docked
+    // thread terminal caps it further (`--thread-terminal-rail-cap`, written by
+    // `useThreadTerminalDock`), so the chat keeps its 400px with both beside it.
     expect(css).toMatch(
-      /--context-rail-effective:\s*min\(\s*var\(--context-rail-width, 380px\),\s*max\(240px, calc\(100vw - var\(--sidebar-reserve, 408px\) - 448px\)\)\s*\);/
+      /--context-rail-effective:\s*min\(\s*var\(--context-rail-width, 380px\),\s*max\(240px, calc\(100vw - var\(--sidebar-reserve, 408px\) - 448px\)\),\s*var\(--thread-terminal-rail-cap, 100vw\)\s*\);/
     );
     expect(css).toContain(
       "padding-right: calc(var(--context-rail-effective, 380px) + 48px);"

@@ -33742,7 +33742,10 @@ button.stack-display__thread,
    would make each dimmed pane a containing block for its fixed-position
    descendants. */
 .thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot):not(.thread-todo-stack):not(.thread-find),
-.thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel,
+.thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel {
+  opacity: 0.45;
+}
+/* A right terminal sits beside the locked column, not in it. */
 .thread-view__layout:has(> .thread-view__primary--locked) > .thread-terminal-side .thread-terminal-panel {
   opacity: 0.45;
 }

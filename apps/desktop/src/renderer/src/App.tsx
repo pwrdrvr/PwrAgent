@@ -67,8 +67,6 @@ import {
   type PrAutoDispatchBudgetStatus,
   DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
-  DESKTOP_TERMINAL_DOCK_DEFAULT,
-  type DesktopTerminalDock,
 } from "@pwragent/shared/contracts/settings";
 import { resolveNewThreadBackend } from "@pwragent/shared/backend-selection";
 import {
@@ -176,10 +174,7 @@ import {
 } from "./features/settings/useDesktopConfigBootstrap";
 import type { ThreadViewProps } from "./features/thread-detail/ThreadView";
 import { ThreadTerminalPanels, useThreadTerminalHost } from "./features/thread-detail/ThreadTerminalPanels";
-import {
-  BOTTOM_TERMINAL_PLACEMENT,
-  type TerminalPlacement,
-} from "./features/thread-detail/terminal-dock";
+import { useThreadTerminalDockSetting } from "./features/thread-detail/useThreadTerminalDockSetting";
 import { useOpenThreadContextReader } from "./features/thread-detail/useOpenThreadContextReader";
 import {
   DEFAULT_CONTEXT_TAB,
@@ -3054,15 +3049,7 @@ function DesktopAppShell(props: {
   // panels and their output subscriptions alive in the window.
   const terminals = useIntegratedTerminals(desktopApi);
   const terminalHost = useThreadTerminalHost();
-  const terminalDock =
-    settings.snapshot?.general.appearance.terminalDock?.value ?? DESKTOP_TERMINAL_DOCK_DEFAULT;
-  // Where ThreadView put the open thread's terminal, for the panel's grip and
-  // dock button.
-  const [terminalPlacement, setTerminalPlacement] =
-    useState<TerminalPlacement>(BOTTOM_TERMINAL_PLACEMENT);
-  const changeTerminalDock = useEventCallback((dock: DesktopTerminalDock) => {
-    void settings.writeConfig({ general: { appearance: { terminalDock: dock } } });
-  });
+  const terminalDock = useThreadTerminalDockSetting(settings);
   // Sidebar rows wear a terminal chip when a shell is alive for that thread —
   // without it, a collapsed terminal is unfindable from the thread list.
   const terminalThreadKeys = useMemo(
@@ -4094,8 +4081,8 @@ function DesktopAppShell(props: {
         activeTurnStartedAt: session.activeTurnStartedAt,
         terminals,
         terminalSlotRef: terminalHost.attach,
-        terminalDock,
-        onTerminalPlacementChange: setTerminalPlacement,
+        terminalDock: terminalDock.preference,
+        onTerminalPlacementChange: terminalDock.setPlacement,
         addOptimisticReviewEntry: session.addOptimisticReviewEntry,
         bindOptimisticReviewEntryToTurn: session.bindOptimisticReviewEntryToTurn,
         beginReviewSubmission: session.beginReviewSubmission,
@@ -5047,8 +5034,7 @@ function DesktopAppShell(props: {
               }
               selectedThread={threadViewProps.selectedThread}
               composerDisabled={threadViewProps.composerDisabled}
-              placement={terminalPlacement}
-              onDockChange={changeTerminalDock}
+              dock={terminalDock}
               peers={liveFederationHealth?.peers}
               issueComposerInsertRequest={issueComposerInsertRequest}
             />
@@ -6243,8 +6229,7 @@ function DesktopThreadTerminalDock(props: {
   activeThread?: NavigationThreadSummary;
   selectedThread?: NavigationThreadSummary;
   composerDisabled?: boolean;
-  placement: TerminalPlacement;
-  onDockChange: (dock: DesktopTerminalDock) => void;
+  dock: Pick<ReturnType<typeof useThreadTerminalDockSetting>, "placement" | "change">;
   peers?: Parameters<typeof ThreadTerminalPanels>[0]["peers"];
   issueComposerInsertRequest: (threadKey: string, text: string) => void;
 }) {
@@ -6261,8 +6246,8 @@ function DesktopThreadTerminalDock(props: {
         host={props.host}
         activeThread={props.activeThread}
         peers={props.peers}
-        placement={props.placement}
-        onDockChange={props.onDockChange}
+        placement={props.dock.placement}
+        onDockChange={props.dock.change}
         onAttachSnippet={
           props.selectedThread && !props.composerDisabled ? onAttachSnippet : undefined
         }
