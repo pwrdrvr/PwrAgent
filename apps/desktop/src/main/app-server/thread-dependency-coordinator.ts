@@ -1160,7 +1160,9 @@ export class ThreadDependencyCoordinator {
     if ((current.conditions[0]?.localFile || current.conditions[0]?.resourceCheckout) && this.options.canClaimLocalFileWake?.() === false) {
       return note("Another PwrAgent instance owns this thread's wake.");
     }
-    await note();
+    // Claiming ends the note without another await before admission; the
+    // claim's own announcement carries the change to windows.
+    this.admissionNotes.delete(deliveryIdentity(current));
     const claim = { ...current, status: "dispatching" as const, dispatchOwnerPid: process.pid, updatedAt: this.now() };
     if (!this.options.store.replace(current, claim)) return;
     await this.options.changed(claim);
