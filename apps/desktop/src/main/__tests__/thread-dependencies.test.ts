@@ -1029,6 +1029,32 @@ describe("marked-done prerequisites", () => {
     expect(cards()).toHaveLength(1);
     expectSqliteWriteBudget({ scenario: "thread-dependency-marked-done", note: "One marked-done wait: registration, mark done, and its reminder card; PR events in between write nothing. Operator-paced, so ~0 MB/day idle.", writes });
   });
+
+  it("budgets telling a marked-done prerequisite thread once, and nothing for later turns or busy answers", async () => {
+    let working = true;
+    const notifyPrerequisite = vi.fn(async () => working ? "busy" as const : "told" as const);
+    const agent = coordinator(store, undefined, { notifyPrerequisite });
+    const { dependencies: [item] } = await create(agent, [condition("foundation", "marked_done")], { continuation: "Merge the foundation branch." });
+    // Working at registration: asked, busy, nothing recorded.
+    expect(notifyPrerequisite).toHaveBeenCalledTimes(1);
+    const { writes } = await measureSqliteWrites(async () => {
+      // A busy answer at the turn end (a queued send started at once) writes nothing.
+      await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, { id: "foundation-turn", status: "completed" }, true);
+      working = false;
+      await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, undefined, true);
+      // The notice's own turn and every later turn or idle event are quiet.
+      for (let turn = 0; turn < 20; turn++) {
+        await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, { id: `later-${turn}`, status: "completed" }, true);
+        await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, undefined, true);
+      }
+    });
+    expect(notifyPrerequisite).toHaveBeenCalledTimes(3);
+    expect(notifyPrerequisite).toHaveBeenLastCalledWith({ backend: "codex", threadId: "foundation" },
+      [{ backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndexes: [0] }]);
+    const [saved] = store.list("codex", "dependencies");
+    expect(saved!.evidence[0]).toMatchObject({ state: "waiting", notifiedAt: now });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-prerequisite-notice", note: "Telling one marked-done prerequisite thread about its wait, after a busy answer, then 20 later turn ends and 20 idle events: one commit per wait and prerequisite, ever. Worker-paced: at about 8 KB of WAL each, 300 told prerequisites a day is ~2.5 MB/day.", writes });
+  });
 });
 
 describe("resource checkout continuations", () => {

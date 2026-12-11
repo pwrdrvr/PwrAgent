@@ -51,6 +51,39 @@ export function formatStackNotice(notice: StackNotice): string {
   ].join("\n");
 }
 
+export const THREAD_DEPENDENCY_NOTICE_INTRO = "PwrAgent: another thread is waiting until this thread's work is marked done.";
+
+/** One `marked_done` wait that names the notified thread. */
+export type DependencyPrerequisiteNoticeWait = {
+  /** The waiting thread. */
+  backend: string;
+  threadId: string;
+  title?: string;
+  dependencyId: string;
+  /** Its `marked_done` conditions naming the notified thread. */
+  conditionIndexes: number[];
+};
+
+/**
+ * The one notice a `marked_done` prerequisite thread receives when it is
+ * idle and has not marked done a wait that names it. Its own context then
+ * says the wait exists, so it does not depend on the thread loading the
+ * dependency tool's description.
+ */
+export function buildDependencyPrerequisiteNotice(waits: readonly DependencyPrerequisiteNoticeWait[]): string {
+  return [
+    THREAD_DEPENDENCY_NOTICE_INTRO,
+    "",
+    ...waits.map((wait) => `- ${wait.title ? `${JSON.stringify(wait.title)} (${wait.backend} thread ${wait.threadId})` : `${wait.backend} thread ${wait.threadId}`}`
+      + `: dependencyId ${wait.dependencyId}, conditionIndex ${wait.conditionIndexes.join(" or ")}.`),
+    "",
+    "A finished turn or an idle thread does not count. If the work it waits on is finished, call manage_thread_dependencies"
+      + " with action \"mark_done\", the waiting thread's backend and threadId, that dependencyId and conditionIndex,"
+      + " and a note saying what finished. If it is not finished, continue it and mark it done when it is."
+      + " Do not mark it done only to acknowledge this notice. PwrAgent sends this notice once per wait.",
+  ].join("\n");
+}
+
 /*
  * PwrAgent writes two transcript messages for another model to read: the
  * Continue-after prompt that resumes a thread when its dependency fires, and

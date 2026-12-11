@@ -147,6 +147,42 @@ an optional note. A finished turn, idle state, archive, or disconnection
 never marks it done. A peer's thread can only be `marked_done`; turn and PR
 milestones stay on the waiting thread's own instance.
 
+### Telling the prerequisite thread
+
+A thread named by a `marked_done` condition does not see the wait unless
+something tells it. An orchestrator that hands work to new threads and then
+waits on them cannot rely on each worker loading the dependency tool. So the
+owner tells each local prerequisite thread once, in its own transcript:
+
+- **When.** After the thread's turn ends or it becomes available (an idle,
+  unlock or queue event), and right after a registration names a thread that
+  is already idle. Every waiting registration naming the thread that it has
+  not been told about goes into one notice, labeled **PwrAgent System -
+  Continue After**. Each entry names the waiting thread, its `dependencyId`
+  and `conditionIndex`, and asks the thread to send `mark_done` with a note
+  if its work is finished, and to keep working otherwise.
+- **Only an idle thread whose latest turn completed.** A running turn, a lock,
+  an archive, a workspace move, a closed restart gate, or a latest turn that
+  failed or was interrupted answers busy, and nothing is recorded; the next
+  turn end or availability event asks again. A notice never joins a running
+  turn, and an interrupted thread stays stopped until the operator resumes it.
+  A paused project holds or drops the notice by its wake-up policy, as it does
+  a Continue After wake, and either counts as told.
+- **Once.** The notice is recorded as `notifiedAt` on that condition's
+  evidence, one commit per wait. Later turns, including the turn the notice
+  starts, tell nothing more. A wait that was marked done, and a thread
+  waiting on itself, are never told. A crash between the notice and its
+  record can tell the thread a second time.
+- **Local only.** A peer's thread and a `subject` are not told; the waiting
+  instance cannot start their turns.
+
+The notice does not replace a handoff prompt that says when to mark done;
+it covers the worker that was not told. A thread marks done only when its
+work is finished, never to acknowledge the notice. The rule is a model test,
+`thread-dependency-prerequisite-notice.property.test.ts`: once a named
+thread's latest turn completed and it is idle and unlocked, it has been told
+about each waiting registration, and no registration tells it twice.
+
 When supervising a local child investigation, register `mode: "any"` with
 `marked_done` and `pr_terminal` on that child. After registration, check once for an explicit completion report
 the child made before the wait existed. Record it with `mark_done` if the
@@ -210,7 +246,13 @@ or on the add form when there is nothing to show. In the form, searching
 adds a prerequisite row per chosen thread, each with its own condition;
 threads already waiting on this one are not offered. **Instructions** are
 required. Active registrations show one line per prerequisite with its state
-and the registered plan, and finished ones collapse under **History**. The
+and the registered plan, and finished ones collapse under **History**. A
+local `marked_done` prerequisite that is not yet marked done shows its
+thread's activity, read by the owner for each `list` and never stored:
+`Working · not marked done`, or `Idle since 10:41 PM · not marked done`,
+followed by `told at 10:42 PM` once PwrAgent has told that thread about the
+wait. An idle line means the work may be finished and not reported: use
+**Mark Done…**, or Settle the prerequisite thread. The
 prerequisite thread lists its dependents under **Waiting on this thread**,
 and every change notifies the waiting thread and each prerequisite thread.
 
@@ -700,7 +742,12 @@ delivery costs four commits and approximately 62 KB for registration through
 its card (~6.2 MB/day at 100 reminders). The card and the delivered claim
 share one commit. A marked-done wait costs five commits and approximately
 70 KB from registration through Mark Done and its card (~3.5 MB/day at 50
-waits); only the operator's or an agent's Mark Done writes. A rolling
+waits); only the operator's or an agent's Mark Done writes. Telling a
+prerequisite thread about its wait is one more commit per wait and
+prerequisite, about 8 KB of WAL, and a busy answer, later turns and idle
+events write nothing (`thread-dependency-prerequisite-notice`; 300 told
+prerequisites a day is about 2.5 MB/day). Reading prerequisite activity for
+the dialog writes nothing. A rolling
 re-registration that supersedes its older wait costs the same two commits as
 any registration: the insert and the retirement share one transaction
 (about 25 KB of WAL; 300 worker turns a day is about 7 MB/day, with or without

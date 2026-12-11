@@ -7274,6 +7274,7 @@ function threadMessageOriginFromUnknown(
     || record.systemReason === "compaction-recovery"
     || record.systemReason === "auto-compaction"
     || record.systemReason === "thread-handoff"
+    || record.systemReason === "dependency-notice"
       ? record.systemReason
       : undefined;
   const correspondenceRevision = systemReason === "thread-correspondence"

@@ -229,7 +229,12 @@ import {
   type ThreadDependency,
   type ThreadDependencyCondition,
   type ThreadDependencyMergeBuildObservation,
+  type ThreadDependencyPrerequisiteActivity,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import {
+  buildDependencyPrerequisiteNotice,
+  type DependencyPrerequisiteNoticeWait,
+} from "@pwragent/shared/contracts/thread-system-messages";
 import {
   type AppServerThreadTurnMetadata,
   type AppServerNotification,
@@ -15124,6 +15129,11 @@ class DesktopAppServerService {
           () => canSubmit() && !this.resolveThreadForgeProject(dependency)?.automation.paused, admit);
         },
         confirmConsumerIdle: async (target) => await this.confirmDependencyConsumerIdle(target),
+        notifyPrerequisite: async (target, waits) => await this.notifyDependencyPrerequisite(target, waits),
+        readPrerequisiteActivity: async (target) => {
+          const activity = await this.readDependencyPrerequisiteActivity(target);
+          return activity && { working: activity.working, ...activity.lastTurnEndedAt !== undefined ? { lastTurnEndedAt: activity.lastTurnEndedAt } : {} };
+        },
         // PR conditions also wait while the consumer's project holds PR
         // watches. A paused project's turn-only wake is held or discarded
         // in submit, by its wake-up policy.
@@ -15547,6 +15557,73 @@ class DesktopAppServerService {
       ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
     });
     return !response.replay.entries.some((entry) => entry.turn?.status === "in_progress");
+  }
+
+  /**
+   * A `marked_done` prerequisite thread's latest turn, from this owner's
+   * registry and the provider's own latest page of the thread.
+   */
+  private async readDependencyPrerequisiteActivity(target: { backend: AppServerBackendKind; threadId: string }):
+    Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
+    const registry = getDesktopBackendRegistry();
+    const response = await registry.readThread({
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+    });
+    // Entries arrive oldest first; a turn's latest metadata wins.
+    const turns = new Map<string, AppServerThreadTurnMetadata>();
+    for (const entry of response.replay.entries) {
+      if (entry.turn) turns.set(entry.turn.id, { ...turns.get(entry.turn.id), ...entry.turn });
+    }
+    const latest = [...turns.values()].at(-1);
+    const working = Boolean(registry.getActiveTurnForThread(target)) || latest?.status === "in_progress";
+    const ended = [...turns.values()].reverse().find((turn) => turn.status !== "in_progress" && turn.completedAt !== undefined);
+    return {
+      working,
+      ...ended?.completedAt !== undefined ? { lastTurnEndedAt: ended.completedAt } : {},
+      ...latest?.status ? { latestStatus: latest.status } : {},
+    };
+  }
+
+  /**
+   * Tells an idle prerequisite thread which `marked_done` waits name it.
+   * Only after a turn that completed: an interrupted or failed turn is the
+   * operator's to resume, and a thread that never finished a turn has not
+   * started its work. A lock, a running turn, an archive or a closed
+   * restart gate answers busy, and the thread's next turn end or idle event
+   * asks again. A paused project holds or drops the notice by its wake-up
+   * policy, as it does a Continue After wake. The notice never joins a
+   * running turn.
+   */
+  private async notifyDependencyPrerequisite(target: { backend: AppServerBackendKind; threadId: string },
+    waits: DependencyPrerequisiteNoticeWait[]): Promise<"told" | "busy"> {
+    const registry = getDesktopBackendRegistry();
+    if (!this.ownerNavigationActive || registry.isRestartGateClosed?.()) return "busy";
+    if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return "busy";
+    const activity = await this.readDependencyPrerequisiteActivity(target);
+    if (!activity || activity.working || activity.latestStatus !== "completed") return "busy";
+    const text = buildDependencyPrerequisiteNotice(waits.map((wait) => {
+      const title = registry.getThreadInfo({ backend: wait.backend as AppServerBackendKind, threadId: wait.threadId })?.title?.trim();
+      return title ? { ...wait, title } : wait;
+    }));
+    const request = {
+      ...target,
+      input: [{ type: "text" as const, text }],
+      origin: "automation" as const,
+      messageOrigin: { kind: "pwragent" as const, systemReason: "dependency-notice" as const },
+    };
+    const project = this.resolveThreadForgeProject(target);
+    if (!project?.automation.paused) {
+      const submitted = await registry.submitTurnIfIdle(request);
+      return submitted.status === "busy" ? "busy" : "told";
+    }
+    await registry.deliverProjectPausedWakeup({
+      ...request,
+      project,
+      queueEntryId: `dependency-notice:${waits.map((wait) => wait.dependencyId).join(",")}`,
+      source: "dependency",
+      summary: summarizeProjectHeldWakeup("Continue After: a thread waits for this work to be marked done"),
+    });
+    return "told";
   }
 
   private async readDependencyThread(

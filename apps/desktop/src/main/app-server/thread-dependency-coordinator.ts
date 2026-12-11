@@ -14,7 +14,9 @@ import type {
   ThreadDependencyEvidence,
   ThreadDependencyLocalFile,
   ThreadDependencyMergeBuildObservation,
+  ThreadDependencyPrerequisiteActivity,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import type { DependencyPrerequisiteNoticeWait } from "@pwragent/shared/contracts/thread-system-messages";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadTodo, ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
 import {
@@ -150,6 +152,18 @@ type Options = {
    */
   confirmConsumerIdle?: (target: { backend: AppServerBackendKind; threadId: string }) => Promise<boolean>;
   hasDeliveryReceipt?: (dependency: ThreadDependency) => boolean;
+  /**
+   * Tells a local prerequisite thread, in its own context, which waiting
+   * `marked_done` conditions name it. `told`: a turn started, or a paused
+   * project held or dropped the notice by its wake-up policy. `busy`: the
+   * thread is working, locked or archived, its latest turn did not complete,
+   * or this owner admits no wakes yet; its next turn end or idle event asks
+   * again. Without it, prerequisite threads are not told.
+   */
+  notifyPrerequisite?: (target: { backend: AppServerBackendKind; threadId: string },
+    waits: DependencyPrerequisiteNoticeWait[]) => Promise<"told" | "busy">;
+  /** A local prerequisite thread's activity, for `list` responses only. */
+  readPrerequisiteActivity?: (target: { backend: AppServerBackendKind; threadId: string }) => Promise<ThreadDependencyPrerequisiteActivity | undefined>;
   /** Same-assignment steering only; never interrupt or start a replacement task. */
   recoverCompaction?: (dependency: ThreadDependency, prompt: string, canSubmit: () => boolean, admit: () => boolean) => Promise<{
     status: "steered" | "busy" | "discarded";
@@ -292,12 +306,16 @@ export class ThreadDependencyCoordinator {
   manage(request: ManageThreadDependenciesRequest & { backend: AppServerBackendKind; threadId: string },
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
     actor = "operator", registration: { automatic?: boolean } = {}): Promise<ManageThreadDependenciesResponse> {
-    return this.serialize(async () => {
-      if (request.action === "list") {
+    if (request.action === "list") {
+      // Thread reads for the activity lines run after the serialized section,
+      // so opening the dialog never delays a prerequisite event.
+      return this.serialize(async () => {
         // Opening Continue After rechecks a wait parked behind a busy refusal.
         await this.recoverIdleConsumers([request]);
         return this.response(request);
-      }
+      }).then(async (response) => await this.withPrerequisiteActivity(response));
+    }
+    return this.serialize(async () => {
       if (request.action === "rearm_compaction") {
         if (actor !== "operator") throw new Error("Only the operator on the owning instance can rearm compaction recovery.");
         await this.options.readThread(request);
@@ -431,6 +449,18 @@ export class ThreadDependencyCoordinator {
     // when it left the record as registered.
     const stored = this.options.store.get(item.backend, item.threadId, item.id);
     if (!stored || JSON.stringify(stored) === registered) await this.options.changed(item);
+    // A prerequisite that already finished sends no turn event to wait for.
+    // One that is working is told when its turn ends.
+    const prerequisites = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
+    for (const condition of item.conditions) {
+      if (condition.when === "marked_done" && isThreadDependencyLocalThreadCondition(condition)) {
+        prerequisites.set(identity(condition), { backend: condition.backend, threadId: condition.threadId });
+      }
+    }
+    for (const target of prerequisites.values()) {
+      const current = this.options.store.get(item.backend, item.threadId, item.id);
+      if (current) await this.tellPrerequisite(target, current);
+    }
     return this.response(request);
   }
 
@@ -847,7 +877,81 @@ export class ThreadDependencyCoordinator {
           await this.evaluate(item, turn ? { turnSignal: { target, turn } } : undefined);
         }
       }
+      // A finished or available thread that waits named may not know it.
+      if (turn || consumerAvailable) await this.tellPrerequisite(target);
     });
+  }
+
+  /**
+   * Tells an idle prerequisite thread, in one notice, about every waiting
+   * `marked_done` condition naming it that it was not told about yet: on its
+   * turn end or availability, and when a registration names it. Each wait
+   * records the notice on those conditions' evidence, so a wait tells each
+   * prerequisite thread at most once. A busy answer records nothing.
+   */
+  private async tellPrerequisite(target: { backend: AppServerBackendKind; threadId: string }, only?: ThreadDependency): Promise<void> {
+    const notify = this.options.notifyPrerequisite;
+    if (!notify) return;
+    const pending = (only ? [only] : this.options.store.active()).flatMap((item) => {
+      const conditionIndexes = untoldMarkedDoneConditions(item, target);
+      return conditionIndexes.length ? [{ item, conditionIndexes }] : [];
+    });
+    if (!pending.length) return;
+    const result = await notify(target, pending.map(({ item, conditionIndexes }) => ({
+      backend: item.backend, threadId: item.threadId, dependencyId: item.id, conditionIndexes,
+    }))).catch(() => "busy" as const);
+    if (result !== "told") return;
+    const notifiedAt = this.now();
+    for (const { item: listed } of pending) {
+      // A compare-and-swap lost to another process's write is retried once
+      // on the current row; the notice already went out either way.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const item = this.options.store.get(listed.backend, listed.threadId, listed.id);
+        const indexes = item ? untoldMarkedDoneConditions(item, target) : [];
+        if (!item || !indexes.length) break;
+        const evidence = [...item.evidence];
+        for (const index of indexes) {
+          const condition = item.conditions[index]!;
+          const key = JSON.stringify(condition);
+          const at = evidence.findIndex((entry) => JSON.stringify(entry.condition) === key);
+          const entry: ThreadDependencyEvidence = {
+            ...evidence[at] ?? { condition, state: "waiting", reason: MARKED_DONE_WAITING_REASON, observedAt: notifiedAt },
+            notifiedAt,
+          };
+          if (at < 0) evidence.push(entry);
+          else evidence[at] = entry;
+        }
+        if (await this.save(item, { ...item, evidence })) break;
+      }
+    }
+  }
+
+  /** Adds each unmet local `marked_done` prerequisite's activity to a list response, in memory only. */
+  private async withPrerequisiteActivity(response: ManageThreadDependenciesResponse): Promise<ManageThreadDependenciesResponse> {
+    const read = this.options.readPrerequisiteActivity;
+    if (!read) return response;
+    const unmet = (item: ThreadDependency, entry: ThreadDependencyEvidence) => (item.status === "waiting" || item.status === "ready")
+      && entry.state === "waiting" && entry.condition.when === "marked_done" && isThreadDependencyLocalThreadCondition(entry.condition)
+      && identity(entry.condition) !== identity(item);
+    const targets = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
+    for (const item of response.dependencies) {
+      for (const entry of item.evidence) {
+        if (unmet(item, entry)) targets.set(identity(entry.condition), { backend: entry.condition.backend, threadId: entry.condition.threadId });
+      }
+    }
+    if (!targets.size) return response;
+    const activity = new Map(await Promise.all([...targets].map(async ([key, target]) =>
+      [key, await read(target).catch(() => undefined)] as const)));
+    return {
+      ...response,
+      dependencies: response.dependencies.map((item) => ({
+        ...item,
+        evidence: item.evidence.map((entry) => {
+          const observed = unmet(item, entry) ? activity.get(identity(entry.condition)) : undefined;
+          return observed ? { ...entry, prerequisiteActivity: observed } : entry;
+        }),
+      })),
+    };
   }
 
   /** Only owner-local live item notifications call this, never thread/read history. */
@@ -1036,7 +1140,8 @@ export class ThreadDependencyCoordinator {
       if (condition.when === "marked_done") {
         evidence.push(previous?.state === "satisfied"
           ? previous
-          : { condition, state: "waiting", reason: "Waiting to be marked done", observedAt: this.now() });
+          : { condition, state: "waiting", reason: MARKED_DONE_WAITING_REASON, observedAt: this.now(),
+            ...previous?.notifiedAt !== undefined ? { notifiedAt: previous.notifiedAt } : {} });
         continue;
       }
       // A pinned turn is immutable after completion. CI evidence is deliberately
@@ -1415,6 +1520,21 @@ export class ThreadDependencyCoordinator {
 }
 
 class LostDependencyClaim extends Error {}
+
+const MARKED_DONE_WAITING_REASON = "Waiting to be marked done";
+
+/**
+ * A waiting registration's `marked_done` conditions that name this local
+ * thread, are unmet, and were not told to it. A thread never tells itself.
+ */
+function untoldMarkedDoneConditions(item: ThreadDependency, target: { backend: string; threadId: string }): number[] {
+  if (item.status !== "waiting" || identity(item) === identity(target)) return [];
+  return item.conditions.flatMap((condition, index) => {
+    if (condition.when !== "marked_done" || !isThreadDependencyLocalThreadCondition(condition) || identity(condition) !== identity(target)) return [];
+    const entry = evidenceFor(item, condition);
+    return entry?.state === "satisfied" || entry?.notifiedAt !== undefined ? [] : [index];
+  });
+}
 
 /** The slowest steady check cadence: an unchanged check is announced no more often. */
 const CI_RUN_ANNOUNCE_MS = 120_000;

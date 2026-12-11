@@ -296,6 +296,13 @@ export function isThreadDependencyLocalThreadCondition(condition: Pick<ThreadDep
   return condition.subject === undefined && condition.target === undefined && condition.ciRun === undefined && condition.localFile === undefined && condition.resourceCheckout === undefined;
 }
 
+/** A `marked_done` prerequisite thread's activity, read by its owner. */
+export type ThreadDependencyPrerequisiteActivity = {
+  working: boolean;
+  /** Epoch ms when its latest finished turn ended, when the harness reports it. */
+  lastTurnEndedAt?: number;
+};
+
 export type ThreadDependencyEvidence = {
   condition: ThreadDependencyCondition;
   state: "waiting" | "satisfied" | "failed";
@@ -305,6 +312,17 @@ export type ThreadDependencyEvidence = {
   observedAt: number;
   /** `marked_done` only: who marked it done ("operator", "agent:…", "peer:…", or "settle"). */
   markedDoneBy?: string;
+  /**
+   * `marked_done` on a local thread only: when PwrAgent told that thread,
+   * once, that this wait names it and only `mark_done` satisfies it.
+   */
+  notifiedAt?: number;
+  /**
+   * `marked_done` on a local thread only, while it waits: whether the
+   * prerequisite thread is working, and when its last turn ended. The owner
+   * adds it to `list` responses in memory; it is never stored.
+   */
+  prerequisiteActivity?: ThreadDependencyPrerequisiteActivity;
   /**
    * `ci_run` only. Saved when the wait fires. While it waits, the owner adds
    * its latest check to list responses in memory; that copy is never stored.

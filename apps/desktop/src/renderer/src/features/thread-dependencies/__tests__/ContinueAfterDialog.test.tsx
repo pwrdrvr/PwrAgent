@@ -14,6 +14,7 @@ import type {
 import type { ResourceAllocation, ResourceThreadRef } from "@pwragent/shared/contracts/resource-checkouts";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
+import { formatTranscriptTime } from "../../../lib/transcript-time";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 import { ContinueAfterDialog } from "../ContinueAfterDialog";
 import { buildPreviewSnapshot } from "../../resources/preview/resource-checkouts-preview";
@@ -517,6 +518,36 @@ describe("Continue After dialog", () => {
     // The list is read again after the mark.
     await waitFor(() => expect(manage.mock.calls.filter(([request]) => request.action === "list")).toHaveLength(2));
     expect(screen.queryByRole("textbox", { name: "What finished (optional)" })).not.toBeInTheDocument();
+  });
+
+  it("says when a prerequisite thread went idle without marking done, and when it was told", async () => {
+    const endedAt = new Date(2026, 11, 10, 22, 41).getTime();
+    const told = new Date(2026, 11, 10, 22, 42).getTime();
+    const condition = { backend: "codex" as const, threadId: "foundation", when: "marked_done" as const, title: "Foundation" };
+    const working = { backend: "codex" as const, threadId: "driver", when: "marked_done" as const, title: "Driver bump" };
+    const waitingForWorkers: ThreadDependency = {
+      ...dependency, conditions: [condition, working],
+      evidence: [
+        { condition, state: "waiting", reason: "Waiting to be marked done", observedAt: 1, notifiedAt: told,
+          prerequisiteActivity: { working: false, lastTurnEndedAt: endedAt } },
+        { condition: working, state: "waiting", reason: "Waiting to be marked done", observedAt: 1,
+          prerequisiteActivity: { working: true, lastTurnEndedAt: endedAt } },
+      ],
+    };
+    const manage = vi.fn(async () => ({ dependencies: [waitingForWorkers] }));
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 11, 10, 23, 0) });
+    try {
+      renderDialog(searchingApi(manage));
+      // The host locale prints the clock: "Idle since 10:41 PM · not marked done · told at 10:42 PM" in en-US.
+      const now = Date.now();
+      expect(await screen.findByText(`Idle since ${formatTranscriptTime(endedAt, now)} · not marked done · told at ${formatTranscriptTime(told, now)}`))
+        .toBeInTheDocument();
+      expect(screen.getByText("Working · not marked done")).toBeInTheDocument();
+      expect(screen.queryByText("Waiting to be marked done")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Mark Done… Foundation" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lets this thread mark done the wait another machine keeps on it, on that machine", async () => {

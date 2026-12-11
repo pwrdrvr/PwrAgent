@@ -123,6 +123,13 @@ owner as `federationTarget`. The operator can also mark it done in the UI, or
 tell you to. A finished turn, idle state, archive, or disconnection never
 marks a wait done. `cancel`, when the operator stops waiting, raises no card.
 
+A local prerequisite thread that completes a turn without marking the wait
+done is told once, in its own transcript, with the `dependencyId` and
+`conditionIndex` to send. When you hand work to a new thread and then wait
+on it with `marked_done`, still say in the handoff prompt that it must call
+`mark_done` on your wait, with a note, when its work is finished. If you
+receive such a notice, mark the wait done only when that work is finished.
+
 ## Another thread's milestone
 
 "Rebase after PR #10 merges" and "continue after PRs #9, #10, and #11 all
