@@ -12,6 +12,7 @@ function controller(open: boolean, maximized = false): IntegratedTerminalsContro
     hiddenThreadKeys: new Set(),
     panes: [],
     heightByThread: {},
+    widthByThread: {},
     maximizedByThread: maximized ? { "codex:thread-a": true } : {},
     selectedByThread: {},
     pendingCommandBySession: {},
@@ -26,6 +27,7 @@ function controller(open: boolean, maximized = false): IntegratedTerminalsContro
     closeTerminal: vi.fn(),
     handleExit: vi.fn(),
     setHeight: vi.fn(),
+    setWidth: vi.fn(),
     setMaximized: vi.fn(),
   };
 }
@@ -68,5 +70,82 @@ describe("useThreadTerminalLayout", () => {
     vi.mocked(terminals.togglePanel).mockClear();
     press({ metaKey: true, code: "KeyJ", key: "j" });
     expect(terminals.togglePanel).not.toHaveBeenCalled();
+  });
+
+  describe("docked right", () => {
+    /** `.thread-view > .thread-view__layout`, `width` wide. */
+    function layout(width: number) {
+      const view = document.createElement("div");
+      view.className = "thread-view";
+      const element = document.createElement("div");
+      element.className = "thread-view__layout";
+      Object.defineProperty(element, "clientWidth", { configurable: true, value: width });
+      view.append(element);
+      document.body.append(view);
+      return { view, element };
+    }
+
+    afterEach(() => {
+      document.body.replaceChildren();
+    });
+
+    function renderDocked(terminals: IntegratedTerminalsController, width: number, railPinned = false) {
+      const { view, element } = layout(width);
+      const hook = renderHook(() => useThreadTerminalLayout({
+        terminals,
+        thread: undefined,
+        threadKey: "codex:thread-a",
+        threadView: true,
+        dockPreference: "right",
+        railPinned,
+      }));
+      act(() => hook.result.current.setLayout(element));
+      return { ...hook, view };
+    }
+
+    it("docks an open terminal right and writes its width and the rail's cap", () => {
+      const terminals = { ...controller(true), widthByThread: { "codex:thread-a": 500 } };
+      const { result, view } = renderDocked(terminals, 1400, true);
+      expect(result.current.placement).toEqual({ dock: "right", fellBack: false });
+      expect(view.style.getPropertyValue("--thread-terminal-side-width")).toBe("500px");
+      // 1400 less the spine, the chat's 400 and the terminal's 500.
+      expect(view.style.getPropertyValue("--thread-terminal-rail-cap")).toBe("452px");
+    });
+
+    // The slot is ready before the terminal opens, but a closed terminal
+    // takes no width from the chat or the rail.
+    it("writes nothing while the terminal is closed", () => {
+      const { result, view } = renderDocked(controller(false), 1400, true);
+      expect(result.current.placement).toEqual({ dock: "right", fellBack: false });
+      expect(view.style.getPropertyValue("--thread-terminal-side-width")).toBe("");
+      expect(view.style.getPropertyValue("--thread-terminal-rail-cap")).toBe("");
+    });
+
+    it("falls back to the bottom in a window too narrow for the chat beside it", () => {
+      const { result, view } = renderDocked(controller(true), 834, true);
+      expect(result.current.placement).toEqual({ dock: "bottom", fellBack: true });
+      expect(view.style.getPropertyValue("--thread-terminal-side-width")).toBe("");
+    });
+
+    it("clears its writes when the setting goes back to Bottom", () => {
+      const { view, element } = layout(1400);
+      const terminals = controller(true);
+      const hook = renderHook(({ dockPreference }) => useThreadTerminalLayout({
+        terminals, thread: undefined, threadKey: "codex:thread-a", threadView: true, dockPreference,
+      }), { initialProps: { dockPreference: "right" as "right" | "bottom" } });
+      act(() => hook.result.current.setLayout(element));
+      expect(view.style.getPropertyValue("--thread-terminal-side-width")).not.toBe("");
+      hook.rerender({ dockPreference: "bottom" });
+      expect(hook.result.current.placement).toEqual({ dock: "bottom", fellBack: false });
+      expect(view.style.getPropertyValue("--thread-terminal-side-width")).toBe("");
+    });
+
+    it("still toggles with ⌘J", () => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      const terminals = controller(true);
+      renderDocked(terminals, 1400);
+      press({ metaKey: true, code: "KeyJ", key: "j" });
+      expect(terminals.togglePanel).toHaveBeenCalledWith("codex:thread-a", undefined, undefined);
+    });
   });
 });

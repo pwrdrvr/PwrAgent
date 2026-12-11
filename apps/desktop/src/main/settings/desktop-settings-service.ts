@@ -119,6 +119,7 @@ import type {
   DesktopAppearanceTheme,
   DesktopTextSize,
   DesktopContextMoonStyle,
+  DesktopTerminalDock,
   DesktopAgentNotificationPolicy,
   DesktopAppearanceFonts,
   DesktopSpendAlertPolicy,
@@ -206,6 +207,7 @@ import {
   DESKTOP_TEXT_SIZE_DEFAULT,
   DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_TERMINAL_DOCK_DEFAULT,
   DESKTOP_SPEND_ALERT_POLICY_DEFAULT,
   DESKTOP_TOOL_OUTPUT_ALERT_POLICY_DEFAULT,
   DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT,
@@ -1421,6 +1423,9 @@ export class DesktopSettingsService {
           ),
           contextMoon: this.resolveContextMoonStyle(
             config.general?.appearance?.contextMoon,
+          ),
+          terminalDock: this.resolveTerminalDock(
+            config.general?.appearance?.terminalDock,
           ),
           fonts: this.resolveAppearanceFonts(
             config.general?.appearance?.fonts,
@@ -5743,6 +5748,15 @@ export class DesktopSettingsService {
   ): DesktopSettingsValue<DesktopContextMoonStyle> {
     return {
       value: configValue ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+      source: configValue === undefined ? "default" : "config",
+    };
+  }
+
+  private resolveTerminalDock(
+    configValue: DesktopTerminalDock | undefined,
+  ): DesktopSettingsValue<DesktopTerminalDock> {
+    return {
+      value: configValue ?? DESKTOP_TERMINAL_DOCK_DEFAULT,
       source: configValue === undefined ? "default" : "config",
     };
   }

@@ -16831,10 +16831,17 @@ button.stack-display__thread,
      the rail. `--sidebar-reserve` is the sidebar's real footprint (0px when
      the sidebar is hidden), so a hidden sidebar hands the freed space to the
      rail instead of reserving for a sidebar that isn't there. `max(240px, …)`
-     keeps the panel usable on tiny windows. */
+     keeps the panel usable on tiny windows.
+
+     A right-docked thread terminal (features/thread-detail/terminal-dock.ts)
+     takes layout width beside the chat too. While it shows,
+     `useThreadTerminalDock` writes `--thread-terminal-rail-cap` here: the
+     layout's width less the spine, the chat's 400px and the terminal, floored
+     at the same 240px, so the chat keeps its 400px with both beside it. */
   --context-rail-effective: min(
     var(--context-rail-width, 380px),
-    max(240px, calc(100vw - var(--sidebar-reserve, 408px) - 448px))
+    max(240px, calc(100vw - var(--sidebar-reserve, 408px) - 448px)),
+    var(--thread-terminal-rail-cap, 100vw)
   );
 }
 
@@ -33702,6 +33709,14 @@ button.stack-display__thread,
   transition: none;
 }
 
+/* Beside a right terminal the pinned rail's width follows the terminal's (its
+   cap is written with the terminal's width), and an animated gutter would
+   lag the panel it reserves: the panel would cover the terminal's right edge
+   for the length of the transition. */
+.thread-view__layout[data-terminal-dock="right"] {
+  transition: none;
+}
+
 .thread-view__primary {
   /* Positioning context for the absolutely-placed in-thread find bar (⌘F)
      and the lock card. */
@@ -33727,7 +33742,8 @@ button.stack-display__thread,
    would make each dimmed pane a containing block for its fixed-position
    descendants. */
 .thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot):not(.thread-todo-stack):not(.thread-find),
-.thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel {
+.thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel,
+.thread-view__layout:has(> .thread-view__primary--locked) > .thread-terminal-side .thread-terminal-panel {
   opacity: 0.45;
 }
 
@@ -70728,6 +70744,59 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 /* Keep the window-owned panels in the thread column's flex layout. */
 .thread-terminal-slot { display: contents; }
 
+/* The right dock (Settings → General → Appearance → Terminal position): a
+   second flex child of `.thread-view__layout`, after the chat column, so it
+   sits left of the context rail's reserved gutter and never under the rail.
+   `useThreadTerminalDock` writes its width, already fitted to leave the chat
+   400px, as `--thread-terminal-side-width` on `.thread-view`. Closed, or while
+   the terminal docks at the bottom, the slot takes no box at all. */
+.thread-terminal-side { display: contents; }
+.thread-terminal-side.is-open {
+  position: relative;
+  display: flex;
+  flex: 0 0 var(--thread-terminal-side-width, 480px);
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.thread-terminal-side .thread-terminal-panel {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  border-top: 0;
+  border-left: 1px solid var(--border-subtle);
+}
+/* The right terminal's grip lies over its left border, the way the bottom
+   one lies over the top border, and covers only the shell's left padding. */
+.thread-terminal-panel > .integrated-terminal__resize-handle.is-vertical {
+  top: 0;
+  right: auto;
+  bottom: 0;
+  left: -1px;
+  width: 8px;
+  height: auto;
+  border-top: 0;
+  border-left: 1px solid transparent;
+  cursor: col-resize;
+}
+.thread-terminal-panel > .integrated-terminal__resize-handle.is-vertical:hover {
+  border-left-color: var(--border-strong);
+}
+/* Maximized at the right: the terminal paints over the whole chat column and
+   keeps its own footprint, so the chat never rewraps under it (its basis is
+   the layout's content box, and the negative margin hands back all of that
+   but the terminal's width). The chat column hides so focus and assistive
+   technology skip what the terminal covers; ⌘J and ⇧⌘J still reach it. */
+.thread-view__layout[data-terminal-maximized] > .thread-terminal-side.is-open {
+  z-index: 3;
+  flex-basis: 100%;
+  margin-left: calc(var(--thread-terminal-side-width, 480px) - 100%);
+}
+.thread-view__layout[data-terminal-maximized] > .thread-view__primary {
+  visibility: hidden;
+}
+
 /* Thread terminals: one shell canvas plus a 40px strip of session tiles. The
    strip's rail flies out over the shell with names, so the shell never gives
    up more than the strip and never reflows when the names show. */
@@ -71095,6 +71164,47 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 .thread-terminal-panel__close.is-shown, .thread-terminal-panel__close:focus-visible { opacity: 1; }
 .thread-terminal-panel__close svg { width: 12px; height: 12px; }
+/* The dock button closes the strip: the glyph shows where a press moves the
+   terminal. A right dock the window is too narrow for marks the Right glyph,
+   so the fallback shows even with the rail folded. */
+.thread-terminal-panel__dock {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 40px;
+  flex-shrink: 0;
+  align-items: center;
+  width: 100%;
+  height: 30px;
+  margin-top: auto;
+  padding: 0;
+  text-align: left;
+}
+/* Outranks `.thread-terminal-panel button`'s `border: 0`. */
+.thread-terminal-panel .thread-terminal-panel__dock {
+  border-top: 1px solid var(--border-subtle);
+}
+.thread-terminal-panel__rail:not(.is-open) .thread-terminal-panel__dock {
+  grid-template-columns: 0 40px;
+}
+.thread-terminal-panel__dock:hover { background: var(--bg-panel-hover); }
+.thread-terminal-panel__dock-text {
+  min-width: 0;
+  padding-left: 12px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thread-terminal-panel__dock.is-fell-back .thread-terminal-panel__dock-text {
+  color: var(--status-warning-text);
+}
+.thread-terminal-panel__dock .thread-terminal-panel__tile { border-color: transparent; }
+.thread-terminal-panel__dock .thread-terminal-panel__tile > svg { width: 14px; height: 14px; }
+.thread-terminal-panel__tile > .thread-terminal-panel__dot.is-fell-back {
+  background: var(--status-warning);
+}
+
 .thread-terminal-panel__rename {
   position: absolute;
   top: calc(var(--row-index, 0) * 30px + 4px);

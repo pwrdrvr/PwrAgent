@@ -1199,6 +1199,11 @@ function SettingsSectionBody(props: {
             general: { appearance: { contextMoon } },
           });
         }}
+        onTerminalDockChange={async (terminalDock) => {
+          await props.settings.writeConfig({
+            general: { appearance: { terminalDock } },
+          });
+        }}
         onClearMessagingAcknowledgment={async () => {
           await props.settings.writeConfig({
             general: { messagingAcknowledgment: null },

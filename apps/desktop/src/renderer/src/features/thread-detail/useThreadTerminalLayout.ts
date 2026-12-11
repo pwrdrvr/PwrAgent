@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  DESKTOP_TERMINAL_DOCK_DEFAULT,
+  type DesktopTerminalDock,
+} from "@pwragent/shared/contracts/settings";
 import { resolveThreadTerminalCwd } from "@pwragent/shared/thread-terminal";
 import { matchTerminalChord } from "../../lib/keyboard-accel";
 import {
@@ -9,25 +13,34 @@ import {
 import { useEventCallback } from "../../lib/useEventCallback";
 import type { IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
 import { useThreadColumnFit } from "./useThreadColumnFit";
+import { useThreadTerminalDock } from "./useThreadTerminalDock";
 
 /**
  * The open thread's terminal as the thread column sees it: where it runs,
  * whether it can open, Toggle Terminal and Maximize Terminal (Settings →
- * Keyboard, ⌘J / ⌃` and ⇧⌘J by default), and the column fit that keeps the
- * transcript readable beside it. Hand `setColumn` to `.thread-view__primary`
- * (`useThreadColumnFit` does the rest).
+ * Keyboard, ⌘J / ⌃` and ⇧⌘J by default), where it docks, and the column fit
+ * that keeps the transcript readable beside a bottom terminal. Hand
+ * `setColumn` to `.thread-view__primary` and `setLayout` to
+ * `.thread-view__layout` (`useThreadColumnFit` and `useThreadTerminalDock` do
+ * the rest), and put the terminal host in the slot `placement.dock` names.
  */
 export function useThreadTerminalLayout({
   terminals,
   thread,
   threadKey,
   threadView,
+  dockPreference = DESKTOP_TERMINAL_DOCK_DEFAULT,
+  railPinned = false,
 }: {
   terminals: IntegratedTerminalsController;
   thread: NavigationThreadSummary | undefined;
   threadKey: string | undefined;
   /** The view is a thread (not the launchpad or empty state). */
   threadView: boolean;
+  /** The Terminal position setting. */
+  dockPreference?: DesktopTerminalDock;
+  /** The context rail is pinned, taking layout width beside the chat. */
+  railPinned?: boolean;
 }) {
   const open = threadKey ? terminals.isPanelOpen(threadKey) : false;
   const running = threadKey ? terminals.liveThreadKeys.has(threadKey) : false;
@@ -64,11 +77,32 @@ export function useThreadTerminalLayout({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [threadView, toggle, toggleMaximized]);
+  const [layout, setLayout] = useState<HTMLDivElement | null>(null);
+  const placement = useThreadTerminalDock(threadView ? layout : null, {
+    preference: dockPreference,
+    open,
+    railPinned,
+    preferredWidth: threadKey ? terminals.widthByThread[threadKey] : undefined,
+  });
+  // A right terminal leaves the column's height alone, so the column fit
+  // only runs for a bottom one.
+  const bottom = placement.dock === "bottom";
   const [column, setColumn] = useState<HTMLDivElement | null>(null);
   useThreadColumnFit(column, {
-    terminalOpen: threadView && open,
-    maximized: threadView && maximized,
+    terminalOpen: threadView && open && bottom,
+    maximized: threadView && maximized && bottom,
     layoutKey: threadKey,
   });
-  return { open, running, cwd, disabledReason, remote, toggle, setColumn };
+  return {
+    open,
+    running,
+    cwd,
+    disabledReason,
+    remote,
+    toggle,
+    maximized,
+    placement,
+    setColumn,
+    setLayout,
+  };
 }

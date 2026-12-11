@@ -26,6 +26,7 @@ function controller(selected?: string): IntegratedTerminalsController {
     hiddenThreadKeys: new Set(),
     panes: [],
     heightByThread: {},
+    widthByThread: {},
     maximizedByThread: {},
     selectedByThread: selected ? { "codex:thread-a": selected } : {},
     pendingCommandBySession: {},
@@ -40,6 +41,7 @@ function controller(selected?: string): IntegratedTerminalsController {
     closeTerminal: vi.fn(),
     handleExit: vi.fn(),
     setHeight: vi.fn(),
+    setWidth: vi.fn(),
     setMaximized: vi.fn(),
   };
 }
@@ -310,6 +312,126 @@ describe("ThreadTerminalPanel", () => {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
       }
+    });
+  });
+
+  // Docked right, the grip is vertical on the panel's left edge and sizes the
+  // width on the bottom grip's model: from the painted width (a narrow window
+  // paints it below the remembered one), never forgetting the remembered
+  // width when asked to grow.
+  describe("docked right", () => {
+    const right = { dock: "right", fellBack: false } as const;
+
+    function renderRightPanel(remembered?: number) {
+      const terminals = {
+        ...controller("a"),
+        widthByThread: remembered === undefined ? {} : { "codex:thread-a": remembered } as Record<string, number>,
+      };
+      render(
+        <ThreadTerminalPanel terminals={terminals} threadKey="codex:thread-a" panes={[pane("a")]}
+          visible placement={right} />,
+      );
+      const grip = screen.getByRole("separator", { name: "Resize terminal" });
+      grip.setPointerCapture = vi.fn();
+      vi.spyOn(grip.parentElement!, "getBoundingClientRect").mockReturnValue({ width: 520 } as DOMRect);
+      return { terminals, grip };
+    }
+
+    function pointer(target: HTMLElement, type: string, clientX: number) {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.assign(event, { pointerId: 1, button: 0, buttons: 1, clientX, clientY: 0 });
+      fireEvent(target, event);
+    }
+
+    it("puts a vertical grip on the panel, not the bottom dock's horizontal one", () => {
+      renderRightPanel(600);
+      expect(screen.getByRole("separator", { name: "Resize terminal" }))
+        .toHaveAttribute("aria-orientation", "vertical");
+    });
+
+    it("grows leftward with the pointer and shrinks rightward, from the painted width", () => {
+      const { terminals, grip } = renderRightPanel(600);
+      pointer(grip, "pointerdown", 700);
+      pointer(grip, "pointermove", 740);
+      expect(terminals.setWidth).toHaveBeenLastCalledWith("codex:thread-a", 480);
+      // Back past the start: the panel cannot paint wider here, so the
+      // remembered width stands.
+      pointer(grip, "pointermove", 660);
+      expect(terminals.setWidth).toHaveBeenLastCalledWith("codex:thread-a", 600);
+      pointer(grip, "pointermove", 600);
+      expect(terminals.setWidth).toHaveBeenLastCalledWith("codex:thread-a", 620);
+    });
+
+    it("steps with ArrowLeft and ArrowRight", () => {
+      const { terminals, grip } = renderRightPanel();
+      fireEvent.keyDown(grip, { key: "ArrowLeft" });
+      expect(terminals.setWidth).toHaveBeenLastCalledWith("codex:thread-a", 536);
+      fireEvent.keyDown(grip, { key: "ArrowRight" });
+      expect(terminals.setWidth).toHaveBeenLastCalledWith("codex:thread-a", 504);
+      // Up and Down belong to the bottom grip.
+      vi.mocked(terminals.setWidth).mockClear();
+      fireEvent.keyDown(grip, { key: "ArrowUp" });
+      expect(terminals.setWidth).not.toHaveBeenCalled();
+      expect(terminals.setHeight).not.toHaveBeenCalled();
+    });
+
+    it("never remembers a width below the right dock's minimum", () => {
+      const { terminals, grip } = renderRightPanel(400);
+      pointer(grip, "pointerdown", 700);
+      pointer(grip, "pointermove", 1000);
+      expect(terminals.setWidth).toHaveBeenLastCalledWith("codex:thread-a", 360);
+    });
+
+    it("maximizes with Enter and gives the column back on an arrow key", () => {
+      const terminals = { ...controller("a"), maximizedByThread: { "codex:thread-a": true } };
+      render(
+        <ThreadTerminalPanel terminals={terminals} threadKey="codex:thread-a" panes={[pane("a")]}
+          visible placement={right} />,
+      );
+      const grip = screen.getByRole("separator", { name: "Resize terminal, maximized" });
+      fireEvent.keyDown(grip, { key: "Enter" });
+      expect(terminals.setMaximized).toHaveBeenLastCalledWith("codex:thread-a", false);
+      fireEvent.keyDown(grip, { key: "ArrowLeft" });
+      expect(terminals.setMaximized).toHaveBeenLastCalledWith("codex:thread-a", false);
+    });
+  });
+
+  describe("the dock button", () => {
+    function renderDocked(placement: { dock: "bottom" | "right"; fellBack: boolean }) {
+      const onDockChange = vi.fn();
+      render(
+        <ThreadTerminalPanel terminals={controller("a")} threadKey="codex:thread-a" panes={[pane("a")]}
+          visible placement={placement} onDockChange={onDockChange} />,
+      );
+      return onDockChange;
+    }
+
+    it("moves a bottom terminal to the right", () => {
+      const onDockChange = renderDocked({ dock: "bottom", fellBack: false });
+      fireEvent.click(screen.getByRole("button", { name: "Dock terminal at the right" }));
+      expect(onDockChange).toHaveBeenCalledWith("right");
+    });
+
+    it("moves a right terminal to the bottom", () => {
+      const onDockChange = renderDocked({ dock: "right", fellBack: false });
+      fireEvent.click(screen.getByRole("button", { name: "Dock terminal at the bottom" }));
+      expect(onDockChange).toHaveBeenCalledWith("bottom");
+    });
+
+    // The setting says Right, the window is too narrow: the strip says so,
+    // even folded, and a press keeps the terminal at the bottom.
+    it("shows that a right terminal fell back to the bottom", () => {
+      const onDockChange = renderDocked({ dock: "bottom", fellBack: true });
+      const button = screen.getByRole("button", { name: /window is too narrow for a right terminal/ });
+      expect(button).toHaveClass("is-fell-back");
+      expect(button.querySelector(".thread-terminal-panel__dot.is-fell-back")).not.toBeNull();
+      fireEvent.click(button);
+      expect(onDockChange).toHaveBeenCalledWith("bottom");
+    });
+
+    it("is absent without a way to change the setting", () => {
+      render(<ThreadTerminalPanel terminals={controller("a")} threadKey="codex:thread-a" panes={[pane("a")]} visible />);
+      expect(screen.queryByRole("button", { name: /^Dock terminal/ })).toBeNull();
     });
   });
 

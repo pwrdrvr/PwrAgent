@@ -656,6 +656,16 @@ export type DesktopContextMoonStyle =
 export const DESKTOP_CONTEXT_MOON_STYLE_DEFAULT: DesktopContextMoonStyle =
   "wax";
 
+/**
+ * Where the thread terminal docks in the thread column. "bottom" stacks it
+ * under the composer; "right" puts it beside the chat column, left of the
+ * context rail. A window too narrow to keep the chat readable beside a right
+ * terminal shows it at the bottom instead, without changing this setting.
+ */
+export const DESKTOP_TERMINAL_DOCKS = ["bottom", "right"] as const;
+export type DesktopTerminalDock = (typeof DESKTOP_TERMINAL_DOCKS)[number];
+export const DESKTOP_TERMINAL_DOCK_DEFAULT: DesktopTerminalDock = "bottom";
+
 export type DesktopToolOutputAlertPolicy = {
   outputCapHitsEnabled: boolean;
   repeatedLargeOutputsEnabled: boolean;
@@ -1154,6 +1164,9 @@ export type DesktopAppearanceSnapshot = {
   /** `general.appearance.context_moon`. The settings service always fills
    *  it; a snapshot without it reads as `DESKTOP_CONTEXT_MOON_STYLE_DEFAULT`. */
   contextMoon?: DesktopSettingsValue<DesktopContextMoonStyle>;
+  /** `general.appearance.terminal_dock`. The settings service always fills
+   *  it; a snapshot without it reads as `DESKTOP_TERMINAL_DOCK_DEFAULT`. */
+  terminalDock?: DesktopSettingsValue<DesktopTerminalDock>;
   /** Installed-font choices for the interface and the editor. The settings
    *  service always fills it; a snapshot without it reads as
    *  `DESKTOP_APPEARANCE_FONTS_DEFAULT`. The source is "config" when any
@@ -2279,6 +2292,7 @@ export type DesktopSettingsConfigPatch = {
       sidebarTextSize?: DesktopTextSize;
       transcriptTextSize?: DesktopTextSize;
       contextMoon?: DesktopContextMoonStyle;
+      terminalDock?: DesktopTerminalDock;
       /** Only the fields named are written, so one window's change cannot
        *  revert a field another window changed since it read. */
       fonts?: Partial<DesktopAppearanceFonts>;
@@ -3540,6 +3554,12 @@ export function isDesktopContextMoonStyle(
   value: string,
 ): value is DesktopContextMoonStyle {
   return DESKTOP_CONTEXT_MOON_STYLES.includes(value as DesktopContextMoonStyle);
+}
+
+export function isDesktopTerminalDock(
+  value: string,
+): value is DesktopTerminalDock {
+  return DESKTOP_TERMINAL_DOCKS.includes(value as DesktopTerminalDock);
 }
 
 export function isDesktopIntegratedTerminalWindowsShell(

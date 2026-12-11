@@ -3818,6 +3818,7 @@ describe("DesktopSettingsService", () => {
           density: "compact",
           sidebarTextSize: "lg",
           contextMoon: "lunar-cycle",
+          terminalDock: "right",
         },
       },
     });
@@ -3833,6 +3834,7 @@ describe("DesktopSettingsService", () => {
     expect(writtenFile).toContain('density = "compact"');
     expect(writtenFile).toContain('sidebar_text_size = "lg"');
     expect(writtenFile).toContain('context_moon = "lunar-cycle"');
+    expect(writtenFile).toContain('terminal_dock = "right"');
 
     const afterWrite = await service.readSettingsProjection();
     expect(afterWrite.general.appearance.theme).toEqual({
@@ -3871,6 +3873,10 @@ describe("DesktopSettingsService", () => {
       value: "lunar-cycle",
       source: "config",
     });
+    expect(afterWrite.general.appearance.terminalDock).toEqual({
+      value: "right",
+      source: "config",
+    });
     expect(readBootstrapAppearance(configPath)).toEqual({
       theme: "light",
       darkTheme: "solarized-dark",
@@ -3896,6 +3902,7 @@ describe("DesktopSettingsService", () => {
           density: "mission-control",
           sidebarTextSize: "md",
           contextMoon: "wax",
+          terminalDock: "bottom",
         },
       },
     });
@@ -3910,6 +3917,7 @@ describe("DesktopSettingsService", () => {
     expect(restoredFile).not.toContain('density = "');
     expect(restoredFile).not.toContain('sidebar_text_size = "');
     expect(restoredFile).not.toContain("context_moon");
+    expect(restoredFile).not.toContain("terminal_dock");
 
     const afterRestore = await service.readSettingsProjection();
     expect(afterRestore.general.appearance.theme.source).toBe("default");
@@ -3925,6 +3933,10 @@ describe("DesktopSettingsService", () => {
     });
     expect(afterRestore.general.appearance.contextMoon).toEqual({
       value: "wax",
+      source: "default",
+    });
+    expect(afterRestore.general.appearance.terminalDock).toEqual({
+      value: "bottom",
       source: "default",
     });
     expect(afterRestore.general.appearance.calmMotion).toEqual({
