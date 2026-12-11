@@ -9734,6 +9734,25 @@ describe("Composer", () => {
     expect(screen.queryByText(/Preparing to send/)).toBeNull();
   });
 
+  // Status lines sit above the input box, never between the draft and the
+  // toolbar. The hidden-skill note once rendered inside the box.
+  it("shows the hidden-skill note as a status line above the input box", () => {
+    const { container } = render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ startTurn: vi.fn() }}
+      skills={[]}
+      thread={{ id: "thread-1", title: "Hidden skill", titleSource: "explicit", source: "codex",
+        executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+        codexSkillProfile: { profileId: "lean", profileName: "Lean", hiddenSkills: ["deploy"] } }}
+    />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), { target: { value: "$deploy now" } });
+
+    const note = screen.getByText(/\$deploy is hidden/);
+    expect(note).toHaveAttribute("role", "status");
+    expect(note.closest(".composer__box")).toBeNull();
+    expect(container.querySelector(".composer__box .composer__meta")).toBeNull();
+  });
+
   describe("dictation review regressions", () => {
     function fixture() {
       const signal = { current: undefined as AbortSignal | undefined };
@@ -9801,7 +9820,8 @@ describe("Composer", () => {
       const row = await screen.findByRole("alert", { name: "Dictation failed" });
       expect(row).toHaveTextContent("Dictation service unavailable");
       expect(row.closest(".composer-error-rail")).toBeTruthy();
-      expect(container.querySelector(".composer__dictation-feedback [role='alert']")).toBeNull();
+      // Not even an empty wrapper: the band would still give it a gap.
+      expect(container.querySelector(".composer__dictation-feedback")).toBeNull();
 
       fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
       expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();

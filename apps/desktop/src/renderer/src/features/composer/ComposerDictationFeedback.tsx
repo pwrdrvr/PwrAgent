@@ -98,7 +98,10 @@ function TranscriptPreview({ text }: { text: string }) {
 export function ComposerDictationFeedback({ phase, provider, text, error, onLevel }: ComposerDictationView & {
   onLevel: LevelSource;
 }) {
-  if (phase === "idle" && !text && !error) return null;
+  // A failure shows in the error rail, so it alone must not leave an empty
+  // wrapper in the band, where it would still take a band gap.
+  const notice = error === NO_SPEECH_NOTICE ? error : undefined;
+  if (phase === "idle" && !text && !notice) return null;
   const connectingLabel = provider === "apple"
     ? "Starting on-device dictation and the microphone…"
     : "Connecting to OpenAI and the microphone…";
@@ -106,7 +109,7 @@ export function ComposerDictationFeedback({ phase, provider, text, error, onLeve
     <div className="composer__dictation-feedback">
       {/* Only the no-speech notice: it is information, not a fault. Failures
           go to the composer's error rail with the other action errors. */}
-      {error === NO_SPEECH_NOTICE ? <p className="composer__meta" role="status">{error}</p> : null}
+      {notice ? <p className="composer__meta" role="status">{notice}</p> : null}
       {phase !== "idle" ? (
         <p className="composer__meta composer__dictation-status" aria-live="polite">
           {phase === "listening" ? <InputLevel onLevel={onLevel} /> : null}
