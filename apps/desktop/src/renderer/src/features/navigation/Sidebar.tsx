@@ -5505,9 +5505,13 @@ function SidebarContent(props: SidebarProps) {
                             <button
                               role="menuitem"
                               type="button"
+                              aria-keyshortcuts={contextMenuThreadSettled
+                                ? undefined
+                                : ariaKeyShortcutsFor(keybindings, "threads.settle")}
                               onClick={() => setThreadSettled(contextMenuPinThread!, !contextMenuThreadSettled)}
                             >
-                              {contextMenuThreadSettled ? "Unsettle" : "Settle"}
+                              <span>{contextMenuThreadSettled ? "Unsettle" : "Settle"}</span>
+                              {contextMenuThreadSettled ? null : menuShortcut("threads.settle")}
                             </button>
                           )}
                         {contextMenuCanArchive && contextMenuHasChildThreads ? (
@@ -5561,14 +5565,18 @@ function SidebarContent(props: SidebarProps) {
                             <button
                               role="menuitem"
                               type="button"
+                              aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.subthread_same_worktree")}
                               onClick={() => createSubthreadFromContextMenu(
                                 contextMenu.thread,
                                 contextMenuHasWorktreeWorkspace ? "same-worktree" : "local",
                               )}
                             >
-                              {contextMenuHasWorktreeWorkspace
-                                ? "Sub-thread in Same Worktree"
-                                : "Sub-thread in This Directory"}
+                              <span>
+                                {contextMenuHasWorktreeWorkspace
+                                  ? "Sub-thread in Same Worktree"
+                                  : "Sub-thread in This Directory"}
+                              </span>
+                              {menuShortcut("threads.subthread_same_worktree")}
                             </button>
                             {subthreadMachines ? (
                               <SubthreadMachineCascade
@@ -5601,14 +5609,22 @@ function SidebarContent(props: SidebarProps) {
                                 role="menuitem"
                                 type="button"
                                 disabled={checkingWorktreeAvailability}
+                                aria-keyshortcuts={canCreateContextMenuWorktree
+                                  ? ariaKeyShortcutsFor(keybindings, "threads.subthread_new_worktree")
+                                  : undefined}
                                 onClick={() => createSubthreadFromContextMenu(
                                   contextMenu.thread,
                                   canCreateContextMenuWorktree ? "new-worktree" : "new-workspace",
                                 )}
                               >
+                                <span>
+                                  {canCreateContextMenuWorktree
+                                    ? "Sub-thread in New Worktree"
+                                    : "Sub-thread in New Workspace"}
+                                </span>
                                 {canCreateContextMenuWorktree
-                                  ? "Sub-thread in New Worktree"
-                                  : "Sub-thread in New Workspace"}
+                                  ? menuShortcut("threads.subthread_new_worktree")
+                                  : null}
                               </button>
                             )}
                           </>
@@ -5618,27 +5634,37 @@ function SidebarContent(props: SidebarProps) {
                             <button
                               role="menuitem"
                               type="button"
+                              aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.fork_same_worktree")}
                               onClick={() => forkThreadFromContextMenu(
                                 contextMenu.thread,
                                 contextMenuHasWorktreeWorkspace ? "same-worktree" : "local",
                               )}
                             >
-                              {contextMenuHasWorktreeWorkspace
-                                ? "Fork into Same Worktree"
-                                : "Fork in This Directory"}
+                              <span>
+                                {contextMenuHasWorktreeWorkspace
+                                  ? "Fork into Same Worktree"
+                                  : "Fork in This Directory"}
+                              </span>
+                              {menuShortcut("threads.fork_same_worktree")}
                             </button>
                             <button
                               role="menuitem"
                               type="button"
                               disabled={checkingWorktreeAvailability}
+                              aria-keyshortcuts={canCreateContextMenuWorktree
+                                ? ariaKeyShortcutsFor(keybindings, "threads.fork_new_worktree")
+                                : undefined}
                               onClick={() => forkThreadFromContextMenu(
                                 contextMenu.thread,
                                 canCreateContextMenuWorktree ? "new-worktree" : "new-workspace",
                               )}
                             >
-                              {canCreateContextMenuWorktree
-                                ? "Fork into New Worktree"
-                                : "Fork in New Workspace"}
+                              <span>
+                                {canCreateContextMenuWorktree
+                                  ? "Fork into New Worktree"
+                                  : "Fork in New Workspace"}
+                              </span>
+                              {canCreateContextMenuWorktree ? menuShortcut("threads.fork_new_worktree") : null}
                             </button>
                           </>
                         ) : null}
@@ -5650,11 +5676,13 @@ function SidebarContent(props: SidebarProps) {
                           <button
                             role="menuitem"
                             type="button"
+                            aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.unlink_from_parent")}
                             onClick={() =>
                               unlinkSubthreadFromContextMenu(contextMenu.thread)
                             }
                           >
-                            Unlink from Parent
+                            <span>Unlink from Parent</span>
+                            {menuShortcut("threads.unlink_from_parent")}
                           </button>
                         ) : null}
                         {contextMenuShowMoveItems ? (
