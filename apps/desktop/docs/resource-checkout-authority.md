@@ -56,9 +56,10 @@ When a large request at the head of the queue waits for slots to clear,
 the authority backfills with a bounded delay. Counting every hold back at its
 deadline, the head has a guaranteed start time. A later request that fits in
 the free slots starts right away if it moves that time back by no more than
-the wait the head already has left, so a request that spends at least half its
-hold beside the current holders starts and one that would mostly run after
-them waits. Backfill never moves the head past the time it has waited as long
+the wait the head would have left without any backfill: a request that spends
+at least half its hold beside the holders the head waits for starts, and one
+that would mostly run after them waits. Requests admitted one after another
+share that allowance, so a series of them can't each push the head further. Backfill never moves the head past the time it has waited as long
 as its own hold; after that, only requests that cannot delay it start early.
 The bound counts every hold back at its deadline. A holder that releases early
 would have let the head start sooner, so the head's real delay can be longer

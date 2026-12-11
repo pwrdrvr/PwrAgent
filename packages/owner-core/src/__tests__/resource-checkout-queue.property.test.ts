@@ -350,6 +350,139 @@ describe("backfill", () => {
   });
 });
 
+/**
+ * The backfill bound as a model, independent of `promoteQueue`: the head's
+ * baseline start counts only grants it would wait for without any backfill.
+ * Backfilled grants a request admits may move the head's guaranteed start
+ * to no later than the baseline plus the wait the head had left at the
+ * baseline, capped at the time it has waited as long as its own hold.
+ */
+const SEQUENCE_ACTORS: CheckoutActor[] = Array.from({ length: 8 }, (_, index) => ({
+  key: `thread:claude:s${index}`,
+  holder: { kind: "thread", thread: { backend: "claude", threadId: `s${index}`, title: `s${index}` } },
+  manage: false,
+}));
+
+type SequenceStep =
+  | { kind: "request"; actor: number; units: number; minutes: number }
+  | { kind: "release"; actor: number }
+  | { kind: "cancel"; actor: number }
+  | { kind: "advance"; minutes: number };
+
+const sequenceArb = fc.integer({ min: 4, max: 18 }).chain((capacity) => fc.record({
+  capacity: fc.constant(capacity),
+  steps: fc.array(fc.oneof(
+    { weight: 6, arbitrary: fc.record({
+      kind: fc.constant("request" as const), actor: fc.nat({ max: SEQUENCE_ACTORS.length - 1 }),
+      units: fc.integer({ min: 1, max: capacity }), minutes: fc.integer({ min: 1, max: 40 }),
+    }) },
+    { weight: 2, arbitrary: fc.record({ kind: fc.constant("release" as const), actor: fc.nat({ max: SEQUENCE_ACTORS.length - 1 }) }) },
+    { weight: 1, arbitrary: fc.record({ kind: fc.constant("cancel" as const), actor: fc.nat({ max: SEQUENCE_ACTORS.length - 1 }) }) },
+    { weight: 2, arbitrary: fc.record({ kind: fc.constant("advance" as const), minutes: fc.integer({ min: 1, max: 10 }) }) },
+  ), { minLength: 4, maxLength: 40 }),
+}));
+
+/** When `units` could start if every listed grant ended at its deadline. */
+function modelStart(grants: readonly Pick<CheckoutGrant, "units" | "deadlineAt">[], free: number, units: number, now: number): number | undefined {
+  if (free >= units) return now;
+  let projected = free;
+  for (const grant of [...grants].sort((a, b) => a.deadlineAt - b.deadlineAt)) {
+    projected += grant.units;
+    if (projected >= units) return grant.deadlineAt;
+  }
+  return undefined;
+}
+
+function checkBackfillBound(before: CheckoutDomainRecord, after: CheckoutDomainRecord, now: number, label: string): void {
+  const capacity = after.definition.capacity;
+  const used = (grants: readonly CheckoutGrant[]) => grants.reduce((sum, grant) => sum + grant.units, 0);
+  expect(used(after.grants), label).toBeLessThanOrEqual(capacity);
+  const head = after.queue[0];
+  if (!head) return;
+  const fifo = after.grants.filter((grant) => !grant.backfilled);
+  const baseline = modelStart(fifo, capacity - used(fifo), head.units, now)!;
+  const latest = Math.max(baseline, Math.min(baseline + (baseline - now), head.requestedAt + head.durationMs));
+  const startWith = (grants: readonly CheckoutGrant[]) => modelStart(grants, capacity - used(grants), head.units, now)!;
+  const start = startWith(after.grants);
+  // Grants this step admitted beside a head that was already waiting.
+  const earlier = new Set(before.grants.map((grant) => grant.id));
+  const admitted = after.grants.filter((grant) => grant.backfilled && !earlier.has(grant.id));
+  if (admitted.length && before.queue[0]?.id === head.id) {
+    const without = startWith(after.grants.filter((grant) => !admitted.includes(grant)));
+    expect({ label, start }, "backfill moved the head past its bound").toEqual({ label, start: Math.min(start, Math.max(without, latest)) });
+  }
+  // Every later request that fits and stays within the bound was started.
+  for (const entry of after.queue.slice(1)) {
+    if (entry.units > capacity - used(after.grants)) continue;
+    const trial = startWith([...after.grants, { ...entry, generation: 0, grantedAt: now, renewals: 0, deadlineAt: now + entry.durationMs, state: "granted" }]);
+    expect({ label, entry: entry.id, waits: trial > Math.max(start, latest) }).toEqual({ label, entry: entry.id, waits: true });
+  }
+}
+
+function replaySequence(capacity: number, steps: SequenceStep[]): void {
+  let now = 1;
+  let ids = 0;
+  const authority = new ResourceCheckoutAuthority(memoryStore(), () => now, () => `id-${++ids}`);
+  authority.ensure(definition(capacity, "backfill"));
+  const record = () => authority.records(RESOURCE)[0]!;
+  for (const [index, step] of steps.entries()) {
+    const before = structuredClone(record());
+    const key = `step-${index}`;
+    const actor = step.kind === "advance" ? undefined : SEQUENCE_ACTORS[step.actor]!;
+    if (step.kind === "request") {
+      authority.perform(actor!, {
+        kind: "request", resourceId: RESOURCE, idempotencyKey: key, purpose: key,
+        units: step.units, expectedDurationMs: step.minutes * 60_000,
+      });
+    } else if (step.kind === "release") {
+      const grant = before.grants.find((entry) => entry.actor.key === actor!.key);
+      if (grant) authority.perform(actor!, { kind: "release", resourceId: RESOURCE, idempotencyKey: key, allocationId: grant.id, generation: grant.generation });
+    } else if (step.kind === "cancel") {
+      const entry = before.queue.find((waiter) => waiter.actor.key === actor!.key);
+      if (entry) authority.perform(actor!, { kind: "cancel_request", resourceId: RESOURCE, idempotencyKey: key, queueEntryId: entry.id });
+    } else {
+      now += step.minutes * 60_000;
+    }
+    checkBackfillBound(before, record(), now, `${index}: ${JSON.stringify(step)}`);
+  }
+}
+
+describe("backfill across a sequence of requests", () => {
+  it("keeps the head within one bound however many requests backfill one after another", () => {
+    // 18 slots, 4 held with 4 minutes left, the whole pool waiting for 30
+    // minutes. Each later request alone stays within the bound measured
+    // from the head's start after the one before it, so bounding each
+    // against the current start lets 8, then 16, then 20 minutes in: the
+    // head waits 20 minutes, not the 8 its 4-minute wait allows.
+    replaySequence(18, [
+      { kind: "request", actor: 0, units: 4, minutes: 4 },
+      { kind: "request", actor: 1, units: 18, minutes: 30 },
+      { kind: "request", actor: 2, units: 4, minutes: 8 },
+      { kind: "request", actor: 3, units: 4, minutes: 16 },
+      { kind: "request", actor: 4, units: 4, minutes: 20 },
+    ]);
+  });
+
+  it("keeps a holder from chaining its own short holds past the head's bound", () => {
+    // Shrunk from the generated property: one holder adds a slot for 3
+    // minutes, then another for 5, each within the bound measured from the
+    // start the one before it set, until the whole-pool head waits 5 minutes
+    // instead of 4.
+    replaySequence(6, [
+      { kind: "request", actor: 0, units: 1, minutes: 2 },
+      { kind: "request", actor: 1, units: 6, minutes: 5 },
+      { kind: "request", actor: 0, units: 1, minutes: 3 },
+      { kind: "request", actor: 0, units: 1, minutes: 5 },
+    ]);
+  });
+
+  it("holds the bound and starts every request within it, across generated sequences", () => {
+    fc.assert(fc.property(sequenceArb, ({ capacity, steps }) => replaySequence(capacity, steps)), {
+      numRuns: Number(process.env.MBT_RUNS ?? 30),
+    });
+  });
+});
+
 describe("a queue order change", () => {
   it("starts what a new backfill order allows as soon as the definition changes", () => {
     let now = 1;

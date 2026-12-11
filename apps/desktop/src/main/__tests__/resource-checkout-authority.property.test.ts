@@ -314,7 +314,7 @@ describe("the persisted resource checkout authority", () => {
         let first = harness.open();
         const second = harness.open();
         let modelNow = 1;
-        type Item = { purpose: string; units: number; durationMs: number; requestedAt: number; deadlineAt?: number; actor: CheckoutActor };
+        type Item = { purpose: string; units: number; durationMs: number; requestedAt: number; deadlineAt?: number; actor: CheckoutActor; backfilled?: true };
         let held: Item[] = [];
         const queue: Item[] = [];
         const requests: Array<{ key: string; who: CheckoutActor; units: number; durationMs: number; receipt: unknown }> = [];
@@ -330,6 +330,7 @@ describe("the persisted resource checkout authority", () => {
           if (capacity <= 1 || queue.length <= 1 || free <= 0) return;
           // When the head could start if every hold ended at its deadline.
           const headStart = (holds: Item[], spare: number) => {
+            if (spare >= queue[0].units) return modelNow;
             let projected = spare;
             for (const grant of [...holds].sort((a, b) => (a.deadlineAt ?? 0) - (b.deadlineAt ?? 0))) {
               projected += grant.units;
@@ -339,9 +340,12 @@ describe("the persisted resource checkout authority", () => {
           };
           const shadowTime = headStart(held, free);
           if (shadowTime === undefined) return;
-          // Delay the head by at most the wait it has left, and never past
-          // the time it has waited as long as its own hold.
-          const latest = Math.max(shadowTime, Math.min(2 * shadowTime - modelNow, queue[0].requestedAt + queue[0].durationMs));
+          // Backfills together delay the head by at most the wait it would
+          // have left without them, and never past the time it has waited as
+          // long as its own hold.
+          const fifo = held.filter((item) => !item.backfilled);
+          const baseline = headStart(fifo, capacity - fifo.reduce((sum, item) => sum + item.units, 0)) ?? modelNow;
+          const latest = Math.max(shadowTime, baseline, Math.min(2 * baseline - modelNow, queue[0].requestedAt + queue[0].durationMs));
           let i = 1;
           while (i < queue.length && free > 0) {
             const candidate = { ...queue[i]!, deadlineAt: modelNow + queue[i]!.durationMs };
@@ -349,7 +353,7 @@ describe("the persisted resource checkout authority", () => {
             if (start !== undefined && start <= latest) {
               queue.splice(i, 1);
               free -= candidate.units;
-              held.push(candidate);
+              held.push({ ...candidate, backfilled: true });
               generation++;
             } else {
               i++;

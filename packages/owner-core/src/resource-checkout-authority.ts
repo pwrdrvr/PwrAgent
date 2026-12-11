@@ -77,16 +77,18 @@ function headStartTime(
 }
 
 /**
- * The latest the head may be made to start by backfilling. A later request
- * may delay the head by no more than the wait the head already has left,
- * which is a request that spends at least half its hold beside the current
- * holders. It may never push the head past the time it has waited as long as
- * its own hold. Past that, only requests that cannot delay it start early.
+ * The latest the head may be made to start by backfilling, from `baseline`,
+ * when it would start if nothing had been backfilled. Backfills together may
+ * delay the head by no more than the wait it has left at that baseline,
+ * which is a request that spends at least half its hold beside the holders
+ * the head waits for. They may never push the head past the time it has
+ * waited as long as its own hold. Past that, only requests that cannot delay
+ * it start early.
  */
 export function latestBackfilledHeadStart(
-  shadowTime: number, now: number, head: Pick<CheckoutWaiter, "requestedAt" | "durationMs">,
+  baseline: number, now: number, head: Pick<CheckoutWaiter, "requestedAt" | "durationMs">,
 ): number {
-  return Math.max(shadowTime, Math.min(shadowTime + (shadowTime - now), head.requestedAt + head.durationMs));
+  return Math.max(baseline, Math.min(baseline + (baseline - now), head.requestedAt + head.durationMs));
 }
 
 /**
@@ -117,7 +119,13 @@ export function promoteQueue(record: CheckoutDomainRecord, now: number): void {
   const advisory: Pick<CheckoutGrant, "units" | "deadlineAt">[] = grants.filter((grant) => !grant.job);
   const shadowTime = headStartTime(advisory, available, head.units);
   if (shadowTime === undefined) return;
-  const latestStart = latestBackfilledHeadStart(shadowTime, now, head);
+  // Measure the bound from the head's start without any backfill. Measured
+  // from its current start, requests admitted one after another could each
+  // push it further: 4 minutes left became 8, then 16, then 20.
+  const fifo = grants.filter((grant) => !grant.backfilled);
+  const fifoFree = definition.capacity - fifo.reduce((sum, grant) => sum + grant.units, 0);
+  const baseline = fifoFree >= head.units ? now : headStartTime(fifo.filter((grant) => !grant.job), fifoFree, head.units);
+  const latestStart = Math.max(shadowTime, baseline === undefined ? shadowTime : latestBackfilledHeadStart(baseline, now, head));
   let index = 1;
   while (index < queue.length && available > 0) {
     const candidate = queue[index]!;

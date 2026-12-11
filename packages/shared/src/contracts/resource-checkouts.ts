@@ -363,10 +363,12 @@ export type ResourceInstructionsRef = {
  * - `backfill`: the first request starts once it fits, as with `fifo`. A
  *   later request that fits now starts early if, counting every hold back
  *   at its deadline, it delays the first by no more than the wait the first
- *   already has left: it spends at least half its hold beside the current
- *   holders. It may never push the first past the time it has waited as
- *   long as its own hold; past that, only a request that cannot delay the
- *   first starts early. Deadlines are enforced and grants aren't renewed
+ *   would have left without any backfill: it spends at least half its hold
+ *   beside the holders the first waits for. Backfilled grants share that
+ *   allowance, so a series of requests can't each push the first further.
+ *   They may never push the first past the time it has waited as long as
+ *   its own hold; past that, only a request that cannot delay the first
+ *   starts early. Deadlines are enforced and grants aren't renewed
  *   while anyone waits, and a backfilled grant can't take a managed job, so
  *   it always ends at its deadline.
  *
