@@ -23,6 +23,7 @@ type CatalogSnapshot = {
 
 type ModelState = {
   snapshot?: CatalogSnapshot;
+  invalidated?: boolean;
   promise?: Promise<BackendModelOption[]>;
 };
 
@@ -43,7 +44,7 @@ export class BackendModelCatalog {
     callerReason: BackendModelCatalogCallerReason,
   ): Promise<BackendModelOption[]> {
     const state = this.states[backend];
-    if (state.snapshot) {
+    if (state.snapshot && !state.invalidated) {
       return Promise.resolve(state.snapshot.models);
     }
     if (state.promise) {
@@ -53,6 +54,7 @@ export class BackendModelCatalog {
     const client = this.clients[backend];
     if (!client.listModels) {
       state.snapshot = { models: [], checkedAt: performance.now() };
+      state.invalidated = false;
       return Promise.resolve(state.snapshot.models);
     }
 
@@ -63,6 +65,7 @@ export class BackendModelCatalog {
       })
       .then((models) => {
         state.snapshot = { models, checkedAt: performance.now() };
+        state.invalidated = false;
         state.promise = undefined;
         return models;
       })
@@ -74,8 +77,10 @@ export class BackendModelCatalog {
     return state.promise;
   }
 
+  /** Includes the last good snapshot after a failed read, once foreground work settles. */
   readSnapshot(backend: BackendModelCatalogBackend): CatalogSnapshot | undefined {
-    return this.states[backend].snapshot;
+    const state = this.states[backend];
+    return state.promise ? undefined : state.snapshot;
   }
 
   /** A config change or another refresh owns the cache if the snapshot moved. */
@@ -85,17 +90,16 @@ export class BackendModelCatalog {
     models: BackendModelOption[],
   ): boolean {
     const state = this.states[backend];
-    if (state.snapshot !== previous) return false;
+    if (state.promise || state.snapshot !== previous) return false;
     state.snapshot = { models, checkedAt: performance.now() };
+    state.invalidated = false;
     return true;
   }
 
-  invalidate(backend?: BackendModelCatalogBackend): void {
-    if (backend) {
-      this.states[backend] = {};
-      return;
-    }
-
-    this.states.codex = {};
+  invalidate(backend: BackendModelCatalogBackend = "codex"): void {
+    const previous = this.states[backend].snapshot;
+    // Keep a recovery point if the new read fails. A new identity fences replies
+    // from before invalidation, even while the prior model values stay visible.
+    this.states[backend] = previous ? { snapshot: { ...previous }, invalidated: true } : {};
   }
 }

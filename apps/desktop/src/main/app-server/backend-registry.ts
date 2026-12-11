@@ -21754,7 +21754,7 @@ export class DesktopBackendRegistry {
     const now = performance.now();
     if (
       this.closed || this.shutdownRequested || !this.codexOpenAiProviderEnabled
-      || !summary?.available || !this.codexSummaryDiscovered || !snapshot
+      || !summary?.available || !snapshot || this.codexLiveSummaryRefresh
       || !this.codexClient.hasAppServerProcess?.() || this.codexClient.isAuthenticationRequired?.()
       || this.codexModelRevalidationRunning || now < this.codexModelRevalidationRetryAt
       || now - snapshot.checkedAt < 60 * 60_000
@@ -21766,7 +21766,8 @@ export class DesktopBackendRegistry {
       const ownModels = await this.codexClient.listModelsIfRunning?.({ callerReason: "live-catalog-revalidation" });
       const currentSummary = this.codexBackendSummary;
       if (!ownModels || !stillRunning() || !currentSummary) return;
-      const models = [...ownModels, ...snapshot.models.filter((model) => model.providerId)];
+      const providerModels = currentSummary.launchpadOptions?.models?.filter((model) => model.providerId) ?? [];
+      const models = [...ownModels, ...providerModels];
       if (!this.modelCatalog.replaceSnapshot("codex", snapshot, models)) return;
       const launchpadOptions = this.buildCodexLaunchpadOptions(models);
       this.lastDiscoveredCodexOwnModels = ownModels;
@@ -21808,6 +21809,7 @@ export class DesktopBackendRegistry {
       !this.closed
       && catalogRevision === this.codexModelCatalogRevision
       && backendGeneration === this.codexBackendGeneration
+      && this.modelCatalog.readSnapshot("codex")?.models === models
     ) {
       this.rememberDiscoveredCodexModels(models);
     }

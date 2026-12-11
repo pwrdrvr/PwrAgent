@@ -175,6 +175,61 @@ describe("the live Codex model catalog", () => {
     }
   });
 
+  it("recovers on the background cadence after an explicit refresh loses its response", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const fixture = await createFixture();
+    try {
+      fixture.listModels.mockRejectedValueOnce(new Error("transient explicit model/list failure"));
+      await expect(fixture.registry.listBackends(
+        { refreshModels: "codex" },
+        issueProviderDiscoveryPermit("settings-user-action"),
+      )).rejects.toThrow("transient explicit model/list failure");
+      expect(await fixture.readModels()).toMatchObject([sol]);
+      fixture.setModels([sol, astra]);
+      await vi.advanceTimersByTimeAsync(hour);
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledTimes(1);
+      expect(await fixture.readModels()).toMatchObject([sol, { id: astra.id }]);
+      expect(fixture.statusUpdate).toHaveBeenCalledTimes(1);
+    } finally {
+      await fixture.registry.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains the newly published models if a defaults reader captured the previous catalog", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const fixture = await createFixture();
+    try {
+      let resolveCatalog!: (models: BackendModelOption[]) => void;
+      fixture.listModelsIfRunning.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveCatalog = resolve;
+      }));
+      await vi.advanceTimersByTimeAsync(hour);
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledTimes(1);
+      resolveCatalog([sol, astra]);
+      await fixture.registry.constructionPorts().resolveModelSettings("codex", { model: sol.id });
+      expect(await fixture.readModels()).toMatchObject([sol, { id: astra.id }]);
+
+      // A failed read during promotion uses the retained catalog.
+      fixture.listModels.mockRejectedValueOnce(new Error("replacement model/list unavailable"));
+      fixture.registry.constructionPorts().handleCodexAppServerGenerationPromoted({
+        generation: 2,
+        reason: "selection-changed",
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await fixture.readModels()).toMatchObject([sol, { id: astra.id }]);
+
+      const later = { id: "future-codex-model" };
+      fixture.setModels([sol, astra, later]);
+      await vi.advanceTimersByTimeAsync(hour);
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledTimes(2);
+      expect(await fixture.readModels()).toMatchObject([sol, { id: astra.id }, later]);
+    } finally {
+      await fixture.registry.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("retains the previous catalog on failure and backs off without reopening a stopped server", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
     const fixture = await createFixture();

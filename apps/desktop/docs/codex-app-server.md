@@ -44,9 +44,10 @@ The request does not count as foreground activity, start Codex, contact
 configured third-party endpoints, or write to profile storage. An offline or
 disabled first-party runtime sends no request.
 
-Failures keep the previous list and retry after 5, 10, 20, 40, and then 60
-minutes. An explicit refresh or generation change supersedes an outstanding
-background read. The owner publishes only changes to the model options, and
+Background failures retry after 5, 10, 20, 40, and then 60 minutes. A failed
+explicit refresh retains the previous list and its background deadline. An
+explicit refresh or generation change supersedes an outstanding background
+read. The owner publishes only changes to the model options, and
 selection still follows the saved preferences and existing defaults. Codex
 and the signed-in account determine which models are available to advertise.
 
