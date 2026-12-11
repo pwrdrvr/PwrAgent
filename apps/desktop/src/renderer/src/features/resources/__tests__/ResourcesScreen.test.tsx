@@ -587,6 +587,51 @@ describe("ResourcesScreen focus", () => {
   });
 });
 
+/**
+ * Rule: this machine's busy CPUs change without a revision, so the screen
+ * reads the snapshot again on each 30-second tick and takes a same-revision
+ * snapshot observed later. Reading only on a revision froze the busy line
+ * while what was held stayed the same, the very case it exists to show.
+ */
+describe("ResourcesScreen busy CPUs", () => {
+  it("updates the busy readout on the next tick without a revision", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date", "performance"] });
+    vi.setSystemTime(NOW);
+    try {
+      const bucket = (at: number) => Math.floor(at / 30_000) * 30_000;
+      const withBusy = (observedAt: number, busy: { startAt: number; busyCpus: number }[]): ResourceCheckoutsSnapshot => {
+        const base = buildPreviewSnapshot(observedAt);
+        return {
+          ...base,
+          resources: base.resources.map((resource) => resource.resourceId !== "res-compute" ? resource : {
+            ...resource,
+            usage: { observedSince: NOW - 10 * 60_000, points: [{ at: NOW - 10 * 60_000, held: 3, waiting: 0 }], busy },
+          }),
+        };
+      };
+      const first = withBusy(NOW, [{ startAt: bucket(NOW), busyCpus: 1.5 }]);
+      const { source } = liveSource(first);
+      await renderScreen(source);
+      selectRow("studio-m4 compute");
+      expect(within(inspector()).getByTestId("resources-usage-readout")).toHaveTextContent("1.5 busy");
+
+      // Thirty seconds on: same revision, a new bucket at 3.5 busy CPUs.
+      const later = withBusy(NOW + 30_000, [
+        { startAt: bucket(NOW), busyCpus: 1.5 }, { startAt: bucket(NOW + 30_000), busyCpus: 3.5 },
+      ]);
+      expect(later.revision).toBe(first.revision);
+      (source.read as ReturnType<typeof vi.fn>).mockResolvedValue(later);
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      await act(async () => {});
+      expect(within(inspector()).getByTestId("resources-usage-readout")).toHaveTextContent("3.5 busy");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("readResourcesHashFocus", () => {
   it("reads the resource from the window hash and nothing else", async () => {
     const { readResourcesHashFocus } = await import("../ResourcesWindow");

@@ -18,14 +18,17 @@ export type ResourceCheckoutsView =
 
 /**
  * Whether an arriving snapshot replaces the one on screen. Reads can resolve
- * out of order (a change event's read overtaking the mount read), so only a
- * strictly newer revision wins; an equal or older one is dropped.
+ * out of order (a change event's read overtaking the mount read), so a newer
+ * revision wins and an older one is dropped. The same revision observed
+ * later wins too: its checkouts are unchanged, but its usage, such as this
+ * machine's busy CPUs, moves without a revision.
  */
 export function acceptSnapshot(
   current: ResourceCheckoutsSnapshot | undefined,
   incoming: ResourceCheckoutsSnapshot,
 ): boolean {
-  return current === undefined || incoming.revision > current.revision;
+  if (current === undefined || incoming.revision > current.revision) return true;
+  return incoming.revision === current.revision && incoming.observedAt > current.observedAt;
 }
 
 /** Where the shown snapshot's clock stood, against this renderer's monotonic clock. */

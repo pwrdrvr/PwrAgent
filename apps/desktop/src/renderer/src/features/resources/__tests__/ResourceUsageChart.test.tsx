@@ -54,8 +54,11 @@ describe("ResourceUsageChart busy CPUs", () => {
     expect(chart.bars.at(-1)).toMatchObject({ held: 8, waiting: 42, busyCpus: 2.5 });
     expect(chart.bars.at(-3)!.busyCpus).toBeUndefined();
     render(<ResourceUsageChart chart={chart} unitLabel="CPU slot" />);
-    // Three sampled buckets with a gap: two runs, the first a lone point.
-    expect(screen.getByTestId("resources-usage-busy").getAttribute("d")!.match(/M/g)).toHaveLength(2);
+    // Three sampled buckets with a gap: two runs, the first a lone point
+    // that still draws as a dot.
+    const d = screen.getByTestId("resources-usage-busy").getAttribute("d")!;
+    expect(d.match(/M/g)).toHaveLength(2);
+    expect(d.match(/h0/g)).toHaveLength(2);
     expect(screen.getByTestId("resources-usage-readout")).toHaveTextContent("8 held42 waitingcapacity 182.5 busy");
     expect(screen.getByRole("figure")).toHaveAccessibleName("Held and waiting CPU slots and busy CPUs over the last 30 minutes");
   });

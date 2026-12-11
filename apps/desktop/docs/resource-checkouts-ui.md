@@ -130,7 +130,9 @@ that is held but idle stands out.
   to multiples of `RESOURCE_USAGE_BUCKET_MS`, the same buckets the bars
   use, and leaves out buckets without samples. The line breaks there. Like
   the rest of `usage`, it is attached after the fingerprint, and other
-  resources and peers never carry it.
+  resources and peers never carry it. Because it moves without a revision,
+  the screen reads the snapshot again on each 30-second tick, and
+  `acceptSnapshot` takes a same-revision snapshot observed later.
 
 - **Memory only.** The checkout store keeps current grants and queues, not
   history, and the chart adds no SQLite reads or writes.

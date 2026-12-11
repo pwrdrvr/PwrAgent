@@ -421,7 +421,8 @@ export class DesktopResourceCheckoutService {
         // Like the rest of usage, outside the fingerprint: time passing
         // publishes no revision.
         const busy = resource.resourceId === this.machineDefinition.resourceId
-          ? this.machineLoad.buckets(observedAt - RESOURCE_USAGE_WINDOW_MS, observedAt, RESOURCE_USAGE_BUCKET_MS)
+          // The chart's bars: from the bucket a window before the current one.
+          ? this.machineLoad.buckets(observedAt - RESOURCE_USAGE_WINDOW_MS + RESOURCE_USAGE_BUCKET_MS, observedAt, RESOURCE_USAGE_BUCKET_MS)
           : [];
         return { ...resource, usage: busy.length ? { ...usage, busy } : usage };
       }),

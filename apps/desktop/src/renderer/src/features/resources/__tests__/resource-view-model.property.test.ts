@@ -371,13 +371,20 @@ describe("snapshot ordering", () => {
     // Reads resolve in any order and may repeat a revision (a change event
     // and the mount read both returning the same snapshot).
     fc.assert(fc.property(
-      fc.array(fc.integer({ min: 1, max: 50 }), { minLength: 1, maxLength: 30 }),
-      (arrivals) => {
+      // Each read's revision, and when within that revision it was observed.
+      fc.array(fc.tuple(fc.integer({ min: 1, max: 50 }), fc.integer({ min: 0, max: 5 })), { minLength: 1, maxLength: 30 }),
+      (reads) => {
+        const arrivals = reads.map(([revision]) => revision);
         let shown: ResourceCheckoutsSnapshot | undefined;
         let previous = 0;
-        for (const revision of arrivals) {
-          const incoming = snapshotAt(revision);
+        for (const [revision, later] of reads) {
+          const incoming = { ...snapshotAt(revision), observedAt: revision * 10 + later };
+          const before = shown;
           if (acceptSnapshot(shown, incoming)) shown = incoming;
+          // The same revision replaces the shown one only when observed later.
+          if (before && incoming.revision === before.revision) {
+            expect(shown).toBe(incoming.observedAt > before.observedAt ? incoming : before);
+          }
           expect(shown!.revision).toBeGreaterThanOrEqual(previous);
           previous = shown!.revision;
         }

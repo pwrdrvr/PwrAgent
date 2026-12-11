@@ -152,7 +152,9 @@ function busyLine(bars: readonly UsageBar[], y: (units: number) => number): stri
       continue;
     }
     const x = index * BAR_PITCH + BAR_PITCH / 2;
-    path += `${drawing ? "L" : "M"}${x} ${y(bar.busyCpus)}`;
+    // A run starts with a zero-length segment, so a lone bucket still draws
+    // as a dot under the round line cap.
+    path += drawing ? `L${x} ${y(bar.busyCpus)}` : `M${x} ${y(bar.busyCpus)}h0`;
     drawing = true;
   }
   return path || undefined;
