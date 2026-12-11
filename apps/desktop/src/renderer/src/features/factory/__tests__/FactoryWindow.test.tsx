@@ -2038,6 +2038,68 @@ it("keeps the project brief prompt aligned with live agent guardrails (planning-
   expect(brief).toContain("stable key");
 });
 
+it("saves an Autopilot mode change to the profile and opens Backlog from the drawer, closing the open PR drawer", async () => {
+  const autopilotSnapshot = {
+    projectKey,
+    repository: "northwind-labs/Aster",
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
+      autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" as const },
+      seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false as const },
+    },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {},
+    runs: [],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
+    observeEntries: [],
+    observedAt,
+  };
+  const baseBridge = {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => list(1)),
+    openFactoryThread: vi.fn(async () => {}),
+    factoryAutopilot: vi.fn(async () => autopilotSnapshot),
+    getNavigationLaunchpadConfig: vi.fn(async () => ({
+      defaults: { backend: "codex", executionMode: "default", workMode: "local" },
+    })),
+    materializeDirectoryLaunchpad: vi.fn(async () => ({
+      backend: "codex" as const,
+      threadId: "wt-pol-nav",
+      executionMode: "default" as const,
+      workMode: "worktree" as const,
+    })),
+  };
+
+  // Local-first Autopilot drawer saves mode changes directly to profile and links to Backlog.
+  vi.stubGlobal("pwragent", {
+    ...baseBridge,
+    listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(await screen.findByRole("button", { name: /^Improve cache 1\s+#1\b/ }));
+  expect(await screen.findByRole("complementary")).toBeVisible();
+  await click(screen.getByTestId("factory-autopilot-pill"));
+  await click(screen.getByRole("radio", { name: "Semi-auto" }));
+  expect(baseBridge.factoryAutopilot).toHaveBeenCalledWith(expect.objectContaining({
+    action: "update_local_policy",
+    projectKey,
+    patch: expect.objectContaining({ autopilotMode: "semi_auto" }),
+  }));
+  expect(await screen.findByText(/Saved to profile/)).toBeVisible();
+  await click(screen.getByRole("button", { name: "Backlog" }));
+  expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryByRole("complementary")).toBeNull();
+});
+
 it("records an attention brief handoff on turnStartFailure, upgrades on retry, and guards Confirm merge against double-clicks", async () => {
   const materializeDirectoryLaunchpad = vi.fn(async () => ({
     backend: "codex" as const,

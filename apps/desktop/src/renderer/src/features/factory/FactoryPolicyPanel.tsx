@@ -605,7 +605,8 @@ export function FactoryLocalAutopilotPanel(props: {
       ) : null}
 
       {/* A rejected or partly invalid repo file still reads as an override above,
-          so the reason Factory fell back to defaults has to be visible here. */}
+          so the reason Factory fell back to defaults has to be visible here. The
+          list also carries repo workflow-document warnings, each naming its path. */}
       {snapshot?.policyWarnings.length ? (
         <div
           className="factory-ap-policy-warnings"
@@ -614,7 +615,7 @@ export function FactoryLocalAutopilotPanel(props: {
           data-testid="factory-policy-warnings"
         >
           <span className="factory-ap-policy-warnings__label" id={policyWarningsLabelId}>
-            <code>.pwragent/FACTORY.md</code> warnings
+            Repository policy warnings
           </span>
           <ul>
             {snapshot.policyWarnings.map((warning, index) => <li key={index}>{warning}</li>)}

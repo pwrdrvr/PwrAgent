@@ -558,7 +558,7 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
   });
 });
 
-describe("Autopilot drawer FACTORY.md warnings", () => {
+describe("Autopilot drawer repository policy warnings", () => {
   const PARSE_FAILURE = "Could not parse .pwragent/FACTORY.md (bad indentation); falling back to observe defaults.";
   const BAD_SPEND = "autopilot.daily_spend_usd must be a non-negative number; using default.";
 
@@ -569,6 +569,7 @@ describe("Autopilot drawer FACTORY.md warnings", () => {
     { name: "no warnings", repoPolicyFound: false, warnings: [] as string[] },
     { name: "an unparseable repo file", repoPolicyFound: true, warnings: [PARSE_FAILURE] },
     { name: "two field warnings", repoPolicyFound: true, warnings: [BAD_SPEND, "placement.execution_target must be \"any\", \"local\", \"peer\", or \"outpost_contained\"."] },
+    { name: "a workflow document warning", repoPolicyFound: false, warnings: [".pwragent/workflows/release.md exceeds 128 KiB; skipping workflow document."] },
   ])("shows exactly the policy read's warnings ($name)", ({ repoPolicyFound, warnings }) => {
     render(
       <FactoryLocalAutopilotPanel
@@ -585,7 +586,7 @@ describe("Autopilot drawer FACTORY.md warnings", () => {
       />,
     );
 
-    const group = screen.queryByRole("group", { name: ".pwragent/FACTORY.md warnings" });
+    const group = screen.queryByRole("group", { name: "Repository policy warnings" });
     if (warnings.length === 0) {
       expect(group).toBeNull();
       return;
