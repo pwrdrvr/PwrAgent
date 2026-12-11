@@ -2370,6 +2370,36 @@ describe("app server ipc", () => {
     }
   });
 
+  it("decides the waits on an archived thread and marks peers' waits on it done", async () => {
+    // Archive ends a prerequisite thread. Before the fix nothing reacted, and a
+    // wait on its PR read "Waiting for a primary-workspace PR" forever.
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const appState = await import("../state/app-state");
+    const { THREAD_DEPENDENCY_ARCHIVED_REASON } = await import("../app-server/thread-dependency-coordinator");
+    const handleThreadEvent = vi.fn(async () => undefined);
+    const agent = { handleThreadEvent } as unknown as import("../app-server/thread-dependency-coordinator").ThreadDependencyCoordinator;
+    const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+    const service = appServerService as unknown as {
+      getThreadDependencyCoordinator: () => typeof agent;
+      markPeerWaitsOnEndedThreadsDone: (isEnded: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>, note: string) => Promise<void>;
+    };
+    const coordinator = vi.spyOn(service, "getThreadDependencyCoordinator").mockReturnValue(agent);
+    const peers = vi.spyOn(service, "markPeerWaitsOnEndedThreadsDone").mockResolvedValue(undefined);
+    try {
+      appServerService.handleAgentEventForDependencies({ backend: "claude", notification: {
+        method: "thread/archived", params: { threadId: "worker" },
+      } as AppServerNotification });
+      await vi.waitFor(() => expect(peers).toHaveBeenCalledTimes(1));
+      expect(handleThreadEvent).toHaveBeenCalledExactlyOnceWith({ backend: "claude", threadId: "worker" });
+      const [isEnded, note] = peers.mock.calls[0]!;
+      expect(note).toBe(THREAD_DEPENDENCY_ARCHIVED_REASON);
+      expect([await isEnded({ backend: "claude", threadId: "worker" }), await isEnded({ backend: "claude", threadId: "other" })])
+        .toEqual([true, false]);
+    } finally {
+      coordinator.mockRestore(); peers.mockRestore(); mode.mockRestore();
+    }
+  });
+
   it("retries a ready continuation when its locked consumer is unlocked", async () => {
     const { appServerService } = await import("../shell/ipc/app-server");
     const appState = await import("../state/app-state");
@@ -5522,7 +5552,7 @@ describe("app server ipc", () => {
     }
   });
 
-  it("catches up a reconnecting peer's waits on threads filed away here, asking that peer alone", async () => {
+  it("catches up a reconnecting peer's waits on threads filed away or archived here, asking that peer alone", async () => {
     const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
     const { appServerService } = await import("../shell/ipc/app-server");
     const appState = await import("../state/app-state");
@@ -5531,6 +5561,8 @@ describe("app server ipc", () => {
     const store = new SqliteOverlayStore(db);
     store.setThreadsSettled({ threads: [{ backend: "codex", threadId: "settled-root" }], settled: true, at: 1 });
     await store.setThreadParent({ backend: "codex", threadId: "settled-child", parentThreadId: "settled-root", parentThreadBackend: "codex" });
+    store.observeArchivedThreads([{ backend: "codex", threadId: "archived-worker" }], 2);
+    const { THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON } = await import("../app-server/thread-dependency-coordinator");
     const service = appServerService as unknown as { getOverlayStore: () => typeof store };
     const overlay = vi.spyOn(service, "getOverlayStore").mockReturnValue(store);
     const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
@@ -5541,14 +5573,17 @@ describe("app server ipc", () => {
     });
     const listed: string[] = [];
     const marked: string[] = [];
+    const notes: Record<string, string | undefined> = {};
     const backend = federationMock.remoteBackend as unknown as { manageThreadDependencies?: unknown };
     const previousManage = backend.manageThreadDependencies;
-    backend.manageThreadDependencies = vi.fn(async (request: { action: string; dependencyId?: string }) => {
+    backend.manageThreadDependencies = vi.fn(async (request: { action: string; dependencyId?: string; note?: string }) => {
       if (request.action === "active") {
         listed.push("active");
-        return { dependencies: [peerWait("on-child", "settled-child"), peerWait("on-unsettled", "never-settled")] };
+        return { dependencies: [peerWait("on-child", "settled-child"), peerWait("on-unsettled", "never-settled"),
+          peerWait("on-archived", "archived-worker")] };
       }
       marked.push(request.dependencyId!);
+      notes[request.dependencyId!] = request.note;
       return { dependencies: [] };
     });
     federationMock.runtime.connectedPeerTargets.mockReturnValue([
@@ -5557,8 +5592,9 @@ describe("app server ipc", () => {
     ]);
     try {
       await appServerService.catchUpPeerWaitsOnSettledThreads("pwr_peer");
-      // Filed away with its settled parent; the other thread was never settled.
-      expect(marked).toEqual(["on-child"]);
+      // Filed away with its settled parent, or archived; the other thread was never either.
+      expect(marked).toEqual(["on-child", "on-archived"]);
+      expect(notes).toEqual({ "on-child": THREAD_DEPENDENCY_SETTLED_REASON, "on-archived": THREAD_DEPENDENCY_ARCHIVED_REASON });
       expect(listed).toEqual(["active"]);
     } finally {
       federationMock.runtime.connectedPeerTargets.mockReturnValue([]);

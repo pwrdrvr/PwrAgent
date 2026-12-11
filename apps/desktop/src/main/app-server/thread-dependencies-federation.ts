@@ -243,7 +243,8 @@ export async function markPeerWaitsOnSettledThreadsDone(params: {
   runtime: ThreadDependenciesFederationRuntime;
   localInstanceId: string | undefined;
   isSettled: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>;
-  note: string;
+  /** The Mark Done note, or one per thread: Settle and Archive say which ended it. */
+  note: string | ((thread: { backend: string; threadId: string }) => string | Promise<string>);
   onlyInstanceId?: string;
 }): Promise<{ marked: number; failed: number }> {
   const { runtime, localInstanceId, isSettled, note, onlyInstanceId } = params;
@@ -281,7 +282,8 @@ export async function markPeerWaitsOnSettledThreadsDone(params: {
         try {
           await withinPeerTimeout(manageRemoteThreadDependencies({
             action: "mark_done", backend: dependency.backend, threadId: dependency.threadId,
-            dependencyId: dependency.id, conditionIndex, note,
+            dependencyId: dependency.id, conditionIndex,
+            note: typeof note === "string" ? note : await note({ backend: condition.backend, threadId: condition.threadId }),
           }, owner, localInstanceId, runtime), "The peer did not take Mark Done in time.");
           marked += 1;
         } catch {

@@ -268,7 +268,7 @@ import {
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import {
-  canTellPrerequisiteNow, evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
+  canTellPrerequisiteNow, evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
   validateDependencyCreate, type DependencyThreadSnapshot, type ThreadDependencyUnreadablePr,
 } from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
@@ -9748,8 +9748,8 @@ class DesktopAppServerService {
   /**
    * Settle files these threads away. Each one's own wakes stop through
    * their sources' cancel paths, so nothing automatic starts a turn that
-   * would un-settle it. Then every wait that named one of them as a
-   * `marked_done` prerequisite is marked done, which may wake its thread.
+   * would un-settle it. Then every wait condition naming one of them is
+   * decided as on an ended prerequisite, which may wake its thread.
    * Undo Settle does not bring the stopped wakes back.
    */
   async releaseSettledThreads(requested: readonly { backend: AppServerBackendKind; threadId: string }[]): Promise<void> {
@@ -9785,18 +9785,30 @@ class DesktopAppServerService {
       });
     }
     const settled = new Set(threads.map((thread) => buildThreadIdentityKey(thread.backend, thread.threadId)));
-    await this.markPeerWaitsOnSettledThreadsDone((thread) =>
-      isAppServerBackendKind(thread.backend) && settled.has(buildThreadIdentityKey(thread.backend, thread.threadId)));
+    await this.markPeerWaitsOnEndedThreadsDone((thread) =>
+      isAppServerBackendKind(thread.backend) && settled.has(buildThreadIdentityKey(thread.backend, thread.threadId)),
+    THREAD_DEPENDENCY_SETTLED_REASON);
   }
 
   /**
-   * A peer that was offline at Settle catches up when it connects: its
-   * `marked_done` waits on a thread this owner has filed away are marked done.
+   * A peer that was offline at Settle or Archive catches up when it
+   * connects: its `marked_done` waits on a thread this owner has filed away
+   * or archived are marked done.
    */
   async catchUpPeerWaitsOnSettledThreads(instanceId: string): Promise<void> {
     if (!getAppStateMode()) return;
-    await this.markPeerWaitsOnSettledThreadsDone(async (thread) =>
-      isAppServerBackendKind(thread.backend) && await this.isFiledAway({ backend: thread.backend, threadId: thread.threadId }), instanceId);
+    const local = (thread: { backend: string; threadId: string }) => isAppServerBackendKind(thread.backend)
+      ? { backend: thread.backend, threadId: thread.threadId } : undefined;
+    const archived = async (thread: { backend: string; threadId: string }) => {
+      const target = local(thread);
+      const overlay = target && await this.getOverlayStore().getThreadOverlayState(target);
+      return overlay ? overlay.archiveRetentionStartedAt !== undefined || overlay.archiveTombstonedAt !== undefined : false;
+    };
+    // One listing of the peer: its waits on archived and settled threads together.
+    await this.markPeerWaitsOnEndedThreadsDone(async (thread) => {
+      const target = local(thread);
+      return target !== undefined && (await archived(thread) || await this.isFiledAway(target));
+    }, async (thread) => await archived(thread) ? THREAD_DEPENDENCY_ARCHIVED_REASON : THREAD_DEPENDENCY_SETTLED_REASON, instanceId);
   }
 
   /**
@@ -9817,14 +9829,16 @@ class DesktopAppServerService {
     }
   }
 
-  private async markPeerWaitsOnSettledThreadsDone(
-    isSettled: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>,
+  /** Settle or Archive on this owner marks done the peers' `marked_done` waits on those threads. */
+  private async markPeerWaitsOnEndedThreadsDone(
+    isEnded: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>,
+    note: string | ((thread: { backend: string; threadId: string }) => string | Promise<string>),
     onlyInstanceId?: string,
   ): Promise<void> {
     try {
       const runtime = getDesktopFederationRuntime();
       const { marked, failed } = await markPeerWaitsOnSettledThreadsDone({
-        runtime, localInstanceId: runtime.knownLocalInstanceId(), isSettled, note: THREAD_DEPENDENCY_SETTLED_REASON,
+        runtime, localInstanceId: runtime.knownLocalInstanceId(), isSettled: isEnded, note,
         ...(onlyInstanceId !== undefined ? { onlyInstanceId } : {}),
       });
       if (marked || failed) appServerLog.info("settle marked peer waits done", { marked, failed, peer: onlyInstanceId ?? null });
@@ -15153,6 +15167,14 @@ class DesktopAppServerService {
           () => canSubmit() && !this.resolveThreadForgeProject(dependency)?.automation.paused, admit);
         },
         confirmConsumerIdle: async (target) => await this.confirmDependencyConsumerIdle(target),
+        isPrerequisiteSettled: async (target) => await this.isFiledAway(target),
+        readPullRequest: async (prUrl) => {
+          // An archived thread's PR is no longer polled: its last status lives in the cache.
+          await this.loadPrStatusRegistry();
+          const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(prUrl));
+          return ref ? this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(
+            getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))) : undefined;
+        },
         notifyPrerequisite: async (target, waits, context) => await this.notifyDependencyPrerequisite(target, waits, context),
         peerMayNameThread: (target) => this.peerNamedThreads.has(target) && hasPeerNoticeOwners(getDesktopFederationRuntime()),
         hintPeerPrerequisites: (dependency) => {
@@ -16037,6 +16059,13 @@ class DesktopAppServerService {
       // A lock reads as busy at admission. Unlocking is the consumer's only
       // availability signal when it stays idle.
       task = this.getThreadDependencyCoordinator().handleThreadEvent({ backend: event.backend, threadId: notification.params.threadId }, undefined, true);
+    } else if (notification.method === "thread/archived") {
+      // Archive ends the thread as a prerequisite: waits naming it resolve
+      // here, and peers' marked_done waits on it are marked done.
+      const archived = { backend: event.backend, threadId: notification.params.threadId };
+      task = this.getThreadDependencyCoordinator().handleThreadEvent(archived)
+        .then(async () => await this.markPeerWaitsOnEndedThreadsDone((thread) =>
+          thread.backend === archived.backend && thread.threadId === archived.threadId, THREAD_DEPENDENCY_ARCHIVED_REASON));
     } else if (notification.method === "navigation/providerThreads/refreshed") {
       task = this.getThreadDependencyCoordinator().reconcile();
     }

@@ -143,9 +143,33 @@ so, use a `marked_done` condition. It names a thread on this instance, a
 thread on a connected peer (`target: { scope: "remote", instanceId }`), or
 work outside PwrAgent (`threadId: ""` with a `subject`). It is met only by
 `action: "mark_done"`, from the operator's **Mark Done…** or an agent, with
-an optional note. A finished turn, idle state, archive, or disconnection
-never marks it done. A peer's thread can only be `marked_done`; turn and PR
-milestones stay on the waiting thread's own instance.
+an optional note. A finished turn, idle state, or disconnection never marks
+it done; Settle and Archive do (see below). A peer's thread can only be
+`marked_done`; turn and PR milestones stay on the waiting thread's own
+instance.
+
+### When a prerequisite thread is settled or archived
+
+Settle and Archive are the operator saying a thread is finished, and no wait
+keeps waiting on a thread that ended. Every condition naming a settled or
+archived thread on this instance is decided at once:
+
+| Condition | Decided as |
+| --- | --- |
+| `marked_done`, `turn_completed` | Met, with a note to check the outcome (`markedDoneBy: "settle"` or `"archive"`) |
+| `ci_passed`, `pr_attached`, `pr_merged`, `pr_terminal` | By the PR this owner last saw, by its remembered URL: a merged PR whose head passed CI meets `ci_passed`. A PR short of the milestone, or no PR, fails with `Settled before its PR passed CI` (or `Archived …`) |
+| `merge_build` | A merged PR keeps its build watched by URL; otherwise it fails as above |
+
+The PR's own status decides even after archive drops the thread's PR
+attachments, so a wait on merged, green PRs fires instead of reading
+`Waiting for a primary-workspace PR`. A failure caused by the thread ending
+is never one a CI repair can clear, so `onFailure: "wait"` does not keep it
+open. The waiting thread's own conditions follow its own rules: archiving it
+retires its waits, and Settle stops them. Peers' `marked_done` waits on a
+settled or archived thread are marked done through the owner, including for
+a peer that reconnects later. The owner checks archive and settle state
+whenever it evaluates a wait, so a restart, an archive the provider reported
+or a wait registered afterwards is decided the same way.
 
 ### Telling the prerequisite thread
 
@@ -318,7 +342,7 @@ has told it:
 `Working · not marked done`, or `Idle since 10:41 PM · not marked done`,
 followed by `told at 10:42 PM` once PwrAgent has told that thread about the
 wait. An idle line means the work may be finished and not reported: use
-**Mark Done…**, or Settle the prerequisite thread. The
+**Mark Done…**, or Settle or archive the prerequisite thread. The
 prerequisite thread lists its dependents under **Waiting on this thread**,
 and every change notifies the waiting thread and each prerequisite thread.
 
