@@ -166,6 +166,8 @@ it("never repeats an eyebrow from above or draws a default chip", () => {
   fc.assert(fc.property(scenario, (panes) => {
     cleanup();
     replay(panes);
-  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
-  // A local wide search (`MBT_RUNS=2000`) outlasts the default timeout.
-}, process.env.MBT_RUNS ? 600_000 : undefined);
+    // It renders through Testing Library, so CI keeps it at the heavy-fixture
+    // budget. Its wider search (2,000 runs) ran locally when the three cases
+    // above were found; raise this by hand to search again.
+  }), { numRuns: 5 });
+});
