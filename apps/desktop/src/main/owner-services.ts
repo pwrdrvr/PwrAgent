@@ -106,8 +106,7 @@ import { createRegistryTurnRecoveryController } from "./app-server/thread-turn-r
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { disposeThreadTodoService, getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
-import { setInboundPreviewSink } from "./messaging/inbound-preview-bus";
-import { setFederationMessagingPlatformStatusReader } from "./federation/federation-runtime";
+import { disposeOwnerMessagingServices, wireOwnerMessagingServices } from "./owner-messaging-wiring";
 import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { createShutdownBarrier } from "./shutdown-barrier";
 import { disposeDesktopSettingsService, closeDesktopSettingsCommandDiscovery } from "./settings/desktop-settings-singleton";
@@ -3251,15 +3250,4 @@ export function wireOwnerRendererEvents(): void {
 export function disposeOwnerRendererEvents(): void {
   unsubscribeRegistryEvents?.();
   unsubscribeRegistryEvents = undefined;
-}
-
-/** Messaging's owner health and preview publishers exist before any adapter starts. */
-export function wireOwnerMessagingServices(runtime: Pick<DesktopMessagingRuntime, "getPlatformStatuses">): void {
-  setFederationMessagingPlatformStatusReader(() => runtime.getPlatformStatuses());
-  setInboundPreviewSink((message) => getOwnerHostServices().renderer.inboundPreview(message));
-}
-
-export function disposeOwnerMessagingServices(): void {
-  setInboundPreviewSink(undefined);
-  setFederationMessagingPlatformStatusReader(undefined);
 }
