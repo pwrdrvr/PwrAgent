@@ -163,7 +163,7 @@ describe("messaging status ipc", () => {
   beforeAll(async () => {
     // Import after the hoisted mocks exist. Import the narrow wiring module,
     // not owner-services: evaluating the whole owner composition root cold
-    // took 4-6s locally and exceeded the 10s hook timeout on a loaded CI lane.
+    // took 4-6.5s locally and exceeded the 10s hook timeout on a loaded CI lane.
     const messagingStatusIpc = await import("../shell/ipc/messaging-status");
     const { wireOwnerMessagingServices } = await import("../owner-messaging-wiring");
     const { getOwnerHostServices } = await import("../owner-host");
