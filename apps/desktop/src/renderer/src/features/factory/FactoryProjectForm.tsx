@@ -1,13 +1,7 @@
 import { useState, type FormEvent } from "react";
-import type { FactoryBranchSelection, FactoryProjectOption, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type { FactoryBranchSelection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
-import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
-import { RefreshIcon } from "../../icons";
-import { ProjectPicker } from "../composer/ProjectPicker";
-import { FactoryObservationTime } from "./FactoryObservationTime";
-
-type FactorySurfaceMode = "board" | "policy" | "delivery_loop";
 
 export type FactoryScope = Pick<FactoryProjectReadRequest, "projectKey" | "repository">;
 
@@ -17,100 +11,6 @@ const TRACKING_OPTIONS = [
   { value: "jira", label: "Jira issue" },
   { value: "linear", label: "Linear issue" },
 ];
-
-export function FactoryProjectBar(props: {
-  projects: FactoryProjectOption[];
-  selected?: FactoryProjectOption;
-  /** The repository a read confirmed with GitHub, which names it canonically. */
-  confirmed?: { owner: string; name: string };
-  recents: ReadonlyMap<string, number>;
-  busy: boolean;
-  online: boolean;
-  onSelect: (project: FactoryProjectOption) => void;
-  onRefresh: () => void;
-  adding?: AddProjectState;
-  /** When the pull request inventory on the board was read from GitHub. */
-  observedAt?: number;
-  /** When the selected project is Linear-connected, offer Board | Policy | Delivery loop. */
-  showSurfaceSwitch?: boolean;
-  surface?: FactorySurfaceMode;
-  onSelectSurface?: (surface: FactorySurfaceMode) => void;
-}) {
-  const directories = props.projects.map((project) => ({
-    key: project.key, kind: "directory" as const, label: project.label, path: project.path,
-    latestUpdatedAt: props.recents.get(project.key),
-  }));
-  const value = directories.find((directory) => directory.key === props.selected?.key);
-  const origin = props.selected?.origin;
-  return (
-    <div className="factory-project-bar">
-      {/* The picker's own "Add directory…" row registers a new project. */}
-      <ProjectPicker value={value} directories={directories} portal defaultOpen={!props.selected} emptyLabel="Choose a project"
-        disabled={props.busy || props.adding?.busy}
-        onPickFromDisk={props.adding?.add} picking={props.adding?.busy} pickError={props.adding?.error}
-        onSelect={(directory) => {
-          const project = props.projects.find((candidate) => candidate.key === directory.key);
-          if (project?.requiresRegistration) props.adding?.addPath(project.path, project.tracked === false && project.origin ? project.key : undefined);
-          else if (project) props.onSelect(project);
-        }} />
-      {props.adding?.error ? <span className="factory-warning" role="alert">{props.adding.error}</span> : null}
-      {origin ? (
-        <span className="factory-origin">
-          {props.confirmed ? `${props.confirmed.owner}/${props.confirmed.name}` : `${origin.owner}/${origin.repository}`}
-        </span>
-      ) : props.selected ? (
-        <span className="factory-warning" role="status">No GitHub origin. Factory reads pull requests from origin.</span>
-      ) : null}
-      <span className="factory-project-bar__spacer" />
-      {props.showSurfaceSwitch && props.onSelectSurface ? (
-        <div className="factory-view-switch" role="group" aria-label="Factory surface">
-          <button
-            type="button"
-            className="factory-view-switch__button"
-            aria-pressed={(props.surface ?? "board") === "board"}
-            onClick={() => props.onSelectSurface!("board")}
-          >
-            Board
-          </button>
-          <button
-            type="button"
-            className="factory-view-switch__button"
-            aria-pressed={props.surface === "policy"}
-            onClick={() => props.onSelectSurface!("policy")}
-          >
-            Policy
-          </button>
-          <button
-            type="button"
-            className="factory-view-switch__button"
-            aria-pressed={props.surface === "delivery_loop"}
-            onClick={() => props.onSelectSurface!("delivery_loop")}
-          >
-            Delivery loop
-          </button>
-        </div>
-      ) : null}
-      {/* A read reports itself inside this row, never as a banner above the
-          board: the slot always holds the label's width, so refreshing or
-          selecting a card cannot reflow or re-wrap the toolbar. It is mounted
-          before any project is chosen, so the first read is announced too. */}
-      <span className="factory-refresh-status" data-testid="factory-refresh-status">
-        <span className="factory-context factory-refresh-status__sizer" aria-hidden="true">Refreshing…</span>
-        <span className="factory-context" aria-live="polite" aria-atomic="true">{props.busy ? "Refreshing…" : ""}</span>
-      </span>
-      {props.observedAt !== undefined ? (
-        <FactoryObservationTime label="Pull requests observed" value={props.observedAt} />
-      ) : null}
-      {origin ? (
-        <button className="factory-icon-button tooltip-target" type="button" onClick={props.onRefresh}
-          aria-label="Refresh pull requests" data-tooltip="Refresh pull requests"
-          aria-busy={props.busy || undefined} disabled={props.busy || !props.online}>
-          {props.busy ? <PendingSpinner pairing="paired" /> : <RefreshIcon size={14} />}
-        </button>
-      ) : null}
-    </div>
-  );
-}
 
 /** Registers a folder through the composer's dialog, then names the project it became. */
 export type AddProjectState = { add: () => void; addPath: (path: string, projectKey?: string) => void; busy: boolean; error?: string };

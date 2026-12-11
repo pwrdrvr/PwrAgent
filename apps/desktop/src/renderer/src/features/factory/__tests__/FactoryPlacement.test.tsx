@@ -557,3 +557,41 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     expect(within(loopCard).getByText("0 of 4 slots in use")).toBeVisible();
   });
 });
+
+describe("Autopilot drawer FACTORY.md warnings", () => {
+  const PARSE_FAILURE = "Could not parse .pwragent/FACTORY.md (bad indentation); falling back to observe defaults.";
+  const BAD_SPEND = "autopilot.daily_spend_usd must be a non-negative number; using default.";
+
+  // The drawer is the only Autopilot surface, so it must show every warning the
+  // policy read produced. A rejected repo file otherwise reads as an override
+  // in force while Factory quietly runs on observe defaults.
+  it.each([
+    { name: "no warnings", repoPolicyFound: false, warnings: [] as string[] },
+    { name: "an unparseable repo file", repoPolicyFound: true, warnings: [PARSE_FAILURE] },
+    { name: "two field warnings", repoPolicyFound: true, warnings: [BAD_SPEND, "placement.execution_target must be \"any\", \"local\", \"peer\", or \"outpost_contained\"."] },
+  ])("shows exactly the policy read's warnings ($name)", ({ repoPolicyFound, warnings }) => {
+    render(
+      <FactoryLocalAutopilotPanel
+        projects={[PROJECT]}
+        selectedProject={PROJECT}
+        snapshot={makeAutopilotSnapshot({
+          repoPolicyFound,
+          policySource: repoPolicyFound ? "repo" : "local",
+          policyWarnings: warnings,
+        })}
+        onSelectProject={() => {}}
+        onUpdateLocalPolicy={() => {}}
+        onOpenBacklog={() => {}}
+      />,
+    );
+
+    const group = screen.queryByRole("group", { name: ".pwragent/FACTORY.md warnings" });
+    if (warnings.length === 0) {
+      expect(group).toBeNull();
+      return;
+    }
+    expect(group).not.toBeNull();
+    const items = within(group!).getAllByRole("listitem").map((item) => item.textContent);
+    expect(items).toEqual(warnings);
+  });
+});
