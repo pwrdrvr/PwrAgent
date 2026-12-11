@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.18 - 2026-12-10
+
+- Appearance and Shortcuts - Choose installed fonts and adjust text size by surface. Configure shortcuts for thread actions.
+- Factory - Connect Atlassian Rovo MCP v2 for Jira tracking and Confluence PRDs. Respect manual Jira moves and show repository policy warnings in Autopilot.
+- Linux - Keep the app responsive while updates wait for the package manager lock. Preserve Debian update authorization across restarts and report when a link or path fails to open.
+- Threads and Dictation - Resume Continue After waits when several PRs pass their checks and explain delays after a wait is satisfied. Keep refused dictation text available to add or discard, and report bulk archive cleanup once.
+- Outpost and Transcripts - Keep model proxies available for contained Outposts. Reduce transcript work while scrolling and better reconcile Antigravity commands after reopening a thread.
+
 ## v1.6.17 - 2026-12-09
 
 - Threads - Keep Unpinned reachable after settling the last pinned thread, and let Codex follow-ups proceed when thread listings are stale.
