@@ -3,9 +3,15 @@ import "@testing-library/jest-dom/vitest";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  appendTranscriptHistoryPage,
+  combineTranscriptEntries,
+  createTranscriptHistoryIndex,
+} from "../../../lib/segmented-transcript";
 import { recordTranscriptPrefix } from "../../../lib/transcript-append";
 import { formatActivityText } from "../activity-path-display";
 import { TranscriptList } from "../TranscriptList";
+import { useTranscriptWindow } from "../useTranscriptWindow";
 
 vi.mock("../activity-path-display", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../activity-path-display")>();
@@ -320,5 +326,157 @@ describe("TranscriptList live thinking surface regressions and scaling", () => {
 
     expect(historicalReads).toBe(0);
     expect(screen.getByRole("region", { name: "Latest thinking" })).toHaveTextContent("step-15");
+  });
+
+  it("keeps zero historical reads and zero unchanged activity re-renders through useTranscriptWindow -> TranscriptList", () => {
+    function WindowedTranscript(props: {
+      entries: readonly AppServerThreadEntry[];
+      limit: number;
+      threadId: string;
+    }) {
+      const window = useTranscriptWindow({
+        entries: props.entries,
+        limit: props.limit,
+        onLoadOlder: noopLoadOlder,
+        threadKey: props.threadId,
+      });
+      return (
+        <TranscriptList
+          activeTurnId="turn-live"
+          directoryPaths={["/fixture"]}
+          entries={window.visibleEntries}
+          loading={false}
+          loadingMore={false}
+          pendingStatusText="Thinking"
+          prependAnchorId={window.contiguousStartEntry?.id}
+          threadId={props.threadId}
+          onLoadOlder={noopLoadOlder}
+        />
+      );
+    }
+
+    const measureWindowedDeltas = (historyCount: number, limit: number, deltaCount: number) => {
+      let nonAnchorHistoricalReads = 0;
+      let totalHistoricalReads = 0;
+      const anchorIndex = Math.max(0, historyCount + 2 - limit);
+      const historyIndex = createTranscriptHistoryIndex();
+      const pageEntries: AppServerThreadEntry[] = Array.from({ length: historyCount }, (_, index) => {
+        const turn = {
+          id: `hist-${Math.floor(index / 2)}`,
+          status: "completed" as const,
+          startedAt: index * 10,
+          completedAt: index * 10 + 5,
+        };
+        const raw: AppServerThreadEntry =
+          index % 2 === 0
+            ? {
+                type: "activity",
+                id: `w-act-${index}`,
+                summary: `Read file-${index}.ts`,
+                details: [{ id: `wd-${index}`, kind: "read", label: `Read file-${index}.ts` }],
+                turn,
+              }
+            : {
+                type: "message",
+                id: `w-msg-${index}`,
+                role: "assistant",
+                phase: "final",
+                text: `Answer ${index}`,
+                turn,
+              };
+        return new Proxy(raw, {
+          get(target, prop, receiver) {
+            if (prop === "type" || prop === "id" || prop === "turn") {
+              totalHistoricalReads += 1;
+              if (index !== anchorIndex) {
+                nonAnchorHistoricalReads += 1;
+              }
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      });
+      const history = appendTranscriptHistoryPage({
+        history: undefined,
+        index: historyIndex,
+        page: {
+          backend: "codex",
+          threadId: `thread-win-${historyCount}-${limit}`,
+          fetchedAt: 1_000,
+          replay: {
+            entries: pageEntries,
+            messages: [],
+            pagination: { supportsPagination: true, hasPreviousPage: false },
+          },
+        },
+        tailEntries: [],
+      });
+
+      const activeTurn = { id: "turn-live", status: "in_progress" as const, startedAt: 10_000 };
+      const baseTail: AppServerThreadEntry[] = [
+        { type: "message", id: "win-prompt", role: "user", text: "Go", turn: activeTurn },
+        {
+          type: "reasoning",
+          id: "rs-win-live",
+          status: "in_progress",
+          summary: ["Chunk 0"],
+          content: [],
+          turn: activeTurn,
+        },
+      ];
+      const initialEntries = combineTranscriptEntries(history, historyIndex, baseTail);
+      const { rerender, unmount } = render(
+        <WindowedTranscript
+          entries={initialEntries}
+          limit={limit}
+          threadId={`thread-win-${historyCount}-${limit}`}
+        />,
+      );
+
+      nonAnchorHistoricalReads = 0;
+      totalHistoricalReads = 0;
+      vi.mocked(formatActivityText).mockClear();
+
+      for (let step = 1; step <= deltaCount; step += 1) {
+        const patchedTail = baseTail.slice();
+        patchedTail[1] = {
+          type: "reasoning",
+          id: "rs-win-live",
+          status: "in_progress",
+          summary: [`Chunk 0${` delta-${step}`.repeat(2)}`],
+          content: [],
+          turn: activeTurn,
+        };
+        const recordedTail = recordTranscriptPrefix(baseTail, patchedTail, 1);
+        const nextEntries = combineTranscriptEntries(history, historyIndex, recordedTail);
+        rerender(
+          <WindowedTranscript
+            entries={nextEntries}
+            limit={limit}
+            threadId={`thread-win-${historyCount}-${limit}`}
+          />,
+        );
+      }
+
+      const activityCalls = vi.mocked(formatActivityText).mock.calls.length;
+      expect(screen.getByRole("region", { name: "Latest thinking" })).toHaveTextContent(`delta-${deltaCount}`);
+      unmount();
+      return { nonAnchorHistoricalReads, totalHistoricalReads, activityCalls };
+    };
+
+    // Window covers all entries (windowStart === 0) and partial window (windowStart > 0):
+    // non-anchor historical rows see 0 reads, and total reads stay O(1) per delta (only prependAnchorId).
+    const fullWindow = measureWindowedDeltas(40, 100, 10);
+    expect(fullWindow).toEqual({
+      nonAnchorHistoricalReads: 0,
+      totalHistoricalReads: 10,
+      activityCalls: 0,
+    });
+    const partialWindow = measureWindowedDeltas(200, 40, 20);
+    expect(partialWindow).toEqual({
+      nonAnchorHistoricalReads: 0,
+      totalHistoricalReads: 20,
+      activityCalls: 0,
+    });
   });
 });
