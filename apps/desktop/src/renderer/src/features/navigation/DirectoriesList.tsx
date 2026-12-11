@@ -1353,6 +1353,11 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         void setDirectorySnoozedCollapsed?.(matchingDirectory, false);
       }
     } else if (matchingDirectory.directoryThreadsCollapsed === true) {
+      // Opened for the reveal, the section keeps its divider as it would
+      // after a click on it: rows must not move while the row scrolls in.
+      setUnpinnedReopenedKeys((keys) => keys.has(matchingDirectory.key)
+        ? keys
+        : new Set(keys).add(matchingDirectory.key));
       void setDirectoryThreadsCollapsed?.(matchingDirectory, false);
     }
 

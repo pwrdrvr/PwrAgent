@@ -175,6 +175,34 @@ it("keeps a folded Unpinned divider, and keeps it after opening from it until th
   expect(remounted.list().queryByRole("button", { name: /unpinned threads/i })).toBeNull();
 });
 
+it("keeps the divider when revealing a selected thread opens a folded Unpinned", async () => {
+  const { directories, threads } = buildLargeDirectoryFixture({
+    pinnedThreadsPerDirectory: 0,
+    unpinnedThreadsPerDirectory: 2,
+    directoryThreadsCollapsed: true,
+  });
+  const target = threads[0]!;
+  const setCollapsed = vi.fn(async () => undefined);
+  const project = (folded: boolean) => (
+    <DirectoriesList
+      directories={directories.map((directory) => ({ ...directory, directoryThreadsCollapsed: folded }))}
+      threads={threads}
+      revealSelectedThreadRequest={1}
+      selectedItemKey={threadSummaryIdentityKey(target)}
+      onOpenLaunchpad={async () => undefined}
+      onOpenThreadContextMenu={() => undefined}
+      onSelectThread={() => undefined}
+      onSetDirectoryThreadsCollapsed={setCollapsed}
+    />
+  );
+  const view = render(project(true));
+  await vi.waitFor(() => expect(setCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: directories[0]!.key }), false));
+  view.rerender(project(false));
+  const list = within(screen.getByRole("list", { name: "Threads in Project 1" }));
+  expect(list.getByText(target.title)).toBeInTheDocument();
+  expect(list.getByRole("button", { name: "Hide unpinned threads for Project 1" })).toBeInTheDocument();
+});
+
 it("leaves unlinked threads visible without an unsavable Unpinned toggle", () => {
   const { directories: [directory], threads } = buildLargeDirectoryFixture({
     pinnedThreadsPerDirectory: 0,
