@@ -30,7 +30,7 @@ const id = { type: "string", minLength: 1, maxLength: 160 };
 const DEFAULT_ACQUIRE_WAIT_MS = 300_000;
 const MAX_ACQUIRE_WAIT_MS = 1_800_000;
 const WAIT_POLL_MS = 500;
-const machineCpuCheckoutGuidance = "For machine CPU, request a checkout only to coordinate substantial workloads or when the operator explicitly requests a reservation. By default, start routine Dev launches, short debugger or profiler sessions, and lightweight inspection without requesting or waiting for a checkout. Full test suites and heavy builds are typical reservations. For reserved machine work, use resource_checkout_discover to find the machine's sharing.capacity. Cap command parallelism at that capacity and set units to the capped parallel worker count. Request when the command is ready to run, hold it for the run plus a minute or two to fix and rerun a failed start, and release when the command exits instead of letting the grant expire. After a machine CPU grant ends, this thread's next acquire, action, status or wait result includes endedCheckouts: whether it was released or expired, and the whole machine's CPU load while it was held.";
+const machineCpuCheckoutGuidance = "For machine CPU, request a checkout only to coordinate substantial workloads or when the operator explicitly requests a reservation. By default, start routine Dev launches, short debugger or profiler sessions, and lightweight inspection without requesting or waiting for a checkout. Full test suites and heavy builds are typical reservations. For reserved machine work, use resource_checkout_discover to find the machine's sharing.capacity. Cap command parallelism at that capacity and set units to the capped parallel worker count. Request when the command is ready to run, hold it for the run plus a minute or two to fix and rerun a failed start, and release when the command exits instead of letting the grant expire. After a grant on this machine's CPU pool ends, results of this thread's checkout calls include endedCheckouts: whether it was released or expired, and the whole machine's CPU load while it was held. The next acquire or request result delivers them; release, status and wait results show them without clearing them.";
 const descriptions: Record<CheckoutToolName, string> = {
   resource_checkout_execute: "Run an already-approved provider workload using this thread's grant, or use recover to retry verified cleanup of that allocation. The owner must have an approved adapter, workload, target, and policy. Pass the exact allocation ID, epoch and generation. Running requires costMinorUnits, a nonnegative integer cap within the existing approval. Recovery requires no cost argument and cannot launch work.",
   resource_checkout_handoff: "Delegate an idle grant to a distinct existing executor thread on this instance or an allowed Federation instance, then send it work through the normal thread route. The requesting thread keeps its grant and release authority. Pass the current allocation ID, generation and epoch. Use a stable idempotency key for the binding. If message delivery is uncertain, inspect the target thread before sending again.",
@@ -295,7 +295,12 @@ export function createResourceCheckoutToolHandler(
     const result = await handle(op, args, context);
     if (!REPORTING_TOOLS.has(op) || !result || typeof result !== "object" || Array.isArray(result)
       || typeof service.takeCheckoutReports !== "function") return result;
-    const endedCheckouts = service.takeCheckoutReports(service.threadActor(context.backend, context.threadId));
+    // A script's release result often goes unread, so only the results that
+    // size the next hold deliver a report; the others show it and keep it.
+    const consume = op === "resource_checkout_acquire"
+      || (op === "resource_checkout_action" && typeof args.action === "object" && args.action !== null
+        && (args.action as { kind?: unknown }).kind === "request");
+    const endedCheckouts = service.takeCheckoutReports(service.threadActor(context.backend, context.threadId), consume);
     return endedCheckouts.length ? { ...result, endedCheckouts } : result;
   };
 }

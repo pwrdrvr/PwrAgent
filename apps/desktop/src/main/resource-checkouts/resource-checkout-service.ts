@@ -219,12 +219,14 @@ export class DesktopResourceCheckoutService {
   }
 
   /**
-   * Reports for this thread's machine CPU grants that ended since its last
-   * checkout call: how it ended and the machine's load while it was held.
+   * Reports for this thread's grants on this machine's CPU pool that ended
+   * and have not been delivered: how each ended and the machine's load while
+   * it was held. `consume` marks them delivered. The extra observation runs
+   * only when the thread has a grant whose end it could notice.
    */
-  takeCheckoutReports(actor: CheckoutActor): CheckoutUsageReport[] {
-    this.poll();
-    return this.endReports.take(actor.key);
+  takeCheckoutReports(actor: CheckoutActor, consume = true): CheckoutUsageReport[] {
+    if (this.endReports.tracks(actor.key)) this.poll();
+    return this.endReports.take(actor.key, consume);
   }
 
   localMachineResourceId(): string {

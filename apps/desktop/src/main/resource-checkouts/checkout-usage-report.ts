@@ -73,15 +73,26 @@ export type MachineLoadSummary = {
   bucketSeconds: number;
   /** Average busy CPUs on the whole machine in each interval; null when unsampled. */
   busyCpus: (number | null)[];
+  /** Average over the sampled part of the hold. */
   average: number;
   peak: number;
+  /** Share of the hold the samples cover, 0 to 1. */
+  coverage: number;
+  /**
+   * The highest average the whole hold can have had: unsampled time counted
+   * as every CPU busy, and a sample that straddles the hold's start or end
+   * counted as if its busy time all fell inside the hold.
+   */
+  maxAverage: number;
 };
 
 /**
  * At most ten rows, each a whole number of 30-second steps, so a short hold
  * reads in a line and a long one stays a small table.
  */
-export function summarizeMachineLoad(samples: readonly LoadSample[], from: number, to: number): MachineLoadSummary | undefined {
+export function summarizeMachineLoad(
+  samples: readonly LoadSample[], from: number, to: number, capacity: number,
+): MachineLoadSummary | undefined {
   const span = to - from;
   if (span <= 0) return undefined;
   const bucketMs = Math.max(1, Math.ceil(span / MAX_REPORT_ROWS / ROW_STEP_MS)) * ROW_STEP_MS;
@@ -90,12 +101,14 @@ export function summarizeMachineLoad(samples: readonly LoadSample[], from: numbe
   const sum = new Array<number>(rows).fill(0);
   let totalWeight = 0;
   let totalSum = 0;
+  let upperSum = 0;
   let peak = 0;
   for (const sample of samples) {
     const start = Math.max(sample.from, from);
     const end = Math.min(sample.at, to);
     if (end <= start) continue;
     peak = Math.max(peak, sample.busyCpus);
+    upperSum += Math.min(capacity * (end - start), sample.busyCpus * (sample.at - sample.from));
     // Split the sample's interval across the rows it overlaps.
     for (let row = Math.floor((start - from) / bucketMs); row < rows; row++) {
       const rowStart = from + row * bucketMs;
@@ -114,6 +127,8 @@ export function summarizeMachineLoad(samples: readonly LoadSample[], from: numbe
     busyCpus: weight.map((w, row) => (w ? round(sum[row]! / w) : null)),
     average: round(totalSum / totalWeight),
     peak: round(peak),
+    coverage: Math.round((totalWeight / span) * 100) / 100,
+    maxAverage: (upperSum + (span - totalWeight) * capacity) / span,
   };
 }
 
@@ -134,6 +149,8 @@ export type CheckoutUsageReport = {
   heldMs: number;
   /** The duration the request asked for, before any extension. */
   requestedMs: number;
+  /** The hold the authority granted, from grant to deadline, extensions included. */
+  grantedMs: number;
   /** Load on the whole machine, which includes every other holder's work. */
   machineLoad?: MachineLoadSummary;
   note: string;
@@ -171,9 +188,12 @@ export class CheckoutEndReports {
         deadlineAt: grant.deadlineAt, durationMs: grant.durationMs, holderKey: grant.actor.key,
       });
     }
-    for (const [id, grant] of this.tracked) {
-      if (!current.has(id)) this.record(resourceId, capacity, grant, now, this.released.has(id));
-    }
+    // Record what ended oldest first, so pending reports stay in end order.
+    const ended = [...this.tracked.values()].filter(({ id }) => !current.has(id))
+      .map((grant) => ({ grant, released: this.released.has(grant.id) }))
+      .map((entry) => ({ ...entry, endedAt: entry.released ? now : Math.min(now, entry.grant.deadlineAt) }))
+      .sort((a, b) => a.endedAt - b.endedAt || a.grant.grantedAt - b.grant.grantedAt || (a.grant.id < b.grant.id ? -1 : 1));
+    for (const { grant, released } of ended) this.record(resourceId, capacity, grant, now, released);
     for (const id of this.released) if (!current.has(id)) this.released.delete(id);
     this.tracked = current;
     for (const [holder, reports] of this.pending) {
@@ -183,23 +203,33 @@ export class CheckoutEndReports {
     }
   }
 
-  /** Reports for a holder's ended grants, oldest first; each is returned once. */
-  take(holderKey: string): CheckoutUsageReport[] {
+  /** Whether this holder has a grant whose end the next observation could report. */
+  tracks(holderKey: string): boolean {
+    for (const grant of this.tracked.values()) if (grant.holderKey === holderKey) return true;
+    return false;
+  }
+
+  /**
+   * Reports for a holder's ended grants, oldest first. `consume` clears them,
+   * so each is delivered once; without it they stay pending.
+   */
+  take(holderKey: string, consume = true): CheckoutUsageReport[] {
     const reports = this.pending.get(holderKey) ?? [];
-    this.pending.delete(holderKey);
-    return reports;
+    if (consume) this.pending.delete(holderKey);
+    return reports.slice();
   }
 
   private record(resourceId: string, capacity: number, grant: TrackedGrant, now: number, released: boolean): void {
     const expired = !released && now >= grant.deadlineAt;
     const endedAt = Math.min(now, grant.deadlineAt);
     const heldMs = Math.max(0, endedAt - grant.grantedAt);
-    const machineLoad = summarizeMachineLoad(this.load.between(grant.grantedAt, endedAt), grant.grantedAt, endedAt);
+    const machineLoad = summarizeMachineLoad(this.load.between(grant.grantedAt, endedAt), grant.grantedAt, endedAt, capacity);
+    const grantedMs = grant.deadlineAt - grant.grantedAt;
     const report: CheckoutUsageReport = {
       resourceId, allocationId: grant.id, purpose: grant.purpose, units: grant.units, capacity,
-      ended: expired ? "expired" : "released", grantedAt: grant.grantedAt, endedAt, heldMs, requestedMs: grant.durationMs,
+      ended: expired ? "expired" : "released", grantedAt: grant.grantedAt, endedAt, heldMs, requestedMs: grant.durationMs, grantedMs,
       ...(machineLoad ? { machineLoad } : {}),
-      note: describeCheckoutEnd(expired, heldMs, grant.durationMs, grant.units, capacity, machineLoad),
+      note: describeCheckoutEnd({ expired, heldMs, requestedMs: grant.durationMs, grantedMs, units: grant.units, capacity, load: machineLoad }),
     };
     const reports = this.pending.get(grant.holderKey) ?? [];
     reports.push(report);
@@ -207,19 +237,26 @@ export class CheckoutEndReports {
   }
 }
 
-export function describeCheckoutEnd(
-  expired: boolean, heldMs: number, requestedMs: number, units: number, capacity: number, load?: MachineLoadSummary,
-): string {
+export function describeCheckoutEnd({ expired, heldMs, requestedMs, grantedMs, units, capacity, load }: {
+  expired: boolean; heldMs: number; requestedMs: number; grantedMs: number; units: number; capacity: number; load?: MachineLoadSummary;
+}): string {
+  const extended = grantedMs > requestedMs;
+  const asked = extended ? `${minutes(requestedMs)} requested, extended to ${minutes(grantedMs)}` : `${minutes(requestedMs)} requested`;
   const parts = [expired
-    ? `Expired after ${minutes(heldMs)} without a release.`
-    : `Released after ${minutes(heldMs)} of the ${minutes(requestedMs)} requested.`];
+    ? `Expired after ${minutes(heldMs)} (${asked}) without a release.`
+    : `Released after ${minutes(heldMs)} (${asked}).`];
   if (load) {
     parts.push(`The whole machine averaged ${load.average} busy CPUs of ${capacity} (peak ${load.peak}) while this thread held ${units}.`);
-    // Machine load includes this thread's work, so a low total bounds it.
-    if (load.average < units / 2) parts.push(`This thread used fewer than half of the ${units} it held.`);
+    if (load.coverage < 0.95) parts.push(`Load was sampled for ${Math.round(load.coverage * 100)}% of the hold.`);
   }
-  const idle = load !== undefined && load.average < units / 2;
-  if (expired || idle) {
+  // Machine load includes this thread's work, so a low bound on the whole
+  // hold bounds what the thread used.
+  const idle = load !== undefined && load.maxAverage < units / 2;
+  if (idle) parts.push(`This thread used fewer than half of the ${units} it held.`);
+  const last = load?.busyCpus.findLast((value) => value !== null);
+  if (expired && last !== undefined && last !== null && last >= units) {
+    parts.push("The machine was still busy at the deadline. If the command was still running, ask for a longer expectedDurationMs next time, or extend before the deadline.");
+  } else if (expired || idle) {
     parts.push("Next time, request when the command is ready to run, size the hold to the run plus a minute or two for a fix and rerun, and release when it exits.");
   }
   return parts.join(" ");

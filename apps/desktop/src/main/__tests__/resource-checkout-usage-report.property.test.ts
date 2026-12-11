@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { CheckoutGrant } from "@pwragent/owner-core/resource-checkout-storage";
+import type { CheckoutDomainRecord, CheckoutGrant, CheckoutReceipt, CheckoutStore } from "@pwragent/owner-core/resource-checkout-storage";
 import { openResourceCheckoutStore } from "@pwragent/sqlite-storage/resource-checkout-store";
 import { createResourceCheckoutToolHandler } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
@@ -38,15 +38,19 @@ describe("summarizeMachineLoad", () => {
       }
       const from = T0 + offset;
       const to = from + span;
-      const summary = summarizeMachineLoad(load, from, to);
-      // Oracle: integrate each sample's overlap with [from, to).
+      const summary = summarizeMachineLoad(load, from, to, 18);
+      // Oracle: integrate each sample's overlap with [from, to). The upper
+      // bound puts a straddling sample's busy time inside the span and
+      // counts unsampled time as all 18 CPUs busy.
       let weight = 0;
       let sum = 0;
+      let upper = 0;
       for (const sample of load) {
         const overlap = Math.min(sample.at, to) - Math.max(sample.from, from);
         if (overlap > 0) {
           weight += overlap;
           sum += overlap * sample.busyCpus;
+          upper += Math.min(18 * overlap, sample.busyCpus * (sample.at - sample.from));
         }
       }
       if (!weight) {
@@ -58,6 +62,9 @@ describe("summarizeMachineLoad", () => {
       expect(summary!.bucketSeconds % 30).toBe(0);
       expect(summary!.busyCpus.length).toBe(Math.ceil(span / (summary!.bucketSeconds * 1_000)));
       expect(summary!.average).toBeCloseTo(sum / weight, 1);
+      expect(summary!.coverage).toBeCloseTo(weight / span, 2);
+      expect(summary!.maxAverage).toBeCloseTo((upper + (span - weight) * 18) / span, 6);
+      expect(summary!.maxAverage).toBeGreaterThanOrEqual(sum / span - 1e-9);
       const sampled = load.filter((sample) => Math.min(sample.at, to) > Math.max(sample.from, from)).map((s) => s.busyCpus);
       for (const value of summary!.busyCpus) {
         if (value === null) continue;
@@ -191,15 +198,18 @@ describe("ended checkout reports through the agent tools", () => {
       expect(expired!.machineLoad!.busyCpus[0]).toBe(9);
       expect(expired!.machineLoad!.busyCpus.slice(1)).toEqual(new Array(9).fill(1));
       expect(expired!.machineLoad!.average).toBe(1.8);
-      expect(expired!.note).toContain("Expired after 5m without a release.");
+      expect(expired!.note).toContain("Expired after 5m (5m requested) without a release.");
       expect(expired!.note).toContain("fewer than half of the 8");
-      // Delivered once; the other profile never reports this thread's grant.
-      expect(await handle("resource_checkout_status", { resourceId, idempotencyKey: "r1" }, caller)).not.toHaveProperty("endedCheckouts");
+      // Status shows it again; the next request delivers it once. The other
+      // profile never reports this thread's grant.
+      expect(await handle("resource_checkout_status", { resourceId, idempotencyKey: "r1" }, caller)).toHaveProperty("endedCheckouts");
       expect(await handleOther("resource_checkout_status", { resourceId, idempotencyKey: "r1" }, caller)).toBeNull();
 
       const second = await handle("resource_checkout_action", { action: {
         kind: "request", resourceId, idempotencyKey: "r2", purpose: "lint", expectedDurationMs: 120_000, units: 4,
-      } }, caller) as { allocationId: string; generation: number };
+      } }, caller) as { allocationId: string; generation: number; endedCheckouts: CheckoutUsageReport[] };
+      expect(second.endedCheckouts.map((report) => report.allocationId)).toEqual([first.allocationId]);
+      expect(await handle("resource_checkout_status", { resourceId, idempotencyKey: "r1" }, caller)).not.toHaveProperty("endedCheckouts");
       busy = 5;
       step(40_000);
       const released = await handle("resource_checkout_action", { action: {
@@ -210,11 +220,267 @@ describe("ended checkout reports through the agent tools", () => {
         ended: "released", heldMs: 40_000, requestedMs: 120_000, machineLoad: expect.objectContaining({ average: 5 }),
       })]);
       expect(released.endedCheckouts[0]!.note).toBe(
-        "Released after 40s of the 2m requested. The whole machine averaged 5 busy CPUs of 18 (peak 5) while this thread held 4.",
+        "Released after 40s (2m requested). The whole machine averaged 5 busy CPUs of 18 (peak 5) while this thread held 4.",
       );
     } finally {
       await Promise.all(services.map((s) => s.close()));
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+/**
+ * A model of report delivery through the real service and tool handler,
+ * with a fake clock and machine load:
+ *
+ * - Every grant a local thread held that this service saw end is reported
+ *   to that thread: `released` at the release, `expired` at the deadline.
+ *   Release, status and wait results show pending reports and keep them;
+ *   the next request result delivers them, and they are not shown again.
+ *   A restart forgets pending reports and grants that ended unobserved.
+ * - "Used fewer than half" is sound: the whole machine's true average over
+ *   the hold was below half the units held, whatever was not sampled.
+ * - A thread with no grant to watch costs no extra observation.
+ */
+const MODEL_CAPACITY = 8;
+
+function memoryMachineStore(): CheckoutStore & { close(): void } {
+  const records = new Map<string, string>();
+  const receipts = new Map<string, string>();
+  const tx = {
+    read: (id: string) => {
+      const value = records.get(id);
+      return value === undefined ? undefined : JSON.parse(value) as CheckoutDomainRecord;
+    },
+    list: () => [...records.values()].map((value) => JSON.parse(value) as CheckoutDomainRecord),
+    save: (record: CheckoutDomainRecord) => { records.set(record.definition.resourceId, JSON.stringify(record)); },
+    receipt: (actor: string, key: string) => {
+      const value = receipts.get(`${actor}\0${key}`);
+      return value === undefined ? undefined : JSON.parse(value) as CheckoutReceipt;
+    },
+    recordReceipt: (actor: string, key: string, receipt: CheckoutReceipt) => { receipts.set(`${actor}\0${key}`, JSON.stringify(receipt)); },
+  };
+  return { change: (apply) => apply(tx), read: tx.read, readAll: () => tx.list(), receipt: tx.receipt, close: () => {} };
+}
+
+type UsageStep =
+  | { kind: "request"; thread: number; units: number; minutes: number }
+  | { kind: "release"; thread: number }
+  | { kind: "status"; thread: number }
+  | { kind: "advance"; seconds: number; busy: number }
+  | { kind: "restart" }
+  | { kind: "peer"; units: number; minutes: number };
+
+const usageStepArb: fc.Arbitrary<UsageStep> = fc.oneof(
+  { weight: 4, arbitrary: fc.record({
+    kind: fc.constant("request" as const), thread: fc.nat({ max: 2 }),
+    units: fc.integer({ min: 1, max: MODEL_CAPACITY }), minutes: fc.integer({ min: 1, max: 10 }),
+  }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("release" as const), thread: fc.nat({ max: 2 }) }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("status" as const), thread: fc.nat({ max: 2 }) }) },
+  { weight: 4, arbitrary: fc.record({
+    kind: fc.constant("advance" as const), seconds: fc.integer({ min: 10, max: 300 }), busy: fc.integer({ min: 0, max: MODEL_CAPACITY }),
+  }) },
+  { weight: 1, arbitrary: fc.constant({ kind: "restart" as const }) },
+  { weight: 1, arbitrary: fc.record({
+    kind: fc.constant("peer" as const), units: fc.integer({ min: 1, max: MODEL_CAPACITY }), minutes: fc.integer({ min: 1, max: 10 }),
+  }) },
+);
+
+type ModelHold = { id: string; thread: number; units: number; grantedAt: number; deadlineAt: number; releasedAt?: number };
+
+async function replayUsage(steps: readonly UsageStep[]): Promise<void> {
+  const store = memoryMachineStore();
+  let clock = T0;
+  // Busy CPUs from each time on; the counters integrate it exactly.
+  const load: { at: number; busy: number }[] = [{ at: T0, busy: 0 }];
+  const busyMsAt = (t: number) => {
+    let total = 0;
+    for (const [index, segment] of load.entries()) {
+      const end = Math.min(t, load[index + 1]?.at ?? Infinity);
+      if (end > segment.at) total += (end - segment.at) * segment.busy;
+    }
+    return total;
+  };
+  const readCpuTimes = (): CpuTimes => ({ busyMs: busyMsAt(clock), totalMs: (clock - T0) * MODEL_CAPACITY, cpuCount: MODEL_CAPACITY });
+  const open = (profile: string) => new DesktopResourceCheckoutService({
+    viewer: { instanceId: profile, instanceLabel: "Studio", profile, machineId: "host" },
+    machineStore: store, machineCpuCount: MODEL_CAPACITY, readCpuTimes,
+    bindings: [], now: () => clock, requestPeer: async () => { throw new Error("Offline"); }, warn: () => {},
+  });
+  let local = open("default");
+  const peer = open("dev");
+  let polls = 0;
+  const countPolls = (service: DesktopResourceCheckoutService) => {
+    const target = service as unknown as { poll(): void };
+    const poll = target.poll.bind(service);
+    target.poll = () => { polls += 1; poll(); };
+  };
+  countPolls(local);
+  let handle = createResourceCheckoutToolHandler(local);
+  const handlePeer = createResourceCheckoutToolHandler(peer);
+  const resourceId = local.localMachineResourceId();
+  const caller = (thread: number) => ({ backend: "codex", threadId: `t${thread}` }) as Parameters<typeof handle>[2];
+  const alive = new Map<string, ModelHold>();
+  const pending: ModelHold[][] = [[], [], []];
+  const lastKey: (string | undefined)[] = [];
+  let peerGrant: { allocationId: string; generation: number } | undefined;
+
+  /** Grants this service tracked that have now ended, into each thread's pending list. */
+  const settle = () => {
+    for (const [id, hold] of alive) {
+      if (hold.releasedAt === undefined && hold.deadlineAt > clock) continue;
+      alive.delete(id);
+      // Oldest end first; ties by grant time, then allocation.
+      const endedAt = (entry: ModelHold) => entry.releasedAt ?? entry.deadlineAt;
+      pending[hold.thread] = [...pending[hold.thread]!, hold]
+        .sort((a, b) => endedAt(a) - endedAt(b) || a.grantedAt - b.grantedAt || (a.id < b.id ? -1 : 1)).slice(-3);
+    }
+  };
+  const observe = () => {
+    local.read();
+    peer.read();
+    const resource = local.read().resources.find((entry) => entry.resourceId === resourceId)!;
+    for (const allocation of resource.allocations) {
+      const { holder } = allocation;
+      if (holder.kind !== "thread" || holder.thread.instanceId !== "default" || alive.has(allocation.allocationId)) continue;
+      alive.set(allocation.allocationId, {
+        id: allocation.allocationId, thread: Number(holder.thread.threadId.slice(1)), units: allocation.units!,
+        grantedAt: allocation.grantedAt, deadlineAt: allocation.deadlineAt,
+      });
+    }
+  };
+  const check = (label: string, result: unknown, thread: number, consume: boolean) => {
+    const shown = ((result as { endedCheckouts?: CheckoutUsageReport[] } | null)?.endedCheckouts ?? []);
+    expect({ label, shown: shown.map((report) => report.allocationId) })
+      .toEqual({ label, shown: pending[thread]!.map((hold) => hold.id) });
+    for (const report of shown) {
+      const hold = pending[thread]!.find((entry) => entry.id === report.allocationId)!;
+      const endedAt = hold.releasedAt ?? hold.deadlineAt;
+      expect({ label, ended: report.ended, endedAt: report.endedAt, heldMs: report.heldMs }).toEqual({
+        label, ended: hold.releasedAt === undefined ? "expired" : "released", endedAt, heldMs: endedAt - hold.grantedAt,
+      });
+      if (report.note.includes("fewer than half")) {
+        const average = (busyMsAt(endedAt) - busyMsAt(hold.grantedAt)) / (endedAt - hold.grantedAt);
+        expect({ label, allocation: report.allocationId, average: average < hold.units / 2 })
+          .toEqual({ label, allocation: report.allocationId, average: true });
+      }
+    }
+    if (consume) pending[thread] = [];
+  };
+
+  try {
+    observe();
+    for (const [index, step] of steps.entries()) {
+      const label = `${index}: ${JSON.stringify(step)}`;
+      if (step.kind === "advance") {
+        load.push({ at: clock, busy: step.busy });
+        clock += step.seconds * 1_000;
+      } else if (step.kind === "restart") {
+        await local.close();
+        // Ended but unobserved grants and pending reports die with it.
+        for (const [id, hold] of alive) if (hold.deadlineAt <= clock) alive.delete(id);
+        pending.fill([]);
+        local = open("default");
+        countPolls(local);
+        handle = createResourceCheckoutToolHandler(local);
+      } else if (step.kind === "peer") {
+        if (peerGrant) {
+          await handlePeer("resource_checkout_action", { action: { kind: "release", resourceId, ...peerGrant, idempotencyKey: `${label}-release` } }, caller(9));
+          peerGrant = undefined;
+        }
+        const result = await handlePeer("resource_checkout_action", { action: {
+          kind: "request", resourceId, idempotencyKey: label, purpose: "peer", units: step.units, expectedDurationMs: step.minutes * 60_000,
+        } }, caller(9)) as { outcome: string; allocationId: string; generation: number };
+        if (result.outcome === "granted") peerGrant = result;
+      } else {
+        const thread = step.thread;
+        settle();
+        if (step.kind === "request") {
+          lastKey[thread] = label;
+          const result = await handle("resource_checkout_action", { action: {
+            kind: "request", resourceId, idempotencyKey: label, purpose: label, units: step.units, expectedDurationMs: step.minutes * 60_000,
+          } }, caller(thread));
+          check(label, result, thread, true);
+        } else if (step.kind === "release") {
+          const hold = [...alive.values()].find((entry) => entry.thread === thread);
+          if (!hold) continue;
+          const record = local.read().resources.find((entry) => entry.resourceId === resourceId)!
+            .allocations.find((allocation) => allocation.allocationId === hold.id);
+          if (!record) continue;
+          const result = await handle("resource_checkout_action", { action: {
+            kind: "release", resourceId, allocationId: hold.id, generation: record.generation, idempotencyKey: label,
+          } }, caller(thread)) as { outcome: string };
+          if (result.outcome === "accepted") {
+            hold.releasedAt = clock;
+            settle();
+          }
+          check(label, result, thread, false);
+        } else {
+          const key = lastKey[thread];
+          if (!key) continue;
+          const watching = [...alive.values()].some((entry) => entry.thread === thread);
+          polls = 0;
+          const result = await handle("resource_checkout_status", { resourceId, idempotencyKey: key }, caller(thread));
+          if (!watching) expect({ label, polls }).toEqual({ label, polls: 0 });
+          check(label, result, thread, false);
+        }
+      }
+      observe();
+    }
+  } finally {
+    await local.close();
+    await peer.close();
+  }
+}
+
+describe("ended checkout reports, modeled", () => {
+  it("keeps a report a release showed until the next request delivers it", async () => {
+    // A Code Mode script releases in `finally` and never reads the result.
+    await replayUsage([
+      { kind: "request", thread: 0, units: 4, minutes: 5 },
+      { kind: "advance", seconds: 30, busy: 1 },
+      { kind: "release", thread: 0 },
+      { kind: "request", thread: 0, units: 4, minutes: 5 },
+    ]);
+  });
+
+  it("makes no half-use claim from the part of a hold sampled after a restart", async () => {
+    // Busy at 8 of 8 for 8 minutes, then a restart, then 2 idle minutes:
+    // the samples alone average 0, but the whole hold averaged 6.4.
+    await replayUsage([
+      { kind: "request", thread: 0, units: 8, minutes: 10 },
+      { kind: "advance", seconds: 300, busy: 8 },
+      { kind: "advance", seconds: 180, busy: 8 },
+      { kind: "restart" },
+      { kind: "advance", seconds: 120, busy: 0 },
+      { kind: "request", thread: 0, units: 1, minutes: 1 },
+    ]);
+  });
+
+  it("observes nothing extra for a thread with no grant to watch", async () => {
+    await replayUsage([
+      { kind: "peer", units: 8, minutes: 5 },
+      { kind: "request", thread: 1, units: 2, minutes: 5 },
+      { kind: "status", thread: 1 },
+    ]);
+  });
+
+  it("lists reports in the order their grants ended", async () => {
+    // Shrunk from the generated property: a 2-minute hold granted before a
+    // 1-minute one, both seen ended at the same observation, came back in
+    // grant order.
+    await replayUsage([
+      { kind: "request", thread: 0, units: 1, minutes: 2 },
+      { kind: "request", thread: 0, units: 1, minutes: 1 },
+      { kind: "advance", seconds: 120, busy: 0 },
+      { kind: "request", thread: 0, units: 1, minutes: 1 },
+    ]);
+  });
+
+  it("delivers each ended grant once and claims only what the load proves", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(usageStepArb, { minLength: 4, maxLength: 30 }), replayUsage), {
+      numRuns: Number(process.env.MBT_RUNS ?? 5),
+    });
   });
 });
