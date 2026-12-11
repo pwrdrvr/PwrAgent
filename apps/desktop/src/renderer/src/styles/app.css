@@ -64617,10 +64617,6 @@ select.composer__review-input {
   user-select: text;
 }
 
-.composer__meta--error {
-  color: var(--danger-text);
-}
-
 .composer__meta--warning {
   color: var(--status-warning-text);
 }

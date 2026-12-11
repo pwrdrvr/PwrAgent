@@ -4,7 +4,11 @@ import {
   DICTATION_PRICE,
   type ActiveDictationProvider,
 } from "../../../../shared/audio-transcription";
-import type { ComposerDictationView, DictationLevelListener } from "./useComposerDictation";
+import {
+  NO_SPEECH_NOTICE,
+  type ComposerDictationView,
+  type DictationLevelListener,
+} from "./useComposerDictation";
 
 export function describeComposerDictationControl(
   phase: ComposerDictationView["phase"],
@@ -100,7 +104,9 @@ export function ComposerDictationFeedback({ phase, provider, text, error, onLeve
     : "Connecting to OpenAI and the microphone…";
   return (
     <div className="composer__dictation-feedback">
-      {error ? <p className="composer__meta composer__meta--error" role="alert">{error}</p> : null}
+      {/* Only the no-speech notice: it is information, not a fault. Failures
+          go to the composer's error rail with the other action errors. */}
+      {error === NO_SPEECH_NOTICE ? <p className="composer__meta" role="status">{error}</p> : null}
       {phase !== "idle" ? (
         <p className="composer__meta composer__dictation-status" aria-live="polite">
           {phase === "listening" ? <InputLevel onLevel={onLevel} /> : null}

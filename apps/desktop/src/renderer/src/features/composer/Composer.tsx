@@ -525,7 +525,7 @@ import { useOwnedComposerDraftStore } from "./useOwnedComposerDraftStore";
 import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
-import { useComposerDictation } from "./useComposerDictation";
+import { NO_SPEECH_NOTICE, useComposerDictation } from "./useComposerDictation";
 import {
   composerSavePromptProject,
   slashCommandMatchesText,
@@ -13838,6 +13838,14 @@ function useComposerController(props: ComposerProps) {
         onDismiss: clearSendError,
       },
       {
+        // The no-speech notice is not a failure; the dictation feedback
+        // row shows it and it leaves on its own.
+        id: "dictation",
+        label: "Dictation failed",
+        message: dictation.error === NO_SPEECH_NOTICE ? undefined : dictation.error,
+        onDismiss: dictation.dismissError,
+      },
+      {
         id: "environment",
         label: "Environment error",
         message: environmentError?.message,
@@ -18128,6 +18136,15 @@ function useComposerController(props: ComposerProps) {
           </p>
         ) : null}
 
+        {draftHiddenSkills.length ? (
+          <p className="composer__meta" role="status">
+            {draftHiddenSkills.length === 1
+              ? `$${draftHiddenSkills[0]} is hidden`
+              : `$${draftHiddenSkills[0]} and ${draftHiddenSkills.length - 1} more are hidden`}
+            {" "}on this thread by the {profileName} profile. Codex won't load {draftHiddenSkills.length === 1 ? "it" : "them"}. The text is sent as written.
+          </p>
+        ) : null}
+
         </fieldset>
         {/* One box: the input, the folders the draft mentions, and the
             control row. The review panel stands in for the input, so a
@@ -18187,14 +18204,6 @@ function useComposerController(props: ComposerProps) {
             chips. It portals to the body, so where it sits here only decides
             that it outlives the picker. */}
           {skillOriginCard.cardNode}
-          {draftHiddenSkills.length ? (
-            <p className="composer__meta" role="status">
-              {draftHiddenSkills.length === 1
-                ? `$${draftHiddenSkills[0]} is hidden`
-                : `$${draftHiddenSkills[0]} and ${draftHiddenSkills.length - 1} more are hidden`}
-              {" "}on this thread by the {profileName} profile. Codex won't load {draftHiddenSkills.length === 1 ? "it" : "them"}. The text is sent as written.
-            </p>
-          ) : null}
 
           {renderComposerAutocomplete()}
         </div>

@@ -107,7 +107,7 @@ import { TOOLTIP_BOUNDS_WIDTH_PROPERTY } from "../../../lib/useViewportTooltip";
 import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
-import { LIVE_MICROPHONE_PEAK, READY_TONE_LIVE_BATCHES } from "../useComposerDictation";
+import { LIVE_MICROPHONE_PEAK, NO_SPEECH_NOTICE, READY_TONE_LIVE_BATCHES } from "../useComposerDictation";
 
 vi.mock("../dictation-capture", () => ({ startDictationCapture: vi.fn() }));
 
@@ -9717,7 +9717,11 @@ describe("Composer", () => {
     // aria-readonly alone left a sighted operator with a draft that still
     // looked editable and silently swallowed keystrokes.
     expect(container.querySelector(".composer-tiptap-input")).toHaveClass("is-readonly");
-    expect(screen.getByText(/Preparing to send/)).toBeInTheDocument();
+    // A status line, with the composer's other status lines above the box;
+    // it once sat inside the box between the draft and the toolbar.
+    const held = screen.getByText(/Preparing to send/);
+    expect(held).toHaveAttribute("role", "status");
+    expect(held.closest(".composer__box")).toBeNull();
     // The pill reports the wait with a spinner at full contrast.
     const pill = container.querySelector(".composer__send-split-pill");
     expect(pill).toHaveClass("is-preparing");
@@ -9783,6 +9787,35 @@ describe("Composer", () => {
       expect(screen.queryByRole("button", { name: /dictat/i })).toBeNull();
       expect(signal.current?.aborted).toBe(true);
       expect(dictation.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    // A dictation failure is an action error: it belongs in the composer's
+    // error rail with a Dismiss, not as a bare red line in the band. The
+    // no-speech notice is information and stays a plain status line.
+    it("reports a dictation failure in the error rail and dismisses it there", async () => {
+      const { dictation, props } = fixture();
+      dictation.start.mockRejectedValueOnce(new Error("Dictation service unavailable"));
+      const { container } = render(<Composer {...props} />);
+      await clickButton("Dictate with OpenAI");
+
+      const row = await screen.findByRole("alert", { name: "Dictation failed" });
+      expect(row).toHaveTextContent("Dictation service unavailable");
+      expect(row.closest(".composer-error-rail")).toBeTruthy();
+      expect(container.querySelector(".composer__dictation-feedback [role='alert']")).toBeNull();
+
+      fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+    });
+
+    it("shows an empty dictation as a status notice, not an error", async () => {
+      const { dictation, props } = fixture();
+      dictation.finish.mockResolvedValueOnce("");
+      render(<Composer {...props} />);
+      await clickButton("Dictate with OpenAI");
+      await clickButton("Stop dictation");
+
+      expect(await screen.findByText(NO_SPEECH_NOTICE)).toHaveAttribute("role", "status");
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
     });
 
     // Covering the same mounted composer is terminal in every live phase.
@@ -9866,7 +9899,8 @@ describe("Composer", () => {
       await clickButton("Dictate with OpenAI");
       await screen.findByRole("button", { name: "Stop dictation" });
       await clickButton("Send");
-      await screen.findByRole("alert");
+      if (outcome === "an error") await screen.findByRole("alert", { name: "Dictation failed" });
+      else await screen.findByText(NO_SPEECH_NOTICE);
       expect(props.desktopApi.startTurn).not.toHaveBeenCalled();
       expect(screen.getByRole("textbox", { name: "Reply" })).toHaveTextContent("Existing draft");
     });

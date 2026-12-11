@@ -287,7 +287,12 @@ export function useComposerDictation(
     setView({ phase: "idle" });
   }
 
-  return { ...view, toggle, cancel, onLevel };
+  /** Clears a reported failure; a transcript held for copying stays. */
+  function dismissError(): void {
+    setView((state) => (state.error ? { ...state, error: undefined } : state));
+  }
+
+  return { ...view, toggle, cancel, dismissError, onLevel };
 }
 
 function stopRecording(api: DictationApi | undefined, active: Recording): void {
