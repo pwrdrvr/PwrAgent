@@ -52,7 +52,7 @@ import {
   THREAD_TODO_TITLE_MAX_LENGTH,
 } from "@pwragent/shared/contracts/thread-todos";
 import { ThreadDependencyRegistrationRefusedError, type ThreadDependencyStorage } from "../storage/desktop-runtime-storage";
-import { isSameNumberInAnotherRepository } from "../pr-status/forge-reference";
+import { isSameNumberInAnotherRepository, parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { CI_RUN_URL_FORMS, describeCiRunObservation, evaluateCiRunCondition, mergeCiRunCheck, parseCiRunUrl, type CiRunUrlOptions } from "./thread-dependency-ci-runs";
 import {
   describeMergeBuildObservation,
@@ -136,9 +136,12 @@ type Options = {
   describeDispatchBlock?: (dependency: ThreadDependency) => string | undefined;
   /**
    * Re-read these PRs now, together, and report them through `handlePrEvent`.
-   * Fire and forget: a failed read leaves the wait to ask again later.
+   * The read itself is fire and forget: a failed read leaves the wait to ask
+   * again later. Returns each PR the owner cannot read at all, and why, so the
+   * wait never claims a recheck that will not happen.
    */
-  refreshPrStatus?: (prUrls: readonly string[]) => void;
+  refreshPrStatus?: (prUrls: readonly string[]) =>
+    void | readonly ThreadDependencyUnreadablePr[] | Promise<void | readonly ThreadDependencyUnreadablePr[]>;
   /**
    * The consumer's owner confirms it is idle: no turn this instance started
    * and none in progress in the provider's own thread read. Without it, a
@@ -177,6 +180,9 @@ type Options = {
   now?: () => number;
 };
 
+/** A PR the owner's poller cannot read now; `reason` completes "is not being checked: ". */
+export type ThreadDependencyUnreadablePr = { prUrl: string; reason: string };
+
 const CURRENT_STATUS_MAX_AGE_MS = 60_000;
 /** Shown while met CI prerequisites wait for a status read under a minute old. */
 export const STALE_CI_ADMISSION = "Rechecking that CI is still green on the current heads.";
@@ -185,6 +191,12 @@ const DISPATCH_CLAIM_MAX_AGE_MS = 5 * 60_000;
 const identity = (value: { backend: string; threadId: string }): string => JSON.stringify([value.backend, value.threadId]);
 const deliveryIdentity = (item: Pick<ThreadDependency, "backend" | "threadId" | "id">): string =>
   JSON.stringify([item.backend, item.threadId, item.id]);
+
+/** `org/repo#7` for a PR URL the forge parser reads, else the URL itself. */
+function describePrUrl(url: string): string {
+  const ref = parsePullRequestReferenceUrl(url);
+  return ref ? `${ref.org}/${ref.repo}#${ref.number}` : url;
+}
 
 export class ThreadDependencyCoordinator {
   private work = Promise.resolve();
@@ -217,8 +229,11 @@ export class ThreadDependencyCoordinator {
    * identity. Memory only: a note changes on events, and writes nothing.
    */
   private readonly admissionNotes = new Map<string, string>();
-  /** When each wait last asked for its passes-CI PRs to be re-read. */
-  private readonly freshCiRequestedAt = new Map<string, number>();
+  /**
+   * When each wait last asked for each of its passes-CI PRs to be re-read, by
+   * PR URL. A PR the owner could not read spent no read and has no entry.
+   */
+  private readonly freshCiRequestedAt = new Map<string, Map<string, number>>();
 
   constructor(private readonly options: Options) {}
 
@@ -1137,8 +1152,7 @@ export class ThreadDependencyCoordinator {
       // budget for nothing. Its gate opening re-evaluates and asks then.
       const blocked = this.admissionBlock(next);
       if (blocked) return note(blocked);
-      this.requestFreshCi(next, persistedEvidence);
-      return note(STALE_CI_ADMISSION);
+      return note(await this.requestFreshCi(next, persistedEvidence));
     }
     if (!current || current.status !== "ready") return note();
     if (this.options.canDispatch?.(current) === false) return note(this.admissionBlock(current));
@@ -1241,20 +1255,49 @@ export class ThreadDependencyCoordinator {
   }
 
   /**
-   * Asks the owner to re-read every passes-CI PR this wait follows, at most
-   * once a minute per wait, so a failed read is retried on a later event.
+   * Asks the owner to re-read the passes-CI PRs this wait follows, each at
+   * most once a minute, so a failed read is retried on a later event. Every
+   * PR due is asked for together: one evaluation then sees them all fresh.
+   * A PR the owner reports unreadable spent no read, so it is asked for on
+   * every evaluation until it can be read. Returns the wait's admission note:
+   * the first unreadable PR and why, or the recheck in progress.
    */
-  private requestFreshCi(item: ThreadDependency, evidence: readonly ThreadDependencyEvidence[]): void {
+  private async requestFreshCi(item: ThreadDependency, evidence: readonly ThreadDependencyEvidence[]): Promise<string> {
     const refresh = this.options.refreshPrStatus;
-    if (!refresh) return;
+    if (!refresh) return STALE_CI_ADMISSION;
     const key = deliveryIdentity(item);
-    const last = this.freshCiRequestedAt.get(key);
-    if (last !== undefined && last <= this.now() && this.now() - last < CURRENT_STATUS_MAX_AGE_MS) return;
     const urls = [...new Set(evidence.flatMap((entry) => entry.condition.when === "ci_passed" && entry.state === "satisfied" && entry.prUrl
       ? [entry.prUrl] : []))];
-    if (!urls.length) return;
-    this.freshCiRequestedAt.set(key, this.now());
-    refresh(urls);
+    if (!urls.length) return STALE_CI_ADMISSION;
+    const now = this.now();
+    const previous = this.freshCiRequestedAt.get(key);
+    const requested = new Map([...previous ?? []].filter(([url, at]) =>
+      urls.includes(url) && at <= now && now - at < CURRENT_STATUS_MAX_AGE_MS));
+    // Every PR unreadable at the last ask has no entry, so it is asked again.
+    const asked = urls.filter((url) => !requested.has(url));
+    const unreadable = new Map<string, string>();
+    if (asked.length) {
+      let reported: readonly ThreadDependencyUnreadablePr[] = [];
+      try {
+        reported = await refresh(asked) ?? [];
+      } catch {
+        // An owner that cannot answer named no cause; the wait asks again later.
+      }
+      for (const { prUrl, reason } of reported) {
+        if (asked.includes(prUrl)) unreadable.set(prUrl, reason);
+      }
+      for (const url of asked) {
+        if (!unreadable.has(url)) requested.set(url, now);
+      }
+    }
+    if (requested.size) this.freshCiRequestedAt.set(key, requested);
+    else this.freshCiRequestedAt.delete(key);
+    // An "any" wait still fires on a readable PR; only all of them unreadable stops it.
+    const [first] = unreadable;
+    if (!first || (item.mode === "any" && unreadable.size < urls.length)) return STALE_CI_ADMISSION;
+    const others = unreadable.size - 1;
+    return `PR status for ${describePrUrl(first[0])}${others ? ` (and ${others} other PR${others === 1 ? "" : "s"})` : ""}`
+      + ` is not being checked: ${first[1]}`;
   }
 
   /**

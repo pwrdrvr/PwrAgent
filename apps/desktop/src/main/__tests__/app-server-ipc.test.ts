@@ -2399,21 +2399,70 @@ describe("app server ipc", () => {
     const service = appServerService as unknown as {
       prPollingScheduler?: { refreshNow: (prKeys: readonly string[]) => Promise<void> };
       backgroundPrPollingEnabled: boolean;
-      refreshDependencyPrStatus: (prUrls: readonly string[]) => void;
+      refreshDependencyPrStatus: (prUrls: readonly string[]) => Promise<{ prUrl: string; reason: string }[]>;
+      collectPrPollTargetsWithWatches: () => Promise<{ prKey: string }[]>;
     };
     const previous = { scheduler: service.prPollingScheduler, polling: service.backgroundPrPollingEnabled };
     const refreshNow = vi.fn(async (_prKeys: readonly string[]) => undefined);
     service.prPollingScheduler = { refreshNow };
     const pr: PrSummary = { provider: "github.com", org: "Fixture", repo: "Dependency-Observations", number: 7,
       url: "https://github.com/Fixture/Dependency-Observations/pull/7", state: "passing" };
+    const targets = vi.spyOn(service, "collectPrPollTargetsWithWatches")
+      .mockResolvedValue([{ prKey: buildPullRequestStatusKey(pr) }]);
     try {
       service.backgroundPrPollingEnabled = false;
-      service.refreshDependencyPrStatus([pr.url]);
+      await expect(service.refreshDependencyPrStatus([pr.url])).resolves.toEqual([
+        { prUrl: pr.url, reason: "background pull request status is off in Settings → Git." },
+      ]);
       expect(refreshNow).not.toHaveBeenCalled();
       service.backgroundPrPollingEnabled = true;
-      service.refreshDependencyPrStatus([pr.url]);
+      await expect(service.refreshDependencyPrStatus([pr.url])).resolves.toEqual([]);
       expect(refreshNow).toHaveBeenCalledExactlyOnceWith([buildPullRequestStatusKey(pr)]);
     } finally {
+      targets.mockRestore();
+      service.prPollingScheduler = previous.scheduler;
+      service.backgroundPrPollingEnabled = previous.polling;
+    }
+  });
+
+  it("reports a Continue After PR the poller does not list, with why, instead of asking for a read that never happens", async () => {
+    // `refreshNow` drops a key its full pass does not list. A PR whose only
+    // thread is in a paused project is one: the wait must name that cause.
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const service = appServerService as unknown as {
+      prPollingScheduler?: { refreshNow: (prKeys: readonly string[]) => Promise<void> };
+      backgroundPrPollingEnabled: boolean;
+      attachedPrsByThreadKey: Map<string, { backend: string; prs: PrSummary[] }>;
+      refreshDependencyPrStatus: (prUrls: readonly string[]) => Promise<{ prUrl: string; reason: string }[]>;
+      collectPrPollTargetsWithWatches: () => Promise<{ prKey: string }[]>;
+      threadKeyForgeAutomation: (threadKey: string) => unknown;
+      getOverlayStore: () => { listAllActiveThreadPrStatusWatches: () => Promise<unknown[]> };
+    };
+    const previous = { scheduler: service.prPollingScheduler, polling: service.backgroundPrPollingEnabled };
+    const refreshNow = vi.fn(async (_prKeys: readonly string[]) => undefined);
+    service.prPollingScheduler = { refreshNow };
+    service.backgroundPrPollingEnabled = true;
+    const pr = (number: number): PrSummary => ({ provider: "github.com", org: "fixture", repo: "dependency-reads", number,
+      url: `https://github.com/fixture/dependency-reads/pull/${number}`, state: "passing", lifecycleState: "open" });
+    const [polled, paused, untracked] = [pr(1), pr(2), pr(3)];
+    const threadKey = "codex:paused-project-thread";
+    service.attachedPrsByThreadKey.set(threadKey, { backend: "codex", prs: [paused] });
+    const targets = vi.spyOn(service, "collectPrPollTargetsWithWatches")
+      .mockResolvedValue([{ prKey: buildPullRequestStatusKey(polled) }]);
+    const automation = vi.spyOn(service, "threadKeyForgeAutomation")
+      .mockImplementation((key) => key === threadKey ? { paused: true, prWatches: true } : undefined);
+    const overlay = vi.spyOn(service, "getOverlayStore")
+      .mockReturnValue({ listAllActiveThreadPrStatusWatches: async () => [] });
+    try {
+      await expect(service.refreshDependencyPrStatus([polled.url, paused.url, untracked.url])).resolves.toEqual([
+        { prUrl: paused.url, reason: "its project is paused in Forge Automation." },
+        { prUrl: untracked.url, reason: "no active thread tracks it, so PwrAgent does not poll it." },
+      ]);
+      // Only the PR the poller lists is asked for.
+      expect(refreshNow).toHaveBeenCalledExactlyOnceWith([buildPullRequestStatusKey(polled)]);
+    } finally {
+      overlay.mockRestore(); automation.mockRestore(); targets.mockRestore();
+      service.attachedPrsByThreadKey.delete(threadKey);
       service.prPollingScheduler = previous.scheduler;
       service.backgroundPrPollingEnabled = previous.polling;
     }

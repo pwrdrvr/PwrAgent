@@ -4,7 +4,7 @@ import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadDependencyCondition } from "@pwragent/shared/contracts/thread-dependencies";
 import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
-import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
+import { STALE_CI_ADMISSION, ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 /**
@@ -22,6 +22,12 @@ import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
  * the wait with only the PR it fetched under a minute old, so an "all" wait
  * over PRs polled out of phase never fired, while its stored evidence showed
  * every prerequisite met.
+ *
+ * - Honesty: within a minute of the poller losing a prerequisite PR (its
+ *   project paused in Forge Automation), the wait names it instead of
+ *   claiming a recheck. The minute is a read asked for just before the pause.
+ *   Before that fix the forced read was silently dropped and the dialog
+ *   showed "Rechecking" for as long as the pause lasted.
  */
 
 const MINUTE = 60_000;
@@ -47,6 +53,8 @@ type Scenario = {
   busyUntil?: number;
   /** PR watches are held until then (polling off, or the project disallows watches). */
   blockedUntil?: number;
+  /** The poller cannot read this PR in [from, until): its project is paused. */
+  unreadable?: { index: number; from: number; until: number };
 };
 
 const prModel: fc.Arbitrary<PrModel> = fc.record({
@@ -65,12 +73,30 @@ const prModel: fc.Arbitrary<PrModel> = fc.record({
 
 const gateTime = fc.option(fc.integer({ min: 1, max: 120 }).map((ticks) => ticks * TICK + 7_000), { nil: undefined });
 
+/** The first poll of a PR that reads it green. */
+function firstGreenPoll(model: PrModel): number {
+  const first = model.phase * TICK;
+  return model.greenAt <= first ? first : first + Math.ceil((model.greenAt - first) / model.cadence) * model.cadence;
+}
+
 const scenario: fc.Arbitrary<Scenario> = fc.record({
   prs: fc.array(prModel, { minLength: 2, maxLength: 4, size: "max" }),
   refreshFailures: fc.integer({ min: 0, max: 2 }),
   mode: fc.constantFrom("all" as const, "any" as const),
   busyUntil: gateTime,
   blockedUntil: gateTime,
+  // The pause starts after the PR's first green read, so the wait holds a
+  // met PR the forced read cannot reach.
+  unreadable: fc.option(fc.record({
+    index: fc.integer({ min: 0, max: 3 }),
+    after: fc.integer({ min: 1, max: 20 }),
+    ticks: fc.integer({ min: 20, max: 80 }),
+  }), { nil: undefined }),
+}).map(({ unreadable, ...value }) => {
+  if (!unreadable) return value;
+  const index = unreadable.index % value.prs.length;
+  const from = firstGreenPoll(value.prs[index]!) + unreadable.after * TICK;
+  return { ...value, unreadable: { index, from, until: from + unreadable.ticks * TICK + 7_000 } };
 });
 
 const prUrl = (index: number) => `https://github.com/pwrdrvr/trading-system/pull/${30 + index}`;
@@ -99,11 +125,12 @@ beforeEach(() => {
 
 afterEach(() => { db.close(); removeTempStateDbDir(tempDir); });
 
-async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUntil }: Scenario): Promise<void> {
+async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUntil, unreadable }: Scenario): Promise<void> {
   let now = START;
   // Before its first poll a PR is known only from its attachment.
   const fetched = prs.map((model, index) => ({ pr: { ...truth(model, index, -1), headSha: undefined } as PrSummary, fetchedAt: 0 }));
-  const refreshRequests: { at: number; urls: string[] }[] = [];
+  /** Forced reads the poller made, by PR URL. */
+  const forcedReads = new Map<string, number[]>();
   let pendingRefresh: string[] = [];
   let failuresLeft = refreshFailures;
   /** The owner has seen a busy refusal, so it knows the thread is in a turn. */
@@ -111,6 +138,8 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
   const submits: { at: number; fetches: typeof fetched }[] = [];
   const consumer = `consumer-${++consumers}`;
   const elapsed = () => now - START;
+  const unreadableNow = (index: number) =>
+    unreadable?.index === index && elapsed() >= unreadable.from && elapsed() < unreadable.until;
   const agent = new ThreadDependencyCoordinator({
     store,
     now: () => now,
@@ -138,8 +167,12 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
         blocked: blockedUntil !== undefined && elapsed() < blockedUntil,
         busy: refused && busyUntil !== undefined && elapsed() < busyUntil,
       }).toEqual({ at: elapsed(), blocked: false, busy: false });
-      refreshRequests.push({ at: now, urls: [...urls] });
-      pendingRefresh.push(...urls);
+      // The owner reads only PRs its poller lists; it names the rest, and why.
+      const readable = urls.filter((url) => !unreadableNow(prs.findIndex((_, index) => prUrl(index) === url)));
+      for (const url of readable) forcedReads.set(url, [...forcedReads.get(url) ?? [], now]);
+      pendingRefresh.push(...readable);
+      return urls.filter((url) => !readable.includes(url))
+        .map((url) => ({ prUrl: url, reason: "its project is paused in Forge Automation." }));
     },
   });
   const conditions: ThreadDependencyCondition[] = prs.map((_, index) => ({
@@ -155,6 +188,21 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
     const met = shown.evidence.filter((entry) => entry.state === "satisfied").length;
     if (mode === "all" ? met < shown.evidence.length : met === 0) return;
     expect({ label, status: shown.status, admission: Boolean(shown.admission) }).toEqual({ label, status: shown.status, admission: true });
+    // A PR no read can reach is named, not shown as being rechecked, once a
+    // read asked for before the pause has aged out. An "any" wait can still
+    // fire on another met PR, so only its sole met PR counts.
+    const stuck = unreadable !== undefined && unreadableNow(unreadable.index) && elapsed() - unreadable.from >= MINUTE
+      && shown.evidence[unreadable.index]?.state === "satisfied" && (mode === "all" || met === 1);
+    if (stuck) {
+      expect({ label, admission: shown.admission }).not.toEqual({ label, admission: STALE_CI_ADMISSION });
+      // A held or busy wait names its gate first: no read is asked for then.
+      const gated = (blockedUntil !== undefined && elapsed() < blockedUntil)
+        || (refused && busyUntil !== undefined && elapsed() < busyUntil);
+      if (!gated) {
+        expect({ label, admission: shown.admission }).toEqual({ label, admission: expect.stringContaining(
+          `#${30 + unreadable.index} is not being checked: its project is paused in Forge Automation.`) });
+      }
+    }
   };
   const fetch = async (indexes: number[]) => {
     for (const index of indexes) fetched[index] = { pr: truth(prs[index]!, index, elapsed()), fetchedAt: now };
@@ -164,13 +212,14 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
   const stableGreen = prs.map((model) => model.push?.regreenAt ?? model.greenAt);
   const greenFrom = mode === "all" ? Math.max(...stableGreen) : Math.min(...stableGreen);
   const slowest = Math.max(...prs.map((model) => model.cadence));
-  const deadline = Math.max(greenFrom, busyUntil ?? 0, blockedUntil ?? 0) + (refreshFailures + 3) * (slowest + MINUTE);
+  const deadline = Math.max(greenFrom, busyUntil ?? 0, blockedUntil ?? 0, unreadable?.until ?? 0)
+    + (refreshFailures + 3) * (slowest + MINUTE);
   try {
     for (let step = 0; step * TICK <= deadline && submits.length === 0; step++) {
       now = START + step * TICK;
       const due = prs.flatMap((model, index) => {
         const offset = step * TICK - model.phase * TICK;
-        return offset >= 0 && offset % model.cadence === 0 ? [index] : [];
+        return offset >= 0 && offset % model.cadence === 0 && !unreadableNow(index) ? [index] : [];
       });
       if (due.length) await fetch(due);
       // A forced refresh is one batched read, a second after it is asked for.
@@ -194,6 +243,11 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
         await agent.handlePrEvent();
         explained(`watches resumed at ${elapsed()}`);
       }
+      // Resuming the project re-evaluates every wait, as the owner does.
+      if (unreadable?.until === elapsed()) {
+        await agent.handlePrEvent();
+        explained(`project resumed at ${elapsed()}`);
+      }
     }
 
     // Liveness: a wait whose PRs stay green fires.
@@ -203,9 +257,12 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
     const fresh = fetches.map(({ pr, fetchedAt }) => pr.checkState === "passing" && at - fetchedAt <= MINUTE);
     expect({ mode, fresh }).toEqual({ mode, fresh: mode === "all" ? fresh.map(() => true) : fresh.map((value) => value) });
     if (mode === "any") expect(fresh).toContain(true);
-    // Budget: a wait asks for at most one forced read a minute.
-    for (const [index, request] of refreshRequests.entries()) {
-      if (index > 0) expect(request.at - refreshRequests[index - 1]!.at).toBeGreaterThanOrEqual(MINUTE);
+    // Budget: a wait forces at most one read of each PR a minute. A PR that
+    // could not be read spent no read, so it is asked for again once readable.
+    for (const [url, reads] of forcedReads) {
+      for (const [index, at] of reads.entries()) {
+        if (index > 0) expect({ url, gap: at - reads[index - 1]! >= MINUTE }).toEqual({ url, gap: true });
+      }
     }
   } finally {
     // Runs share one store: a wait left waiting must not answer the next run's PR events.
@@ -266,6 +323,17 @@ describe("Continue After: passes-CI freshness across several PRs", () => {
       prs: [{ cadence: 300_000, phase: 0, greenAt: 0 }, { cadence: 300_000, phase: 8, greenAt: 0 }],
       refreshFailures: 0,
       busyUntil: 907_000,
+    });
+  });
+
+  it("names a PR whose project is paused instead of claiming a recheck, and fires once it resumes", async () => {
+    // #30 is green, then its project is paused before #31 turns green: the
+    // forced read cannot reach #30. Before the fix the wait said "Rechecking"
+    // for the whole pause.
+    await replay({
+      prs: [{ cadence: 150_000, phase: 0, greenAt: 0 }, { cadence: 150_000, phase: 5, greenAt: 0 }],
+      refreshFailures: 0,
+      unreadable: { index: 0, from: 15_000, until: 607_000 },
     });
   });
 
