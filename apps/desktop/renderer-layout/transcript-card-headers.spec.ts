@@ -26,6 +26,7 @@ const base: CardHeaderScenario = {
   chipTitle: TICKET_TITLE,
   launchSource: "handoff_task",
   setupFailed: false,
+  remote: false,
   summary: "Read the header layout",
   age: "today",
   theme: "dark",
@@ -65,6 +66,23 @@ const regressions: Array<{ name: string; scenario: CardHeaderScenario }> = [
     name: "an unbreakable word in a plan explanation wraps inside the copy",
     scenario: { ...base, width: 320, chipTitle: "#ENG-Rewrite", summary: "Wiederherstellungsprotokoll Rewrite", age: "older" },
   },
+  {
+    // Review: a 1 1 0 chip with an 80px min-width padded a short title out
+    // to an 80px pill.
+    name: "a short chip title keeps its own width",
+    scenario: { ...base, chipTitle: "#Fix" },
+  },
+  {
+    // Review: once the verb was gone the toggle kept shrinking, and its
+    // chevron and icon spilled onto the chip.
+    name: "a fork with a setup failure at the narrowest width keeps the toggle's icons in the toggle",
+    scenario: { ...base, width: 320, launchSource: "fork", setupFailed: true, age: "older" },
+  },
+  {
+    // Review: a remote thread's pop-out shared the chip's 80px floor.
+    name: "a remote thread's chip keeps a readable title beside its pop-out",
+    scenario: { ...base, width: 320, remote: true, setupFailed: true },
+  },
 ];
 
 const word = fc.constantFrom(
@@ -80,6 +98,7 @@ const scenarioArb: fc.Arbitrary<CardHeaderScenario> = fc.record({
   chipTitle: words(24).map((title) => `#ENG-${title}`),
   launchSource: fc.constantFrom("handoff_task", "create_instance_thread", "fork"),
   setupFailed: fc.boolean(),
+  remote: fc.boolean(),
   summary: words(18),
   age: fc.constantFrom("today", "yesterday", "older"),
   theme: fc.constantFrom("dark", "light"),
@@ -119,6 +138,10 @@ function violations(cards: CardHeaderMeasurement[]): string[] {
       if (item.right > card.card.right + near) {
         found.push(`${at}: ${item.name} ends at ${item.right}, past the card's ${card.card.right}`);
       }
+      // Nothing spills out of its own item onto the next one.
+      if (item.ownScrollWidth > item.ownClientWidth + 1) {
+        found.push(`${at}: ${item.name} content spills out (${item.ownScrollWidth} > ${item.ownClientWidth})`);
+      }
       // Cut text says so with an ellipsis. A flex or grid box never draws
       // one: its text sits in an anonymous item the property does not reach.
       if (
@@ -149,11 +172,20 @@ function violations(cards: CardHeaderMeasurement[]): string[] {
         }
       }
       // The chip stays readable rather than collapsing to its icon.
-      const chip = items.find((item) => /\bchip\b|thread-chip-group/.test(item.name));
+      const chip = items.find((item) => /\bthread-chip(-group)?\b/.test(item.name));
       if (!chip) {
         found.push(`${at}: no chip in the header`);
-      } else if (chip.clientWidth < 40) {
-        found.push(`${at}: chip label is ${chip.clientWidth}px wide, too narrow to read`);
+      } else {
+        // The chip stays readable while the verb or the status label still
+        // has width to give up; only past both may it go below that.
+        const giving = items.filter((item) => item !== chip && /__toggle|__label|rail-chip/.test(item.name));
+        if (chip.clientWidth < Math.min(40, chip.scrollWidth) && giving.some((item) => item.clientWidth > 0.5)) {
+          found.push(`${at}: chip label is ${chip.clientWidth}px wide while ${giving.map((item) => `${item.name} has ${item.clientWidth}px`).join(", ")}`);
+        }
+        // A short title keeps its own width: no empty pill past the label.
+        if (chip.chipSlack > 1) {
+          found.push(`${at}: chip runs ${chip.chipSlack}px past its contents`);
+        }
       }
     }
   }

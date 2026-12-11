@@ -30,6 +30,8 @@ export type CardHeaderScenario = {
   launchSource: "handoff_task" | "create_instance_thread" | "fork";
   /** Adds the "Setup failed" status chip to the launched card header. */
   setupFailed: boolean;
+  /** Launches on another machine, which adds the chip's remote-viewer pop-out. */
+  remote: boolean;
   /** The activity, plan, and review header text. */
   summary: string;
   /** How long ago the entries happened; older entries print a date too. */
@@ -52,6 +54,11 @@ export type CardHeaderMeasurement = {
     name: string;
     scrollWidth: number;
     clientWidth: number;
+    /** The item's own content against its own box, apart from any label. */
+    ownScrollWidth: number;
+    ownClientWidth: number;
+    /** Empty width at the end of a thread chip, past its last part. */
+    chipSlack: number;
     textOverflow: string;
     display: string;
     text: string;
@@ -86,6 +93,7 @@ function launch(scenario: CardHeaderScenario, id: string, occurredAt: number): T
       backend: "codex",
       threadId: `child-${id}`,
       ...(scenario.setupFailed ? { setupFailure: "Worktree setup script exited 1." } : {}),
+      ...(scenario.remote ? { instanceId: "fixture-peer", instanceLabel: "Linux VM" } : {}),
     },
   };
 }
@@ -206,6 +214,9 @@ const fixture = {
             name: `${index}:${element.className}`,
             scrollWidth: label.scrollWidth,
             clientWidth: label.clientWidth,
+            ownScrollWidth: element.scrollWidth,
+            ownClientWidth: element.clientWidth,
+            chipSlack: chipSlack(element),
             textOverflow: getComputedStyle(label).textOverflow,
             display: getComputedStyle(label).display,
             text: label.textContent ?? "",
@@ -233,6 +244,21 @@ const LEADS: Record<CardHeaderKind, string> = {
   plan: ".transcript-plan__summary",
   review: ".transcript-review__eyebrow",
 };
+
+/** How far a thread chip (or its group) runs past its own contents. */
+function chipSlack(element: HTMLElement): number {
+  const pill = element.matches(".thread-chip") ? element : element.querySelector<HTMLElement>(".thread-chip");
+  if (!pill) return 0;
+  const groupTail = element === pill ? 0 : box(element).right - box(element.lastElementChild!).right;
+  const style = getComputedStyle(pill);
+  const inset = Number.parseFloat(style.paddingRight) + Number.parseFloat(style.borderRightWidth);
+  // A range reaches the end of the pill's contents whether its title sits
+  // in a label element or directly in the pill.
+  const contents = document.createRange();
+  contents.selectNodeContents(pill);
+  const pillTail = box(pill).right - contents.getBoundingClientRect().right - inset;
+  return Math.max(groupTail, pillTail);
+}
 
 function contentBox(element: Element): Box {
   const outer = box(element);

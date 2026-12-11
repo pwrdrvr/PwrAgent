@@ -45200,6 +45200,7 @@ div.composer-error-row__toggle {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  container: launched-todo / inline-size;
   padding: 10px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -45222,18 +45223,45 @@ div.composer-error-row__toggle {
   gap: 8px;
 }
 
-/* A zero basis keeps the chip out of the shrink: it only grows, up to its
-   whole title, into the room the verb and the time leave. */
+/* The chip grows from an 80px floor, up to its whole title, into the room
+   the verb and the time leave. `max-width` also caps the floor, so a short
+   title keeps its own width instead of an 80px pill. The verb and the
+   status chip shrink 100 times faster, so they take any shortfall until
+   both are gone; only then (the narrowest Star Map card) does the chip go
+   below its floor. At the floor its title is already elided, so the
+   sliver it gives up before that is invisible. (A lone factor under 1
+   would absorb only that fraction of the shortfall, so the chip keeps 1.) */
 .transcript-launched-todo__header > .thread-chip-group,
 .transcript-launched-todo__header > .thread-chip {
-  flex: 1 1 0;
-  min-width: 80px;
+  flex: 1 1 80px;
+  /* The pill's 8px padding and 1px border each side never compress. */
+  min-width: 18px;
   max-width: max-content;
 }
 
-/* Past the chip's floor the verb and the status chip share the shortfall. */
+/* A remote thread's group also holds the 20px pop-out and its 2px gap;
+   the 80px floor is for the chip's own title. */
+.transcript-launched-todo__header > .thread-chip-group:has(> .thread-chip__popout) {
+  flex-basis: 102px;
+  min-width: 40px;
+}
+
+/* In the narrowest cards (a Star Map card near its 320px minimum) a remote
+   chip, the status chip, and a "Yesterday 12:00 PM" time cannot share one
+   row. The status chip goes: the red border and the failure text in the
+   card body still say setup failed. */
+@container launched-todo (max-width: 280px) {
+  .transcript-launched-todo__header > .rail-chip {
+    display: none;
+  }
+}
+
+/* Past the chip's floor the verb and the status label share the shortfall.
+   The status chip keeps its dot: 8px padding and 1px border each side, the
+   6px dot, and its 6px gap. */
 .transcript-launched-todo__header > .rail-chip {
-  min-width: 0;
+  flex-shrink: 100;
+  min-width: 30px;
 }
 
 .transcript-launched-todo__status-label {
@@ -45242,17 +45270,21 @@ div.composer-error-row__toggle {
   text-overflow: ellipsis;
 }
 
+/* Only the verb gives way: each floor is the icons and padding beside it
+   (toggle: 2px + 8px chevron + 6px gap + 13px icon + 4px), so a fully
+   elided verb never lets the icons spill onto the chip. */
 .transcript-launched-todo__toggle,
 .transcript-launched-todo__label {
   display: inline-flex;
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 0 100 auto;
+  min-width: 13px;
   align-items: center;
   gap: 6px;
   color: var(--text-secondary);
 }
 
 .transcript-launched-todo__toggle {
+  min-width: 33px;
   padding: 2px 4px 2px 2px;
   border: 0;
   border-radius: 4px;
