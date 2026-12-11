@@ -52,17 +52,30 @@ function installFonts(families: string[]) {
 }
 
 // local-fonts caches one answer per window, so each test loads it fresh.
-// Renders the Appearance card's Fonts and Text size groups together.
+// Renders the Appearance card's Interface and Editor groups.
 async function loadFontSettings() {
-  const { FontFields, TextSizeFields } = await import("../FontSettings");
+  const { TypeSettingsGroups } = await import("../FontSettings");
   return function FontSettings(props: { appearanceController: AppearanceController }) {
     return (
       <div className="settings-fields">
-        <FontFields appearanceController={props.appearanceController} />
-        <TextSizeFields appearanceController={props.appearanceController} />
+        <TypeSettingsGroups appearanceController={props.appearanceController} />
       </div>
     );
   };
+}
+
+/** The group labels and field labels in document order, so a test can say
+ *  which group a field sits under. */
+function groupedFieldLabels(container: HTMLElement): string[] {
+  return [
+    ...container.querySelectorAll(
+      ".settings-group-label, [role='radiogroup'], [role='combobox'], figcaption",
+    ),
+  ].map((node) =>
+    node.classList.contains("settings-group-label")
+      ? `# ${node.textContent}`
+      : node.getAttribute("aria-label") ?? node.textContent ?? "",
+  );
 }
 
 describe("Appearance fonts and text sizes", () => {
@@ -95,7 +108,25 @@ describe("Appearance fonts and text sizes", () => {
     expect(appearance.setFonts).toHaveBeenLastCalledWith({ editorWeight: "bold" });
   });
 
-  it("groups every text size together, each setting only its own axis", async () => {
+  it("groups each surface's font, weight and text size, with the preview under the editor's", async () => {
+    const FontSettings = await loadFontSettings();
+    const { container } = render(<FontSettings appearanceController={controller()} />);
+    expect(groupedFieldLabels(container)).toEqual([
+      "# Interface",
+      "Interface font",
+      "Interface weight",
+      "Sidebar text size",
+      "Transcript text size",
+      "Menu text size",
+      "# Editor",
+      "Editor font",
+      "Editor weight",
+      "Editor text size",
+      "Editor preview",
+    ]);
+  });
+
+  it("sets only the text-size axis that moved", async () => {
     const FontSettings = await loadFontSettings();
     const appearance = controller();
     render(<FontSettings appearanceController={appearance} />);
@@ -158,6 +189,62 @@ describe("Appearance fonts and text sizes", () => {
       ]);
     });
     expect(editorFont.textContent).toContain("Comic Code");
+    // The closed picker names the saved family, so the note says what draws.
+    expect(
+      screen.getByText(
+        "Comic Code isn't installed on this computer, so Geist Sans draws instead.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("names the interface font as the editor's stand-in only while it is installed", async () => {
+    installFonts(["Menlo", "Fira Sans"]);
+    const FontSettings = await loadFontSettings();
+    const { rerender } = render(
+      <FontSettings
+        appearanceController={controller({
+          interfaceFamily: "Fira Sans",
+          editorFamily: "Comic Code",
+        })}
+      />,
+    );
+    await screen.findByText(
+      "Comic Code isn't installed on this computer, so Fira Sans draws instead.",
+    );
+
+    rerender(
+      <FontSettings
+        appearanceController={controller({
+          interfaceFamily: "Avenir Next",
+          editorFamily: "Comic Code",
+        })}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "Avenir Next isn't installed on this computer, so Geist Sans draws instead.",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Comic Code isn't installed on this computer, so Geist Sans draws instead.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("says nothing about a missing font while the list is still loading", async () => {
+    Object.defineProperty(window, "queryLocalFonts", {
+      configurable: true,
+      value: vi.fn(() => new Promise(() => {})),
+    });
+    const FontSettings = await loadFontSettings();
+    render(
+      <FontSettings appearanceController={controller({ interfaceFamily: "Comic Code" })} />,
+    );
+    expect(screen.queryByText(/isn't installed/)).toBeNull();
+    expect(
+      screen.getAllByText("Listing the fonts installed on this computer…"),
+    ).not.toHaveLength(0);
   });
 
   it("says why only the default is offered when fonts cannot be listed", async () => {

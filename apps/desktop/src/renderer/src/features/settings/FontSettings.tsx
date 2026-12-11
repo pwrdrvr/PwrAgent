@@ -12,6 +12,7 @@ import type {
 import {
   SegmentedControl,
   SettingsField,
+  SettingsGroupLabel,
 } from "./SettingsLayout";
 
 /* One notch scale serves every text-size axis (sidebar titles, transcript
@@ -130,6 +131,8 @@ export function fontFamilyOptions(input: {
   return options;
 }
 
+const DEFAULT_FAMILY = "Geist Sans";
+
 function installedFontsHelp(installed: InstalledFonts): string | undefined {
   switch (installed.status) {
     case "loading":
@@ -141,42 +144,61 @@ function installedFontsHelp(installed: InstalledFonts): string | undefined {
   }
 }
 
-/**
- * The Fonts group of Settings → General → Appearance: a family and weight
- * for the interface and for the editor, from the fonts installed on this
- * machine. Their sizes are in the Text size group beside it. Every change
- * applies to the open windows on the click; the controller persists only the
- * field that moved.
- */
-export function FontFields(props: { appearanceController: AppearanceController }) {
-  const controller = props.appearanceController;
-  const fonts = controller.appearance.fonts;
-  const installed = useInstalledFonts();
-  const listHelp = installedFontsHelp(installed);
+/** Whether a saved family is known to be missing: the list was read and it
+ *  is not on it. While the list loads or cannot be read, nothing is known. */
+function isMissing(installed: InstalledFonts, family: string): boolean {
+  return (
+    family !== ""
+    && installed.status === "ready"
+    && !installed.families.includes(family)
+  );
+}
 
-  const interfaceOptions = useMemo(
+/**
+ * The note under a font picker: why the list is short, or, when the saved
+ * family is not installed, which font draws in its place. The closed picker
+ * still names the saved family, so without this note nothing on screen says
+ * the default is drawing instead.
+ */
+function fontFieldHelp(input: {
+  installed: InstalledFonts;
+  family: string;
+  fallback: string;
+}): string | undefined {
+  const listHelp = installedFontsHelp(input.installed);
+  if (listHelp) return listHelp;
+  if (isMissing(input.installed, input.family)) {
+    return `${input.family} isn't installed on this computer, so ${input.fallback} draws instead.`;
+  }
+  return undefined;
+}
+
+/**
+ * The Interface group of Settings → General → Appearance: the family and
+ * weight of the interface font, then each interface surface's text size,
+ * each scaling only its own surface. Every change applies to the open
+ * windows on the click; the controller persists only the field that moved.
+ */
+export function InterfaceTypeFields(props: {
+  appearanceController: AppearanceController;
+  installed: InstalledFonts;
+}) {
+  const controller = props.appearanceController;
+  const appearance = controller.appearance;
+  const fonts = appearance.fonts;
+  const installed = props.installed;
+
+  const options = useMemo(
     () => fontFamilyOptions({
       defaultOption: {
         value: "",
-        label: "Geist Sans",
+        label: DEFAULT_FAMILY,
         description: "PwrAgent default",
       },
       installed,
       current: fonts.interfaceFamily,
     }),
     [installed, fonts.interfaceFamily],
-  );
-  const editorOptions = useMemo(
-    () => fontFamilyOptions({
-      defaultOption: {
-        value: "",
-        label: "Same as interface",
-        description: fonts.interfaceFamily || "Geist Sans",
-      },
-      installed,
-      current: fonts.editorFamily,
-    }),
-    [installed, fonts.editorFamily, fonts.interfaceFamily],
   );
 
   return (
@@ -185,12 +207,16 @@ export function FontFields(props: { appearanceController: AppearanceController }
         label="Interface font"
         searchKeywords={["typeface", "font family"]}
         sub="Menus, the sidebar, Settings and transcript text. Code, paths and the terminal keep the monospace font."
-        help={listHelp}
+        help={fontFieldHelp({
+          installed,
+          family: fonts.interfaceFamily,
+          fallback: DEFAULT_FAMILY,
+        })}
         control={
           <Select
             aria-label="Interface font"
             className={FONT_PICKER_CLASS}
-            options={interfaceOptions}
+            options={options}
             value={fonts.interfaceFamily}
             onChange={(value) => {
               controller.setFonts({ interfaceFamily: value });
@@ -199,6 +225,7 @@ export function FontFields(props: { appearanceController: AppearanceController }
         }
       />
       <SettingsField
+        layout="trailing"
         label="Interface weight"
         searchKeywords={["bold"]}
         sub="Bold draws regular interface text heavier. Titles and labels keep their own weight, so they still stand out."
@@ -214,53 +241,6 @@ export function FontFields(props: { appearanceController: AppearanceController }
           />
         }
       />
-      <SettingsField
-        label="Editor font"
-        searchKeywords={["typeface", "font family", "composer"]}
-        sub="The reply box and the Star Map's compact composer, where you write to a thread."
-        help={listHelp}
-        control={
-          <Select
-            aria-label="Editor font"
-            className={FONT_PICKER_CLASS}
-            options={editorOptions}
-            value={fonts.editorFamily}
-            onChange={(value) => {
-              controller.setFonts({ editorFamily: value });
-            }}
-          />
-        }
-      />
-      <SettingsField
-        label="Editor weight"
-        searchKeywords={["bold", "composer"]}
-        sub="Bold draws the text you type heavier. Bold markdown still reads heavier than its line."
-        control={
-          <SegmentedControl
-            label="Editor weight"
-            options={WEIGHT_OPTIONS}
-            value={fonts.editorWeight}
-            onChange={(value) => {
-              controller.setFonts({ editorWeight: value });
-            }}
-          />
-        }
-      />
-    </>
-  );
-}
-
-/**
- * The Text size group of Settings → General → Appearance: every text-size
- * axis side by side, each scaling only its own surface, and a sample of the
- * editor under its own size.
- */
-export function TextSizeFields(props: { appearanceController: AppearanceController }) {
-  const controller = props.appearanceController;
-  const appearance = controller.appearance;
-  const fonts = appearance.fonts;
-  return (
-    <>
       <TextSizeField
         label="Sidebar text size"
         sub="Scales the thread and directory titles in the left sidebar. M is the tuned default; each notch moves the titles one pixel."
@@ -285,6 +265,81 @@ export function TextSizeFields(props: { appearanceController: AppearanceControll
           controller.setFonts({ interfaceTextSize: value });
         }}
       />
+    </>
+  );
+}
+
+/**
+ * The Editor group of Settings → General → Appearance: the family, weight
+ * and size of the text you write to a thread, with a sample under all three
+ * so each choice shows as it lands.
+ */
+export function EditorTypeFields(props: {
+  appearanceController: AppearanceController;
+  installed: InstalledFonts;
+}) {
+  const controller = props.appearanceController;
+  const fonts = controller.appearance.fonts;
+  const installed = props.installed;
+  // What the editor draws when it follows the interface: the interface
+  // family, unless that one is missing too.
+  const interfaceDraws = fonts.interfaceFamily
+    && !isMissing(installed, fonts.interfaceFamily)
+    ? fonts.interfaceFamily
+    : DEFAULT_FAMILY;
+
+  const options = useMemo(
+    () => fontFamilyOptions({
+      defaultOption: {
+        value: "",
+        label: "Same as interface",
+        description: interfaceDraws,
+      },
+      installed,
+      current: fonts.editorFamily,
+    }),
+    [installed, fonts.editorFamily, interfaceDraws],
+  );
+
+  return (
+    <>
+      <SettingsField
+        label="Editor font"
+        searchKeywords={["typeface", "font family", "composer"]}
+        sub="The reply box and the Star Map's compact composer, where you write to a thread."
+        help={fontFieldHelp({
+          installed,
+          family: fonts.editorFamily,
+          fallback: interfaceDraws,
+        })}
+        control={
+          <Select
+            aria-label="Editor font"
+            className={FONT_PICKER_CLASS}
+            options={options}
+            value={fonts.editorFamily}
+            onChange={(value) => {
+              controller.setFonts({ editorFamily: value });
+            }}
+          />
+        }
+      />
+      <SettingsField
+        layout="trailing"
+        label="Editor weight"
+        searchKeywords={["bold", "composer"]}
+        sub="Bold draws the text you type heavier. Bold markdown still reads heavier than its line."
+        control={
+          <SegmentedControl
+            label="Editor weight"
+            options={WEIGHT_OPTIONS}
+            value={fonts.editorWeight}
+            onChange={(value) => {
+              controller.setFonts({ editorWeight: value });
+            }}
+          />
+        }
+      />
       <TextSizeField
         label="Editor text size"
         sub="The reply box. M is the tuned default; each notch moves the text one pixel. The compact composer stays two pixels smaller."
@@ -302,6 +357,31 @@ export function TextSizeFields(props: { appearanceController: AppearanceControll
           once <code>pnpm test</code> passes.
         </p>
       </figure>
+    </>
+  );
+}
+
+/**
+ * The Interface and Editor groups of Settings → General → Appearance, from
+ * one read of the installed fonts. PwrAgent ships no extra fonts: the pickers
+ * offer what is installed on this machine.
+ */
+export function TypeSettingsGroups(props: {
+  appearanceController: AppearanceController;
+}) {
+  const installed = useInstalledFonts();
+  return (
+    <>
+      <SettingsGroupLabel>Interface</SettingsGroupLabel>
+      <InterfaceTypeFields
+        appearanceController={props.appearanceController}
+        installed={installed}
+      />
+      <SettingsGroupLabel>Editor</SettingsGroupLabel>
+      <EditorTypeFields
+        appearanceController={props.appearanceController}
+        installed={installed}
+      />
     </>
   );
 }

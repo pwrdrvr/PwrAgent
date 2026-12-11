@@ -25,7 +25,6 @@ import {
   SegmentedControl,
   SegmentedField,
   SettingsField,
-  SettingsGroupLabel,
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
@@ -33,7 +32,7 @@ import {
 } from "./SettingsLayout";
 import { DensityPicker } from "./DensityPicker";
 import { AlertNumberField } from "./PricingSettings";
-import { FontFields, TextSizeFields } from "./FontSettings";
+import { TypeSettingsGroups } from "./FontSettings";
 import { sourceBadge } from "./settings-fields";
 
 const CONTEXT_MOON_OPTIONS: Array<{
@@ -464,12 +463,9 @@ export function GeneralSettings(props: {
                 return props.onContextMoonChange(value);
               }}
             />
-            <SettingsGroupLabel>Fonts</SettingsGroupLabel>
-            <FontFields appearanceController={props.appearanceController} />
-            {/* Every text-size axis in one place: each scales only its own
-                surface, so they read best side by side. */}
-            <SettingsGroupLabel>Text size</SettingsGroupLabel>
-            <TextSizeFields appearanceController={props.appearanceController} />
+            {/* Type by surface: the interface's font, weight and text sizes,
+                then the editor's, with its preview under all three. */}
+            <TypeSettingsGroups appearanceController={props.appearanceController} />
           </div>
         </SettingsSection>
       ) : null}
