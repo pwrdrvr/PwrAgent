@@ -611,6 +611,7 @@ import { FederatedSearchService } from "./federated-search-service";
 import {
   collectFederationHostInfo,
   collectFederationLoadStatus,
+  readOrCreateFederationMachineId,
 } from "./federation-host-info";
 import { defaultInstanceLabel } from "./federation-instance-label";
 import {
@@ -1716,6 +1717,18 @@ export class DesktopFederationRuntime {
     return undefined;
   }
 
+  async prepareFactoryLocalIdentity(): Promise<void> {
+    this.ensureLocalInstanceId();
+    this.factoryLocalMachineId = await readOrCreateFederationMachineId();
+  }
+
+  factoryLocalIdentity(): { instanceId: FederationInstanceId; machineId?: string } {
+    return {
+      instanceId: this.ensureLocalInstanceId(),
+      machineId: this.factoryLocalMachineId ?? this.localHostInfo?.machineId,
+    };
+  }
+
   private durableTurnRequests?: DurableTurnRequestService;
   private unsubscribeDurableTurnEvents?: () => void;
   /** Which peer viewers sent input to each running turn on this owner. */
@@ -1908,6 +1921,7 @@ export class DesktopFederationRuntime {
   private instanceLabel?: string;
   private instanceNotes?: string;
   private localHostInfo?: FederationHostInfo;
+  private factoryLocalMachineId?: string;
   private listenUrl?: string;
   private gatewayUrl?: string;
   private gatewayInstanceId?: FederationInstanceId;
@@ -2413,6 +2427,7 @@ export class DesktopFederationRuntime {
     platform?: string;
   } {
     const host = this.localHostInfo;
+    const machineId = this.factoryLocalMachineId ?? host?.machineId;
     const isOutpost = host?.outpost?.kind === "outpost";
     const effectiveRole: FederationPeerRole = localMemberRole();
     const isContainedOutpost = isOutpost && effectiveRole === "contained";
@@ -2420,7 +2435,7 @@ export class DesktopFederationRuntime {
     const isInteractive = !isAlwaysOn && Boolean(process.versions.electron);
     return {
       instanceId: this.knownLocalInstanceId() ?? "local",
-      ...(host?.machineId ? { machineId: host.machineId } : {}),
+      ...(machineId ? { machineId } : {}),
       isOutpost,
       effectiveRole,
       isContainedOutpost,

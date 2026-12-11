@@ -420,6 +420,7 @@ export interface FactorySetupStepPaneProps {
   verifyCommands?: readonly string[];
   resolveOpenPrAuthority?: (ceiling: FactoryOpenPrAuthority) => FactoryOpenPrAuthority;
   intakeSources: readonly FactorySetupIntakeOption[];
+  connectionReceipt?: string;
   worktreePoolSize?: number;
   linearScope?: LinearScopeSelection;
   linearScopeFromRepo?: boolean;
@@ -610,6 +611,19 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
             {props.localOnly ? "Choose where Factory finds work for this checkout." : "Pick when a pull request opens, then where Factory finds work."}
           </p>
         </header>
+        {receipt.status === "ok" ? (
+          <div className="factory-setup-receipt factory-setup-receipt--compact" data-testid="factory-workflow-tracking-receipt">
+            <div className="factory-setup-receipt__head">
+              <FactoryStatusMark tone="done" />
+              <strong>Tracking {projectName}</strong>
+            </div>
+            <div className="factory-setup-receipt__line">
+              <span className="factory-mono">{receipt.checkout.path} · {receipt.checkout.branch}</span>
+              <span>{props.localOnly ? "Local delivery" : "GitHub pull requests"} · {ownerLabel}</span>
+            </div>
+            {props.connectionReceipt ? <p role="status">{props.connectionReceipt}</p> : null}
+          </div>
+        ) : null}
         {props.localOnly ? (
           <div className="factory-field factory-field--wide" data-testid="factory-local-delivery">
             <div className="factory-field__row">

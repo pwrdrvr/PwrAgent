@@ -648,7 +648,7 @@ it("re-lists registered projects when the window regains focus without reading G
   vi.stubGlobal("pwragent", { listFactoryProjects: projects, readFactoryProject: read, openFactoryThread: vi.fn() });
   render(<FactoryWindow />);
 
-  expect(await screen.findByRole("heading", { name: "Watch every change on its way to main" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "Track a repository to start" })).toBeVisible();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   await click(await screen.findByTestId("factory-scope"));
   expect(await screen.findByRole("button", { name: /^Aster\b/ })).toBeVisible();
@@ -716,7 +716,7 @@ it("clears the active project when only its pin survives a relist", async () => 
   autopilot.mockClear();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBeUndefined());
-  expect(autopilot).not.toHaveBeenCalled();
+  expect(autopilot.mock.calls).toEqual([[{ action: "owner_status" }]]);
 });
 
 it("selects the canonical checkout on each successful pick of a pinned subfolder", async () => {
@@ -2813,7 +2813,7 @@ it("queues cold-open focus_factory_item commands arriving before listFactoryProj
   });
 
   render(<FactoryWindow />);
-  await waitFor(() => expect(screen.getByText(/Add a project/i)).toBeVisible());
+  await waitFor(() => expect(screen.getByRole("heading", { name: "Track a repository to start" })).toBeVisible());
   await act(async () => {
     commandHandler!({
       requestId: "cmd-empty",

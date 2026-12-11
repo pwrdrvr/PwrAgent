@@ -619,6 +619,7 @@ const api: Partial<DesktopApi> = {
     mergeCommitSha: req.expectedHeadOid,
   }),
   factoryAutopilot: (async (req) => {
+    if (!("projectKey" in req)) return { held: true };
     if (req.action === "set_project_tracking") {
       projectsList = projectsList.map((p) => (p.key === req.projectKey ? { ...p, tracked: req.tracked } : p));
       return { ok: true, projectKey: req.projectKey, tracked: req.tracked };

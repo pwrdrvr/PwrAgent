@@ -239,6 +239,8 @@ export interface FactoryQueueRailProps {
   /** Sidebar repositories offered when Factory tracks nothing yet. */
   untrackedProjects?: readonly { key: string; label: string; slug?: string }[];
   trackingProjectKey?: string;
+  trackingBlocked?: boolean;
+  emptyLocalProjectName?: string;
   onTrackUntrackedProject?: (projectKey: string) => void;
   onAddProject?: () => void;
   needsGroups: ReturnType<typeof groupFactoryRailNeeds>;
@@ -296,6 +298,8 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     onBrowseRemotePrs,
     untrackedProjects,
     trackingProjectKey,
+    trackingBlocked,
+    emptyLocalProjectName,
     onTrackUntrackedProject,
     onAddProject,
     needsGroups: { visibleNeeds, quietNeeds, botNeedsCount },
@@ -452,7 +456,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
               localOnly={setupLocalOnly}
               onSelectStep={onSelectSetupStep}
             />
-          ) : setupComplete && !showTrackPrompt ? (
+          ) : setupComplete && !showTrackPrompt && !emptyLocalProjectName ? (
             <div className="factory-rail-empty" data-testid="factory-queue-watching">
               <h3>Nothing waiting on you</h3>
               <p>
@@ -465,8 +469,8 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
             <div className="factory-rail-empty" data-testid="factory-queue-empty">
               {showTrackPrompt ? (
                 <>
-                  <h3>Choose a project for Factory to track</h3>
-                  <p>Factory reads a repository&apos;s pull requests and sorts them by what each needs from you. Start with a folder your threads already use.</p>
+                  <h3>Track a repository to start</h3>
+                  <p>Factory can track any Git checkout. Local work lands on this Mac. GitHub projects can also use pull requests.</p>
                   <ul className="factory-rail-track-list" data-testid="factory-track-list">
                     {untrackedProjects!.slice(0, 6).map((repo) => {
                       const busy = trackingProjectKey === repo.key;
@@ -476,34 +480,39 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
                           {repo.slug ? <span className="factory-rail-track-row__slug factory-mono">{repo.slug}</span> : null}
                           <button
                             type="button"
-                            className="button button--secondary factory-btn--sm"
-                            aria-label={`Track ${repo.label}`}
-                            aria-disabled={busy || trackingProjectKey !== undefined ? "true" : undefined}
+                            className={`button button--${untrackedProjects!.length === 1 ? "primary" : "secondary"} factory-btn--sm`}
+                            aria-label={`Track this project, ${repo.label}`}
+                            aria-disabled={trackingBlocked || trackingProjectKey !== undefined ? "true" : undefined}
                             onClick={() => {
-                              if (trackingProjectKey === undefined) onTrackUntrackedProject?.(repo.key);
+                              if (!trackingBlocked && trackingProjectKey === undefined) onTrackUntrackedProject?.(repo.key);
                             }}
                           >
-                            {busy ? "Tracking…" : "Track"}
+                            {busy ? "Tracking…" : "Track this project"}
                           </button>
                         </li>
                       );
                     })}
                   </ul>
-                  {onAddProject ? (
-                    <button type="button" className="factory-rail-track-add" onClick={onAddProject}>
-                      <PlusIcon size={12} /> Add directory…
-                    </button>
-                  ) : null}
+                </>
+              ) : untrackedProjects && onAddProject ? (
+                <>
+                  <h3>Track a repository to start</h3>
+                  <p>Add a local Git checkout to use with Factory.</p>
+                  <button type="button" className="button button--primary" onClick={onAddProject}>
+                    <PlusIcon size={12} /> Add a Git checkout
+                  </button>
                 </>
               ) : (
                 <>
-                  <h3>Inbox zero</h3>
+                  <h3>{emptyLocalProjectName ? `${emptyLocalProjectName} has no local work yet` : "Inbox zero"}</h3>
                   <p>
-                    {activeBackgroundCount > 0
+                    {emptyLocalProjectName
+                      ? "Add a To-do in a project thread, or connect a tracker in Setup."
+                      : activeBackgroundCount > 0
                       ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
                       : "Nothing needs your decision right now."}
                   </p>
-                  <div className="factory-rail-empty__actions">
+                  {!emptyLocalProjectName ? <div className="factory-rail-empty__actions">
                     <button
                       type="button"
                       className="button button--secondary factory-btn--sm"
@@ -518,7 +527,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
                     >
                       Timeline
                     </button>
-                  </div>
+                  </div> : null}
                 </>
               )}
             </div>

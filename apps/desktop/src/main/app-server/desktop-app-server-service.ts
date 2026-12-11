@@ -62,7 +62,7 @@ import type {
   FactoryQueueUnsnoozeRequest,
 } from "@pwragent/shared/factory-proof";
 import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
-import { getExistingRuntimeFederationLeaseCoordinator } from "../runtime-federation-lease";
+import { getExistingRuntimeLeaseManager } from "../runtime-lease-manager";
 import { mergeFactoryGithubHead, performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import {
@@ -5562,7 +5562,7 @@ class DesktopAppServerService {
     const library = config?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
     const { steps } = resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow);
     const authority = factoryOpenPrAuthority(steps.find((step) => step.kind === "open_pr"));
-    if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld || !hasFactoryAutomaticWorkflowGrant(projectKey, config)
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld || !hasFactoryAutomaticWorkflowGrant(projectKey, config)
       || factoryDeliveryPolicyBranch(policy.source, remote) !== baseBranch
       || (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce")
       || authority !== (draft ? "auto_draft" : "auto_ready")) {
@@ -5578,7 +5578,7 @@ class DesktopAppServerService {
     const candidateProjectKey = request.ownerProjectKey ?? request.projectKey;
     const resolvedItem = await this.resolveOwnedLocalItemForAction(candidateProjectKey, request.backend, request.threadId);
     const ownedProjectKey = resolvedItem?.ownerProjectKey ?? resolvedItem?.projectKey ?? candidateProjectKey;
-    if (automatic && (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld
+    if (automatic && (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
       || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, getExistingDesktopConfigStore()?.read("factory"))
       || !resolvedItem?.disposition.auto || resolvedItem.headOid !== automatic.headOid
       || resolvedItem.disposition.nextStep?.step.id !== request.stepId
@@ -5648,7 +5648,7 @@ class DesktopAppServerService {
         openLocalPullRequest: (openReq) => this.openFactoryLocalPullRequestForOwner(openReq, automatic ? async (headOid) => {
           const current = await this.resolveOwnedLocalItemForAction(ownedProjectKey, request.backend, request.threadId);
           const step = current?.disposition.nextStep?.step;
-          if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld
+          if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
             || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, getExistingDesktopConfigStore()?.read("factory"))
             || !current?.disposition.auto || current.headOid !== automatic.headOid || headOid !== automatic.headOid
             || step?.id !== request.stepId || step.kind !== "open_pr" || Boolean(step.draft) !== automatic.draft) {
@@ -5667,7 +5667,7 @@ class DesktopAppServerService {
             authorize: automatic ? () => {
               const config = getExistingDesktopConfigStore()?.read("factory");
               const { policy } = effectiveFactoryPolicy(parsed, config?.projectPolicies?.[ownedProjectKey]);
-              if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, config)
+              if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, config)
                 || (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce")) {
                 throw new FactoryWorkflowAuthorityChanged("Factory Verify authority changed.");
               }
@@ -5709,7 +5709,7 @@ class DesktopAppServerService {
   }
 
   private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {
-    if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld) return;
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
     const config = getExistingDesktopConfigStore()?.read("factory");
     const item = items.find((candidate) => {
       const step = candidate.disposition.nextStep?.step;
@@ -5741,7 +5741,7 @@ class DesktopAppServerService {
   }
 
   private async advanceFactoryWorkflowAfterTurn(identity: { backend: AppServerBackendKind; threadId: string }) {
-    if (!getExistingRuntimeFederationLeaseCoordinator()?.snapshot().leaseHeld) return;
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
     const thread = getDesktopBackendRegistry().getCachedNavigationThread(identity);
     const projectKey = thread && normalizeFactoryLocalProjectKey(thread as NavigationThreadSummary);
     const config = getExistingDesktopConfigStore()?.read("factory");
@@ -6971,7 +6971,7 @@ class DesktopAppServerService {
     return cached.origin;
   }
 
-  async setFactoryProjectTracking(projectKey: string, tracked: boolean): Promise<void> {
+  async setFactoryProjectTracking(projectKey: string, tracked: boolean, requireOwner: () => void): Promise<void> {
     const config = getExistingDesktopConfigStore();
     const factoryConfig = config?.read("factory");
     const tracking = factoryConfig?.tracking;
@@ -6980,6 +6980,7 @@ class DesktopAppServerService {
       const normalizedKey = `repo:${remoteRepo.repositoryKey}`;
       const currentTracked = tracking?.[normalizedKey] === true;
       if (currentTracked === tracked) return;
+      requireOwner();
       await getDesktopSettingsService().writeConfigPatchTargeted({
         factory: { projectTracking: { projectKey: normalizedKey, tracked } },
       });
@@ -7049,6 +7050,7 @@ class DesktopAppServerService {
     const currentTracked = fromPinnedOnly ? false : isFactoryProjectTracked(projectKey, factoryConfig);
     if (currentTracked === tracked) return;
     if (tracked && !await readFactoryGitCheckout(candidatePath)) throw new Error("Select a local Git checkout.");
+    requireOwner();
     await getDesktopSettingsService().writeConfigPatchTargeted({ factory: { projectTracking: { projectKey, tracked } } });
   }
 
@@ -7591,8 +7593,8 @@ class DesktopAppServerService {
       }>;
     },
   ): Promise<FactoryRefineryAuthorityDecision> {
-    const repositoryKey = (await this.resolveCanonicalRepositoryKeyForProject(repositoryKeyOrProjectKey))
-      ?? repositoryKeyOrProjectKey.toLowerCase();
+    const canonicalKey = await this.resolveCanonicalRepositoryKeyForProject(repositoryKeyOrProjectKey);
+    const repositoryKey = canonicalKey ?? repositoryKeyOrProjectKey.toLowerCase();
     const { instanceId, instanceLabel, isAlwaysOn, contained } = this.localFactoryIdentity();
     const config = getExistingDesktopConfigStore();
     const localAssignment = config?.read("factory").refineryAssignments?.[repositoryKey];
@@ -7632,8 +7634,9 @@ class DesktopAppServerService {
     } catch {
       githubEnabled = true;
     }
-    const leaseHeld = options?.leaseHeld ?? true;
-    const localEligible = Boolean(hasLocalCheckout && leaseHeld && githubEnabled && !contained);
+    const leaseHeld = options?.leaseHeld ?? getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld;
+    const localOnly = !canonicalKey && repositoryKeyOrProjectKey.startsWith("directory:");
+    const localEligible = Boolean(hasLocalCheckout && leaseHeld && (localOnly || githubEnabled) && !contained);
     const peers = this.buildRefineryPeerObservations(repositoryKey, options?.livePeerOverrides);
 
     return evaluateFactoryRefineryAuthority({

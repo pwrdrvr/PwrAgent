@@ -17,13 +17,14 @@ const RUNTIME_BOOT_TIME_TOLERANCE_MS = 5_000;
  * federation and MCP connections keep their own leases because each can be
  * enabled, disabled or fail independently of the others.
  */
-export type RuntimeLeaseKind = "messaging" | "federation" | "mcp_connections" | "background";
+export type RuntimeLeaseKind = "messaging" | "federation" | "mcp_connections" | "background" | "factory";
 export type RuntimeLeaseClaim = "runtime" | "thread_owner";
 
 export type RuntimeLeaseHolder = {
   instanceId: string;
   processId?: number;
   cwdHint?: string;
+  deviceName?: string;
   startedAt?: number;
 };
 
@@ -43,6 +44,7 @@ export type RuntimeLeaseManagerOptions = {
   processId: number;
   startedAt: number;
   cwd: string;
+  deviceName?: string;
   now?: () => number;
   store: RuntimeLeaseStorage;
   runtimeIdentityIsAlive: (owner: AppRuntimeInstanceRecord) => boolean;
@@ -78,6 +80,7 @@ export class RuntimeLeaseManager {
   private readonly processId: number;
   private readonly startedAt: number;
   private readonly cwd: string;
+  private readonly deviceName?: string;
   private readonly now: () => number;
   private readonly store: RuntimeLeaseStorage;
   private readonly runtimeIdentityIsAlive: (
@@ -97,6 +100,7 @@ export class RuntimeLeaseManager {
     this.processId = options.processId;
     this.startedAt = options.startedAt;
     this.cwd = options.cwd;
+    this.deviceName = options.deviceName;
     this.store = options.store;
     this.systemBootedAt = options.systemBootedAt;
     this.runtimeIdentityIsAlive = options.runtimeIdentityIsAlive;
@@ -126,6 +130,7 @@ export class RuntimeLeaseManager {
         profileName: this.profileName,
         processId: this.processId,
         cwd: this.cwd,
+        deviceName: this.deviceName,
         startedAt: this.startedAt,
         desiredMessagingEnabled: params.desiredMessagingEnabled,
         effectiveMessagingEnabled: params.effectiveMessagingEnabled,
@@ -144,6 +149,16 @@ export class RuntimeLeaseManager {
   }
 
   acquire(kind: RuntimeLeaseKind, claim: RuntimeLeaseClaim = "runtime"): RuntimeLeaseAcquireResult {
+    return this.acquireWithOwner(kind, claim);
+  }
+
+  takeOverFactoryLease(expectedOwnerInstanceId: string): RuntimeLeaseAcquireResult {
+    return this.acquireWithOwner("factory", "runtime", expectedOwnerInstanceId);
+  }
+
+  private acquireWithOwner(
+    kind: RuntimeLeaseKind, claim: RuntimeLeaseClaim, expectedOwnerInstanceId?: string,
+  ): RuntimeLeaseAcquireResult {
     if (this.instanceExited) {
       this.heldLeases.delete(kind);
       this.claims.delete(kind);
@@ -152,7 +167,7 @@ export class RuntimeLeaseManager {
       return {
         acquired: false,
         holder: lease?.status === "active"
-          ? this.describeLeaseHolder(lease)
+          ? this.describeLeaseHolder(lease, kind)
           : {
               instanceId: this.instanceId,
               processId: this.processId,
@@ -176,7 +191,9 @@ export class RuntimeLeaseManager {
         this.ownerIsConclusivelyGone(owner),
       now: this.now(),
     };
-    const result = this.acquireStoredLease(kind, params);
+    const result = kind === "factory"
+      ? this.store.acquireFactoryLease({ ...params, expectedOwnerInstanceId })
+      : this.acquireStoredLease(kind, params);
     if (result.acquired) {
       this.heldLeases.add(kind);
       this.addClaim(kind, claim);
@@ -186,7 +203,7 @@ export class RuntimeLeaseManager {
     this.claims.delete(kind);
     return {
       acquired: false,
-      holder: this.describeLeaseHolder(result.holder),
+      holder: this.describeLeaseHolder(result.holder, kind),
     };
   }
 
@@ -221,7 +238,7 @@ export class RuntimeLeaseManager {
       && lease.status === "active"
       && lease.ownerInstanceId !== this.instanceId
       && this.holderIsAlive(lease)
-        ? this.describeLeaseHolder(lease)
+        ? this.describeLeaseHolder(lease, kind)
         : undefined;
     return {
       instanceId: this.instanceId,
@@ -306,7 +323,7 @@ export class RuntimeLeaseManager {
   }
 
   private acquireStoredLease(
-    kind: RuntimeLeaseKind,
+    kind: Exclude<RuntimeLeaseKind, "factory">,
     params: RuntimeLeaseAcquisition,
   ): MessagingLeaseAcquireResult {
     switch (kind) {
@@ -326,6 +343,7 @@ export class RuntimeLeaseManager {
       case "federation": return this.store.releaseFederationLease(params);
       case "mcp_connections": return this.store.releaseMcpConnectionsLease(params);
       case "background": return this.store.releaseBackgroundLease(params);
+      case "factory": return this.store.releaseFactoryLease(params);
     }
   }
 
@@ -335,17 +353,20 @@ export class RuntimeLeaseManager {
       case "federation": return this.store.getFederationLease();
       case "mcp_connections": return this.store.getMcpConnectionsLease();
       case "background": return this.store.getBackgroundLease();
+      case "factory": return this.store.getFactoryLease();
     }
   }
 
   private describeLeaseHolder(
     lease: MessagingRuntimeLeaseRecord,
+    kind: RuntimeLeaseKind,
   ): RuntimeLeaseHolder {
     const holder = this.store.getInstance(lease.ownerInstanceId);
     return {
       instanceId: lease.ownerInstanceId,
       ...(holder?.processId ? { processId: holder.processId } : {}),
       ...(holder?.cwdHint ? { cwdHint: holder.cwdHint } : {}),
+      ...(kind === "factory" && holder?.deviceName ? { deviceName: holder.deviceName } : {}),
       ...(holder?.startedAt ? { startedAt: holder.startedAt } : {}),
     };
   }

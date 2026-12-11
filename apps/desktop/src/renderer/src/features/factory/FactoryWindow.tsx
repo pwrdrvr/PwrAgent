@@ -139,6 +139,7 @@ import {
 } from "./FactoryAtlassianScope";
 import { FactoryProblemDetail, useFactoryReadHealth } from "./FactoryStallRecovery";
 import { useFactoryGuidedWorkspace } from "./useFactoryGuidedWorkspace";
+import { useFactoryOwnership } from "./useFactoryOwnership";
 import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
 import { FactoryLocalAutopilotPanel, formatFactoryProjectMarkdownExport } from "./FactoryPolicyPanel";
@@ -606,13 +607,9 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
 function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
   return (
     <div className="factory-initial factory-first-run">
-      <h1>Watch every change on its way to main</h1>
+      <h1>Track a repository to start</h1>
       {props.listError ? <p role="alert">Could not load registered projects.</p> : null}
-      <ol className="factory-steps">
-        <li><span><strong>Add a project.</strong> Choose a local Git checkout.</span></li>
-        <li><span><strong>Factory builds your morning queue.</strong> Ready pull requests, blockers, and reviews sort themselves cleanly.</span></li>
-        <li><span><strong>Decide in 30 seconds.</strong> Inspect the proof strip and merge, review, or fix in one click.</span></li>
-      </ol>
+      <p>Add a local Git checkout to use with Factory.</p>
       <div className="factory-actions">
         {props.adding ? (
           <button className="button button--primary" type="button" onClick={props.adding.add} disabled={props.adding.busy}>
@@ -738,6 +735,7 @@ function FactoryWorkspace(props: {
   }, []);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
+  const ownership = useFactoryOwnership(props.autopilot);
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
   const [workflowLibraryRefreshNonce, setWorkflowLibraryRefreshNonce] = useState(0);
   const [prePrReadState, setPrePrReadState] = useState(INITIAL_PREPR_READ_STATE);
@@ -2041,6 +2039,26 @@ function FactoryWorkspace(props: {
   const autoSetupStep = queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount < 4
     ? (selectedSetupStep ?? guided.setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track")
     : selectedSetupStep;
+  useEffect(() => {
+    if (autoSetupStep !== "workflow") return;
+    const refreshSetup = () => setAutopilotRefreshNonce((n) => n + 1);
+    window.addEventListener("focus", refreshSetup);
+    return () => window.removeEventListener("focus", refreshSetup);
+  }, [autoSetupStep]);
+  const connectedTrackerRef = useRef<{ projectKey: string; ids: Set<string> } | undefined>(undefined);
+  const [trackerReturnReceipt, setTrackerReturnReceipt] = useState<{ projectKey: string; text: string }>();
+  useEffect(() => {
+    if (!primaryProjectKey || !primaryDeliveryLoopSnapshot || autoSetupStep !== "workflow") return;
+    const trackers = guided.setupIntakeSources.filter((source) =>
+      source.connected && (source.kind === "linear" || source.kind === "atlassian"));
+    const previous = connectedTrackerRef.current;
+    connectedTrackerRef.current = { projectKey: primaryProjectKey, ids: new Set(trackers.map((source) => source.id)) };
+    if (previous?.projectKey !== primaryProjectKey) return;
+    const connected = trackers.filter((source) => !previous.ids.has(source.id));
+    if (connected.length > 0) {
+      setTrackerReturnReceipt({ projectKey: primaryProjectKey, text: `${connected.map((source) => source.label).join(" and ")} connected · back to step 2` });
+    }
+  }, [autoSetupStep, guided.setupIntakeSources, primaryDeliveryLoopSnapshot, primaryProjectKey]);
 
   const availableItemIds = useMemo(() => new Set(railItemById.keys()), [railItemById]);
   const availableProblemKeys = useMemo(() => new Set(guided.problems.map((p) => p.key)), [guided.problems]);
@@ -2847,7 +2865,7 @@ function FactoryWorkspace(props: {
   }, [applyScopeFilter, scopeFilter]);
 
   const handleTrackSidebarProject = useCallback((project: FactoryProjectOption) => {
-    if (trackingProjectKey) return;
+    if (trackingProjectKey || ownership.holder) return;
     if (!project.remoteOnly && ((project.requiresRegistration && project.tracked !== false) || !props.autopilot)) {
       props.adding?.addPath(project.path);
       return;
@@ -2872,11 +2890,12 @@ function FactoryWorkspace(props: {
       },
       (cause) => {
         setAutopilotError(cause instanceof Error ? cause.message : `Could not track ${project.label}.`);
+        void ownership.refresh();
       },
     ).finally(() => {
       setTrackingProjectKey(undefined);
     });
-  }, [fleet, online, projectKeys, props, showToast, trackingProjectKey]);
+  }, [fleet, online, ownership.holder, ownership.refresh, projectKeys, props, showToast, trackingProjectKey]);
 
   const handleUntrackSidebarProject = useCallback((project: FactoryProjectOption) => {
     if (trackingProjectKey || !props.autopilot) return;
@@ -3958,8 +3977,9 @@ function FactoryWorkspace(props: {
           onSelectScope={handleSelectScope}
           onCycleScopeProject={handleCycleScopeProject}
           onTrackProject={handleTrackSidebarProject}
-          onUntrackProject={props.autopilot ? handleUntrackSidebarProject : undefined}
+          onUntrackProject={props.autopilot && !ownership.holder ? handleUntrackSidebarProject : undefined}
           trackingProjectKey={trackingProjectKey}
+          trackingBlocked={Boolean(ownership.holder)}
           onAddProject={props.adding?.add}
           addingProject={props.adding?.busy}
           homeView={homeView}
@@ -4010,7 +4030,33 @@ function FactoryWorkspace(props: {
             {scopedRows.length > 0 ? `${fleet.error} Showing last confirmed evidence.` : fleet.error}
           </p>
         ) : null}
-        {autopilotError && props.overlay !== "policy" ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
+        {autopilotError && !ownership.holder && props.overlay !== "policy" ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
+        {ownership.holder ? (
+          <div className="factory-banner factory-owner-banner" data-testid="factory-owner-conflict">
+            <div role="status">
+              <strong>Owned by {ownership.holder.deviceName}</strong>
+              <p>One PwrAgent process tracks projects and dispatches work for this profile.</p>
+            </div>
+            <button
+              type="button"
+              className="button button--primary"
+              disabled={ownership.takingOver}
+              onClick={() => {
+                void ownership.takeOver().then((held) => {
+                  if (!held) return;
+                  setAutopilotError(undefined);
+                  props.onRefreshProjects();
+                  handleRefresh();
+                  showToast("This Mac now owns Factory");
+                }, (cause: unknown) => {
+                  showToast(cause instanceof Error ? cause.message : "Could not take over Factory.");
+                });
+              }}
+            >
+              Make this Mac the owner
+            </button>
+          </div>
+        ) : null}
 
         <div className="factory-v3-body">
           {homeView === "queue" ? (
@@ -4026,6 +4072,8 @@ function FactoryWorkspace(props: {
                 onBrowseRemotePrs={remotePrProjects.length > 0 ? () => props.setOverlay("remotePrs") : undefined}
                 untrackedProjects={untrackedSidebarProjects}
                 trackingProjectKey={trackingProjectKey}
+                trackingBlocked={Boolean(ownership.holder)}
+                emptyLocalProjectName={primaryLocalOnly && scopedProjects.length === 1 ? primaryProject?.label : undefined}
                 onTrackUntrackedProject={(key) => {
                   const target = props.pickerProjects.find((p) => p.key === key);
                   if (target) handleTrackSidebarProject(target);
@@ -4261,6 +4309,7 @@ function FactoryWorkspace(props: {
                       resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
                         ? resolvePrimaryOpenPr : undefined}
                       intakeSources={guided.setupIntakeSources}
+                      connectionReceipt={trackerReturnReceipt?.projectKey === primaryProject.key ? trackerReturnReceipt.text : undefined}
                       worktreePoolSize={props.deliveryLoop && !guided.setupReceipt.remote
                         ? primaryDeliveryLoopSnapshot?.config.worktreePoolSize ?? autopilotSnapshots[primaryProject.key]?.policy.worktreePoolSize ?? 0
                         : undefined}
@@ -4370,7 +4419,6 @@ function FactoryWorkspace(props: {
                               }
                             }
                             if (allOk) {
-                              guided.markWorkflowSaved(primaryProject.key);
                               if (primaryProjectKeyRef.current === primaryProject.key) {
                                 setSelectedSetupStep("dry-run");
                               }

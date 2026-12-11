@@ -1,5 +1,6 @@
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
+import { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
 import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
@@ -642,9 +643,16 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       },
     )
     : undefined;
+  const factoryProfileOwner = new FactoryProfileOwner(leaseManager, () => bootMode === "active-profile" && isRunning());
+  if (bootMode === "active-profile") {
+    await federationRuntime.prepareFactoryLocalIdentity();
+    factoryProfileOwner.recover();
+    ownerSubscriptions.add(() => { leaseManager.release("factory"); });
+  }
+  const factoryLeaseHeld = () => factoryProfileOwner.status().held;
   const factoryOwner = {
     federation: federationRuntime,
-    leaseHeld: () => federationLease.snapshot().leaseHeld,
+    leaseHeld: factoryLeaseHeld,
   };
   const factoryAdmission = resourceCheckouts && createOwnerFactoryAdmission({ ...factoryOwner, checkouts: resourceCheckouts });
   const factoryScaling = resourceCheckouts && lazyFactoryCommand(async () => {
@@ -653,7 +661,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   });
   const factoryOperator = bootMode === "active-profile" && !host.runtimePolicy?.factoryBuilderWorkspaceRoot;
   const factoryBranchReview = bootMode === "active-profile" && createOwnerFactoryBranchReview(
-    registry, federationRuntime, () => federationLease.snapshot().leaseHeld,
+    registry, federationRuntime, factoryLeaseHeld,
   );
   if (resourceCheckouts) registry.setResourceCheckoutHandler(
     createResourceCheckoutToolHandler(
@@ -870,7 +878,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     await factoryAutopilotPostMergeRef?.handleTransition(transition);
   };
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
-    leaseHeld: () => federationLease.snapshot().leaseHeld,
+    leaseHeld: factoryLeaseHeld,
+    profileOwner: factoryProfileOwner,
     resolveProjectRepository: (projectKey) => service.resolveFactoryProjectOrigin(projectKey),
     resolvePolicySelection: (projectKey) => service.resolveFactoryPolicySelection(projectKey),
     requireExactHeadReview: () => settings.resolveFactoryRequireExactHeadReview(),
@@ -879,7 +888,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       await settings.writeConfigPatchTargeted({ factory: { projectPolicy: { projectKey, patch } } });
       service.invalidateFactoryReviewPolicy(projectKey);
     },
-    setProjectTracking: (projectKey, tracked) => service.setFactoryProjectTracking(projectKey, tracked),
+    setProjectTracking: (projectKey, tracked) =>
+      service.setFactoryProjectTracking(projectKey, tracked, () => factoryProfileOwner.require()),
     readGuards: async (lookup) => evaluateProjectAutopilotGuards(lookup),
     readGuardsBatch: async (lookups) => evaluateProjectAutopilotGuardsBatch(lookups),
     resolveLinkedThreads: linkedThreads.readSnapshot,
@@ -997,7 +1007,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       });
       if (!snapshot) return;
       const { policy } = await factoryAutopilot!.readPolicy(projectKey);
-      if (!federationLease.snapshot().leaseHeld) return;
+      if (!factoryLeaseHeld()) return;
       let targetRun = run;
       if (!targetRun) {
         const created = factoryAutopilot!.engine.attachOrUpdateManualPr({
@@ -1166,7 +1176,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }
   if (factoryAutopilot) {
     const scheduler = startFactoryInventoryScheduler({
-      leaseHeld: () => federationLease.snapshot().leaseHeld && settings.isForgeEnabled("github"),
+      leaseHeld: () => factoryLeaseHeld() && settings.isForgeEnabled("github"),
+      recoverOwner: () => { factoryProfileOwner.recover(); },
       list: async () => {
         const factoryConfig = getDesktopConfigStore().read("factory");
         const launchpads = await getDesktopOverlayStore().listDirectoryLaunchpads();
@@ -1188,7 +1199,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         const allowed = () => active() && service.factoryAllowsBackgroundPolling(project.key);
         if (!allowed()) return;
         const refinery = await service.evaluateLocalFactoryRefineryAuthority(project.key, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         });
         if (!refinery.authorized) return;
         await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key, allowed), allowed, factoryAutopilot,
@@ -1211,14 +1222,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }),
       squashMergePullRequest: async ({ run, live, prNumber, prUrl, headOid }) => {
         const refinery = await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         });
         if (!refinery.authorized) {
           throw new Error(refinery.detail);
         }
         const mode = (await factoryAutopilot.readPolicy(run.projectKey)).policy.autopilot.mode;
         const current = factoryAutopilot.engine.readRun(run.projectKey, run.id);
-        if (!federationLease.snapshot().leaseHeld || (mode !== "semi_auto" && mode !== "enforce")
+        if (!factoryLeaseHeld() || (mode !== "semi_auto" && mode !== "enforce")
           || current?.clientMergeQueue?.status !== "merging" || current.clientMergeQueue.armedAt !== run.clientMergeQueue?.armedAt
           || current.headOid !== headOid || normalizeFactoryPrUrl(current.prUrl) !== normalizeFactoryPrUrl(prUrl) || current.repository !== run.repository) {
           throw new Error("Factory no longer authorizes this client merge.");
@@ -1284,12 +1295,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           provider: backend,
           callerOrigin: "factory",
         });
+        factoryProfileOwner.require();
         const started = await registry.startThread({
           backend,
           cwd: projectDir,
           directoryKey: run.projectKey,
           workMode: "local",
         });
+        factoryProfileOwner.require();
         await registry.submitTurnIfIdle({
           backend,
           threadId: started.threadId,
@@ -1309,6 +1322,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           provider: backend,
           callerOrigin: "factory",
         });
+        factoryProfileOwner.require();
         const started = await registry.startThread({
           backend,
           cwd: projectDir,
@@ -1322,7 +1336,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         });
         const worktreePath = state?.thread?.linkedDirectories.find((entry) => entry.kind === "worktree")?.worktreePath
           ?? projectDir;
-        const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+        const owner = localFactoryOwner(federationRuntime, factoryLeaseHeld);
         let approvalId: string | undefined;
         if (factoryAdmission && owner && worktreePath !== projectDir && run.source.kind === "issue") {
           const subject = factoryAdmissionSubject(run.projectKey, run.source.workItem);
@@ -1340,6 +1354,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           approvalId = armed.row.id;
           await factoryAdmission.command({ action: "dispatch", ...subject, brief });
         } else {
+          factoryProfileOwner.require();
           await registry.submitTurnIfIdle({
             backend,
             threadId: started.threadId,
@@ -1365,6 +1380,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           provider: backend,
           callerOrigin: "factory",
         });
+        factoryProfileOwner.require();
         const started = await registry.startThread({
           backend,
           cwd: projectDir,
@@ -1372,6 +1388,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           workMode: "worktree",
           requiredWorkMode: "worktree",
         });
+        factoryProfileOwner.require();
         await registry.submitTurnIfIdle({
           backend,
           threadId: started.threadId,
@@ -1384,14 +1401,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       onTransition: dispatchAutopilotTransition,
       isRefineryAuthorized: async (run) =>
         await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         }),
       onError: (message, details) => mainLog.warn(message, details),
     });
     factoryAutopilotLandingRef = createFactoryAutopilotLanding(factoryAutopilot.engine, {
       isRefineryAuthorized: async (run) =>
         await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         }),
       readGuards: (run) => evaluateProjectAutopilotGuards({
         projectKey: run.projectKey,
@@ -1414,7 +1431,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
       isRefineryAuthorized: async (run) =>
         await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         }),
       checkCommitAncestor: async ({ run, ancestorOid, descendantOid }) => {
         const projectDir = run.projectKey.startsWith("directory:")
@@ -1561,6 +1578,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         let threadId = target?.threadId;
         if (!threadId) {
           if (!projectDir) return undefined;
+          factoryProfileOwner.require();
           const started = await registry.startThread({
             backend,
             cwd: projectDir,
@@ -1571,6 +1589,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           threadId = started.threadId;
           targetRef = buildThreadUrl({ threadId: started.threadId, backend });
         }
+        factoryProfileOwner.require();
         const submitted = await registry.submitTurnIfIdle({
           backend,
           threadId,
@@ -2097,7 +2116,7 @@ wireOwnerRendererEvents();
     }));
   }
 
-  const federationStarted = getDesktopFederationRuntime().restart().catch((error) => {
+  void getDesktopFederationRuntime().restart().catch((error) => {
     mainLog.error("federation runtime failed during startup", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -2256,26 +2275,19 @@ wireOwnerRendererEvents();
     });
     const linearTracker = createLinearFactoryTracker(linearClient);
     const resolveDeliveryLoopHostLabel = (): string | undefined => {
-      const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+      const owner = localFactoryOwner(federationRuntime, factoryLeaseHeld);
       return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
         || owner?.machineId;
     };
-    const readKnownLocalInstanceId = (): string | undefined => (
-      typeof federationRuntime.knownLocalInstanceId === "function"
-        ? federationRuntime.knownLocalInstanceId()
-        : typeof federationRuntime.localFederationInstanceId === "function"
-          ? federationRuntime.localFederationInstanceId()
-          : undefined
-    );
     const deliveryLoopStore = createFactoryDeliveryLoopStorage();
     const { pool, recoverPool, unsubscribe } = wireFactoryWorktreePool({
       registry, deliveryLoopStore,
-      leaseHeld: () => isRunning() && federationLease.snapshot().leaseHeld,
+      leaseHeld: factoryLeaseHeld,
       readRepoPolicy: factoryAutopilot ? (projectKey) => factoryAutopilot.readPolicy(projectKey) : undefined,
       readDeliveryRemote: (projectKey) => service.resolveFactoryDeliveryRemoteName(projectKey),
     });
     ownerSubscriptions.add(unsubscribe);
-    void federationStarted.then(recoverPool);
+    void recoverPool();
     const deliveryLoopPlacement = createFactoryFederationPlacementService({
       localIdentity: () => {
         const fedCfg = config.read("federation");
@@ -2283,7 +2295,7 @@ wireOwnerRendererEvents();
         const localPlacement = typeof federationRuntime.localPlacementHostInfo === "function"
           ? federationRuntime.localPlacementHostInfo()
           : {
-            instanceId: readKnownLocalInstanceId() ?? "local",
+            instanceId: federationRuntime.localFederationInstanceId(),
             isOutpost: false,
             effectiveRole: "full" as const,
             isContainedOutpost: false,
@@ -2302,7 +2314,7 @@ wireOwnerRendererEvents();
       },
       evaluateRefineryAuthority: async (projectKey) =>
         await service.evaluateLocalFactoryRefineryAuthority(projectKey, {
-          leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+          leaseHeld: factoryLeaseHeld(),
         }),
       readDeliveryLoopConfig: (projectKey) => deliveryLoopStore.readConfig(projectKey),
       listPersistedIssues: (projectKey) => deliveryLoopStore.listIssues(projectKey),
@@ -2383,6 +2395,7 @@ wireOwnerRendererEvents();
               throw new Error("The adopted thread is no longer using its Factory checkout.");
             }
           }
+          factoryProfileOwner.require();
           return await registry.submitTurnIfIdle({
             backend,
             threadId,
@@ -2414,22 +2427,26 @@ wireOwnerRendererEvents();
               projectKey, issueId: issue.id, branch: branchName ?? factoryPoolBranchName(issue.key, issue.id), backend,
             });
           }
-          const started = await registry.startThread({
-            backend,
-            cwd: projectDir,
-            directoryKey: projectKey,
-            workMode: startWorkMode,
-            ...(factoryCheckout ? { factoryCheckout } : {}),
-            ...(startWorkMode === "worktree"
-              ? {
-                requiredWorkMode: "worktree" as const,
-                ...(branchName ? { branchName } : {}),
-              }
-              : {}),
-          }).catch(async (error) => {
+          let started: Awaited<ReturnType<typeof registry.startThread>>;
+          try {
+            factoryProfileOwner.require();
+            started = await registry.startThread({
+              backend,
+              cwd: projectDir,
+              directoryKey: projectKey,
+              workMode: startWorkMode,
+              ...(factoryCheckout ? { factoryCheckout } : {}),
+              ...(startWorkMode === "worktree"
+                ? {
+                  requiredWorkMode: "worktree" as const,
+                  ...(branchName ? { branchName } : {}),
+                }
+                : {}),
+            });
+          } catch (error) {
             await factoryCheckout?.workspace.rollback?.();
             throw error;
-          });
+          }
           const worktreePath = startWorkMode === "worktree"
             ? factoryCheckout?.workspace.cwd ?? registry.getCachedThreadSummary({ backend, threadId: started.threadId })
               ?.linkedDirectories
@@ -2485,6 +2502,7 @@ wireOwnerRendererEvents();
               });
               if (!verified) throw new Error("Cannot verify the adopted thread's remote Factory checkout.");
             }
+            factoryProfileOwner.require();
             await remote.startTurn({
               backend: remoteBackendKind,
               threadId: rawThreadId,
@@ -2511,6 +2529,7 @@ wireOwnerRendererEvents();
           throw new Error(`Remote peer '${hostLabel}' returned an invalid ownerProjectKey '${ownerProjectKey}'.`);
         }
         const backendKind = await dispatchBackend(localProjectKey);
+        factoryProfileOwner.require();
         const started = await remote.startThread({
           backend: backendKind,
           cwd: remoteCwd,
@@ -2523,6 +2542,7 @@ wireOwnerRendererEvents();
             }
             : {}),
         });
+        factoryProfileOwner.require();
         await remote.startTurn({
           backend: backendKind,
           threadId: started.threadId,
@@ -2646,7 +2666,7 @@ wireOwnerRendererEvents();
       readTaskStatus: deliveryLoopPlacement.readTaskStatus,
       checkOperatorReply: async (checkInput) => {
         const parsed = parseThreadUrl(checkInput.threadId);
-        const localId = readKnownLocalInstanceId();
+        const localId = federationRuntime.localFederationInstanceId();
         if (parsed?.instanceId && parsed.instanceId !== localId) {
           const remote = federationRuntime.remoteBackend({ scope: "remote", instanceId: parsed.instanceId });
           const response = await remote.readThread({
@@ -2669,11 +2689,12 @@ wireOwnerRendererEvents();
       store: deliveryLoopStore,
       worktreePool: pool,
       dagStore: factoryWorkItemDag,
-      leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),
-      localInstanceId: readKnownLocalInstanceId() ?? "local",
+      leaseHeld: factoryLeaseHeld,
+      requireOwnerLease: () => factoryProfileOwner.require(),
+      localInstanceId: federationRuntime.localFederationInstanceId(),
       evaluateRefineryAuthority: async (projectKey) =>
         await service.evaluateLocalFactoryRefineryAuthority(projectKey, {
-          leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+          leaseHeld: factoryLeaseHeld(),
         }),
       checkLeaseReality: deliveryLoopPlacement.checkLeaseReality,
       releaseCpuCheckout: deliveryLoopPlacement.releaseCpuCheckout,
@@ -2694,7 +2715,7 @@ wireOwnerRendererEvents();
         armAutoMerge: deliveryLoopWiring.ports.armAutoMerge
           ? async (input) => {
             const refinery = await service.evaluateLocalFactoryRefineryAuthority(input.projectKey, {
-              leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+              leaseHeld: factoryLeaseHeld(),
             });
             if (!refinery.authorized) {
               throw new Error(refinery.detail);

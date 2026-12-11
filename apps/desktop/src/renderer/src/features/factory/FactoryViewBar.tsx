@@ -114,6 +114,7 @@ export interface FactoryViewBarProps {
   /** One click on a tracked project: neutral → only these → hidden → neutral. */
   onCycleScopeProject?: (projectKey: string) => void;
   onTrackProject?: (project: FactoryProjectOption) => void;
+  trackingBlocked?: boolean;
   onUntrackProject?: (project: FactoryProjectOption) => void;
   trackingProjectKey?: string;
   onAddProject?: () => void;
@@ -155,6 +156,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectScope,
     onCycleScopeProject,
     onTrackProject,
+    trackingBlocked,
     onUntrackProject,
     trackingProjectKey,
     onAddProject,
@@ -342,7 +344,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
       if (trimmedQuery.length > 0 && sortedFilteredTracked.length > 0) {
         onSelectScope(sortedFilteredTracked[0]!.key);
         onToggleScopeMenu(false);
-      } else if (trimmedQuery.length > 0 && sortedFilteredUntracked.length > 0) {
+      } else if (!trackingBlocked && trimmedQuery.length > 0 && sortedFilteredUntracked.length > 0) {
         const repository = sortedFilteredUntracked[0]!.project;
         if (onTrackProject) onTrackProject(repository);
         else onSelectScope(repository.key);
@@ -476,18 +478,21 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       ? `${project.origin.owner}/${project.origin.repository} (${peerHostHint})`
                       : peerHostHint)
                     : project.path;
-                  const metaText = count !== undefined
+                  const localOnlyLabel = project.isGitRepository && !project.origin ? "Local only" : undefined;
+                  const projectStatus = localOnlyLabel && !readError && !count
+                    ? "No local work yet"
+                    : count !== undefined
                     ? `${count} ${count === 1 ? "PR" : "PRs"}`
                     : readError !== undefined
                       ? "Couldn't load"
                       : busy && visible
                         ? "Loading…"
                         : "Not loaded";
+                  const metaText = `Tracked · ${projectStatus}`;
                   // Tri-state, so `aria-pressed` cannot describe it: the name
                   // carries the state and what the next click does. It opens
                   // with the row's visible text, word for word, so speech
                   // input can name it (WCAG 2.5.3, axe label-content-name-mismatch).
-                  const localOnlyLabel = project.isGitRepository && !project.origin ? "Local only" : undefined;
                   const visibleText = [project.label, pathHint, localOnlyLabel, metaText].filter(Boolean).join(" ");
                   const stateText = state === "include"
                     ? "selected"
@@ -573,7 +578,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       : "";
                     const metaText = isTracking
                       ? "Tracking…"
-                      : peerHint || (checkoutCount > 1 ? `${checkoutCount} checkouts` : "");
+                      : ["Untracked", peerHint || (checkoutCount > 1 ? `${checkoutCount} checkouts` : "")].filter(Boolean).join(" · ");
                     const tooltipText = project.remoteOnly
                       ? (slug ? `${slug} · ${peerHint}` : peerHint)
                       : project.path;
@@ -589,12 +594,12 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         className="factory-scope-row factory-scope-row--filter factory-scope-row--track tooltip-target"
                         data-tooltip={tooltipText}
                         data-busy={isTracking ? "true" : undefined}
-                        aria-disabled={isTracking ? "true" : undefined}
+                        aria-disabled={isTracking || trackingBlocked ? "true" : undefined}
                         aria-label={isTracking
                           ? `${visibleText}, not tracked yet.`
                           : `${visibleText}, not tracked. Click to track it.`}
                         onClick={() => {
-                          if (isTracking) return;
+                          if (isTracking || trackingBlocked) return;
                           if (onTrackProject) onTrackProject(project);
                           else onSelectScope(project.key);
                         }}

@@ -246,6 +246,7 @@ CREATE TABLE IF NOT EXISTS app_runtime_instances (
   process_id                  INTEGER NOT NULL,
   cwd_hint                    TEXT,
   cwd_hash                    TEXT,
+  device_name                 TEXT,
   started_at                  INTEGER NOT NULL,
   heartbeat_at                INTEGER NOT NULL,
   exited_at                   INTEGER,
@@ -3356,6 +3357,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
 
     if (!tableColumnExists(db, "app_runtime_instances", "cwd_hash")) {
       db.exec("ALTER TABLE app_runtime_instances ADD COLUMN cwd_hash TEXT");
+    }
+    if (!tableColumnExists(db, "app_runtime_instances", "device_name")) {
+      db.exec("ALTER TABLE app_runtime_instances ADD COLUMN device_name TEXT");
     }
     db.exec(`
 CREATE INDEX IF NOT EXISTS idx_app_runtime_instances_profile_cwd_hash

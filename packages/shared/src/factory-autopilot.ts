@@ -642,12 +642,24 @@ export interface FactoryAutopilotSyncPrInput {
   hasLinkedThread?: boolean;
 }
 
+export type FactoryProfileOwnerStatus = {
+  held: boolean;
+  holder?: { runtimeInstanceId: string; deviceName: string; processId?: number };
+};
+
+type FactoryProfileOwnerCommand =
+  | { action: "owner_status" }
+  | { action: "take_over_owner"; expectedOwnerInstanceId: string };
+
 export type FactoryAutopilotCommandResult<C extends FactoryAutopilotCommand> =
-  C extends { action: "snapshot" | "update_local_policy" } ? FactoryAutopilotProjectSnapshot
+  C extends FactoryProfileOwnerCommand ? FactoryProfileOwnerStatus
+    : C extends { action: "snapshot" | "update_local_policy" } ? FactoryAutopilotProjectSnapshot
     : C extends { action: "set_project_tracking" } ? { tracked: boolean }
     : unknown;
 
-export type FactoryAutopilotCommand =
+export type FactoryAutopilotCommand = FactoryProfileOwnerCommand | FactoryProjectAutopilotCommand;
+
+export type FactoryProjectAutopilotCommand =
   | { action: "update_local_policy"; projectKey: string; patch: FactoryLocalProjectPolicy }
   | { action: "set_project_tracking"; projectKey: string; tracked: boolean }
   | { action: "snapshot"; projectKey: string; repository?: string }

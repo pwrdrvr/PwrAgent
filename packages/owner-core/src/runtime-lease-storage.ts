@@ -14,6 +14,7 @@ export type AppRuntimeInstanceRecord = {
   processId: number;
   cwdHint?: string;
   cwdHash?: string;
+  deviceName?: string;
   startedAt: number;
   heartbeatAt: number;
   exitedAt?: number;
@@ -57,6 +58,7 @@ export interface RuntimeLeaseStorage {
     processId: number;
     cwd?: string;
     cwdHash?: string;
+    deviceName?: string;
     startedAt: number;
     desiredMessagingEnabled: boolean;
     effectiveMessagingEnabled?: boolean;
@@ -75,12 +77,15 @@ export interface RuntimeLeaseStorage {
   acquireFederationLease(params: RuntimeLeaseAcquisition): FederationLeaseAcquireResult;
   acquireMcpConnectionsLease(params: RuntimeLeaseAcquisition): McpConnectionsLeaseAcquireResult;
   acquireBackgroundLease(params: RuntimeLeaseAcquisition): BackgroundLeaseAcquireResult;
+  acquireFactoryLease(params: RuntimeLeaseAcquisition & { expectedOwnerInstanceId?: string }): MessagingLeaseAcquireResult;
   releaseMessagingLease(params: { instanceId: string; now: number }): boolean;
   releaseFederationLease(params: { instanceId: string; now: number }): boolean;
   releaseMcpConnectionsLease(params: { instanceId: string; now: number }): boolean;
   releaseBackgroundLease(params: { instanceId: string; now: number }): boolean;
+  releaseFactoryLease(params: { instanceId: string; now: number }): boolean;
   getMessagingLease(): MessagingRuntimeLeaseRecord | undefined;
   getFederationLease(): FederationRuntimeLeaseRecord | undefined;
   getMcpConnectionsLease(): McpConnectionsRuntimeLeaseRecord | undefined;
   getBackgroundLease(): BackgroundRuntimeLeaseRecord | undefined;
+  getFactoryLease(): MessagingRuntimeLeaseRecord | undefined;
 }

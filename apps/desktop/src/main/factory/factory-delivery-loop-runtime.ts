@@ -408,6 +408,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
   store?: FactoryDeliveryLoopStore;
   dagStore?: FactoryWorkItemDagStore;
   leaseHeld(): boolean;
+  requireOwnerLease?(): void;
   readRepoThreads?: (projectKey: string) => Promise<readonly FactoryRepoThread[]>;
   readLinearTeamKey?: (projectKey: string) => Promise<string | undefined>;
   readLinearScopeOptions?: (teamKey: string | undefined, signal: AbortSignal) => Promise<FactoryLinearScopeOptions>;
@@ -2395,6 +2396,7 @@ export function createFactoryDeliveryLoopRuntime(
   }
 
   function requireLease(): void {
+    if (options.requireOwnerLease) return options.requireOwnerLease();
     if (!options.leaseHeld()) {
       throw new Error("Factory delivery loop mutations require the active owner profile lease.");
     }
@@ -2554,6 +2556,7 @@ export function createFactoryDeliveryLoopRuntime(
     const scopeRevision = linearScopeRevisionByProject.get(input.projectKey);
     const scopeChanged = () => linearScopeRevisionByProject.get(input.projectKey) !== scopeRevision;
     const assertCurrentScope = () => {
+      requireLease();
       if (scopeChanged()) throw new Error("Linear scope changed while the delivery loop was applying its plan.");
     };
     const initialResolved = await resolveConfig(input.projectKey);
@@ -2713,6 +2716,7 @@ export function createFactoryDeliveryLoopRuntime(
 
     // Dry run: zero side effects and zero SQLite commits.
     if (tick.dryRun) {
+      requireLease();
       lastTickByProject.set(input.projectKey, tick);
       if (hydratedFromSync && syncWarnings.length === 0) {
         lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
@@ -3423,7 +3427,8 @@ export function createFactoryDeliveryLoopRuntime(
       }
       portsCompletedCleanly = firstPortError === undefined && !scopeChanged();
     } finally {
-      if (mutatedIssuesById.size > 0) {
+      const held = options.leaseHeld();
+      if (held && mutatedIssuesById.size > 0) {
         const mutatedIssues = [...mutatedIssuesById.values()];
         // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
         store.saveIssuesBatch(input.projectKey, mutatedIssues);
@@ -3436,7 +3441,7 @@ export function createFactoryDeliveryLoopRuntime(
           });
         }
       }
-      if (portsCompletedCleanly && hydratedFromSync && (fullLinearSync || githubFullSync) && syncWarnings.length === 0) {
+      if (held && portsCompletedCleanly && hydratedFromSync && (fullLinearSync || githubFullSync) && syncWarnings.length === 0) {
         store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
       }
     }
@@ -3444,6 +3449,7 @@ export function createFactoryDeliveryLoopRuntime(
     if (firstPortError !== undefined) {
       throw firstPortError;
     }
+    requireLease();
 
     // For targeted manual ticks (`input.issues`), merge updated issues over all
     // persisted project issues so sibling pipeline/backlog rows never vanish
@@ -3595,6 +3601,7 @@ export function createFactoryDeliveryLoopRuntime(
   }
 
   async function evaluateTick(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0]) {
+    requireLease();
     if (inFlightByProject.has(input.projectKey)) {
       throw new Error(`A delivery loop tick is already running for project '${input.projectKey}'.`);
     }

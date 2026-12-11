@@ -7,6 +7,7 @@ import {
 } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
 import { deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import {
   deriveFactoryDryRunPlan,
@@ -26,6 +27,7 @@ import { FactoryBacklogView } from "../src/renderer/src/features/factory/Factory
 import { FactoryFleetHealthStrip } from "../src/renderer/src/features/factory/FactoryFleetHealthStrip";
 import { FactoryLocalAutopilotPanel } from "../src/renderer/src/features/factory/FactoryPolicyPanel";
 import { FactoryLocalDrawer } from "../src/renderer/src/features/factory/FactoryLocalDrawer";
+import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
 import { useModalDialog } from "../src/renderer/src/lib/useModalDialog";
 import {
   FactorySetupChecklist,
@@ -781,6 +783,7 @@ function GuidedSetupSceneApp() {
 
 declare global {
   interface Window {
+    returnFromTrackerSettings?: () => void;
     guidedSetupInvariants?: {
       checkGeometry: (surface: string) => InvariantViolation[];
       checkPopover: (selector: string, surface: string) => InvariantViolation[];
@@ -818,4 +821,50 @@ window.guidedSetupInvariants = {
   },
 };
 
-createRoot(document.getElementById("root")!).render(<GuidedSetupSceneApp />);
+function setupProfileOwnerScene() {
+  const dormer: FactoryProjectOption = {
+    key: "directory:/Projects/Dormer", path: "/Projects/Dormer", label: "Dormer", isGitRepository: true,
+  };
+  let tracked = scene === "s1-settings-return";
+  let held = scene !== "s1-owner-conflict";
+  let linearConnected = false;
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "queue", scope: "all" }),
+  );
+  window.returnFromTrackerSettings = () => {
+    linearConnected = true;
+    window.dispatchEvent(new Event("focus"));
+  };
+  Reflect.set(window, "pwragent", {
+    listFactoryProjects: async () => [{ ...dormer, tracked }],
+    openFactoryThread: async () => undefined,
+    readFactoryProject: async () => ({
+      projectKey: dormer.key,
+      authority: { source: "local_owner_git", observedAt: NOW },
+      inventory: "observed", truncated: false, pullRequests: [],
+    }),
+    factoryAutopilot: async (request: FactoryAutopilotCommand) => {
+      if (request.action === "take_over_owner" && request.expectedOwnerInstanceId === "studio") held = true;
+      if (request.action === "owner_status" || request.action === "take_over_owner") {
+        return held ? { held } : { held, holder: { runtimeInstanceId: "studio", deviceName: "Studio Mac" } };
+      }
+      if (request.action === "set_project_tracking") {
+        if (!held) throw new Error("Factory requires the active owner lease.");
+        tracked = request.tracked;
+        return { tracked };
+      }
+    },
+    factoryDeliveryLoop: async () => ({
+      projectKey: dormer.key,
+      config: defaultFactoryDeliveryLoopConfig(dormer.key),
+      linearConnected,
+      availableTrackers: { local: true, linear: linearConnected },
+      issues: [], warnings: [],
+    }),
+  });
+}
+
+const profileOwnerScene = scene.startsWith("s1-");
+if (profileOwnerScene) setupProfileOwnerScene();
+createRoot(document.getElementById("root")!).render(profileOwnerScene ? <FactoryWindow /> : <GuidedSetupSceneApp />);

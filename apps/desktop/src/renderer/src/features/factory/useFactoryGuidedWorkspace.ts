@@ -67,7 +67,6 @@ export interface UseFactoryGuidedWorkspaceResult {
   fleetHealth: FactoryFleetHealth;
   problems: FactoryProblem[];
   markPlanReviewed: (projectKey: string, computedAt: number) => void;
-  markWorkflowSaved: (projectKey: string, savedAt?: number) => void;
   dismissSetup: (projectKey: string) => void;
   reopenSetup: (projectKey: string) => void;
 }
@@ -130,10 +129,6 @@ export function useFactoryGuidedWorkspace(
 
   const markPlanReviewed = useCallback((projectKey: string, computedAt: number) => {
     setSetupStateByProject(writeFactorySetupLocalState(projectKey, { planReviewedAt: Math.max(computedAt, Date.now()) }));
-  }, []);
-
-  const markWorkflowSaved = useCallback((projectKey: string, savedAt = Date.now()) => {
-    setSetupStateByProject(writeFactorySetupLocalState(projectKey, { workflowSavedAt: savedAt }));
   }, []);
 
   const dismissSetup = useCallback((projectKey: string) => {
@@ -265,7 +260,7 @@ export function useFactoryGuidedWorkspace(
     const firstReadSucceeded = localOnly || Boolean(fleetEntry?.inventory);
     const enabledCount = setupIntakeSources.filter((s) => s.connected && s.enabled).length;
     const workflowConfigured = Boolean(
-      localState?.workflowSavedAt
+      deliveryLoopSnapshot?.configSources?.trackers === "profile"
       || deliveryLoopSnapshot?.config.enrolled
       || autopilotSnapshot?.repoPolicyFound,
     );
@@ -285,7 +280,6 @@ export function useFactoryGuidedWorkspace(
       workflowConfigured,
       workflowSummary: `${timingLabel} · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
       enabledIntakeCount: enabledCount,
-      workflowSavedAt: localState?.workflowSavedAt,
       planComputedAt: setupPlan?.computedAt,
       planReviewedAt: localState?.planReviewedAt,
       dryRunSummary: `${dispatchCount} would dispatch`,
@@ -299,6 +293,7 @@ export function useFactoryGuidedWorkspace(
     autopilotSnapshot?.policy.autopilot.mode,
     autopilotSnapshot?.repoPolicyFound,
     deliveryLoopSnapshot?.config.enrolled,
+    deliveryLoopSnapshot?.configSources?.trackers,
     fleetEntry?.error,
     fleetEntry?.inventory,
     localOnly,
@@ -537,7 +532,6 @@ export function useFactoryGuidedWorkspace(
     fleetHealth,
     problems,
     markPlanReviewed,
-    markWorkflowSaved,
     dismissSetup,
     reopenSetup,
   };
