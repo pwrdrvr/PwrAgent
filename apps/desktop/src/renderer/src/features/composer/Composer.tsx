@@ -18083,6 +18083,15 @@ function useComposerController(props: ComposerProps) {
             Preparing image attachments…
           </p>
         ) : null}
+        {/* The draft stays on screen and selectable, so this line and the
+            `is-readonly` fill are what tell a sighted operator why a click
+            gets no caret. It sits with the other pre-send status lines,
+            above the box, not inside it. */}
+        {preparingSend ? (
+          <p className="composer__meta" role="status">
+            Preparing to send…
+          </p>
+        ) : null}
         {renderComposerAttachments()}
 
         {uploadingRemoteFileCount > 0 ? (
@@ -18184,17 +18193,6 @@ function useComposerController(props: ComposerProps) {
                 ? `$${draftHiddenSkills[0]} is hidden`
                 : `$${draftHiddenSkills[0]} and ${draftHiddenSkills.length - 1} more are hidden`}
               {" "}on this thread by the {profileName} profile. Codex won't load {draftHiddenSkills.length === 1 ? "it" : "them"}. The text is sent as written.
-            </p>
-          ) : null}
-
-          {/* The draft is deliberately still on screen and still selectable, so
-            the only thing distinguishing it from a live input is this line and
-            the `is-readonly` fill behind it. `aria-readonly` covers assistive
-            tech; nothing else covered a sighted operator, who would otherwise
-            click in, get no caret, and lose the keystrokes silently. */}
-          {preparingSend ? (
-            <p className="composer__meta composer__held-notice" role="status">
-              Message held while checks run. Select and copy still work.
             </p>
           ) : null}
 

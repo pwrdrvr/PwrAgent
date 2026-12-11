@@ -9717,7 +9717,7 @@ describe("Composer", () => {
     // aria-readonly alone left a sighted operator with a draft that still
     // looked editable and silently swallowed keystrokes.
     expect(container.querySelector(".composer-tiptap-input")).toHaveClass("is-readonly");
-    expect(screen.getByText(/Message held while checks run/)).toBeInTheDocument();
+    expect(screen.getByText(/Preparing to send/)).toBeInTheDocument();
     // The pill reports the wait with a spinner at full contrast.
     const pill = container.querySelector(".composer__send-split-pill");
     expect(pill).toHaveClass("is-preparing");
@@ -9727,7 +9727,7 @@ describe("Composer", () => {
     await act(async () => { check.resolve(false); });
     expect(container.querySelector(".composer-tiptap-input")).not.toHaveClass("is-readonly");
     expect(container.querySelector(".composer__send-split-pill")).not.toHaveClass("is-preparing");
-    expect(screen.queryByText(/Message held while checks run/)).toBeNull();
+    expect(screen.queryByText(/Preparing to send/)).toBeNull();
   });
 
   describe("dictation review regressions", () => {
