@@ -74414,14 +74414,22 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   transform: rotate(45deg);
 }
 
-.transcript-reasoning__static {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 24px;
-  color: var(--text-muted);
-  font-size: calc(var(--transcript-text-size) - 1px);
-  font-variant-numeric: tabular-nums;
+.transcript-reasoning--pending {
+  width: 100%;
+}
+
+.transcript-reasoning__toggle--pending {
+  flex: none;
+  margin-inline: -4px;
+  margin-block: -2px;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: var(--font-weight-regular);
+}
+
+.transcript-reasoning--pending .transcript-reasoning__label {
+  font-weight: inherit;
 }
 
 .transcript-reasoning__label {

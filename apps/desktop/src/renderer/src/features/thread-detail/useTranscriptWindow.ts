@@ -1,7 +1,11 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AppServerThreadReplayPagination } from "@pwragent/shared/contracts/normalized-app-server";
-import { appendTranscriptSnapshot } from "../../lib/transcript-append";
-import { isTranscriptAppend, segmentedTranscriptDisplay } from "../../lib/segmented-transcript";
+import { appendTranscriptSnapshot, replaceTranscriptTail } from "../../lib/transcript-append";
+import {
+  isTranscriptAppend,
+  isTranscriptTailRevision,
+  segmentedTranscriptDisplay,
+} from "../../lib/segmented-transcript";
 import {
   DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
   THREAD_HISTORY_PAGE_LIMIT,
@@ -133,6 +137,37 @@ export function useTranscriptWindow<Entry>(params: {
         visibleEntries: appendTranscriptSnapshot(prior.visible, added),
         windowStart: prior.windowStart,
       };
+    }
+    if (
+      sameThread
+      && prior.limit === limit
+      && prior.visible.length > 0
+      && isTranscriptTailRevision(prior.source, entries)
+    ) {
+      if (prior.source === entries) {
+        return {
+          contiguousStartEntry: prior.contiguousStartEntry,
+          pinnedEntryCount: prior.pinnedEntryCount,
+          pinnedEntryIndex: prior.pinnedEntryIndex,
+          visibleEntries: prior.visible,
+          windowStart: prior.windowStart,
+        };
+      }
+      const nextTail = entries.at(-1)!;
+      const tailIsSoleContiguous = prior.windowStart === entries.length - 1;
+      const canReusePinned =
+        prior.pinnedEntryCount === 0
+        || !tailIsSoleContiguous
+        || sameEntryIdentity(nextTail, prior.contiguousStartEntry);
+      if (canReusePinned) {
+        return {
+          contiguousStartEntry: tailIsSoleContiguous ? nextTail : prior.contiguousStartEntry,
+          pinnedEntryCount: prior.pinnedEntryCount,
+          pinnedEntryIndex: prior.pinnedEntryIndex,
+          visibleEntries: replaceTranscriptTail(prior.visible, nextTail),
+          windowStart: prior.windowStart,
+        };
+      }
     }
 
     const tailWindowStart = Math.max(0, entries.length - limit);

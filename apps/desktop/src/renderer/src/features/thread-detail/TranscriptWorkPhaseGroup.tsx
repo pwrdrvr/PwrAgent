@@ -37,6 +37,7 @@ type TranscriptWorkPhaseGroupProps = {
   entries: AppServerThreadEntry[];
   expanded: boolean;
   expandedActivityIds?: ReadonlySet<string>;
+  expandedReasoningIds?: ReadonlySet<string>;
   fileViewerContext?: MarkdownFileViewerContext;
   label: string;
   parentThreadId?: string;
@@ -46,6 +47,7 @@ type TranscriptWorkPhaseGroupProps = {
   threadLinkSource?: ThreadLinkSource;
   toggleKey?: string;
   onActivityExpandedChange?: (activityId: string, expanded: boolean) => void;
+  onReasoningExpandedChange?: (entryId: string, expanded: boolean) => void;
   onOpenImage?: (image: AppServerThreadImagePart) => void;
   onToggle: (toggleKey?: string) => void;
 };
@@ -127,8 +129,10 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
                 desktopApi: props.desktopApi,
                 entry: item.entry,
                 expandedActivityIds: props.expandedActivityIds,
+                expandedReasoningIds: props.expandedReasoningIds,
                 fileViewerContext: props.fileViewerContext,
                 onActivityExpandedChange: props.onActivityExpandedChange,
+                onReasoningExpandedChange: props.onReasoningExpandedChange,
                 onOpenImage: props.onOpenImage,
                 parentThreadId: props.parentThreadId ?? "",
                 parentThreadBackend: props.parentThreadBackend,
@@ -197,8 +201,10 @@ function renderEntry(params: {
   > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
   entry: AppServerThreadEntry;
   expandedActivityIds?: ReadonlySet<string>;
+  expandedReasoningIds?: ReadonlySet<string>;
   fileViewerContext?: MarkdownFileViewerContext;
   onActivityExpandedChange?: (activityId: string, expanded: boolean) => void;
+  onReasoningExpandedChange?: (entryId: string, expanded: boolean) => void;
   parentThreadId: string;
   parentThreadBackend?: AppServerBackendKind;
   skills: AppServerSkillSummary[];
@@ -238,10 +244,10 @@ function renderEntry(params: {
       desktopApi={params.desktopApi}
       directoryPaths={params.directoryPaths}
       entry={entry}
-      expanded={params.expandedActivityIds?.has(entry.id)}
+      expanded={(params.expandedReasoningIds ?? params.expandedActivityIds)?.has(entry.id)}
       fileViewerContext={params.fileViewerContext}
       instanceId={params.threadLinkSource?.instanceId}
-      onExpandedChange={params.onActivityExpandedChange}
+      onExpandedChange={params.onReasoningExpandedChange ?? params.onActivityExpandedChange}
       skills={params.skills}
       threadLinkSource={params.threadLinkSource}
     />
