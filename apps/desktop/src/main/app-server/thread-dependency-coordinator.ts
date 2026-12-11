@@ -132,6 +132,13 @@ type Options = {
   changed(dependency: ThreadDependency): Promise<void>;
   stackHold?: (dependency: ThreadDependency) => Promise<string | undefined>;
   canDispatch?: (dependency: ThreadDependency) => boolean;
+  /** Why `canDispatch` refused, in the operator's words, for Continue After. */
+  describeDispatchBlock?: (dependency: ThreadDependency) => string | undefined;
+  /**
+   * Re-read these PRs now, together, and report them through `handlePrEvent`.
+   * Fire and forget: a failed read leaves the wait to ask again later.
+   */
+  refreshPrStatus?: (prUrls: readonly string[]) => void;
   /**
    * The consumer's owner confirms it is idle: no turn this instance started
    * and none in progress in the provider's own thread read. Without it, a
@@ -171,6 +178,9 @@ type Options = {
 };
 
 const CURRENT_STATUS_MAX_AGE_MS = 60_000;
+/** Shown while met CI prerequisites wait for a status read under a minute old. */
+export const STALE_CI_ADMISSION = "Rechecking that CI is still green on the current heads before resuming.";
+const BUSY_ADMISSION = "Waiting for this thread's current turn to finish.";
 const DISPATCH_CLAIM_MAX_AGE_MS = 5 * 60_000;
 const identity = (value: { backend: string; threadId: string }): string => JSON.stringify([value.backend, value.threadId]);
 const deliveryIdentity = (item: Pick<ThreadDependency, "backend" | "threadId" | "id">): string =>
@@ -202,6 +212,13 @@ export class ThreadDependencyCoordinator {
   private readonly mergeBuildAnnouncedAt = new Map<string, number>();
   /** The merged PR each build check reads, from its latest evaluation. */
   private readonly mergeBuildPrs = new Map<string, PrSummary>();
+  /**
+   * Why each waiting or ready wait has not started its turn, by delivery
+   * identity. Memory only: a note changes on events, and writes nothing.
+   */
+  private readonly admissionNotes = new Map<string, string>();
+  /** When each wait last asked for its passes-CI PRs to be re-read. */
+  private readonly freshCiRequestedAt = new Map<string, number>();
 
   constructor(private readonly options: Options) {}
 
@@ -613,23 +630,31 @@ export class ThreadDependencyCoordinator {
     return this.mergeBuildPrs.get(prUrl);
   }
 
-  /** Adds each waiting run's or merge build's latest check to its evidence, in memory only. */
-  withCiRunObservations(dependencies: ThreadDependency[]): ThreadDependency[] {
-    if (!this.ciRuns.size && !this.mergeBuilds.size) return dependencies;
-    return dependencies.map((item) => !item.conditions.some((condition) => condition.ciRun || condition.when === "merge_build") ? item : {
-      ...item,
-      evidence: item.evidence.map((entry) => {
-        if (entry.state !== "waiting") return entry;
-        const observation = entry.condition.ciRun ? this.ciRuns.get(entry.condition.ciRun.url) : undefined;
-        if (observation) return { ...entry, ciRun: observation };
-        const build = entry.condition.when === "merge_build" && entry.prUrl ? this.mergeBuilds.get(entry.prUrl) : undefined;
-        return build ? { ...entry, mergeBuild: build } : entry;
-      }),
+  /**
+   * Adds what the owner holds only in memory: each waiting run's or merge
+   * build's latest check, and why a wait has not started its turn.
+   */
+  withLiveObservations(dependencies: ThreadDependency[]): ThreadDependency[] {
+    if (!this.ciRuns.size && !this.mergeBuilds.size && !this.admissionNotes.size) return dependencies;
+    return dependencies.map((item) => {
+      const admission = item.status === "waiting" || item.status === "ready"
+        ? this.admissionNotes.get(deliveryIdentity(item)) : undefined;
+      const noted = admission ? { ...item, admission } : item;
+      return !item.conditions.some((condition) => condition.ciRun || condition.when === "merge_build") ? noted : {
+        ...noted,
+        evidence: item.evidence.map((entry) => {
+          if (entry.state !== "waiting") return entry;
+          const observation = entry.condition.ciRun ? this.ciRuns.get(entry.condition.ciRun.url) : undefined;
+          if (observation) return { ...entry, ciRun: observation };
+          const build = entry.condition.when === "merge_build" && entry.prUrl ? this.mergeBuilds.get(entry.prUrl) : undefined;
+          return build ? { ...entry, mergeBuild: build } : entry;
+        }),
+      };
     });
   }
 
   private response(target: { backend: AppServerBackendKind; threadId: string }): ManageThreadDependenciesResponse {
-    const dependencies = this.withCiRunObservations(this.options.store.list(target.backend, target.threadId));
+    const dependencies = this.withLiveObservations(this.options.store.list(target.backend, target.threadId));
     return {
       dependencies,
       ...(dependencies.some((item) => item.conditions[0]?.when === "compaction_completed")
@@ -642,7 +667,7 @@ export class ThreadDependencyCoordinator {
   active(): ThreadDependency[] {
     // A waiting CI run or merge build carries its latest check, so rows and
     // PR cards can show it without asking for each thread's list.
-    return this.withCiRunObservations(this.options.store.active().map(({ continuation: _continuation, ...item }) => item));
+    return this.withLiveObservations(this.options.store.active().map(({ continuation: _continuation, ...item }) => item));
   }
 
   hasPendingLocalFiles(): boolean {
@@ -1088,7 +1113,8 @@ export class ThreadDependencyCoordinator {
     const quiet = success && item.wakeOn === "failure";
     const outcome = success ? "success" : failure ? "failure" : staleOnly && item.status === "ready" ? item.outcome : undefined;
     const evaluated = { ...item, conditions, evidence, outcome };
-    const held = hasCi && (success || failure) && Boolean(await this.options.stackHold?.(evaluated));
+    const holdReason = hasCi && (success || failure) ? await this.options.stackHold?.(evaluated) : undefined;
+    const held = Boolean(holdReason);
     const next: ThreadDependency = {
       ...item, conditions, evidence: persistedEvidence,
       status: quiet && !held ? "delivered" : success || failure || (staleOnly && item.status === "ready") ? "ready" : "waiting",
@@ -1096,19 +1122,45 @@ export class ThreadDependencyCoordinator {
       error: undefined,
     };
     const current = await this.save(item, next);
-    if (held || quiet || (!success && !failure)) return;
-    if (!current || current.status !== "ready" || this.options.canDispatch?.(current) === false) return;
+    const note = async (reason?: string) => await this.noteAdmission(current ?? next, reason);
+    if (held) return note(holdReason);
+    if (quiet) return note();
+    if (!success && !failure) {
+      // The stored evidence would release this wait; only CI status older
+      // than a minute holds it. PRs poll on their own cadences, so ask for
+      // every passes-CI PR together: one evaluation then sees them all fresh.
+      const confirmable = item.mode === "all"
+        ? persistedEvidence.every((entry) => entry.state === "satisfied")
+        : persistedEvidence.some((entry) => entry.state === "satisfied");
+      if (!confirmable) return note();
+      // A held or busy wait cannot start a turn, so a read now spends forge
+      // budget for nothing. Its gate opening re-evaluates and asks then.
+      const blocked = this.admissionBlock(next);
+      if (blocked) return note(blocked);
+      this.requestFreshCi(next, persistedEvidence);
+      return note(STALE_CI_ADMISSION);
+    }
+    if (!current || current.status !== "ready") return note();
+    if (this.options.canDispatch?.(current) === false) return note(this.admissionBlock(current));
     // onFailure=wait tolerates repairable CI failures; closure/cancellation
     // still surfaces as terminal rather than silently waiting forever.
-    if (current.outcome === "failure" && isRepairableDependencyFailure(current)) return;
+    if (current.outcome === "failure" && isRepairableDependencyFailure(current)) return note();
     // A card needs no idle consumer: it starts no turn.
-    if (threadDependencyDeliveryTarget(current) === "operator") return this.remind(current);
+    if (threadDependencyDeliveryTarget(current) === "operator") {
+      await note();
+      return this.remind(current);
+    }
     // CI wakes stay in this coordinator while busy so it can refresh evidence.
-    if (this.busyConsumers.has(identity(current))) return;
+    if (this.busyConsumers.has(identity(current))) return note(BUSY_ADMISSION);
     // A sibling claim may already have started this consumer. Do not admit
     // another saved plan until that uncertain delivery has been reviewed.
-    if (this.options.store.hasUncertainDelivery(current.backend, current.threadId)) return;
-    if ((current.conditions[0]?.localFile || current.conditions[0]?.resourceCheckout) && this.options.canClaimLocalFileWake?.() === false) return;
+    if (this.options.store.hasUncertainDelivery(current.backend, current.threadId)) {
+      return note("Another continuation on this thread needs delivery review first.");
+    }
+    if ((current.conditions[0]?.localFile || current.conditions[0]?.resourceCheckout) && this.options.canClaimLocalFileWake?.() === false) {
+      return note("Another PwrAgent instance owns this thread's wake.");
+    }
+    await note();
     const claim = { ...current, status: "dispatching" as const, dispatchOwnerPid: process.pid, updatedAt: this.now() };
     if (!this.options.store.replace(current, claim)) return;
     await this.options.changed(claim);
@@ -1138,7 +1190,10 @@ export class ThreadDependencyCoordinator {
         const restored = await this.save(claim, { ...claim, status: "ready" });
         // A refusal holds the consumer until its terminal or idle event, or
         // the owner confirming idle, admits the next ready wait.
-        if (restored && !evidenceChanged) this.busyConsumers.add(identity(claim));
+        if (restored && !evidenceChanged) {
+          this.busyConsumers.add(identity(claim));
+          await this.noteAdmission(restored, BUSY_ADMISSION);
+        }
         return;
       }
       await this.save(claim, { ...claim, status: "delivered", turnId: result.turnId });
@@ -1147,6 +1202,47 @@ export class ThreadDependencyCoordinator {
       // Retain the claim for review instead of retrying an uncertain side effect.
       await this.save(claim, { ...claim, error: `Continuation delivery needs review: ${error instanceof Error ? error.message : String(error)}` });
     }
+  }
+
+  /**
+   * Records why a wait has not started its turn and tells windows when that
+   * changes. A wait that is no longer waiting or ready keeps no note.
+   */
+  private async noteAdmission(item: ThreadDependency, reason?: string): Promise<void> {
+    const key = deliveryIdentity(item);
+    const live = item.status === "waiting" || item.status === "ready";
+    if (!live) this.freshCiRequestedAt.delete(key);
+    const next = live ? reason : undefined;
+    if (this.admissionNotes.get(key) === next) return;
+    if (next === undefined) this.admissionNotes.delete(key);
+    else this.admissionNotes.set(key, next);
+    await this.options.changed(item);
+  }
+
+  /** Why a met agent wait could not start its turn now, before any forge read. */
+  private admissionBlock(item: ThreadDependency): string | undefined {
+    if (this.options.canDispatch?.(item) === false) {
+      return this.options.describeDispatchBlock?.(item) ?? "PwrAgent is not starting continuations right now.";
+    }
+    if (threadDependencyDeliveryTarget(item) === "agent" && this.busyConsumers.has(identity(item))) return BUSY_ADMISSION;
+    return undefined;
+  }
+
+  /**
+   * Asks the owner to re-read every passes-CI PR this wait follows, at most
+   * once a minute per wait, so a failed read is retried on a later event.
+   */
+  private requestFreshCi(item: ThreadDependency, evidence: readonly ThreadDependencyEvidence[]): void {
+    const refresh = this.options.refreshPrStatus;
+    if (!refresh) return;
+    const key = deliveryIdentity(item);
+    const last = this.freshCiRequestedAt.get(key);
+    if (last !== undefined && last <= this.now() && this.now() - last < CURRENT_STATUS_MAX_AGE_MS) return;
+    const urls = [...new Set(evidence.flatMap((entry) => entry.condition.when === "ci_passed" && entry.state === "satisfied" && entry.prUrl
+      ? [entry.prUrl] : []))];
+    if (!urls.length) return;
+    this.freshCiRequestedAt.set(key, this.now());
+    refresh(urls);
   }
 
   /**
@@ -1217,6 +1313,11 @@ export class ThreadDependencyCoordinator {
       return old && JSON.stringify({ ...old, observedAt: 0 }) === JSON.stringify({ ...entry, observedAt: 0 }) ? old : entry;
     });
     if (JSON.stringify(previous) === JSON.stringify(next)) return previous;
+    if (next.status !== "waiting" && next.status !== "ready") {
+      // A claimed or ended wait has no admission to explain or confirm.
+      this.admissionNotes.delete(deliveryIdentity(next));
+      this.freshCiRequestedAt.delete(deliveryIdentity(next));
+    }
     next.updatedAt = this.now();
     if (!this.options.store.replace(previous, next)) return undefined;
     await this.options.changed(next);

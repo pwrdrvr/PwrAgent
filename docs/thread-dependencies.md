@@ -214,6 +214,14 @@ and the registered plan, and finished ones collapse under **History**. The
 prerequisite thread lists its dependents under **Waiting on this thread**,
 and every change notifies the waiting thread and each prerequisite thread.
 
+A card whose prerequisites all show met but whose wait has not fired reads
+**All N met · Not resumed yet**, and any waiting or ready card says why its
+turn has not started: CI is being rechecked, the thread is in a turn, a
+delivery needs review, PR watches or background pull request status are
+off, a stack holds the PR, or PwrAgent is still starting. The owner keeps
+that reason in memory and adds it to list responses as `admission`; it is
+never stored, and a change to it notifies windows without a database write.
+
 Uncertain deliveries leave the card list for one **Delivery review** section
 above it. Claims are grouped by exact error, and each group prints its error
 once in full, with its count and time range. A disclosure lists every
@@ -629,7 +637,18 @@ The coordinator serializes local events and uses a SQLite compare-and-swap
 to claim delivery across instances sharing a profile. Busy consumers retain
 readiness; their terminal turn event retries admission after rechecking the
 prerequisites. CI continuations wait outside the send queue until the owner
-can start them with current evidence. Stack holds follow the PR that supplied
+can start them with current evidence.
+
+A `ci_passed` prerequisite counts only on PR status read in the last
+minute. PRs poll on their own cadences (150 s warm, 300 s cold, four times
+longer while every window is hidden), so a PR event finds the other PRs'
+reads older than that. When stale CI status is all that holds a wait the
+stored evidence would release, the owner asks the PR poller to read every
+`ci_passed` PR of that wait together, ahead of its cadence and even when
+iceboxed. One evaluation then sees them all fresh. Each wait asks at most
+once a minute, and never while PR watches are held, the owner is starting
+or restarting, or its thread is in a turn; the event that clears that gate
+asks then. Each forced read spends the PR poller's normal token budget. Stack holds follow the PR that supplied
 the evidence, including when another thread owns that PR. A held CI success
 also leaves failure-only waits active. Dependencies leave unrelated manual
 messages alone.

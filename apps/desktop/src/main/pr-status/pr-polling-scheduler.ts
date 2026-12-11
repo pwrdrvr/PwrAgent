@@ -177,6 +177,12 @@ export class PrPollingScheduler {
    * itself (a turn completing in a background thread). Drained each tick.
    */
   private readonly pendingInteractionThreadKeys = new Set<string>();
+  /**
+   * PRs a caller needs read now, whatever their tier or cadence: Continue
+   * After confirming several green PRs together. Drained each full pass;
+   * the token budget and retry cooldowns still apply.
+   */
+  private readonly refreshNowKeys = new Set<string>();
   private timer: NodeJS.Timeout | undefined;
   private ticking = false;
   private tickPending = false;
@@ -213,6 +219,7 @@ export class PrPollingScheduler {
     this.tickPending = false;
     this.pendingTargetLists.clear();
     this.pendingInteractionThreadKeys.clear();
+    this.refreshNowKeys.clear();
     this.reconnectProbePending = false;
     this.reconnectProbeWaitingForBudget = false;
     this.lastReconnectProbeAt = Number.NEGATIVE_INFINITY;
@@ -235,6 +242,17 @@ export class PrPollingScheduler {
     for (const threadKey of threadKeys) {
       this.pendingInteractionThreadKeys.add(threadKey);
     }
+  }
+
+  /**
+   * Read these PRs on the next pass, ahead of other due PRs and regardless of
+   * cadence or icebox, so they come back together. One request per caller
+   * need: the caller rate-limits itself.
+   */
+  async refreshNow(prKeys: readonly string[]): Promise<void> {
+    if (prKeys.length === 0) return;
+    for (const prKey of prKeys) this.refreshNowKeys.add(prKey);
+    await this.tick();
   }
 
   /**
@@ -387,7 +405,7 @@ export class PrPollingScheduler {
       ? 1
       : HIDDEN_WINDOW_CADENCE_MULTIPLIER;
 
-    const due: { target: PrPollTarget; tier: PollablePrTier; lastPolledAt: number }[] = [];
+    const due: { target: PrPollTarget; tier: PollablePrTier; lastPolledAt: number; forced: boolean }[] = [];
     for (const target of targets) {
       // Transcript links keep closed PRs eligible: a closed PR can reopen.
       // Merged PRs need no recurring work.
@@ -420,24 +438,30 @@ export class PrPollingScheduler {
         lastInteractionAt: state.lastInteractionAt,
         now,
       });
-      if (tier === "icebox") {
+      const forced = drainInteractions && this.refreshNowKeys.has(target.prKey);
+      if (tier === "icebox" && !forced) {
         // Off the monitor list entirely — no cadence, no budget, no request.
         continue;
       }
-      const cadence = TIER_CADENCE_MS[tier] * cadenceMultiplier;
+      const cadence = tier === "icebox" ? 0 : TIER_CADENCE_MS[tier] * cadenceMultiplier;
       const lastPolledAt = Math.max(state.lastPolledAt, target.fetchedAt ?? 0);
-      if (!ignoreCadence && now - lastPolledAt < cadence) {
+      if (!ignoreCadence && !forced && now - lastPolledAt < cadence) {
         continue;
       }
-      due.push({ target, tier, lastPolledAt: state.lastPolledAt });
+      due.push({ target, tier: tier === "icebox" ? "cold" : tier, lastPolledAt: state.lastPolledAt, forced });
     }
     // Drained once per pass: every target has now had a chance to see them.
-    if (drainInteractions) this.pendingInteractionThreadKeys.clear();
+    if (drainInteractions) {
+      this.pendingInteractionThreadKeys.clear();
+      this.refreshNowKeys.clear();
+    }
 
-    // Focused first, then least-recently-polled. The second key is what makes
-    // the sweep round-robin instead of starving the tail of a long list.
+    // Requested reads first, then focused, then least-recently-polled. The
+    // last key is what makes the sweep round-robin instead of starving the
+    // tail of a long list.
     due.sort((a, b) =>
-      TIER_RANK[a.tier] - TIER_RANK[b.tier] || a.lastPolledAt - b.lastPolledAt,
+      Number(b.forced) - Number(a.forced)
+      || TIER_RANK[a.tier] - TIER_RANK[b.tier] || a.lastPolledAt - b.lastPolledAt,
     );
     return due.map((entry) => entry.target);
   }
