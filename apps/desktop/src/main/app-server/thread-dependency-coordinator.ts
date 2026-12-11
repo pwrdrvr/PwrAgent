@@ -23,6 +23,7 @@ import {
   isChildReportOrTerminalPrWait,
   isRepairableDependencyFailure,
   isThreadDependencyLocalThreadCondition,
+  REPAIRABLE_THREAD_DEPENDENCY_FAILURES,
   THREAD_DEPENDENCY_CONDITIONS,
   THREAD_DEPENDENCY_DELIVERY_TARGETS,
   THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH,
@@ -70,10 +71,15 @@ export type DependencyThreadSnapshot = {
 };
 
 type TerminalPrObservations = ReadonlyMap<string, DependencyThreadSnapshot["prs"][number]>;
+/** How a prerequisite thread ended: the operator settled or archived it. */
+type PrerequisiteEnd = "settled" | "archived";
+
 type DependencySignals = {
   turnSignal?: { target: { backend: string; threadId: string }; turn: AppServerThreadTurnMetadata };
   localFileObservation?: LocalFileObservation;
   terminalPrs?: TerminalPrObservations;
+  /** Prerequisite threads known to have ended, by identity, ahead of the owner's own check. */
+  endedThreads?: ReadonlyMap<string, PrerequisiteEnd>;
 };
 
 /** The to-do card an operator delivery raises on the waiting thread. */
@@ -134,6 +140,17 @@ type Options = {
   changed(dependency: ThreadDependency): Promise<void>;
   stackHold?: (dependency: ThreadDependency) => Promise<string | undefined>;
   canDispatch?: (dependency: ThreadDependency) => boolean;
+  /**
+   * The thread or a local ancestor is settled. Conditions naming it resolve
+   * as on an ended prerequisite. Archive needs no option: the store knows it.
+   */
+  isPrerequisiteSettled?: (target: { backend: AppServerBackendKind; threadId: string }) => Promise<boolean>;
+  /**
+   * The latest status this owner holds for a PR, by URL. It outlives the
+   * attachments of a thread that was archived, so an ended prerequisite's
+   * PR condition is still decided by its PR.
+   */
+  readPullRequest?: (prUrl: string) => Promise<{ pr: PrSummary; fetchedAt: number } | undefined>;
   /** Why `canDispatch` refused, in the operator's words, for Continue After. */
   describeDispatchBlock?: (dependency: ThreadDependency) => string | undefined;
   /**
@@ -542,42 +559,22 @@ export class ThreadDependencyCoordinator {
   }
 
   /**
-   * Settle is the operator's judgement that a thread is finished, so it
-   * marks done every open `marked_done` prerequisite naming one of these
-   * threads on this machine, then evaluates each wait, which may deliver it.
-   * A milestone such as a PR merge keeps watching: settling a thread does
-   * not stop its PR.
+   * Settle is the operator's judgement that a thread is finished. Every wait
+   * on this machine that names one of these threads is evaluated with that
+   * thread ended (see `resolveEndedPrerequisites`), so none keeps waiting on
+   * it, and each wait whose conditions are then all decided is delivered.
    */
   markSettledPrerequisitesDone(threads: readonly { backend: AppServerBackendKind; threadId: string }[]): Promise<void> {
-    const settled = new Set(threads.map(identity));
-    if (settled.size === 0) return Promise.resolve();
-    const settledPrerequisite = (condition: ThreadDependencyCondition) => condition.when === "marked_done"
-      && isThreadDependencyLocalThreadCondition(condition) && settled.has(identity(condition));
+    const ended = new Map<string, PrerequisiteEnd>(threads.map((thread) => [identity(thread), "settled"]));
+    if (ended.size === 0) return Promise.resolve();
     return this.serialize(async () => {
       for (const listed of this.options.store.active()) {
-        if (!listed.conditions.some(settledPrerequisite)) continue;
+        if (!listed.conditions.some((condition) => isThreadDependencyLocalThreadCondition(condition)
+          && ended.has(identity(condition)) && identity(condition) !== identity(listed))) continue;
+        // An earlier evaluation here, or another process, may have moved it.
         const item = this.options.store.get(listed.backend, listed.threadId, listed.id);
         if (!item || (item.status !== "waiting" && item.status !== "ready")) continue;
-        const observedAt = this.now();
-        let marked = false;
-        const evidence = [...item.evidence];
-        for (const condition of item.conditions) {
-          if (!settledPrerequisite(condition)) continue;
-          const key = JSON.stringify(condition);
-          const index = evidence.findIndex((entry) => JSON.stringify(entry.condition) === key);
-          if (evidence[index]?.state === "satisfied") continue;
-          const entry: ThreadDependencyEvidence = {
-            condition, state: "satisfied", reason: THREAD_DEPENDENCY_SETTLED_REASON, observedAt, markedDoneBy: "settle",
-          };
-          if (index < 0) evidence.push(entry);
-          else evidence[index] = entry;
-          marked = true;
-        }
-        if (!marked) continue;
-        // A lost compare-and-swap means another writer moved the wait; its own
-        // evaluation stands and the next Settle of this thread repeats nothing.
-        const saved = await this.save(item, { ...item, evidence });
-        if (saved) await this.evaluate(saved);
+        await this.evaluate(item, { endedThreads: ended });
       }
     });
   }
@@ -1151,7 +1148,7 @@ export class ThreadDependencyCoordinator {
   }
 
   private async evaluate(item: ThreadDependency,
-    { turnSignal: signal, localFileObservation, terminalPrs }: DependencySignals = {}): Promise<void> {
+    { turnSignal: signal, localFileObservation, terminalPrs, endedThreads }: DependencySignals = {}): Promise<void> {
     if (this.options.store.isConsumerArchived(item)) {
       const retired = this.options.store.retireForArchivedThread(item, this.now());
       this.busyConsumers.delete(identity(item));
@@ -1326,6 +1323,12 @@ export class ThreadDependencyCoordinator {
         });
       }
     }
+    // Only conditions still undecided on another local thread need asking,
+    // and with none the evaluation takes no extra turn of the event loop.
+    const undecided = evidence.flatMap((entry, index) => entry.state !== "satisfied"
+      && isThreadDependencyLocalThreadCondition(entry.condition) && identity(entry.condition) !== identity(item)
+      && (entry.state === "waiting" || REPAIRABLE_THREAD_DEPENDENCY_FAILURES.includes(entry.reason)) ? [index] : []);
+    if (undecided.length) await this.resolveEndedPrerequisites(item, evidence, undecided, endedThreads);
     const successes = evidence.filter((entry) => entry.state === "satisfied").length;
     const failures = evidence.filter((entry) => entry.state === "failed").length;
     const success = item.mode === "all" ? successes === evidence.length : successes > 0;
@@ -1518,6 +1521,74 @@ export class ThreadDependencyCoordinator {
     const others = unreadable.size - 1;
     return `PR status for ${describePrUrl(first[0])} is not being checked: ${first[1]}`
       + (others ? ` ${others} other PR${others === 1 ? " is" : "s are"} not being checked either.` : "");
+  }
+
+  /**
+   * Archive or Settle ends a prerequisite thread, and no condition may keep
+   * waiting on a thread that ended. A judgement (marked done, a pinned turn)
+   * counts as met. A PR condition is decided by that PR's last status this
+   * owner holds, which outlives the thread's attachments; a PR short of the
+   * milestone ends the condition as a failure that says why, never one a
+   * repair could clear. The waiting thread's own conditions are left to its
+   * own archive and settle rules.
+   */
+  private async resolveEndedPrerequisites(item: ThreadDependency, evidence: ThreadDependencyEvidence[],
+    undecided: readonly number[], hints?: ReadonlyMap<string, PrerequisiteEnd>): Promise<void> {
+    const ends = new Map<string, PrerequisiteEnd | undefined>();
+    for (const index of undecided) {
+      const entry = evidence[index]!;
+      const { condition } = entry;
+      const key = identity(condition);
+      if (!ends.has(key)) {
+        ends.set(key, hints?.get(key) ?? (this.options.store.isConsumerArchived(condition) ? "archived"
+          : await this.options.isPrerequisiteSettled?.(condition).catch(() => false) ? "settled" : undefined));
+      }
+      const end = ends.get(key);
+      if (end) evidence[index] = await this.endedPrerequisiteEvidence(entry, end, evidenceFor(item, condition));
+    }
+  }
+
+  private async endedPrerequisiteEvidence(entry: ThreadDependencyEvidence, end: PrerequisiteEnd,
+    previous: ThreadDependencyEvidence | undefined): Promise<ThreadDependencyEvidence> {
+    const { condition } = entry;
+    const now = this.now();
+    const ended = end === "settled" ? "Settled" : "Archived";
+    if (condition.when === "marked_done") {
+      return { condition, state: "satisfied", observedAt: now, markedDoneBy: end === "settled" ? "settle" : "archive",
+        reason: end === "settled" ? THREAD_DEPENDENCY_SETTLED_REASON : THREAD_DEPENDENCY_ARCHIVED_REASON };
+    }
+    if (condition.when === "turn_completed") {
+      return { condition, state: "satisfied", observedAt: now,
+        reason: `${ended} before its turn finished; check its outcome before relying on it` };
+    }
+    // A merged PR's build is followed by its URL, not through the thread.
+    if (condition.when === "merge_build" && entry.state === "waiting" && entry.reason === MERGE_BUILD_WAITING_REASON) return entry;
+    const prUrl = entry.prUrl ?? condition.prUrl ?? previous?.prUrl;
+    const known = prUrl ? await this.options.readPullRequest?.(this.canonicalizePrUrl(prUrl)).catch(() => undefined) : undefined;
+    if (known) {
+      // A settled thread's PR is still attached and polled. An open PR read
+      // longer ago than the freshness window waits for its next read, which
+      // then decides it: a cached green must not stand for a moved head.
+      const terminal = known.pr.lifecycleState === "merged" || known.pr.state === "merged"
+        || known.pr.lifecycleState === "closed" || known.pr.state === "closed";
+      if (end === "settled" && !terminal && (now - known.fetchedAt > CURRENT_STATUS_MAX_AGE_MS || known.fetchedAt > now)) return entry;
+      const selector: ThreadDependencyCondition = { ...condition, prUrl: known.pr.url,
+        when: condition.when === "merge_build" ? "pr_merged" : condition.when };
+      // The PR's own last read decides however old it is: nothing will
+      // refresh it through an ended thread.
+      const observed = { ...evaluateCondition(selector, { turns: [], prs: [known] }, known.fetchedAt,
+        undefined, this.options.canonicalizePrUrl), condition };
+      if (condition.when === "merge_build" && observed.state === "satisfied") {
+        this.mergeBuildPrs.set(known.pr.url, known.pr);
+        return evaluateMergeBuildCondition(condition, observed, this.mergeBuilds.get(known.pr.url), previous, now);
+      }
+      if (observed.state === "satisfied") return observed;
+      if (observed.state === "failed") return { ...observed, reason: `${observed.reason}; the thread was ${end}` };
+    }
+    return {
+      condition, state: "failed", observedAt: now, reason: `${ended} before ${endedPrMilestone(condition.when)}`,
+      ...(prUrl ? { prUrl } : {}), ...(entry.headSha ? { headSha: entry.headSha } : {}),
+    };
   }
 
   /**
@@ -1976,6 +2047,19 @@ export function buildDependencyPrompt(item: ThreadDependency): string {
 
 /** The evidence a Settle leaves on a `marked_done` prerequisite it ends. */
 export const THREAD_DEPENDENCY_SETTLED_REASON = "Settled without being marked done; check its outcome before relying on it";
+export const THREAD_DEPENDENCY_ARCHIVED_REASON = "Archived without being marked done; check its outcome before relying on it";
+
+/** What a PR condition still lacked when its thread ended. */
+function endedPrMilestone(when: ThreadDependencyCondition["when"]): string {
+  switch (when) {
+    case "ci_passed": return "its PR passed CI";
+    case "pr_attached": return "it attached a reviewable PR";
+    case "pr_merged":
+    case "merge_build": return "its PR merged";
+    case "pr_terminal": return "its PR merged or closed";
+    default: return "its milestone";
+  }
+}
 
 const MET_PHRASES: Record<ThreadDependencyCondition["when"], string> = {
   turn_completed: "finished its turn",
