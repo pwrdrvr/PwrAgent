@@ -8,6 +8,7 @@ import {
   xdgOpenAccepted,
   type LinuxLinkAttempt,
 } from "../linux-external-links";
+import { startupEnvironment } from "./startup-environment";
 
 /** Opens a local path and resolves to an empty string on success. */
 export async function openPath(path: string): Promise<string> {
@@ -18,7 +19,7 @@ export async function openPath(path: string): Promise<string> {
   // gdbus call cannot send. Prefix relative paths so xdg-open reads them as
   // filenames even when they start with a dash or resemble a URI.
   const target = path.startsWith("/") ? path : `./${path}`;
-  const result = await runXdgOpen(target, desktopLaunchEnvironment(process.env));
+  const result = await runXdgOpen(target, desktopLaunchEnvironment(process.env, startupEnvironment));
   if (xdgOpenAccepted(result)) return "";
 
   getMainLogger("pwragent:external-links").warn("path-open-failed", {
@@ -44,6 +45,7 @@ export async function openExternal(url: string): Promise<void> {
   try {
     await openExternalOnLinux(url, {
       env: process.env,
+      startup: startupEnvironment,
       onAttemptFailed: (attempt) => failed.push(attempt),
     });
   } catch (error) {

@@ -1,6 +1,11 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  captureStartupEnvironment,
+  restoreStartupEnvironment,
+  type StartupEnvironment,
+} from "../chromium-startup-environment";
+import {
   desktopLaunchEnvironment,
   describeLinuxLinkAttempt,
   LinuxLinkOpenError,
@@ -22,6 +27,12 @@ import type { PortalOpenUriResult } from "../linux-portal-open-uri";
 // Request.Response signal that follows: only 0 means the link opened. A
 // cancelled chooser (1), a missing handler or failed launch (2), or no answer
 // must fall back to xdg-open, and an answer of 0 must not open a second tab.
+//
+// Chromium's GTK UI (`GtkUi::Initialize`, ui/gtk/gtk_ui.cc) runs
+// `setenv("NO_AT_BRIDGE", "1")` in PwrAgent's own process on every Linux
+// start, X11 or Wayland, after the main script has run. A browser that
+// inherits it never loads the AT-SPI bridge, so screen readers cannot read
+// it. The launcher gets the value the operator started PwrAgent with.
 
 const launcherResult: fc.Arbitrary<LinuxLauncherResult> = fc.oneof(
   fc.constant<LinuxLauncherResult>({ kind: "exited", code: 0, signal: null, stderr: "" }),
@@ -77,8 +88,16 @@ const electronEnv: fc.Arbitrary<NodeJS.ProcessEnv> = fc.record(
     CHROME_DESKTOP: fc.constant("pwragent.desktop"),
     ELECTRON_RUN_AS_NODE: fc.constant("1"),
     ELECTRON_RENDERER_URL: fc.constant("http://localhost:5173"),
+    // Chromium sets it whatever the operator started PwrAgent with.
+    NO_AT_BRIDGE: fc.constant("1"),
   },
-  { requiredKeys: ["PATH", "DISPLAY"] },
+  { requiredKeys: ["PATH", "DISPLAY", "NO_AT_BRIDGE"] },
+);
+
+/** PwrAgent's environment before Chromium changed it. */
+const startupEnv: fc.Arbitrary<StartupEnvironment> = fc.record(
+  { NO_AT_BRIDGE: fc.constantFrom("1", "0") },
+  { requiredKeys: [] },
 );
 
 interface PortalRequest {
@@ -90,6 +109,7 @@ async function openWith(
   url: string,
   env: NodeJS.ProcessEnv,
   outcomes: { portal: PortalOpenUriResult; xdgOpen: LinuxLauncherResult },
+  startup: StartupEnvironment = {},
 ): Promise<{
   opened: boolean;
   portalRequests: PortalRequest[];
@@ -101,6 +121,7 @@ async function openWith(
   const failures: string[] = [];
   const opened = await openExternalOnLinux(url, {
     env,
+    startup,
     portal: async (portalUrl, portalEnv) => {
       portalRequests.push({ url: portalUrl, env: portalEnv });
       return outcomes.portal;
@@ -122,10 +143,11 @@ describe("openExternalOnLinux", () => {
     await fc.assert(fc.asyncProperty(
       linkUrl,
       electronEnv,
+      startupEnv,
       portalResult,
       launcherResult,
-      async (url, env, portal, xdgOpen) => {
-        const { opened, portalRequests, launches, failures } = await openWith(url, env, { portal, xdgOpen });
+      async (url, env, startup, portal, xdgOpen) => {
+        const { opened, portalRequests, launches, failures } = await openWith(url, env, { portal, xdgOpen }, startup);
 
         const portalTook = portalOpened(portal);
         expect(opened).toBe(portalTook || xdgOpenTook(xdgOpen));
@@ -149,6 +171,7 @@ describe("openExternalOnLinux", () => {
           expect(request.env.ORIGINAL_XDG_CURRENT_DESKTOP).toBeUndefined();
           expect(request.env.XDG_CURRENT_DESKTOP)
             .toBe(env.ORIGINAL_XDG_CURRENT_DESKTOP ?? env.XDG_CURRENT_DESKTOP);
+          expect(request.env.NO_AT_BRIDGE).toBe(startup.NO_AT_BRIDGE);
           // The session the browser must join is untouched.
           for (const key of ["PATH", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]) {
             expect(request.env[key]).toBe(env[key]);
@@ -203,6 +226,7 @@ describe("openExternalOnLinux", () => {
           const url = `https://example.com/open/${index}`;
           return openExternalOnLinux(url, {
             env: { PATH: "/usr/bin" },
+            startup: {},
             portal: scheduler.scheduleFunction(async (portalUrl: string) => {
               linksByOpen[index]!.push(portalUrl);
               return portal;
@@ -274,8 +298,38 @@ describe("describeLinuxLinkAttempt", () => {
 
 describe("desktopLaunchEnvironment", () => {
   it("keeps a desktop name the operator set when Electron kept none", () => {
-    expect(desktopLaunchEnvironment({ XDG_CURRENT_DESKTOP: "ubuntu:GNOME" }).XDG_CURRENT_DESKTOP)
+    expect(desktopLaunchEnvironment({ XDG_CURRENT_DESKTOP: "ubuntu:GNOME" }, {}).XDG_CURRENT_DESKTOP)
       .toBe("ubuntu:GNOME");
+  });
+
+  it("does not pass Chromium's NO_AT_BRIDGE to the browser", () => {
+    // The operator never set it; Chromium's GTK UI did, in PwrAgent's process.
+    const launchEnv = desktopLaunchEnvironment({ PATH: "/usr/bin", NO_AT_BRIDGE: "1" }, {});
+    expect(launchEnv).not.toHaveProperty("NO_AT_BRIDGE");
+  });
+
+  it("keeps NO_AT_BRIDGE when the operator set it", () => {
+    expect(desktopLaunchEnvironment({ NO_AT_BRIDGE: "1" }, { NO_AT_BRIDGE: "1" }).NO_AT_BRIDGE)
+      .toBe("1");
+    // Chromium overwrote the operator's own value; the browser gets it back.
+    expect(desktopLaunchEnvironment({ NO_AT_BRIDGE: "1" }, { NO_AT_BRIDGE: "0" }).NO_AT_BRIDGE)
+      .toBe("0");
+  });
+});
+
+describe("captureStartupEnvironment", () => {
+  it("records each variable Chromium sets, set or not", () => {
+    expect(captureStartupEnvironment({ PATH: "/usr/bin" })).toEqual({});
+    expect(captureStartupEnvironment({ PATH: "/usr/bin", NO_AT_BRIDGE: "0" })).toEqual({ NO_AT_BRIDGE: "0" });
+  });
+
+  it("restores a relaunch's environment to the one PwrAgent started with", () => {
+    fc.assert(fc.property(startupEnv, (startup) => {
+      const env: NodeJS.ProcessEnv = { PATH: "/usr/bin", NO_AT_BRIDGE: "1" };
+      restoreStartupEnvironment(env, startup);
+      expect(captureStartupEnvironment(env)).toEqual(startup);
+      expect(env.PATH).toBe("/usr/bin");
+    }));
   });
 });
 

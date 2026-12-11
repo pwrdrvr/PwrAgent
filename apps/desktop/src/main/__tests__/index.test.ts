@@ -1562,6 +1562,38 @@ describe("bootstrapApp", async () => {
     expect(createMainWindowMock).not.toHaveBeenCalled();
   });
 
+  // Chromium's GTK UI sets NO_AT_BRIDGE=1 in this process after the main
+  // script runs and before ready. Every process PwrAgent starts after ready
+  // (agent CLIs, terminals, the secret-store probe, relaunches) inherits
+  // process.env, so ready must give back the operator's value first.
+  it.each([
+    ["unset", undefined],
+    ["1", "1"],
+    ["0", "0"],
+  ] as const)("gives children the operator's NO_AT_BRIDGE (%s) once ready", async (_label, operatorValue) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
+    vi.stubEnv("PWRAGENT_HOME", resolve("no-at-bridge-startup"));
+    vi.stubEnv("NO_AT_BRIDGE", operatorValue);
+    let markReady!: () => void;
+    whenReadyMock.mockReturnValue(new Promise<void>((resolveReady) => {
+      markReady = resolveReady;
+    }));
+    let seenByFirstSpawner: string | undefined = "not called";
+    relaunchForLinuxSecretStoreMock.mockImplementation((options) => {
+      seenByFirstSpawner = options.env.NO_AT_BRIDGE;
+      return false;
+    });
+
+    await import("../shell/index");
+    // GtkUi::Initialize, between the main script and ready.
+    process.env.NO_AT_BRIDGE = "1";
+    markReady();
+    await flushMicrotasks();
+
+    expect(process.env.NO_AT_BRIDGE).toBe(operatorValue);
+    expect(seenByFirstSpawner).toBe(operatorValue);
+  });
+
   it("starts discovery before retention and waits only for Codex readiness", async () => {
     let select!: (value: { command: string; source: "config" }) => void;
     refreshStartupDiscoveryMock.mockReturnValue(new Promise(() => {}));

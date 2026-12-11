@@ -55,6 +55,7 @@ import {
   parseAtlassianIssueId,
   readPrdPromptContext,
   resolveAtlassianScope,
+  sameJiraStatusName,
   type FactoryAtlassianClient,
 } from "./factory-tracker-atlassian";
 import type {
@@ -775,6 +776,58 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
   now?: () => number;
 }
 
+/**
+ * Jira's issue search is eventually consistent: just after Factory moves an
+ * issue, a search can still return the status it left. The sync merge treats
+ * a status other than the one a row recorded as a person's move, so confirm
+ * each such status with a per-issue read before the merge sees it. A
+ * confirmed move keeps the search result; a stale one takes the fresh status.
+ * A failed read keeps the search result and reports a warning.
+ */
+async function confirmJiraStatusMoves(input: {
+  items: FactoryTrackerWorkItem[];
+  persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
+  tracker: CompositeFactoryTracker;
+  projectKey: string;
+  config: FactoryDeliveryLoopConfig;
+  signal: AbortSignal;
+  warnings: string[];
+}): Promise<FactoryTrackerWorkItem[]> {
+  if (input.items.length === 0) return input.items;
+  const recorded = new Map<string, string>();
+  for (const issue of input.persistedIssues) {
+    if (issue.source === "atlassian" && issue.jiraStatusName) recorded.set(issue.id, issue.jiraStatusName);
+  }
+  if (recorded.size === 0) return input.items;
+  const suspectIds = input.items
+    .filter((item) => {
+      const previous = recorded.get(item.id);
+      const current = item.statusName?.trim();
+      return Boolean(previous && current && !sameJiraStatusName(previous, current));
+    })
+    .map((item) => item.id);
+  if (suspectIds.length === 0) return input.items;
+
+  const confirmed = await input.tracker.fetchByIds({
+    kind: "atlassian",
+    projectKey: input.projectKey,
+    ids: suspectIds,
+    config: input.config,
+    signal: input.signal,
+  });
+  input.warnings.push(...confirmed.warnings);
+  const freshById = new Map(
+    confirmed.items
+      .filter((item) => Boolean(item.statusName?.trim()))
+      .map((item) => [item.id, item] as const),
+  );
+  if (freshById.size === 0) return input.items;
+  return input.items.map((item) => {
+    const fresh = freshById.get(item.id);
+    return fresh ? { ...item, state: fresh.state, statusName: fresh.statusName } : item;
+  });
+}
+
 function trackerItemToHydratedLinearIssue(item: FactoryTrackerWorkItem): HydratedLinearIssue {
   return {
     id: item.id,
@@ -782,6 +835,7 @@ function trackerItemToHydratedLinearIssue(item: FactoryTrackerWorkItem): Hydrate
     title: item.title,
     ...(item.description ? { description: item.description } : {}),
     state: item.state,
+    ...(item.statusName ? { statusName: item.statusName } : {}),
     labels: [...item.labels],
     ...(item.branchName ? { branchName: item.branchName } : {}),
     updatedAt: item.updatedAt,
@@ -943,7 +997,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const linearTrackerItems = fetched.itemsByKind.linear;
     const githubTrackerItems = fetched.itemsByKind.github;
     const localTrackerItems = fetched.itemsByKind.local;
-    const atlassianTrackerItems = fetched.itemsByKind.atlassian;
+    const atlassianTrackerItems = await confirmJiraStatusMoves({
+      items: fetched.itemsByKind.atlassian,
+      persistedIssues: input.persistedIssues,
+      tracker: compositeTracker,
+      projectKey: input.projectKey,
+      config: input.config,
+      signal: input.signal,
+      warnings,
+    });
 
     const enabledTrackers = resolveEnabledTrackers({
       config: input.config,
@@ -1353,7 +1415,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       reason,
     }) => {
       const controller = new AbortController();
-      await compositeTracker.transitionState({
+      return await compositeTracker.transitionState({
         projectKey,
         issueId,
         issueKey,

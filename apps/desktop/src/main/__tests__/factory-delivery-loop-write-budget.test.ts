@@ -9,11 +9,12 @@ import {
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { createFactoryDeliveryLoopLinearClient } from "../factory/factory-delivery-loop-linear";
+import { createFactoryDeliveryLoopOwnerWiring } from "../factory/factory-delivery-loop-wiring";
 import { createFactoryAtlassianClient } from "../factory/factory-tracker-atlassian";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { ACME_SITE, createFakeRovo } from "./factory-tracker-atlassian-fixture";
+import { ACME_SITE, createFakeRovo, jiraIssue } from "./factory-tracker-atlassian-fixture";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -762,6 +763,72 @@ it("reads Atlassian scope metadata with zero SQLite commits and stores a Jira sc
   expectSqliteWriteBudget({
     scenario: "factory-atlassian-scope-edit",
     note: "One commit for a Jira scope edit; zero when the same scope is set again.",
+    writes,
+  });
+});
+
+it("records the Jira status a live tick moved an issue to in that tick's single commit", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-jira-status-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const rovo = createFakeRovo({ issues: [jiraIssue({ key: "ACME-12", status: "To Do", category: "new" })] });
+  const wiring = createFactoryDeliveryLoopOwnerWiring({
+    atlassianClient: createFactoryAtlassianClient(rovo.provider),
+    githubClient: {
+      fetchPullRequests: async () => [],
+      armAutoMerge: async () => {},
+      disarmAutoMerge: async () => {},
+    },
+    dispatchThread: async () => ({ threadId: "t-1" }),
+  });
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    now: () => ++clock,
+    ports: {
+      dispatchTask: async () => undefined,
+      transitionIssueState: wiring.ports.transitionIssueState!,
+    },
+    syncProjectIssues: wiring.syncProjectIssues,
+    checkTrackerAvailability: async () => ({ local: true, github: true, linear: false, atlassian: true }),
+  });
+  const projectKey = "directory:/example/acme";
+  await runtime.command({ action: "enroll", projectKey });
+  await runtime.command({ action: "set_atlassian_scope", projectKey, atlassianSite: ACME_SITE, atlassianProjectKey: "ACME" });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // A live tick that moves the issue stores its new state with the Jira status it moved to (1 commit).
+    const moved = await runtime.evaluateTick({ projectKey });
+    expect(moved.tick.actions.map((a) => `${a.issueKey}:${a.action}:${a.nextState}`)).toEqual(["ACME-12:dispatch_implement:in_progress"]);
+    // The next sync replaces the tick's timestamp with Jira's own (1 commit, as before the status was recorded).
+    await runtime.evaluateTick({ projectKey });
+  });
+  expect(writes.commits).toBe(2);
+  expect(rovo.issues.get("ACME-12")?.status).toBe("In Progress");
+  const row = store.listIssues(projectKey).find((entry) => entry.key === "ACME-12");
+  expect(row?.state).toBe("in_progress");
+  expect(row?.jiraStatusName).toBe("In Progress");
+
+  // Later ticks that read the same Jira status write nothing (0 commits).
+  const idle = await measureSqliteWrites(async () => {
+    await runtime.evaluateTick({ projectKey });
+    await runtime.evaluateTick({ projectKey });
+  });
+  expect(idle.writes.commits).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-jira-transition-status",
+    note: "One commit for a live tick that moves a Jira issue, carrying the Jira status it moved to, and one when the next sync stores Jira's timestamp; idle ticks after write nothing.",
     writes,
   });
 });
