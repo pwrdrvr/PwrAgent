@@ -71,7 +71,7 @@ export function readFederationThreadDependencyProvenance(value: unknown): Causal
 export function readFederationThreadDependenciesRequest(value: unknown): ManageThreadDependenciesRequest | undefined {
   if (!value || typeof value !== "object") return undefined;
   const request = value as Record<string, unknown>;
-  if (!["create", "list", "cancel", "dismiss", "active", "mark_done", "record_notice"].includes(request.action as string)) return undefined;
+  if (!["create", "list", "cancel", "dismiss", "active", "mark_done", "record_notice", "check_notices"].includes(request.action as string)) return undefined;
   const owned: Record<string, unknown> = {};
   for (const field of FIELDS) if (request[field] !== undefined) owned[field] = request[field];
   return owned as ManageThreadDependenciesRequest;
@@ -344,6 +344,59 @@ export async function collectUntoldPeerNoticeWaits(
 }
 
 /**
+ * This owner's threads that one connected peer's waits name and have not
+ * told, from a fresh listing of that peer alone: what a reconnect checks.
+ */
+export async function untoldThreadsNamedByPeer(
+  runtime: ThreadDependenciesFederationRuntime,
+  instanceId: string,
+  localInstanceId: string | undefined,
+): Promise<Array<{ backend: string; threadId: string }>> {
+  const peer = runtime.connectedPeerTargets().find((entry) => entry.target.instanceId === instanceId);
+  if (!localInstanceId || !peer || !supportsNotices(runtime, peer.target)) return [];
+  invalidatePeerActiveDependencies(runtime, instanceId);
+  const threads = new Map<string, { backend: string; threadId: string }>();
+  for (const { dependency } of await collectPeerActiveDependencies(runtime, instanceId)) {
+    for (const condition of dependency.conditions) {
+      if (condition.when !== "marked_done" || condition.target?.instanceId !== localInstanceId) continue;
+      const thread = { backend: condition.backend, threadId: condition.threadId };
+      if (untoldPeerNoticeWaits([{ dependency, owner: peer.target }], thread, localInstanceId).length) {
+        threads.set(JSON.stringify([thread.backend, thread.threadId]), thread);
+      }
+    }
+  }
+  return [...threads.values()];
+}
+
+/**
+ * A wait this owner registered names threads on connected peers with
+ * `marked_done`: ask each owner that keeps notice records to check those
+ * threads now. One request per thread, bounded like the listing; a peer that
+ * does not answer catches up when the thread's next turn ends.
+ */
+export async function hintPeerPrerequisiteOwners(
+  runtime: ThreadDependenciesFederationRuntime,
+  dependency: ThreadDependency,
+  localInstanceId: string | undefined,
+): Promise<void> {
+  const threads = new Map<string, { owner: FederationRemoteTarget; backend: string; threadId: string }>();
+  for (const [index, condition] of dependency.conditions.entries()) {
+    const instanceId = condition.target?.instanceId;
+    if (condition.when !== "marked_done" || !instanceId || instanceId === localInstanceId) continue;
+    const entry = dependency.evidence.find((evidence) => JSON.stringify(evidence.condition) === JSON.stringify(dependency.conditions[index]));
+    if (entry?.state === "satisfied" || entry?.notifiedAt !== undefined) continue;
+    const owner: FederationRemoteTarget = { scope: "remote", instanceId };
+    if (!supportsNotices(runtime, owner)) continue;
+    threads.set(JSON.stringify([instanceId, condition.backend, condition.threadId]), { owner, backend: condition.backend, threadId: condition.threadId });
+  }
+  await Promise.all([...threads.values()].map(async ({ owner, backend, threadId }) => {
+    await withinPeerTimeout(manageRemoteThreadDependencies({
+      action: "check_notices", backend: backend as ManageThreadDependenciesRequest["backend"], threadId,
+    }, owner, localInstanceId, runtime), "The peer did not take the notice check in time.").catch(() => undefined);
+  }));
+}
+
+/**
  * Records on each wait's owner that this owner told its thread. A peer that
  * refuses or does not answer keeps no record, and its wait is offered again
  * after the thread's next turn.
@@ -399,5 +452,61 @@ export class SentPeerNotices {
 
 function sentPeerNoticeKey(wait: DependencyPrerequisiteNoticeWait, conditionIndex: number): string {
   return JSON.stringify([wait.instanceId, wait.backend, wait.threadId, wait.dependencyId, conditionIndex]);
+}
+
+/** The peer waits to put in a notice for this owner's `thread`: untold on their owners, and not sent this run. */
+export async function peerNoticeWaitsToTell(
+  runtime: ThreadDependenciesFederationRuntime,
+  sent: SentPeerNotices,
+  thread: { backend: string; threadId: string },
+  localInstanceId: string | undefined,
+): Promise<DependencyPrerequisiteNoticeWait[]> {
+  return sent.unsent(await collectUntoldPeerNoticeWaits(runtime, thread, localInstanceId).catch(() => []));
+}
+
+/**
+ * After the notice: remember the waits as sent, and record the notice on
+ * each owner without waiting for it, so a slow peer holds up nothing.
+ */
+export function notePeerNoticesSent(
+  runtime: ThreadDependenciesFederationRuntime,
+  sent: SentPeerNotices,
+  waits: readonly DependencyPrerequisiteNoticeWait[],
+  localInstanceId: string,
+): Promise<void> {
+  sent.add(waits);
+  return recordPeerNotices(runtime, waits, localInstanceId).catch(() => undefined);
+}
+
+/**
+ * This owner's threads that a connected peer's untold `marked_done` wait may
+ * name: from that peer's registration hint, or from a reconnect's listing. A
+ * turn end looks up peers only for these, so unrelated turns cost no peer
+ * listing. A thread leaves once a lookup finds nothing left to tell it.
+ * Memory only: every peer reconnects after a restart, and its catch-up
+ * fills this again.
+ */
+export class PeerNamedThreads {
+  private readonly keys = new Set<string>();
+
+  constructor(private readonly limit = 4096) {}
+
+  note(thread: { backend: string; threadId: string }): void {
+    this.keys.delete(namedThreadKey(thread));
+    this.keys.add(namedThreadKey(thread));
+    if (this.keys.size > this.limit) this.keys.delete(this.keys.values().next().value!);
+  }
+
+  has(thread: { backend: string; threadId: string }): boolean {
+    return this.keys.has(namedThreadKey(thread));
+  }
+
+  forget(thread: { backend: string; threadId: string }): void {
+    this.keys.delete(namedThreadKey(thread));
+  }
+}
+
+function namedThreadKey(thread: { backend: string; threadId: string }): string {
+  return JSON.stringify([thread.backend, thread.threadId]);
 }
 

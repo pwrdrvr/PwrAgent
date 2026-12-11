@@ -3108,6 +3108,7 @@ export function wireAppServerOwnerServices(): void {
   unsubscribeSettledPeerCatchUp = getDesktopFederationRuntime().onPeerStatusChanged((instanceId, status) => {
     if (status === "connected") {
       void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
+      void appServerService.catchUpPeerPrerequisiteNotices(instanceId);
       void appServerService.syncRefineryAssignmentsToPeer(instanceId);
       if (typeof appServerService.runFactoryStrandedContinuationSweep === "function") {
         void appServerService.runFactoryStrandedContinuationSweep({ autoDispatch: true }).catch((error: unknown) => {

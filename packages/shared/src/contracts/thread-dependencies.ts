@@ -197,7 +197,9 @@ export const THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY = "thread_depend
 /**
  * Advertised by owners that take `record_notice` from the owner of a
  * `marked_done` prerequisite thread, so that owner tells its thread about
- * the wait once and never again.
+ * the wait once and never again, and `check_notices` from the owner of a
+ * wait naming one of their threads, so a thread that already finished its
+ * turn is told without waiting for another.
  */
 export const THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY = "thread_dependency_notices_v1" satisfies FederationCapability;
 
@@ -428,7 +430,7 @@ export type ManageThreadDependenciesRequest = {
    * status. It is a desktop-window read only, never an agent tool action.
    * `rearm_compaction` is also desktop-only and requires the local operator.
    */
-  action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "rearm_compaction" | "record_notice";
+  action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "rearm_compaction" | "record_notice" | "check_notices";
   backend?: AppServerBackendKind;
   threadId?: string;
   /** The waiting thread's owner, when it is not this window's machine. */

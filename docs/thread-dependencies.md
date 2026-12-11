@@ -184,20 +184,32 @@ and the notice asks for a short note and a one-sentence reply.
   a thread waiting on itself, are never told. A crash between the notice and
   its record can tell the thread a second time.
 - **A peer's wait.** A wait on another machine that names a thread here with
-  `target` is found by this owner after that thread's turn completes, from
-  one listing per connected peer (the same short-lived snapshot Settle and
-  the windows use). It joins the same notice, and this owner then sends
-  `record_notice` to the wait's owner, which records `notifiedAt` the same
-  way. The record is sent after the notice, outside the coordinator's queue,
-  and this owner also remembers in memory which peer notices it sent, so a
-  record the peer refuses or never receives does not tell the thread again
-  in this run. Only an owner that advertises `thread_dependency_notices_v1`
-  is asked, and only the machine a condition names may record its notice. A
-  peer without the capability keeps its wait untold. A `subject` is never
-  told. Peer waits are looked up only after the thread completes a turn,
-  never when a peer registers a wait or reconnects. A peer's wait registered
-  after the thread's last turn, or while the peer was offline, is told after
-  the thread's next turn, not before.
+  `target` joins the same notice. The waiting machine asks this owner to
+  check that thread when it registers the wait (`check_notices`), and this
+  owner checks the waits a peer keeps on its threads when that peer
+  reconnects, so a thread that already finished its turn, or a wait made
+  while the machines were apart, is told if the thread is still warm. After
+  that, this owner looks up peers only when such a thread completes a turn,
+  from one listing per connected peer (the short-lived snapshot Settle and
+  the windows use); a turn of a thread no peer wait names costs no listing.
+  It then sends `record_notice` to the wait's owner, which records
+  `notifiedAt` the same way. The record is sent after the notice, outside
+  the coordinator's queue, and this owner also remembers in memory which
+  peer notices it sent, so a record the peer refuses or never receives does
+  not tell the thread again in this run. Only an owner that advertises
+  `thread_dependency_notices_v1` is asked or asks, and only the machine a
+  condition names may record its notice. A peer without the capability
+  keeps its wait untold. A `subject` is never told.
+- **A replaced wait.** A rolling re-registration that replaces a wait with
+  the same plan on later turns carries each `marked_done` prerequisite's Mark
+  Done, or else its notice, into the replacement in the registering
+  transaction. A worker is not asked again for a judgement it made, and is
+  not told again about a plan it was told about.
+
+The dialog's activity lines read each prerequisite thread at most once per
+ten seconds (`PREREQUISITE_ACTIVITY_TTL_MS`), sharing a read in flight, and
+any event for that thread drops its entry. A wave of N workers marking done
+while the dialog is open costs N reads, not one per worker per refresh.
 
 The notice does not replace a handoff prompt that says when to mark done;
 it covers the worker that was not told. A thread marks done only when its
@@ -205,6 +217,10 @@ work is finished, never to acknowledge the notice. The rule is a model test,
 `thread-dependency-prerequisite-notice.property.test.ts`: once a named
 thread's latest turn completed and it is idle, unlocked and warm, it has been
 told about each waiting registration, and no registration tells it twice.
+`thread-dependency-peer-notice.property.test.ts` states the same rule for a
+peer's wait across registration, record loss, disconnects and reconnects,
+and `thread-dependency-rolling-notice.property.test.ts` for a plan that a
+rolling re-registration replaces, over the real SQLite store.
 
 #### Notice cost
 

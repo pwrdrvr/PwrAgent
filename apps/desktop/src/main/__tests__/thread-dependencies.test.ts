@@ -1069,6 +1069,52 @@ describe("marked-done prerequisites", () => {
     expect(canTellPrerequisiteNow(activity, justEnded, 0)).toBe(expected);
   });
 
+  // Scaling audit counters: each fails on the first version of the notice.
+  it("adds no store scan to a thread event, and looks up peers only for threads a peer's wait may name", async () => {
+    let scans = 0;
+    const active = store.active.bind(store);
+    store.active = () => { scans += 1; return active(); };
+    const notifyPrerequisite = vi.fn(async () => "busy" as const);
+    let named = false;
+    const agent = coordinator(store, undefined, { notifyPrerequisite, peerMayNameThread: () => named });
+    await create(agent, [condition("security", "marked_done")], { continuation: "Merge it." });
+    scans = 0;
+    notifyPrerequisite.mockClear();
+    for (let event = 0; event < 20; event++) {
+      await agent.handleThreadEvent({ backend: "codex", threadId: `unrelated-${event}` }, { id: `turn-${event}`, status: "completed" }, true);
+    }
+    // Two listings per event, as before notices: the notice reuses the second.
+    expect(scans).toBe(40);
+    // A thread no wait names asks the port nothing, peers included.
+    expect(notifyPrerequisite).not.toHaveBeenCalled();
+    named = true;
+    await agent.handleThreadEvent({ backend: "codex", threadId: "unrelated-0" }, { id: "turn-20", status: "completed" }, true);
+    expect(notifyPrerequisite).toHaveBeenCalledWith({ backend: "codex", threadId: "unrelated-0" }, [], { justEnded: true, lookupPeers: true });
+  });
+
+  it("reads each prerequisite's activity once while a wave of workers marks done", async () => {
+    const readPrerequisiteActivity = vi.fn(async () => ({ working: false, lastTurnEndedAt: 1 }));
+    const agent = coordinator(store, undefined, { readPrerequisiteActivity });
+    const workers = Array.from({ length: 8 }, (_, index) => `worker-${index}`);
+    for (const worker of workers) snapshots.set(worker, { turns: [], prs: [] });
+    const { dependencies: [item] } = await create(agent, workers.map((worker) => condition(worker, "marked_done")), { continuation: "Merge them." });
+    const list = () => agent.manage({ action: "list", backend: "codex", threadId: "dependencies", includeActivity: true });
+    await list();
+    for (const [index] of workers.entries()) {
+      await agent.manage({ action: "mark_done", backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndex: index }, undefined, "agent:codex:worker");
+      await list();
+    }
+    // One read per worker, not one per worker per refresh (36 for 8).
+    expect(readPrerequisiteActivity).toHaveBeenCalledTimes(8);
+    // An event for a worker drops its entry, so the next list reads it again.
+    const { dependencies: [again] } = await create(agent, [condition("worker-0", "marked_done")], { continuation: "Again." });
+    await agent.manage({ action: "list", backend: "codex", threadId: "dependencies", includeActivity: true });
+    await agent.handleThreadEvent({ backend: "codex", threadId: "worker-0" }, undefined, true);
+    await agent.manage({ action: "list", backend: "codex", threadId: "dependencies", includeActivity: true });
+    expect(again).toBeDefined();
+    expect(readPrerequisiteActivity).toHaveBeenCalledTimes(9);
+  });
+
   it("keeps the notice short and names the exact call, with the peer owner when there is one", () => {
     const text = buildDependencyPrerequisiteNotice([
       { backend: "claude", threadId: "orchestrator", title: "Milestone 3", dependencyId: "c0ffee", conditionIndexes: [2] },
@@ -1126,7 +1172,7 @@ describe("marked-done prerequisites", () => {
     });
     expect(notifyPrerequisite).toHaveBeenCalledTimes(3);
     expect(notifyPrerequisite).toHaveBeenLastCalledWith({ backend: "codex", threadId: "foundation" },
-      [{ backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndexes: [0] }], { justEnded: false });
+      [{ backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndexes: [0] }], { justEnded: false, lookupPeers: false });
     const [saved] = store.list("codex", "dependencies");
     expect(saved!.evidence[0]).toMatchObject({ state: "waiting", notifiedAt: now });
     expectSqliteWriteBudget({ scenario: "thread-dependency-prerequisite-notice", note: "Telling one marked-done prerequisite thread about its wait, after a busy answer, then 20 later turn ends and 20 idle events: one commit per wait and prerequisite, ever. Worker-paced: at about 8 KB of WAL each, 300 told prerequisites a day is ~2.5 MB/day.", writes });
