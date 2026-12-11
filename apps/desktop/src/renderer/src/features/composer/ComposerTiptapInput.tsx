@@ -315,7 +315,13 @@ const SkillMention = Mention.extend({
           "aria-label": `Pull request ${label}`,
         },
         ["span", { class: "pr-chip__dot", "aria-hidden": "true" }],
-        ["span", { class: "pr-chip__label" }, label],
+        // The `org/repo` prefix and the number as separate runs, so the
+        // draft bar can sit under the number rather than the repo name.
+        pr
+          ? ["span", { class: "pr-chip__label" },
+            `${pr.org}/${pr.repo}`,
+            ["span", { class: "pr-chip__number" }, `#${pr.number}`]]
+          : ["span", { class: "pr-chip__label" }, label],
         // Same affordance the sidebar chip renders under a draft PR. Without
         // it `pr-chip--draft` only lifts the label and the chip reads as
         // misaligned rather than as a draft.

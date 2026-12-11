@@ -198,6 +198,14 @@ async function flushReactUpdates(): Promise<void> {
   });
 }
 
+/** A composer PR chip's label, by its whole text: the label draws its
+ *  `org/repo` prefix and its number as separate runs. */
+function prChipLabelMatcher(text: string) {
+  return (_content: string, element: Element | null) =>
+    Boolean(element?.classList.contains("pr-chip__label"))
+    && element?.textContent === text;
+}
+
 function createDeferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T | PromiseLike<T>) => void;
@@ -7390,7 +7398,7 @@ describe("Composer", () => {
 
     const chip = await waitFor(() =>
       within(textbox)
-        .getByText("pwrdrvr/PwrAgent#123")
+        .getByText(prChipLabelMatcher("pwrdrvr/PwrAgent#123"))
         .closest("[data-mention-kind]"),
     );
     expect(chip).toHaveAttribute("data-mention-kind", "pull-request");
@@ -7497,7 +7505,7 @@ describe("Composer", () => {
     );
 
     const chip = await waitFor(() =>
-      within(textbox).getByText("pwrdrvr/PwrAgent#13268").closest("[data-mention-kind]"),
+      within(textbox).getByText(prChipLabelMatcher("pwrdrvr/PwrAgent#13268")).closest("[data-mention-kind]"),
     );
     expect(chip).toHaveClass("pr-chip--passing");
     expect(chip).not.toHaveClass("pr-chip--unknown");
@@ -7565,7 +7573,7 @@ describe("Composer", () => {
 
     const richInput = screen.getByTestId("composer-tiptap-input");
     const chip = await waitFor(() =>
-      within(richInput).getByText("pwrdrvr/PwrAgent#13268").closest("[data-mention-kind]"),
+      within(richInput).getByText(prChipLabelMatcher("pwrdrvr/PwrAgent#13268")).closest("[data-mention-kind]"),
     );
     expect(chip).toHaveClass("pr-chip--failing");
     expect(chip).toHaveClass("pr-chip--draft");
@@ -7744,7 +7752,7 @@ describe("Composer", () => {
 
     const richInput = screen.getByTestId("composer-tiptap-input");
     const chip = await waitFor(() =>
-      within(richInput).getByText("pwrdrvr/platform/PwrAgent#49").closest("[data-mention-kind]"),
+      within(richInput).getByText(prChipLabelMatcher("pwrdrvr/platform/PwrAgent#49")).closest("[data-mention-kind]"),
     );
     expect(chip).toHaveAttribute("data-mention-kind", "pull-request");
     expect(chip).toHaveAttribute("data-skill-path", url);

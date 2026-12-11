@@ -10582,7 +10582,6 @@ button.stack-display__thread,
    centers it: "the pill's centerline" below assumes that. */
 .pr-chip__draft-bar {
   position: absolute;
-  left: 50%;
   /* Anchored to the pill's CENTERLINE, not its bottom edge, because the thing
      the bar has to clear — the label — is centered too. `bottom: 2px` was
      calibrated against the 22px base pill, so every context that shrinks the
@@ -10605,12 +10604,30 @@ button.stack-display__thread,
      takes the override below. */
   top: 50%;
   margin-top: 6px;
+  /* Centered under the dot and number, unless the label carries an
+     `org/repo` prefix: then the middle of the label is the repository
+     name, where the bar reads as an underline of the name and meets the
+     descenders of its `g`, `p` and `y`. The number then anchors it
+     (`.pr-chip__number`, below); with no number span the fallback is the
+     lead's middle, as before. Only the horizontal position moves, so the
+     vertical arithmetic above holds either way. */
+  left: anchor(--pr-chip-number center, 50%);
   transform: translateX(-50%);
   width: 16px;
   height: 2px;
   border-radius: 999px;
   background: var(--status-suspended);
   pointer-events: none;
+}
+
+/* Each chip resolves the name to its own number, not the last one on the
+   page. */
+.pr-chip {
+  anchor-scope: --pr-chip-number;
+}
+
+.pr-chip__number {
+  anchor-name: --pr-chip-number;
 }
 
 /* The card composer's pill is 1.35em of a 12px line box — 16.19px, which
