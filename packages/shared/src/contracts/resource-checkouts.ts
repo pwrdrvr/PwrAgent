@@ -361,12 +361,14 @@ export type ResourceInstructionsRef = {
  *
  * - `fifo`: head of line. Only the first request can start, once it fits.
  * - `backfill`: the first request starts once it fits, as with `fifo`. A
- *   later request that fits now starts early only if it cannot delay the
- *   first: it ends, by its own deadline, before the first could start, or it
- *   uses only units the first won't need. Deadlines are enforced and grants
- *   aren't renewed while anyone waits, and a backfilled grant can't take a
- *   managed job, so it always ends at its deadline. The first never starts
- *   later than it would have without backfill.
+ *   later request that fits now starts early if, counting every hold back
+ *   at its deadline, it delays the first by no more than the wait the first
+ *   already has left: it spends at least half its hold beside the current
+ *   holders. It may never push the first past the time it has waited as
+ *   long as its own hold; past that, only a request that cannot delay the
+ *   first starts early. Deadlines are enforced and grants aren't renewed
+ *   while anyone waits, and a backfilled grant can't take a managed job, so
+ *   it always ends at its deadline.
  *
  * A definition without a queue order backfills when it is counted, as every
  * counted resource has since backfilling was added, and is `fifo` when it

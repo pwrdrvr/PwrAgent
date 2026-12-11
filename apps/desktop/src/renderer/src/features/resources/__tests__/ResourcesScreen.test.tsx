@@ -552,11 +552,11 @@ describe("ResourcesScreen focus", () => {
     expect(within(inspector()).getByTestId("resources-queue-order")).toHaveTextContent("Backfill");
     // Nothing in the inspector may still claim strict first in, first out.
     expect(inspector().textContent).not.toMatch(/First in, first out|Later requests wait behind it/);
-    expect(inspector().textContent).toMatch(/Shorter requests that fit without delaying #1 can backfill\./);
+    expect(inspector().textContent).toMatch(/Requests that fit can backfill if they delay #1 by no more than its remaining wait\./);
     expect(inspector().textContent).toMatch(/granted just now/);
     expect(inspector().textContent).not.toMatch(/now ago/);
     expect(within(inspector()).getAllByTestId("resources-queue-hold")[1]).toHaveTextContent(
-      "Fits now (1 of 1 free), but would still be running when #1 can start. It starts early only if it can't delay #1.",
+      "Fits now (1 of 1 free), but would hold #1 back too long. It starts early only if it delays #1 by no more than #1 already has left to wait.",
     );
   });
 });

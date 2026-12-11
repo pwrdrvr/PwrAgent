@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { ResourceQueueOrder } from "@pwragent/shared/contracts/resource-checkouts";
-import { promoteQueue, ResourceCheckoutAuthority } from "../resource-checkout-authority";
+import { latestBackfilledHeadStart, promoteQueue, ResourceCheckoutAuthority } from "../resource-checkout-authority";
 import type {
   CheckoutActor, CheckoutDefinition, CheckoutDomainRecord, CheckoutGrant, CheckoutReceipt, CheckoutStore, CheckoutWaiter,
 } from "../resource-checkout-storage";
@@ -15,11 +15,17 @@ import type {
  * - So the queue always makes progress: once every holder that is not
  *   waiting releases, the head starts, with no deadline needed.
  *
- * And for `backfill`, against `fifo` from the same state:
+ * And for `backfill`, against `fifo` from the same state, in the worst
+ * case where nobody releases early and nothing new arrives:
  *
- * - The head never starts later. In the worst case, where nobody releases
- *   early and nothing new arrives, it starts at the same time.
- * - A later request that fits now and ends before the head could start is
+ * - One promotion delays the head by at most the wait it already had left,
+ *   and never past the time it has waited as long as its own hold. So a
+ *   request that spends at least half its hold beside the current holders
+ *   can start, and one that would mostly run after them waits.
+ * - However many promotions follow, the head starts by the later of its
+ *   `fifo` start and the time it has waited as long as its own hold: once
+ *   it has waited that long, only requests that cannot delay it start.
+ * - A later request that fits now and keeps the head within that bound is
  *   started, rather than waiting behind the head.
  */
 
@@ -237,32 +243,91 @@ function worstCaseStart(record: CheckoutDomainRecord, headId: string, now: numbe
   throw new Error("The head never started.");
 }
 
+/** When the head could start if every grant ended at its deadline. */
+function guaranteedStart(record: CheckoutDomainRecord, units: number): number {
+  const free = record.definition.capacity - record.grants.reduce((sum, grant) => sum + grant.units, 0);
+  let projected = free;
+  for (const grant of [...record.grants].sort((a, b) => a.deadlineAt - b.deadlineAt)) {
+    projected += grant.units;
+    if (projected >= units) return grant.deadlineAt;
+  }
+  throw new Error("The head can never start.");
+}
+
 describe("backfill", () => {
-  it("never starts the head later than first in, first out would", () => {
+  it("delays the head by at most its remaining wait, and never past its own hold", () => {
     fc.assert(fc.property(blockedArb, (fifo) => {
       const head = fifo.queue[0];
       fc.pre(head !== undefined);
+      const fifoStart = guaranteedStart(fifo, head!.units);
       const backfill = structuredClone(fifo);
       backfill.definition.queueOrder = "backfill";
       promoteQueue(backfill, 0);
       expect(backfill.queue[0]?.id).toBe(head!.id);
-      expect(worstCaseStart(backfill, head!.id, 0)).toBeLessThanOrEqual(worstCaseStart(fifo, head!.id, 0));
+      const bound = Math.max(fifoStart, Math.min(2 * fifoStart, head!.requestedAt + head!.durationMs));
+      expect(guaranteedStart(backfill, head!.units)).toBeLessThanOrEqual(bound);
+      expect(worstCaseStart(backfill, head!.id, 0)).toBeLessThanOrEqual(
+        Math.max(worstCaseStart(fifo, head!.id, 0), head!.requestedAt + head!.durationMs),
+      );
     }));
   });
 
-  it("starts every later request that fits now and ends before the head could start", () => {
+  it("starts every later request that fits now and keeps the head within the bound", () => {
     fc.assert(fc.property(blockedArb, (fifo) => {
       const head = fifo.queue[0];
       fc.pre(head !== undefined);
-      const headStart = worstCaseStart(fifo, head!.id, 0);
+      const latest = latestBackfilledHeadStart(guaranteedStart(fifo, head!.units), 0, head!);
       const backfill = structuredClone(fifo);
       backfill.definition.queueOrder = "backfill";
       promoteQueue(backfill, 0);
       const free = backfill.definition.capacity - backfill.grants.reduce((sum, grant) => sum + grant.units, 0);
       for (const entry of backfill.queue.slice(1)) {
-        expect(entry.units <= free && entry.durationMs <= headStart).toBe(false);
+        if (entry.units > free) continue;
+        const trial = structuredClone(backfill);
+        trial.grants.push({ ...entry, generation: 0, grantedAt: 0, renewals: 0, deadlineAt: entry.durationMs, state: "granted" });
+        expect(guaranteedStart(trial, head!.units)).toBeGreaterThan(latest);
       }
     }));
+  });
+
+  /** 18 slots, a holder with `left` minutes to go, the whole pool waiting, and one later request. */
+  function liveCase(left: number, later: { units: number; minutes: number }, headWaited = 0): CheckoutDomainRecord {
+    const now = headWaited * DURATION;
+    const record: CheckoutDomainRecord = {
+      definition: definition(18, "backfill"), generation: 1, queue: [],
+      grants: [{
+        id: "study", actor: ACTORS[0]!, purpose: "study", units: 4, durationMs: 30 * DURATION, requestedAt: 0,
+        generation: 1, grantedAt: 0, renewals: 0, deadlineAt: now + left * DURATION, state: "granted",
+      }],
+    };
+    record.queue.push(
+      { id: "bench", actor: ACTORS[1]!, purpose: "bench", units: 18, durationMs: 20 * DURATION, requestedAt: 0 },
+      { id: "later", actor: ACTORS[2]!, purpose: "later", units: later.units, durationMs: later.minutes * DURATION, requestedAt: now },
+    );
+    promoteQueue(record, now);
+    return record;
+  }
+
+  it.each([
+    { left: 8, later: { units: 4, minutes: 12 }, starts: true, why: "two-thirds of it runs beside the holder" },
+    { left: 4, later: { units: 4, minutes: 20 }, starts: false, why: "it would mostly run after the holder" },
+    { left: 10, later: { units: 4, minutes: 10 }, starts: true, why: "it ends with the holder and can't delay the head" },
+    { left: 10, later: { units: 8, minutes: 20 }, starts: true, why: "it delays the head by the 10 minutes the head has left" },
+    { left: 10, later: { units: 8, minutes: 21 }, starts: false, why: "it would delay the head by more than the wait it has left" },
+  ])("with $left minutes left, $later.units slots for $later.minutes minutes: starts=$starts ($why)", ({ left, later, starts }) => {
+    const record = liveCase(left, later);
+    expect(record.grants.map((grant) => grant.id)).toEqual(starts ? ["study", "later"] : ["study"]);
+    expect(record.queue[0]!.id).toBe("bench");
+  });
+
+  it("starts only requests that can't delay the head once it has waited as long as its own hold", () => {
+    // The head asked for 20 minutes and has waited 20; the holder has 8 left.
+    expect(liveCase(8, { units: 4, minutes: 12 }, 20).grants.map((grant) => grant.id)).toEqual(["study"]);
+    expect(liveCase(8, { units: 4, minutes: 8 }, 20).grants.map((grant) => grant.id)).toEqual(["study", "later"]);
+    // Waited 5 with 8 left, its remaining wait would let it slip to 21
+    // minutes, but its own 20-minute hold caps the slip at 20.
+    expect(liveCase(8, { units: 4, minutes: 15 }, 5).grants.map((grant) => grant.id)).toEqual(["study", "later"]);
+    expect(liveCase(8, { units: 4, minutes: 16 }, 5).grants.map((grant) => grant.id)).toEqual(["study"]);
   });
 
   it("starts a small request beside a blocked whole-pool head on the live pool's numbers", () => {

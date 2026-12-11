@@ -168,7 +168,7 @@ describe("resource wait view", () => {
         const sentence = describeQueueEntryHold(hold, entry.position, "CPU slot");
         const waitsWhileFitting = hold.reason === "order" && hold.fitsNow;
         expect(sentence.includes("first in, first out")).toBe(waitsWhileFitting && effective === "fifo");
-        expect(sentence.includes("can't delay #1")).toBe(waitsWhileFitting && effective === "backfill");
+        expect(sentence.includes("would hold #1 back too long")).toBe(waitsWhileFitting && effective === "backfill");
       }
     }));
   });

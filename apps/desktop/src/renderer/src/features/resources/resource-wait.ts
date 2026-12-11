@@ -49,13 +49,13 @@ export type ResourceWaitSummary = {
 /**
  * Why a queued request has not started. The head is granted once it fits.
  * Under `fifo` nothing else is; under `backfill` a later request that fits
- * starts early only if it cannot delay the head (owner-core
- * `promoteQueue`).
+ * starts early only if it delays the head by no more than the head's
+ * remaining wait (owner-core `promoteQueue`).
  *
  * - `capacity`: the head needs more than is free.
  * - `order`: an earlier request goes first. `fitsNow` marks a request that
  *   would fit in the free capacity: under `fifo`, order alone holds it;
- *   under `backfill`, starting it could delay the head.
+ *   under `backfill`, starting it would delay the head too long.
  * - `pending`: the head fits; the authority has not granted it yet, or a
  *   recovery holds the whole resource.
  */
@@ -93,7 +93,7 @@ export function describeQueueEntryHold(hold: QueueEntryHold, position: number, u
       return `Fits in the ${hold.free} free. Waiting for the authority to grant it.`;
     case "order":
       if (hold.fitsNow && hold.queueOrder === "backfill") {
-        return `Fits now (${hold.needs} of ${hold.free} free), but would still be running when #1 can start. It starts early only if it can't delay #1.`;
+        return `Fits now (${hold.needs} of ${hold.free} free), but would hold #1 back too long. It starts early only if it delays #1 by no more than #1 already has left to wait.`;
       }
       return hold.fitsNow
         ? `Would fit now (${hold.needs} of ${hold.free} free), but waits for ${position === 2 ? "#1" : `#1 to #${position - 1}`}: first in, first out.`

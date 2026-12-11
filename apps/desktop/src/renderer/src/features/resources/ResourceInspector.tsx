@@ -188,7 +188,7 @@ export function ResourceInspector(props: {
             <p className="resources-note">
               {`The first request needs ${firstRequest} ${unitLabel}s. ${free} free now. `}
               {queueOrder === "backfill"
-                ? "Shorter requests that fit without delaying #1 can backfill."
+                ? "Requests that fit can backfill if they delay #1 by no more than its remaining wait."
                 : "Later requests wait behind it."}
             </p>
           ) : null}
@@ -446,7 +446,7 @@ function StateCallout(props: {
 /** How the resource starts queued requests, in the operator's words. */
 export function queueOrderLabel(order: ResourceQueueOrder): string {
   return order === "backfill"
-    ? "Backfill: a later request that fits starts early if it can't delay the first"
+    ? "Backfill: a later request that fits starts early if it delays the first by no more than its remaining wait"
     : "First in, first out: only the first request can start";
 }
 
