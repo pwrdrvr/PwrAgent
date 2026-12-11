@@ -170,4 +170,20 @@ describe("useIntegratedTerminals", () => {
       instanceId: "peer-a",
     });
   });
+  it("ends a maximize when the panel closes by any path, but not while Maximize is opening it", () => {
+    const { result } = renderHook(() => useIntegratedTerminals(undefined));
+    const threadKey = "codex:thread-a";
+    // Maximize Terminal on a closed panel: maximize lands before the panel is open.
+    act(() => result.current.setMaximized(threadKey, true));
+    expect(result.current.maximizedByThread[threadKey]).toBe(true);
+    act(() => result.current.openPanel(threadKey));
+    expect(result.current.isPanelOpen(threadKey)).toBe(true);
+    expect(result.current.maximizedByThread[threadKey]).toBe(true);
+    // Hidden by a path other than the window chord: the maximize goes with it.
+    act(() => result.current.togglePanel(threadKey));
+    expect(result.current.isPanelOpen(threadKey)).toBe(false);
+    expect(result.current.maximizedByThread[threadKey]).toBeUndefined();
+    act(() => result.current.openPanel(threadKey));
+    expect(result.current.maximizedByThread[threadKey]).toBeUndefined();
+  });
 });

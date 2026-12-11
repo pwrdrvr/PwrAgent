@@ -539,8 +539,12 @@ describe("ResourcesScreen focus", () => {
         ...resource,
         // No queue order set: a counted resource backfills.
         policy: { ...resource.policy, queueOrder: undefined },
-        // Granted this minute, as a backfilled request is. The screen reads the real clock.
-        allocations: resource.allocations.map((allocation, index) => index === 0 ? { ...allocation, grantedAt: Date.now() } : allocation),
+        // Plain grants, which return their slots at a deadline; the preview's
+        // managed jobs would stop backfill altogether. The first was granted
+        // this minute, as a backfilled request is. The screen reads the real clock.
+        allocations: resource.allocations.map((allocation, index) => ({
+          ...allocation, state: "granted" as const, ...(index === 0 ? { grantedAt: Date.now() } : {}),
+        })),
         queue: [...resource.queue, {
           queueEntryId: "q-small", position: 2, requester: { kind: "operator", label: "You" }, purpose: "Lint",
           requestedAt: NOW - 60_000, units: 1, eligibility: { eligible: true }, viewerOwns: true,
@@ -552,12 +556,79 @@ describe("ResourcesScreen focus", () => {
     expect(within(inspector()).getByTestId("resources-queue-order")).toHaveTextContent("Backfill");
     // Nothing in the inspector may still claim strict first in, first out.
     expect(inspector().textContent).not.toMatch(/First in, first out|Later requests wait behind it/);
-    expect(inspector().textContent).toMatch(/Shorter requests that fit without delaying #1 can backfill\./);
+    expect(inspector().textContent).toMatch(/Requests that fit can backfill if they delay #1 by no more than its remaining wait, never past the time #1 has waited as long as its own hold\./);
     expect(inspector().textContent).toMatch(/granted just now/);
     expect(inspector().textContent).not.toMatch(/now ago/);
     expect(within(inspector()).getAllByTestId("resources-queue-hold")[1]).toHaveTextContent(
-      "Fits now (1 of 1 free), but would still be running when #1 can start. It starts early only if it can't delay #1.",
+      "Fits now (1 of 1 free), but would hold #1 back too long. It starts early only if it delays #1 by no more than #1 already has left to wait, and never past the time #1 has waited as long as its own hold.",
     );
+  });
+
+  it("tells every waiter a managed job's cleanup holds the queue while it is in recovery", async () => {
+    const base = buildPreviewSnapshot(NOW);
+    const snapshot: ResourceCheckoutsSnapshot = {
+      ...base,
+      resources: base.resources.map((resource) => resource.resourceId !== "res-compute" ? resource : {
+        ...resource,
+        allocations: resource.allocations.map((allocation, index) => index === 0 ? { ...allocation, state: "recovery_required" } : allocation),
+        queue: [...resource.queue, {
+          queueEntryId: "q-small", position: 2, requester: { kind: "operator", label: "You" }, purpose: "Lint",
+          requestedAt: NOW - 60_000, units: 1, eligibility: { eligible: true }, viewerOwns: true,
+        }],
+      }),
+    };
+    await renderScreen(liveSource(snapshot).source);
+    selectRow("studio-m4 compute");
+    const holds = within(inspector()).getAllByTestId("resources-queue-hold").map((node) => node.textContent);
+    expect(holds).toEqual([
+      "A managed job outlived its hold. Nothing starts until an operator verifies its cleanup.",
+      "A managed job outlived its hold. Nothing starts until an operator verifies its cleanup.",
+    ]);
+  });
+});
+
+/**
+ * Rule: this machine's busy CPUs change without a revision, so the screen
+ * reads the snapshot again on each 30-second tick and takes a same-revision
+ * snapshot observed later. Reading only on a revision froze the busy line
+ * while what was held stayed the same, the very case it exists to show.
+ */
+describe("ResourcesScreen busy CPUs", () => {
+  it("updates the busy readout on the next tick without a revision", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date", "performance"] });
+    vi.setSystemTime(NOW);
+    try {
+      const bucket = (at: number) => Math.floor(at / 30_000) * 30_000;
+      const withBusy = (observedAt: number, busy: { startAt: number; busyCpus: number }[]): ResourceCheckoutsSnapshot => {
+        const base = buildPreviewSnapshot(observedAt);
+        return {
+          ...base,
+          resources: base.resources.map((resource) => resource.resourceId !== "res-compute" ? resource : {
+            ...resource,
+            usage: { observedSince: NOW - 10 * 60_000, points: [{ at: NOW - 10 * 60_000, held: 3, waiting: 0 }], busy },
+          }),
+        };
+      };
+      const first = withBusy(NOW, [{ startAt: bucket(NOW), busyCpus: 1.5 }]);
+      const { source } = liveSource(first);
+      await renderScreen(source);
+      selectRow("studio-m4 compute");
+      expect(within(inspector()).getByTestId("resources-usage-readout")).toHaveTextContent("1.5 busy");
+
+      // Thirty seconds on: same revision, a new bucket at 3.5 busy CPUs.
+      const later = withBusy(NOW + 30_000, [
+        { startAt: bucket(NOW), busyCpus: 1.5 }, { startAt: bucket(NOW + 30_000), busyCpus: 3.5 },
+      ]);
+      expect(later.revision).toBe(first.revision);
+      (source.read as ReturnType<typeof vi.fn>).mockResolvedValue(later);
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      await act(async () => {});
+      expect(within(inspector()).getByTestId("resources-usage-readout")).toHaveTextContent("3.5 busy");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

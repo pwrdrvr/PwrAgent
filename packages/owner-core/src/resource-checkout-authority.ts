@@ -59,36 +59,42 @@ export function rejectCheckout(reason: Failure["reason"], message: string): Fail
 }
 
 /**
- * Earliest time `grants` will free enough capacity for `needed` units, plus
- * spare capacity remaining at that time beyond `needed`.
+ * Earliest time `grants` free enough capacity for `needed` units, counting
+ * each grant's units back at its deadline.
  */
-function headReservationWindow(
-  grants: readonly CheckoutGrant[],
+function headStartTime(
+  grants: readonly Pick<CheckoutGrant, "units" | "deadlineAt">[],
   available: number,
   needed: number,
-): { shadowTime: number; extraAtShadow: number } | undefined {
+): number | undefined {
   const ordered = [...grants].sort((a, b) => a.deadlineAt - b.deadlineAt);
   let projected = available;
-  let shadowTime: number | undefined;
   for (const grant of ordered) {
     projected += grant.units;
-    if (projected >= needed) {
-      shadowTime = grant.deadlineAt;
-      break;
-    }
+    if (projected >= needed) return grant.deadlineAt;
   }
-  if (shadowTime === undefined) return undefined;
-  const totalAtShadow = available
-    + ordered
-      .filter((grant) => grant.deadlineAt <= shadowTime)
-      .reduce((sum, grant) => sum + grant.units, 0);
-  return { shadowTime, extraAtShadow: totalAtShadow - needed };
+  return undefined;
+}
+
+/**
+ * The latest the head may be made to start by backfilling, from `baseline`,
+ * when it would start if nothing had been backfilled. Backfills together may
+ * delay the head by no more than the wait it has left at that baseline,
+ * which is a request that spends at least half its hold beside the holders
+ * the head waits for. They may never push the head past the time it has
+ * waited as long as its own hold. Past that, only requests that cannot delay
+ * it start early.
+ */
+export function latestBackfilledHeadStart(
+  baseline: number, now: number, head: Pick<CheckoutWaiter, "requestedAt" | "durationMs">,
+): number {
+  return Math.max(baseline, Math.min(baseline + (baseline - now), head.requestedAt + head.durationMs));
 }
 
 /**
  * Start what the resource's queue order allows. Both orders start requests
  * from the head while they fit. `backfill` then starts later requests that
- * fit now and cannot delay the head (EASY backfilling).
+ * fit now and start the head no later than `latestBackfilledHeadStart`.
  */
 export function promoteQueue(record: CheckoutDomainRecord, now: number): void {
   const { definition, queue, grants } = record;
@@ -102,33 +108,42 @@ export function promoteQueue(record: CheckoutDomainRecord, now: number): void {
       deadlineAt: now + next.durationMs, state: "granted",
     });
   }
-  // EASY backfilling: when the head request waits for capacity on a counted
-  // resource, allow later waiters that fit now AND cannot delay the head's
-  // guaranteed shadow start time (either they finish by `shadowTime` or fit
-  // within spare slots at `shadowTime`). Renewals are refused while any waiter
-  // is queued, so backfilled grants cannot extend past `shadowTime`.
+  // Bounded backfilling: when the head waits for capacity on a counted
+  // resource, a later waiter that fits now starts if the head, counting every
+  // grant back at its deadline, still starts by the bound. Managed holds
+  // return capacity only after verified cleanup, so they never count. Renewals
+  // are refused while anyone waits, so a backfilled grant ends at its deadline.
   if (effectiveQueueOrder(definition) !== "backfill") return;
   if (!definition.counted || queue.length <= 1 || available <= 0) return;
-  const reservation = headReservationWindow(grants.filter((grant) => !grant.job), available, queue[0]!.units);
-  if (!reservation) return;
-  const { shadowTime } = reservation;
-  let extraAtShadow = reservation.extraAtShadow;
+  const head = queue[0]!;
+  const advisory: Pick<CheckoutGrant, "units" | "deadlineAt">[] = grants.filter((grant) => !grant.job);
+  const shadowTime = headStartTime(advisory, available, head.units);
+  if (shadowTime === undefined) return;
+  // Measure the bound from the head's start without any backfill. Measured
+  // from its current start, requests admitted one after another could each
+  // push it further: 4 minutes left became 8, then 16, then 20.
+  const fifo = grants.filter((grant) => !grant.backfilled);
+  const fifoFree = definition.capacity - fifo.reduce((sum, grant) => sum + grant.units, 0);
+  const baseline = fifoFree >= head.units ? now : headStartTime(fifo.filter((grant) => !grant.job), fifoFree, head.units);
+  const latestStart = Math.max(shadowTime, baseline === undefined ? shadowTime : latestBackfilledHeadStart(baseline, now, head));
   let index = 1;
   while (index < queue.length && available > 0) {
     const candidate = queue[index]!;
-    const finishesBeforeHead = now + candidate.durationMs <= shadowTime;
-    const fitsInSpareAtShadow = candidate.units <= extraAtShadow;
-    if (candidate.units <= available && (finishesBeforeHead || fitsInSpareAtShadow)) {
-      queue.splice(index, 1);
-      available -= candidate.units;
-      if (!finishesBeforeHead) extraAtShadow -= candidate.units;
-      grants.push({
-        ...candidate, generation: ++record.generation, grantedAt: now, renewals: 0,
-        deadlineAt: now + candidate.durationMs, state: "granted", backfilled: true,
-      });
-    } else {
+    const deadlineAt = now + candidate.durationMs;
+    const start = candidate.units <= available
+      ? headStartTime([...advisory, { units: candidate.units, deadlineAt }], available - candidate.units, head.units)
+      : undefined;
+    if (start === undefined || start > latestStart) {
       index++;
+      continue;
     }
+    queue.splice(index, 1);
+    available -= candidate.units;
+    advisory.push({ units: candidate.units, deadlineAt });
+    grants.push({
+      ...candidate, generation: ++record.generation, grantedAt: now, renewals: 0,
+      deadlineAt, state: "granted", backfilled: true,
+    });
   }
 }
 

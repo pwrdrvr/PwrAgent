@@ -120,8 +120,10 @@ Mark it done with `action: "mark_done"`, the `dependencyId`, and what
 finished in `note`. On the prerequisite thread, `list` returns the waits
 other threads keep on it, with their owner; send `mark_done` there with that
 owner as `federationTarget`. The operator can also mark it done in the UI, or
-tell you to. A finished turn, idle state, archive, or disconnection never
-marks a wait done. `cancel`, when the operator stops waiting, raises no card.
+tell you to. A finished turn, idle state, or disconnection never marks a
+wait done. When the operator settles or archives a prerequisite thread,
+PwrAgent decides every condition on it: marked done and turns count as met,
+and PR conditions follow the PR it last saw, failing if the PR fell short. `cancel`, when the operator stops waiting, raises no card.
 
 A local prerequisite thread that completes a turn without marking the wait
 done is told once, in its own transcript, with the `dependencyId` and

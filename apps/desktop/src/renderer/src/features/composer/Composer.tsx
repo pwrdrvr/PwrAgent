@@ -42,7 +42,11 @@ import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardSta
 import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
 import { AccessPicker } from "./AccessPicker";
 import { useNewThreadRecents } from "./useNewThreadRecents";
-import { newThreadRecents, type NewThreadRecent } from "../../lib/model-settings-recents";
+import {
+  newThreadRecentMatchesLaunchpad,
+  newThreadRecents,
+  type NewThreadRecent,
+} from "../../lib/model-settings-recents";
 import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
 import { ThreadHandoffComposerBand } from "../federation/ThreadHandoffProgress";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
@@ -453,6 +457,7 @@ import {
 } from "./composer-command-chip";
 import type { ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
 import { ComposerTiptapInput } from "./ComposerTiptapInput";
+import { ComposerPeekBar } from "./ComposerPeekBar";
 import { ProjectDestinationCombobox } from "./ProjectDestinationCombobox";
 import {
   LaunchpadMachineChip,
@@ -12648,27 +12653,55 @@ function useComposerController(props: ComposerProps) {
     // A remembered combination is only offered while it still resolves against
     // the owner's current catalog. Recents are disposable, so a dead row is
     // noise rather than a preference worth preserving.
-    const resolvableReviewerRecents = reviewerRecents.filter((recent) => {
-      const summary = reviewerBackendOptions.find(
-        (candidate) => candidate.kind === recent.backend,
-      );
-      if (!summary) {
-        return false;
+    const resolvableReviewerRecents = (() => {
+      const seen = new Set<string>();
+      const rows: ModelSettingsRecent[] = [];
+      for (const recent of reviewerRecents) {
+        const summary = reviewerBackendOptions.find(
+          (candidate) => candidate.kind === recent.backend,
+        );
+        if (!summary) {
+          continue;
+        }
+        const resolvedModel = recent.model
+          ? findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model)
+          : undefined;
+        if (recent.model && !resolvedModel) {
+          continue;
+        }
+        const key = JSON.stringify([
+          recent.backend,
+          resolvedModel?.id ?? recent.model ?? "",
+          recent.reasoningEffort ?? "",
+        ]);
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        rows.push(recent);
       }
-      return (
-        !recent.model
-        || findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model) !== undefined
-      );
-    });
-    // Identity is the list position, not the rendered label: the store dedupes
-    // on a wider tuple than the label shows, so two distinct entries can format
-    // identically.
-    const activeReviewerRecentIndex = resolvableReviewerRecents.findIndex(
-      (recent) =>
-        recent.backend === reviewConfig?.reviewer?.backend
-        && recent.model === reviewConfig?.reviewer?.model
-        && recent.reasoningEffort === reviewConfig?.reviewer?.reasoningEffort,
-    );
+      return rows;
+    })();
+    // Match by resolved model id so a bare Claude id and its Default-window
+    // variant stay highlighted after deduplication.
+    const activeReviewer = reviewConfig?.reviewer;
+    const activeReviewerBackend = activeReviewer
+      ? reviewerBackendOptions.find((candidate) => candidate.kind === activeReviewer.backend)
+      : undefined;
+    const activeReviewerModels = activeReviewerBackend?.launchpadOptions?.models ?? [];
+    const activeReviewerModelId = activeReviewer?.model
+      ? (findOfferedModelOption(activeReviewerModels, activeReviewer.model)?.id ?? activeReviewer.model)
+      : "";
+    const activeReviewerRecentIndex = activeReviewer
+      ? resolvableReviewerRecents.findIndex((recent) => {
+          if (recent.backend !== activeReviewer.backend) return false;
+          const recentModelId = recent.model
+            ? (findOfferedModelOption(activeReviewerModels, recent.model)?.id ?? recent.model)
+            : "";
+          return recentModelId === activeReviewerModelId
+            && (recent.reasoningEffort ?? "") === (activeReviewer.reasoningEffort ?? "");
+        })
+      : -1;
 
     const patchReviewer = (
       build: (current: ModelSettingsRecent | undefined) => ModelSettingsRecent | undefined,
@@ -16187,6 +16220,9 @@ function useComposerController(props: ComposerProps) {
           composer: newThreadRecentLists.composer,
           todoDispatch: newThreadRecentLists.todoDispatch,
           backends: props.backends ?? [],
+          ...(filesystemFederationTarget?.scope === "remote"
+            ? {}
+            : { codexFastAllowed: props.codexFastAllowed }),
         })
       : [];
     const pickRecent = (row: NewThreadRecent): void => {
@@ -16208,10 +16244,14 @@ function useComposerController(props: ComposerProps) {
     };
     // A row is the launchpad's own values, unset ones included.
     const recentSelected = (row: NewThreadRecent): boolean =>
-      providerPickerValue(row.recent.backend, row.recent.model) === providerValue
-      && (row.recent.model ?? "") === (props.launchpad?.model ?? "")
-      && (row.recent.reasoningEffort ?? "") === (props.launchpad?.reasoningEffort ?? "")
-      && row.speed === (backend.kind === "codex" ? selectedSpeed : "standard");
+      newThreadRecentMatchesLaunchpad({
+        row,
+        launchpad: props.launchpad,
+        providerValue,
+        backendKind: backend.kind,
+        modelOptions,
+        speedOptions,
+      });
     return {
       provider: {
         label: providerLabel,
@@ -16264,8 +16304,18 @@ function useComposerController(props: ComposerProps) {
       } : fastOnly ? {
         speed: {
           options: ["standard", "fast"] as CodexSpeed[],
-          value: currentSettings?.fastMode ? "fast" as const : "standard" as const,
-          onChange: (speed: CodexSpeed) => applySettings({ fastMode: speed === "fast" }),
+          value: selectedSpeed === "fast" ? "fast" as const : "standard" as const,
+          onChange: (speed: CodexSpeed) => applySettings(
+            speed === "fast"
+              ? { fastMode: true }
+              : {
+                  fastMode: false,
+                  ...(currentSettings?.serviceTier === "fast"
+                    || currentSettings?.serviceTier === "priority"
+                    ? { serviceTier: undefined }
+                    : {}),
+                },
+          ),
         },
       } : {}),
       // The row stays while the draft matches the default, stating so, so the
@@ -18221,6 +18271,18 @@ function useComposerController(props: ComposerProps) {
             child: in Chromium, the row arriving there in the same frame as
             an `@` pick left the input with no box. See `.composer__input-wrap`
             in app.css. The row holds no controls to disable. */}
+        {isReviewComposerOpen ? null : (
+          <ComposerPeekBar
+            inputWrapRef={inputWrapRef}
+            attachmentCount={
+              imageAttachments.length
+              + visibleFileAttachments.length
+              + pdfPreviewReferences.length
+              + remoteFileUploads.uploads.length
+            }
+            onExpand={() => inputRef.current?.focus()}
+          />
+        )}
         {renderComposerDirectoryReferences()}
         {renderComposerFooter()}
         </div>

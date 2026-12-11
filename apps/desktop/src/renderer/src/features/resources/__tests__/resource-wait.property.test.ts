@@ -168,9 +168,46 @@ describe("resource wait view", () => {
         const sentence = describeQueueEntryHold(hold, entry.position, "CPU slot");
         const waitsWhileFitting = hold.reason === "order" && hold.fitsNow;
         expect(sentence.includes("first in, first out")).toBe(waitsWhileFitting && effective === "fifo");
-        expect(sentence.includes("can't delay #1")).toBe(waitsWhileFitting && effective === "backfill");
+        expect(sentence.includes("would hold #1 back too long")).toBe(waitsWhileFitting && effective === "backfill");
       }
     }));
+  });
+
+  it("blames a recovery, not the queue, while a managed job awaits verified cleanup", () => {
+    // promoteQueue starts nothing while any grant is in recovery.
+    fc.assert(fc.property(settledArb, fc.nat(), (settled, pick) => {
+      fc.pre(settled.allocations.length > 0);
+      const allocations = settled.allocations.map((allocation, index) =>
+        index === pick % settled.allocations.length ? { ...allocation, state: "recovery_required" as const } : allocation);
+      const resource: ResourceDomain = { ...settled, allocations };
+      for (const entry of resource.queue) {
+        const hold = queueEntryHold(resource, entry);
+        expect(hold.reason).toBe("recovery");
+        expect(describeQueueEntryHold(hold, entry.position, "CPU slot")).toBe(
+          "A managed job outlived its hold. Nothing starts until an operator verifies its cleanup.",
+        );
+      }
+    }));
+  });
+
+  it("says #1 waits for managed jobs when only their cleanup can free what it needs", () => {
+    // 6 slots: a managed job holds 4, 2 are free. #1 needs 6, which only the
+    // job's verified cleanup can return, so nothing has a deadline to start
+    // beside it; #2 needs 2 and fits.
+    const job: ResourceAllocation = { ...allocationFor({ kind: "operator", label: "Operator" }, 4, 0, NOW - 60_000, 15 * 60_000), state: "active" };
+    const head: ResourceQueueEntry = { ...base.queue[0]!, queueEntryId: "head", position: 1, units: 6 };
+    const later: ResourceQueueEntry = { ...base.queue[0]!, queueEntryId: "later", position: 2, units: 2 };
+    const resource: ResourceDomain = {
+      ...base, sharing: { mode: "counted", capacity: 6, inUse: 4, unitLabel: "slots" },
+      policy: { ...base.policy, queueOrder: "backfill" }, allocations: [job], queue: [head, later],
+    };
+    const hold = queueEntryHold(resource, later);
+    expect(hold.reason).toBe("managed");
+    expect(describeQueueEntryHold(hold, 2, "CPU slot")).toBe(
+      "Fits now (2 of 2 free), but #1 waits for managed jobs to end and their cleanup to be verified, so nothing starts beside it until then.",
+    );
+    // A plain hold has a deadline: then the delay bound decides.
+    expect(queueEntryHold({ ...resource, allocations: [{ ...job, state: "granted" }] }, later).reason).toBe("order");
   });
 
   it("reads a head that fits as pending, matching the oracle's grant", () => {

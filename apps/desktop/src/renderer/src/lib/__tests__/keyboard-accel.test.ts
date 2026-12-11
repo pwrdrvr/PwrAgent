@@ -5,6 +5,7 @@ import {
   matchFindChord,
   matchHistoryNavChord,
   matchLayoutChord,
+  matchTerminalChord,
   matchThreadJumpChord,
 } from "../keyboard-accel";
 
@@ -325,5 +326,37 @@ describe("matchHistoryNavChord", () => {
     expect(
       matchHistoryNavChord(keydown({ metaKey: true, code: "KeyB", key: "b" })),
     ).toBe(null);
+  });
+});
+
+describe("matchTerminalChord", () => {
+  /** Dispatch from a textarea, as xterm's input and the composer both are:
+   *  the terminal chords must fire there. */
+  const fromTextField = (init: KeyboardEventInit) => {
+    const field = document.createElement("textarea");
+    document.body.append(field);
+    let matched: ReturnType<typeof matchTerminalChord> = null;
+    field.addEventListener("keydown", (event) => { matched = matchTerminalChord(event); });
+    field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, ...init }));
+    field.remove();
+    return matched;
+  };
+
+  it("toggles with ⌘J or ⌃` and maximizes with ⇧⌘J on macOS, even in a text field", () => {
+    setPlatform("darwin");
+    expect(fromTextField({ metaKey: true, code: "KeyJ", key: "j" })).toBe("toggle");
+    expect(fromTextField({ ctrlKey: true, code: "Backquote", key: "`" })).toBe("toggle");
+    expect(fromTextField({ metaKey: true, shiftKey: true, code: "KeyJ", key: "J" })).toBe("maximize");
+    expect(fromTextField({ code: "KeyJ", key: "j" })).toBe(null);
+  });
+
+  it("toggles with Ctrl+` or Ctrl+J and maximizes with Ctrl+Shift+J on Windows and Linux", () => {
+    for (const platform of ["win32", "linux"]) {
+      setPlatform(platform);
+      expect(fromTextField({ ctrlKey: true, code: "Backquote", key: "`" })).toBe("toggle");
+      expect(fromTextField({ ctrlKey: true, code: "KeyJ", key: "j" })).toBe("toggle");
+      expect(fromTextField({ ctrlKey: true, shiftKey: true, code: "KeyJ", key: "J" })).toBe("maximize");
+      expect(fromTextField({ metaKey: true, code: "KeyJ", key: "j" })).toBe(null);
+    }
   });
 });

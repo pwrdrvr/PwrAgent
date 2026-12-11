@@ -209,6 +209,9 @@ export type ResourceDomain = {
 /** How long the serving process keeps observed usage. */
 export const RESOURCE_USAGE_WINDOW_MS = 30 * 60_000;
 
+/** The usage chart's bar width; busy-CPU buckets start at multiples of it. */
+export const RESOURCE_USAGE_BUCKET_MS = 30_000;
+
 /**
  * Held and waiting units as a step function: each point holds until the
  * next one, and the last holds until `unobservedSince` or the snapshot's
@@ -226,6 +229,19 @@ export type ResourceUsageHistory = {
    */
   unobservedSince?: number;
   points: ResourceUsagePoint[];
+  /**
+   * The whole machine's busy CPUs, averaged over each bucket of
+   * `RESOURCE_USAGE_BUCKET_MS` in the window that has samples, oldest
+   * first. Only this machine's CPU pool has it: it shows how much of what
+   * is held is in use.
+   */
+  busy?: ResourceBusyBucket[];
+};
+
+export type ResourceBusyBucket = {
+  /** A multiple of `RESOURCE_USAGE_BUCKET_MS`. */
+  startAt: number;
+  busyCpus: number;
 };
 
 export type ResourceUsagePoint = {
@@ -361,12 +377,16 @@ export type ResourceInstructionsRef = {
  *
  * - `fifo`: head of line. Only the first request can start, once it fits.
  * - `backfill`: the first request starts once it fits, as with `fifo`. A
- *   later request that fits now starts early only if it cannot delay the
- *   first: it ends, by its own deadline, before the first could start, or it
- *   uses only units the first won't need. Deadlines are enforced and grants
- *   aren't renewed while anyone waits, and a backfilled grant can't take a
- *   managed job, so it always ends at its deadline. The first never starts
- *   later than it would have without backfill.
+ *   later request that fits now starts early if, counting every hold back
+ *   at its deadline, it delays the first by no more than the wait the first
+ *   would have left without any backfill: it spends at least half its hold
+ *   beside the holders the first waits for. Backfilled grants share that
+ *   allowance, so a series of requests can't each push the first further.
+ *   They may never push the first past the time it has waited as long as
+ *   its own hold; past that, only a request that cannot delay the first
+ *   starts early. Deadlines are enforced and grants aren't renewed
+ *   while anyone waits, and a backfilled grant can't take a managed job, so
+ *   it always ends at its deadline.
  *
  * A definition without a queue order backfills when it is counted, as every
  * counted resource has since backfilling was added, and is `fifo` when it

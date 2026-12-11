@@ -1,88 +1,15 @@
 import { useLayoutEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import type {
-  IntegratedTerminalErrorEvent,
-  IntegratedTerminalExitEvent,
-  IntegratedTerminalOutputEvent,
-  IntegratedTerminalSessionSummary,
-  IntegratedTerminalSessionsEvent,
-} from "../src/shared/integrated-terminal";
 import { ThreadTerminalPanel } from "../src/renderer/src/features/thread-detail/ThreadTerminalPanel";
-import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { useIntegratedTerminals } from "../src/renderer/src/lib/useIntegratedTerminals";
 import "../src/renderer/src/styles/app.css";
+import { makeTerminalBridge } from "./terminal-bridge";
 import { measureTerminalLayout } from "./terminal-oracles";
 
 const threadKey = "terminal-layout-thread";
 const composerHeight = 150;
 const root = createRoot(document.getElementById("root")!);
-
-function eventChannel<T>() {
-  const listeners = new Set<(event: T) => void>();
-  return {
-    subscribe: (listener: (event: T) => void) => {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
-    emit: (event: T) => {
-      for (const listener of listeners) listener(event);
-    },
-  };
-}
-
-function makeTerminalBridge() {
-  const sessions = new Map<string, IntegratedTerminalSessionSummary>();
-  const ptyRows = new Map<string, number>();
-  const sessionEvents = eventChannel<IntegratedTerminalSessionsEvent>();
-  const output = eventChannel<IntegratedTerminalOutputEvent>();
-  const exit = eventChannel<IntegratedTerminalExitEvent>();
-  const error = eventChannel<IntegratedTerminalErrorEvent>();
-  const publishSessions = () => sessionEvents.emit({ sessions: [...sessions.values()] });
-  const api = {
-    platform: "linux",
-    createIntegratedTerminal: async ({ sessionId, rows, threadKey }) => {
-      if (!sessionId) throw new Error("The terminal panel must address a session");
-      const existing = sessions.get(sessionId);
-      if (existing) return existing;
-      const session = {
-        sessionId, threadKey, cwd: "/example/project", shell: "/bin/zsh",
-        panelHidden: false, createdAt: sessions.size, status: "running",
-      } as const;
-      sessions.set(sessionId, session);
-      ptyRows.set(sessionId, rows);
-      publishSessions();
-      return { ...session, buffer: "fixture-ready" };
-    },
-    resizeIntegratedTerminal: async ({ sessionId, rows }) => { ptyRows.set(sessionId, rows); },
-    onIntegratedTerminalSessions: sessionEvents.subscribe,
-    onIntegratedTerminalOutput: output.subscribe,
-    onIntegratedTerminalExit: exit.subscribe,
-    onIntegratedTerminalError: error.subscribe,
-  } satisfies Pick<DesktopApi,
-    | "platform"
-    | "createIntegratedTerminal"
-    | "resizeIntegratedTerminal"
-    | "onIntegratedTerminalSessions"
-    | "onIntegratedTerminalOutput"
-    | "onIntegratedTerminalExit"
-    | "onIntegratedTerminalError"
-  >;
-
-  return {
-    api: api as DesktopApi,
-    ptyRows,
-    write: (sessionId: string, data: string) => output.emit({ sessionId, data }),
-    fail: (sessionId: string) => error.emit({ sessionId, message: "Fixture terminal IPC error" }),
-    end: (sessionId: string) => {
-      const session = sessions.get(sessionId);
-      if (!session) throw new Error("Cannot exit an unattached session");
-      sessions.set(sessionId, { ...session, status: "exited", exitCode: 1 });
-      exit.emit({ sessionId, exitCode: 1, signal: null });
-      publishSessions();
-    },
-  };
-}
 
 let bridge: ReturnType<typeof makeTerminalBridge>;
 let setRememberedHeight: (height: number) => void;

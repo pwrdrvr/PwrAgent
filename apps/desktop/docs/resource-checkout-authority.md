@@ -53,10 +53,20 @@ for a `try`/`finally` block, and automatically cancels or releases on timeout or
 abort.
 
 When a large request at the head of the queue waits for slots to clear,
-the authority uses EASY backfilling: later requests that fit in the free slots
-without delaying the head's guaranteed shadow start time (either finishing
-before the head can start or fitting in spare slots at that time) start right
-away, while requests that could delay the head wait in FIFO order. Backfilled
+the authority backfills with a bounded delay. Counting every hold back at its
+deadline, the head has a guaranteed start time. A later request that fits in
+the free slots starts right away if it moves that time back by no more than
+the wait the head would have left without any backfill: a request that spends
+at least half its hold beside the holders the head waits for starts, and one
+that would mostly run after them waits. Requests admitted one after another
+share that allowance, so a series of them can't each push the head further. Backfill never moves the head past the time it has waited as long
+as its own hold; after that, only requests that cannot delay it start early.
+The bound counts every hold back at its deadline. A holder that releases early
+would have let the head start sooner, so the head's real delay can be longer
+than the wait it had left, though never past that own-hold cap.
+Strict EASY backfilling, which allowed no delay, left most of an 18-CPU pool
+idle for ten minutes behind one 4-CPU holder while 24 waiting CPUs asked for
+holds longer than that (2026-12-11). Backfilled
 holds are advisory and cannot start managed jobs. Managed holds release
 capacity only after verified cleanup, so the scheduler does not count their
 deadlines as capacity returning. Backfill is the default for counted

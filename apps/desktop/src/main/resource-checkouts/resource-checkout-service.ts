@@ -10,7 +10,7 @@ import type {
   CheckoutActor, CheckoutDefinition, CheckoutDomainRecord, CheckoutStore,
 } from "@pwragent/owner-core/resource-checkout-storage";
 import {
-  RESOURCE_CHECKOUTS_CONTRACT_VERSION, type ResourceAuthority, type ResourceCheckoutActionResult,
+  RESOURCE_CHECKOUTS_CONTRACT_VERSION, RESOURCE_USAGE_BUCKET_MS, RESOURCE_USAGE_WINDOW_MS, type ResourceAuthority, type ResourceCheckoutActionResult,
   type ResourceCheckoutsSnapshot, type ResourceViewer, type ResourceAdvertisement, type ResourceCheckoutActionRequest,
   type ResourceHolder, type ResourceOwnershipConflict, type ResourceThreadRef,
 } from "@pwragent/shared/contracts/resource-checkouts";
@@ -22,6 +22,7 @@ import { labelResourceThreads, projectCheckoutDomain, UNEXPLAINED_OWNERSHIP_CONF
 import { misboundAuthorityConflict, OWNERSHIP_CONFLICTS } from "./checkout-ownership";
 import type { MachineCpuBudgetPublisher } from "./machine-cpu-budget-file";
 import { ResourceUsageRecorder } from "./checkout-usage-history";
+import { CheckoutEndReports, MachineLoadHistory, type CheckoutUsageReport, type CpuTimes } from "./checkout-usage-report";
 import { CheckoutPeerCatalog, catalogPage, type CheckoutPeers, type CheckoutView as ExternalView, type CheckoutRoute } from "./checkout-peer-catalog";
 
 export const CHECKOUT_FEDERATION_METHOD = "resourceCheckouts.authority.v2";
@@ -65,6 +66,8 @@ type Options = {
   agentToolsEnabled?: () => boolean;
   /** Publishes active local machine CPU grants so child commands can honor them. */
   machineCpuBudgetPublisher?: MachineCpuBudgetPublisher;
+  /** Machine-wide CPU counters for checkout usage reports; defaults to `os.cpus()`. */
+  readCpuTimes?: () => CpuTimes;
   warn: (error: unknown) => void;
   now?: () => number;
 };
@@ -84,6 +87,8 @@ export class DesktopResourceCheckoutService {
   private readonly operator: CheckoutActor;
   private readonly listeners = new Set<(revision: number) => void>();
   private readonly usage = new ResourceUsageRecorder();
+  private readonly machineLoad: MachineLoadHistory;
+  private readonly endReports: CheckoutEndReports;
   private readonly catalog: CheckoutPeerCatalog;
   private catalogGeneration = randomUUID();
   private readonly localBindings: Map<string, ExternalBinding>;
@@ -128,6 +133,10 @@ export class DesktopResourceCheckoutService {
       .map((b) => [b.definition.resourceId, b]));
     this.legacyClientBindings = bindings.filter((b) => b.authorityInstanceId !== viewer.instanceId);
     this.operator = this.operatorFor(viewer.instanceId);
+    this.machineLoad = new MachineLoadHistory(options.readCpuTimes);
+    // Only this process can hand a report to its own threads.
+    this.endReports = new CheckoutEndReports(this.machineLoad, ({ actor: { holder } }) => holder.kind === "thread"
+      && holder.thread.instanceId === viewer.instanceId);
     const machineKey = `machine:${viewer.machineId ?? "unresolved"}:cpu`;
     this.machineDefinition = {
       resourceId: machineKey, canonicalKey: machineKey, displayName: "This machine", kindLabel: "Machine compute",
@@ -207,6 +216,17 @@ export class DesktopResourceCheckoutService {
       } },
       manage: this.options.allowAgentDrafts === true,
     };
+  }
+
+  /**
+   * Reports for this thread's grants on this machine's CPU pool that ended
+   * and have not been delivered: how each ended and the machine's load while
+   * it was held. `consume` marks them delivered. The extra observation runs
+   * only when the thread has a grant whose end it could notice.
+   */
+  takeCheckoutReports(actor: CheckoutActor, consume = true): CheckoutUsageReport[] {
+    if (this.endReports.tracks(actor.key)) this.poll();
+    return this.endReports.take(actor.key, consume);
   }
 
   localMachineResourceId(): string {
@@ -315,6 +335,9 @@ export class DesktopResourceCheckoutService {
         || definition.draftOwnerInstanceId === this.options.viewer.instanceId).map((record) => {
         const resource = projectCheckoutDomain(record, actor, authority);
         if (record.definition.resourceId === def.resourceId) {
+          const now = this.now();
+          this.machineLoad.sample(now);
+          this.endReports.observe(def.resourceId, record.definition.capacity, record.grants, now);
           resource.advertisements = [{
             instanceId: this.options.viewer.instanceId, instanceLabel: this.options.viewer.instanceLabel,
             profile: this.options.viewer.profile, isViewer: true, onViewerMachine: Boolean(this.options.viewer.machineId),
@@ -394,7 +417,14 @@ export class DesktopResourceCheckoutService {
       viewer: this.options.viewer, authorities, registerGate, agentTools,
       resources: resources.map((resource) => {
         const usage = this.usage.history(resource.resourceId);
-        return usage ? { ...resource, usage } : resource;
+        if (!usage) return resource;
+        // Like the rest of usage, outside the fingerprint: time passing
+        // publishes no revision.
+        const busy = resource.resourceId === this.machineDefinition.resourceId
+          // The chart's bars: from the bucket a window before the current one.
+          ? this.machineLoad.buckets(observedAt - RESOURCE_USAGE_WINDOW_MS + RESOURCE_USAGE_BUCKET_MS, observedAt, RESOURCE_USAGE_BUCKET_MS)
+          : [];
+        return { ...resource, usage: busy.length ? { ...usage, busy } : usage };
       }),
     };
   }
@@ -590,12 +620,14 @@ export class DesktopResourceCheckoutService {
       }
       if (!this.machine || this.machineConflict) return rejectCheckout("ownership_unresolved", "Machine ownership is unresolved.");
       if (action.kind === "delegate_execution") return this.performWithExecutor(this.machine, actor, action, executor);
-      return this.machine.perform(actor, action, {
+      const result = this.machine.perform(actor, action, {
         draftOwnerInstanceId: this.options.viewer.instanceId,
         proveFenced: (job) => action.resourceId === this.machineDefinition.resourceId
           && !!job.machineBootId && job.machineBootId === this.options.bootId
           && job.processGroupId !== undefined && isEnvironmentGroupGone(job.processGroupId),
       });
+      if (action.kind === "release" && result.outcome === "accepted") this.endReports.markReleased(action.allocationId);
+      return result;
     } catch (error) {
       this.options.warn(error);
       return { outcome: "unknown", message: "The authority did not confirm the outcome. Check status or retry with the same key." };
