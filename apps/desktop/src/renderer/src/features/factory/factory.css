@@ -81,45 +81,8 @@
   margin-block-start: 12px;
 }
 
-.factory-project-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  align-items: center;
-  min-height: 28px;
-  min-width: 0;
-}
-
 .factory-project-bar__spacer {
   flex: 1 1 0;
-}
-
-.factory-origin {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.factory-project-bar .factory-context {
-  white-space: nowrap;
-}
-
-/* The label and an invisible copy share one grid cell, so the slot is as wide
-   idle as busy and the row wraps the same way either way. */
-.factory-refresh-status {
-  display: inline-grid;
-  flex: none;
-  justify-items: end;
-}
-
-.factory-refresh-status > * {
-  grid-area: 1 / 1;
-}
-
-/* Shares .factory-context typography with the live label it sizes. */
-.factory-refresh-status__sizer {
-  visibility: hidden;
 }
 
 /* Flat icon button, the same 28px box as the main window's toolbar. */
@@ -743,26 +706,6 @@
   font-size: 13px;
 }
 
-.factory-revisions {
-  margin-block: 10px 0;
-}
-
-.factory-revisions div {
-  display: grid;
-  grid-template-columns: 90px minmax(0, 1fr);
-  gap: 8px;
-  padding: 3px 0;
-  font-size: 12px;
-}
-
-.factory-revisions dt {
-  color: var(--text-muted);
-}
-
-.factory-revisions dd {
-  margin: 0;
-}
-
 .factory-drawer-section {
   padding-top: 10px;
   margin-top: 13px;
@@ -1049,51 +992,6 @@
   font-size: 11px;
 }
 
-/* Policy & Observe Ledger panel */
-.factory-policy-panel {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 16px 24px 28px;
-  display: grid;
-  align-content: start;
-  gap: 14px;
-}
-
-.factory-policy-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px 16px;
-}
-
-.factory-policy-header h2 {
-  margin: 0 0 4px;
-  font-size: 18px;
-}
-
-.factory-policy-warnings {
-  padding: 10px 12px;
-  border: 1px solid var(--accent-border);
-  border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--text-primary);
-  font-size: 12px;
-}
-
-.factory-policy-warnings ul {
-  margin: 6px 0 0;
-  padding-inline-start: 18px;
-}
-
-.factory-policy-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
-  gap: 14px;
-  align-items: start;
-}
-
 .factory-policy-card {
   padding: 14px 16px;
   border: 1px solid var(--border-subtle);
@@ -1107,50 +1005,6 @@
 .factory-policy-card h4 {
   margin: 0;
   font-size: 13px;
-}
-
-.factory-policy-pre {
-  margin: 8px 0 0;
-  padding: 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-app);
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  overflow-x: auto;
-}
-
-.factory-ledger-table-wrap {
-  overflow-x: auto;
-}
-
-.factory-ledger-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-
-.factory-ledger-table th,
-.factory-ledger-table td {
-  padding: 7px 8px;
-  border-bottom: 1px solid var(--border-subtle);
-  text-align: start;
-  vertical-align: top;
-}
-
-.factory-ledger-table th {
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-.factory-ledger-footer {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 12px;
 }
 
 .factory-observe-list {
@@ -2114,26 +1968,6 @@
   flex-basis: 64px;
   width: 64px;
   height: 64px;
-}
-
-.factory-policy-setup,
-.factory-policy-subsection {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border-subtle);
-  display: grid;
-  gap: 8px;
-}
-
-.factory-policy-setup h4,
-.factory-policy-subsection h4 {
-  margin: 0;
-  font-size: 13px;
-  color: var(--text-primary);
-}
-
-.factory-policy-setup p {
-  margin: 0;
 }
 
 .factory-drawer-feedback {
@@ -4034,208 +3868,6 @@
 .factory-rt-commits__verdict {
   font-size: 11px;
   white-space: nowrap;
-}
-
-/* Review policy card inside FactoryPolicyPanel */
-
-.factory-review-policy-head {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.factory-review-policy-dirty {
-  display: inline-flex;
-  align-items: center;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--warning-border);
-  background: var(--warning-surface);
-  color: var(--status-warning-text);
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.factory-review-policy-form {
-  display: grid;
-  gap: 10px;
-}
-
-.factory-review-policy-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 8px 12px;
-  align-items: center;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.factory-review-policy-row:first-child {
-  padding-top: 0;
-  border-top: 0;
-}
-
-.factory-review-policy-row__label {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.factory-review-policy-row__label label,
-.factory-review-policy-row__label > span:first-child {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.factory-review-policy-row__help {
-  font-size: 11px;
-  color: var(--text-muted);
-  line-height: 1.4;
-}
-
-.factory-review-policy-row__control {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.factory-review-policy-pair {
-  flex-wrap: wrap;
-}
-
-.factory-review-policy-select {
-  min-width: 220px;
-  max-width: 280px;
-}
-
-.factory-review-policy-select .select-trigger {
-  width: 100%;
-  min-height: 28px;
-  padding: 4px 8px;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  background: var(--bg-app);
-  color: var(--text-primary);
-  font-size: 12px;
-}
-
-.factory-review-policy-select .select-trigger:hover:not(:disabled) {
-  background: var(--surface-overlay-hover);
-}
-
-.factory-review-policy-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  padding: 3px 10px 3px 6px;
-  border: 1px solid var(--border-strong);
-  border-radius: 999px;
-  background: var(--bg-app);
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.factory-review-policy-switch:hover {
-  background: var(--surface-overlay-hover);
-  color: var(--text-primary);
-}
-
-.factory-review-policy-switch[aria-checked="true"] {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-bright);
-}
-
-.factory-review-policy-switch:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-
-.factory-review-policy-switch__thumb {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-panel);
-}
-
-.factory-review-policy-switch[aria-checked="true"] .factory-review-policy-switch__thumb {
-  border-color: var(--accent);
-  background: var(--accent);
-}
-
-.factory-review-policy-stepper {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  height: 28px;
-  overflow: hidden;
-  background: var(--bg-app);
-}
-
-.factory-review-policy-stepper button {
-  width: 26px;
-  height: 26px;
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.factory-review-policy-stepper button:hover:not(:disabled) {
-  background: var(--surface-overlay-hover);
-  color: var(--text-primary);
-}
-
-.factory-review-policy-stepper button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.factory-review-policy-stepper button:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -2px;
-}
-
-.factory-review-policy-stepper span {
-  min-width: 36px;
-  padding-inline: 4px;
-  text-align: center;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--text-primary);
-}
-
-.factory-review-policy-actions {
-  margin-top: 2px;
-}
-
-@media (max-width: 640px) {
-  .factory-review-policy-row {
-    grid-template-columns: minmax(0, 1fr);
-    align-items: start;
-  }
-
-  .factory-review-policy-row__control {
-    justify-content: flex-start;
-  }
-
-  .factory-review-policy-select {
-    width: 100%;
-    max-width: none;
-  }
 }
 
 /* ---------- Timeline view (PWR-280) ---------- */
@@ -7325,10 +6957,6 @@
   text-transform: uppercase;
 }
 
-.factory-policy-panel--embedded {
-  padding: 0;
-}
-
 .factory-gate-list {
   display: grid;
   gap: 6px;
@@ -8170,6 +7798,29 @@
   background: var(--info-soft);
   color: var(--info-text);
   font-size: 12px;
+}
+
+/* Neutral card; the warning tone rides on the label only. */
+.factory-ap-policy-warnings {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.factory-ap-policy-warnings__label {
+  color: var(--status-warning-text);
+  font-weight: 650;
+}
+
+.factory-ap-policy-warnings ul {
+  margin: 0;
+  padding-inline-start: 18px;
+  overflow-wrap: anywhere;
 }
 
 .factory-ap-help {
