@@ -56,6 +56,7 @@ function incrementalProjection(input: Input, prior: TranscriptProjection): Trans
   if (before.backend !== input.backend || before.activeTurnId !== input.activeTurnId
     || before.activeMessageId !== input.activeMessageId || before.activeTurnStartedAt !== input.activeTurnStartedAt
     || before.now !== input.now || before.alwaysVisibleEntryIds !== input.alwaysVisibleEntryIds
+    || before.hiddenReasoningEntryId !== input.hiddenReasoningEntryId
     || turns.length !== before.entries.length || !isTranscriptAppend(before.entries, input.entries)) return;
   // An implicitly resolved active message can change how *every* turn groups.
   if (input.activeMessageId && !input.activeTurnId) return;

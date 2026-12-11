@@ -1,4 +1,5 @@
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
+import { hasReasoningEntryText } from "@pwragent/shared/codex-protocol-items";
 import { collectTurnOutputFiles, supportsThreadOutputFiles } from "./thread-output-files";
 import type {
   AppServerBackendKind,
@@ -58,6 +59,87 @@ export type TranscriptRenderItem =
 
 export const ACTIVE_WORK_GROUP_THRESHOLD_MS = 60_000;
 
+export function selectLivePendingReasoningEntry(params: {
+  entries: readonly AppServerThreadEntry[];
+  activeTurnId?: string;
+  pendingStatusText?: string;
+  alwaysVisibleEntryIds?: ReadonlySet<string>;
+}): AppServerThreadReasoningEntry | undefined {
+  if (params.pendingStatusText !== "Thinking") {
+    return undefined;
+  }
+  const last = params.entries.at(-1);
+  if (
+    !last
+    || last.type !== "reasoning"
+    || last.status !== "in_progress"
+    || !hasReasoningEntryText(last)
+    || params.alwaysVisibleEntryIds?.has(last.id)
+  ) {
+    return undefined;
+  }
+  if (params.activeTurnId && last.turn?.id && last.turn.id !== params.activeTurnId) {
+    return undefined;
+  }
+  // Keep live review work collapsed inside its Reviewing group rather than
+  // surfacing raw review reasoning underneath the pending bar.
+  const turnId = last.turn?.id ?? params.activeTurnId;
+  const rootTurnId = typeof last.turn?.rootTurnId === "string"
+    ? last.turn.rootTurnId
+    : undefined;
+  if (turnId) {
+    for (const entry of params.entries) {
+      if (
+        entry.type === "review"
+        && entry.turn?.id
+        && (entry.turn.id === turnId || entry.turn.id === rootTurnId)
+      ) {
+        return undefined;
+      }
+    }
+  }
+  return last;
+}
+
+function filterHiddenReasoningEntries(
+  entries: AppServerThreadEntry[],
+  hiddenReasoningEntryId: string | undefined,
+  alwaysVisibleEntryIds: ReadonlySet<string> | undefined,
+): AppServerThreadEntry[] {
+  let hasHidden = false;
+  for (const entry of entries) {
+    if (
+      entry.type === "reasoning"
+      && (
+        !hasReasoningEntryText(entry)
+        || (
+          hiddenReasoningEntryId !== undefined
+          && entry.id === hiddenReasoningEntryId
+          && !staysInView(entry, alwaysVisibleEntryIds)
+        )
+      )
+    ) {
+      hasHidden = true;
+      break;
+    }
+  }
+  if (!hasHidden) {
+    return entries;
+  }
+  return entries.filter(
+    (entry) =>
+      entry.type !== "reasoning"
+      || (
+        hasReasoningEntryText(entry)
+        && (
+          hiddenReasoningEntryId === undefined
+          || entry.id !== hiddenReasoningEntryId
+          || staysInView(entry, alwaysVisibleEntryIds)
+        )
+      ),
+  );
+}
+
 export function buildTranscriptRenderItems(params: {
   entries: AppServerThreadEntry[];
   backend?: AppServerBackendKind;
@@ -65,21 +147,27 @@ export function buildTranscriptRenderItems(params: {
   activeTurnStartedAt?: number;
   activeMessageId?: string;
   alwaysVisibleEntryIds?: ReadonlySet<string>;
+  hiddenReasoningEntryId?: string;
   now?: number;
 }, prefix?: {
   hasTurnGroups: boolean;
   onCommentaryFallback: () => void;
   priorArtifactEntries?: readonly AppServerThreadEntry[];
 }): TranscriptRenderItem[] {
+  const visibleEntries = filterHiddenReasoningEntries(
+    params.entries,
+    params.hiddenReasoningEntryId,
+    params.alwaysVisibleEntryIds,
+  );
   const projectedEntries = params.backend === "acp:antigravity"
-    ? groupAntigravityEdits(params.entries, params.alwaysVisibleEntryIds)
+    ? groupAntigravityEdits(visibleEntries, params.alwaysVisibleEntryIds)
     : params.backend === "codex"
       ? projectCodexBrowserUseEntries(
-          params.entries,
+          visibleEntries,
           params.backend,
           params.alwaysVisibleEntryIds,
         )
-      : params.entries;
+      : visibleEntries;
   const entries = coalesceLiveToolTails(projectedEntries, params.alwaysVisibleEntryIds);
   const activeTurnId =
     params.activeTurnId ??

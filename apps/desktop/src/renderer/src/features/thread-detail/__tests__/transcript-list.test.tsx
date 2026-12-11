@@ -7362,3 +7362,207 @@ describe("TranscriptList agent commands line", () => {
     expect(screen.queryByText("pnpm dev")).toBeNull();
   });
 });
+
+describe("TranscriptList unified live thinking surface", () => {
+  it("suppresses empty in-progress reasoning entries so the transcript never shifts above the pending bar", () => {
+    const turn = { id: "turn-1", status: "in_progress" as const, startedAt: 1_000 };
+    const user: AppServerThreadEntry = {
+      type: "message",
+      id: "user-1",
+      role: "user",
+      text: "Check disk space",
+      turn,
+    };
+    const emptyReasoning: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "rs-empty-1",
+      status: "in_progress",
+      summary: [],
+      content: [],
+      turn,
+    };
+
+    const { rerender } = render(
+      <TranscriptList
+        activeTurnId="turn-1"
+        entries={[user, emptyReasoning]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        runningTurnUsageText="Usage so far: 1,000 uncached in"
+        threadId="thread-1"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.queryByText("Thinking…")).toBeNull();
+    expect(document.querySelector(".transcript-reasoning")).toBeNull();
+    const listItemsBefore = document.querySelectorAll(".transcript-list__content > [role='listitem']").length;
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+
+    // Completing the empty reasoning entry removes it from optimisticEntries;
+    // the visible listitem count must stay identical (zero layout shift).
+    rerender(
+      <TranscriptList
+        activeTurnId="turn-1"
+        entries={[user]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        runningTurnUsageText="Usage so far: 1,000 uncached in"
+        threadId="thread-1"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(document.querySelectorAll(".transcript-list__content > [role='listitem']").length).toBe(listItemsBefore);
+  });
+
+  it("unifies streaming tail reasoning into the pending Thinking bar and preserves expansion when settled", () => {
+    const activeTurn = { id: "turn-live", status: "in_progress" as const, startedAt: 1_000 };
+    const user: AppServerThreadEntry = {
+      type: "message",
+      id: "user-live-1",
+      role: "user",
+      text: "Compare hull designs",
+      turn: activeTurn,
+    };
+    const streamingReasoning: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "rs-live-1",
+      status: "in_progress",
+      summary: ["Checking catamaran hulls and daggerboards."],
+      content: [],
+      turn: activeTurn,
+    };
+
+    const { rerender } = render(
+      <TranscriptList
+        activeTurnId="turn-live"
+        entries={[user, streamingReasoning]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        runningTurnUsageText="Usage so far: 2,500 uncached in"
+        threadId="thread-live"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    // Only one thinking surface: no separate "Thinking…" row above the pending bar.
+    expect(screen.queryByText("Thinking…")).toBeNull();
+    expect(document.querySelectorAll(".transcript-reasoning")).toHaveLength(1);
+    const status = screen.getByRole("status");
+    expect(status).toHaveClass("transcript-list__pending");
+    expect(status.querySelector(".thinking-scanner")).not.toBeNull();
+    expect(status).toHaveTextContent("Thinking");
+    expect(status).toHaveTextContent("Usage so far: 2,500 uncached in");
+    expect(screen.getByRole("region", { name: "Latest thinking" })).toHaveTextContent(
+      "Checking catamaran hulls and daggerboards.",
+    );
+
+    // Expand the full thought via the pending bar's Thinking toggle.
+    const liveToggle = screen.getByRole("button", { name: /Thinking/i });
+    expect(liveToggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(liveToggle);
+    expect(liveToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.queryByRole("region", { name: "Latest thinking" })).toBeNull();
+    expect(document.querySelector(".transcript-reasoning__body")).toHaveTextContent(
+      "Checking catamaran hulls and daggerboards.",
+    );
+
+    // When the reasoning completes and a tool starts, it settles into the
+    // transcript as "Thought for 3s" while keeping its expanded state.
+    const settledReasoning: AppServerThreadEntry = {
+      ...streamingReasoning,
+      status: "completed",
+      durationMs: 3_000,
+    };
+    const followUpTool: AppServerThreadEntry = {
+      type: "activity",
+      id: "tool-after-1",
+      summary: "Read hull.md",
+      details: [{ id: "d-1", kind: "read", label: "Read hull.md" }],
+      turn: activeTurn,
+    };
+    rerender(
+      <TranscriptList
+        activeTurnId="turn-live"
+        entries={[user, settledReasoning, followUpTool]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        runningTurnUsageText="Usage so far: 2,900 uncached in"
+        threadId="thread-live"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    const settledToggle = screen.getByRole("button", { name: /Thought for 3s/i });
+    expect(settledToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".transcript-reasoning__body")).toHaveTextContent(
+      "Checking catamaran hulls and daggerboards.",
+    );
+    // The pending bar returns to plain status without a toggle button.
+    expect(screen.getByRole("status").querySelector("button")).toBeNull();
+  });
+
+  it("keeps non-empty reasoning in the transcript when pending status is not Thinking or a review is active", () => {
+    const activeTurn = { id: "turn-compact", status: "in_progress" as const, startedAt: 1_000 };
+    const reasoning: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "rs-compact-1",
+      status: "in_progress",
+      summary: ["Preparing compaction summary."],
+      content: [],
+      turn: activeTurn,
+    };
+
+    const { rerender } = render(
+      <TranscriptList
+        activeTurnId="turn-compact"
+        entries={[reasoning]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Compacting context"
+        threadId="thread-compact"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent("Compacting context");
+    expect(screen.getByRole("status").querySelector("button")).toBeNull();
+    expect(screen.getByRole("button", { name: /Thinking…/i })).toBeInTheDocument();
+
+    // Active review turns fold their reasoning inside the collapsed Reviewing group.
+    const reviewTurn = { id: "turn-review", status: "in_progress" as const, startedAt: 1_000 };
+    rerender(
+      <TranscriptList
+        activeTurnId="turn-review"
+        entries={[
+          {
+            type: "review",
+            id: "review-start-1",
+            review: "Review PR #42",
+            displayText: "Review PR #42",
+            turn: reviewTurn,
+          },
+          {
+            ...reasoning,
+            id: "rs-review-1",
+            turn: reviewTurn,
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        threadId="thread-review"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+    expect(screen.getByRole("status").querySelector("button")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Latest thinking" })).toBeNull();
+  });
+});

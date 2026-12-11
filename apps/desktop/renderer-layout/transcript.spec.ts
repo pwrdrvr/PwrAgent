@@ -246,6 +246,85 @@ test("renders collapsible bounded ACP reasoning blocks alongside split interject
   expect(scrollable).toBe(true);
 });
 
+test("keeps transcript geometry stable across empty reasoning and unifies live streaming thoughts into the pending bar", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const turn = { id: "turn-live-thinking", status: "in_progress" as const, startedAt: 1_000 };
+    window.transcriptLayout.renderEntries([
+      { type: "message", id: "user-1", role: "user", text: "Check disk usage", turn, createdAt: 1_000 },
+      {
+        type: "activity",
+        id: "tool-1",
+        summary: "Used 9 tools",
+        status: "completed",
+        details: [{ id: "d-1", kind: "command", label: "du -sh *" }],
+        turn,
+        createdAt: 2_000,
+      },
+    ], {
+      height: 520,
+      activeTurnId: turn.id,
+      activeTurnStartedAt: 1_000,
+      pendingStatusText: "Thinking",
+    });
+  });
+
+  const toolRow = page.locator(".transcript-activity").first();
+  const pendingRow = page.locator(".transcript-list__pending");
+  await expect(pendingRow).toHaveCount(1);
+  const toolBoxBefore = await toolRow.boundingBox();
+  const pendingBoxBefore = await pendingRow.boundingBox();
+  expect(toolBoxBefore).not.toBeNull();
+  expect(pendingBoxBefore).not.toBeNull();
+
+  // Appending an empty in-progress reasoning entry (encrypted-only Codex reasoning)
+  // must not render a "Thinking…" row or shift either the tool row or pending bar.
+  await page.evaluate(() => {
+    const turn = { id: "turn-live-thinking", status: "in_progress" as const, startedAt: 1_000 };
+    window.transcriptLayout.appendEntry({
+      type: "reasoning",
+      id: "rs-empty-live",
+      status: "in_progress",
+      summary: [],
+      content: [],
+      turn,
+      createdAt: 3_000,
+    });
+  });
+
+  await expect(page.locator(".transcript-reasoning")).toHaveCount(0);
+  const toolBoxEmpty = await toolRow.boundingBox();
+  const pendingBoxEmpty = await pendingRow.boundingBox();
+  expect(toolBoxEmpty?.y).toBe(toolBoxBefore?.y);
+  expect(pendingBoxEmpty?.y).toBe(pendingBoxBefore?.y);
+  expect(pendingBoxEmpty?.height).toBe(pendingBoxBefore?.height);
+
+  // Streaming real reasoning text unifies into the same pending header (one
+  // Thinking row) with the bounded live box directly underneath.
+  await page.evaluate(() => {
+    const turn = { id: "turn-live-thinking", status: "in_progress" as const, startedAt: 1_000 };
+    window.transcriptLayout.appendEntry({
+      type: "reasoning",
+      id: "rs-stream-live",
+      status: "in_progress",
+      summary: ["Comparing APFS snapshot sizes across worktrees."],
+      content: [],
+      turn,
+      createdAt: 4_000,
+    });
+  });
+
+  await expect(page.locator(".transcript-reasoning")).toHaveCount(1);
+  await expect(pendingRow).toHaveCount(1);
+  await expect(page.getByText("Thinking…")).toHaveCount(0);
+  const liveBox = page.locator(".transcript-reasoning__live");
+  await expect(liveBox).toBeVisible();
+  const pendingBoxLive = await pendingRow.boundingBox();
+  const liveBoxRect = await liveBox.boundingBox();
+  expect(Math.abs((pendingBoxLive?.height ?? 0) - (pendingBoxBefore?.height ?? 0))).toBeLessThanOrEqual(4);
+  expect((liveBoxRect?.y ?? 0)).toBeGreaterThanOrEqual((pendingBoxLive?.y ?? 0) + (pendingBoxLive?.height ?? 0) - 1);
+});
+
 // Draws a real PNG in the page, so decode, alpha probing, and aspect
 // classification run exactly as they do in the app.
 function installImageFactory() {

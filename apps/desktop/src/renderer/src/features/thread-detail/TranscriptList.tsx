@@ -126,6 +126,7 @@ import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
   asyncQuestionsOfEntry,
   resolveActiveTurnStartedAt,
+  selectLivePendingReasoningEntry,
   type TranscriptRenderItem,
 } from "./transcript-render-items";
 import { readRendererSequence } from "./live-transcript-activity";
@@ -593,6 +594,10 @@ export function TranscriptList(props: TranscriptListProps) {
         : new Set(props.expandedActivityIds),
     [props.expandedActivityIds]
   );
+  const [uncontrolledExpandedReasoningIds, setUncontrolledExpandedReasoningIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const expandedReasoningIds = controlledExpandedActivityIds ?? uncontrolledExpandedReasoningIds;
   const onExpandedWorkPhaseGroupIdsChange =
     props.onExpandedWorkPhaseGroupIdsChange;
   const onExpandedActivityIdsChange = props.onExpandedActivityIdsChange;
@@ -922,6 +927,17 @@ export function TranscriptList(props: TranscriptListProps) {
         : undefined,
     [pendingApprovalEntries, props.pendingRequest, stableDirectoryPaths],
   );
+  const livePendingReasoning = useMemo(
+    () =>
+      selectLivePendingReasoningEntry({
+        entries: transcriptEntries,
+        activeTurnId: props.activeTurnId,
+        pendingStatusText: props.pendingStatusText,
+        alwaysVisibleEntryIds,
+      }),
+    [alwaysVisibleEntryIds, props.activeTurnId, props.pendingStatusText, transcriptEntries],
+  );
+  const livePendingReasoningId = livePendingReasoning?.id;
   const committedProjection = useRef<{ projection: TranscriptProjection; rows: WorkPhaseRows }>(undefined);
   const snapshot = useMemo(() => {
     const previous = committedProjection.current;
@@ -932,6 +948,7 @@ export function TranscriptList(props: TranscriptListProps) {
       activeTurnStartedAt: props.activeTurnStartedAt,
       activeMessageId: props.transientMessage?.id ?? props.pendingAssistantMessage?.id,
       alwaysVisibleEntryIds,
+      hiddenReasoningEntryId: livePendingReasoningId,
       now: renderNow,
     }, previous?.projection, props.threadId);
     const rows = reconcileWorkPhaseRows(projection.items, props.threadId, previous?.rows, projection.appendedItems);
@@ -944,6 +961,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.threadId,
     props.transientMessage?.id,
     alwaysVisibleEntryIds,
+    livePendingReasoningId,
     renderNow,
     transcriptEntries,
   ]);
@@ -970,6 +988,11 @@ export function TranscriptList(props: TranscriptListProps) {
       setUncontrolledExpandedCommentaryGroupIds(new Set());
     }
   }, [props.expandedWorkPhaseGroupIds, props.threadId]);
+  useEffect(() => {
+    if (props.expandedActivityIds === undefined) {
+      setUncontrolledExpandedReasoningIds(new Set());
+    }
+  }, [props.expandedActivityIds, props.threadId]);
 
   useEffect(() => {
     if (!props.activeTurnId) {
@@ -1086,6 +1109,25 @@ export function TranscriptList(props: TranscriptListProps) {
     onExpandedActivityIdsChange?.([...next]);
   }, [controlledExpandedActivityIds, onExpandedActivityIdsChange]);
 
+  const setReasoningExpanded = useCallback((entryId: string, expanded: boolean) => {
+    if (controlledExpandedActivityIds) {
+      setActivityExpanded(entryId, expanded);
+      return;
+    }
+    setUncontrolledExpandedReasoningIds((current) => {
+      if (expanded === current.has(entryId)) {
+        return current;
+      }
+      const next = new Set(current);
+      if (expanded) {
+        next.add(entryId);
+      } else {
+        next.delete(entryId);
+      }
+      return next;
+    });
+  }, [controlledExpandedActivityIds, setActivityExpanded]);
+
   // The to-do view can supply a new opener on a sidebar update. Its availability
   // affects the launch chip, while a click should call the latest opener.
   const openLaunchedTodo = useEventCallback((todo: ThreadTodo) => props.onOpenLaunchedTodoThread?.(todo));
@@ -1189,6 +1231,7 @@ export function TranscriptList(props: TranscriptListProps) {
           entries={item.entries}
           expanded={isWorkPhaseGroupExpanded(toggleDescriptor!, expandedCommentaryGroupIds)}
           expandedActivityIds={controlledExpandedActivityIds}
+          expandedReasoningIds={expandedReasoningIds}
           fileViewerContext={props.fileViewerContext}
           label={item.label}
           parentThreadId={props.parentThreadId ?? ""}
@@ -1198,6 +1241,7 @@ export function TranscriptList(props: TranscriptListProps) {
           threadLinkSource={props.threadLinkSource}
           toggleKey={workPhaseGroupToggleKey(toggleDescriptor!)}
           onActivityExpandedChange={setActivityExpanded}
+          onReasoningExpandedChange={setReasoningExpanded}
           onOpenImage={props.onOpenImage}
           onToggle={toggleCommentaryGroup}
         />
@@ -1268,10 +1312,10 @@ export function TranscriptList(props: TranscriptListProps) {
           desktopApi={props.desktopApi}
           directoryPaths={stableDirectoryPaths}
           entry={item.entry}
-          expanded={controlledExpandedActivityIds?.has(item.entry.id)}
+          expanded={expandedReasoningIds.has(item.entry.id)}
           fileViewerContext={props.fileViewerContext}
           instanceId={props.threadLinkSource?.instanceId}
-          onExpandedChange={setActivityExpanded}
+          onExpandedChange={setReasoningExpanded}
           skills={skills}
           threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
         />
@@ -1344,7 +1388,8 @@ export function TranscriptList(props: TranscriptListProps) {
     transcriptRenderItems, rows, workPhaseGroupDescriptors, highlightedMessageId,
     props.applications, stableDirectoryPaths, props.desktopApi, props.fileViewerContext,
     props.parentThreadId, props.parentThreadBackend, skills, props.subAgents, props.threadLinkSource,
-    expandedCommentaryGroupIds, controlledExpandedActivityIds, setActivityExpanded, toggleCommentaryGroup,
+    expandedCommentaryGroupIds, controlledExpandedActivityIds, expandedReasoningIds,
+    setActivityExpanded, setReasoningExpanded, toggleCommentaryGroup,
     props.onOpenImage, props.onOpenArtifactsInDetails, pendingLinkSource, launchedRecordById, onOpenStartedThread,
     asyncQuestionReplies, props.sentAsyncQuestionAnswers, props.dismissedAsyncQuestionMessageIds,
     props.onAnswerAsyncQuestions, props.onAsyncQuestionsDismissedChange,
@@ -2029,20 +2074,44 @@ export function TranscriptList(props: TranscriptListProps) {
               className="transcript-list__item transcript-list__pending-item"
               role="listitem"
             >
-              <div
-                className={`transcript-list__pending${
-                  props.pendingRemoteWork ? " transcript-list__pending--remote" : ""
-                }`}
-                role="status"
-              >
-                {props.pendingStatusText ? <ThinkingScanner /> : null}
-                {props.pendingStatusText ? <span>{props.pendingStatusText}</span> : null}
-                {props.runningTurnUsageText ? (
-                  <span className="transcript-list__pending-usage">
-                    {props.runningTurnUsageText}
-                  </span>
-                ) : null}
-              </div>
+              {livePendingReasoning && props.pendingStatusText ? (
+                <TranscriptReasoning
+                  applications={props.applications}
+                  desktopApi={props.desktopApi}
+                  directoryPaths={stableDirectoryPaths}
+                  entry={livePendingReasoning}
+                  expanded={expandedReasoningIds.has(livePendingReasoning.id)}
+                  fileViewerContext={props.fileViewerContext}
+                  instanceId={props.threadLinkSource?.instanceId}
+                  onExpandedChange={setReasoningExpanded}
+                  pendingBar={{
+                    statusText: props.pendingStatusText,
+                    usageText: props.runningTurnUsageText,
+                    remoteWork: props.pendingRemoteWork,
+                  }}
+                  skills={skills}
+                  threadLinkSource={transcriptEntryLinkSource(
+                    livePendingReasoning.id,
+                    props.threadLinkSource,
+                    pendingLinkSource,
+                  )}
+                />
+              ) : (
+                <div
+                  className={`transcript-list__pending${
+                    props.pendingRemoteWork ? " transcript-list__pending--remote" : ""
+                  }`}
+                  role="status"
+                >
+                  {props.pendingStatusText ? <ThinkingScanner /> : null}
+                  {props.pendingStatusText ? <span>{props.pendingStatusText}</span> : null}
+                  {props.runningTurnUsageText ? (
+                    <span className="transcript-list__pending-usage">
+                      {props.runningTurnUsageText}
+                    </span>
+                  ) : null}
+                </div>
+              )}
             </div>
           ) : null}
           {agentCommandsStatus ? (

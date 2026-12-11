@@ -60,6 +60,22 @@ describe("Codex PRD 02 transcript item renderers", () => {
     expect(screen.queryByRole("region", { name: "Latest thinking" })).toBeNull();
   });
 
+  it("renders nothing for an in-progress reasoning entry with no text yet", () => {
+    const { container } = render(
+      <TranscriptReasoning
+        entry={{
+          type: "reasoning",
+          id: "reason-empty-live",
+          status: "in_progress",
+          summary: [],
+          content: [],
+        }}
+      />,
+    );
+
+    expect(container.firstChild).toBeNull();
+  });
+
   it("keeps the live box on its newest line until the reader scrolls up, and resumes at the bottom", () => {
     const scrollTops = new WeakMap<Element, number>();
     const scrollTop = vi.spyOn(HTMLElement.prototype, "scrollTop", "get")
