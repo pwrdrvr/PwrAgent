@@ -58,6 +58,18 @@ async function openFixture(page: Page) {
   return pageErrors;
 }
 
+/** A settled column does no more work: no fit writes over a dozen frames.
+ *  A fit that re-triggers itself (a resize it causes feeding the next run)
+ *  shows up here as writes on every frame. */
+async function expectIdle(page: Page, label: string) {
+  await page.evaluate(() => window.columnFit.takeCounters());
+  await page.evaluate(async () => {
+    for (let frame = 0; frame < 12; frame += 1) await new Promise(requestAnimationFrame);
+  });
+  const idle = await page.evaluate(() => window.columnFit.takeCounters());
+  expect(idle.columnWrites, `O7 ${label}: a settled column writes nothing`).toBe(0);
+}
+
 async function mount(page: Page, windowHeight: number, scenario: ColumnFitScenario) {
   await page.setViewportSize({ width: 1000, height: windowHeight });
   await page.mouse.move(0, 0);
@@ -119,6 +131,7 @@ for (const { name, windowHeight, scenario, focus, maximize } of cases) {
     } else {
       expect(hovered.actionsPosition, "O5 a tall transcript still pins the copy row").toBe("sticky");
     }
+    await expectIdle(page, name);
     expect(pageErrors).toEqual([]);
   });
 }
@@ -138,6 +151,53 @@ test("the floor holds as the draft grows line by line while typing", async ({ pa
   }
   const settled = await page.evaluate(() => window.columnFit.measure());
   expect(settled.fit, "back to one line, the tray and draft come back").not.toContain("draft");
+  expect(pageErrors).toEqual([]);
+});
+
+test("a resize step re-fits with two column writes, then goes idle", async ({ page }) => {
+  // Each frame of a window drag re-fits: the current fit is measured in
+  // place, one step lower is probed, and the chosen fit is put back. Writing
+  // values that did not change cost a third write (and its mutation) per frame.
+  const pageErrors = await openFixture(page);
+  await mount(page, 810, { terminalHeight: 300, draftLines: 10, attachments: 3, fit: true });
+  await page.evaluate(() => window.columnFit.focus("composer"));
+  const settled = await page.evaluate(() => window.columnFit.measure());
+  expect(settled.fit, "the drag starts with steps applied").toBe("tray draft");
+  for (const height of [808, 806, 808]) {
+    await page.evaluate(() => window.columnFit.takeCounters());
+    await page.setViewportSize({ width: 1000, height });
+    const layout = await page.evaluate(() => window.columnFit.measure());
+    const work = await page.evaluate(() => window.columnFit.takeCounters());
+    expect(layout.fit, `fit at ${height}px`).toBe("tray draft");
+    expect(work.columnWrites, `column writes for the ${height}px step`).toBeLessThanOrEqual(2);
+  }
+  await expectIdle(page, "after the drag");
+  expect(pageErrors).toEqual([]);
+});
+
+test("folding and unfolding the draft re-fits in one pass and goes idle", async ({ page }) => {
+  // The pill follows the fold through CSS in the same frame, so the fit
+  // measures the composer it will paint. When React mounted the pill a frame
+  // later, every unfold fitted the column three times (23 column writes);
+  // a kept terminal cap is also no longer re-derived from an uncapped column.
+  const pageErrors = await openFixture(page);
+  await mount(page, 810, { terminalHeight: 400, draftLines: 10, attachments: 3, fit: true });
+  await page.evaluate(() => window.columnFit.focus("composer"));
+  await page.evaluate(() => window.columnFit.measure());
+  for (const [target, fit, budget] of [
+    ["terminal", "tray draft peek", 2],
+    ["composer", "tray draft terminal", 4],
+    ["terminal", "tray draft peek", 2],
+    ["composer", "tray draft terminal", 4],
+  ] as const) {
+    await page.evaluate(() => window.columnFit.takeCounters());
+    await page.evaluate((value) => window.columnFit.focus(value), target);
+    const layout = await page.evaluate(() => window.columnFit.measure());
+    const work = await page.evaluate(() => window.columnFit.takeCounters());
+    expect(layout.fit, `fit with focus in the ${target}`).toBe(fit);
+    expect(work.columnWrites, `column writes when focus moves to the ${target}`).toBeLessThanOrEqual(budget);
+  }
+  await expectIdle(page, "after folding");
   expect(pageErrors).toEqual([]);
 });
 

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import {
   chooseColumnFit,
   columnFitFloor,
@@ -9,15 +9,6 @@ import {
   type ColumnFitFocus,
   type ColumnFitStep,
 } from "./thread-column-fit";
-
-/** Whether the column folded the draft to its peek. */
-export type ThreadColumnFitState = { peek: boolean };
-
-export const ThreadColumnFitContext = createContext<ThreadColumnFitState>({ peek: false });
-
-export function useThreadColumnFitState(): ThreadColumnFitState {
-  return useContext(ThreadColumnFitContext);
-}
 
 const FIT_ATTRIBUTE = "data-column-fit";
 const SHORT_ATTRIBUTE = "data-transcript-short";
@@ -48,14 +39,29 @@ function focusWithin(column: HTMLElement): ColumnFitFocus {
   return "other";
 }
 
-function applyFit(column: HTMLElement, fit: ColumnFit): void {
-  if (fit.steps.length) column.setAttribute(FIT_ATTRIBUTE, fit.steps.join(" "));
-  else column.removeAttribute(FIT_ATTRIBUTE);
-  if (fit.terminalCap !== undefined) {
-    column.style.setProperty(TERMINAL_CAP_PROPERTY, `${fit.terminalCap}px`);
-  } else {
-    column.style.removeProperty(TERMINAL_CAP_PROPERTY);
+/** Sets or clears an attribute, writing only a change: the fit runs on
+ *  every resize frame, and an unchanged write still costs a mutation. */
+function setAttribute(column: HTMLElement, name: string, value: string | undefined): void {
+  if (value === undefined) {
+    if (column.hasAttribute(name)) column.removeAttribute(name);
+  } else if (column.getAttribute(name) !== value) {
+    column.setAttribute(name, value);
   }
+}
+
+function applyFit(column: HTMLElement, fit: ColumnFit): void {
+  setAttribute(column, FIT_ATTRIBUTE, fit.steps.length ? fit.steps.join(" ") : undefined);
+  const cap = fit.terminalCap === undefined ? "" : `${fit.terminalCap}px`;
+  if (column.style.getPropertyValue(TERMINAL_CAP_PROPERTY) === cap) return;
+  if (cap) column.style.setProperty(TERMINAL_CAP_PROPERTY, cap);
+  else column.style.removeProperty(TERMINAL_CAP_PROPERTY);
+}
+
+/** The terminal's remembered height, which `ThreadTerminalPanel` puts on its
+ *  section as `--integrated-terminal-height`. */
+function rememberedHeight(terminal: Element): number | undefined {
+  const value = Number.parseFloat((terminal as HTMLElement).style?.getPropertyValue("--integrated-terminal-height") ?? "");
+  return Number.isFinite(value) ? value : undefined;
 }
 
 function height(element: Element | null): number {
@@ -87,17 +93,8 @@ export function useThreadColumnFit(column: HTMLElement | null, {
   maximized: boolean;
   /** Changes when the column's parts remount (another thread, another composer). */
   layoutKey?: string;
-}): ThreadColumnFitState {
-  const [peek, setPeek] = useState(false);
+}): void {
   const fitRef = useRef<ColumnFit>(NO_COLUMN_FIT);
-  // The fit runs every frame something resizes; only a change of fold is
-  // worth a React update (and an update outside it is an unowned render).
-  const peekRef = useRef(false);
-  const updatePeek = (next: boolean) => {
-    if (peekRef.current === next) return;
-    peekRef.current = next;
-    setPeek(next);
-  };
 
   useEffect(() => {
     if (!column) return;
@@ -137,13 +134,19 @@ export function useThreadColumnFit(column: HTMLElement | null, {
       const terminal = column.querySelector(TERMINAL_SELECTOR);
       const focus = focusWithin(column);
       let fit: ColumnFit = NO_COLUMN_FIT;
+      // The transcript height each probed fit painted, so the short-transcript
+      // check reuses the chosen fit's measurement instead of forcing a layout.
+      const painted = new Map<string, number>();
+      const key = (candidate: ColumnFit) => `${candidate.steps.join(" ")}|${candidate.terminalCap ?? ""}`;
       if (terminal && maximized) {
         const steps: ColumnFitStep[] = focus === "composer" ? ["tray", "draft"] : ["tray", "draft", "peek"];
         fit = { steps };
       } else if (terminal && terminalOpen && transcript) {
         const probe = (candidate: ColumnFit) => {
           applyFit(column, candidate);
-          return { transcript: height(transcript), terminal: height(terminal) };
+          const measured = { transcript: height(transcript), terminal: height(terminal) };
+          painted.set(key(candidate), measured.transcript);
+          return measured;
         };
         fit = chooseColumnFit({
           probe,
@@ -151,17 +154,22 @@ export function useThreadColumnFit(column: HTMLElement | null, {
           focus,
           current: fitRef.current,
           hysteresis: lineHeight,
+          terminalPreferred: rememberedHeight(terminal),
         });
+      }
+      // The peek shows the draft's opening, not wherever the five-line cap
+      // had it scrolled; focus scrolls the caret back into view on the way out.
+      if (fit.steps.includes("peek") && !fitRef.current.steps.includes("peek")) {
+        const draft = column.querySelector(".composer-tiptap-input");
+        if (draft) draft.scrollTop = 0;
       }
       applyFit(column, fit);
       fitRef.current = fit;
-      if (terminal && maximized) column.setAttribute(MAXIMIZED_ATTRIBUTE, "");
-      else column.removeAttribute(MAXIMIZED_ATTRIBUTE);
+      setAttribute(column, MAXIMIZED_ATTRIBUTE, terminal && maximized ? "" : undefined);
+      const transcriptHeight = painted.get(key(fit)) ?? height(transcript);
       const short = transcript !== null
-        && height(transcript) < COLUMN_FIT_SHORT_TRANSCRIPT_LINES * lineHeight;
-      if (short) column.setAttribute(SHORT_ATTRIBUTE, "");
-      else column.removeAttribute(SHORT_ATTRIBUTE);
-      updatePeek(fit.steps.includes("peek"));
+        && transcriptHeight < COLUMN_FIT_SHORT_TRANSCRIPT_LINES * lineHeight;
+      setAttribute(column, SHORT_ATTRIBUTE, short ? "" : undefined);
     };
 
     function schedule() {
@@ -190,8 +198,5 @@ export function useThreadColumnFit(column: HTMLElement | null, {
     fitRef.current = NO_COLUMN_FIT;
     column.removeAttribute(MAXIMIZED_ATTRIBUTE);
     column.removeAttribute(SHORT_ATTRIBUTE);
-    updatePeek(false);
   }, [column]);
-
-  return useMemo(() => ({ peek }), [peek]);
 }

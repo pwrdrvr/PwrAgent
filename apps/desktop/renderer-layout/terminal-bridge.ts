@@ -47,6 +47,12 @@ export function makeTerminalBridge() {
       return { ...session, buffer: "fixture-ready" };
     },
     resizeIntegratedTerminal: async ({ sessionId, rows }) => { ptyRows.set(sessionId, rows); },
+    setIntegratedTerminalPanelHidden: async ({ sessionId, hidden }) => {
+      const session = sessions.get(sessionId);
+      if (!session) return;
+      sessions.set(sessionId, { ...session, panelHidden: hidden });
+      publishSessions();
+    },
     onIntegratedTerminalSessions: sessionEvents.subscribe,
     onIntegratedTerminalOutput: output.subscribe,
     onIntegratedTerminalExit: exit.subscribe,
@@ -55,6 +61,7 @@ export function makeTerminalBridge() {
     | "platform"
     | "createIntegratedTerminal"
     | "resizeIntegratedTerminal"
+    | "setIntegratedTerminalPanelHidden"
     | "onIntegratedTerminalSessions"
     | "onIntegratedTerminalOutput"
     | "onIntegratedTerminalExit"

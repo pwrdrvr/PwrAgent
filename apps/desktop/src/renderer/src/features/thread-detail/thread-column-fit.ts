@@ -86,6 +86,14 @@ export function sameColumnFit(a: ColumnFit, b: ColumnFit): boolean {
  * The terminal step is computed rather than searched: the terminal gives up
  * exactly the transcript's shortfall at the level before it, never below
  * {@link COLUMN_FIT_TERMINAL_MIN} and never above what it already paints.
+ *
+ * Every resize re-fits, so a settled column must cost almost nothing. A cap
+ * already in place that still lands the transcript on the floor is kept
+ * without measuring the column uncapped. With `terminalPreferred` (the
+ * terminal's remembered height), dropping the terminal step is predicted
+ * rather than probed: uncapped, the terminal takes back exactly
+ * `terminalPreferred - cap` from the transcript (or the transcript reaches 0
+ * first), so a prediction short of the floor is final.
  */
 export function chooseColumnFit({
   probe,
@@ -93,12 +101,14 @@ export function chooseColumnFit({
   focus,
   current = NO_COLUMN_FIT,
   hysteresis = 0,
+  terminalPreferred,
 }: {
   probe: ColumnFitProbe;
   floor: number;
   focus: ColumnFitFocus;
   current?: ColumnFit;
   hysteresis?: number;
+  terminalPreferred?: number;
 }): ColumnFit {
   const order = columnFitOrder(focus);
   // Sub-pixel layout: a transcript within half a pixel of a bound reaches it.
@@ -108,6 +118,15 @@ export function chooseColumnFit({
     if (!steps.includes("terminal")) {
       const fit: ColumnFit = { steps };
       return { fit, transcript: probe(fit).transcript };
+    }
+    // A cap in place still fits when it lands the transcript on the floor,
+    // or sits at the terminal's minimum with the transcript at or under it
+    // (nothing left to give). Then there is no need to measure uncapped.
+    if (current.terminalCap !== undefined && current.steps.join(" ") === steps.join(" ")) {
+      const kept = probe(current).transcript;
+      if (kept <= floor + 1.5 && (holds(kept, floor) || current.terminalCap <= COLUMN_FIT_TERMINAL_MIN)) {
+        return { fit: current, transcript: kept };
+      }
     }
     const before = probe({ steps: steps.filter((step) => step !== "terminal") });
     let cap = Math.min(
@@ -131,6 +150,9 @@ export function chooseColumnFit({
   let result = evaluate(count);
   if (holds(result.transcript, floor)) {
     while (count > 0) {
+      const cap = result.fit.terminalCap;
+      if (order[count - 1] === "terminal" && cap !== undefined && terminalPreferred !== undefined
+        && !holds(result.transcript - Math.max(0, terminalPreferred - cap), floor + hysteresis)) break;
       const lower = evaluate(count - 1);
       if (!holds(lower.transcript, floor + hysteresis)) break;
       count -= 1;

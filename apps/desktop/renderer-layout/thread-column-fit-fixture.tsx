@@ -1,13 +1,10 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { Profiler, useLayoutEffect, useRef, useState, type ProfilerOnRenderCallback } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ComposerPeekBar } from "../src/renderer/src/features/composer/ComposerPeekBar";
 import { columnFitFloor } from "../src/renderer/src/features/thread-detail/thread-column-fit";
 import { ThreadTerminalPanel } from "../src/renderer/src/features/thread-detail/ThreadTerminalPanel";
-import {
-  ThreadColumnFitContext,
-  useThreadColumnFit,
-} from "../src/renderer/src/features/thread-detail/useThreadColumnFit";
+import { useThreadColumnFit } from "../src/renderer/src/features/thread-detail/useThreadColumnFit";
 import { useIntegratedTerminals } from "../src/renderer/src/lib/useIntegratedTerminals";
 import "../src/renderer/src/styles/app.css";
 import { makeTerminalBridge } from "./terminal-bridge";
@@ -24,13 +21,28 @@ export type ColumnFitScenario = {
   draftLines: number;
   attachments: number;
   fit: boolean;
+  /** Transcript messages (default 12), for scaling probes. */
+  messages?: number;
 };
 
 const threadKey = "column-fit-thread";
 const root = createRoot(document.getElementById("root")!);
 let bridge = makeTerminalBridge();
 let setDraftLines: (lines: number) => void = () => undefined;
+let setAttachmentCount: (count: number) => void = () => undefined;
 let toggleMaximized: () => void = () => undefined;
+let togglePanel: () => void = () => undefined;
+let setTerminalHeight: (height: number) => void = () => undefined;
+
+/** React commits per Profiler id (development builds only; production React
+ *  never calls onRender) and the column's attribute writes, which include the
+ *  fit's probes. Both must stop once the column has settled. */
+const commits: Record<string, number> = {};
+let columnWrites = 0;
+const countCommit: ProfilerOnRenderCallback = (id) => {
+  commits[id] = (commits[id] ?? 0) + 1;
+};
+const writeObserver = new MutationObserver((records) => { columnWrites += records.length; });
 
 const TRANSCRIPT = [
   "Pop-out windows keep their own title bar, and entering full screen hides the sidebar rail for an edge-to-edge canvas.",
@@ -44,18 +56,30 @@ function ColumnFixture({ scenario }: { scenario: ColumnFitScenario }) {
   const { createTerminal, setHeight, setMaximized } = terminals;
   const [column, setColumn] = useState<HTMLDivElement | null>(null);
   const [draftLines, setLines] = useState(scenario.draftLines);
+  const [attachments, setAttachments] = useState(scenario.attachments);
   const inputWrapRef = useRef<HTMLDivElement>(null);
   const maximized = Boolean(terminals.maximizedByThread[threadKey]);
   const terminalOpen = terminals.isPanelOpen(threadKey);
-  const fit = useThreadColumnFit(scenario.fit ? column : null, {
+  useThreadColumnFit(scenario.fit ? column : null, {
     terminalOpen,
     maximized,
     layoutKey: threadKey,
   });
   useLayoutEffect(() => {
     setDraftLines = setLines;
+    setAttachmentCount = setAttachments;
     toggleMaximized = () => setMaximized(threadKey, !maximized);
+    togglePanel = () => terminals.togglePanel(threadKey);
+    setTerminalHeight = (height) => setHeight(threadKey, height);
   });
+  useLayoutEffect(() => {
+    if (!column) return;
+    writeObserver.observe(column, {
+      attributes: true,
+      attributeFilter: ["data-column-fit", "data-terminal-maximized", "data-transcript-short", "style"],
+    });
+    return () => writeObserver.disconnect();
+  }, [column]);
   useLayoutEffect(() => {
     setHeight(threadKey, scenario.terminalHeight);
     createTerminal(threadKey);
@@ -66,7 +90,7 @@ function ColumnFixture({ scenario }: { scenario: ColumnFitScenario }) {
       <div ref={setColumn} className="thread-view__primary">
         <section className="transcript-panel" aria-label="Transcript">
           <div className="transcript-list" style={{ flex: "1 1 0", minHeight: 0, overflowY: "auto", position: "relative" }}>
-            {Array.from({ length: 12 }, (_, index) => (
+            {Array.from({ length: scenario.messages ?? 12 }, (_, index) => (
               <article key={index} className="transcript-message" tabIndex={-1}>
                 <div className="transcript-message__text">
                   <p>{TRANSCRIPT[index % TRANSCRIPT.length]}</p>
@@ -80,57 +104,59 @@ function ColumnFixture({ scenario }: { scenario: ColumnFitScenario }) {
           </div>
         </section>
         <div className="thread-view__composer-slot">
-          <ThreadColumnFitContext.Provider value={fit}>
-            <form className="composer" onSubmit={(event) => event.preventDefault()}>
-              {scenario.attachments > 0 ? (
-                <div className="composer__attachments" role="group" aria-label="Pasted images">
-                  {Array.from({ length: scenario.attachments }, (_, index) => (
-                    <div key={index} className="composer__attachment">
-                      <div className="composer__attachment-thumb">
-                        <button type="button" className="composer__attachment-open" aria-label={`Open image ${index + 1}`}>
-                          <span className="composer__attachment-preview" style={{ display: "block" }} />
-                        </button>
-                        <button type="button" className="composer__attachment-remove" aria-label={`Remove image ${index + 1}`}>
-                          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg>
-                        </button>
-                      </div>
-                      <div className="composer__attachment-chips">
-                        <span className="composer__attachment-chip">859 KB</span>
-                        <span className="composer__attachment-chip">2521×1630</span>
-                      </div>
+          <form className="composer" onSubmit={(event) => event.preventDefault()}>
+            {attachments > 0 ? (
+              <div className="composer__attachments" role="group" aria-label="Pasted images">
+                {Array.from({ length: attachments }, (_, index) => (
+                  <div key={index} className="composer__attachment">
+                    <div className="composer__attachment-thumb">
+                      <button type="button" className="composer__attachment-open" aria-label={`Open image ${index + 1}`}>
+                        <span className="composer__attachment-preview" style={{ display: "block" }} />
+                      </button>
+                      <button type="button" className="composer__attachment-remove" aria-label={`Remove image ${index + 1}`}>
+                        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg>
+                      </button>
                     </div>
-                  ))}
-                </div>
-              ) : null}
-              <div className="composer__box">
-                <fieldset className="composer__pending-controls">
-                  <div className="composer__input-wrap" ref={inputWrapRef}>
-                    <div className="composer-tiptap-input">
-                      <div className="composer-tiptap-input__editor" contentEditable suppressContentEditableWarning
-                        role="textbox" aria-label="Reply" aria-multiline="true">
-                        {Array.from({ length: draftLines }, (_, index) => (
-                          <p key={index}>Draft line {index + 1}</p>
-                        ))}
-                      </div>
+                    <div className="composer__attachment-chips">
+                      <span className="composer__attachment-chip">859 KB</span>
+                      <span className="composer__attachment-chip">2521×1630</span>
                     </div>
                   </div>
-                </fieldset>
+                ))}
+              </div>
+            ) : null}
+            <div className="composer__box">
+              <fieldset className="composer__pending-controls">
+                <div className="composer__input-wrap" ref={inputWrapRef}>
+                  <div className="composer-tiptap-input">
+                    <div className="composer-tiptap-input__editor" contentEditable suppressContentEditableWarning
+                      role="textbox" aria-label="Reply" aria-multiline="true">
+                      {Array.from({ length: draftLines }, (_, index) => (
+                        <p key={index}>Draft line {index + 1}</p>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </fieldset>
+              <Profiler id="peek" onRender={countCommit}>
                 <ComposerPeekBar
                   inputWrapRef={inputWrapRef}
-                  attachmentCount={scenario.attachments}
+                  attachmentCount={attachments}
                   onExpand={() => inputWrapRef.current
                     ?.querySelector<HTMLElement>(".composer-tiptap-input__editor")?.focus()}
                 />
-                <div className="composer__footer"><button type="button">Send</button></div>
-              </div>
-            </form>
-          </ThreadColumnFitContext.Provider>
+              </Profiler>
+              <div className="composer__footer"><button type="button">Send</button></div>
+            </div>
+          </form>
         </div>
         <div className="thread-terminal-slot">
-          <ThreadTerminalPanel
-            desktopApi={bridge.api} terminals={terminals} threadKey={threadKey}
-            panes={terminals.panes} visible={terminalOpen}
-          />
+          <Profiler id="terminal" onRender={countCommit}>
+            <ThreadTerminalPanel
+              desktopApi={bridge.api} terminals={terminals} threadKey={threadKey}
+              panes={terminals.panes} visible={terminalOpen}
+            />
+          </Profiler>
         </div>
       </div>
     </main>
@@ -147,7 +173,21 @@ const columnFit = {
   reset(scenario: ColumnFitScenario) {
     flushSync(() => root.render(null));
     bridge = makeTerminalBridge();
-    flushSync(() => root.render(<ColumnFixture scenario={scenario} />));
+    flushSync(() => root.render(
+      <Profiler id="column" onRender={countCommit}><ColumnFixture scenario={scenario} /></Profiler>,
+    ));
+  },
+  setAttachments: (count: number) => flushSync(() => setAttachmentCount(count)),
+  togglePanel: () => flushSync(() => togglePanel()),
+  setTerminalHeight: (height: number) => flushSync(() => setTerminalHeight(height)),
+  /** Work counters since the last call: React commits by Profiler id and the
+   *  column's attribute writes. */
+  takeCounters() {
+    writeObserver.takeRecords().forEach(() => { columnWrites += 1; });
+    const taken = { commits: { ...commits }, columnWrites };
+    for (const key of Object.keys(commits)) delete commits[key];
+    columnWrites = 0;
+    return taken;
   },
   setDraftLines: (lines: number) => flushSync(() => setDraftLines(lines)),
   write: (sessionId: string, data: string) => bridge.write(sessionId, data),
@@ -192,7 +232,11 @@ const columnFit = {
       editorHeight: editor.getBoundingClientRect().height,
       trayHeight: rect(".composer__attachments")?.height ?? 0,
       terminal,
-      peek: document.querySelector(".composer__peek-button")?.textContent ?? null,
+      // The pill stays mounted; what counts is whether it shows.
+      peek: (() => {
+        const pill = document.querySelector<HTMLElement>(".composer__peek-button");
+        return pill && pill.getClientRects().length > 0 ? pill.textContent : null;
+      })(),
       actionsPosition: getComputedStyle(actions).position,
       scrollBottomCentered: getComputedStyle(scrollBottom).left !== "auto"
         && getComputedStyle(scrollBottom).right === "auto",

@@ -37,7 +37,6 @@ import { ThreadServices } from "../federation/ThreadServices";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
-import { ThreadColumnFitContext } from "./useThreadColumnFit";
 import { useThreadTerminalLayout } from "./useThreadTerminalLayout";
 import { useIncrementalMarkdownRenderer } from "../../lib/markdown-rendering-options";
 import { useDismissedOperatorQuestions } from "../operator-requests/useDismissedOperatorQuestions";
@@ -2006,7 +2005,6 @@ export function ThreadView(props: ThreadViewProps) {
     remote: selectedThreadTerminalRemote,
     toggle: toggleSelectedThreadTerminal,
     setColumn: setPrimaryColumn,
-    columnFit,
   } = useThreadTerminalLayout({
     terminals,
     thread: selectedThread,
@@ -4010,9 +4008,7 @@ export function ThreadView(props: ThreadViewProps) {
               {composerReplacedByRecovery ? (
                 <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
               ) : null}
-              <ThreadColumnFitContext.Provider value={columnFit}>
-                {composerSlotElement}
-              </ThreadColumnFitContext.Provider>
+              {composerSlotElement}
               {threadLock ? (
                 <ThreadLockCard
                   lock={threadLock}

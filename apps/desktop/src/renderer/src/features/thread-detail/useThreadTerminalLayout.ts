@@ -15,7 +15,7 @@ import { useThreadColumnFit } from "./useThreadColumnFit";
  * whether it can open, Toggle Terminal and Maximize Terminal (Settings →
  * Keyboard, ⌘J / ⌃` and ⇧⌘J by default), and the column fit that keeps the
  * transcript readable beside it. Hand `setColumn` to `.thread-view__primary`
- * and provide `columnFit` to the composer through `ThreadColumnFitContext`.
+ * (`useThreadColumnFit` does the rest).
  */
 export function useThreadTerminalLayout({
   terminals,
@@ -65,10 +65,10 @@ export function useThreadTerminalLayout({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [threadView, toggle, toggleMaximized]);
   const [column, setColumn] = useState<HTMLDivElement | null>(null);
-  const columnFit = useThreadColumnFit(column, {
+  useThreadColumnFit(column, {
     terminalOpen: threadView && open,
     maximized: threadView && maximized,
     layoutKey: threadKey,
   });
-  return { open, running, cwd, disabledReason, remote, toggle, setColumn, columnFit };
+  return { open, running, cwd, disabledReason, remote, toggle, setColumn };
 }

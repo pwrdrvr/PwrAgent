@@ -61,14 +61,19 @@ const lineHeightArb = fc.constantFrom(19.2, 20.8, 22.4, 24, 25.6);
 
 function choose(column: Column, focus: ColumnFitFocus, lineHeight: number, current = NO_COLUMN_FIT) {
   const floor = columnFitFloor(column.available, lineHeight);
+  let probes = 0;
   const fit = chooseColumnFit({
-    probe: (candidate) => paint(column, candidate),
+    probe: (candidate) => {
+      probes += 1;
+      return paint(column, candidate);
+    },
     floor,
     focus,
     current,
     hysteresis: lineHeight,
+    terminalPreferred: column.terminal,
   });
-  return { fit, floor };
+  return { fit, floor, probes };
 }
 
 /** Every fit the chooser may pick from, least intrusive first. */
@@ -146,6 +151,32 @@ describe("thread column fit", () => {
       const first = choose(column, focus, lineHeight).fit;
       const second = choose(column, focus, lineHeight, first).fit;
       expect(second).toEqual(first);
+    }));
+  });
+
+  it("re-fits a settled column with one probe per level it weighs", () => {
+    // Every resize frame re-fits. A column whose fit still holds measures
+    // itself in place and, unless the terminal step is in play, one level
+    // lower; a kept terminal cap is not re-derived from an uncapped column.
+    fc.assert(fc.property(columnArb, focusArb, lineHeightArb, (column, focus, lineHeight) => {
+      const first = choose(column, focus, lineHeight).fit;
+      const again = choose(column, focus, lineHeight, first);
+      expect(again.fit).toEqual(first);
+      expect(again.probes).toBeLessThanOrEqual(first.terminalCap !== undefined ? 1 : first.steps.length > 0 ? 2 : 1);
+    }));
+  });
+
+  it("keeps the terminal step only when dropping it would fall short", () => {
+    fc.assert(fc.property(columnArb, lineHeightArb, fc.integer({ min: 1, max: 200 }), (column, lineHeight, grow) => {
+      const { fit } = choose(column, "composer", lineHeight);
+      if (fit.terminalCap === undefined) return;
+      // The window grows; the chooser predicts rather than probes the drop.
+      const taller = { ...column, available: column.available + grow };
+      const next = choose(taller, "composer", lineHeight, fit).fit;
+      if (!next.steps.includes("terminal")) return;
+      const floor = columnFitFloor(taller.available, lineHeight);
+      const dropped = paint(taller, { steps: next.steps.filter((step) => step !== "terminal") });
+      expect(dropped.transcript).toBeLessThan(floor + lineHeight - 0.5);
     }));
   });
 
