@@ -916,18 +916,19 @@ function DependencyCard(props: {
   // Every prerequisite shows met, yet the wait has not fired: the owner is
   // confirming them (CI status must be under a minute old) or something
   // holds the turn. Say so instead of "Waiting".
+  const reminds = threadDependencyDeliveryTarget(dependency) === "operator";
   const allMet = dependency.status === "waiting" && !dependency.repeat && met > 0
     && (dependency.mode === "all" ? met === dependency.conditions.length : true);
+  const notYet = reminds ? "Not reminded yet" : "Not resumed yet";
   const label = allMet
-    ? dependency.conditions.length > 1 && dependency.mode === "all" ? `All ${met} met · Not resumed yet` : "Met · Not resumed yet"
+    ? dependency.conditions.length > 1 && dependency.mode === "all" ? `All ${met} met · ${notYet}` : `Met · ${notYet}`
     : dependency.status === "waiting"
     ? dependency.repeat ? "Waiting for future compaction" : dependency.conditions.length > 1
       ? dependency.mode === "all" ? `Waiting · ${met} of ${dependency.conditions.length} met` : `Waiting for any of ${dependency.conditions.length}`
       : "Waiting"
     : status.label;
   const admission = dependency.admission
-    ?? (allMet ? "Confirming the prerequisites are still current before resuming." : undefined);
-  const reminds = threadDependencyDeliveryTarget(dependency) === "operator";
+    ?? (allMet ? "Confirming the prerequisites are still current." : undefined);
   const policy = dependency.conditions.some((condition) => condition.when === "ci_passed")
     ? dependency.onFailure === "wait" ? "Waits through CI repairs" : "Reports a CI failure"
     : undefined;

@@ -331,12 +331,12 @@ describe("Continue After dialog", () => {
       evidence: [ci("sandbox"), ci("dxlink"), ci("logs")].map((condition) => ({
         condition, state: "satisfied" as const, reason: "CI passed for the current head", observedAt: 2,
       })),
-      admission: "Rechecking that CI is still green on the current heads before resuming.",
+      admission: "Rechecking that CI is still green on the current heads.",
     };
     renderDialog({ manageThreadDependencies: vi.fn(async () => ({ dependencies: [trio] })) } as unknown as DesktopApi);
     expect(await screen.findByText("All 3 met · Not resumed yet")).toBeInTheDocument();
     expect(screen.queryByText("Waiting · 3 of 3 met")).not.toBeInTheDocument();
-    expect(screen.getByText("Rechecking that CI is still green on the current heads before resuming.")).toBeInTheDocument();
+    expect(screen.getByText("Rechecking that CI is still green on the current heads.")).toBeInTheDocument();
   });
 
   it("shows why a ready wait has not started its turn", async () => {

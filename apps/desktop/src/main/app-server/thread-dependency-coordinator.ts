@@ -179,7 +179,7 @@ type Options = {
 
 const CURRENT_STATUS_MAX_AGE_MS = 60_000;
 /** Shown while met CI prerequisites wait for a status read under a minute old. */
-export const STALE_CI_ADMISSION = "Rechecking that CI is still green on the current heads before resuming.";
+export const STALE_CI_ADMISSION = "Rechecking that CI is still green on the current heads.";
 const BUSY_ADMISSION = "Waiting for this thread's current turn to finish.";
 const DISPATCH_CLAIM_MAX_AGE_MS = 5 * 60_000;
 const identity = (value: { backend: string; threadId: string }): string => JSON.stringify([value.backend, value.threadId]);
@@ -304,7 +304,7 @@ export class ThreadDependencyCoordinator {
           throw new Error("dependencyIds lists at most 512 uncertain deliveries, without dependencyId.");
         }
         const dismissed = this.options.store.dismissMany(request.backend, request.threadId, request.dependencyIds, this.now());
-        for (const item of dismissed) this.queuedDeliveries.delete(deliveryIdentity(item));
+        for (const item of dismissed) this.forgetDelivery(item);
         // Admission behind the reviewed claims may proceed now.
         await this.admitAfterReview(request);
         const response = this.response(request);
@@ -316,7 +316,7 @@ export class ThreadDependencyCoordinator {
         const changed = request.action === "dismiss"
           ? this.options.store.dismiss(request.backend, request.threadId, request.dependencyId, this.now())
           : this.options.store.cancel(request.backend, request.threadId, request.dependencyId, this.now());
-        this.queuedDeliveries.delete(deliveryIdentity(changed));
+        this.forgetDelivery(changed);
         if (request.action === "dismiss") await this.admitAfterReview(request);
         const response = this.response(request);
         await this.options.changed(changed);
@@ -394,7 +394,7 @@ export class ThreadDependencyCoordinator {
     const { dependency: item, superseded } = this.options.store.registerReplacing(
       candidate, (existing) => supersedesRegistration(existing, candidate, turnOrder));
     for (const replaced of superseded) {
-      this.queuedDeliveries.delete(deliveryIdentity(replaced));
+      this.forgetDelivery(replaced);
       await this.options.changed(replaced);
     }
     if ((item.conditions[0]?.localFile && item.id !== candidate.id)
@@ -927,7 +927,7 @@ export class ThreadDependencyCoordinator {
       this.compactions.delete(identity(item));
       this.closedCompactionTurns.delete(identity(item));
       for (const entry of retired) {
-        this.queuedDeliveries.delete(deliveryIdentity(entry));
+        this.forgetDelivery(entry);
         await this.options.changed(entry);
       }
       return;
@@ -1170,12 +1170,12 @@ export class ThreadDependencyCoordinator {
     // must not turn that revoked subscription into a new continuation.
     if (JSON.stringify(this.options.store.get(claim.backend, claim.threadId, claim.id)) !== JSON.stringify(claim)) return;
     try {
-      let evidenceChanged = false;
+      let admissionHold: string | undefined;
       const result = await this.options.submit({
         backend: claim.backend, threadId: claim.threadId,
         ...(hasCi && this.options.stackHold ? { canAdmit: async () => {
-          evidenceChanged = Boolean(await this.options.stackHold?.(claim));
-          return !evidenceChanged;
+          admissionHold = await this.options.stackHold?.(claim);
+          return !admissionHold;
         } } : {}),
         input: [{ type: "text", text: buildDependencyPrompt(claim) }],
         origin: "automation", messageOrigin: { kind: "pwragent", dependencyId: claim.id,
@@ -1192,10 +1192,9 @@ export class ThreadDependencyCoordinator {
         const restored = await this.save(claim, { ...claim, status: "ready" });
         // A refusal holds the consumer until its terminal or idle event, or
         // the owner confirming idle, admits the next ready wait.
-        if (restored && !evidenceChanged) {
-          this.busyConsumers.add(identity(claim));
-          await this.noteAdmission(restored, BUSY_ADMISSION);
-        }
+        if (restored && !admissionHold) this.busyConsumers.add(identity(claim));
+        // A stack that changed at admission holds it; the next evaluation rechecks.
+        if (restored) await this.noteAdmission(restored, admissionHold ?? BUSY_ADMISSION);
         return;
       }
       await this.save(claim, { ...claim, status: "delivered", turnId: result.turnId });
@@ -1204,6 +1203,17 @@ export class ThreadDependencyCoordinator {
       // Retain the claim for review instead of retrying an uncertain side effect.
       await this.save(claim, { ...claim, error: `Continuation delivery needs review: ${error instanceof Error ? error.message : String(error)}` });
     }
+  }
+
+  /** Drops what memory holds for a wait that cancel, dismissal, supersession or archive ended. */
+  private forgetDelivery(item: ThreadDependency): void {
+    this.queuedDeliveries.delete(deliveryIdentity(item));
+    this.forgetAdmission(item);
+  }
+
+  private forgetAdmission(item: ThreadDependency): void {
+    this.admissionNotes.delete(deliveryIdentity(item));
+    this.freshCiRequestedAt.delete(deliveryIdentity(item));
   }
 
   /**
@@ -1315,11 +1325,8 @@ export class ThreadDependencyCoordinator {
       return old && JSON.stringify({ ...old, observedAt: 0 }) === JSON.stringify({ ...entry, observedAt: 0 }) ? old : entry;
     });
     if (JSON.stringify(previous) === JSON.stringify(next)) return previous;
-    if (next.status !== "waiting" && next.status !== "ready") {
-      // A claimed or ended wait has no admission to explain or confirm.
-      this.admissionNotes.delete(deliveryIdentity(next));
-      this.freshCiRequestedAt.delete(deliveryIdentity(next));
-    }
+    // A claimed or ended wait has no admission to explain or confirm.
+    if (next.status !== "waiting" && next.status !== "ready") this.forgetAdmission(next);
     next.updatedAt = this.now();
     if (!this.options.store.replace(previous, next)) return undefined;
     await this.options.changed(next);

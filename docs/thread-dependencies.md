@@ -215,10 +215,11 @@ prerequisite thread lists its dependents under **Waiting on this thread**,
 and every change notifies the waiting thread and each prerequisite thread.
 
 A card whose prerequisites all show met but whose wait has not fired reads
-**All N met · Not resumed yet**, and any waiting or ready card says why its
-turn has not started: CI is being rechecked, the thread is in a turn, a
-delivery needs review, PR watches or background pull request status are
-off, a stack holds the PR, or PwrAgent is still starting. The owner keeps
+**All N met · Not resumed yet**, or **Not reminded yet** for a reminder. Any
+waiting or ready card says why its turn has not started: CI is being
+rechecked, the thread is in a turn, a delivery needs review, PR watches or
+background pull request status are off, a stack holds the PR, or PwrAgent is
+still starting. The owner keeps
 that reason in memory and adds it to list responses as `admission`; it is
 never stored, and a change to it notifies windows without a database write.
 

@@ -551,6 +551,24 @@ describe("PrPollingScheduler", () => {
     expect(h.fetched).toEqual([]);
   });
 
+  it("keeps a refreshNow request through a pass that has no token for it", async () => {
+    let tokens = true;
+    const h = harness({ listTargets: () => [target(1), target(2)], tryTakeToken: () => tokens });
+    await h.scheduler.tick();
+    h.fetched.length = 0;
+    h.advance(30_000);
+
+    tokens = false;
+    await h.scheduler.refreshNow([target(2).prKey]);
+    expect(h.fetched).toEqual([]);
+
+    // The next pass with budget still reads it ahead of its cadence.
+    tokens = true;
+    h.advance(15_000);
+    await h.scheduler.tick();
+    expect(polledNumbers(h.fetched)).toEqual([2]);
+  });
+
   it("reads an iceboxed PR when refreshNow names it", async () => {
     const h = harness({ listTargets: () => [target(1)] });
     await h.scheduler.tick();

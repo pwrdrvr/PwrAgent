@@ -2392,6 +2392,33 @@ describe("app server ipc", () => {
     }
   });
 
+  it("asks the PR poller to re-read a Continue After wait's PRs under the keys its targets use", async () => {
+    // The coordinator's model test fakes this hop. A key the poller does not
+    // list would make every forced read a silent no-op.
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const service = appServerService as unknown as {
+      prPollingScheduler?: { refreshNow: (prKeys: readonly string[]) => Promise<void> };
+      backgroundPrPollingEnabled: boolean;
+      refreshDependencyPrStatus: (prUrls: readonly string[]) => void;
+    };
+    const previous = { scheduler: service.prPollingScheduler, polling: service.backgroundPrPollingEnabled };
+    const refreshNow = vi.fn(async (_prKeys: readonly string[]) => undefined);
+    service.prPollingScheduler = { refreshNow };
+    const pr: PrSummary = { provider: "github.com", org: "Fixture", repo: "Dependency-Observations", number: 7,
+      url: "https://github.com/Fixture/Dependency-Observations/pull/7", state: "passing" };
+    try {
+      service.backgroundPrPollingEnabled = false;
+      service.refreshDependencyPrStatus([pr.url]);
+      expect(refreshNow).not.toHaveBeenCalled();
+      service.backgroundPrPollingEnabled = true;
+      service.refreshDependencyPrStatus([pr.url]);
+      expect(refreshNow).toHaveBeenCalledExactlyOnceWith([buildPullRequestStatusKey(pr)]);
+    } finally {
+      service.prPollingScheduler = previous.scheduler;
+      service.backgroundPrPollingEnabled = previous.polling;
+    }
+  });
+
   it.each(["stale-registration", "busy-consumer"])("admits %s on an unchanged fresh CI poll without idle writes", async (scenario) => {
     const { appServerService } = await import("../shell/ipc/app-server");
     const { StateDb } = await import("../state/state-db");
