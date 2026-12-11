@@ -53,6 +53,9 @@ export const READY_TONE_LIVE_BATCHES = 4;
 export const READY_TONE_FALLBACK_BATCHES = 30;
 export const NO_SPEECH_NOTICE = "No speech was transcribed.";
 export const NO_SPEECH_NOTICE_MS = 4_000;
+// The transcript is held in the band, where the operator can add, copy or
+// discard it.
+export const DRAFT_UNAVAILABLE_ERROR = "The draft is unavailable. Your transcript is held below.";
 
 /** Runs `run` after `ms` unless the returned function cancels it first. */
 export type ScheduleDictationTimer = (run: () => void, ms: number) => () => void;
@@ -138,7 +141,7 @@ export function useComposerDictation(
         if (!isCurrent(previous)) return;
         release(previous);
         if (text && !latest.current.insert(text)) {
-          setView({ phase: "idle", text, error: "The draft is unavailable. You can copy your transcript." });
+          setView({ phase: "idle", text, error: DRAFT_UNAVAILABLE_ERROR });
         } else {
           setView(text ? { phase: "idle" } : { phase: "idle", error: NO_SPEECH_NOTICE });
         }
@@ -287,12 +290,32 @@ export function useComposerDictation(
     setView({ phase: "idle" });
   }
 
-  /** Clears a reported failure; a transcript held for copying stays. */
+  /** Clears a reported failure; a held transcript stays until it is added or discarded. */
   function dismissError(): void {
     setView((state) => (state.error ? { ...state, error: undefined } : state));
   }
 
-  return { ...view, toggle, cancel, dismissError, onLevel };
+  /**
+   * Drops the held transcript. The failure that said it was held goes with
+   * it; any other failure, such as a stopped microphone, stays.
+   */
+  function releaseTranscript(text: string): void {
+    setView((state) => (state.phase === "idle" && state.text === text
+      ? { ...state, text: undefined, error: state.error === DRAFT_UNAVAILABLE_ERROR ? undefined : state.error }
+      : state));
+  }
+
+  /** Adds the held transcript to the draft; it stays held while the draft refuses it. */
+  function addToDraft(): void {
+    const text = view.phase === "idle" ? view.text : undefined;
+    if (text && latest.current.insert(text)) releaseTranscript(text);
+  }
+
+  function discardTranscript(): void {
+    if (view.phase === "idle" && view.text) releaseTranscript(view.text);
+  }
+
+  return { ...view, toggle, cancel, dismissError, addToDraft, discardTranscript, onLevel };
 }
 
 function stopRecording(api: DictationApi | undefined, active: Recording): void {

@@ -107,7 +107,7 @@ import { TOOLTIP_BOUNDS_WIDTH_PROPERTY } from "../../../lib/useViewportTooltip";
 import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
-import { LIVE_MICROPHONE_PEAK, NO_SPEECH_NOTICE, READY_TONE_LIVE_BATCHES } from "../useComposerDictation";
+import { DRAFT_UNAVAILABLE_ERROR, LIVE_MICROPHONE_PEAK, NO_SPEECH_NOTICE, READY_TONE_LIVE_BATCHES } from "../useComposerDictation";
 
 vi.mock("../dictation-capture", () => ({ startDictationCapture: vi.fn() }));
 
@@ -9825,6 +9825,70 @@ describe("Composer", () => {
 
       fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
       expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+    });
+
+    // A transcript the draft refused (here, during a fork) is held in the
+    // band until the operator adds it to the draft or discards it. Dismissing
+    // the failure in the rail leaves it there, labelled, with its controls.
+    async function holdTranscriptDuringFork() {
+      const { props } = fixture();
+      const copyText = vi.fn(async (_text: string) => {});
+      let finishFork: (value: boolean) => void = () => {};
+      const onCreateSubthread = vi.fn(() => new Promise<boolean>((resolve) => { finishFork = resolve; }));
+      render(<Composer
+        {...props}
+        desktopApi={{ ...props.desktopApi, copyText }}
+        onCreateSubthread={onCreateSubthread}
+      />);
+      await clickButton("Dictate with OpenAI");
+      await screen.findByRole("button", { name: "Stop dictation" });
+      fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/fork --no-history" } });
+      fireEvent.click(screen.getByRole("button", { name: "Fork" }));
+      await waitFor(() => expect(onCreateSubthread).toHaveBeenCalled());
+      await clickButton("Stop dictation");
+      const error = await screen.findByRole("alert", { name: "Dictation failed" });
+      expect(error).toHaveTextContent(DRAFT_UNAVAILABLE_ERROR);
+      const held = screen.getByRole("group", { name: "Held transcript" });
+      expect(within(held).getByRole("region", { name: "Transcript" })).toHaveTextContent("Final transcript");
+      return { copyText, error, held, finishFork: (value: boolean) => act(async () => finishFork(value)) };
+    }
+
+    it("keeps a transcript the draft refused after Dismiss, with Copy and Discard", async () => {
+      const { copyText, error, finishFork } = await holdTranscriptDuringFork();
+      fireEvent.click(within(error).getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+
+      const held = screen.getByRole("group", { name: "Held transcript" });
+      expect(held).toHaveTextContent("Not added to the draft");
+      fireEvent.click(within(held).getByRole("button", { name: "Copy transcript" }));
+      await waitFor(() => expect(copyText).toHaveBeenCalledWith("Final transcript"));
+
+      fireEvent.click(within(held).getByRole("button", { name: "Discard" }));
+      expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
+      expect(screen.queryByRole("region", { name: /transcript/i })).toBeNull();
+      await finishFork(false);
+    });
+
+    it("takes the failure that held a transcript with it when the transcript is discarded", async () => {
+      const { held, finishFork } = await holdTranscriptDuringFork();
+      fireEvent.click(within(held).getByRole("button", { name: "Discard" }));
+      expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+      await finishFork(false);
+    });
+
+    it("adds a held transcript to the draft once the draft accepts text again", async () => {
+      const { held, finishFork } = await holdTranscriptDuringFork();
+      const add = within(held).getByRole("button", { name: "Add to draft" });
+      // The fork still holds the input read-only.
+      expect(add).toBeDisabled();
+
+      await finishFork(false);
+      await waitFor(() => expect(add).toBeEnabled());
+      fireEvent.click(add);
+      expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+      expect((screen.getByLabelText("Reply") as HTMLTextAreaElement).value).toContain("Final transcript");
     });
 
     it("shows an empty dictation as a status notice, not an error", async () => {

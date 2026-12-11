@@ -6,6 +6,7 @@ import "../src/renderer/src/styles/app.css";
 
 const root = createRoot(document.getElementById("root")!);
 const noLevel = () => () => {};
+const noHeldActions = { canAddToDraft: true, onAddToDraft: () => {}, onDiscard: () => {} };
 
 declare global {
   interface Window {
@@ -35,6 +36,7 @@ async function measureComposerBand({ band, rows, scroll }: BandScenario): Promis
         text={transcript(row.lines)}
         error={row.error}
         onLevel={noLevel}
+        held={noHeldActions}
       />
     ));
   flushSync(() => {

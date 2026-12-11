@@ -14693,6 +14693,13 @@ function useComposerController(props: ComposerProps) {
         text={dictation.text}
         error={dictation.error}
         onLevel={dictation.onLevel}
+        held={{
+          // The input is read-only for the same states.
+          canAddToDraft: !preparingSend && !forking,
+          onAddToDraft: dictation.addToDraft,
+          onDiscard: dictation.discardTranscript,
+          desktopApi: props.desktopApi,
+        }}
       />
 
       {tokenMiserConsentCard}

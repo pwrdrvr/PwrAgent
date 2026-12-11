@@ -64623,6 +64623,21 @@ select.composer__review-input {
   user-select: text;
 }
 
+/* A transcript the draft did not take. Unlike a finished env action, it keeps
+   its chrome at rest: it waits for the operator to add or discard it. */
+.composer__queued--env-action.composer__dictation-held {
+  background: var(--bg-panel-elevated);
+  border-color: var(--border-subtle);
+}
+
+.composer__queued-env-action-actions .composer__dictation-held-add {
+  flex: 0 0 auto;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
 .composer__meta--warning {
   color: var(--status-warning-text);
 }

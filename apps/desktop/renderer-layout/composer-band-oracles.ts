@@ -79,8 +79,9 @@ export const regressionBands: Array<{ name: string; scenario: BandScenario }> = 
 // Only the states `useComposerDictation` produces that draw a row: connecting
 // has no transcript yet, and listening and finishing carry no error. Idle
 // draws a row only for the no-speech notice, which follows an empty
-// dictation, or for a transcript a failure left behind. A failure is shown
-// in the composer's error rail, so one with no transcript draws no row here.
+// dictation, or for a transcript a failure left behind, held until it is
+// added to the draft or discarded. A failure is shown in the composer's
+// error rail, so one with no transcript draws no row here.
 const dictationRow: fc.Arbitrary<BandRow> = fc.oneof(
   fc.record({
     kind: fc.constant("dictation" as const),
@@ -93,7 +94,7 @@ const dictationRow: fc.Arbitrary<BandRow> = fc.oneof(
     phase: fc.constant("idle" as const),
     lines: fc.integer({ min: 1, max: 9 }),
     error: fc.constantFrom(
-      "The draft is unavailable. You can copy your transcript.",
+      "The draft is unavailable. Your transcript is held below.",
       "The microphone stopped sending audio before OpenAI finished the transcript. Check the input device in System Settings and try again.",
     ),
   }),
