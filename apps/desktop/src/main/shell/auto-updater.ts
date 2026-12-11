@@ -4,6 +4,7 @@ import { relaunchDesktop } from "./desktop-relaunch";
 import {
   createLinuxPackageUpdater,
   installLinuxPackageUpdate,
+  isLinuxPackageUpdateInstalled,
   type LinuxPackageInstallPhase,
 } from "./linux-package-updater";
 import { describePackageLockHolder, waitForPackageLocksReleased } from "./linux-package-locks";
@@ -15,6 +16,7 @@ import {
   APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
   APP_UPDATE_INSTALL_CHANNEL,
   APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL,
   APP_UPDATE_RELEASES_READ_CHANNEL,
   APP_UPDATE_STATUS_EVENT_CHANNEL,
   APP_UPDATE_STATUS_READ_CHANNEL,
@@ -2210,6 +2212,11 @@ function setInstallProgress(next: AppUpdateInstallProgress | null): void {
   broadcastUpdateEvent(APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL, next);
 }
 
+/** The Linux install progress now, for a window that opens mid-install. */
+export function readAppUpdateInstallProgress(): AppUpdateInstallProgress | null {
+  return installProgress;
+}
+
 function linuxInstallProgress(version: string, phase: LinuxPackageInstallPhase): AppUpdateInstallProgress {
   return phase.phase === "waiting-for-package-manager"
     ? { version, phase: phase.phase, lockHolder: describePackageLockHolder(phase.holder), cancelable: false }
@@ -2319,7 +2326,9 @@ async function runDownloadedAppUpdateInstall(options?: {
     let updateHandoffPromise: Promise<void> | undefined;
     let installFailure: Extract<AppUpdateInstallResult, { status: "error" }> | undefined;
     const linuxUpdater = linuxPackageUpdater();
-    if (linuxUpdater && linuxUpdateFormat() === "deb") {
+    // A package that already installed, its restart refused, needs neither
+    // the lock nor another password.
+    if (linuxUpdater && linuxUpdateFormat() === "deb" && !isLinuxPackageUpdateInstalled(linuxUpdater)) {
       if (await waitForDebianPackageLocks(version) === "canceled") {
         return { status: "error", message: "Update installation canceled.", canceled: true };
       }
@@ -2433,6 +2442,12 @@ export function registerAppUpdateIpcHandlers(options?: {
   ipcMain.removeHandler(APP_UPDATE_RELEASES_READ_CHANNEL);
   ipcMain.removeHandler(APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL);
   ipcMain.removeHandler(APP_UPDATE_CANCEL_INSTALL_CHANNEL);
+  ipcMain.removeHandler(APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL);
+  ipcMain.handle(
+    APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL,
+    async (event): Promise<AppUpdateInstallProgress | null> =>
+      isFederationWindowWebContents(event?.sender) ? null : readAppUpdateInstallProgress(),
+  );
   ipcMain.handle(
     APP_UPDATE_CANCEL_INSTALL_CHANNEL,
     async (event): Promise<boolean> => {

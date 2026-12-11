@@ -179,11 +179,22 @@ export function AppUpdateBanner(props: {
     if (isViewerWindow) {
       return;
     }
-    return desktopApi?.onAppUpdateInstallProgress?.((progress) => {
+    let cancelled = false;
+    let receivedEvent = false;
+    const unsubscribe = desktopApi?.onAppUpdateInstallProgress?.((progress) => {
+      receivedEvent = true;
       setInstallProgress(progress);
       // Whichever surface started the install, its end releases Cancel.
       if (!progress?.cancelable) setCancelingInstall(false);
     });
+    // A window that opens mid-install, or reloads, missed the events so far.
+    void desktopApi?.readAppUpdateInstallProgress?.().then((progress) => {
+      if (!cancelled && !receivedEvent) setInstallProgress(progress);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
   }, [desktopApi, isViewerWindow]);
 
   useEffect(() => {

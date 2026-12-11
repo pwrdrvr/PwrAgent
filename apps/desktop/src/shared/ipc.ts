@@ -1158,6 +1158,10 @@ export const APP_UPDATE_CANCEL_INSTALL_CHANNEL = "app:cancel-update-install";
  *  package install runs after Restart. */
 export const APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL =
   "app:update-install-progress-event";
+/** Renderer → main: the install progress now, for a window that mounts
+ *  after the install started. */
+export const APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL =
+  "app:read-update-install-progress";
 export const PROFILES_LIST_CHANNEL = "profiles:list";
 export const PROFILES_OPEN_CHANNEL = "profiles:open";
 export const PROFILES_CREATE_CHANNEL = "profiles:create";

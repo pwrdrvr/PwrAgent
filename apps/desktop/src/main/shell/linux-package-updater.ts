@@ -129,6 +129,43 @@ function doubleQuote(value: string): string {
 }
 
 const OUTPUT_TAIL_BYTES = 16 * 1024;
+/** apt's lock-wait line names the holder within its first few hundred
+ *  characters; longer lines are scanned only this far. */
+export const MAX_SCANNED_LINE_LENGTH = 4 * 1024;
+
+/**
+ * Splits a stream's chunks into complete lines. An unfinished line keeps only
+ * its first {@link MAX_SCANNED_LINE_LENGTH} characters, so each chunk costs
+ * its own length rather than the length of the line it extends.
+ */
+export class OutputLineSplitter {
+  private partial = "";
+
+  push(text: string): string[] {
+    const pieces = text.split(/[\r\n]/);
+    const rest = pieces.pop() ?? "";
+    if (pieces.length === 0) {
+      this.extend(rest);
+      return [];
+    }
+    const lines = pieces.map((line) => line.slice(0, MAX_SCANNED_LINE_LENGTH));
+    this.extend(lines[0] ?? "");
+    lines[0] = this.partial;
+    this.partial = "";
+    this.extend(rest);
+    return lines;
+  }
+
+  /** The retained part of the unfinished line. */
+  get pendingLength(): number {
+    return this.partial.length;
+  }
+
+  private extend(text: string): void {
+    const room = MAX_SCANNED_LINE_LENGTH - this.partial.length;
+    if (room > 0 && text) this.partial += text.slice(0, room);
+  }
+}
 
 function describeSpawnFailure(spawnSpec: { file: string; elevatedWith?: string }, error: unknown): string {
   if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
@@ -154,13 +191,11 @@ export async function runElevatedPackageCommand(options: {
   let phase: LinuxPackageInstallPhase["phase"] = spawnSpec.elevatedWith ? "authorizing" : "installing";
   options.onPhase(phase === "authorizing" ? { phase } : { phase: "installing" });
   let output = "";
-  const partialLines = { stdout: "", stderr: "" };
+  const splitters = { stdout: new OutputLineSplitter(), stderr: new OutputLineSplitter() };
   const onChunk = (stream: "stdout" | "stderr", chunk: Buffer | string): void => {
     const text = chunk.toString();
     output = (output + text).slice(-OUTPUT_TAIL_BYTES);
-    const lines = (partialLines[stream] + text).split(/[\r\n]/);
-    partialLines[stream] = lines.pop() ?? "";
-    for (const line of lines) {
+    for (const line of splitters[stream].push(text)) {
       if (!line.trim()) continue;
       const holder = parseAptLockWait(line);
       if (holder) {
@@ -326,6 +361,14 @@ export function createLinuxPackageUpdater(updater: AppUpdater): AppUpdater {
   if (updater instanceof electronUpdater.RpmUpdater) return new ManagedRpmUpdater();
   if (updater instanceof electronUpdater.PacmanUpdater) return new ManagedPacmanUpdater();
   return updater;
+}
+
+/** Whether the downloaded package is already installed, awaiting a restart. */
+export function isLinuxPackageUpdateInstalled(updater: AppUpdater): boolean {
+  const helper = (updater as unknown as { downloadedUpdateHelper?: { downloadedFileInfo?: unknown; file?: string | null } | null })
+    .downloadedUpdateHelper;
+  const installerPath = helper?.downloadedFileInfo ? helper.file : null;
+  return Boolean(installerPath) && installedPackages.get(updater) === installerPath;
 }
 
 /** Installs the downloaded native package. Never blocks the main process. */

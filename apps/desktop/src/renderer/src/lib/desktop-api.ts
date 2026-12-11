@@ -1174,6 +1174,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => () => void;
   installAppUpdate?: () => Promise<AppUpdateInstallResult>;
   cancelAppUpdateInstall?: () => Promise<boolean>;
+  readAppUpdateInstallProgress?: () => Promise<AppUpdateInstallProgress | null>;
   onAppUpdateInstallProgress?: (
     callback: (progress: AppUpdateInstallProgress | null) => void,
   ) => () => void;

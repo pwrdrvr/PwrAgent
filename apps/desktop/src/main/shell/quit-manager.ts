@@ -352,6 +352,7 @@ export function createQuitManager(
             )
           : snapshot.items;
       let resolution: QuitConfirmationDialogResult;
+      let recheckAfterAuthorization = false;
       // An update's authorization runs before the quiet restart stops any
       // work, so a refusal leaves everything running and the prompt open.
       let beforeQuitAuthorized = false;
@@ -408,7 +409,16 @@ export function createQuitManager(
           && pendingBeforeQuit
         ) {
           const authorized = pendingBeforeQuit();
-          if (!(typeof authorized === "boolean" ? authorized : await authorized)) resolution = "manual-cancel";
+          if (typeof authorized === "boolean") {
+            if (!authorized) resolution = "manual-cancel";
+          } else if (!await authorized) {
+            resolution = "manual-cancel";
+          } else if (workStartedSince(snapshot, dependencies.getQuitBlockers())) {
+            // The operator confirmed ending the work shown, and the app
+            // stayed usable while the package installed. Work that started
+            // since then was never shown, so it gets its own confirmation.
+            recheckAfterAuthorization = true;
+          }
         }
       } catch (error) {
         dependencies.cancelShutdown?.();
@@ -430,7 +440,7 @@ export function createQuitManager(
         terminalThreadKeys: snapshot.terminalThreadKeys,
         threadIds: snapshot.threadIds,
       });
-      if (resolution === "manual-cancel" || resolution === "move-work") {
+      if (resolution === "manual-cancel" || resolution === "move-work" || recheckAfterAuthorization) {
         dependencies.cancelShutdown?.();
         pendingPerformQuit = undefined;
         pendingBeforeQuit = undefined;
@@ -438,8 +448,16 @@ export function createQuitManager(
         // backend submissions resume so a new quit request can open a visible
         // confirmation instead of joining work nobody can see.
         clearPrompt();
+        if (!recheckAfterAuthorization) {
+          resumeAutomationDispatchAfterPrompt(resumeAutomationDispatch);
+          return false;
+        }
+        // Decide again without repeating the install. The new decision
+        // quiesces dispatch before this one resumes it, and pauses nest.
+        dependencies.log.info?.("rechecking quit after work started during authorization", { source: options.source });
+        const decided = requestQuit({ ...options, beforeQuit: undefined });
         resumeAutomationDispatchAfterPrompt(resumeAutomationDispatch);
-        return false;
+        return await decided;
       }
       dependencies.commitShutdown?.();
       committedPerformQuit = pendingPerformQuit ?? dependencies.performQuit;
@@ -465,6 +483,19 @@ export function createQuitManager(
     isQuitAllowed: () => quitAllowed,
     requestQuit,
   };
+}
+
+/** Whether `current` holds work that the confirmed snapshot did not show. */
+export function workStartedSince(confirmed: QuitBlockerSnapshot, current: QuitBlockerSnapshot): boolean {
+  const shownThreads = new Set(confirmed.threadIds);
+  const shownTerminals = new Set(confirmed.terminalThreadKeys);
+  return current.threadIds.some((threadId) => !shownThreads.has(threadId))
+    || current.terminalThreadKeys.some((key) => !shownTerminals.has(key))
+    || current.terminalSessionCount > confirmed.terminalSessionCount
+    || current.actionRunCount > confirmed.actionRunCount
+    || (current.automationRunCount ?? 0) > (confirmed.automationRunCount ?? 0)
+    || (current.archiveCleanupCount ?? 0) > (confirmed.archiveCleanupCount ?? 0)
+    || (current.evacuationRunning === true && confirmed.evacuationRunning !== true);
 }
 
 export async function buildQuitConfirmationSnapshot(

@@ -140,6 +140,41 @@ describe("apt lock wait output", () => {
     expect(parseAptLockWait("Reading package lists...")).toBeUndefined();
   });
 
+  // Rule: a failure reads as "stayed locked" exactly when apt's final error
+  // is the lock. apt can wait on the lock, get it, and fail for another
+  // reason; that failure must say what it was.
+  const waitLine = fc.constantFrom(
+    "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 5 (unattended-upgr)... 6s",
+    "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock. It is held by process 77 (apt-get)",
+  );
+  const progressLine = fc.constantFrom("Reading package lists...", "Building dependency tree...", "Setting up pwragent (1.6.17) ...");
+  const ending = fc.constantFrom(
+    { locked: true, lines: [
+      "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 5 (unattended-upgr)",
+      "N: Be aware that removing the lock file is not a solution and may break your system.",
+      "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?",
+    ] },
+    { locked: true, lines: ["E: Unable to lock the administration directory (/var/lib/dpkg/), is another process using it?"] },
+    { locked: false, lines: ["E: Unable to correct problems, you have held broken packages."] },
+    { locked: false, lines: ["E: Sub-process /usr/bin/dpkg returned an error code (1)", "N: See the log for details."] },
+  );
+  it("says the package manager stayed locked only when apt's final error is the lock", () => {
+    fc.assert(fc.property(fc.array(fc.oneof(waitLine, progressLine), { maxLength: 6 }), ending,
+      (before, { locked, lines }) => {
+        const message = describeLinuxPackageInstallFailure({
+          elevatedWith: "pkexec", exitCode: 100, lockWaitSeconds: 300, output: [...before, ...lines].join("\n"),
+        });
+        expect({ message, locked: /stayed locked/.test(message) }).toMatchObject({ locked });
+      }), { numRuns: Number(process.env.MBT_RUNS ?? 25) });
+  });
+
+  it("reports the error apt hit after waiting out the lock", () => {
+    const output = "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 5 (unattended-upgr)\n"
+      + "E: Unable to correct problems, you have held broken packages.";
+    expect(describeLinuxPackageInstallFailure({ elevatedWith: "pkexec", exitCode: 100, lockWaitSeconds: 300, output }))
+      .toBe("The package manager exited with code 100: E: Unable to correct problems, you have held broken packages.");
+  });
+
   it.each([
     [{ elevatedWith: "pkexec", exitCode: 126, output: "" }, "The authorization dialog was dismissed."],
     [{ elevatedWith: "pkexec", exitCode: 127, output: "Error executing command as another user: Not authorized" }, "Authorization failed."],

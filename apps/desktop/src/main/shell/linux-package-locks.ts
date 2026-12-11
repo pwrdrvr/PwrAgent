@@ -157,6 +157,15 @@ export function lastAptLockWait(output: string): PackageLockHolder | undefined {
   return holder;
 }
 
+const APT_LOCK_FAILURE = /Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock (?:the administration )?directory/;
+
+/** Whether apt's final error, or its last line when it printed none, is a lock it could not get. */
+export function aptFailedOnLock(output: string): boolean {
+  const lines = output.split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
+  const final = lines.findLast((line) => line.startsWith("E:")) ?? lines.at(-1);
+  return final !== undefined && APT_LOCK_FAILURE.test(final);
+}
+
 /** A holder as the operator should read it: `unattended-upgr` is Ubuntu's automatic updates. */
 export function describePackageLockHolder(holder: PackageLockHolder | undefined): string {
   const name = holder?.name;
@@ -197,7 +206,9 @@ export function describeLinuxPackageInstallFailure(options: {
       return `Could not authorize or start the update (pkexec exited with code 127)${detail}`;
     }
   }
-  const lockHolder = lastAptLockWait(options.output);
+  // apt may wait on the lock, get it, and then fail for another reason. Only
+  // a failure whose final error is the lock means it stayed locked.
+  const lockHolder = aptFailedOnLock(options.output) ? lastAptLockWait(options.output) ?? {} : undefined;
   if (lockHolder) {
     const waited = options.lockWaitSeconds ? ` for ${Math.round(options.lockWaitSeconds / 60)} minutes` : "";
     return `The system package manager stayed locked${waited} by ${describePackageLockHolder(lockHolder)}. Try again when it finishes.`;

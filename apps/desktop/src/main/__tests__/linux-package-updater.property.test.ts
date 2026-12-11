@@ -1,7 +1,13 @@
 import { EventEmitter } from "node:events";
+import fc from "fast-check";
 import { DownloadedUpdateHelper } from "electron-updater/out/DownloadedUpdateHelper";
 import { afterEach, expect, it, vi } from "vitest";
-import { ManagedDebUpdater, setLinuxPackageSpawnForTests } from "../shell/linux-package-updater";
+import {
+  MAX_SCANNED_LINE_LENGTH,
+  ManagedDebUpdater,
+  OutputLineSplitter,
+  setLinuxPackageSpawnForTests,
+} from "../shell/linux-package-updater";
 
 const installerPath = "/home/agent/.cache/PwrAgent's updates/PwrAgent.deb";
 const aptGet = "/usr/bin/apt-get";
@@ -82,4 +88,30 @@ it.each([
   expect.objectContaining({ shell: false, env: { LC_ALL: "C" } })];
   expect(spawn.mock.calls).toEqual([expectedRequest, expectedRequest]);
   expect(mockApp.relaunch).not.toHaveBeenCalled();
+});
+
+// Output arrives in chunks cut wherever the pipe happens to cut it, including
+// inside a line or between "\r" and "\n". Splitting must not depend on where
+// the cuts fall, and an unfinished line must not make each chunk rescan it.
+const outputText = fc.array(
+  fc.tuple(fc.constantFrom("a", "\r", "\n", "\r\n", "Could not get lock "), fc.integer({ min: 1, max: 6_000 }))
+    .map(([piece, times]) => piece.repeat(piece.length > 1 ? Math.min(times, 3) : times)),
+  { maxLength: 8 },
+).map((pieces) => pieces.join(""));
+const chunked = outputText.chain((text) => fc.uniqueArray(fc.integer({ min: 1, max: Math.max(1, text.length - 1) }), { maxLength: 12 })
+  .map((cuts) => {
+    const points = [0, ...cuts.filter((cut) => cut < text.length).sort((a, b) => a - b), text.length];
+    return { text, chunks: points.slice(1).map((end, index) => text.slice(points[index], end)) };
+  }));
+
+it("splits output into the same lines however it is chunked", () => {
+  fc.assert(fc.property(chunked, ({ text, chunks }) => {
+    const splitter = new OutputLineSplitter();
+    const lines: string[] = [];
+    for (const chunk of chunks) {
+      lines.push(...splitter.push(chunk));
+      expect(splitter.pendingLength).toBeLessThanOrEqual(MAX_SCANNED_LINE_LENGTH);
+    }
+    expect(lines).toEqual(text.split(/[\r\n]/).slice(0, -1).map((line) => line.slice(0, MAX_SCANNED_LINE_LENGTH)));
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 25) });
 });

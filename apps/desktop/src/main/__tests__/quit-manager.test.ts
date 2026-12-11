@@ -1,3 +1,4 @@
+import type { QuitBlockerItem } from "../../shared/quit-blockers";
 import { createQuitManager, type QuitManagerDependencies } from "../shell/quit-manager";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -281,6 +282,67 @@ describe("createQuitManager", () => {
       expect(manager.isQuitAllowed()).toBe(committed);
     },
   );
+
+  // Rule: a restart that waited on an install ends only work the operator
+  // was shown and confirmed, unless confirmation is off. The oracle replays
+  // that rule over every set of threads running before and after the
+  // install, the setting, and both answers; the install never repeats.
+  it("ends only confirmed work after an async update install", async () => {
+    const subsets = <T,>(items: T[]): T[][] =>
+      items.reduce<T[][]>((all, item) => all.flatMap((set) => [set, [...set, item]]), [[]]);
+    const answers = ["manual-confirm", "manual-cancel"] as const;
+    for (const before of subsets(["a", "b"])) {
+      for (const after of subsets(["a", "b", "c"])) {
+        for (const confirmationEnabled of [true, false]) {
+          for (const first of answers) {
+            for (const second of answers) {
+              let running = before;
+              const replies = [first, second];
+              const shown: string[][] = [];
+              const confirm = vi.fn(async ({ items }: { items?: QuitBlockerItem[] }) => {
+                shown.push((items ?? []).map((item) => item.threadId ?? ""));
+                return replies[shown.length - 1] ?? "manual-cancel";
+              });
+              const performQuit = vi.fn();
+              const manager = createQuitManager({
+                getConfirmationEnabled: () => confirmationEnabled,
+                getQuitBlockers: () => ({ count: running.length, terminalSessionCount: 0, terminalThreadKeys: [],
+                  threadIds: running, actionRunCount: 0,
+                  items: running.map((threadId) => ({ kind: "turn" as const, backend: "codex", threadId, threadKey: threadId })) }),
+                confirm, performQuit, log: {},
+              });
+              const beforeQuit = vi.fn(async () => {
+                running = after;
+                return true;
+              });
+              const committed = await manager.requestQuit({ source: "update-install", beforeQuit });
+
+              // Oracle.
+              const expectedShown: string[][] = [];
+              let expected = true;
+              let installs = 0;
+              if (confirmationEnabled && before.length > 0) {
+                expectedShown.push(before);
+                expected = first === "manual-confirm";
+              }
+              if (expected) {
+                installs = 1;
+                const confirmed = expectedShown.at(-1) ?? [];
+                if (confirmationEnabled && after.some((threadId) => !confirmed.includes(threadId))) {
+                  expectedShown.push(after);
+                  expected = replies[expectedShown.length - 1] === "manual-confirm";
+                }
+              }
+              expect({ before, after, confirmationEnabled, first, second, committed,
+                shown, installs: beforeQuit.mock.calls.length, quits: performQuit.mock.calls.length })
+                .toEqual({ before, after, confirmationEnabled, first, second, committed: expected,
+                  shown: expectedShown, installs, quits: expected ? 1 : 0 });
+            }
+          }
+        }
+      }
+    }
+  });
 
   it("releases an idle quit when an async update install fails", async () => {
     const performQuit = vi.fn();

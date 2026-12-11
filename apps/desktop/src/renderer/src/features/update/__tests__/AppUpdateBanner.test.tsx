@@ -196,6 +196,40 @@ describe("AppUpdateBanner", () => {
     expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
   });
 
+  // Rule: a window that mounts mid-install shows the install's current
+  // phase, and an install event newer than that read wins over it.
+  it.each([
+    { eventBeforeRead: false, expected: "waiting" },
+    { eventBeforeRead: true, expected: "restart" },
+  ])("picks up an install already running when it mounts: %o", async ({ eventBeforeRead, expected }) => {
+    let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
+    let resolveRead!: (progress: AppUpdateInstallProgress | null) => void;
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn((callback: (progress: AppUpdateInstallProgress | null) => void) => {
+        progressListener = callback;
+        return vi.fn();
+      }),
+      readAppUpdateInstallProgress: vi.fn(async () => await new Promise<AppUpdateInstallProgress | null>((resolve) => {
+        resolveRead = resolve;
+      })),
+      installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+    await screen.findByRole("button", { name: "Restart" });
+    if (eventBeforeRead) act(() => progressListener?.(null));
+    await act(async () => {
+      resolveRead({ version: "1.6.17", phase: "waiting-for-package-manager", lockHolder: "Ubuntu's automatic updates", cancelable: true });
+    });
+    if (expected === "waiting") {
+      expect(screen.getByText("Waiting for Ubuntu's automatic updates to finish before installing v1.6.17.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Waiting..." })).toBeDisabled();
+    } else {
+      expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
+    }
+  });
+
   it("explains an install another surface started", async () => {
     let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
     const desktopApi = {

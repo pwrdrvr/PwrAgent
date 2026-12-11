@@ -1217,6 +1217,7 @@ import {
   APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
   APP_UPDATE_INSTALL_CHANNEL,
   APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL,
   APP_UPDATE_NOTICE_AGENTS_CHANNEL,
   APP_UPDATE_NOTICE_AGENT_SET_CHANNEL,
   APP_UPDATE_RELEASES_READ_CHANNEL,
@@ -2143,6 +2144,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(APP_UPDATE_INSTALL_CHANNEL),
   cancelAppUpdateInstall: async (): Promise<boolean> =>
     await ipcRenderer.invoke(APP_UPDATE_CANCEL_INSTALL_CHANNEL),
+  readAppUpdateInstallProgress: async (): Promise<AppUpdateInstallProgress | null> =>
+    await ipcRenderer.invoke(APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL),
   onAppUpdateInstallProgress: (
     callback: (progress: AppUpdateInstallProgress | null) => void,
   ): (() => void) => {

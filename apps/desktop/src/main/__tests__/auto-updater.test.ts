@@ -61,10 +61,12 @@ type PackageInstallResult = { ok: true } | { ok: false; message: string };
 const authorizeInstallMock = vi.fn<(...args: unknown[]) => Promise<PackageInstallResult>>(async () => ({ ok: true }));
 type LockWaitOptions = { signal: AbortSignal; onWaiting: (holder: { pid?: number; name?: string }) => void };
 const waitForPackageLocksMock = vi.fn<(options: LockWaitOptions) => Promise<"released" | "canceled">>(async () => "released");
+const packageInstalledMock = vi.fn<(updater: unknown) => boolean>(() => false);
 
 vi.mock("../shell/linux-package-updater", () => ({
   createLinuxPackageUpdater: (updater: unknown) => updater,
   installLinuxPackageUpdate: (...args: unknown[]) => authorizeInstallMock(...args),
+  isLinuxPackageUpdateInstalled: (updater: unknown) => packageInstalledMock(updater),
 }));
 
 vi.mock("../shell/linux-package-locks", async (importOriginal) => ({
@@ -329,6 +331,8 @@ describe("auto updater", () => {
     authorizeInstallMock.mockResolvedValue({ ok: true });
     waitForPackageLocksMock.mockReset();
     waitForPackageLocksMock.mockResolvedValue("released");
+    packageInstalledMock.mockReset();
+    packageInstalledMock.mockReturnValue(false);
     markUpdateInstallInProgressMock.mockReset();
     markUpdateInstallUpdaterQuitReadyMock.mockReset();
     prepareForUpdateInstallMock.mockReset();
@@ -1797,6 +1801,25 @@ describe("auto updater", () => {
           { version: "1.0.0-beta.8", phase: "installing", cancelable: false },
           null,
         ]);
+      } finally {
+        fixture.restore();
+      }
+    });
+
+    it("restarts an installed package without waiting for the dpkg lock again", async () => {
+      const fixture = useLinuxPackage("deb");
+      try {
+        const updater = await importAutoUpdater();
+        updater.initAutoUpdater();
+        await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
+        // The earlier restart installed the package and was then refused.
+        // Ubuntu's automatic updates holding the lock again must not hold up
+        // a restart that needs neither the lock nor a password.
+        packageInstalledMock.mockReturnValueOnce(true);
+        waitForPackageLocksMock.mockImplementationOnce(async () => await new Promise(() => undefined));
+        expect(await updater.installDownloadedAppUpdate()).toEqual({ status: "restarting" });
+        expect(waitForPackageLocksMock).not.toHaveBeenCalled();
       } finally {
         fixture.restore();
       }
