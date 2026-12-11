@@ -1,8 +1,6 @@
-/** Pending cleanups routed at once; past this the oldest route is dropped. */
-export const ARCHIVE_BATCH_ROUTE_LIMIT = 1024;
-
 /** How long a bulk archive whose archiving has finished waits without hearing
- * about any of its cleanups before it gives up on the rest. */
+ * about its cleanups, or about any work in the owner's queue, before it gives
+ * up on the rest. */
 export const ARCHIVE_BATCH_IDLE_TIMEOUT_MS = 10 * 60_000;
 
 type Abandonable = {
@@ -13,46 +11,68 @@ type Abandonable = {
 type Timer = ReturnType<typeof setTimeout>;
 
 /**
- * Which bulk archive's reporter hears each pending cleanup's completion, by
- * the cleanup context key. A completion that never arrives (an owner
- * restart) must neither keep its route forever nor hold its action open
- * forever, so a route is given up on in two ways, and its reporter is told
- * each time:
+ * Which bulk archives' reporters hear each pending cleanup's completion, by
+ * the cleanup context key. A route lives until its completion arrives, its
+ * archive turns out not to need one, or its batch gives up on it.
  *
- * - past `limit` routes, the oldest is dropped;
- * - once `watch` says a batch has finished archiving, a batch that hears
- *   nothing about its cleanups for `idleTimeoutMs` gives up on the rest.
+ * Several batches can wait on one cleanup: archiving a thread whose cleanup
+ * is still queued answers pending, and the owner sends that cleanup's one
+ * completion for every request. Each waiting batch hears it.
+ *
+ * A completion that never arrives (an owner restart) must not hold its batch
+ * open forever. Once `watch` says a batch has finished archiving, a batch
+ * that hears nothing for the idle timeout gives up on the rest, and its
+ * reporter is told for each one. That timeout, not a count, is what bounds
+ * the routes: a large archive keeps every route until its result arrives.
  */
 export class ArchiveBatchRoutes<Reporter extends Abandonable> {
-  private readonly routes = new Map<string, Reporter>();
+  private readonly routes = new Map<string, Set<Reporter>>();
+  /** Each reporter's routed keys, so a batch finds its own cleanups without
+   * visiting every other batch's. */
+  private readonly keys = new Map<Reporter, Set<string>>();
   private readonly idle = new Map<Reporter, Timer>();
-  private readonly limit: number;
   private readonly idleTimeoutMs: number;
 
-  constructor(options: { limit?: number; idleTimeoutMs?: number } = {}) {
-    this.limit = options.limit ?? ARCHIVE_BATCH_ROUTE_LIMIT;
+  constructor(options: { idleTimeoutMs?: number } = {}) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? ARCHIVE_BATCH_IDLE_TIMEOUT_MS;
   }
 
-  /** Route the cleanup at `key` to `reporter`. */
+  /** Route the cleanup at `key` to `reporter` as well. */
   bind(key: string, reporter: Reporter): void {
-    this.routes.set(key, reporter);
-    if (this.routes.size > this.limit) this.abandon(this.routes.keys().next().value!);
+    let reporters = this.routes.get(key);
+    if (!reporters) this.routes.set(key, reporters = new Set());
+    reporters.add(reporter);
+    let keys = this.keys.get(reporter);
+    if (!keys) this.keys.set(reporter, keys = new Set());
+    keys.add(key);
   }
 
-  /** The reporter for a completion, now unrouted. Hearing from a batch
-   * postpones its idle timeout. */
-  take(key: string): Reporter | undefined {
-    const reporter = this.routes.get(key);
-    if (!reporter) return undefined;
+  /** Every reporter waiting on a completion, now unrouted. Hearing from a
+   * batch postpones its idle timeout; a batch with nothing left to hear
+   * about holds no timer. */
+  take(key: string): readonly Reporter[] {
+    const reporters = this.routes.get(key);
+    if (!reporters) return [];
     this.routes.delete(key);
-    if (this.idle.has(reporter)) this.arm(reporter);
-    return reporter;
+    for (const reporter of reporters) {
+      this.forget(key, reporter);
+      if (!this.idle.has(reporter)) continue;
+      if (this.keys.has(reporter)) this.arm(reporter);
+      else {
+        clearTimeout(this.idle.get(reporter));
+        this.idle.delete(reporter);
+      }
+    }
+    return [...reporters];
   }
 
-  /** No completion will come for `key`: its archive never started. */
-  release(key: string): void {
-    this.routes.delete(key);
+  /** `reporter` will hear no completion for `key`: its archive did not start
+   * a cleanup. Other batches waiting on the key keep their routes. */
+  release(key: string, reporter: Reporter): void {
+    const reporters = this.routes.get(key);
+    if (!reporters?.delete(reporter)) return;
+    if (reporters.size === 0) this.routes.delete(key);
+    this.forget(key, reporter);
   }
 
   /** An owner is still working through its cleanup queue. Every archive
@@ -65,12 +85,8 @@ export class ArchiveBatchRoutes<Reporter extends Abandonable> {
   /** `reporter`'s batch has finished archiving. From now on, its cleanups
    * that go unheard for the idle timeout are given up on. */
   watch(reporter: Reporter): void {
-    let routed = false;
-    for (const value of this.routes.values()) {
-      if (value === reporter) { routed = true; break; }
-    }
     // Nothing left to hear about: hold no timer, and no reporter, for it.
-    if (routed) this.arm(reporter);
+    if (this.keys.has(reporter)) this.arm(reporter);
   }
 
   /** Stop every idle timeout; the routes' reporters hear nothing more. */
@@ -83,15 +99,18 @@ export class ArchiveBatchRoutes<Reporter extends Abandonable> {
     clearTimeout(this.idle.get(reporter));
     this.idle.set(reporter, setTimeout(() => {
       this.idle.delete(reporter);
-      for (const [key, routed] of this.routes) {
-        if (routed === reporter) this.abandon(key);
+      for (const key of [...this.keys.get(reporter) ?? []]) {
+        this.release(key, reporter);
+        reporter.cleanupAbandoned?.(key);
       }
     }, this.idleTimeoutMs));
   }
 
-  private abandon(key: string): void {
-    const reporter = this.routes.get(key);
-    this.routes.delete(key);
-    reporter?.cleanupAbandoned?.(key);
+  /** Drop `key` from `reporter`'s own keys, and the reporter once it has none. */
+  private forget(key: string, reporter: Reporter): void {
+    const keys = this.keys.get(reporter);
+    if (!keys) return;
+    keys.delete(key);
+    if (keys.size === 0) this.keys.delete(reporter);
   }
 }

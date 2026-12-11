@@ -5801,17 +5801,20 @@ export function useThreadNavigation(
         };
         const background = completion.reporting === "background";
         const completedKey = agentEventThreadIdentityKey(event, completion.threadId);
-        const batchReporter = background ? undefined : archiveBatchReporters.take(completedKey);
-        if (batchReporter) {
+        // One completion answers every batch waiting on this cleanup.
+        const batchReporters = background ? [] : archiveBatchReporters.take(completedKey);
+        if (batchReporters.length > 0) {
           const title = completion.threadTitle ?? archiveCleanupContexts.current.get(completedKey)?.threadLink?.title;
           archiveCleanupContexts.current.delete(completedKey);
-          batchReporter.cleanupCompleted(completedKey, {
-            cleanup: completion.cleanup,
-            ...(completion.error ? { error: completion.error } : {}),
-            thread: { id: completion.threadId, source: event.backend,
-              ...(title && title !== completion.threadId ? { title } : {}),
-              ...(event.federationTarget ? { federationTarget: event.federationTarget } : {}) },
-          });
+          for (const batchReporter of batchReporters) {
+            batchReporter.cleanupCompleted(completedKey, {
+              cleanup: completion.cleanup,
+              ...(completion.error ? { error: completion.error } : {}),
+              thread: { id: completion.threadId, source: event.backend,
+                ...(title && title !== completion.threadId ? { title } : {}),
+                ...(event.federationTarget ? { federationTarget: event.federationTarget } : {}) },
+            });
+          }
           return;
         }
         const completedThread = stateRef.current.rows?.threadRows.get(completedKey)
@@ -10439,7 +10442,7 @@ export function useThreadNavigation(
           setArchivesAwaitingUndo((current) => new Set(current).add(cleanupContextKey));
           const context = threadActionErrorContext(target, federationTarget);
           archiveCleanupContexts.current.set(cleanupContextKey, context);
-          // Bounded like the contexts. A dropped route tells its reporter.
+          // Lives until the completion, or the batch's idle timeout, ends it.
           if (reporter) archiveBatchReporters.bind(cleanupContextKey, reporter);
           // Optional display metadata must stay bounded if a peer never sends
           // its completion. The event still carries its authoritative id.
@@ -10460,18 +10463,18 @@ export function useThreadNavigation(
           } catch (error) {
             // No archive started, so no completion will ever claim the context.
             archiveCleanupContexts.current.delete(cleanupContextKey);
-            archiveBatchReporters.release(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
             throw error;
           }
           // The owner holds a working thread back; nothing was archived.
           if (response.refusal) {
             archiveCleanupContexts.current.delete(cleanupContextKey);
-            archiveBatchReporters.release(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
             throw new Error(threadArchiveRefusalText(response.refusal));
           }
           if (!response.cleanupPending) {
             archiveCleanupContexts.current.delete(cleanupContextKey);
-            archiveBatchReporters.release(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
           }
           if (reporter) {
             reporter.archived(target, {

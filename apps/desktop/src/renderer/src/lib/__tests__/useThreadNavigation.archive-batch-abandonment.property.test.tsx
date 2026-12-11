@@ -5,7 +5,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ArchiveThreadCleanupResult } from "@pwragent/shared/contracts/normalized-app-server";
 import { ArchiveSettledLedger } from "../../features/maintenance/archive-settled-run";
-import { ARCHIVE_BATCH_IDLE_TIMEOUT_MS, ARCHIVE_BATCH_ROUTE_LIMIT } from "../archive-batch-routes";
+import { ARCHIVE_BATCH_IDLE_TIMEOUT_MS } from "../archive-batch-routes";
 import type { DesktopApi } from "../desktop-api";
 import { useThreadNavigation, type ArchiveBatchReporter } from "../useThreadNavigation";
 
@@ -94,22 +94,22 @@ it("finishes an Archive Settled run even when some cleanup completions never arr
   }), { numRuns: 5 });
 });
 
-// Counterexample: more pending cleanups than the route bound. The oldest
-// routes were dropped, their completions went to the per-thread path, and the
-// action waited for them forever: no summary, no locked-worktree notice.
-it("reports a bulk archive with more pending cleanups than the route bound", async () => {
-  const over = 3;
-  const deliveries = Array.from({ length: ARCHIVE_BATCH_ROUTE_LIMIT + over }, (): Delivery => "afterBatch");
+// Counterexample: more pending cleanups than the 1024 routes the map used to
+// hold. It dropped the oldest routes, so the action waited forever for them;
+// giving them up instead called delivered results "not received". Every
+// result of a large archive reaches its report.
+const LARGE = 1024 + 3;
+
+it("reports every result of a bulk archive larger than the old route bound", async () => {
+  const deliveries = Array.from({ length: LARGE }, (): Delivery => "afterBatch");
   const { summary } = await bulkArchive(deliveries, { ledger: false, sequential: false });
-  const received = deliveries.length - over;
-  expect(summary?.message).toBe(`${received} cleanup results · ${received} worktrees removed · 0 kept · 0 failed · ${over} not received.`);
+  expect(summary?.message).toBe(`${LARGE} cleanup results · ${LARGE} worktrees removed · 0 kept · 0 failed.`);
 }, 60_000);
 
-it("gives an Archive Settled run's dropped routes up as unreported", async () => {
-  const over = 2;
-  const deliveries = Array.from({ length: ARCHIVE_BATCH_ROUTE_LIMIT + over }, (): Delivery => "afterBatch");
+it("finishes an Archive Settled run larger than the old route bound with every result", async () => {
+  const deliveries = Array.from({ length: LARGE }, (): Delivery => "afterBatch");
   const { view } = await bulkArchive(deliveries, { ledger: true, sequential: false });
-  expect(view).toMatchObject({ finished: true, cleaned: deliveries.length - over, unreported: over, cleaning: 0 });
+  expect(view).toMatchObject({ finished: true, cleaned: LARGE, unreported: 0, cleaning: 0 });
 }, 60_000);
 
 // The owner works through one queue for every archive. A batch whose cleanup
