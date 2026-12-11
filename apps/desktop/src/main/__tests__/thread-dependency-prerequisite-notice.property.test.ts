@@ -10,13 +10,15 @@ import { MemoryThreadDependencyStore } from "./helpers/memory-thread-dependency-
  * Rule (docs/thread-dependencies.md, "Telling the prerequisite thread"): a
  * `marked_done` wait never stays silent toward a local prerequisite thread
  * that has finished its work turn. Once that thread's latest turn completed
- * and it is idle and unlocked, it has been told about the wait, and no wait
- * tells a thread twice.
+ * and it is idle, unlocked and its prompt cache is still warm, it has been
+ * told about the wait, and no wait tells a thread twice.
  *
- * The model is the owner's view of each worker: working, locked, and how its
- * latest turn ended. The notice port answers like the owner: busy while the
- * worker works or is locked, or when its latest turn did not complete; told
- * otherwise, and the told notice starts a turn on the worker.
+ * The model is the owner's view of each worker: working, locked, how its
+ * latest turn ended, and whether its cache is warm. The notice port answers
+ * like the owner: busy while the worker works or is locked, when its latest
+ * turn did not complete, or when the cache went cold since then; told
+ * otherwise, and the told notice starts a turn on the worker. `cool` lets
+ * the warm window pass; such a worker is told after its next turn instead.
  */
 
 const BACKEND: AppServerBackendKind = "codex";
@@ -33,7 +35,8 @@ type Op =
   | { kind: "lock"; worker: Worker }
   | { kind: "unlock"; worker: Worker }
   | { kind: "markDone"; worker: Worker; pick: number }
-  | { kind: "cancel"; pick: number };
+  | { kind: "cancel"; pick: number }
+  | { kind: "cool" };
 
 const workerArb = fc.constantFrom(...WORKERS);
 const opArb: fc.Arbitrary<Op> = fc.oneof(
@@ -52,13 +55,14 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("unlock" as const), worker: workerArb }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("markDone" as const), worker: workerArb, pick: fc.nat(7) }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("cancel" as const), pick: fc.nat(7) }) },
+  { weight: 1, arbitrary: fc.constant({ kind: "cool" as const }) },
 );
 
-type WorkerState = { working: boolean; locked: boolean; latest?: "completed" | "interrupted" | "failed"; turns: number };
+type WorkerState = { working: boolean; locked: boolean; latest?: "completed" | "interrupted" | "failed"; turns: number; warm: boolean };
 
 function createWorld() {
   const store = new MemoryThreadDependencyStore();
-  const workers = new Map<string, WorkerState>(WORKERS.map((worker) => [worker, { working: false, locked: false, turns: 0 }]));
+  const workers = new Map<string, WorkerState>(WORKERS.map((worker) => [worker, { working: false, locked: false, turns: 0, warm: false }]));
   /** Every notice the port accepted, as `dependencyId worker`. */
   const told: string[] = [];
   const coordinator = new ThreadDependencyCoordinator({
@@ -66,9 +70,9 @@ function createWorld() {
     readThread: async () => ({ turns: [], prs: [] }),
     submit: async () => ({ status: "started", turnId: "continuation" }),
     changed: async () => {},
-    notifyPrerequisite: async (target, waits: DependencyPrerequisiteNoticeWait[]) => {
+    notifyPrerequisite: async (target, waits: DependencyPrerequisiteNoticeWait[], { justEnded }) => {
       const worker = workers.get(target.threadId);
-      if (!worker || worker.working || worker.locked || worker.latest !== "completed") return "busy";
+      if (!worker || worker.working || worker.locked || worker.latest !== "completed" || !(justEnded || worker.warm)) return "busy";
       for (const wait of waits) told.push(`${wait.dependencyId} ${target.threadId}`);
       // The notice is a turn on the worker.
       worker.working = true;
@@ -101,6 +105,7 @@ async function apply(world: ReturnType<typeof createWorld>, op: Op): Promise<voi
       if (!worker.working) return;
       worker.working = false;
       worker.latest = op.status;
+      worker.warm = true;
       await coordinator.handleThreadEvent({ backend: BACKEND, threadId: op.worker }, { id: `${op.worker}:${worker.turns}`, status: op.status }, true);
       return;
     }
@@ -128,6 +133,9 @@ async function apply(world: ReturnType<typeof createWorld>, op: Op): Promise<voi
         undefined, `agent:${op.worker}`).catch(() => undefined);
       return;
     }
+    case "cool":
+      for (const worker of workers.values()) worker.warm = false;
+      return;
     case "cancel": {
       const waits = store.active().filter((item) => item.status === "waiting");
       const wait = waits[op.pick % Math.max(1, waits.length)];
@@ -154,7 +162,7 @@ function checkInvariants(world: ReturnType<typeof createWorld>): void {
     if (item.status !== "waiting") continue;
     for (const workerId of unmetWorkers(item)) {
       const worker = world.workers.get(workerId)!;
-      if (worker.working || worker.locked || worker.latest !== "completed") continue;
+      if (worker.working || worker.locked || worker.latest !== "completed" || !worker.warm) continue;
       expect(counts.get(`${item.id} ${workerId}`), `${workerId} finished its turn but was never told about ${item.threadId}'s wait`).toBe(1);
     }
   }
@@ -199,6 +207,20 @@ describe("marked_done prerequisite notices", () => {
       { kind: "end", worker: "w1", status: "completed" },
       { kind: "idle", worker: "w1" },
     ]);
+    expect(world.told).toHaveLength(1);
+  });
+
+  it("leaves a worker that went cold before the wait alone until its next turn ends", async () => {
+    const world = await run([
+      { kind: "start", worker: "w1" },
+      { kind: "end", worker: "w1", status: "completed" },
+      { kind: "cool" },
+      { kind: "register", consumer: "orchestrator-a", workers: ["w1"] },
+      { kind: "idle", worker: "w1" },
+    ]);
+    expect(world.told).toHaveLength(0);
+    await apply(world, { kind: "start", worker: "w1" });
+    await apply(world, { kind: "end", worker: "w1", status: "completed" });
     expect(world.told).toHaveLength(1);
   });
 

@@ -927,6 +927,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_pull_request_merge_v1",
   "thread_dependencies_v1",
   "thread_dependency_provenance_v1",
+  "thread_dependency_notices_v1",
   "thread_research",
   "agent_notifications",
   "thread_settle_snooze",

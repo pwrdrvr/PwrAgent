@@ -8,7 +8,7 @@ import type {
 } from "@pwragent/shared/contracts/thread-dependencies";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
-import { summarizeThreadDependencyPrompt } from "@pwragent/shared/contracts/thread-system-messages";
+import { buildDependencyPrerequisiteNotice, summarizeThreadDependencyPrompt } from "@pwragent/shared/contracts/thread-system-messages";
 import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
 import {
@@ -1019,6 +1019,53 @@ describe("marked-done prerequisites", () => {
     await expect(agent.manage({ action: "mark_done", backend: "codex", threadId: "dependencies", dependencyId: item!.id })).rejects.toThrow("no longer active");
   });
 
+  it("answers a brief mark_done with only the marked wait, without its plan", async () => {
+    const agent = coordinator(store, undefined, { operatorTodos: operatorTodos() });
+    await create(agent, [outside], { ...hold(), continuation: "x".repeat(4000) });
+    const { dependencies: [item] } = await create(agent, [peerThread("lab-run")], hold());
+    const brief = await agent.manage({
+      action: "mark_done", backend: "codex", threadId: "dependencies", dependencyId: item!.id, note: "Validated", brief: true,
+    }, undefined, "agent:codex:lab-run");
+    expect(brief).toEqual({ dependencies: [expect.objectContaining({ id: item!.id, status: "delivered" })] });
+    expect(brief.dependencies[0]).not.toHaveProperty("continuation");
+    expect(brief.dependencies[0]!.evidence[0]).toMatchObject({ state: "satisfied", reason: "Validated" });
+    expect(JSON.stringify(brief).length).toBeLessThan(1_500);
+  });
+
+  it("records a peer's notice once, only from the machine its prerequisite names", async () => {
+    const agent = coordinator(store, undefined, { operatorTodos: operatorTodos() });
+    const { dependencies: [item] } = await create(agent, [peerThread("lab-run"), outside], hold());
+    const record = (actor: string, conditionIndex = 0) => agent.manage({
+      action: "record_notice", backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndex,
+    }, undefined, actor);
+    await expect(record("operator")).rejects.toThrow("Only the owner");
+    await expect(record("agent:codex:lab-run")).rejects.toThrow("Only the owner");
+    await expect(record("peer:another-lab")).rejects.toThrow("not a thread on the requesting machine");
+    await expect(record("peer:windows-lab", 1)).rejects.toThrow("not a thread on the requesting machine");
+    now += 1_000;
+    const { writes } = await measureSqliteWrites(async () => {
+      await record("peer:windows-lab");
+      // A notice the peer repeats, and evaluations after it, write nothing.
+      now += 1_000;
+      await record("peer:windows-lab");
+      for (let tick = 0; tick < 10; tick++) await agent.handlePrEvent();
+    });
+    expect(store.get("codex", "dependencies", item!.id)!.evidence[0]).toMatchObject({ state: "waiting", notifiedAt: now - 1_000 });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-peer-notice-record", note: "A peer records that it told its prerequisite thread about a marked-done wait, then repeats it, then 10 PR events: one commit per wait and prerequisite, ever.", writes });
+  });
+
+  it("keeps the notice short and names the exact call, with the peer owner when there is one", () => {
+    const text = buildDependencyPrerequisiteNotice([
+      { backend: "claude", threadId: "orchestrator", title: "Milestone 3", dependencyId: "c0ffee", conditionIndexes: [2] },
+      { backend: "codex", threadId: "lab-wait", dependencyId: "beef", conditionIndexes: [0], instanceId: "windows-lab" },
+    ]);
+    expect(text).toContain('{"action":"mark_done","backend":"claude","threadId":"orchestrator","dependencyId":"c0ffee","conditionIndex":2,"brief":true,"note":"<what finished>"}');
+    expect(text).toContain('"federationTarget":{"scope":"remote","instanceId":"windows-lab"}');
+    // About 250 tokens for one wait: every line is replayed on each request of the turn it starts.
+    expect(buildDependencyPrerequisiteNotice([{ backend: "claude", threadId: "orchestrator", title: "Milestone 3", dependencyId: "c93a16ae-f2ce-4b9d-999e-c0a24a0f9037", conditionIndexes: [0] }]).length)
+      .toBeLessThan(800);
+  });
+
   it("budgets one marked-done wait from registration through its reminder", async () => {
     const agent = coordinator(store, undefined, { operatorTodos: operatorTodos() });
     const { writes } = await measureSqliteWrites(async () => {
@@ -1064,7 +1111,7 @@ describe("marked-done prerequisites", () => {
     });
     expect(notifyPrerequisite).toHaveBeenCalledTimes(3);
     expect(notifyPrerequisite).toHaveBeenLastCalledWith({ backend: "codex", threadId: "foundation" },
-      [{ backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndexes: [0] }]);
+      [{ backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndexes: [0] }], { justEnded: false });
     const [saved] = store.list("codex", "dependencies");
     expect(saved!.evidence[0]).toMatchObject({ state: "waiting", notifiedAt: now });
     expectSqliteWriteBudget({ scenario: "thread-dependency-prerequisite-notice", note: "Telling one marked-done prerequisite thread about its wait, after a busy answer, then 20 later turn ends and 20 idle events: one commit per wait and prerequisite, ever. Worker-paced: at about 8 KB of WAL each, 300 told prerequisites a day is ~2.5 MB/day.", writes });

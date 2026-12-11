@@ -154,14 +154,19 @@ type Options = {
   hasDeliveryReceipt?: (dependency: ThreadDependency) => boolean;
   /**
    * Tells a local prerequisite thread, in its own context, which waiting
-   * `marked_done` conditions name it. `told`: a turn started, or a paused
+   * `marked_done` conditions name it: `waits` from this instance, and, after
+   * a turn that just ended, those connected peers keep on it, which the
+   * port finds and records itself. `told`: a turn started, or a paused
    * project held or dropped the notice by its wake-up policy. `busy`: the
-   * thread is working, locked or archived, its latest turn did not complete,
-   * or this owner admits no wakes yet; its next turn end or idle event asks
-   * again. Without it, prerequisite threads are not told.
+   * thread is working, locked or archived, its latest turn did not complete
+   * or ended too long ago for its prompt cache, this owner admits no wakes
+   * yet, or there was nothing to tell; its next turn end asks again.
+   * Without it, prerequisite threads are not told.
    */
   notifyPrerequisite?: (target: { backend: AppServerBackendKind; threadId: string },
-    waits: DependencyPrerequisiteNoticeWait[]) => Promise<"told" | "busy">;
+    waits: DependencyPrerequisiteNoticeWait[], context: { justEnded: boolean }) => Promise<"told" | "busy">;
+  /** Whether a connected peer could keep a wait this owner's threads should hear about. */
+  hasPeerNoticeOwners?: () => boolean;
   /** A local prerequisite thread's activity, for `list` responses only. */
   readPrerequisiteActivity?: (target: { backend: AppServerBackendKind; threadId: string }) => Promise<ThreadDependencyPrerequisiteActivity | undefined>;
   /** Same-assignment steering only; never interrupt or start a replacement task. */
@@ -333,7 +338,20 @@ export class ThreadDependencyCoordinator {
       }
       if (request.action === "mark_done") {
         await this.markDone(request, actor);
+        if (request.brief === true) {
+          // Only the marked wait, without its plan: the answer enters the
+          // marking thread's context, and every registration it would
+          // otherwise list costs that thread a replay.
+          const marked = this.options.store.get(request.backend, request.threadId, request.dependencyId!);
+          if (!marked) return { dependencies: [] };
+          const { continuation: _continuation, ...brief } = marked;
+          return { dependencies: [brief] };
+        }
         return this.response(request);
+      }
+      if (request.action === "record_notice") {
+        await this.recordPeerNotice(request, actor);
+        return { dependencies: [] };
       }
       if (request.action === "dismiss" && request.dependencyIds !== undefined) {
         if (request.dependencyId !== undefined || !Array.isArray(request.dependencyIds) || request.dependencyIds.length > 512
@@ -462,7 +480,7 @@ export class ThreadDependencyCoordinator {
     }
     for (const target of prerequisites.values()) {
       const current = this.options.store.get(item.backend, item.threadId, item.id);
-      if (current) await this.tellPrerequisite(target, current);
+      if (current) await this.tellPrerequisite(target, current, false);
     }
     return this.response(request);
   }
@@ -881,7 +899,7 @@ export class ThreadDependencyCoordinator {
         }
       }
       // A finished or available thread that waits named may not know it.
-      if (turn || consumerAvailable) await this.tellPrerequisite(target);
+      if (turn || consumerAvailable) await this.tellPrerequisite(target, undefined, turn?.status === "completed");
     });
   }
 
@@ -892,17 +910,20 @@ export class ThreadDependencyCoordinator {
    * records the notice on those conditions' evidence, so a wait tells each
    * prerequisite thread at most once. A busy answer records nothing.
    */
-  private async tellPrerequisite(target: { backend: AppServerBackendKind; threadId: string }, only?: ThreadDependency): Promise<void> {
+  private async tellPrerequisite(target: { backend: AppServerBackendKind; threadId: string }, only: ThreadDependency | undefined,
+    justEnded: boolean): Promise<void> {
     const notify = this.options.notifyPrerequisite;
     if (!notify) return;
     const pending = (only ? [only] : this.options.store.active()).flatMap((item) => {
       const conditionIndexes = untoldMarkedDoneConditions(item, target);
       return conditionIndexes.length ? [{ item, conditionIndexes }] : [];
     });
-    if (!pending.length) return;
+    // A peer's wait is found by the port, and only after a turn that just
+    // ended: that is when the thread's prompt cache is warm.
+    if (!pending.length && !(justEnded && this.options.hasPeerNoticeOwners?.())) return;
     const result = await notify(target, pending.map(({ item, conditionIndexes }) => ({
       backend: item.backend, threadId: item.threadId, dependencyId: item.id, conditionIndexes,
-    }))).catch(() => "busy" as const);
+    })), { justEnded }).catch(() => "busy" as const);
     if (result !== "told") return;
     const notifiedAt = this.now();
     for (const { item: listed } of pending) {
@@ -927,6 +948,37 @@ export class ThreadDependencyCoordinator {
         if (await this.save(item, { ...item, evidence })) break;
       }
     }
+  }
+
+  /**
+   * A peer that owns a `marked_done` prerequisite thread told that thread
+   * about this wait. Only the owner the condition names may record it, and
+   * only on a waiting condition; a repeat writes nothing.
+   */
+  private async recordPeerNotice(request: ManageThreadDependenciesRequest & { backend: AppServerBackendKind; threadId: string }, actor: string): Promise<void> {
+    const instanceId = actor.startsWith("peer:") ? actor.slice("peer:".length) : undefined;
+    if (!instanceId) throw new Error("Only the owner of a prerequisite thread records its notice.");
+    if (!request.dependencyId || !Number.isInteger(request.conditionIndex) || request.conditionIndex! < 0) {
+      throw new Error("record_notice needs dependencyId and conditionIndex.");
+    }
+    const item = this.options.store.get(request.backend, request.threadId, request.dependencyId);
+    const condition = item?.conditions[request.conditionIndex!];
+    if (!item || !condition || condition.when !== "marked_done" || condition.target?.instanceId !== instanceId) {
+      throw new Error("That prerequisite is not a thread on the requesting machine.");
+    }
+    if (item.status !== "waiting") return;
+    const key = JSON.stringify(condition);
+    const at = item.evidence.findIndex((entry) => JSON.stringify(entry.condition) === key);
+    const current = item.evidence[at];
+    if (current?.state === "satisfied" || current?.notifiedAt !== undefined) return;
+    const entry: ThreadDependencyEvidence = {
+      ...current ?? { condition, state: "waiting", reason: MARKED_DONE_WAITING_REASON, observedAt: this.now() },
+      notifiedAt: this.now(),
+    };
+    const evidence = [...item.evidence];
+    if (at < 0) evidence.push(entry);
+    else evidence[at] = entry;
+    await this.save(item, { ...item, evidence });
   }
 
   /** Adds each unmet local `marked_done` prerequisite's activity to a list response, in memory only. */

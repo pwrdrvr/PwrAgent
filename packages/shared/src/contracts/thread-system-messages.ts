@@ -51,7 +51,7 @@ export function formatStackNotice(notice: StackNotice): string {
   ].join("\n");
 }
 
-export const THREAD_DEPENDENCY_NOTICE_INTRO = "PwrAgent: another thread is waiting until this thread's work is marked done.";
+export const THREAD_DEPENDENCY_NOTICE_INTRO = "PwrAgent: another thread waits until this thread's work is marked done. A finished turn does not count.";
 
 /** One `marked_done` wait that names the notified thread. */
 export type DependencyPrerequisiteNoticeWait = {
@@ -62,25 +62,33 @@ export type DependencyPrerequisiteNoticeWait = {
   dependencyId: string;
   /** Its `marked_done` conditions naming the notified thread. */
   conditionIndexes: number[];
+  /** The waiting thread's owner, when it is a connected peer. */
+  instanceId?: string;
 };
 
 /**
- * The one notice a `marked_done` prerequisite thread receives when it is
- * idle and has not marked done a wait that names it. Its own context then
- * says the wait exists, so it does not depend on the thread loading the
- * dependency tool's description.
+ * The one notice a `marked_done` prerequisite thread receives when it goes
+ * idle without marking done a wait that names it. Its own context then says
+ * the wait exists, so it does not depend on the thread loading the
+ * dependency tool's description. Every line costs the thread a replay, so
+ * the notice is short, names the exact call, asks for the brief answer, and
+ * asks for a one-sentence reply.
  */
 export function buildDependencyPrerequisiteNotice(waits: readonly DependencyPrerequisiteNoticeWait[]): string {
+  const lines = waits.flatMap((wait) => wait.conditionIndexes.map((conditionIndex) => {
+    const call = {
+      action: "mark_done", backend: wait.backend, threadId: wait.threadId, dependencyId: wait.dependencyId, conditionIndex,
+      ...wait.instanceId ? { federationTarget: { scope: "remote", instanceId: wait.instanceId } } : {},
+      brief: true, note: "<what finished>",
+    };
+    const name = wait.title ? `${JSON.stringify(wait.title)} (${wait.backend} thread ${wait.threadId})` : `${wait.backend} thread ${wait.threadId}`;
+    return `- ${name}: manage_thread_dependencies ${JSON.stringify(call)}`;
+  }));
   return [
     THREAD_DEPENDENCY_NOTICE_INTRO,
-    "",
-    ...waits.map((wait) => `- ${wait.title ? `${JSON.stringify(wait.title)} (${wait.backend} thread ${wait.threadId})` : `${wait.backend} thread ${wait.threadId}`}`
-      + `: dependencyId ${wait.dependencyId}, conditionIndex ${wait.conditionIndexes.join(" or ")}.`),
-    "",
-    "A finished turn or an idle thread does not count. If the work it waits on is finished, call manage_thread_dependencies"
-      + " with action \"mark_done\", the waiting thread's backend and threadId, that dependencyId and conditionIndex,"
-      + " and a note saying what finished. If it is not finished, continue it and mark it done when it is."
-      + " Do not mark it done only to acknowledge this notice. PwrAgent sends this notice once per wait.",
+    ...lines,
+    "If that work is finished, make the call with a short note, then end your turn with one sentence."
+      + " If it is not, keep working and make the call when it is. Do not call it only to acknowledge this notice.",
   ].join("\n");
 }
 

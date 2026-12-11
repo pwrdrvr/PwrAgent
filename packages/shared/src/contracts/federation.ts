@@ -188,6 +188,13 @@ export const FEDERATION_CAPABILITIES = [
    */
   "thread_dependency_provenance_v1",
   /**
+   * The owner records, on its `marked_done` wait, that the owner of the
+   * prerequisite thread told that thread about it (`record_notice`). The
+   * prerequisite's owner tells a peer's wait only through an owner with it,
+   * so an owner that cannot keep the record is never told again and again.
+   */
+  "thread_dependency_notices_v1",
+  /**
    * Owner-local Research runs, Harness reads/imports/execution, and live
    * `thread/research/changed` notifications. The owner stays the only writer
    * and keeps all Harness secrets local.
