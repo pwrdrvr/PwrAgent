@@ -234,6 +234,19 @@ describe("Appearance fonts and text sizes", () => {
     ).toBeTruthy();
   });
 
+  it("treats a saved font in another case as installed, as CSS does", async () => {
+    // A hand-edited `editor_font = "menlo"` draws Menlo: family names match
+    // case-insensitively. The picker shows the Menlo row as chosen.
+    installFonts(["Menlo", "Fira Sans"]);
+    const FontSettings = await loadFontSettings();
+    render(<FontSettings appearanceController={controller({ editorFamily: "menlo" })} />);
+    const editorFont = screen.getByRole("combobox", { name: "Editor font" });
+    await waitFor(() => {
+      expect(selectOptionLabels(editorFont)).toEqual(["Same as interface", "Fira Sans", "Menlo"]);
+    });
+    expect(screen.queryByText(/isn't installed/)).toBeNull();
+  });
+
   it("says nothing about a missing font while the list is still loading", async () => {
     Object.defineProperty(window, "queryLocalFonts", {
       configurable: true,

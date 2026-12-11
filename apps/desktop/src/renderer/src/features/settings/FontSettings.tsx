@@ -158,6 +158,26 @@ function installedSample(family: string) {
   return css ? <FontSample family={css} /> : undefined;
 }
 
+const asciiLower = (value: string) =>
+  value.replace(/[A-Z]/g, (char) => char.toLowerCase());
+
+/**
+ * The listed family a saved name draws, matched the way CSS matches a
+ * font-family name: ASCII case-insensitively, and nothing looser (a
+ * different space is a different name). The exact spelling wins when the
+ * list holds several. `undefined` when the list was not read, or when
+ * nothing on it matches.
+ */
+export function installedFamilyFor(
+  installed: InstalledFonts,
+  family: string,
+): string | undefined {
+  if (installed.status !== "ready" || family === "") return undefined;
+  if (installed.families.includes(family)) return family;
+  const folded = asciiLower(family);
+  return installed.families.find((listed) => asciiLower(listed) === folded);
+}
+
 /**
  * A font picker's list: the default first, then every installed family,
  * each with a sample of its face. A saved family missing from a list that
@@ -175,7 +195,10 @@ export function fontFamilyOptions(input: {
   ];
   const families =
     input.installed.status === "ready" ? input.installed.families : [];
-  if (input.current && !families.includes(input.current)) {
+  // A saved name in another case draws the listed family, so that row
+  // holds the saved value and shows as chosen.
+  const match = installedFamilyFor(input.installed, input.current);
+  if (input.current && !match) {
     options.push(
       input.installed.status === "ready"
         ? {
@@ -196,7 +219,7 @@ export function fontFamilyOptions(input: {
   }
   for (const family of families) {
     options.push({
-      value: family,
+      value: family === match ? input.current : family,
       label: family,
       group: INSTALLED_GROUP,
       leading: installedSample(family),
@@ -229,7 +252,7 @@ function isMissing(installed: InstalledFonts, family: string): boolean {
   return (
     family !== ""
     && installed.status === "ready"
-    && !installed.families.includes(family)
+    && installedFamilyFor(installed, family) === undefined
   );
 }
 
