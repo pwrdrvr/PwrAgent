@@ -4751,6 +4751,76 @@ describe("CodexAppServerClient", () => {
     },
   );
 
+  it("reads a synthetic Astra catalog row only on a running app server", async () => {
+    MockTransport.serverVersion = "0.177.0";
+    MockTransport.modelListResult = createModelListResponse([
+      createCodexModel({
+        id: "gpt-6.3-astra",
+        displayName: "GPT-6.3 Astra",
+        defaultReasoningEffort: "high",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "high", description: "High" },
+          { reasoningEffort: "max", description: "Maximum" },
+        ],
+        inputModalities: ["text", "image", "audio"],
+        serviceTiers: [{ id: "priority", name: "Fast", description: "Faster responses" }],
+      }),
+    ]);
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    const transport = MockTransport.instances.at(-1)!;
+    try {
+      await expect(client.listModelsIfRunning()).resolves.toBeUndefined();
+      expect(transport.sentMessages).toHaveLength(0);
+      await client.getInitializeResult();
+      await expect(client.listModelsIfRunning()).resolves.toMatchObject([{
+        id: "gpt-6.3-astra",
+        label: "GPT-6.3-Astra",
+        defaultReasoningEffort: "high",
+        reasoningEfforts: ["high", "max"],
+        serviceTiers: ["priority"],
+        supportsFast: true,
+        supportsAudio: true,
+        supportsImage: true,
+      }]);
+      await client.close();
+      const before = transport.sentMessages.length;
+      await expect(client.listModelsIfRunning()).resolves.toBeUndefined();
+      expect(transport.sentMessages).toHaveLength(before);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("keeps helper model admission on the newer foreground catalog after an overlapping background reply", async () => {
+    MockTransport.serverVersion = "0.177.0";
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      await client.getInitializeResult();
+      const transport = MockTransport.instances.at(-1)!;
+      const sent = new Promise<string>((resolve) => {
+        vi.spyOn(transport, "send").mockImplementationOnce(resolve);
+      });
+      const background = client.listModelsIfRunning();
+      const delayed = JSON.parse(await sent);
+      expect(delayed.method).toBe("model/list");
+      MockTransport.modelListResult = createModelListResponse([
+        createCodexModel({ id: "gpt-6.3-astra" }),
+      ]);
+      await client.listModels();
+      transport.emitInbound({
+        id: delayed.id,
+        result: createModelListResponse([createCodexModel({ id: "gpt-6.2-sol" })]),
+      });
+      await background;
+      await expect(client.resolveHelperModelSelection({ helper: "thread_titles", model: "gpt-6.3-astra" }))
+        .resolves.toMatchObject({ model: "gpt-6.3-astra", source: "requested" });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("preserves advertised Ultrafast tiers without inferring them for older catalogs", async () => {
     MockTransport.modelListResult = createModelListResponse([
       createCodexModel({
@@ -5165,19 +5235,24 @@ describe("CodexAppServerClient", () => {
     } finally { await client.close(); }
   });
 
-  it("does not price a custom provider's historical model at an identically named OpenAI rate", async () => {
-    MockTransport.readThreadResultByThreadId.set("history", { thread: { id: "history", model: "gpt-6-astra", modelProvider: "mathos" } });
+  it.each(["gpt-6-astra", "gpt-6.3-astra"])("does not price a custom provider's historical %s at the OpenAI rate", async (model) => {
+    MockTransport.readThreadResultByThreadId.set("history", { thread: { id: "history", model, modelProvider: "mathos" } });
     MockTransport.accountUsageResult = { threadUsage: { threadId: "history", estimatedUsageUsdMicros: null, groups: [
-      { model: "gpt-6-astra", inputTokens: 1_000, cachedInputTokens: 800, outputTokens: 100 },
+      { model, inputTokens: 1_000, cachedInputTokens: 800, outputTokens: 100 },
     ] } };
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient({ command: "codex" });
     try {
       const snapshot = await client.readThreadPricingSnapshot("history");
-      expect(snapshot.groups?.[0]?.model).toBe("@mathos/gpt-6-astra");
-      const estimate = buildThreadPricingSnapshotEstimate(snapshot);
+      expect(snapshot.groups?.[0]?.model).toBe(`@mathos/${model}`);
+      const at = Date.UTC(2026, 11, 11);
+      const estimate = buildThreadPricingSnapshotEstimate(snapshot, at);
       expect(estimate.totalCostMicros).toBeUndefined();
       expect(estimate.currentModelRate).toBeUndefined();
+      const openAi = buildThreadPricingSnapshotEstimate({
+        ...snapshot, model, groups: snapshot.groups?.map((group) => ({ ...group, model })),
+      }, at);
+      expect(openAi.totalCostMicros).toBeGreaterThan(0);
     } finally { await client.close(); }
   });
 

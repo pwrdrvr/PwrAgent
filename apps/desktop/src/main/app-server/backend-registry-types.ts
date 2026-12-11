@@ -482,6 +482,7 @@ export type BackendClient = {
   }): Promise<string[] | void>;
   resetAppServerRestarts?(reason: string): void;
   hasAppServerProcess?(): boolean;
+  listModelsIfRunning?: CodexAppServerClient["listModelsIfRunning"];
   readAppServerExecutable?(): { command: string; version?: string } | undefined;
   readAppServerProcessSample?(options?: {
     includeDescendants?: boolean;

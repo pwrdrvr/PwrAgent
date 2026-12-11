@@ -34,6 +34,22 @@ A selection change (a Settings path, a managed runtime switched on, off or updat
 
 The switch's follow-up work runs at promotion, not at the old generation's retirement: the breaker reset applies to the clients that serve the new selection, Token Miser capabilities and preparation describe the server that takes new turns, and completing a managed switch only updates Settings. The old managed build stays on disk while this process's `.pwragent-use-<pid>` marker names it. A failed start keeps the change requested and the old generation serving; later Codex activity asks again. A client without generations (replay and test doubles) still switches only at an idle boundary.
 
+## Keeping the first-party model catalog current
+
+The owner rechecks a successful OpenAI model catalog one hour after its last
+successful read. The running Codex generation's existing minute heartbeat
+checks the deadline. Each due check sends one `model/list` to the live process
+and keeps the previous list available to readers until the response arrives.
+The request does not count as foreground activity, start Codex, contact
+configured third-party endpoints, or write to profile storage. An offline or
+disabled first-party runtime sends no request.
+
+Failures keep the previous list and retry after 5, 10, 20, 40, and then 60
+minutes. An explicit refresh or generation change supersedes an outstanding
+background read. The owner publishes only changes to the model options, and
+selection still follows the saved preferences and existing defaults. Codex
+and the signed-in account determine which models are available to advertise.
+
 ## Model Routing Notices
 
 Codex reports three different things about a running turn, and the client aliases each to its own PwrAgent notification (`normalizeModelRoutingNotification`):

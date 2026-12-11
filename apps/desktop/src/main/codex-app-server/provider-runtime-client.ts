@@ -76,6 +76,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   removeMcpServer: "all",
   resolveHelperModelSelection: "model",
   listModels: "primary",
+  listModelsIfRunning: "primary",
   readAccount: "primary",
   readRateLimits: "primary",
   readAccountUsage: "primary",

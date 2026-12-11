@@ -9020,6 +9020,7 @@ export class CodexAppServerClient {
   private initializeResult: InitializeResult | null = null;
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
   private modelCatalog: BackendModelOption[] = [];
+  private modelCatalogRequestRevision = 0;
   private readonly realtimeListeners = new Set<(event: NativeVoiceNotification) => void>();
   private readonly realtimeDisconnectListeners = new Set<() => void>();
   /** A `model/list` completed, so an empty catalog really is empty. */
@@ -12353,8 +12354,19 @@ export class CodexAppServerClient {
     diagnostics?: JsonRpcObserverDiagnostics,
   ): Promise<BackendModelOption[]> {
     await this.ensureInitialized();
+    return this.requestModelCatalog(diagnostics);
+  }
 
+  /** Background discovery must never wake Codex or reset its idle time. */
+  async listModelsIfRunning(diagnostics?: JsonRpcObserverDiagnostics): Promise<BackendModelOption[] | undefined> {
+    if (!this.initialized || !this.hasAppServerProcess() || this.isAuthenticationRequired()) return undefined;
+    return withCodexRequestActivity({ countsAsActivity: false }, () => this.requestModelCatalog(diagnostics));
+  }
+
+  private async requestModelCatalog(diagnostics?: JsonRpcObserverDiagnostics): Promise<BackendModelOption[]> {
     const startedAt = performance.now();
+    const generation = this.closeGeneration;
+    const revision = ++this.modelCatalogRequestRevision;
     const payload: CodexModelListParams = {};
     const result = await requestWithFallbacks({
       client: this.connection,
@@ -12363,33 +12375,26 @@ export class CodexAppServerClient {
       payloads: [payload],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     });
+    if (generation !== this.closeGeneration || !this.initialized || this.retired) {
+      throw new Error("codex app server changed during model/list");
+    }
 
-    if (usesGeneratedCodexModelListResponse(this.initializeResult?.userAgent)) {
-      const parsedResult = parseConsumedCodexModelListResponse(result, this.host.logger);
-      const models = extractGeneratedModelOptions(parsedResult);
+    const parsed = usesGeneratedCodexModelListResponse(this.initializeResult?.userAgent)
+      ? parseConsumedCodexModelListResponse(result, this.host.logger)
+      : undefined;
+    const models = parsed ? extractGeneratedModelOptions(parsed) : extractModelOptions(result);
+    // An explicit read can supersede a background read in the same process.
+    if (revision === this.modelCatalogRequestRevision) {
       this.modelCatalog = models;
       this.hasReadModelCatalog = true;
       this.helperModelWarnings.clear();
-      this.host.logger.info("model/list", {
-        durationMs: Math.round(performance.now() - startedAt),
-        normalizedModelIds: models.map((model) => model.id),
-      });
-      this.host.logger.debug("model/list raw models", {
-        rawModels: summarizeGeneratedModelList(parsedResult),
-      });
-      return models;
     }
-
-    const models = extractModelOptions(result);
-    this.modelCatalog = models;
-    this.hasReadModelCatalog = true;
-    this.helperModelWarnings.clear();
     this.host.logger.info("model/list", {
       durationMs: Math.round(performance.now() - startedAt),
       normalizedModelIds: models.map((model) => model.id),
     });
     this.host.logger.debug("model/list raw models", {
-      rawModels: summarizeRawModelList(result),
+      rawModels: parsed ? summarizeGeneratedModelList(parsed) : summarizeRawModelList(result),
     });
 
     return models;

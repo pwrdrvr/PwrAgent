@@ -801,6 +801,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       isThreadBusy: (threadId) => ports.codexThreadNeedsLiveEvents(threadId),
       isThreadPinned: (threadId) => ports.codexThreadBoundToAppServer(threadId),
       resolveRecycleSettings: () => resolveCodexAppServerRecycleSettingsFn(),
+      ...(!provider && openAiProviderEnabled ? { onLiveTick: () => ports.revalidateLiveCodexModelCatalog() } : {}),
       onGenerationPromoted: (event) => {
         if (provider) return;
         ports.handleCodexAppServerGenerationPromoted(event);

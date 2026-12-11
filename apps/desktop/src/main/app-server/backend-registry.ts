@@ -1263,6 +1263,9 @@ export class DesktopBackendRegistry {
   private codexSummaryRefreshRevision = 0;
   /** Monotonic revision incremented on every Codex model-catalog invalidation so stale `model/list` replies cannot clobber `lastDiscoveredCodexOwnModels`. */
   private codexModelCatalogRevision = 0;
+  private codexModelRevalidationRunning = false;
+  private codexModelRevalidationFailures = 0;
+  private codexModelRevalidationRetryAt = 0;
   /** Serialized summary snapshot captured before unbroadcast synchronous mutations so version-only and runtimeBuild-only transitions still emit `backend/providerStatus/updated`. */
   private codexSummaryBroadcastBaseline?: string;
   private codexLiveSummaryRefresh?: Promise<void>;
@@ -2592,6 +2595,7 @@ export class DesktopBackendRegistry {
       codexThreadBoundToAppServer: (threadId: string) => current().codexRuntimeSupervisor.codexThreadBoundToAppServer(threadId),
       codexThreadNeedsLiveEvents: (threadId: string) => current().codexRuntimeSupervisor.codexThreadNeedsLiveEvents(threadId),
       handleCodexAppServerGenerationPromoted: (...args: Parameters<typeof this.handleCodexAppServerGenerationPromoted>) => this.handleCodexAppServerGenerationPromoted(...args),
+      revalidateLiveCodexModelCatalog: () => current().revalidateLiveCodexModelCatalog(),
       get codexEnvironmentCommandEnv() { return current().codexEnvironmentCommandEnv; },
       get resolveCodexEnvironmentCommandEnv() { return current().resolveCodexEnvironmentCommandEnv; },
       get codexModelProviderCatalog() { return current().codexModelProviderCatalog; },
@@ -4628,10 +4632,7 @@ export class DesktopBackendRegistry {
         "setup-user-action",
       ]);
     }
-    if (request.refreshModels === true) {
-      this.codexModelCatalogRevision += 1;
-      this.modelCatalog.invalidate();
-    } else if (request.refreshModels === "codex") {
+    if (request.refreshModels === true || request.refreshModels === "codex") {
       this.invalidateCodexModelCatalog();
     }
     if (request.refreshRateLimits) {
@@ -21742,6 +21743,52 @@ export class DesktopBackendRegistry {
   private invalidateCodexModelCatalog(): void {
     this.codexModelCatalogRevision += 1;
     this.modelCatalog.invalidate("codex");
+    this.codexModelRevalidationFailures = 0;
+    this.codexModelRevalidationRetryAt = 0;
+  }
+
+  /** Reuses the live generation's heartbeat. Readers keep the last good catalog during I/O. */
+  async revalidateLiveCodexModelCatalog(): Promise<void> {
+    const summary = this.codexBackendSummary;
+    const snapshot = this.modelCatalog.readSnapshot("codex");
+    const now = performance.now();
+    if (
+      this.closed || this.shutdownRequested || !this.codexOpenAiProviderEnabled
+      || !summary?.available || !this.codexSummaryDiscovered || !snapshot
+      || !this.codexClient.hasAppServerProcess?.() || this.codexClient.isAuthenticationRequired?.()
+      || this.codexModelRevalidationRunning || now < this.codexModelRevalidationRetryAt
+      || now - snapshot.checkedAt < 60 * 60_000
+    ) return;
+    this.codexModelRevalidationRunning = true;
+    const stillRunning = () => !this.closed && !this.shutdownRequested && this.codexOpenAiProviderEnabled
+      && this.codexClient.hasAppServerProcess?.();
+    try {
+      const ownModels = await this.codexClient.listModelsIfRunning?.({ callerReason: "live-catalog-revalidation" });
+      const currentSummary = this.codexBackendSummary;
+      if (!ownModels || !stillRunning() || !currentSummary) return;
+      const models = [...ownModels, ...snapshot.models.filter((model) => model.providerId)];
+      if (!this.modelCatalog.replaceSnapshot("codex", snapshot, models)) return;
+      const launchpadOptions = this.buildCodexLaunchpadOptions(models);
+      this.lastDiscoveredCodexOwnModels = ownModels;
+      this.codexModelRevalidationFailures = 0;
+      this.codexModelRevalidationRetryAt = 0;
+      if (JSON.stringify(launchpadOptions) !== JSON.stringify(currentSummary.launchpadOptions)) {
+        this.codexBackendSummary = { ...currentSummary, launchpadOptions };
+        await this.emitCodexProviderStatusUpdated();
+      }
+    } catch (error) {
+      if (stillRunning() && this.modelCatalog.readSnapshot("codex") === snapshot) {
+        const retryMinutes = [5, 10, 20, 40, 60];
+        const minutes = retryMinutes[this.codexModelRevalidationFailures] ?? 60;
+        this.codexModelRevalidationFailures = Math.min(this.codexModelRevalidationFailures + 1, retryMinutes.length - 1);
+        this.codexModelRevalidationRetryAt = performance.now() + minutes * 60_000;
+        backendRegistryLog.warn("Codex live model catalog revalidation failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    } finally {
+      this.codexModelRevalidationRunning = false;
+    }
   }
 
   private rememberDiscoveredCodexModels(models: readonly BackendModelOption[]): void {

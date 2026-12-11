@@ -16,8 +16,13 @@ export type BackendModelCatalogClient = {
   }): Promise<BackendModelOption[]>;
 };
 
+type CatalogSnapshot = {
+  models: BackendModelOption[];
+  checkedAt: number;
+};
+
 type ModelState = {
-  models?: BackendModelOption[];
+  snapshot?: CatalogSnapshot;
   promise?: Promise<BackendModelOption[]>;
 };
 
@@ -38,8 +43,8 @@ export class BackendModelCatalog {
     callerReason: BackendModelCatalogCallerReason,
   ): Promise<BackendModelOption[]> {
     const state = this.states[backend];
-    if (state.models) {
-      return Promise.resolve(state.models);
+    if (state.snapshot) {
+      return Promise.resolve(state.snapshot.models);
     }
     if (state.promise) {
       return state.promise;
@@ -47,8 +52,8 @@ export class BackendModelCatalog {
 
     const client = this.clients[backend];
     if (!client.listModels) {
-      state.models = [];
-      return Promise.resolve(state.models);
+      state.snapshot = { models: [], checkedAt: performance.now() };
+      return Promise.resolve(state.snapshot.models);
     }
 
     state.promise = client
@@ -57,7 +62,7 @@ export class BackendModelCatalog {
         ownerId: this.ownerId,
       })
       .then((models) => {
-        state.models = models;
+        state.snapshot = { models, checkedAt: performance.now() };
         state.promise = undefined;
         return models;
       })
@@ -67,6 +72,22 @@ export class BackendModelCatalog {
       });
 
     return state.promise;
+  }
+
+  readSnapshot(backend: BackendModelCatalogBackend): CatalogSnapshot | undefined {
+    return this.states[backend].snapshot;
+  }
+
+  /** A config change or another refresh owns the cache if the snapshot moved. */
+  replaceSnapshot(
+    backend: BackendModelCatalogBackend,
+    previous: CatalogSnapshot,
+    models: BackendModelOption[],
+  ): boolean {
+    const state = this.states[backend];
+    if (state.snapshot !== previous) return false;
+    state.snapshot = { models, checkedAt: performance.now() };
+    return true;
   }
 
   invalidate(backend?: BackendModelCatalogBackend): void {
