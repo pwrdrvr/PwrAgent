@@ -104,6 +104,7 @@ export function WorktreesSettings(props: {
           ) : null}
 
           <SettingsField
+            layout="stacked"
             label="Effective path"
             sub="Computed from your strategy and the active project."
             control={
@@ -211,6 +212,7 @@ function WorktreeFolderField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label="Worktree folder"
       sub="Put worktrees on a drive with more room. Existing worktrees stay where they are."
       error={error ?? (props.baseDirectory ? folderStatusError(props.baseDirectory, status) : undefined)}

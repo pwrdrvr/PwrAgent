@@ -171,7 +171,7 @@ export function PricingSettings(props: {
             label="Monitor job suggestions"
             sub="Suggest a monitor job at most once per Codex turn when repeated polling is detected. Threads can override this default in their options menu."
             source={toolOutputAlerts.monitorJobSuggestionsEnabled
-              ? sourceBadge(toolOutputAlerts.monitorJobSuggestionsEnabled) : "Default"}
+              ? sourceBadge(toolOutputAlerts.monitorJobSuggestionsEnabled) : "default"}
             onChange={(next) => props.onToolOutputAlertsChange({ monitorJobSuggestionsEnabled: next })}
           />
         </div>
@@ -197,25 +197,27 @@ export function PricingSettings(props: {
               });
             }}
           />
-          <AlertNumberField
-            decimals={2}
-            disabled={
-              props.saving || !spendAlerts.activeTurnSpendEnabled.value
-            }
-            label="Active turn spend threshold"
-            max={MAX_SPEND_ALERT_THRESHOLD_USD}
-            min={MIN_SPEND_ALERT_THRESHOLD_USD}
-            source={sourceBadge(spendAlerts.activeTurnSpendThresholdUsd)}
-            step={0.01}
-            sub="Estimated list-price spend allowed for one active turn before the alert is raised."
-            suffix="USD"
-            value={spendAlerts.activeTurnSpendThresholdUsd.value}
-            onSave={(next) => {
-              void props.onSpendAlertsChange({
-                activeTurnSpendThresholdUsd: next,
-              });
-            }}
-          />
+          <div className="settings-subfield">
+            <AlertNumberField
+              decimals={2}
+              disabled={
+                props.saving || !spendAlerts.activeTurnSpendEnabled.value
+              }
+              label="Active turn spend threshold"
+              max={MAX_SPEND_ALERT_THRESHOLD_USD}
+              min={MIN_SPEND_ALERT_THRESHOLD_USD}
+              source={sourceBadge(spendAlerts.activeTurnSpendThresholdUsd)}
+              step={0.01}
+              sub="Estimated list-price spend allowed for one active turn before the alert is raised."
+              suffix="USD"
+              value={spendAlerts.activeTurnSpendThresholdUsd.value}
+              onSave={(next) => {
+                void props.onSpendAlertsChange({
+                  activeTurnSpendThresholdUsd: next,
+                });
+              }}
+            />
+          </div>
           <ToggleField
             checked={spendAlerts.threadSpendEnabled.value}
             disabled={props.saving}
@@ -228,23 +230,25 @@ export function PricingSettings(props: {
               });
             }}
           />
-          <AlertNumberField
-            decimals={2}
-            disabled={props.saving || !spendAlerts.threadSpendEnabled.value}
-            label="Total thread spend threshold"
-            max={MAX_SPEND_ALERT_THRESHOLD_USD}
-            min={MIN_SPEND_ALERT_THRESHOLD_USD}
-            source={sourceBadge(spendAlerts.threadSpendThresholdUsd)}
-            step={0.01}
-            sub="Estimated list-price total that triggers the warning. The warning does not stop the thread."
-            suffix="USD"
-            value={spendAlerts.threadSpendThresholdUsd.value}
-            onSave={(next) => {
-              void props.onSpendAlertsChange({
-                threadSpendThresholdUsd: next,
-              });
-            }}
-          />
+          <div className="settings-subfield">
+            <AlertNumberField
+              decimals={2}
+              disabled={props.saving || !spendAlerts.threadSpendEnabled.value}
+              label="Total thread spend threshold"
+              max={MAX_SPEND_ALERT_THRESHOLD_USD}
+              min={MIN_SPEND_ALERT_THRESHOLD_USD}
+              source={sourceBadge(spendAlerts.threadSpendThresholdUsd)}
+              step={0.01}
+              sub="Estimated list-price total that triggers the warning. The warning does not stop the thread."
+              suffix="USD"
+              value={spendAlerts.threadSpendThresholdUsd.value}
+              onSave={(next) => {
+                void props.onSpendAlertsChange({
+                  threadSpendThresholdUsd: next,
+                });
+              }}
+            />
+          </div>
           <ToggleField
             checked={toolOutputAlerts.outputCapHitsEnabled.value}
             disabled={props.saving}
@@ -269,46 +273,48 @@ export function PricingSettings(props: {
               });
             }}
           />
-          <AlertNumberField
-            disabled={
-              props.saving
-              || !toolOutputAlerts.repeatedLargeOutputsEnabled.value
-            }
-            label="Calls per turn"
-            max={MAX_REPEATED_LARGE_OUTPUT_CALLS}
-            min={MIN_REPEATED_LARGE_OUTPUT_CALLS}
-            source={sourceBadge(
-              toolOutputAlerts.repeatedLargeOutputMinimumCalls,
-            )}
-            sub="Number of qualifying calls required for Repeated large tool outputs. Cap-hit alerts remain immediate."
-            suffix="calls"
-            value={toolOutputAlerts.repeatedLargeOutputMinimumCalls.value}
-            onSave={(next) => {
-              void props.onToolOutputAlertsChange({
-                repeatedLargeOutputMinimumCalls: next,
-              });
-            }}
-          />
-          <AlertNumberField
-            disabled={
-              props.saving
-              || !toolOutputAlerts.repeatedLargeOutputsEnabled.value
-            }
-            label="Output size threshold"
-            max={MAX_REPEATED_LARGE_OUTPUT_PERCENT}
-            min={MIN_REPEATED_LARGE_OUTPUT_PERCENT}
-            source={sourceBadge(
-              toolOutputAlerts.repeatedLargeOutputMinimumPercent,
-            )}
-            sub="Each qualifying call must produce at least this share of the model-visible output cap."
-            suffix="% of cap"
-            value={toolOutputAlerts.repeatedLargeOutputMinimumPercent.value}
-            onSave={(next) => {
-              void props.onToolOutputAlertsChange({
-                repeatedLargeOutputMinimumPercent: next,
-              });
-            }}
-          />
+          <div className="settings-subfield">
+            <AlertNumberField
+              disabled={
+                props.saving
+                || !toolOutputAlerts.repeatedLargeOutputsEnabled.value
+              }
+              label="Calls per turn"
+              max={MAX_REPEATED_LARGE_OUTPUT_CALLS}
+              min={MIN_REPEATED_LARGE_OUTPUT_CALLS}
+              source={sourceBadge(
+                toolOutputAlerts.repeatedLargeOutputMinimumCalls,
+              )}
+              sub="Number of qualifying calls required for Repeated large tool outputs. Cap-hit alerts remain immediate."
+              suffix="calls"
+              value={toolOutputAlerts.repeatedLargeOutputMinimumCalls.value}
+              onSave={(next) => {
+                void props.onToolOutputAlertsChange({
+                  repeatedLargeOutputMinimumCalls: next,
+                });
+              }}
+            />
+            <AlertNumberField
+              disabled={
+                props.saving
+                || !toolOutputAlerts.repeatedLargeOutputsEnabled.value
+              }
+              label="Output size threshold"
+              max={MAX_REPEATED_LARGE_OUTPUT_PERCENT}
+              min={MIN_REPEATED_LARGE_OUTPUT_PERCENT}
+              source={sourceBadge(
+                toolOutputAlerts.repeatedLargeOutputMinimumPercent,
+              )}
+              sub="Each qualifying call must produce at least this share of the model-visible output cap."
+              suffix="% of cap"
+              value={toolOutputAlerts.repeatedLargeOutputMinimumPercent.value}
+              onSave={(next) => {
+                void props.onToolOutputAlertsChange({
+                  repeatedLargeOutputMinimumPercent: next,
+                });
+              }}
+            />
+          </div>
           <ToggleField
             checked={toolOutputAlerts.repeatedQueuedChecksEnabled.value}
             disabled={props.saving}
@@ -348,6 +354,7 @@ export function AlertNumberField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       source={props.source}
@@ -382,7 +389,7 @@ export function AlertNumberField(props: {
             }}
             onChange={(event) => setValue(event.currentTarget.value)}
           />
-          <span className="settings-source">{props.suffix}</span>
+          <span className="settings-number__unit">{props.suffix}</span>
         </span>
       }
     />

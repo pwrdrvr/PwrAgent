@@ -30,6 +30,7 @@ export function UsageAccountSettings(props: {
   return (
     <SettingsSection eyebrow="Usage Activity" title="Account grouping">
       <SettingsField
+        layout="trailing"
         label="Account group"
         sub="Only for API keys and providers that report no account."
         help="Use the same group on every profile that uses this account. Leave blank to use the account the provider reports. Changes apply to future requests, including helpers. To name an account, use Rename in Usage."

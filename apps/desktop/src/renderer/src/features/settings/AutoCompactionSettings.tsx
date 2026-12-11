@@ -93,6 +93,7 @@ export function AutoCompactionSettings(props: {
           return (
             <div key={key}>
               <SettingsField
+                layout="trailing"
                 label={labelOf(rule.model)}
                 sub={describeRule(rule, props.backendId)}
                 control={
@@ -267,6 +268,7 @@ function AutoCompactionRuleEditor(props: {
   return (
     <div className="auto-compaction-editor">
       <SettingsField
+        layout="trailing"
         label="Model"
         sub="An exact model id, or a family ending in *, such as gpt-* or gemini-*."
         control={
@@ -296,6 +298,7 @@ function AutoCompactionRuleEditor(props: {
       {draft.values.enabled ? (
         <>
           <SettingsField
+            layout="trailing"
             label="Context budget (tokens)"
             sub="The smaller of this and the model's reported window. Blank uses the model's window."
             control={
@@ -311,6 +314,7 @@ function AutoCompactionRuleEditor(props: {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Compact at (%)"
             sub={trigger !== undefined
               ? `Compacts at ${trigger.toLocaleString("en-US")} tokens.`

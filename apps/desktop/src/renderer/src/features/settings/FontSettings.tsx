@@ -308,6 +308,7 @@ export function InterfaceTypeFields(props: {
   return (
     <>
       <SettingsField
+        layout="trailing"
         label="Interface font"
         searchKeywords={["typeface", "font family"]}
         sub="Menus, the sidebar, Settings and transcript text. Code, paths and the terminal keep the monospace font."
@@ -409,6 +410,7 @@ export function EditorTypeFields(props: {
   return (
     <>
       <SettingsField
+        layout="trailing"
         label="Editor font"
         searchKeywords={["typeface", "font family", "composer"]}
         sub="The reply box and the Star Map's compact composer, where you write to a thread."

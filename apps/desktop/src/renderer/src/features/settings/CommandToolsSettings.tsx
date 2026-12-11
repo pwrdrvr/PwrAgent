@@ -203,83 +203,89 @@ export function GitToolSection(props: {
     >
       <div className="settings-fields">
         <SettingsField
+          layout="trailing"
           label="Command status"
           sub="Checks the git command PwrAgent will use for repository and worktree operations."
           source={sourceLabel}
+          facts={
+            selected?.command || selected?.version || selected?.lfsVersion ? (
+              <>
+                {selected?.command ? (
+                  <span>Path: {selected.command}</span>
+                ) : null}
+                {selected?.version ? (
+                  <span>Version: {selected.version}</span>
+                ) : null}
+                {selected?.lfsVersion ? (
+                  <span>Git LFS: {selected.lfsVersion}</span>
+                ) : null}
+              </>
+            ) : undefined
+          }
+          actions={
+            selectedFailure || lfsMissingOutsidePwrAgent || xcodeLicenseCandidate ? (
+              <>
+                {selectedFailure ? (
+                  <span className="settings-pathrow__path settings-gh-status__reason settings-error">
+                    {selectedFailure}
+                  </span>
+                ) : null}
+                {lfsMissingOutsidePwrAgent ? (
+                  <span className="settings-pathrow__path settings-gh-status__reason settings-warning">
+                    Git LFS is not installed outside PwrAgent. In a repository
+                    where PwrAgent sets Git LFS up, <code>git push</code> from
+                    your own terminal fails until you install Git LFS.
+                  </span>
+                ) : null}
+                {xcodeLicenseCandidate ? (
+                  <div className="settings-gh-status">
+                    <span className="settings-pathrow__path settings-error">
+                      Apple&apos;s Git at <code>{xcodeLicenseCandidate.command}</code>{" "}
+                      is blocked by the Xcode license check.
+                    </span>
+                    <span className="settings-pathrow__path">
+                      Run this in Terminal, then follow the prompts:
+                    </span>
+                    <span className="settings-pathrow__path">
+                      <code>{XCODE_LICENSE_REMEDIATION_COMMAND}</code>
+                    </span>
+                    <div className="settings-inline-actions">
+                      <button
+                        className="button button--secondary"
+                        type="button"
+                        onClick={() =>
+                          void copyText(
+                            XCODE_LICENSE_REMEDIATION_COMMAND,
+                            props.desktopApi,
+                          )
+                        }
+                      >
+                        Copy command
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            ) : undefined
+          }
           control={
-            <div className="settings-gh-status">
+            <div className="settings-status-control">
               <span className={`settings-pill settings-pill--${pill.tone}`}>
                 {pill.label}
               </span>
-              {selected?.command ? (
-                <span className="settings-pathrow__path">
-                  Path: <code>{selected.command}</code>
-                </span>
-              ) : null}
-              {selected?.version ? (
-                <span className="settings-pathrow__path">
-                  Version: <code>{selected.version}</code>
-                </span>
-              ) : null}
-              {selected?.lfsVersion ? (
-                <span className="settings-pathrow__path">
-                  Git LFS: <code>{selected.lfsVersion}</code>
-                </span>
-              ) : null}
-              {selectedFailure ? (
-                <span className="settings-pathrow__path settings-gh-status__reason settings-error">
-                  {selectedFailure}
-                </span>
-              ) : null}
-              {lfsMissingOutsidePwrAgent ? (
-                <span className="settings-pathrow__path settings-gh-status__reason settings-warning">
-                  Git LFS is not installed outside PwrAgent. In a repository
-                  where PwrAgent sets Git LFS up, <code>git push</code> from
-                  your own terminal fails until you install Git LFS.
-                </span>
-              ) : null}
-              {xcodeLicenseCandidate ? (
-                <div className="settings-gh-status">
-                  <span className="settings-pathrow__path settings-error">
-                    Apple&apos;s Git at <code>{xcodeLicenseCandidate.command}</code>{" "}
-                    is blocked by the Xcode license check.
-                  </span>
-                  <span className="settings-pathrow__path">
-                    Run this in Terminal, then follow the prompts:
-                  </span>
-                  <span className="settings-pathrow__path">
-                    <code>{XCODE_LICENSE_REMEDIATION_COMMAND}</code>
-                  </span>
-                  <div className="settings-inline-actions">
-                    <button
-                      className="button button--secondary"
-                      type="button"
-                      onClick={() =>
-                        void copyText(
-                          XCODE_LICENSE_REMEDIATION_COMMAND,
-                          props.desktopApi,
-                        )
-                      }
-                    >
-                      Copy command
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-              <div className="settings-inline-actions">
-                <button
-                  className="button button--secondary"
-                  disabled={loading || props.saving}
-                  type="button"
-                  onClick={() => void refresh()}
-                >
-                  {loading ? "Checking…" : "Re-check"}
-                </button>
-              </div>
+              <button
+                className="button button--secondary"
+                disabled={loading || props.saving}
+                type="button"
+                onClick={() => void refresh()}
+              >
+                {loading ? "Checking…" : "Re-check"}
+              </button>
             </div>
           }
         />
         <SettingsField
+          layout="stacked"
           label="Available paths"
           sub={
             hasWorkingGit
@@ -336,6 +342,7 @@ export function GitToolSection(props: {
         ) : null}
         {props.snapshot.applications.git.managed?.supported ? (
           <SettingsField
+            layout="stacked"
             label="Updates"
             sub="Newer PwrDrvr builds of Git and Git LFS. Each download is checked against its published checksum and signature before you can use it."
             control={
@@ -354,6 +361,7 @@ export function GitToolSection(props: {
           />
         ) : null}
         <SettingsField
+          layout="trailing"
           label="Manual path"
           sub="Pick a git executable outside the discovered locations."
           control={
@@ -574,6 +582,7 @@ export function GhToolSection(props: {
         />
         {configurableHost ? (
           <SettingsField
+            layout="trailing"
             label={`${label} host`}
             sub="The host this check probes. Merge request status follows each thread's own remote."
             source={
@@ -604,6 +613,7 @@ export function GhToolSection(props: {
         ) : null}
         {enabled && hostRows.length > 0 ? (
           <SettingsField
+            layout="stacked"
             label="Discovered hosts"
             sub={
               hostSelectionMode === "all"
@@ -666,56 +676,56 @@ export function GhToolSection(props: {
           />
         ) : null}
         <SettingsField
+          layout="trailing"
           label="Connection status"
           sub={`Checks the selected ${cli} path, login, and read permissions.`}
           source={sourceLabel}
+          facts={
+            resolvedCommand || resolvedVersion || status?.account
+              || (status?.installed && status.scopes.length > 0) ? (
+              <>
+                {resolvedCommand ? <span>Path: {resolvedCommand}</span> : null}
+                {resolvedVersion ? <span>Version: {resolvedVersion}</span> : null}
+                {status?.account ? (
+                  <span>Signed in as {status.account}</span>
+                ) : null}
+                {status?.installed && status.scopes.length > 0 ? (
+                  <span>Scopes: {status.scopes.join(", ")}</span>
+                ) : null}
+              </>
+            ) : undefined
+          }
+          actions={
+            status?.reason || error ? (
+              <>
+                {status?.reason ? (
+                  <span className="settings-pathrow__path settings-gh-status__reason">
+                    {status.reason}
+                  </span>
+                ) : null}
+                {error ? (
+                  <span className="settings-pathrow__path settings-error">{error}</span>
+                ) : null}
+              </>
+            ) : undefined
+          }
           control={
-            <div className="settings-gh-status">
+            <div className="settings-status-control">
               <span
                 className={`settings-pill settings-pill--${pill.tone}`}
                 aria-live="polite"
               >
                 {pill.label}
               </span>
-              {resolvedCommand ? (
-                <span className="settings-pathrow__path">
-                  Path: <code>{resolvedCommand}</code>
-                </span>
-              ) : null}
-              {resolvedVersion ? (
-                <span className="settings-pathrow__path">
-                  Version: <code>{resolvedVersion}</code>
-                </span>
-              ) : null}
-              {status?.account ? (
-                <span className="settings-pathrow__path">
-                  Signed in as <strong>{status.account}</strong>
-                </span>
-              ) : null}
-              {status && status.installed && status.scopes.length > 0 ? (
-                <span className="settings-pathrow__path">
-                  Scopes: {status.scopes.join(", ")}
-                </span>
-              ) : null}
-              {status?.reason ? (
-                <span className="settings-pathrow__path settings-gh-status__reason">
-                  {status.reason}
-                </span>
-              ) : null}
-              {error ? (
-                <span className="settings-pathrow__path settings-error">{error}</span>
-              ) : null}
               {enabled ? (
-                <div className="settings-inline-actions">
-                  <button
-                    className="button button--secondary"
-                    disabled={loading || !getStatus}
-                    type="button"
-                    onClick={() => void load(true)}
-                  >
-                    {loading ? "Checking…" : "Re-check"}
-                  </button>
-                </div>
+                <button
+                  className="button button--secondary"
+                  disabled={loading || !getStatus}
+                  type="button"
+                  onClick={() => void load(true)}
+                >
+                  {loading ? "Checking…" : "Re-check"}
+                </button>
               ) : null}
             </div>
           }
@@ -729,60 +739,56 @@ export function GhToolSection(props: {
         ) : null}
         {status?.installed && !status.loggedIn ? (
           <SettingsField
+            layout="trailing"
             label={`Sign in to ${label}`}
             sub={`Run in ${terminalName(desktopApi?.platform)}, follow the sign-in prompts, then click Re-check.`}
             control={
-              <div className="settings-gh-status">
-                <SettingsCopyValue
-                  value={signInCommand}
-                  desktopApi={desktopApi}
-                  label={`${label} sign-in command`}
-                />
-                <div className="settings-inline-actions">
-                  <a
-                    className="button button--secondary"
-                    href={product.signInGuide}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Open sign-in guide
-                  </a>
-                </div>
-              </div>
+              <SettingsCopyValue
+                value={signInCommand}
+                desktopApi={desktopApi}
+                label={`${label} sign-in command`}
+              />
+            }
+            actions={
+              <a
+                className="button button--secondary"
+                href={product.signInGuide}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open sign-in guide
+              </a>
             }
           />
         ) : null}
         {product.install && status && !status.installed ? (
           <SettingsField
+            layout="trailing"
             label={`Install ${label} CLI`}
             sub={installCommand
               ? `Run in ${desktopApi?.platform === "darwin" ? "Terminal with Homebrew installed" : "PowerShell with WinGet installed"}, then click Re-check.`
               : "Choose the installation method for your system, then click Re-check."}
             control={
-              <div className="settings-gh-status">
-                {installCommand ? (
-                  <SettingsCopyValue
-                    value={installCommand}
-                    desktopApi={desktopApi}
-                    label={`${label} CLI install command`}
-                  />
-                ) : null}
-                <div className="settings-inline-actions">
-                  <a
-                    className="button button--secondary"
-                    href={product.install.guide}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Open install guide
-                  </a>
-                </div>
-              </div>
+              installCommand ? (
+                <SettingsCopyValue
+                  value={installCommand}
+                  desktopApi={desktopApi}
+                  label={`${label} CLI install command`}
+                />
+              ) : (
+                <InstallGuideLink href={product.install.guide} />
+              )
+            }
+            actions={
+              installCommand ? (
+                <InstallGuideLink href={product.install.guide} />
+              ) : undefined
             }
           />
         ) : null}
         {gh.path.value.trim() || envForced ? (
           <SettingsField
+            layout="stacked"
             label="Discovery mode"
             sub={`Clear the override and use the first discovered ${cli} candidate.`}
             source={envForced ? "env override active" : "config"}
@@ -799,6 +805,7 @@ export function GhToolSection(props: {
           />
         ) : null}
         <SettingsField
+          layout="stacked"
           label="Available paths"
           sub={
             candidates.some((candidate) => candidate.executable)
@@ -829,6 +836,7 @@ export function GhToolSection(props: {
           }
         />
         <SettingsField
+          layout="trailing"
           label="Manual path"
           sub={`Pick a ${cli} executable outside the discovered locations.`}
           control={
@@ -1149,4 +1157,17 @@ export function describeGhStatusPill(
   if (!status.hasRepoScope)
     return { tone: "warn", label: "Insufficient permissions" };
   return { tone: "ok", label: "Connected" };
+}
+
+function InstallGuideLink(props: { href: string }) {
+  return (
+    <a
+      className="button button--secondary"
+      href={props.href}
+      target="_blank"
+      rel="noreferrer"
+    >
+      Open install guide
+    </a>
+  );
 }

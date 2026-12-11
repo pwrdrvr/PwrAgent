@@ -51,6 +51,7 @@ function decisionSettings(snapshot: DesktopSettingsSnapshot): DesktopDecisionMod
 function LinkRow(props: { label: string; sub: ReactNode; links: { href: string; label: string }[] }) {
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       control={
@@ -97,6 +98,7 @@ export function DecisionModelDefaults(props: {
     >
       <div className="settings-fields">
         <SettingsField
+          layout="trailing"
           label="Decision model"
           control={
             <Select
@@ -196,6 +198,7 @@ export function DraftTextField(props: {
   };
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}
@@ -376,6 +379,7 @@ function DecisionModelField(props: {
   return (
     <>
       <SettingsField
+        layout="trailing"
         label="Model"
         sub={props.sub}
         help={status}
@@ -556,6 +560,7 @@ export function DecisionProviderScreen(props: {
               }}
             />
             <SettingsField
+              layout="trailing"
               label="Connection test"
               sub={`Confirms the server offers ${resolved.localModel} and reads how many decisions it is running. Runs no decision.`}
               control={
@@ -631,6 +636,7 @@ export function DecisionProviderScreen(props: {
             onSave={async (model) => await saveJev({ model })}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub={`Asks ${resolved.jevModel} one yes/no question with the saved key.`}
             control={

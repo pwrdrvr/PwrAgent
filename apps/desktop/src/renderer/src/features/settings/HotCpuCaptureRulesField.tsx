@@ -231,6 +231,7 @@ export function HotCpuCaptureRulesField(props: {
   const slowburn = displayed.slowburn;
   return (
     <SettingsField
+      layout="stacked"
       label="Capture rules"
       labelId={`${id}-label`}
       sub="Start a capture when any checked rule matches."

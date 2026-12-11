@@ -30,21 +30,23 @@ export function ClaudeSettings(props: {
     >
       <div className="settings-fields">
         <SettingsField
+          layout="value"
           label="Claude Code"
+          facts={
+            <span title={executable}>
+              Path: {formatFilesystemPath(executable)}
+            </span>
+          }
           control={
-            <div className="settings-gh-status">
-              <span className="settings-pathrow__path" title={executable}>
-                Path: {formatFilesystemPath(executable)}
-              </span>
-              <span className="settings-pathrow__path">
-                {installation?.source === "bundled" ? "Bundled with PwrAgent" : "Installed"}
-                {installation?.version ? ` · ${installation.version}` : ""}
-              </span>
-            </div>
+            <span>
+              {installation?.source === "bundled" ? "Bundled with PwrAgent" : "Installed"}
+              {installation?.version ? ` · ${installation.version}` : ""}
+            </span>
           }
         />
         {signedIn && models.length > 0 ? (
           <SettingsField
+            layout="value"
             label="Models"
             sub={method === "gateway"
               ? "What your gateway offers. Claude Code checks missing models with requests capped at one output token. Choose Check again in Setup to refresh."
@@ -72,18 +74,21 @@ export function ClaudeSettings(props: {
         ) : null}
         {method === "api-key" ? (
           <SettingsField
+            layout="value"
             label="Billing"
             control={<span>Billed to your API key.</span>}
           />
         ) : null}
         {method === "gateway" ? (
           <SettingsField
+            layout="value"
             label="Billing"
             control={<span>Billed by your gateway. Claude plan limits do not apply.</span>}
           />
         ) : null}
         {method !== "gateway" && method !== "external" ? (
           <SettingsField
+            layout="trailing"
             label="Unattended CLI jobs"
             sub={<>For standalone jobs, run <code>claude setup-token</code> and set <code>CLAUDE_CODE_OAUTH_TOKEN</code> in the job’s environment. PwrAgent filters inherited credential variables.</>}
             control={

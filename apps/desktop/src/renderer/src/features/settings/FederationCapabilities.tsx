@@ -70,6 +70,7 @@ export function FederationCapabilities(props: {
           onChange={(allowFilePush) => save({ allowFilePush })}
         />
         <SettingsField
+          layout="stacked"
           label="Incoming files folder"
           sub="Leave blank to use this machine’s Downloads folder. Use an absolute path for a different folder. Saves when you leave this field."
           control={

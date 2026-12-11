@@ -70,6 +70,7 @@ export function AgentUpdateNoticesField({ desktopApi }: { desktopApi?: DesktopAp
   };
 
   return <SettingsField
+    layout="stacked"
     label="Notify Agents"
     sub="Post to these Agents' messaging conversations when an update is available and when it is ready. Installing still happens on this machine."
     error={loadError ? "Could not load Agents." : saveError}
