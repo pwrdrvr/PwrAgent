@@ -8,7 +8,6 @@ import {
 import { deriveFactorySetupProgress } from "@pwragent/shared/factory-guided-setup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { FactoryBacklogView } from "../FactoryBacklogView";
-import { FactoryDeliveryLoopPanel } from "../FactoryDeliveryLoopPanel";
 import {
   FactorySetupChecklist,
   FactorySetupStepPane,
@@ -106,15 +105,6 @@ describe("unconnected trackers", () => {
     expect(screen.queryByRole("group", { name: "Linear intake scope" }) !== null).toBe(connected);
     expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
     if (!connected) expect(screen.getByTestId("factory-intake-unconnected")).toHaveTextContent(/Linear.*Settings/);
-  });
-
-  it.each([false, true])("the Delivery loop panel reads Linear metadata only when Linear is connected (connected=%s)", async (connected) => {
-    const reads = stubLinearReads();
-    render(<FactoryDeliveryLoopPanel projectLabel="local-only" snapshot={loopSnapshot(connected)} onCommand={vi.fn()} />);
-    await settle();
-    expect(reads.mock.calls.length > 0).toBe(connected);
-    expect(screen.queryByText("Linear lists unavailable")).toBeNull();
-    expect(screen.queryByRole("group", { name: "Linear intake scope" }) !== null).toBe(connected);
   });
 
   it.each([false, true])("the Backlog reads Linear metadata only when Linear is connected (connected=%s)", async (connected) => {

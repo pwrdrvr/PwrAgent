@@ -66,7 +66,8 @@ import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-to
 import { StaleTodosTray } from "../thread-todos/StaleTodosTray";
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 
-import type { FactoryDeliveryLoopCommandOutcome } from "./FactoryDeliveryLoopPanel";
+import type { FactoryDeliveryLoopCommandOutcome } from "./useFactoryDeliveryLoops";
+import { FactoryDeliveryLoopSafeguards } from "./FactoryDeliveryLoopSafeguards";
 import {
   computeProjectDeliveryLoopMeta,
   formatDeliveryLoopClockTime,
@@ -442,6 +443,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [doneIds, setDoneIds] = useState<Record<string, boolean>>({});
   const [selectedHostByTodoId, setSelectedHostByTodoId] = useState<Record<string, string>>({});
   const [reclaimExpanded, setReclaimExpanded] = useState(false);
+  const [safeguardsExpanded, setSafeguardsExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
   const [adoptTarget, setAdoptTarget] = useState<FactoryAdoptTarget>();
@@ -1615,6 +1617,17 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               entries={reclaimEntries}
               expanded={reclaimExpanded}
               onToggle={() => setReclaimExpanded((prev) => !prev)}
+            />
+          ) : null}
+
+          {loopEnrolled ? (
+            <FactoryDeliveryLoopSafeguards
+              key={activeLoopSnapshot.projectKey}
+              snapshot={activeLoopSnapshot}
+              busy={Boolean(deliveryLoopBusy)}
+              expanded={safeguardsExpanded}
+              onToggle={() => setSafeguardsExpanded((prev) => !prev)}
+              onCommand={onDeliveryLoopCommand}
             />
           ) : null}
 

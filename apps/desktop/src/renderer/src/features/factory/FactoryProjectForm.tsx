@@ -6,7 +6,8 @@ import { Select } from "../../components/Select";
 import { RefreshIcon } from "../../icons";
 import { ProjectPicker } from "../composer/ProjectPicker";
 import { FactoryObservationTime } from "./FactoryObservationTime";
-import type { FactorySurfaceMode } from "./FactoryDeliveryLoopPanel";
+
+type FactorySurfaceMode = "board" | "policy" | "delivery_loop";
 
 export type FactoryScope = Pick<FactoryProjectReadRequest, "projectKey" | "repository">;
 

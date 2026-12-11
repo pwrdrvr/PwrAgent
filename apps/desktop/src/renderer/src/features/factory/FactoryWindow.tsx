@@ -109,7 +109,7 @@ import { FactoryActionReceipt, useFactoryActionReceipts } from "./FactoryActionR
 import { FactoryAttemptHistory } from "./FactoryAuthoritySummary";
 import { FactoryBacklogView } from "./FactoryBacklogView";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
-import { useFactoryDeliveryLoops } from "./FactoryDeliveryLoopPanel";
+import { useFactoryDeliveryLoops } from "./useFactoryDeliveryLoops";
 import {
   countOpenDeliveryLoopIssues,
   resolveConfirmedGoLiveTarget,

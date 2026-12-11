@@ -16,7 +16,6 @@ import {
   type AtlassianScopeSelection,
 } from "../FactoryAtlassianScope";
 import { FactoryBacklogView } from "../FactoryBacklogView";
-import { FactoryDeliveryLoopPanel } from "../FactoryDeliveryLoopPanel";
 
 afterEach(cleanup);
 
@@ -91,13 +90,6 @@ function expectNoAtlassianChrome(container: HTMLElement) {
 }
 
 describe("Jira intake on a machine without Atlassian Rovo MCP", () => {
-  it("renders no Jira chrome in the Delivery Loop panel", () => {
-    const { container } = render(
-      <FactoryDeliveryLoopPanel projectLabel="acme-app" snapshot={snapshot({ atlassian: false })} onCommand={vi.fn()} />,
-    );
-    expectNoAtlassianChrome(container);
-  });
-
   it("renders no Jira tab, chip, field, or error in the Backlog", () => {
     // A repository can declare Jira scope in FACTORY.md and still be opened on
     // a machine without the connection; that scope must stay invisible here.
@@ -123,15 +115,23 @@ describe("Jira intake on a machine without Atlassian Rovo MCP", () => {
 });
 
 describe("Jira intake on a configured machine", () => {
-  it("shows the scope, PRD badge, and truthful counts in the Delivery Loop panel", () => {
+  it("shows the scope and PRD badge in the Backlog delivery loop card", () => {
     render(
-      <FactoryDeliveryLoopPanel projectLabel="acme-app" snapshot={snapshot({ atlassian: true })} onCommand={vi.fn()} />,
+      <FactoryBacklogView
+        scope={PROJECT.key}
+        projects={[PROJECT]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={PROJECT}
+        deliveryLoopSnapshot={snapshot({ atlassian: true })}
+        onDeliveryLoopCommand={vi.fn()}
+        onOpenThread={() => undefined}
+      />,
     );
     const scope = screen.getByRole("group", { name: "Jira intake scope" });
     expect(within(scope).getByRole("textbox", { name: "Atlassian site" })).toHaveValue("acme.atlassian.net");
     expect(within(scope).getByRole("textbox", { name: "Jira project" })).toHaveValue("ACME");
     expect(screen.getByText("Confluence PRD · 2 pages · space PRD")).toBeVisible();
-    expect(screen.getByText("Connected to Jira ACME: 0 issues in To Do (4 in Backlog, 2 In Progress)")).toBeVisible();
   });
 
   it("lists Jira rows under a Jira tab in the Backlog", async () => {

@@ -274,6 +274,17 @@ for (const theme of ["dark", "light"] as const) {
     if (process.env.FACTORY_V31_SCREENSHOTS === "1") {
       await page.screenshot({ path: resolve(SCREENSHOT_DIR, `backlog-${theme}.png`) });
     }
+
+    // Expand the Delivery loop card's safeguards.
+    const safeguards = page.getByTestId("factory-delivery-loop-safeguards");
+    await expect(safeguards).toContainText("Pre-flight");
+    await safeguards.getByRole("button", { name: "Safeguards details" }).click();
+    await expect(safeguards.getByRole("meter", { name: "CI fixes (failed checks, conflicts)" }))
+      .toHaveAttribute("aria-valuetext", "2 of 5, 1 refunded");
+    await expect(safeguards.getByRole("button", { name: "Remove trusted reviewer rivera-ops" })).toBeVisible();
+    if (process.env.FACTORY_V31_SCREENSHOTS === "1") {
+      await safeguards.screenshot({ path: resolve(SCREENSHOT_DIR, `backlog-safeguards-${theme}.png`) });
+    }
   });
 }
 
@@ -370,6 +381,18 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         }));
         expect(backlogCheck.stats.checkedControls, `Backlog controls at ${vp.label}`).toBeGreaterThan(5);
         expect(backlogCheck.violations, `Backlog violations at ${vp.label}`).toEqual([]);
+
+        // Backlog with the Delivery loop card's safeguards expanded
+        const safeguards = page.getByTestId("factory-delivery-loop-safeguards");
+        await safeguards.getByRole("button", { name: "Safeguards details" }).click();
+        await expect(safeguards.getByRole("list", { name: "Failure classification" })).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const safeguardsCheck = await page.evaluate(() => window.factoryInvariants!.checkSurface({
+          surface: "factory-backlog-safeguards",
+        }));
+        expect(safeguardsCheck.stats.checkedControls, `Safeguards controls at ${vp.label}`).toBeGreaterThan(5);
+        expect(safeguardsCheck.violations, `Safeguards violations at ${vp.label}`).toEqual([]);
+        await safeguards.getByRole("button", { name: "Hide safeguards" }).click();
       });
     }
 
