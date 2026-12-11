@@ -248,7 +248,8 @@ threads already waiting on this one are not offered. **Instructions** are
 required. Active registrations show one line per prerequisite with its state
 and the registered plan, and finished ones collapse under **History**. A
 local `marked_done` prerequisite that is not yet marked done shows its
-thread's activity, read by the owner for each `list` and never stored:
+thread's activity. The dialog's `list` sets `includeActivity`, and only then
+does the owner read those threads; the result is never stored:
 `Working · not marked done`, or `Idle since 10:41 PM · not marked done`,
 followed by `told at 10:42 PM` once PwrAgent has told that thread about the
 wait. An idle line means the work may be finished and not reported: use

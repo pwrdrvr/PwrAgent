@@ -133,7 +133,7 @@ describe("Continue After dialog", () => {
     const manage = vi.fn(async (request) => ({ dependencies: request.action === "create" ? [dependency] : [] }));
     const api = searchingApi(manage, [thread, target]);
     renderDialog(api);
-    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "waiting" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "waiting", includeActivity: true }));
     // The dialog stays in its loading view until the list response resolves;
     // the call alone does not mean the form has rendered.
     await waitFor(() => expect(dialog()).toHaveAccessibleDescription("Choose what “Dependencies” waits for, and what it does next."));
@@ -494,6 +494,7 @@ describe("Continue After dialog", () => {
     renderDialog(searchingApi(manage, [target]), peerThread);
     await waitFor(() => expect(manage).toHaveBeenCalledWith({
       action: "list", backend: "codex", threadId: "waiting", federationTarget: { scope: "remote", instanceId: "lab" },
+      includeActivity: true,
     }));
     expect(screen.queryByText(/available for local threads/)).not.toBeInTheDocument();
   });
@@ -721,7 +722,7 @@ describe("Continue After dialog", () => {
     const { rerender, onClose } = renderDialog(api);
     rerender(<ContinueAfterDialog thread={target} desktopApi={api} onClose={onClose} />);
     resolve({ dependencies: [dependency] });
-    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "foundation" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "foundation", includeActivity: true }));
     expect(screen.queryByText("Waiting")).not.toBeInTheDocument();
   });
 });

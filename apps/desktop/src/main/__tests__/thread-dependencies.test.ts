@@ -1030,6 +1030,20 @@ describe("marked-done prerequisites", () => {
     expectSqliteWriteBudget({ scenario: "thread-dependency-marked-done", note: "One marked-done wait: registration, mark done, and its reminder card; PR events in between write nothing. Operator-paced, so ~0 MB/day idle.", writes });
   });
 
+  it("reads prerequisite activity only for a list that asks for it", async () => {
+    const readPrerequisiteActivity = vi.fn(async () => ({ working: false, lastTurnEndedAt: 90_000 }));
+    const agent = coordinator(store, undefined, { readPrerequisiteActivity });
+    await create(agent, [condition("foundation", "marked_done")], { continuation: "Merge the foundation branch." });
+    const plain = await agent.manage({ action: "list", backend: "codex", threadId: "dependencies" });
+    expect(readPrerequisiteActivity).not.toHaveBeenCalled();
+    expect(plain.dependencies[0]!.evidence[0]!.prerequisiteActivity).toBeUndefined();
+    const shown = await agent.manage({ action: "list", backend: "codex", threadId: "dependencies", includeActivity: true });
+    expect(readPrerequisiteActivity).toHaveBeenCalledWith({ backend: "codex", threadId: "foundation" });
+    expect(shown.dependencies[0]!.evidence[0]!.prerequisiteActivity).toEqual({ working: false, lastTurnEndedAt: 90_000 });
+    // Never stored.
+    expect(store.list("codex", "dependencies")[0]!.evidence[0]!.prerequisiteActivity).toBeUndefined();
+  });
+
   it("budgets telling a marked-done prerequisite thread once, and nothing for later turns or busy answers", async () => {
     let working = true;
     const notifyPrerequisite = vi.fn(async () => working ? "busy" as const : "told" as const);

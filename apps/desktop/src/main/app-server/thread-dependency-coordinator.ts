@@ -307,13 +307,16 @@ export class ThreadDependencyCoordinator {
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
     actor = "operator", registration: { automatic?: boolean } = {}): Promise<ManageThreadDependenciesResponse> {
     if (request.action === "list") {
-      // Thread reads for the activity lines run after the serialized section,
-      // so opening the dialog never delays a prerequisite event.
-      return this.serialize(async () => {
+      const listed = this.serialize(async () => {
         // Opening Continue After rechecks a wait parked behind a busy refusal.
         await this.recoverIdleConsumers([request]);
         return this.response(request);
-      }).then(async (response) => await this.withPrerequisiteActivity(response));
+      });
+      // Only Continue After asks for activity. Its thread reads run after the
+      // serialized section, so opening the dialog never delays an event.
+      return request.includeActivity === true
+        ? listed.then(async (response) => await this.withPrerequisiteActivity(response))
+        : listed;
     }
     return this.serialize(async () => {
       if (request.action === "rearm_compaction") {

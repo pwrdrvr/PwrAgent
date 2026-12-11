@@ -457,6 +457,12 @@ export type ManageThreadDependenciesRequest = {
    * carries `mergeHolds`, the waits the owner would refuse that merge for.
    */
   pullRequest?: string;
+  /**
+   * `list` from Continue After: each unmet `marked_done` prerequisite on the
+   * owner carries its thread's activity. The owner reads those threads only
+   * when asked, so agents and other lists cost no thread reads.
+   */
+  includeActivity?: boolean;
 };
 
 export type ManageThreadDependenciesResponse = {

@@ -204,7 +204,7 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
       if (!available) return;
       const sequence = ++latestRefresh;
       try {
-        const response = await desktopApi!.manageThreadDependencies!({ action: "list", ...addressed });
+        const response = await desktopApi!.manageThreadDependencies!({ action: "list", ...addressed, includeActivity: true });
         if (disposed || sequence !== latestRefresh) return;
         setDependencies(response.dependencies);
         setRecoveryProtection(response.recoveryProtection);
