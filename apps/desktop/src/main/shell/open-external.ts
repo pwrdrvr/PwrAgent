@@ -5,6 +5,7 @@ import {
   openExternalOnLinux,
   type LinuxLinkAttempt,
 } from "../linux-external-links";
+import { startupEnvironment } from "./startup-environment";
 
 /**
  * Opens a link in the operator's browser. Every main-process link open goes
@@ -21,6 +22,7 @@ export async function openExternal(url: string): Promise<void> {
   try {
     await openExternalOnLinux(url, {
       env: process.env,
+      startup: startupEnvironment,
       onAttemptFailed: (attempt) => failed.push(attempt),
     });
   } catch (error) {

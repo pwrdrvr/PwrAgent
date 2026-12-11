@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { stripParentPwrAgentDevAndElectronEnv } from "./child-process-env";
+import { restoreStartupEnvironment, type StartupEnvironment } from "./chromium-startup-environment";
 import { openUriThroughPortal, type PortalOpenUri, type PortalOpenUriResult } from "./linux-portal-open-uri";
 
 /**
@@ -44,6 +45,8 @@ export type LinuxLinkAttempt =
 
 export interface OpenExternalOnLinuxOptions {
   env: NodeJS.ProcessEnv;
+  /** PwrAgent's environment before Chromium changed it. */
+  startup: StartupEnvironment;
   /** Asks the desktop portal; the session bus by default. */
   portal?: PortalOpenUri;
   /** Starts `xdg-open`; a detached child process by default. */
@@ -95,7 +98,7 @@ export async function openExternalOnLinux(
   }
   const portal = options.portal ?? openUriThroughPortal;
   const run = options.run ?? runLinuxLauncher;
-  const env = desktopLaunchEnvironment(options.env);
+  const env = desktopLaunchEnvironment(options.env, options.startup);
   const attempts: LinuxLinkAttempt[] = [];
   const fail = (attempt: LinuxLinkAttempt) => {
     attempts.push(attempt);
@@ -126,11 +129,16 @@ export async function openExternalOnLinux(
  * The operator's desktop environment, without the state PwrAgent's Electron
  * runtime added to its own process. A browser started with
  * `XDG_CURRENT_DESKTOP` rewritten or `CHROME_DESKTOP` naming PwrAgent
- * applies the wrong desktop settings, and `ELECTRON_RUN_AS_NODE` would turn
- * any Electron-based handler into a bare Node process.
+ * applies the wrong desktop settings, `NO_AT_BRIDGE` from Chromium hides it
+ * from screen readers, and `ELECTRON_RUN_AS_NODE` would turn any
+ * Electron-based handler into a bare Node process.
  */
-export function desktopLaunchEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function desktopLaunchEnvironment(
+  env: NodeJS.ProcessEnv,
+  startup: StartupEnvironment,
+): NodeJS.ProcessEnv {
   const launchEnv = stripParentPwrAgentDevAndElectronEnv(env);
+  restoreStartupEnvironment(launchEnv, startup);
   const originalDesktop = launchEnv.ORIGINAL_XDG_CURRENT_DESKTOP;
   if (originalDesktop !== undefined) {
     launchEnv.XDG_CURRENT_DESKTOP = originalDesktop;

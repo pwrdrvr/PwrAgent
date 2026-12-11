@@ -2,6 +2,7 @@ import childProcess from "node:child_process";
 import { Socket } from "node:net";
 import { app } from "electron";
 import { getMainLogger } from "../log";
+import { restoreStartupEnvironmentForRelaunch } from "./startup-environment";
 
 // Electron's Linux relauncher sets NoNewPrivs on its successor
 // (electron/electron#41463), which prevents pkexec from acquiring setuid
@@ -10,6 +11,8 @@ import { getMainLogger } from "../log";
 const WAIT_AND_EXEC = 'IFS= read -r ignored; exec "$@" </dev/null';
 
 export function relaunchDesktop(args?: string[]): void {
+  // The successor, from either path below, inherits this environment.
+  restoreStartupEnvironmentForRelaunch();
   if (process.platform === "linux") {
     // Match Electron's no-argument relaunch, including a portable launcher symlink.
     const launcher = args === undefined && process.argv0 ? process.argv0 : process.execPath;

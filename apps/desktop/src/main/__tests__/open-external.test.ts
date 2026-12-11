@@ -21,6 +21,7 @@ vi.mock("../linux-external-links", async (importOriginal) => ({
 
 const { openExternal } = await import("../shell/open-external");
 const { LinuxLinkOpenError } = await import("../linux-external-links");
+const { startupEnvironment } = await import("../shell/startup-environment");
 
 const realPlatform = process.platform;
 function onPlatform(platform: NodeJS.Platform): void {
@@ -53,7 +54,11 @@ describe("openExternal", () => {
   it("opens links on Linux without Electron's xdg-open", async () => {
     onPlatform("linux");
     await openExternal(url);
-    expect(openOnLinux).toHaveBeenCalledWith(url, expect.objectContaining({ env: process.env }));
+    // The launch environment is rebuilt against the operator's startup values.
+    expect(openOnLinux).toHaveBeenCalledWith(
+      url,
+      expect.objectContaining({ env: process.env, startup: startupEnvironment }),
+    );
     expect(shellOpenExternal).not.toHaveBeenCalled();
   });
 
