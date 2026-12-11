@@ -9961,7 +9961,7 @@ describe("Composer", () => {
       await fc.assert(fc.asyncProperty(
         fc.array(dictationOutcomeCommand, { minLength: 1, maxLength: Number(process.env.MBT_LENGTH ?? 8) }),
         replayDictationOutcomes,
-      ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+      ), { numRuns: 5 });
     });
 
     // Covering the same mounted composer is terminal in every live phase.
