@@ -107,7 +107,7 @@ import { TOOLTIP_BOUNDS_WIDTH_PROPERTY } from "../../../lib/useViewportTooltip";
 import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
-import { LIVE_MICROPHONE_PEAK, READY_TONE_LIVE_BATCHES } from "../useComposerDictation";
+import { LIVE_MICROPHONE_PEAK, NO_SPEECH_NOTICE, READY_TONE_LIVE_BATCHES } from "../useComposerDictation";
 
 vi.mock("../dictation-capture", () => ({ startDictationCapture: vi.fn() }));
 
@@ -9717,7 +9717,11 @@ describe("Composer", () => {
     // aria-readonly alone left a sighted operator with a draft that still
     // looked editable and silently swallowed keystrokes.
     expect(container.querySelector(".composer-tiptap-input")).toHaveClass("is-readonly");
-    expect(screen.getByText(/Message held while checks run/)).toBeInTheDocument();
+    // A status line, with the composer's other status lines above the box;
+    // it once sat inside the box between the draft and the toolbar.
+    const held = screen.getByText(/Preparing to send/);
+    expect(held).toHaveAttribute("role", "status");
+    expect(held.closest(".composer__box")).toBeNull();
     // The pill reports the wait with a spinner at full contrast.
     const pill = container.querySelector(".composer__send-split-pill");
     expect(pill).toHaveClass("is-preparing");
@@ -9727,7 +9731,26 @@ describe("Composer", () => {
     await act(async () => { check.resolve(false); });
     expect(container.querySelector(".composer-tiptap-input")).not.toHaveClass("is-readonly");
     expect(container.querySelector(".composer__send-split-pill")).not.toHaveClass("is-preparing");
-    expect(screen.queryByText(/Message held while checks run/)).toBeNull();
+    expect(screen.queryByText(/Preparing to send/)).toBeNull();
+  });
+
+  // Status lines sit above the input box, never between the draft and the
+  // toolbar. The hidden-skill note once rendered inside the box.
+  it("shows the hidden-skill note as a status line above the input box", () => {
+    const { container } = render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ startTurn: vi.fn() }}
+      skills={[]}
+      thread={{ id: "thread-1", title: "Hidden skill", titleSource: "explicit", source: "codex",
+        executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+        codexSkillProfile: { profileId: "lean", profileName: "Lean", hiddenSkills: ["deploy"] } }}
+    />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), { target: { value: "$deploy now" } });
+
+    const note = screen.getByText(/\$deploy is hidden/);
+    expect(note).toHaveAttribute("role", "status");
+    expect(note.closest(".composer__box")).toBeNull();
+    expect(container.querySelector(".composer__box .composer__meta")).toBeNull();
   });
 
   describe("dictation review regressions", () => {
@@ -9783,6 +9806,162 @@ describe("Composer", () => {
       expect(screen.queryByRole("button", { name: /dictat/i })).toBeNull();
       expect(signal.current?.aborted).toBe(true);
       expect(dictation.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    // A dictation failure is an action error: it belongs in the composer's
+    // error rail with a Dismiss, not as a bare red line in the band. The
+    // no-speech notice is information and stays a plain status line.
+    it("reports a dictation failure in the error rail and dismisses it there", async () => {
+      const { dictation, props } = fixture();
+      dictation.start.mockRejectedValueOnce(new Error("Dictation service unavailable"));
+      const { container } = render(<Composer {...props} />);
+      await clickButton("Dictate with OpenAI");
+
+      const row = await screen.findByRole("alert", { name: "Dictation failed" });
+      expect(row).toHaveTextContent("Dictation service unavailable");
+      expect(row.closest(".composer-error-rail")).toBeTruthy();
+      // Not even an empty wrapper: the band would still give it a gap.
+      expect(container.querySelector(".composer__dictation-feedback")).toBeNull();
+
+      fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+    });
+
+    it("shows an empty dictation as a status notice, not an error", async () => {
+      const { dictation, props } = fixture();
+      dictation.finish.mockResolvedValueOnce("");
+      render(<Composer {...props} />);
+      await clickButton("Dictate with OpenAI");
+      await clickButton("Stop dictation");
+
+      expect(await screen.findByText(NO_SPEECH_NOTICE)).toHaveAttribute("role", "status");
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+    });
+
+    // What the operator sees of dictation's outcome, across the error rail
+    // and the band's feedback row. The model is the last outcome: a failure
+    // shows in the rail until Dismiss, a new dictation, or a thread switch;
+    // the no-speech notice shows as a status line and never in the rail; the
+    // feedback row is absent unless it has something to show. A failure
+    // repeated after Dismiss is a new failure and shows again. The notice's
+    // own timer is modelled in useComposerDictation.property.test.tsx; no
+    // command here waits long enough to reach it.
+    type DictationOutcomeCommand =
+      | { kind: "fail"; message: string }
+      | { kind: "empty" | "spoken" | "dismiss" | "switch thread" }
+      // Send while listening: the turn goes only with a transcript.
+      | { kind: "send"; result: "spoken" | "empty" | "fail" };
+
+    async function replayDictationOutcomes(commands: DictationOutcomeCommand[]): Promise<void> {
+      const { dictation, props } = fixture();
+      const thread = (id: string) => ({ ...props.thread, id });
+      let threadId = "thread-a";
+      const view = render(<Composer {...props} thread={thread(threadId)} />);
+      let failure: string | undefined;
+      let notice = false;
+      let turns = 0;
+      const dictate = async (result: "fail" | "empty" | "spoken", message?: string) => {
+        if (result === "fail") dictation.start.mockRejectedValueOnce(new Error(message));
+        else dictation.finish.mockResolvedValueOnce(result === "spoken" ? " words" : "");
+        await clickButton("Dictate with OpenAI");
+        if (result !== "fail") {
+          await screen.findByRole("button", { name: "Stop dictation" });
+          await clickButton("Stop dictation");
+        }
+        await screen.findByRole("button", { name: "Dictate with OpenAI" });
+      };
+      try {
+        for (const [step, command] of commands.entries()) {
+          if (command.kind === "fail") {
+            await dictate("fail", command.message);
+            failure = command.message;
+            notice = false;
+          } else if (command.kind === "empty" || command.kind === "spoken") {
+            await dictate(command.kind);
+            failure = undefined;
+            notice = command.kind === "empty";
+          } else if (command.kind === "send") {
+            if (command.result === "fail") dictation.finish.mockRejectedValueOnce(new Error("Transcription failed."));
+            else dictation.finish.mockResolvedValueOnce(command.result === "spoken" ? "Sent words" : "");
+            fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), { target: { value: "Draft" } });
+            await clickButton("Dictate with OpenAI");
+            await screen.findByRole("button", { name: "Stop dictation" });
+            await clickButton("Send");
+            await screen.findByRole("button", { name: "Dictate with OpenAI" });
+            failure = command.result === "fail" ? "Transcription failed." : undefined;
+            notice = command.result === "empty";
+            if (command.result === "spoken") turns++;
+            await waitFor(() => expect(props.desktopApi.startTurn).toHaveBeenCalledTimes(turns));
+          } else if (command.kind === "dismiss") {
+            const row = screen.queryByRole("alert", { name: "Dictation failed" });
+            // Dismiss needs a row to click; with none it is not an operator action.
+            if (!row) continue;
+            fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+            failure = undefined;
+          } else {
+            threadId = threadId === "thread-a" ? "thread-b" : "thread-a";
+            view.rerender(<Composer {...props} thread={thread(threadId)} />);
+            failure = undefined;
+            notice = false;
+          }
+          await act(async () => {});
+          const row = screen.queryByRole("alert", { name: "Dictation failed" });
+          expect({
+            step,
+            command,
+            rail: row?.querySelector(".composer__queued-text")?.textContent ?? null,
+            notice: view.container
+              .querySelector(".composer__dictation-feedback [role='status']")?.textContent ?? null,
+            feedbackRow: Boolean(view.container.querySelector(".composer__dictation-feedback")),
+            turns: props.desktopApi.startTurn.mock.calls.length,
+          }).toEqual({
+            step,
+            command,
+            rail: failure ?? null,
+            notice: notice ? NO_SPEECH_NOTICE : null,
+            feedbackRow: notice,
+            turns,
+          });
+        }
+      } finally {
+        view.unmount();
+      }
+    }
+
+    const dictationOutcomeCommand: fc.Arbitrary<DictationOutcomeCommand> = fc.oneof(
+      fc.record({
+        kind: fc.constant("fail" as const),
+        message: fc.constantFrom("Allow microphone access to dictate.", "OpenAI closed the transcription session."),
+      }),
+      fc.record({ kind: fc.constantFrom("empty" as const, "spoken" as const, "dismiss" as const, "switch thread" as const) }),
+      fc.record({ kind: fc.constant("send" as const), result: fc.constantFrom("spoken" as const, "empty" as const, "fail" as const) }),
+    );
+
+    // Shrunk from a feedback row that still rendered, empty, for a failure.
+    it("leaves no feedback row behind a failure shown in the rail", () =>
+      replayDictationOutcomes([{ kind: "fail", message: "Allow microphone access to dictate." }]));
+
+    // The no-speech notice is information; it must never reach the rail.
+    it("keeps the no-speech notice out of the error rail", () =>
+      replayDictationOutcomes([{ kind: "empty" }]));
+
+    // Dismiss records the failure as seen; the same failure again is new.
+    it("shows a failure again after the same failure was dismissed", () =>
+      replayDictationOutcomes([
+        { kind: "fail", message: "Allow microphone access to dictate." },
+        { kind: "dismiss" },
+        { kind: "fail", message: "Allow microphone access to dictate." },
+      ]));
+
+    // A failed transcription after Send keeps the draft and reports the failure.
+    it("reports a transcription failure after Send without sending", () =>
+      replayDictationOutcomes([{ kind: "send", result: "fail" }]));
+
+    it("shows each dictation outcome in its one surface, whatever came before", async () => {
+      await fc.assert(fc.asyncProperty(
+        fc.array(dictationOutcomeCommand, { minLength: 1, maxLength: Number(process.env.MBT_LENGTH ?? 8) }),
+        replayDictationOutcomes,
+      ), { numRuns: 5 });
     });
 
     // Covering the same mounted composer is terminal in every live phase.
@@ -9866,7 +10045,8 @@ describe("Composer", () => {
       await clickButton("Dictate with OpenAI");
       await screen.findByRole("button", { name: "Stop dictation" });
       await clickButton("Send");
-      await screen.findByRole("alert");
+      if (outcome === "an error") await screen.findByRole("alert", { name: "Dictation failed" });
+      else await screen.findByText(NO_SPEECH_NOTICE);
       expect(props.desktopApi.startTurn).not.toHaveBeenCalled();
       expect(screen.getByRole("textbox", { name: "Reply" })).toHaveTextContent("Existing draft");
     });

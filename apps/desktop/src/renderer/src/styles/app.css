@@ -58408,11 +58408,6 @@ button.composer__subthread-source-parent:hover {
   cursor: default;
 }
 
-.composer__held-notice {
-  margin: 6px 0 0;
-  color: var(--text-muted);
-}
-
 .composer__footer {
   display: flex;
   flex-wrap: wrap;
@@ -64620,10 +64615,6 @@ select.composer__review-input {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
   user-select: text;
-}
-
-.composer__meta--error {
-  color: var(--danger-text);
 }
 
 .composer__meta--warning {
