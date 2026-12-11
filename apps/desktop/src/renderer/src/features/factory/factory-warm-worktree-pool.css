@@ -176,7 +176,7 @@
   flex: none;
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .factory-ap-pool__slot[data-state="dirty_quarantined"] .factory-ap-pool__slot-state {

@@ -28317,7 +28317,7 @@ button.stack-display__thread,
 
 .federation-peer-capabilities__count {
   color: var(--text-muted);
-  font: 400 11px var(--font-mono);
+  font: var(--font-weight-regular) 11px var(--font-mono);
 }
 
 .federation-peer-capabilities__list {
@@ -28329,7 +28329,7 @@ button.stack-display__thread,
   padding: 0;
   list-style: none;
   color: var(--text-secondary);
-  font: 400 12px/1.4 var(--font-sans);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans);
 }
 
 .federation-peer-capabilities__list[hidden] {
