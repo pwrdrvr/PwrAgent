@@ -42,7 +42,11 @@ import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardSta
 import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
 import { AccessPicker } from "./AccessPicker";
 import { useNewThreadRecents } from "./useNewThreadRecents";
-import { newThreadRecents, type NewThreadRecent } from "../../lib/model-settings-recents";
+import {
+  newThreadRecentMatchesLaunchpad,
+  newThreadRecents,
+  type NewThreadRecent,
+} from "../../lib/model-settings-recents";
 import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
 import { ThreadHandoffComposerBand } from "../federation/ThreadHandoffProgress";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
@@ -12649,18 +12653,35 @@ function useComposerController(props: ComposerProps) {
     // A remembered combination is only offered while it still resolves against
     // the owner's current catalog. Recents are disposable, so a dead row is
     // noise rather than a preference worth preserving.
-    const resolvableReviewerRecents = reviewerRecents.filter((recent) => {
-      const summary = reviewerBackendOptions.find(
-        (candidate) => candidate.kind === recent.backend,
-      );
-      if (!summary) {
-        return false;
+    const resolvableReviewerRecents = (() => {
+      const seen = new Set<string>();
+      const rows: ModelSettingsRecent[] = [];
+      for (const recent of reviewerRecents) {
+        const summary = reviewerBackendOptions.find(
+          (candidate) => candidate.kind === recent.backend,
+        );
+        if (!summary) {
+          continue;
+        }
+        const resolvedModel = recent.model
+          ? findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model)
+          : undefined;
+        if (recent.model && !resolvedModel) {
+          continue;
+        }
+        const key = JSON.stringify([
+          recent.backend,
+          resolvedModel?.id ?? recent.model ?? "",
+          recent.reasoningEffort ?? "",
+        ]);
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        rows.push(recent);
       }
-      return (
-        !recent.model
-        || findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model) !== undefined
-      );
-    });
+      return rows;
+    })();
     // Identity is the list position, not the rendered label: the store dedupes
     // on a wider tuple than the label shows, so two distinct entries can format
     // identically.
@@ -16188,6 +16209,9 @@ function useComposerController(props: ComposerProps) {
           composer: newThreadRecentLists.composer,
           todoDispatch: newThreadRecentLists.todoDispatch,
           backends: props.backends ?? [],
+          ...(filesystemFederationTarget?.scope === "remote"
+            ? {}
+            : { codexFastAllowed: props.codexFastAllowed }),
         })
       : [];
     const pickRecent = (row: NewThreadRecent): void => {
@@ -16209,10 +16233,14 @@ function useComposerController(props: ComposerProps) {
     };
     // A row is the launchpad's own values, unset ones included.
     const recentSelected = (row: NewThreadRecent): boolean =>
-      providerPickerValue(row.recent.backend, row.recent.model) === providerValue
-      && (row.recent.model ?? "") === (props.launchpad?.model ?? "")
-      && (row.recent.reasoningEffort ?? "") === (props.launchpad?.reasoningEffort ?? "")
-      && row.speed === (backend.kind === "codex" ? selectedSpeed : "standard");
+      newThreadRecentMatchesLaunchpad({
+        row,
+        launchpad: props.launchpad,
+        providerValue,
+        backendKind: backend.kind,
+        modelOptions,
+        speedOptions,
+      });
     return {
       provider: {
         label: providerLabel,
@@ -16265,8 +16293,18 @@ function useComposerController(props: ComposerProps) {
       } : fastOnly ? {
         speed: {
           options: ["standard", "fast"] as CodexSpeed[],
-          value: currentSettings?.fastMode ? "fast" as const : "standard" as const,
-          onChange: (speed: CodexSpeed) => applySettings({ fastMode: speed === "fast" }),
+          value: selectedSpeed === "fast" ? "fast" as const : "standard" as const,
+          onChange: (speed: CodexSpeed) => applySettings(
+            speed === "fast"
+              ? { fastMode: true }
+              : {
+                  fastMode: false,
+                  ...(currentSettings?.serviceTier === "fast"
+                    || currentSettings?.serviceTier === "priority"
+                    ? { serviceTier: undefined }
+                    : {}),
+                },
+          ),
         },
       } : {}),
       // The row stays while the draft matches the default, stating so, so the

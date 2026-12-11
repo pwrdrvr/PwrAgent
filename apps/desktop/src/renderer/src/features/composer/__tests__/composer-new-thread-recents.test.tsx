@@ -226,6 +226,37 @@ describe("new-thread Recent settings", () => {
     expect(state()).toMatchObject({ backend: "acp:grok", model: "grok-5-mini", reasoningEffort: "low" });
   });
 
+  it("shows each Fast combination once with a single checkmark even when legacy priority-tier duplicates exist", async () => {
+    const { listModelSettingsRecents } = renderLaunchpad({
+      composer: [
+        { backend: "codex", model: "gpt-6-sol", reasoningEffort: "medium", fastMode: true },
+        { backend: "codex", model: "gpt-6-sol", reasoningEffort: "medium", serviceTier: "priority", fastMode: true },
+        { backend: "codex", model: "gpt-6-sol", reasoningEffort: "high" },
+      ],
+      todoDispatch: [],
+    }, {
+      initial: {
+        ...launchpad,
+        backend: "codex",
+        model: "gpt-6-sol",
+        reasoningEffort: "medium",
+        serviceTier: "priority",
+        fastMode: true,
+      },
+    });
+    await settleRecents(listModelSettingsRecents);
+    const panel = openModelSettings();
+    const rows = within(within(panel).getByRole("listbox", { name: "Recent settings" })).getAllByRole("option");
+    expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+      "OpenAI, GPT-6-Sol, medium effort, Fast",
+      "OpenAI, GPT-6-Sol, high effort",
+    ]);
+    expect(rows.filter((row) => row.getAttribute("aria-selected") === "true")).toHaveLength(1);
+    expect(rows[0]).toHaveAttribute("aria-selected", "true");
+    // Opening reads the lists again; let that read land.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  });
+
   it("opens on the editor, with no Recent tab, before any thread has started", async () => {
     const { listModelSettingsRecents } = renderLaunchpad({ composer: [], todoDispatch: [] });
     await waitFor(() => expect(listModelSettingsRecents).toHaveBeenCalled());

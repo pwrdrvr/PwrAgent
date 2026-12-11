@@ -11,7 +11,7 @@ import {
   resolveThreadTodoModelSettings,
   sameThreadTodoModelSettings,
 } from "@pwragent/shared/contracts/thread-todos";
-import { findModelOption } from "@pwragent/shared/model-context-variant";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import {
   ModelSettingsPicker,
@@ -90,7 +90,27 @@ export function TodoModelPicker(props: MachinePickerProps) {
   const model = findModelOption(models, selection.settings.model);
   const efforts = model?.supportsReasoning === false ? [] : model?.reasoningEfforts ?? backend?.launchpadOptions?.reasoningEfforts ?? [];
   const { stops, hasModelDefault } = splitEffortChoices(efforts);
-  const recentRows = recents.filter((recent) => todoDispatchRecentResolves(recent, backends)).slice(0, 5);
+  const recentRows = (() => {
+    const seen = new Set<string>();
+    const rows: ModelSettingsRecent[] = [];
+    for (const recent of recents) {
+      if (rows.length >= 5) break;
+      if (!todoDispatchRecentResolves(recent, backends)) continue;
+      const summary = backends.find((entry) => entry.kind === recent.backend);
+      const resolvedModel = recent.model
+        ? findOfferedModelOption(summary?.launchpadOptions?.models ?? [], recent.model)
+        : undefined;
+      const key = JSON.stringify([
+        recent.backend,
+        resolvedModel?.id ?? recent.model ?? "",
+        (recent.reasoningEffort ?? "").toLowerCase(),
+      ]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(recent);
+    }
+    return rows;
+  })();
   const providerChoices = providerPickerDropdownOptions(providerEntries, backends);
   const providerLabel = formatOwnerProviderLabel(selection.settings.backend, selection.settings.model, backends);
   const stopsFor = (settings: ThreadTodoModelSettings): string[] => {
