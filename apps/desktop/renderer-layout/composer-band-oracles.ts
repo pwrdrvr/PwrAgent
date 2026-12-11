@@ -60,7 +60,7 @@ export const regressionBands: Array<{ name: string; scenario: BandScenario }> = 
   // The report: the line left after an empty dictation. The band scrolled
   // 4px and its bottom fade covered the line.
   {
-    name: "a lone dictation error",
+    name: "a lone no-speech notice",
     scenario: { band: "composer", rows: [{ kind: "dictation", phase: "idle", lines: 0, error: NO_SPEECH }], scroll: 0 },
   },
   // Any one-line row did the same, including the lone "Connecting…" status.
@@ -76,18 +76,24 @@ export const regressionBands: Array<{ name: string; scenario: BandScenario }> = 
   },
 ];
 
-// Only the states `useComposerDictation` produces: idle always carries an
-// error (it renders nothing otherwise), connecting has no transcript yet,
-// and listening and finishing carry no error.
+// Only the states `useComposerDictation` produces that draw a row: connecting
+// has no transcript yet, and listening and finishing carry no error. Idle
+// draws a row only for the no-speech notice, which follows an empty
+// dictation, or for a transcript a failure left behind. A failure is shown
+// in the composer's error rail, so one with no transcript draws no row here.
 const dictationRow: fc.Arbitrary<BandRow> = fc.oneof(
   fc.record({
     kind: fc.constant("dictation" as const),
     phase: fc.constant("idle" as const),
-    lines: fc.integer({ min: 0, max: 9 }),
+    lines: fc.constant(0),
+    error: fc.constant(NO_SPEECH),
+  }),
+  fc.record({
+    kind: fc.constant("dictation" as const),
+    phase: fc.constant("idle" as const),
+    lines: fc.integer({ min: 1, max: 9 }),
     error: fc.constantFrom(
-      NO_SPEECH,
       "The draft is unavailable. You can copy your transcript.",
-      // Wraps in the chat card.
       "The microphone stopped sending audio before OpenAI finished the transcript. Check the input device in System Settings and try again.",
     ),
   }),
