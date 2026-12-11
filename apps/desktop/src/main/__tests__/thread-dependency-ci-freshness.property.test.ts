@@ -23,11 +23,11 @@ import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
  * over PRs polled out of phase never fired, while its stored evidence showed
  * every prerequisite met.
  *
- * - Honesty: within a minute of the poller losing a prerequisite PR (its
- *   project paused in Forge Automation), the wait names it instead of
- *   claiming a recheck. The minute is a read asked for just before the pause.
- *   Before that fix the forced read was silently dropped and the dialog
- *   showed "Rechecking" for as long as the pause lasted.
+ * - Honesty: once the poller loses a prerequisite PR (its project paused in
+ *   Forge Automation), the wait names it instead of claiming a recheck,
+ *   including a PR whose read it asked for just before the pause. Before
+ *   that fix the forced read was silently dropped and the dialog showed
+ *   "Rechecking" for as long as the pause lasted.
  */
 
 const MINUTE = 60_000;
@@ -160,7 +160,7 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
     hasDeliveryReceipt: (item) => store.hasDeliveryReceipt(item),
     canDispatch: () => blockedUntil === undefined || elapsed() >= blockedUntil,
     describeDispatchBlock: () => "PR watches are paused.",
-    refreshPrStatus: (urls: readonly string[]) => {
+    refreshPrStatus: ({ check, read }) => {
       // A held wait cannot start a turn, so a forced read would spend forge budget for nothing.
       expect({
         at: elapsed(),
@@ -168,11 +168,12 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
         busy: refused && busyUntil !== undefined && elapsed() < busyUntil,
       }).toEqual({ at: elapsed(), blocked: false, busy: false });
       // The owner reads only PRs its poller lists; it names the rest, and why.
-      const readable = urls.filter((url) => !unreadableNow(prs.findIndex((_, index) => prUrl(index) === url)));
-      for (const url of readable) forcedReads.set(url, [...forcedReads.get(url) ?? [], now]);
-      pendingRefresh.push(...readable);
-      return urls.filter((url) => !readable.includes(url))
-        .map((url) => ({ prUrl: url, reason: "its project is paused in Forge Automation." }));
+      const unreadableUrls = check.filter((url) => unreadableNow(prs.findIndex((_, index) => prUrl(index) === url)));
+      for (const url of read.filter((entry) => !unreadableUrls.includes(entry))) {
+        forcedReads.set(url, [...forcedReads.get(url) ?? [], now]);
+        pendingRefresh.push(url);
+      }
+      return unreadableUrls.map((url) => ({ prUrl: url, reason: "its project is paused in Forge Automation." }));
     },
   });
   const conditions: ThreadDependencyCondition[] = prs.map((_, index) => ({
@@ -188,10 +189,9 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
     const met = shown.evidence.filter((entry) => entry.state === "satisfied").length;
     if (mode === "all" ? met < shown.evidence.length : met === 0) return;
     expect({ label, status: shown.status, admission: Boolean(shown.admission) }).toEqual({ label, status: shown.status, admission: true });
-    // A PR no read can reach is named, not shown as being rechecked, once a
-    // read asked for before the pause has aged out. An "any" wait can still
-    // fire on another met PR, so only its sole met PR counts.
-    const stuck = unreadable !== undefined && unreadableNow(unreadable.index) && elapsed() - unreadable.from >= MINUTE
+    // A PR no read can reach is named, not shown as being rechecked. An
+    // "any" wait can still fire on another met PR, so only its sole met PR counts.
+    const stuck = unreadable !== undefined && unreadableNow(unreadable.index)
       && shown.evidence[unreadable.index]?.state === "satisfied" && (mode === "all" || met === 1);
     if (stuck) {
       expect({ label, admission: shown.admission }).not.toEqual({ label, admission: STALE_CI_ADMISSION });
@@ -217,6 +217,11 @@ async function replay({ prs, refreshFailures, mode = "all", busyUntil, blockedUn
   try {
     for (let step = 0; step * TICK <= deadline && submits.length === 0; step++) {
       now = START + step * TICK;
+      // Pausing the project re-evaluates every wait, as the owner does.
+      if (unreadable?.from === elapsed()) {
+        await agent.handlePrEvent();
+        explained(`project paused at ${elapsed()}`);
+      }
       const due = prs.flatMap((model, index) => {
         const offset = step * TICK - model.phase * TICK;
         return offset >= 0 && offset % model.cadence === 0 && !unreadableNow(index) ? [index] : [];
@@ -323,6 +328,17 @@ describe("Continue After: passes-CI freshness across several PRs", () => {
       prs: [{ cadence: 300_000, phase: 0, greenAt: 0 }, { cadence: 300_000, phase: 8, greenAt: 0 }],
       refreshFailures: 0,
       busyUntil: 907_000,
+    });
+  });
+
+  it("names a PR paused just after its read was asked for, and fires once it resumes", async () => {
+    // Shrunk by the several-wait model: #30's read was asked for at 450 s and
+    // failed; its project paused at 540 s. The wait counted #30 as asked for
+    // and kept saying "Rechecking" until that minute aged out.
+    await replay({
+      prs: [{ cadence: 150_000, phase: 0, greenAt: 375_000 }, { cadence: 150_000, phase: 1, greenAt: 105_000 }],
+      refreshFailures: 1,
+      unreadable: { index: 0, from: 465_000, until: 607_000 },
     });
   });
 

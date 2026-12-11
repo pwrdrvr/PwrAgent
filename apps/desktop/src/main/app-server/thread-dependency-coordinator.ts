@@ -135,12 +135,13 @@ type Options = {
   /** Why `canDispatch` refused, in the operator's words, for Continue After. */
   describeDispatchBlock?: (dependency: ThreadDependency) => string | undefined;
   /**
-   * Re-read these PRs now, together, and report them through `handlePrEvent`.
-   * The read itself is fire and forget: a failed read leaves the wait to ask
-   * again later. Returns each PR the owner cannot read at all, and why, so the
-   * wait never claims a recheck that will not happen.
+   * Re-read the `read` PRs now, together, and report them through
+   * `handlePrEvent`. The read itself is fire and forget: a failed read leaves
+   * the wait to ask again later. Returns each `check` PR the owner cannot
+   * read at all, and why, so the wait never claims a recheck that will not
+   * happen. `read` is a subset of `check`, and may be empty.
    */
-  refreshPrStatus?: (prUrls: readonly string[]) =>
+  refreshPrStatus?: (request: { check: readonly string[]; read: readonly string[] }) =>
     void | readonly ThreadDependencyUnreadablePr[] | Promise<void | readonly ThreadDependencyUnreadablePr[]>;
   /**
    * The consumer's owner confirms it is idle: no turn this instance started
@@ -1258,9 +1259,11 @@ export class ThreadDependencyCoordinator {
    * Asks the owner to re-read the passes-CI PRs this wait follows, each at
    * most once a minute, so a failed read is retried on a later event. Every
    * PR due is asked for together: one evaluation then sees them all fresh.
-   * A PR the owner reports unreadable spent no read, so it is asked for on
-   * every evaluation until it can be read. Returns the wait's admission note:
-   * the first unreadable PR and why, or the recheck in progress.
+   * Every evaluation checks that each PR can still be read, including one
+   * asked for under a minute ago: its project may have paused since, and the
+   * read was then dropped. A PR the owner reports unreadable spent no read,
+   * so it is asked for as soon as it can be read. Returns the wait's
+   * admission note: the first unreadable PR and why, or the recheck.
    */
   private async requestFreshCi(item: ThreadDependency, evidence: readonly ThreadDependencyEvidence[]): Promise<string> {
     const refresh = this.options.refreshPrStatus;
@@ -1274,24 +1277,22 @@ export class ThreadDependencyCoordinator {
     // Age alone retires an entry: a PR that drops out of the met set and
     // returns within the minute was read then, and is not read again.
     const requested = new Map([...previous ?? []].filter(([, at]) => at <= now && now - at < CURRENT_STATUS_MAX_AGE_MS));
-    // Every PR unreadable at the last ask has no entry, so it is asked again.
     const asked = urls.filter((url) => !requested.has(url));
     const unreadable = new Map<string, string>();
-    if (asked.length) {
-      let reported: readonly ThreadDependencyUnreadablePr[] = [];
-      try {
-        reported = await refresh(asked) ?? [];
-      } catch {
-        // An owner that failed may already have started the reads; it named
-        // no cause, so these PRs wait out the minute like any other request.
-      }
-      for (const { prUrl, reason } of reported) {
-        if (asked.includes(prUrl)) unreadable.set(prUrl, reason);
-      }
-      for (const url of asked) {
-        if (!unreadable.has(url)) requested.set(url, now);
-      }
+    let reported: readonly ThreadDependencyUnreadablePr[] = [];
+    try {
+      reported = await refresh({ check: urls, read: asked }) ?? [];
+    } catch {
+      // An owner that failed may already have started the reads; it named
+      // no cause, so these PRs wait out the minute like any other request.
     }
+    for (const { prUrl, reason } of reported) {
+      if (urls.includes(prUrl)) unreadable.set(prUrl, reason);
+    }
+    for (const url of asked) requested.set(url, now);
+    // An unreadable PR was not read, whenever it was asked for: ask again
+    // as soon as it can be read.
+    for (const url of unreadable.keys()) requested.delete(url);
     if (requested.size) this.freshCiRequestedAt.set(key, requested);
     else this.freshCiRequestedAt.delete(key);
     // An "any" wait still fires on a readable PR; only all of them unreadable stops it.
