@@ -149,16 +149,23 @@ vi.mock("../messaging/messaging-routes-service", () =>
   messagingRoutesServiceMock,
 );
 
+// Loading the owner composition root cold exceeded the 10s hook timeout on a
+// loaded CI lane. Fail fast if this suite's graph reaches it again.
+vi.mock("../owner-services", () => {
+  throw new Error("messaging status IPC tests must not load owner-services; import owner-messaging-wiring or another narrow module instead");
+});
+
 describe("messaging status ipc", () => {
   type MessagingStatusIpcModule = typeof import("../shell/ipc/messaging-status");
   let registerMessagingStatusIpcHandlers:
     MessagingStatusIpcModule["registerMessagingStatusIpcHandlers"];
 
   beforeAll(async () => {
-    // Import after the hoisted mocks exist, but before an individual test can
-    // pay the cold module-graph evaluation cost.
+    // Import after the hoisted mocks exist. Import the narrow wiring module,
+    // not owner-services: evaluating the whole owner composition root cold
+    // took 4-6.5s locally and exceeded the 10s hook timeout on a loaded CI lane.
     const messagingStatusIpc = await import("../shell/ipc/messaging-status");
-    const { wireOwnerMessagingServices } = await import("../owner-services");
+    const { wireOwnerMessagingServices } = await import("../owner-messaging-wiring");
     const { getOwnerHostServices } = await import("../owner-host");
     registerMessagingStatusIpcHandlers = () => {
       getOwnerHostServices().renderer.inboundPreview = messagingStatusIpc.broadcastInboundPreview;
