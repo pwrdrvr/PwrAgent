@@ -2437,6 +2437,7 @@ describe("app server ipc", () => {
       collectPrPollTargetsWithWatches: () => Promise<{ prKey: string }[]>;
       threadKeyForgeAutomation: (threadKey: string) => unknown;
       getOverlayStore: () => { listAllActiveThreadPrStatusWatches: () => Promise<unknown[]> };
+      prRepositoryAliases: { canonicalizeKey: (key: string) => string };
     };
     const previous = { scheduler: service.prPollingScheduler, polling: service.backgroundPrPollingEnabled };
     const refreshNow = vi.fn(async (_prKeys: readonly string[]) => undefined);
@@ -2444,24 +2445,32 @@ describe("app server ipc", () => {
     service.backgroundPrPollingEnabled = true;
     const pr = (number: number): PrSummary => ({ provider: "github.com", org: "fixture", repo: "dependency-reads", number,
       url: `https://github.com/fixture/dependency-reads/pull/${number}`, state: "passing", lifecycleState: "open" });
-    const [polled, paused, untracked] = [pr(1), pr(2), pr(3)];
+    const [polled, paused, untracked, renamed] = [pr(1), pr(2), pr(3), pr(4)];
+    // An attachment target keeps the key of the repository's old name; the
+    // wait asks under the forge's current name.
+    const renamedTargetKey = buildPullRequestStatusKey({ ...renamed, repo: "dependency-reads-old",
+      url: "https://github.com/fixture/dependency-reads-old/pull/4" });
+    expect(renamedTargetKey).not.toBe(buildPullRequestStatusKey(renamed));
+    const canonicalize = service.prRepositoryAliases.canonicalizeKey.bind(service.prRepositoryAliases);
+    const aliases = vi.spyOn(service.prRepositoryAliases, "canonicalizeKey")
+      .mockImplementation((key) => key === renamedTargetKey ? buildPullRequestStatusKey(renamed) : canonicalize(key));
     const threadKey = "codex:paused-project-thread";
     service.attachedPrsByThreadKey.set(threadKey, { backend: "codex", prs: [paused] });
     const targets = vi.spyOn(service, "collectPrPollTargetsWithWatches")
-      .mockResolvedValue([{ prKey: buildPullRequestStatusKey(polled) }]);
+      .mockResolvedValue([{ prKey: buildPullRequestStatusKey(polled) }, { prKey: renamedTargetKey }]);
     const automation = vi.spyOn(service, "threadKeyForgeAutomation")
       .mockImplementation((key) => key === threadKey ? { paused: true, prWatches: true } : undefined);
     const overlay = vi.spyOn(service, "getOverlayStore")
       .mockReturnValue({ listAllActiveThreadPrStatusWatches: async () => [] });
     try {
-      await expect(service.refreshDependencyPrStatus([polled.url, paused.url, untracked.url])).resolves.toEqual([
+      await expect(service.refreshDependencyPrStatus([polled.url, paused.url, untracked.url, renamed.url])).resolves.toEqual([
         { prUrl: paused.url, reason: "its project is paused in Forge Automation." },
         { prUrl: untracked.url, reason: "no active thread tracks it, so PwrAgent does not poll it." },
       ]);
-      // Only the PR the poller lists is asked for.
-      expect(refreshNow).toHaveBeenCalledExactlyOnceWith([buildPullRequestStatusKey(polled)]);
+      // Only PRs the poller lists are asked for, under the keys its targets use.
+      expect(refreshNow).toHaveBeenCalledExactlyOnceWith([buildPullRequestStatusKey(polled), renamedTargetKey]);
     } finally {
-      overlay.mockRestore(); automation.mockRestore(); targets.mockRestore();
+      overlay.mockRestore(); automation.mockRestore(); targets.mockRestore(); aliases.mockRestore();
       service.attachedPrsByThreadKey.delete(threadKey);
       service.prPollingScheduler = previous.scheduler;
       service.backgroundPrPollingEnabled = previous.polling;

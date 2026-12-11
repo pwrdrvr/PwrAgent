@@ -15431,7 +15431,11 @@ class DesktopAppServerService {
     const unreadable = (reason: string) => prUrls.map((prUrl) => ({ prUrl, reason }));
     if (!this.backgroundPrPollingEnabled) return unreadable("background pull request status is off in Settings → Git.");
     if (!scheduler) return unreadable("PwrAgent's pull request poller is not running.");
-    const listed = new Set((await this.collectPrPollTargetsWithWatches()).map((target) => target.prKey));
+    // Attachment targets keep the key they were attached under, which can name
+    // a renamed repository's old path. Match on the canonical key, and ask the
+    // poller for the target's own key: `refreshNow` matches that exactly.
+    const listed = new Map((await this.collectPrPollTargetsWithWatches())
+      .map((target) => [this.prRepositoryAliases.canonicalizeKey(target.prKey), target.prKey]));
     const keys: string[] = [];
     const unlisted: { prUrl: string; prKey: string }[] = [];
     const result: ThreadDependencyUnreadablePr[] = [];
@@ -15442,7 +15446,8 @@ class DesktopAppServerService {
         continue;
       }
       const prKey = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }));
-      if (listed.has(prKey)) keys.push(prKey);
+      const targetKey = listed.get(prKey);
+      if (targetKey) keys.push(targetKey);
       else unlisted.push({ prUrl, prKey });
     }
     if (keys.length) {
@@ -15451,7 +15456,8 @@ class DesktopAppServerService {
       });
     }
     if (!unlisted.length) return result;
-    const watches = await this.getOverlayStore().listAllActiveThreadPrStatusWatches();
+    // The reads above have started; a failed watch read only loses the cause.
+    const watches = await this.getOverlayStore().listAllActiveThreadPrStatusWatches().catch(() => []);
     for (const { prUrl, prKey } of unlisted) result.push({ prUrl, reason: this.describeUnpolledPr(prKey, watches) });
     return result;
   }

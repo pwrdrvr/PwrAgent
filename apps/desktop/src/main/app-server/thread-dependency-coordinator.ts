@@ -1271,8 +1271,9 @@ export class ThreadDependencyCoordinator {
     if (!urls.length) return STALE_CI_ADMISSION;
     const now = this.now();
     const previous = this.freshCiRequestedAt.get(key);
-    const requested = new Map([...previous ?? []].filter(([url, at]) =>
-      urls.includes(url) && at <= now && now - at < CURRENT_STATUS_MAX_AGE_MS));
+    // Age alone retires an entry: a PR that drops out of the met set and
+    // returns within the minute was read then, and is not read again.
+    const requested = new Map([...previous ?? []].filter(([, at]) => at <= now && now - at < CURRENT_STATUS_MAX_AGE_MS));
     // Every PR unreadable at the last ask has no entry, so it is asked again.
     const asked = urls.filter((url) => !requested.has(url));
     const unreadable = new Map<string, string>();
@@ -1281,7 +1282,8 @@ export class ThreadDependencyCoordinator {
       try {
         reported = await refresh(asked) ?? [];
       } catch {
-        // An owner that cannot answer named no cause; the wait asks again later.
+        // An owner that failed may already have started the reads; it named
+        // no cause, so these PRs wait out the minute like any other request.
       }
       for (const { prUrl, reason } of reported) {
         if (asked.includes(prUrl)) unreadable.set(prUrl, reason);
@@ -1295,9 +1297,10 @@ export class ThreadDependencyCoordinator {
     // An "any" wait still fires on a readable PR; only all of them unreadable stops it.
     const [first] = unreadable;
     if (!first || (item.mode === "any" && unreadable.size < urls.length)) return STALE_CI_ADMISSION;
+    // The reason is the first PR's own; others may differ, so they are counted only.
     const others = unreadable.size - 1;
-    return `PR status for ${describePrUrl(first[0])}${others ? ` (and ${others} other PR${others === 1 ? "" : "s"})` : ""}`
-      + ` is not being checked: ${first[1]}`;
+    return `PR status for ${describePrUrl(first[0])} is not being checked: ${first[1]}`
+      + (others ? ` ${others} other PR${others === 1 ? " is" : "s are"} not being checked either.` : "");
   }
 
   /**
