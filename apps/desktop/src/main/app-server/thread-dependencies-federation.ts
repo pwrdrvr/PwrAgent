@@ -230,9 +230,10 @@ export async function appendPeerDependents(
 }
 
 /**
- * Settle on this owner ends the `marked_done` waits other machines keep on
- * its settled threads, through the Mark Done each peer already takes from
- * this owner (recorded there as `peer:<this instance>`). One fresh active
+ * Settle or Archive on this owner ends the `marked_done` waits other machines
+ * keep on those threads, through the Mark Done each peer already takes from
+ * this owner (recorded there as `peer:<this instance>`). `isSettled` names
+ * the ended threads, and `note` may differ per thread to say which ended it. One fresh active
  * listing per connected peer, then one Mark Done per open prerequisite: the
  * work grows with the matching waits, never with the threads settled.
  * `onlyInstanceId` catches up one peer that was offline. Peers are reached

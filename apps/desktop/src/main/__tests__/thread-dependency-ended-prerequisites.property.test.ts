@@ -6,6 +6,8 @@ import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
 import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { measureSqliteWrites } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
 /**
  * Archive and Settle end a thread. The rule: once a prerequisite thread has
@@ -84,13 +86,15 @@ let tempDir: string;
 let consumers = 0;
 
 beforeEach(() => {
+  // Write metrics are read when the database opens.
+  vi.stubEnv("PWRAGENT_DEV_SQLITE_WRITE_METRICS", "1");
   const temp = createTempStateDb("pwragent-dependency-ended-");
   tempDir = temp.tempDir;
   db = StateDb.open(temp.dbPath);
   store = new ThreadDependencyStore(db.raw);
 });
 
-afterEach(() => { db.close(); removeTempStateDbDir(tempDir); vi.restoreAllMocks(); });
+afterEach(() => { db.close(); removeTempStateDbDir(tempDir); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 async function replay({ prs, ends, eventBeforeEnd, waits }: Scenario): Promise<void> {
   const archived = new Set<string>();
@@ -179,6 +183,31 @@ async function replay({ prs, ends, eventBeforeEnd, waits }: Scenario): Promise<v
   }
 }
 
+/** A coordinator over the shared store whose prerequisites p0–p2 can be archived or settled. */
+function endedFixture() {
+  const archived = new Set<string>();
+  const settled = new Set<string>();
+  const registry = new Map<string, { pr: PrSummary; fetchedAt: number }>();
+  for (const thread of PREREQUISITES) registry.set(prUrl(thread), { pr: pr(thread, "open-pending")!, fetchedAt: NOW });
+  vi.spyOn(store, "isConsumerArchived").mockImplementation((target) => archived.has(target.threadId));
+  const agent = new ThreadDependencyCoordinator({
+    store,
+    now: () => NOW,
+    readThread: async (condition) => {
+      const thread = condition.threadId as Prerequisite;
+      if (!PREREQUISITES.includes(thread)) return { turns: [], prs: [] };
+      const attached = archived.has(thread) ? undefined : registry.get(prUrl(thread));
+      return { turns: [], prs: attached ? [attached] : [] };
+    },
+    readPullRequest: async (url) => registry.get(url),
+    isPrerequisiteSettled: async (target) => settled.has(target.threadId),
+    submit: vi.fn(async () => ({ status: "started" as const, turnId: "continuation" })),
+    changed: async () => undefined,
+    hasDeliveryReceipt: (item) => store.hasDeliveryReceipt(item),
+  });
+  return { agent, registry, archived, settled };
+}
+
 describe("Continue After: waits on archived or settled prerequisite threads", () => {
   it("fires the reported trading-system wait: two PRs merged green, then both worker threads archived", async () => {
     // Before the fix both conditions read "Waiting for a primary-workspace PR" forever.
@@ -216,6 +245,45 @@ describe("Continue After: waits on archived or settled prerequisite threads", ()
       eventBeforeEnd: false,
       waits: [{ mode: "all", conditions: [{ kind: "turn_completed", thread: "p0" }, { kind: "marked_done", thread: "p0" }] }],
     });
+  });
+
+  it("waits for a fresh read before deciding a settled thread's open PR", async () => {
+    // A settled thread's PR is still polled. Deciding from a minute-old read
+    // could fire a CI wait on a green that a newer push replaced.
+    const { agent, registry, settled } = endedFixture();
+    const { dependencies: [wait] } = await agent.manage({ action: "create", backend: "codex", threadId: "consumer-fresh",
+      conditions: [{ backend: "codex", threadId: "p0", when: "ci_passed" }], continuation: "Go." });
+    registry.set(prUrl("p0"), { pr: pr("p0", "open-passing")!, fetchedAt: NOW - 5 * 60_000 });
+    settled.add("p0");
+    await agent.markSettledPrerequisitesDone([{ backend: "codex", threadId: "p0" }]);
+    expect(store.get("codex", "consumer-fresh", wait!.id)!.status).toBe("waiting");
+    registry.set(prUrl("p0"), { pr: pr("p0", "open-pending")!, fetchedAt: NOW });
+    await agent.handlePrEvent(prUrl("p0"));
+    expect(store.get("codex", "consumer-fresh", wait!.id)).toMatchObject({ status: "delivered", outcome: "failure" });
+  });
+
+  it("budgets the writes Archive adds: one decision per wait naming the thread", async () => {
+    {
+      const { agent, registry, archived } = endedFixture();
+      for (const threadId of ["consumer-budget-1", "consumer-budget-2"]) {
+        await agent.manage({ action: "create", backend: "codex", threadId,
+          conditions: [{ backend: "codex", threadId: "p0", when: "ci_passed" }], continuation: "Go." });
+      }
+      registry.set(prUrl("p0"), { pr: pr("p0", "merged-passing")!, fetchedAt: NOW });
+      archived.add("p0");
+      const { writes: idle } = await measureSqliteWrites(async () => {
+        await agent.handleThreadEvent({ backend: "codex", threadId: "p1" });
+      });
+      expect(idle.commits).toBe(0);
+      const { writes } = await measureSqliteWrites(async () => {
+        await agent.handleThreadEvent({ backend: "codex", threadId: "p0" });
+      });
+      expectSqliteWriteBudget({
+        scenario: "thread-dependency-archived-prerequisite",
+        note: "Archiving a thread two CI waits name, its PR merged green: each wait is decided (ready), claimed and delivered. Archiving a thread no wait names writes nothing. Operator-paced, so ~0 MB/day idle.",
+        writes,
+      });
+    }
   });
 
   it("decides every condition naming an ended thread", async () => {

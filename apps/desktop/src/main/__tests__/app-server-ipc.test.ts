@@ -2386,15 +2386,19 @@ describe("app server ipc", () => {
     const coordinator = vi.spyOn(service, "getThreadDependencyCoordinator").mockReturnValue(agent);
     const peers = vi.spyOn(service, "markPeerWaitsOnEndedThreadsDone").mockResolvedValue(undefined);
     try {
-      appServerService.handleAgentEventForDependencies({ backend: "claude", notification: {
-        method: "thread/archived", params: { threadId: "worker" },
-      } as AppServerNotification });
-      await vi.waitFor(() => expect(peers).toHaveBeenCalledTimes(1));
-      expect(handleThreadEvent).toHaveBeenCalledExactlyOnceWith({ backend: "claude", threadId: "worker" });
+      // A burst of archives (Archive Settled) lists each peer once.
+      for (const threadId of ["worker", "second-worker"]) {
+        appServerService.handleAgentEventForDependencies({ backend: "claude", notification: {
+          method: "thread/archived", params: { threadId },
+        } as AppServerNotification });
+      }
+      await vi.waitFor(() => expect(peers).toHaveBeenCalled());
+      expect(peers).toHaveBeenCalledTimes(1);
+      expect(handleThreadEvent.mock.calls).toEqual([[{ backend: "claude", threadId: "worker" }], [{ backend: "claude", threadId: "second-worker" }]]);
       const [isEnded, note] = peers.mock.calls[0]!;
       expect(note).toBe(THREAD_DEPENDENCY_ARCHIVED_REASON);
-      expect([await isEnded({ backend: "claude", threadId: "worker" }), await isEnded({ backend: "claude", threadId: "other" })])
-        .toEqual([true, false]);
+      expect(await Promise.all(["worker", "second-worker", "other"].map(async (threadId) => await isEnded({ backend: "claude", threadId }))))
+        .toEqual([true, true, false]);
     } finally {
       coordinator.mockRestore(); peers.mockRestore(); mode.mockRestore();
     }

@@ -568,10 +568,12 @@ export class ThreadDependencyCoordinator {
     const ended = new Map<string, PrerequisiteEnd>(threads.map((thread) => [identity(thread), "settled"]));
     if (ended.size === 0) return Promise.resolve();
     return this.serialize(async () => {
-      for (const item of this.options.store.active()) {
-        if (item.status !== "waiting" && item.status !== "ready") continue;
-        if (!item.conditions.some((condition) => isThreadDependencyLocalThreadCondition(condition)
-          && ended.has(identity(condition)) && identity(condition) !== identity(item))) continue;
+      for (const listed of this.options.store.active()) {
+        if (!listed.conditions.some((condition) => isThreadDependencyLocalThreadCondition(condition)
+          && ended.has(identity(condition)) && identity(condition) !== identity(listed))) continue;
+        // An earlier evaluation here, or another process, may have moved it.
+        const item = this.options.store.get(listed.backend, listed.threadId, listed.id);
+        if (!item || (item.status !== "waiting" && item.status !== "ready")) continue;
         await this.evaluate(item, { endedThreads: ended });
       }
     });
@@ -1564,6 +1566,12 @@ export class ThreadDependencyCoordinator {
     const prUrl = entry.prUrl ?? condition.prUrl ?? previous?.prUrl;
     const known = prUrl ? await this.options.readPullRequest?.(this.canonicalizePrUrl(prUrl)).catch(() => undefined) : undefined;
     if (known) {
+      // A settled thread's PR is still attached and polled. An open PR read
+      // longer ago than the freshness window waits for its next read, which
+      // then decides it: a cached green must not stand for a moved head.
+      const terminal = known.pr.lifecycleState === "merged" || known.pr.state === "merged"
+        || known.pr.lifecycleState === "closed" || known.pr.state === "closed";
+      if (end === "settled" && !terminal && (now - known.fetchedAt > CURRENT_STATUS_MAX_AGE_MS || known.fetchedAt > now)) return entry;
       const selector: ThreadDependencyCondition = { ...condition, prUrl: known.pr.url,
         when: condition.when === "merge_build" ? "pr_merged" : condition.when };
       // The PR's own last read decides however old it is: nothing will

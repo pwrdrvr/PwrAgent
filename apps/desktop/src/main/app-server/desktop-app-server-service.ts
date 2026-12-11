@@ -1762,6 +1762,9 @@ class DesktopAppServerService {
   private readonly ciApprovalRuns = new Map<string, ThreadDependencyCiRunObservation>();
   private sandboxerPrCleanup: SandboxerPrCleanupService | undefined;
   private ownerNavigationActive = false;
+  /** Archived threads whose peers' waits are marked done in the next batch. */
+  private readonly pendingArchivedPeerThreads = new Set<string>();
+  private pendingArchivedPeerFlush: Promise<void> | undefined;
   private unsubscribeRestartGate?: () => void;
   private ownerNavigationMetadataVersion = 0;
   private ownerNavigationMetadataRead: Promise<void> | undefined;
@@ -9829,6 +9832,23 @@ class DesktopAppServerService {
     }
   }
 
+  /**
+   * Archive Settled and provider listings archive threads in bursts, one
+   * event each. Gather a burst and list each peer once for all of it, as
+   * Settle does for its tray.
+   */
+  private markPeerWaitsOnArchivedThread(thread: { backend: string; threadId: string }): Promise<void> {
+    this.pendingArchivedPeerThreads.add(JSON.stringify([thread.backend, thread.threadId]));
+    this.pendingArchivedPeerFlush ??= new Promise<void>((resolve) => setTimeout(resolve, 0)).then(async () => {
+      const archived = new Set(this.pendingArchivedPeerThreads);
+      this.pendingArchivedPeerThreads.clear();
+      this.pendingArchivedPeerFlush = undefined;
+      await this.markPeerWaitsOnEndedThreadsDone((candidate) =>
+        archived.has(JSON.stringify([candidate.backend, candidate.threadId])), THREAD_DEPENDENCY_ARCHIVED_REASON);
+    });
+    return this.pendingArchivedPeerFlush;
+  }
+
   /** Settle or Archive on this owner marks done the peers' `marked_done` waits on those threads. */
   private async markPeerWaitsOnEndedThreadsDone(
     isEnded: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>,
@@ -16064,8 +16084,7 @@ class DesktopAppServerService {
       // here, and peers' marked_done waits on it are marked done.
       const archived = { backend: event.backend, threadId: notification.params.threadId };
       task = this.getThreadDependencyCoordinator().handleThreadEvent(archived)
-        .then(async () => await this.markPeerWaitsOnEndedThreadsDone((thread) =>
-          thread.backend === archived.backend && thread.threadId === archived.threadId, THREAD_DEPENDENCY_ARCHIVED_REASON));
+        .then(async () => await this.markPeerWaitsOnArchivedThread(archived));
     } else if (notification.method === "navigation/providerThreads/refreshed") {
       task = this.getThreadDependencyCoordinator().reconcile();
     }
