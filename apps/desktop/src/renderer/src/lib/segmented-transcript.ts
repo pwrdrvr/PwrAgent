@@ -1,4 +1,9 @@
-import { isRecordedTranscriptAppend, transcriptArrayView } from "./transcript-append";
+import {
+  commonTranscriptPrefixLength,
+  isRecordedTranscriptAppend,
+  registerTranscriptTurnScanner,
+  transcriptArrayView,
+} from "./transcript-append";
 import type {
   AppServerReadThreadResponse,
   AppServerThreadActivityDetail,
@@ -734,6 +739,28 @@ export function isTranscriptAppend(base: readonly unknown[], result: readonly un
   return true;
 }
 
+export function isTranscriptTailRevision(
+  base: readonly unknown[],
+  result: readonly unknown[],
+): boolean {
+  if (base.length === 0 || result.length !== base.length) return false;
+  if (commonTranscriptPrefixLength(base, result) >= base.length - 1) return true;
+  const before = segmentedTranscriptDisplay(base)?.appendSource;
+  const after = segmentedTranscriptDisplay(result)?.appendSource;
+  if (
+    !before
+    || !after
+    || before.index !== after.index
+    || before.revision !== after.revision
+    || before.history !== after.history
+    || before.tail.length === 0
+    || before.tail.length !== after.tail.length
+  ) {
+    return false;
+  }
+  return commonTranscriptPrefixLength(before.tail, after.tail) >= before.tail.length - 1;
+}
+
 export function combineTranscriptEntries(
   history: LoadedTranscriptHistory | undefined,
   index: TranscriptHistoryIndex | undefined,
@@ -815,6 +842,18 @@ export function combineTranscriptEntries(
     }
     return undefined;
   };
+  const entriesForTurn: SegmentedTranscriptDisplay["entriesForTurn"] = function* (turnId) {
+    for (const entry of visibleTail) if (!turnId || entry.turn?.id === turnId) yield entry;
+    if (!turnId) return;
+    const pages = index.turnPages.get(turnId) ?? [];
+    for (const { page, entryIndexes } of pages) {
+      if (!includesPage(page)) continue;
+      for (const position of entryIndexes) {
+        const entry = page.entries[position]!;
+        if (!excludedHistoryIds.has(entry.id)) yield source.itemOverrides?.get(entry.id) ?? entry;
+      }
+    }
+  };
   displaySegments.set(entries, {
     appendSource: !excludedHistoryIds.size && !insertedEntryIds.size && !revisions.size && !presentation?.historyEntryOverrides.size
       ? { history, index, revision: warmRevisionVersion, tail: tailEntries } : undefined,
@@ -828,18 +867,7 @@ export function combineTranscriptEntries(
         if (!excludedHistoryIds.has(entry.id)) yield source.itemOverrides?.get(entry.id) ?? entry;
       }
     },
-    *entriesForTurn(turnId) {
-      for (const entry of visibleTail) if (!turnId || entry.turn?.id === turnId) yield entry;
-      if (!turnId) return;
-      const pages = index.turnPages.get(turnId) ?? [];
-      for (const { page, entryIndexes } of pages) {
-        if (!includesPage(page)) continue;
-        for (const position of entryIndexes) {
-          const entry = page.entries[position]!;
-          if (!excludedHistoryIds.has(entry.id)) yield source.itemOverrides?.get(entry.id) ?? entry;
-        }
-      }
-    },
+    entriesForTurn,
     latestPrompt,
     hasRewindablePrompt: (allowUnbound) => allowUnbound
       ? Boolean(latestPrompt())
@@ -858,6 +886,7 @@ export function combineTranscriptEntries(
       return visibleTail.find((entry) => isTranscriptPrompt(entry) && entry.turn?.id === turnId)?.id === id;
     },
   });
+  registerTranscriptTurnScanner(entries, entriesForTurn);
   return entries;
 }
 

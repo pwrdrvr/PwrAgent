@@ -1,9 +1,13 @@
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { artifactRefsFromEntry } from "@pwragent/shared/thread-artifacts";
-import { isTranscriptAppend } from "../../lib/segmented-transcript";
+import { isTranscriptAppend, isTranscriptTailRevision } from "../../lib/segmented-transcript";
 import { appendTranscriptSnapshot } from "../../lib/transcript-append";
 import { parseCodexBrowserCompletionTitle } from "./codex-browser-completion";
-import { buildTranscriptRenderItems, type TranscriptRenderItem } from "./transcript-render-items";
+import {
+  buildTranscriptRenderItems,
+  isHiddenReasoningEntry,
+  type TranscriptRenderItem,
+} from "./transcript-render-items";
 
 type Input = Parameters<typeof buildTranscriptRenderItems>[0];
 type Boundary = { entry: number; row: number };
@@ -13,6 +17,8 @@ type TurnIndex = {
   firstInterim: number;
   firstGroup: Map<string, number>;
   artifactEntries: Array<{ index: number; entry: AppServerThreadEntry }>;
+  reasoningIds: Set<string>;
+  duplicateReasoningIds: Set<string>;
   length: number;
 };
 
@@ -38,6 +44,13 @@ function indexEntries(index: TurnIndex, entries: readonly AppServerThreadEntry[]
     if (turn && !index.first.has(turn)) index.first.set(turn, position);
     if (isInterim(entry)) index.firstInterim = Math.min(position, index.firstInterim);
     if (turn && (entry.type !== "message" || isInterim(entry))) index.complexTurns.add(turn);
+    if (entry.type === "reasoning") {
+      if (index.reasoningIds.has(entry.id)) {
+        index.duplicateReasoningIds.add(entry.id);
+      } else {
+        index.reasoningIds.add(entry.id);
+      }
+    }
     if (artifactRefsFromEntry(entry).length > 0) {
       index.artifactEntries.push({ index: position, entry });
     }
@@ -56,8 +69,45 @@ function incrementalProjection(input: Input, prior: TranscriptProjection): Trans
   if (before.backend !== input.backend || before.activeTurnId !== input.activeTurnId
     || before.activeMessageId !== input.activeMessageId || before.activeTurnStartedAt !== input.activeTurnStartedAt
     || before.now !== input.now || before.alwaysVisibleEntryIds !== input.alwaysVisibleEntryIds
-    || before.hiddenReasoningEntryId !== input.hiddenReasoningEntryId
-    || turns.length !== before.entries.length || !isTranscriptAppend(before.entries, input.entries)) return;
+    || turns.length !== before.entries.length) return;
+  // O(1) fast path for in-place streaming updates on a tail reasoning entry
+  // that stays filtered out of transcript render items (empty reasoning or
+  // live reasoning hosted by the bottom pending bar).
+  if (isTranscriptTailRevision(before.entries, input.entries)) {
+    const prevTail = before.entries.at(-1);
+    const nextTail = input.entries.at(-1);
+    const hiddenIdMatches =
+      before.hiddenReasoningEntryId === input.hiddenReasoningEntryId
+      || (
+        prevTail?.type === "reasoning"
+        && nextTail?.type === "reasoning"
+        && prevTail.id === nextTail.id
+        && !turns.duplicateReasoningIds.has(nextTail.id)
+        && (
+          (before.hiddenReasoningEntryId === undefined && input.hiddenReasoningEntryId === nextTail.id)
+          || (before.hiddenReasoningEntryId === prevTail.id && input.hiddenReasoningEntryId === undefined)
+        )
+      );
+    if (
+      hiddenIdMatches
+      && prevTail?.type === "reasoning"
+      && nextTail?.type === "reasoning"
+      && prevTail.id === nextTail.id
+      && prevTail.turn?.id === nextTail.turn?.id
+      && isHiddenReasoningEntry(prevTail, before.hiddenReasoningEntryId, before.alwaysVisibleEntryIds)
+      && isHiddenReasoningEntry(nextTail, input.hiddenReasoningEntryId, input.alwaysVisibleEntryIds)
+    ) {
+      return {
+        ...prior,
+        input,
+        appendedItems: undefined,
+      };
+    }
+  }
+  if (
+    before.hiddenReasoningEntryId !== input.hiddenReasoningEntryId
+    || !isTranscriptAppend(before.entries, input.entries)
+  ) return;
   // An implicitly resolved active message can change how *every* turn groups.
   if (input.activeMessageId && !input.activeTurnId) return;
   const added = input.entries.slice(before.entries.length);
@@ -141,7 +191,14 @@ export function projectTranscriptAppend(input: Input, prior?: TranscriptProjecti
     onCommentaryFallback: () => { commentaryFallback = true; },
   });
   const turns: TurnIndex = {
-    first: new Map(), complexTurns: new Set(), firstGroup: new Map(), firstInterim: Infinity, artifactEntries: [], length: 0,
+    first: new Map(),
+    complexTurns: new Set(),
+    firstGroup: new Map(),
+    firstInterim: Infinity,
+    artifactEntries: [],
+    reasoningIds: new Set(),
+    duplicateReasoningIds: new Set(),
+    length: 0,
   };
   indexEntries(turns, input.entries);
   indexGroups(turns, items, 0);
