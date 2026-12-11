@@ -46,7 +46,7 @@ export class ArchiveBatchRoutes<Reporter extends Abandonable> {
     const reporter = this.routes.get(key);
     if (!reporter) return undefined;
     this.routes.delete(key);
-    if (this.idle.has(reporter)) this.watch(reporter);
+    if (this.idle.has(reporter)) this.arm(reporter);
     return reporter;
   }
 
@@ -55,15 +55,31 @@ export class ArchiveBatchRoutes<Reporter extends Abandonable> {
     this.routes.delete(key);
   }
 
-  /** The owner is still working on the cleanup at `key`. */
-  touch(key: string): void {
-    const reporter = this.routes.get(key);
-    if (reporter && this.idle.has(reporter)) this.watch(reporter);
+  /** An owner is still working through its cleanup queue. Every archive
+   * shares that queue, so a batch's cleanups can wait behind another's:
+   * each watched batch waits on. */
+  touchAll(): void {
+    for (const reporter of [...this.idle.keys()]) this.arm(reporter);
   }
 
   /** `reporter`'s batch has finished archiving. From now on, its cleanups
    * that go unheard for the idle timeout are given up on. */
   watch(reporter: Reporter): void {
+    let routed = false;
+    for (const value of this.routes.values()) {
+      if (value === reporter) { routed = true; break; }
+    }
+    // Nothing left to hear about: hold no timer, and no reporter, for it.
+    if (routed) this.arm(reporter);
+  }
+
+  /** Stop every idle timeout; the routes' reporters hear nothing more. */
+  dispose(): void {
+    for (const timer of this.idle.values()) clearTimeout(timer);
+    this.idle.clear();
+  }
+
+  private arm(reporter: Reporter): void {
     clearTimeout(this.idle.get(reporter));
     this.idle.set(reporter, setTimeout(() => {
       this.idle.delete(reporter);
@@ -71,12 +87,6 @@ export class ArchiveBatchRoutes<Reporter extends Abandonable> {
         if (routed === reporter) this.abandon(key);
       }
     }, this.idleTimeoutMs));
-  }
-
-  /** Stop every idle timeout; the routes' reporters hear nothing more. */
-  dispose(): void {
-    for (const timer of this.idle.values()) clearTimeout(timer);
-    this.idle.clear();
   }
 
   private abandon(key: string): void {

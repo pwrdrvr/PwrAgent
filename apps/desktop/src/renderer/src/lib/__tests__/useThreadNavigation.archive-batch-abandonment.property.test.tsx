@@ -112,7 +112,12 @@ it("gives an Archive Settled run's dropped routes up as unreported", async () =>
   expect(view).toMatchObject({ finished: true, cleaned: deliveries.length - over, unreported: over, cleaning: 0 });
 }, 60_000);
 
-it("waits while the owner still reports a cleanup in progress", async () => {
+// The owner works through one queue for every archive. A batch whose cleanup
+// waits behind another thread's is not lost while that queue still moves.
+it.each([
+  { case: "its own cleanup is running", active: "settled-1", queued: 0 },
+  { case: "it is queued behind another thread's cleanup", active: "elsewhere-9", queued: 1 },
+])("waits while the owner still reports progress: $case", async ({ active, queued }) => {
   let receive!: (event: AgentEvent) => void;
   const api: DesktopApi = {
     onAgentEvent: (listener) => { receive = listener; return () => {}; },
@@ -123,7 +128,7 @@ it("waits while the owner still reports a cleanup in progress", async () => {
     await act(async () => { await hook.result.current.archiveThreads([thread(0), thread(1)]); });
     act(() => receive(completed("settled-0")));
     const progress: AgentEvent = { backend: "codex", notification: { method: "archiveCleanup/progress", params: {
-      batchId: "batch-1", total: 2, completed: 1, queued: 0, active: [{ backend: "codex", threadId: "settled-1" }],
+      batchId: "batch-1", total: 3, completed: 1, queued, active: [{ backend: "codex", threadId: active }],
     } } };
     for (let tick = 0; tick < 3; tick++) {
       act(() => { vi.advanceTimersByTime(ARCHIVE_BATCH_IDLE_TIMEOUT_MS - 1); });

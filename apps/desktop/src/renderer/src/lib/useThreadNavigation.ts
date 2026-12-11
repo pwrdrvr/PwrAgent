@@ -5763,17 +5763,18 @@ export function useThreadNavigation(
 
       if (method === "archiveCleanup/progress") {
         const progress = event.notification.params as ArchiveCleanupProgress;
-        // The owner publishes progress as "codex" for every backend; the job
-        // carries the archived thread's own.
-        const jobKey = (job: ArchiveCleanupProgress["active"][number]) =>
-          agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
-        // A cleanup still running is not lost, however long it takes.
-        for (const job of progress.active) archiveBatchReporters.touch(jobKey(job));
+        // A cleanup still running or queued is not lost, however long it
+        // takes, even behind another archive's cleanups.
+        if (progress.active.length > 0 || progress.queued > 0) archiveBatchReporters.touchAll();
         if (dismissedArchiveCleanupBatch.current === progress.batchId) return;
         if (progress.active.length === 0 && progress.queued === 0) {
           setArchiveCleanupProgress(undefined);
           return;
         }
+        // The owner publishes progress as "codex" for every backend; the job
+        // carries the archived thread's own.
+        const jobKey = (job: ArchiveCleanupProgress["active"][number]) =>
+          agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
         // The owner names each thread from its cache; this window's archive
         // context and loaded rows cover a thread the owner had not cached.
         const active = progress.active.map((job) => {
