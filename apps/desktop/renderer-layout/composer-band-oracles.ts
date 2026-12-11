@@ -22,6 +22,8 @@ export type BandRow =
     phase: "idle" | "connecting" | "listening" | "finishing";
     lines: number;
     error?: string;
+    /** Lines of a transcript the draft did not take, held above the rest. */
+    held?: number;
   }
   // Any other row of that height: a queued turn, a sub-agent strip, an error.
   | { kind: "block"; height: number };
@@ -79,33 +81,40 @@ export const regressionBands: Array<{ name: string; scenario: BandScenario }> = 
 // Only the states `useComposerDictation` produces that draw a row: connecting
 // has no transcript yet, and listening and finishing carry no error. Idle
 // draws a row only for the no-speech notice, which follows an empty
-// dictation, or for a transcript a failure left behind. A failure is shown
-// in the composer's error rail, so one with no transcript draws no row here.
+// dictation. A transcript the draft did not take, or that a failure left
+// behind, is held in a row of its own until it is added to the draft or
+// discarded, through any dictation after it. A failure is shown in the
+// composer's error rail, so it draws no row here.
+const heldLines = fc.option(fc.integer({ min: 1, max: 9 }), { nil: undefined });
 const dictationRow: fc.Arbitrary<BandRow> = fc.oneof(
   fc.record({
     kind: fc.constant("dictation" as const),
     phase: fc.constant("idle" as const),
     lines: fc.constant(0),
     error: fc.constant(NO_SPEECH),
+    held: heldLines,
   }),
   fc.record({
     kind: fc.constant("dictation" as const),
     phase: fc.constant("idle" as const),
-    lines: fc.integer({ min: 1, max: 9 }),
+    lines: fc.constant(0),
     error: fc.constantFrom(
-      "The draft is unavailable. You can copy your transcript.",
+      "The draft is unavailable. Your transcript is held below.",
       "The microphone stopped sending audio before OpenAI finished the transcript. Check the input device in System Settings and try again.",
     ),
+    held: fc.integer({ min: 1, max: 9 }),
   }),
   fc.record({
     kind: fc.constant("dictation" as const),
     phase: fc.constant("connecting" as const),
     lines: fc.constant(0),
+    held: heldLines,
   }),
   fc.record({
     kind: fc.constant("dictation" as const),
     phase: fc.constantFrom("listening" as const, "finishing" as const),
     lines: fc.integer({ min: 0, max: 9 }),
+    held: heldLines,
   }),
 );
 
@@ -117,7 +126,7 @@ const blockRows = (minLength: number) => fc.array(
 const scrollFraction = fc.oneof(fc.constant(0), fc.constant(1), fc.double({ min: 0, max: 1, noNaN: true }));
 
 export const bandScenario: fc.Arbitrary<BandScenario> = fc.oneof(
-  // The composer renders its one dictation row last, nearest the input.
+  // The composer renders its dictation rows last, nearest the input.
   fc.record({
     band: fc.constant("composer" as const),
     rows: fc.tuple(blockRows(0), fc.option(dictationRow, { nil: undefined }))

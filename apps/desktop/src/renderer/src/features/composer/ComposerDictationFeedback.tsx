@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { MicIcon } from "../../icons";
+import type { DesktopApi } from "../../lib/desktop-api";
+import { TranscriptCopyButton } from "../thread-detail/TranscriptCopyButton";
 import {
   DICTATION_PRICE,
   type ActiveDictationProvider,
@@ -66,7 +68,7 @@ function InputLevel({ onLevel }: { onLevel: LevelSource }) {
   );
 }
 
-function TranscriptPreview({ text }: { text: string }) {
+function TranscriptPreview({ text, label }: { text: string; label: string }) {
   const preview = useRef<HTMLDivElement>(null);
   const following = useRef(true);
 
@@ -82,7 +84,7 @@ function TranscriptPreview({ text }: { text: string }) {
       ref={preview}
       className="composer__meta composer__dictation-preview"
       role="region"
-      aria-label="Live transcript"
+      aria-label={label}
       tabIndex={0}
       onScroll={({ currentTarget }) => {
         const { scrollTop, scrollHeight, clientHeight } = currentTarget;
@@ -95,30 +97,94 @@ function TranscriptPreview({ text }: { text: string }) {
   );
 }
 
-export function ComposerDictationFeedback({ phase, provider, text, error, onLevel }: ComposerDictationView & {
+export type HeldTranscriptProps = {
+  text: string;
+  // False while the draft still refuses text, as during a fork.
+  canAddToDraft: boolean;
+  onAddToDraft: () => void;
+  onDiscard: () => void;
+  desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
+};
+
+// A transcript the draft did not take: a band row in the error row's family,
+// kept until the operator adds it to the draft or discards it.
+function HeldTranscript({ held }: { held: HeldTranscriptProps }) {
+  return (
+    <div
+      className="composer__queued composer__queued--env-action composer-error-row composer__dictation-held"
+      role="group"
+      aria-label="Held transcript"
+    >
+      <div className="composer-error-row__header composer__queued-env-action-header">
+        <div className="composer__queued-env-action-summary composer-error-row__toggle">
+          <span className="composer__queued-env-action-chevron" aria-hidden="true" data-inert="true" />
+          <span className="composer__queued-env-action-summary-text">
+            <span className="composer__queued-label">Transcript</span>
+            <span className="composer__queued-text">Not added to the draft</span>
+          </span>
+        </div>
+        <span className="composer__queued-env-action-actions">
+          <button
+            className="composer__secondary-action composer__dictation-held-add"
+            type="button"
+            disabled={!held.canAddToDraft}
+            onClick={held.onAddToDraft}
+          >
+            Add to draft
+          </button>
+          <TranscriptCopyButton
+            className="transcript-copy-button--composer-error"
+            copiedLabel="Copied transcript"
+            desktopApi={held.desktopApi}
+            label="Copy transcript"
+            text={held.text}
+          />
+          <button
+            className="composer__secondary-action composer__queued-env-action-dismiss"
+            type="button"
+            onClick={held.onDiscard}
+          >
+            Discard
+          </button>
+        </span>
+      </div>
+      <div className="composer__queued-env-action-body">
+        <TranscriptPreview text={held.text} label="Transcript" />
+      </div>
+    </div>
+  );
+}
+
+export function ComposerDictationFeedback({ phase, provider, text, error, onLevel, held }: ComposerDictationView & {
   onLevel: LevelSource;
+  /** A transcript the draft did not take; a new dictation runs beneath it. */
+  held?: HeldTranscriptProps;
 }) {
+  const heldRow = held ? <HeldTranscript held={held} /> : null;
   // A failure shows in the error rail, so it alone must not leave an empty
   // wrapper in the band, where it would still take a band gap.
   const notice = error === NO_SPEECH_NOTICE ? error : undefined;
-  if (phase === "idle" && !text && !notice) return null;
+  if (phase === "idle" && !text && !notice) return heldRow;
   const connectingLabel = provider === "apple"
     ? "Starting on-device dictation and the microphone…"
     : "Connecting to OpenAI and the microphone…";
   return (
-    <div className="composer__dictation-feedback">
-      {/* Only the no-speech notice: it is information, not a fault. Failures
-          go to the composer's error rail with the other action errors. */}
-      {notice ? <p className="composer__meta" role="status">{notice}</p> : null}
-      {phase !== "idle" ? (
-        <p className="composer__meta composer__dictation-status" aria-live="polite">
-          {phase === "listening" ? <InputLevel onLevel={onLevel} /> : null}
-          {phase === "connecting" ? connectingLabel
-            : phase === "listening" ? "Listening… Enter adds this to the draft. Esc cancels."
-              : "Finalizing transcript…"}
-        </p>
-      ) : null}
-      {text ? <TranscriptPreview text={text} /> : null}
-    </div>
+    <>
+      {heldRow}
+      <div className="composer__dictation-feedback">
+        {/* Only the no-speech notice: it is information, not a fault. Failures
+            go to the composer's error rail with the other action errors. */}
+        {notice ? <p className="composer__meta" role="status">{notice}</p> : null}
+        {phase !== "idle" ? (
+          <p className="composer__meta composer__dictation-status" aria-live="polite">
+            {phase === "listening" ? <InputLevel onLevel={onLevel} /> : null}
+            {phase === "connecting" ? connectingLabel
+              : phase === "listening" ? "Listening… Enter adds this to the draft. Esc cancels."
+                : "Finalizing transcript…"}
+          </p>
+        ) : null}
+        {text ? <TranscriptPreview text={text} label="Live transcript" /> : null}
+      </div>
+    </>
   );
 }
