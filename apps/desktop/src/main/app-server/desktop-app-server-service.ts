@@ -9626,7 +9626,7 @@ class DesktopAppServerService {
       dependencies: async (thread, endedLimit) => {
         const dependencies = createThreadDependencyStorage().listPendingWakes(thread.backend, thread.threadId, endedLimit);
         // A waiting CI run shows its latest check, held in memory.
-        return this.threadDependencyCoordinator?.withCiRunObservations(dependencies) ?? dependencies;
+        return this.threadDependencyCoordinator?.withLiveObservations(dependencies) ?? dependencies;
       },
       scheduledActions: (thread, endedLimit) => getAppScheduledThreadActionStore().listPendingWakes({ ...thread, endedLimit }),
       monitors: (thread) => registry.listPendingTaskMonitorWakes(thread),
@@ -15089,11 +15089,9 @@ class DesktopAppServerService {
         // in submit, by its wake-up policy.
         // A quiet restart's continuations go first; the gate opening
         // reconciles again (see `startAppServerOwnerNavigation`).
-        canDispatch: (dependency) => this.ownerNavigationActive
-          && !getDesktopBackendRegistry().isRestartGateClosed?.()
-          && (dependency.conditions.every((condition) => condition.when === "turn_completed" || condition.when === "marked_done" || condition.when === "compaction_completed" || condition.when === "local_file" || condition.when === "resource_checkout")
-            || (this.backgroundPrPollingEnabled
-              && projectAllowsPrWatches(this.threadForgeAutomation(dependency)))),
+        canDispatch: (dependency) => this.describeDependencyDispatchBlock(dependency) === undefined,
+        describeDispatchBlock: (dependency) => this.describeDependencyDispatchBlock(dependency),
+        refreshPrStatus: (prUrls) => this.refreshDependencyPrStatus(prUrls),
         changed: async (dependency) => {
           // A wait that starts, fires or ends changes which runs need checks.
           // After close() the poller is gone; a late change must not rebuild it.
@@ -15400,6 +15398,42 @@ class DesktopAppServerService {
    * notification: no turn the registry started, no lock, and no turn in
    * progress in the provider's own latest page of the thread.
    */
+  /**
+   * Why a met wait cannot start its turn now, or undefined when it can. PR
+   * conditions also wait while background PR status is off or the waiting
+   * thread's project holds PR watches.
+   */
+  private describeDependencyDispatchBlock(dependency: ThreadDependency): string | undefined {
+    if (!this.ownerNavigationActive) return "Waiting for PwrAgent to finish starting.";
+    if (getDesktopBackendRegistry().isRestartGateClosed?.()) return "Waiting for PwrAgent to finish restarting.";
+    const prConditions = !dependency.conditions.every((condition) => condition.when === "turn_completed" || condition.when === "marked_done"
+      || condition.when === "compaction_completed" || condition.when === "local_file" || condition.when === "resource_checkout");
+    if (!prConditions) return undefined;
+    if (!this.backgroundPrPollingEnabled) {
+      return "Background pull request status is off in Settings → Git, so PR prerequisites can't resume this thread.";
+    }
+    const project = this.threadForgeAutomation(dependency);
+    if (!projectAllowsPrWatches(project)) {
+      return project?.paused
+        ? "This thread's project is paused in Forge Automation."
+        : "PR watches are off in this thread's project Forge Automation.";
+    }
+    return undefined;
+  }
+
+  /** Continue After needs these PRs read together now: one batched poll. */
+  private refreshDependencyPrStatus(prUrls: readonly string[]): void {
+    const scheduler = this.prPollingScheduler;
+    if (!scheduler || !this.backgroundPrPollingEnabled) return;
+    const keys = prUrls.flatMap((url) => {
+      const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(url));
+      return ref ? [this.prRepositoryAliases.canonicalizeKey(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))] : [];
+    });
+    void scheduler.refreshNow(keys).catch((error: unknown) => {
+      appServerLog.debug("Continue After PR refresh failed", { error: error instanceof Error ? error.message : String(error) });
+    });
+  }
+
   private async confirmDependencyConsumerIdle(target: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {
     const registry = getDesktopBackendRegistry();
     if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return false;

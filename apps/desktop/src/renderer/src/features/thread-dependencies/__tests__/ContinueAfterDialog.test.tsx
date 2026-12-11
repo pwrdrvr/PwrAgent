@@ -321,6 +321,36 @@ describe("Continue After dialog", () => {
     expect(screen.queryByText(/^foundation$/)).not.toBeInTheDocument();
   });
 
+  it("says a wait with every prerequisite met has not resumed yet, and why", async () => {
+    // The reported trading-system wait read "Waiting · 3 of 3 met" while the
+    // owner held it for CI status under a minute old.
+    const ci = (threadId: string) => ({ backend: "codex", threadId, when: "ci_passed", title: threadId } as const);
+    const trio: ThreadDependency = {
+      ...dependency,
+      conditions: [ci("sandbox"), ci("dxlink"), ci("logs")],
+      evidence: [ci("sandbox"), ci("dxlink"), ci("logs")].map((condition) => ({
+        condition, state: "satisfied" as const, reason: "CI passed for the current head", observedAt: 2,
+      })),
+      admission: "Rechecking that CI is still green on the current heads.",
+    };
+    renderDialog({ manageThreadDependencies: vi.fn(async () => ({ dependencies: [trio] })) } as unknown as DesktopApi);
+    expect(await screen.findByText("All 3 met · Not resumed yet")).toBeInTheDocument();
+    expect(screen.queryByText("Waiting · 3 of 3 met")).not.toBeInTheDocument();
+    expect(screen.getByText("Rechecking that CI is still green on the current heads.")).toBeInTheDocument();
+  });
+
+  it("shows why a ready wait has not started its turn", async () => {
+    const condition = { backend: "codex", threadId: "foundation", when: "ci_passed", title: "Foundation" } as const;
+    const ready: ThreadDependency = {
+      ...dependency, status: "ready", outcome: "success", conditions: [condition],
+      evidence: [{ condition, state: "satisfied", reason: "CI passed for the current head", observedAt: 2 }],
+      admission: "PR watches are off in this thread's project Forge Automation.",
+    };
+    renderDialog({ manageThreadDependencies: vi.fn(async () => ({ dependencies: [ready] })) } as unknown as DesktopApi);
+    expect(await screen.findByText("Ready to continue")).toBeInTheDocument();
+    expect(screen.getByText("PR watches are off in this thread's project Forge Automation.")).toBeInTheDocument();
+  });
+
   it("shows the stored terminal PR outcome in history", async () => {
     const condition = { backend: "codex", threadId: "child", when: "pr_terminal" } as const;
     const delivered: ThreadDependency = { ...dependency, status: "delivered", outcome: "success", conditions: [condition],

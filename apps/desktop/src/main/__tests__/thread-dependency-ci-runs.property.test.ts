@@ -752,7 +752,7 @@ describe("Continue After a CI run", () => {
     expect(changed).toHaveBeenCalledTimes(2);
     await agent.handleCiRunObservation(RUN_URL, observation({ checkedAt: 150_002, jobs: { total: 5, passed: 3, failed: 0, running: 1, queued: 1, waiting: 0, skipped: 0 } }));
     expect(changed).toHaveBeenCalledTimes(3);
-    expect(agent.withCiRunObservations(store.active())[0]!.evidence[0]!.ciRun?.checkedAt).toBe(150_002);
+    expect(agent.withLiveObservations(store.active())[0]!.evidence[0]!.ciRun?.checkedAt).toBe(150_002);
   });
 
   it("reports a run that is gone after three 404s and stops checking it", async () => {
@@ -776,7 +776,7 @@ describe("Continue After a CI run", () => {
     const restarted = coordinator();
     await restarted.reconcile();
     expect(store.active()[0]).toMatchObject({ status: "waiting", evidence: [{ state: "waiting", reason: "Waiting for run 8841207733" }] });
-    expect(restarted.withCiRunObservations(store.active())[0]!.evidence[0]!.ciRun).toBeUndefined();
+    expect(restarted.withLiveObservations(store.active())[0]!.evidence[0]!.ciRun).toBeUndefined();
     await restarted.handleCiRunObservation(RUN_URL, observation({ status: "completed", conclusion: "failure" }));
     expect(submit).toHaveBeenCalledTimes(1);
     expect(buildDependencyPrompt(store.list("codex", "release")[0]!)).toContain("Run finished: failure");

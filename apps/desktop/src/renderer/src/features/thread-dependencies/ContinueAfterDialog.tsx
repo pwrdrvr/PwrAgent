@@ -913,12 +913,22 @@ function DependencyCard(props: {
   const { dependency } = props;
   const status = describeStatus(dependency);
   const met = dependency.conditions.filter((_, index) => evidenceFor(dependency, index)?.state === "satisfied").length;
-  const label = dependency.status === "waiting"
+  // Every prerequisite shows met, yet the wait has not fired: the owner is
+  // confirming them (CI status must be under a minute old) or something
+  // holds the turn. Say so instead of "Waiting".
+  const reminds = threadDependencyDeliveryTarget(dependency) === "operator";
+  const allMet = dependency.status === "waiting" && !dependency.repeat && met > 0
+    && (dependency.mode === "all" ? met === dependency.conditions.length : true);
+  const notYet = reminds ? "Not reminded yet" : "Not resumed yet";
+  const label = allMet
+    ? dependency.conditions.length > 1 && dependency.mode === "all" ? `All ${met} met · ${notYet}` : `Met · ${notYet}`
+    : dependency.status === "waiting"
     ? dependency.repeat ? "Waiting for future compaction" : dependency.conditions.length > 1
       ? dependency.mode === "all" ? `Waiting · ${met} of ${dependency.conditions.length} met` : `Waiting for any of ${dependency.conditions.length}`
       : "Waiting"
     : status.label;
-  const reminds = threadDependencyDeliveryTarget(dependency) === "operator";
+  const admission = dependency.admission
+    ?? (allMet ? "Confirming the prerequisites are still current." : undefined);
   const policy = dependency.conditions.some((condition) => condition.when === "ci_passed")
     ? dependency.onFailure === "wait" ? "Waits through CI repairs" : "Reports a CI failure"
     : undefined;
@@ -928,6 +938,9 @@ function DependencyCard(props: {
         <RailStatusChip alert={status.alert} blink={status.blink} tone={status.tone}>{label}</RailStatusChip>
         <span className="thread-dependencies__target">{dependency.conditions[0]?.when === "compaction_completed" ? "Steers current turn" : reminds ? "Reminds you" : "Resumes this thread"}</span>
       </p>
+      {admission && (dependency.status === "waiting" || dependency.status === "ready") ? (
+        <p className="rail-card__meta" role="status">{admission}</p>
+      ) : null}
       <ul className="thread-dependencies__conditions">
         {dependency.conditions.map((condition, index) => {
           const evidence = evidenceFor(dependency, index);

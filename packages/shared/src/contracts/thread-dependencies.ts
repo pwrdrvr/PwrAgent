@@ -353,6 +353,12 @@ export type ThreadDependency = {
   /** The to-do card an operator delivery raised. */
   todoId?: string;
   error?: string;
+  /**
+   * Why the owner has not started a waiting or ready wait's turn yet, such
+   * as rechecking CI or a busy thread. The owner adds it to list responses
+   * from memory; it is never stored.
+   */
+  admission?: string;
   dispatchOwnerPid?: number;
   /**
    * A cancelled wait replaced by this newer registration of the same plan on
