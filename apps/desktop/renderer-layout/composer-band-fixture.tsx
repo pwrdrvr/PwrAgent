@@ -36,7 +36,7 @@ async function measureComposerBand({ band, rows, scroll }: BandScenario): Promis
         text={transcript(row.lines)}
         error={row.error}
         onLevel={noLevel}
-        held={noHeldActions}
+        held={row.held ? { text: transcript(row.held)!, ...noHeldActions } : undefined}
       />
     ));
   flushSync(() => {

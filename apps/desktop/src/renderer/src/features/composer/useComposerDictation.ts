@@ -5,6 +5,7 @@ import { startDictationCapture } from "./dictation-capture";
 export type ComposerDictationView = {
   phase: "idle" | "connecting" | "listening" | "finishing";
   provider?: ActiveDictationProvider;
+  /** The transcript of the dictation in progress. */
   text?: string;
   error?: string;
 };
@@ -72,6 +73,17 @@ export function useComposerDictation(
   schedule: ScheduleDictationTimer = scheduleTimer,
 ) {
   const [view, setView] = useState<ComposerDictationView>({ phase: "idle" });
+  // Transcripts the draft did not take, by composer scope. Each stays until
+  // the operator adds it to the draft or discards it: a new dictation or a
+  // visit to another thread leaves it in place.
+  const [heldByScope, setHeldByScope] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const held = heldByScope.get(scope);
+  const hold = (heldScope: string, text: string) => setHeldByScope((map) => {
+    const next = new Map(map);
+    const earlier = map.get(heldScope);
+    next.set(heldScope, earlier ? `${earlier}\n\n${text}` : text);
+    return next;
+  });
   const recording = useRef<Recording>(undefined);
   const latest = useRef({ scope, insert });
   latest.current = { scope, insert };
@@ -96,7 +108,7 @@ export function useComposerDictation(
 
   // An empty dictation is information, not a fault, so its notice leaves on
   // its own. The other errors stay until the operator acts: they say what to
-  // fix, or hold a transcript to copy. Keyed on the view itself, so anything
+  // fix, or that a transcript is held. Keyed on the view itself, so anything
   // that replaces the notice first (a new dictation, an error, another
   // thread) cancels the dismissal instead of being erased by it. A render
   // alone never restarts the timer, whatever `schedule` the caller passes.
@@ -118,10 +130,13 @@ export function useComposerDictation(
       if (recording.current === current) recording.current = undefined;
       stopRecording(api, current);
     };
+    // The words heard before a failure are held, not lost.
     const fail = (current: Recording, error: string) => {
       if (!isCurrent(current)) return;
       release(current);
-      setView((state) => ({ ...state, phase: "idle", error }));
+      const text = `${current.committed}${current.volatile}`;
+      if (text) hold(scope, text);
+      setView((state) => ({ ...state, phase: "idle", text: undefined, error }));
     };
 
     if (previous) {
@@ -141,7 +156,8 @@ export function useComposerDictation(
         if (!isCurrent(previous)) return;
         release(previous);
         if (text && !latest.current.insert(text)) {
-          setView({ phase: "idle", text, error: DRAFT_UNAVAILABLE_ERROR });
+          hold(scope, text);
+          setView({ phase: "idle", error: DRAFT_UNAVAILABLE_ERROR });
         } else {
           setView(text ? { phase: "idle" } : { phase: "idle", error: NO_SPEECH_NOTICE });
         }
@@ -296,26 +312,31 @@ export function useComposerDictation(
   }
 
   /**
-   * Drops the held transcript. The failure that said it was held goes with
-   * it; any other failure, such as a stopped microphone, stays.
+   * Drops this scope's held transcript, unless more was held since the
+   * operator saw it. The failure that said it was held goes with it; any
+   * other failure, such as a stopped microphone, stays.
    */
-  function releaseTranscript(text: string): void {
-    setView((state) => (state.phase === "idle" && state.text === text
-      ? { ...state, text: undefined, error: state.error === DRAFT_UNAVAILABLE_ERROR ? undefined : state.error }
-      : state));
+  function releaseHeld(text: string): void {
+    if (heldByScope.get(scope) !== text) return;
+    setHeldByScope((map) => {
+      if (map.get(scope) !== text) return map;
+      const next = new Map(map);
+      next.delete(scope);
+      return next;
+    });
+    setView((state) => (state.error === DRAFT_UNAVAILABLE_ERROR ? { ...state, error: undefined } : state));
   }
 
   /** Adds the held transcript to the draft; it stays held while the draft refuses it. */
   function addToDraft(): void {
-    const text = view.phase === "idle" ? view.text : undefined;
-    if (text && latest.current.insert(text)) releaseTranscript(text);
+    if (held && latest.current.insert(held)) releaseHeld(held);
   }
 
   function discardTranscript(): void {
-    if (view.phase === "idle" && view.text) releaseTranscript(view.text);
+    if (held) releaseHeld(held);
   }
 
-  return { ...view, toggle, cancel, dismissError, addToDraft, discardTranscript, onLevel };
+  return { ...view, held, toggle, cancel, dismissError, addToDraft, discardTranscript, onLevel };
 }
 
 function stopRecording(api: DictationApi | undefined, active: Recording): void {

@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
 import {
+  DRAFT_UNAVAILABLE_ERROR,
   LIVE_MICROPHONE_PEAK,
   NO_SPEECH_NOTICE,
   NO_SPEECH_NOTICE_MS,
@@ -338,5 +339,167 @@ it("shows the empty-dictation notice only for its time, whatever follows it", as
   await fc.assert(fc.asyncProperty(
     fc.array(noticeCommand, { minLength: 1, maxLength: 12 }),
     replayNoticeCommands,
+  ), { numRuns: 5 });
+});
+
+// A transcript the draft did not take is held for its thread until the
+// operator adds it to the draft or discards it. Nothing in between loses it:
+// another dictation, a failure, a cancel, a dismissed error or a visit to
+// another thread. Words heard before a failure are held the same way. The
+// model tracks each thread's held words and draft, and the error the
+// operator should see; every spoken word ends in a draft, held, or a discard
+// the operator chose.
+type HeldCommand =
+  | { kind: "spoken dictation"; accepted: boolean }
+  | { kind: "failed dictation"; partial: boolean }
+  | { kind: "cancelled dictation" | "add" | "discard" | "dismiss" }
+  | { kind: "add while refused" }
+  | { kind: "switch thread"; thread: number };
+
+async function replayHeldCommands(commands: HeldCommand[]): Promise<void> {
+  vi.mocked(startDictationCapture).mockReset().mockImplementation(async (_signal, onAudio) => {
+    onAudio(new Uint8Array([1, 0]));
+    return { finish: async () => {}, playReadyTone: vi.fn() };
+  });
+  let receive: ((event: DictationEvent) => void) | undefined;
+  let transcript = "";
+  const api = {
+    start: vi.fn(async (_id: string) => {}),
+    audio: vi.fn(async () => {}),
+    finish: vi.fn(async () => transcript),
+    cancel: vi.fn(async () => {}),
+    onEvent: (listener: (event: DictationEvent) => void) => {
+      receive = listener;
+      return () => {};
+    },
+  };
+  let accepts = true;
+  const drafts = new Map<string, string[]>();
+  const hook = renderHook(
+    ({ scope }) => useComposerDictation(api, scope, (text) => {
+      if (!accepts) return false;
+      drafts.set(scope, [...drafts.get(scope) ?? [], text]);
+      return true;
+    }),
+    { initialProps: { scope: "thread-0" } },
+  );
+  let scope = "thread-0";
+  let words = 0;
+  const held = new Map<string, string[]>();
+  const expectedDrafts = new Map<string, string[]>();
+  let error: string | undefined;
+  const startListening = async () => {
+    await act(async () => { void hook.result.current.toggle(); });
+    expect(hook.result.current.phase).toBe("listening");
+  };
+  const holdWords = (text: string) => held.set(scope, [...held.get(scope) ?? [], text]);
+  const release = () => {
+    held.delete(scope);
+    if (error === DRAFT_UNAVAILABLE_ERROR) error = undefined;
+  };
+  try {
+    for (const [step, command] of commands.entries()) {
+      if (command.kind === "switch thread") {
+        // Only another thread resets the band.
+        if (`thread-${command.thread}` !== scope) error = undefined;
+        scope = `thread-${command.thread}`;
+        hook.rerender({ scope });
+      } else if (command.kind === "spoken dictation") {
+        transcript = `words ${++words}`;
+        accepts = command.accepted;
+        await startListening();
+        await act(async () => { await hook.result.current.toggle(); });
+        if (accepts) {
+          expectedDrafts.set(scope, [...expectedDrafts.get(scope) ?? [], transcript]);
+          error = undefined;
+        } else {
+          holdWords(transcript);
+          error = DRAFT_UNAVAILABLE_ERROR;
+        }
+      } else if (command.kind === "failed dictation") {
+        await startListening();
+        const id = api.start.mock.lastCall![0];
+        if (command.partial) {
+          const partial = `partial ${++words}`;
+          await act(async () => { receive?.({ id, kind: "delta", text: partial }); });
+          holdWords(partial);
+        }
+        await act(async () => { receive?.({ id, kind: "error", message: PROVIDER_ERROR }); });
+        error = PROVIDER_ERROR;
+      } else if (command.kind === "cancelled dictation") {
+        await startListening();
+        const id = api.start.mock.lastCall![0];
+        // The operator cancelled: the live words go, the held ones stay.
+        await act(async () => { receive?.({ id, kind: "delta", text: `cancelled ${++words}` }); });
+        await act(async () => { hook.result.current.cancel(); });
+        error = undefined;
+      } else if (command.kind === "add" || command.kind === "add while refused") {
+        accepts = command.kind === "add";
+        await act(async () => { hook.result.current.addToDraft(); });
+        const waiting = held.get(scope);
+        if (accepts && waiting) {
+          expectedDrafts.set(scope, [...expectedDrafts.get(scope) ?? [], waiting.join("\n\n")]);
+          release();
+        }
+      } else if (command.kind === "discard") {
+        await act(async () => { hook.result.current.discardTranscript(); });
+        if (held.has(scope)) release();
+      } else {
+        await act(async () => { hook.result.current.dismissError(); });
+        error = undefined;
+      }
+      expect({
+        step,
+        phase: hook.result.current.phase,
+        held: hook.result.current.held,
+        error: hook.result.current.error,
+        drafts: Object.fromEntries(drafts),
+      }).toEqual({
+        step,
+        phase: "idle",
+        held: held.get(scope)?.join("\n\n"),
+        error,
+        drafts: Object.fromEntries(expectedDrafts),
+      });
+    }
+  } finally {
+    hook.unmount();
+  }
+}
+
+const heldCommand: fc.Arbitrary<HeldCommand> = fc.oneof(
+  fc.record({ kind: fc.constant("spoken dictation" as const), accepted: fc.boolean() }),
+  fc.record({ kind: fc.constant("failed dictation" as const), partial: fc.boolean() }),
+  fc.record({
+    kind: fc.constantFrom(
+      "cancelled dictation" as const,
+      "add" as const,
+      "add while refused" as const,
+      "discard" as const,
+      "dismiss" as const,
+    ),
+  }),
+  fc.record({ kind: fc.constant("switch thread" as const), thread: fc.integer({ min: 0, max: 2 }) }),
+);
+
+it("holds a refused transcript through the next dictation until it is added", () =>
+  replayHeldCommands([
+    { kind: "spoken dictation", accepted: false },
+    { kind: "spoken dictation", accepted: true },
+    { kind: "add" },
+  ]));
+
+it("holds a refused transcript for its thread through a visit to another", () =>
+  replayHeldCommands([
+    { kind: "spoken dictation", accepted: false },
+    { kind: "switch thread", thread: 1 },
+    { kind: "switch thread", thread: 0 },
+    { kind: "add" },
+  ]));
+
+it("keeps every spoken word in a draft or held until the operator discards it", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(heldCommand, { minLength: 1, maxLength: 14 }),
+    replayHeldCommands,
   ), { numRuns: 5 });
 });

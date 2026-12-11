@@ -14693,9 +14693,11 @@ function useComposerController(props: ComposerProps) {
         text={dictation.text}
         error={dictation.error}
         onLevel={dictation.onLevel}
-        held={{
-          // The input is read-only for the same states.
-          canAddToDraft: !preparingSend && !forking,
+        held={dictation.held === undefined ? undefined : {
+          text: dictation.held,
+          // The input is read-only for the same states, and the review form
+          // replaces it.
+          canAddToDraft: !preparingSend && !forking && !isReviewComposerOpen,
           onAddToDraft: dictation.addToDraft,
           onDiscard: dictation.discardTranscript,
           desktopApi: props.desktopApi,

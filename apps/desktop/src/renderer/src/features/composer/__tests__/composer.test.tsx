@@ -9835,11 +9835,13 @@ describe("Composer", () => {
       const copyText = vi.fn(async (_text: string) => {});
       let finishFork: (value: boolean) => void = () => {};
       const onCreateSubthread = vi.fn(() => new Promise<boolean>((resolve) => { finishFork = resolve; }));
-      render(<Composer
+      const view = (thread = props.thread) => <Composer
         {...props}
+        thread={thread}
         desktopApi={{ ...props.desktopApi, copyText }}
         onCreateSubthread={onCreateSubthread}
-      />);
+      />;
+      const { rerender } = render(view());
       await clickButton("Dictate with OpenAI");
       await screen.findByRole("button", { name: "Stop dictation" });
       fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/fork --no-history" } });
@@ -9850,7 +9852,11 @@ describe("Composer", () => {
       expect(error).toHaveTextContent(DRAFT_UNAVAILABLE_ERROR);
       const held = screen.getByRole("group", { name: "Held transcript" });
       expect(within(held).getByRole("region", { name: "Transcript" })).toHaveTextContent("Final transcript");
-      return { copyText, error, held, finishFork: (value: boolean) => act(async () => finishFork(value)) };
+      return {
+        copyText, error, held, props,
+        finishFork: (value: boolean) => act(async () => finishFork(value)),
+        showThread: (thread = props.thread) => rerender(view(thread)),
+      };
     }
 
     it("keeps a transcript the draft refused after Dismiss, with Copy and Discard", async () => {
@@ -9889,6 +9895,41 @@ describe("Composer", () => {
       expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
       expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
       expect((screen.getByLabelText("Reply") as HTMLTextAreaElement).value).toContain("Final transcript");
+    });
+
+    it("keeps a held transcript through the next dictation", async () => {
+      const { finishFork } = await holdTranscriptDuringFork();
+      await finishFork(false);
+      await clickButton("Dictate with OpenAI");
+      await screen.findByRole("button", { name: "Stop dictation" });
+      expect(screen.getByRole("group", { name: "Held transcript" })).toHaveTextContent("Final transcript");
+
+      await clickButton("Stop dictation");
+      await waitFor(() => expect((screen.getByLabelText("Reply") as HTMLTextAreaElement).value)
+        .toContain("Final transcript"));
+      expect(screen.getByRole("group", { name: "Held transcript" })).toHaveTextContent("Final transcript");
+    });
+
+    it("keeps a held transcript through a visit to another thread", async () => {
+      const { finishFork, props, showThread } = await holdTranscriptDuringFork();
+      await finishFork(false);
+      showThread({ ...props.thread, id: "dictation-elsewhere" });
+      expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
+
+      showThread();
+      const held = await screen.findByRole("group", { name: "Held transcript" });
+      expect(within(held).getByRole("region", { name: "Transcript" })).toHaveTextContent("Final transcript");
+    });
+
+    it("offers no Add to draft while the review form replaces the input", async () => {
+      const { finishFork } = await holdTranscriptDuringFork();
+      await finishFork(false);
+      const reply = screen.getByLabelText("Reply");
+      fireEvent.change(reply, { target: { value: "/review" } });
+      await act(async () => { fireEvent.keyDown(reply, { key: "Enter" }); });
+      expect(screen.getByRole("group", { name: "Review target" })).toBeInTheDocument();
+      const held = screen.getByRole("group", { name: "Held transcript" });
+      expect(within(held).getByRole("button", { name: "Add to draft" })).toBeDisabled();
     });
 
     it("shows an empty dictation as a status notice, not an error", async () => {
