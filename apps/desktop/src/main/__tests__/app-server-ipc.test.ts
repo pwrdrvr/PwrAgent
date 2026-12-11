@@ -13149,6 +13149,27 @@ describe("app server ipc", () => {
     });
   });
 
+  it("accepts Continue After's activity list and still refuses an unknown request field", async () => {
+    const appState = await import("../state/app-state");
+    await withRenamedRepositoryStore("continue-after-activity-", async ({ db }) => {
+      const { appServerService, restore } = await renamedRepositoryService();
+      const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+      const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+      const waiting = { backend: "codex", threadId: "supervisor" } as const;
+      try {
+        // The dialog's first list; a refusal left it without its add form.
+        await expect(appServerService.manageThreadDependencies({ ...waiting, action: "list", includeActivity: true }))
+          .resolves.toMatchObject({ dependencies: [] });
+        await expect(appServerService.manageThreadDependencies({ ...waiting, action: "list", surprise: true } as never))
+          .rejects.toThrow("Unknown dependency request field.");
+      } finally {
+        stateDb.mockRestore();
+        mode.mockRestore();
+        restore();
+      }
+    });
+  });
+
   it("reassesses a child investigation once from its local PR status stream", async () => {
     const appState = await import("../state/app-state");
     const { buildThreadIdentityKey } = await import("@pwragent/shared/contracts/navigation");

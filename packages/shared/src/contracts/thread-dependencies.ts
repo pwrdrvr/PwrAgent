@@ -194,6 +194,15 @@ export const THREAD_DEPENDENCIES_FEDERATION_CAPABILITY = "thread_dependencies_v1
 /** Advertised by owners that keep a peer create's messaging contact. */
 export const THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY = "thread_dependency_provenance_v1" satisfies FederationCapability;
 
+/**
+ * Advertised by owners that take `record_notice` from the owner of a
+ * `marked_done` prerequisite thread, so that owner tells its thread about
+ * the wait once and never again, and `check_notices` from the owner of a
+ * wait naming one of their threads, so a thread that already finished its
+ * turn is told without waiting for another.
+ */
+export const THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY = "thread_dependency_notices_v1" satisfies FederationCapability;
+
 /** Reminder steps one registration may carry, and the length of each. */
 export const THREAD_DEPENDENCY_MAX_STEPS = 12;
 export const THREAD_DEPENDENCY_STEP_MAX_LENGTH = 200;
@@ -296,6 +305,13 @@ export function isThreadDependencyLocalThreadCondition(condition: Pick<ThreadDep
   return condition.subject === undefined && condition.target === undefined && condition.ciRun === undefined && condition.localFile === undefined && condition.resourceCheckout === undefined;
 }
 
+/** A `marked_done` prerequisite thread's activity, read by its owner. */
+export type ThreadDependencyPrerequisiteActivity = {
+  working: boolean;
+  /** Epoch ms when its latest finished turn ended, when the harness reports it. */
+  lastTurnEndedAt?: number;
+};
+
 export type ThreadDependencyEvidence = {
   condition: ThreadDependencyCondition;
   state: "waiting" | "satisfied" | "failed";
@@ -305,6 +321,17 @@ export type ThreadDependencyEvidence = {
   observedAt: number;
   /** `marked_done` only: who marked it done ("operator", "agent:…", "peer:…", or "settle"). */
   markedDoneBy?: string;
+  /**
+   * `marked_done` on a local thread only: when PwrAgent told that thread,
+   * once, that this wait names it and only `mark_done` satisfies it.
+   */
+  notifiedAt?: number;
+  /**
+   * `marked_done` on a local thread only, while it waits: whether the
+   * prerequisite thread is working, and when its last turn ended. The owner
+   * adds it to `list` responses in memory; it is never stored.
+   */
+  prerequisiteActivity?: ThreadDependencyPrerequisiteActivity;
   /**
    * `ci_run` only. Saved when the wait fires. While it waits, the owner adds
    * its latest check to list responses in memory; that copy is never stored.
@@ -403,7 +430,7 @@ export type ManageThreadDependenciesRequest = {
    * status. It is a desktop-window read only, never an agent tool action.
    * `rearm_compaction` is also desktop-only and requires the local operator.
    */
-  action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "rearm_compaction";
+  action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "rearm_compaction" | "record_notice" | "check_notices";
   backend?: AppServerBackendKind;
   threadId?: string;
   /** The waiting thread's owner, when it is not this window's machine. */
@@ -439,6 +466,18 @@ export type ManageThreadDependenciesRequest = {
    * carries `mergeHolds`, the waits the owner would refuse that merge for.
    */
   pullRequest?: string;
+  /**
+   * `list` from Continue After: each unmet `marked_done` prerequisite on the
+   * owner carries its thread's activity. The owner reads those threads only
+   * when asked, so agents and other lists cost no thread reads.
+   */
+  includeActivity?: boolean;
+  /**
+   * `mark_done`: answer with only the registration that was marked, without
+   * its plan, other registrations or dependents. A prerequisite thread's
+   * notice asks for it, so marking done adds little to that thread's context.
+   */
+  brief?: boolean;
 };
 
 export type ManageThreadDependenciesResponse = {

@@ -81,6 +81,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   thread_git_actions_v1: "switch branches and commit & push",
   // Keeping a contact's attribution is negotiation, not a remote action.
   thread_dependency_provenance_v1: "",
+  // Recording a prerequisite's notice rides on thread_dependencies_v1 and turn_control.
+  thread_dependency_notices_v1: "",
   project_forge_automation: "pause project forge activity",
   thread_pull_request_auto_fix_v1: "switch Auto-fix for one pull request",
   thread_research: "view and control Research runs",

@@ -30,7 +30,9 @@ import { ThreadPendingWakesCache } from "../app-server/thread-pending-wakes-cach
 import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thread-archive-policy";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
-  appendPeerDependents, collectPeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone,
+  appendPeerDependents, collectPeerActiveDependencies, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
+  invalidatePeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, notePeerNoticesSent,
+  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, untoldThreadsNamedByPeer,
   readFederationThreadDependenciesRequest,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
@@ -229,7 +231,12 @@ import {
   type ThreadDependency,
   type ThreadDependencyCondition,
   type ThreadDependencyMergeBuildObservation,
+  type ThreadDependencyPrerequisiteActivity,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import {
+  buildDependencyPrerequisiteNotice,
+  type DependencyPrerequisiteNoticeWait,
+} from "@pwragent/shared/contracts/thread-system-messages";
 import {
   type AppServerThreadTurnMetadata,
   type AppServerNotification,
@@ -261,8 +268,8 @@ import {
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import {
-  evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator, validateDependencyCreate,
-  type DependencyThreadSnapshot, type ThreadDependencyUnreadablePr,
+  canTellPrerequisiteNow, evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
+  validateDependencyCreate, type DependencyThreadSnapshot, type ThreadDependencyUnreadablePr,
 } from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
@@ -1738,6 +1745,10 @@ class DesktopAppServerService {
     requestedAt: number;
   }>();
   private threadDependencyCoordinator: ThreadDependencyCoordinator | undefined;
+  /** Peer notices sent this run, so a lost `record_notice` never tells a thread twice. */
+  private readonly sentPeerNotices = new SentPeerNotices();
+  /** Local threads a peer's wait may name, so unrelated turn ends list no peers. */
+  private readonly peerNamedThreads = new PeerNamedThreads();
   /** Checks CI runs that Continue After waits on; armed only while one waits. */
   private localFilePoller: LocalFilePoller | undefined;
   private resourceCheckoutPoller: LocalFilePoller | undefined;
@@ -9788,6 +9799,24 @@ class DesktopAppServerService {
       isAppServerBackendKind(thread.backend) && await this.isFiledAway({ backend: thread.backend, threadId: thread.threadId }), instanceId);
   }
 
+  /**
+   * A peer that was offline when it registered a wait, or when this owner's
+   * thread finished, catches up when it connects: each of this owner's
+   * threads its untold `marked_done` waits name is checked once, and told
+   * if it is idle and still warm.
+   */
+  async catchUpPeerPrerequisiteNotices(instanceId: string): Promise<void> {
+    if (!getAppStateMode()) return;
+    const runtime = getDesktopFederationRuntime();
+    const threads = await untoldThreadsNamedByPeer(runtime, instanceId, runtime.knownLocalInstanceId()).catch(() => []);
+    for (const thread of threads) {
+      if (!isAppServerBackendKind(thread.backend)) continue;
+      this.peerNamedThreads.note(thread);
+      await this.getThreadDependencyCoordinator().checkPrerequisiteNotices({ backend: thread.backend, threadId: thread.threadId })
+        .catch((error) => appServerLog.warn("prerequisite notice catch-up failed", { error: String(error) }));
+    }
+  }
+
   private async markPeerWaitsOnSettledThreadsDone(
     isSettled: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>,
     onlyInstanceId?: string,
@@ -15124,6 +15153,16 @@ class DesktopAppServerService {
           () => canSubmit() && !this.resolveThreadForgeProject(dependency)?.automation.paused, admit);
         },
         confirmConsumerIdle: async (target) => await this.confirmDependencyConsumerIdle(target),
+        notifyPrerequisite: async (target, waits, context) => await this.notifyDependencyPrerequisite(target, waits, context),
+        peerMayNameThread: (target) => this.peerNamedThreads.has(target) && hasPeerNoticeOwners(getDesktopFederationRuntime()),
+        hintPeerPrerequisites: (dependency) => {
+          const runtime = getDesktopFederationRuntime();
+          void hintPeerPrerequisiteOwners(runtime, dependency, runtime.knownLocalInstanceId()).catch(() => undefined);
+        },
+        readPrerequisiteActivity: async (target) => {
+          const activity = await this.readDependencyPrerequisiteActivity(target);
+          return activity && { working: activity.working, ...activity.lastTurnEndedAt !== undefined ? { lastTurnEndedAt: activity.lastTurnEndedAt } : {} };
+        },
         // PR conditions also wait while the consumer's project holds PR
         // watches. A paused project's turn-only wake is held or discarded
         // in submit, by its wake-up policy.
@@ -15549,6 +15588,90 @@ class DesktopAppServerService {
     return !response.replay.entries.some((entry) => entry.turn?.status === "in_progress");
   }
 
+  /**
+   * A `marked_done` prerequisite thread's latest turn, from this owner's
+   * registry and the provider's own latest page of the thread.
+   */
+  private async readDependencyPrerequisiteActivity(target: { backend: AppServerBackendKind; threadId: string }):
+    Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
+    const registry = getDesktopBackendRegistry();
+    const response = await registry.readThread({
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+    });
+    // Entries arrive oldest first; a turn's latest metadata wins.
+    const turns = new Map<string, AppServerThreadTurnMetadata>();
+    for (const entry of response.replay.entries) {
+      if (entry.turn) turns.set(entry.turn.id, { ...turns.get(entry.turn.id), ...entry.turn });
+    }
+    const latest = [...turns.values()].at(-1);
+    const working = Boolean(registry.getActiveTurnForThread(target)) || latest?.status === "in_progress";
+    const ended = [...turns.values()].reverse().find((turn) => turn.status !== "in_progress" && turn.completedAt !== undefined);
+    return {
+      working,
+      ...ended?.completedAt !== undefined ? { lastTurnEndedAt: ended.completedAt } : {},
+      ...latest?.status ? { latestStatus: latest.status } : {},
+    };
+  }
+
+  /**
+   * Tells an idle prerequisite thread which `marked_done` waits name it:
+   * this instance's `waits`, and after a turn that just ended, the untold
+   * waits connected peers keep on it. Only after a turn that completed: an
+   * interrupted or failed turn is the operator's to resume, and a thread
+   * that never finished a turn has not started its work. Only while its
+   * prompt cache is warm: right after that turn, or within
+   * `DEPENDENCY_NOTICE_WARM_MS` of it. A cold notice would replay the whole
+   * thread uncached, so it waits for the thread's next turn. A lock, a
+   * running turn, an archive or a closed restart gate answers busy. A paused
+   * project holds or drops the notice by its wake-up policy, as it does a
+   * Continue After wake. The notice never joins a running turn.
+   */
+  private async notifyDependencyPrerequisite(target: { backend: AppServerBackendKind; threadId: string },
+    waits: DependencyPrerequisiteNoticeWait[], context: { justEnded: boolean; lookupPeers: boolean }): Promise<"told" | "busy"> {
+    const registry = getDesktopBackendRegistry();
+    if (!this.ownerNavigationActive || registry.isRestartGateClosed?.()) return "busy";
+    if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return "busy";
+    // Peer waits first: with none and no local wait, the thread is not read.
+    const runtime = getDesktopFederationRuntime();
+    const localInstanceId = context.lookupPeers ? runtime.knownLocalInstanceId() : undefined;
+    const peerWaits = localInstanceId
+      ? await peerNoticeWaitsToTell(runtime, this.sentPeerNotices, target, localInstanceId)
+      : [];
+    if (context.lookupPeers && !peerWaits.length) this.peerNamedThreads.forget(target);
+    if (!waits.length && !peerWaits.length) return "busy";
+    const activity = await this.readDependencyPrerequisiteActivity(target).catch(() => undefined);
+    if (!canTellPrerequisiteNow(activity, context.justEnded, Date.now())) return "busy";
+    const text = buildDependencyPrerequisiteNotice([...waits, ...peerWaits].map((wait) => {
+      const title = registry.getThreadInfo({
+        backend: wait.backend as AppServerBackendKind, threadId: wait.threadId, ...wait.instanceId ? { instanceId: wait.instanceId } : {},
+      })?.title?.trim();
+      return title ? { ...wait, title } : wait;
+    }));
+    const request = {
+      ...target,
+      input: [{ type: "text" as const, text }],
+      origin: "automation" as const,
+      messageOrigin: { kind: "pwragent" as const, systemReason: "dependency-notice" as const },
+    };
+    const project = this.resolveThreadForgeProject(target);
+    if (!project?.automation.paused) {
+      const submitted = await registry.submitTurnIfIdle(request);
+      if (submitted.status === "busy") return "busy";
+    } else {
+      await registry.deliverProjectPausedWakeup({
+        ...request,
+        project,
+        queueEntryId: `dependency-notice:${[...waits, ...peerWaits].map((wait) => wait.dependencyId).join(",")}`,
+        source: "dependency",
+        summary: summarizeProjectHeldWakeup("Continue After: a thread waits for this work to be marked done"),
+      });
+    }
+    // Recorded outside the coordinator's queue: a slow peer must not hold
+    // up other dependency events. A lost record is covered by sentPeerNotices.
+    if (peerWaits.length && localInstanceId) void notePeerNoticesSent(runtime, this.sentPeerNotices, peerWaits, localInstanceId);
+    return "told";
+  }
+
   private async readDependencyThread(
     condition: Pick<ThreadDependencyCondition, "backend" | "threadId"> & Partial<ThreadDependencyCondition>,
     automaticMergeBuild?: "recover" | "verified",
@@ -15622,7 +15745,7 @@ class DesktopAppServerService {
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
       "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
-      "wakeOn",
+      "wakeOn", "includeActivity", "brief",
     ].includes(key))) throw new Error("Unknown dependency request field.");
     // Reviewed cleanup is the operator's: an agent dismisses one claim it was told about.
     if (request.dependencyIds !== undefined && actor.startsWith("agent:")) {
@@ -15654,6 +15777,19 @@ class DesktopAppServerService {
     if (!owned) throw new Error("Unknown Continue After action.");
     if (owned.action === "active") {
       return getAppStateMode() ? { dependencies: this.getThreadDependencyCoordinator().active() } : { dependencies: [] };
+    }
+    if (owned.action === "check_notices") {
+      // The requester just registered a wait naming this thread. Its listing
+      // is read fresh, and the check runs after this answer: a notice is a
+      // turn start, longer than the peer waits for a reply.
+      if (!requesterInstanceId || !getAppStateMode() || typeof owned.backend !== "string" || !isAppServerBackendKind(owned.backend)
+        || typeof owned.threadId !== "string" || !owned.threadId.trim()) return { dependencies: [] };
+      invalidatePeerActiveDependencies(getDesktopFederationRuntime(), requesterInstanceId);
+      const thread = { backend: owned.backend, threadId: owned.threadId.trim() };
+      this.peerNamedThreads.note(thread);
+      void this.getThreadDependencyCoordinator().checkPrerequisiteNotices(thread)
+        .catch((error) => appServerLog.warn("prerequisite notice check failed", { error: String(error) }));
+      return { dependencies: [] };
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, requesterInstanceId ? `peer:${requesterInstanceId}` : "peer");
     if (owned.action !== "list") return response;

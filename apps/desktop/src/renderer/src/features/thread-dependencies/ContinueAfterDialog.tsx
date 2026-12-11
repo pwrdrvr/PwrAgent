@@ -35,6 +35,7 @@ import { ThreadSearchPicker } from "../thread-search/ThreadSearchPicker";
 import {
   ACTIVE_DEPENDENCY_STATUSES,
   conditionName,
+  describeMarkedDonePrerequisite,
   evidenceFor,
   groupDeliveryReviews,
   isRepairWait,
@@ -203,7 +204,7 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
       if (!available) return;
       const sequence = ++latestRefresh;
       try {
-        const response = await desktopApi!.manageThreadDependencies!({ action: "list", ...addressed });
+        const response = await desktopApi!.manageThreadDependencies!({ action: "list", ...addressed, includeActivity: true });
         if (disposed || sequence !== latestRefresh) return;
         setDependencies(response.dependencies);
         setRecoveryProtection(response.recoveryProtection);
@@ -947,7 +948,10 @@ function DependencyCard(props: {
           const state = evidence?.state ?? "waiting";
           // A marked-done prerequisite shows what finished, and a CI run what
           // it reached; others, why they wait.
-          const reason = evidence && (state !== "satisfied" || condition.when === "marked_done" || condition.ciRun || condition.when === "merge_build" || condition.when === "pr_terminal") ? evidence.reason : undefined;
+          // A local thread not yet marked done shows whether it is still
+          // working, so a stalled wait reads differently from a busy one.
+          const reason = describeMarkedDonePrerequisite(evidence)
+            ?? (evidence && (state !== "satisfied" || condition.when === "marked_done" || condition.ciRun || condition.when === "merge_build" || condition.when === "pr_terminal") ? evidence.reason : undefined);
           // A waiting CI run carries its owner's latest check, in memory.
           const run = state === "waiting" ? evidence?.ciRun : undefined;
           const build = state === "waiting" ? evidence?.mergeBuild : undefined;

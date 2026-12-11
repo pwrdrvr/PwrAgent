@@ -7,6 +7,24 @@ import {
   isRepairableDependencyFailure,
   threadDependencyConditionName,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import { formatTranscriptTime } from "../../lib/transcript-time";
+
+/**
+ * A waiting `marked_done` prerequisite thread's line, from the activity its
+ * owner reads for the list: "Idle since 10:41 PM · not marked done", and
+ * when PwrAgent told that thread about the wait. A peer's thread has no
+ * activity here and shows only when it was told. Undefined otherwise (a
+ * subject, or a peer's thread not yet told), where the stored reason stands.
+ */
+export function describeMarkedDonePrerequisite(evidence: ThreadDependencyEvidence | undefined, now = Date.now()): string | undefined {
+  if (evidence?.state !== "waiting" || evidence.condition.when !== "marked_done") return undefined;
+  const activity = evidence.prerequisiteActivity;
+  if (!activity) return evidence.notifiedAt !== undefined ? `Not marked done · told at ${formatTranscriptTime(evidence.notifiedAt, now)}` : undefined;
+  const state = activity.working ? "Working"
+    : activity.lastTurnEndedAt !== undefined ? `Idle since ${formatTranscriptTime(activity.lastTurnEndedAt, now)}` : "Idle";
+  const told = evidence.notifiedAt !== undefined ? ` · told at ${formatTranscriptTime(evidence.notifiedAt, now)}` : "";
+  return `${state} · not marked done${told}`;
+}
 
 export const ACTIVE_DEPENDENCY_STATUSES = new Set<ThreadDependency["status"]>(["waiting", "ready", "dispatching"]);
 

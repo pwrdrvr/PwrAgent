@@ -147,6 +147,105 @@ an optional note. A finished turn, idle state, archive, or disconnection
 never marks it done. A peer's thread can only be `marked_done`; turn and PR
 milestones stay on the waiting thread's own instance.
 
+### Telling the prerequisite thread
+
+A thread named by a `marked_done` condition does not see the wait unless
+something tells it. An orchestrator that hands work to new threads and then
+waits on them cannot rely on each worker loading the dependency tool. So the
+owner of the prerequisite thread tells it once, in its own transcript, with
+a notice labeled **PwrAgent System - Continue After**. Every waiting
+registration naming the thread that it has not been told about goes into one
+notice. Each line names the waiting thread and the exact
+`manage_thread_dependencies` call to make (`mark_done` with `dependencyId`,
+`conditionIndex`, `brief: true`, and `federationTarget` for a peer's wait),
+and the notice asks for a short note and a one-sentence reply.
+
+- **What it costs.** The notice starts a turn on the prerequisite thread, and
+  every request of that turn replays the thread's context. Cached input is
+  cheap; what counts is uncached input, which is the notice, the tool's
+  answer and the reply, plus the whole context if the provider's prompt
+  cache has gone cold. So the notice is short (about 250 tokens), `brief`
+  makes `mark_done` answer with only the marked wait, and a thread is told
+  only while its cache is warm: right after a completed turn, or within five
+  minutes of it (`DEPENDENCY_NOTICE_WARM_MS`). A colder thread is told after
+  its next turn. See [Notice cost](#notice-cost) for measurements.
+- **When.** After the thread's turn completes, on an idle, unlock or queue
+  event while it is still warm, and right after a registration names a
+  thread that is idle and warm.
+- **Only an idle thread whose latest turn completed.** A running turn, a lock,
+  an archive, a workspace move, a closed restart gate, or a latest turn that
+  failed or was interrupted answers busy, and nothing is recorded. A notice
+  never joins a running turn, and an interrupted thread stays stopped until
+  the operator resumes it. A paused project holds or drops the notice by its
+  wake-up policy, as it does a Continue After wake, and either counts as told.
+- **Once.** The notice is recorded as `notifiedAt` on that condition's
+  evidence, one commit per wait and prerequisite. Later turns, including the
+  turn the notice starts, tell nothing more. A wait that was marked done, and
+  a thread waiting on itself, are never told. A crash between the notice and
+  its record can tell the thread a second time.
+- **A peer's wait.** A wait on another machine that names a thread here with
+  `target` joins the same notice. The waiting machine asks this owner to
+  check that thread when it registers the wait (`check_notices`), and this
+  owner checks the waits a peer keeps on its threads when that peer
+  reconnects, so a thread that already finished its turn, or a wait made
+  while the machines were apart, is told if the thread is still warm. After
+  that, this owner looks up peers only when such a thread completes a turn,
+  from one listing per connected peer (the short-lived snapshot Settle and
+  the windows use); a turn of a thread no peer wait names costs no listing.
+  It then sends `record_notice` to the wait's owner, which records
+  `notifiedAt` the same way. The record is sent after the notice, outside
+  the coordinator's queue, and this owner also remembers in memory which
+  peer notices it sent, so a record the peer refuses or never receives does
+  not tell the thread again in this run. Only an owner that advertises
+  `thread_dependency_notices_v1` is asked or asks, and only the machine a
+  condition names may record its notice. A peer without the capability
+  keeps its wait untold. A `subject` is never told.
+- **A replaced wait.** A rolling re-registration that replaces a wait with
+  the same plan on later turns carries each `marked_done` prerequisite's Mark
+  Done, or else its notice, into the replacement in the registering
+  transaction. A worker is not asked again for a judgement it made, and is
+  not told again about a plan it was told about.
+
+The dialog's activity lines read each prerequisite thread at most once per
+ten seconds (`PREREQUISITE_ACTIVITY_TTL_MS`), sharing a read in flight, and
+any event for that thread drops its entry. A wave of N workers marking done
+while the dialog is open costs N reads, not one per worker per refresh.
+
+The notice does not replace a handoff prompt that says when to mark done;
+it covers the worker that was not told. A thread marks done only when its
+work is finished, never to acknowledge the notice. The rule is a model test,
+`thread-dependency-prerequisite-notice.property.test.ts`: once a named
+thread's latest turn completed and it is idle, unlocked and warm, it has been
+told about each waiting registration, and no registration tells it twice.
+`thread-dependency-peer-notice.property.test.ts` states the same rule for a
+peer's wait across registration, record loss, disconnects and reconnects,
+and `thread-dependency-rolling-notice.property.test.ts` for a plan that a
+rolling re-registration replaces, over the real SQLite store.
+
+#### Notice cost
+
+Measured on 2026-12-11 with read-only worker threads (about 28k tokens of
+Codex context and 90k of Claude context), each told seconds after its task
+turn ended, so its prompt cache was warm. Both workers marked the wait done
+correctly every time. "Before" is the first notice: a longer text, and a
+`mark_done` answer that listed every registration on the waiting thread with
+its plan. "After" is the notice described above, sent by the owner itself.
+
+| Notice turn | Model | Uncached input | Cached input | Output |
+| --- | --- | ---: | ---: | ---: |
+| Codex, before | gpt-6.1-terra | 17,357 | 129,792 | 254 |
+| Codex, after | gpt-6.2-sol | 5,054 | 119,808 | 757 |
+| Claude, before | Opus | 27,324 | 317,397 | 924 |
+| Claude, after | Opus | 10,970 | 257,723 | 619 |
+
+Claude Code loads PwrAgent's tools on demand, so a Claude thread first loads
+the `manage_thread_dependencies` definition with `ToolSearch` (about 3.6k
+tokens) before it can call `mark_done`. Codex lists its tools up front and
+skips that load. About 1k of each turn is the end of the previous turn,
+which the thread's next turn would pay anyway. A thread told after its cache
+went cold would pay its whole context uncached, which is why a cold thread
+waits for its next turn instead.
+
 When supervising a local child investigation, register `mode: "any"` with
 `marked_done` and `pr_terminal` on that child. After registration, check once for an explicit completion report
 the child made before the wait existed. Record it with `mark_done` if the
@@ -210,7 +309,16 @@ or on the add form when there is nothing to show. In the form, searching
 adds a prerequisite row per chosen thread, each with its own condition;
 threads already waiting on this one are not offered. **Instructions** are
 required. Active registrations show one line per prerequisite with its state
-and the registered plan, and finished ones collapse under **History**. The
+and the registered plan, and finished ones collapse under **History**. A
+local `marked_done` prerequisite that is not yet marked done shows its
+thread's activity. The dialog's `list` sets `includeActivity`, and only then
+does the owner read those threads; the result is never stored. A peer's
+prerequisite shows only `Not marked done · told at 10:42 PM` once its owner
+has told it:
+`Working · not marked done`, or `Idle since 10:41 PM · not marked done`,
+followed by `told at 10:42 PM` once PwrAgent has told that thread about the
+wait. An idle line means the work may be finished and not reported: use
+**Mark Done…**, or Settle the prerequisite thread. The
 prerequisite thread lists its dependents under **Waiting on this thread**,
 and every change notifies the waiting thread and each prerequisite thread.
 
@@ -700,7 +808,14 @@ delivery costs four commits and approximately 62 KB for registration through
 its card (~6.2 MB/day at 100 reminders). The card and the delivered claim
 share one commit. A marked-done wait costs five commits and approximately
 70 KB from registration through Mark Done and its card (~3.5 MB/day at 50
-waits); only the operator's or an agent's Mark Done writes. A rolling
+waits); only the operator's or an agent's Mark Done writes. Telling a
+prerequisite thread about its wait is one more commit per wait and
+prerequisite, about 8 KB of WAL, and a busy answer, later turns and idle
+events write nothing (`thread-dependency-prerequisite-notice`; 300 told
+prerequisites a day is about 2.5 MB/day). A peer's `record_notice` costs the
+waiting thread's owner the same single commit, and a repeat writes nothing
+(`thread-dependency-peer-notice-record`). Reading prerequisite activity for
+the dialog writes nothing. A rolling
 re-registration that supersedes its older wait costs the same two commits as
 any registration: the insert and the retirement share one transaction
 (about 25 KB of WAL; 300 worker turns a day is about 7 MB/day, with or without
