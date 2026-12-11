@@ -1,3 +1,4 @@
+import { selectedCodexSpeed } from "@pwragent/shared/codex-speed";
 import type { ModelSettingsRecent, ModelSettingsRecentsScope } from "@pwragent/shared/contracts/agent";
 import type { StateDb } from "./state-db.js";
 
@@ -24,8 +25,22 @@ function readEntry(value: unknown): ModelSettingsRecent | undefined {
   if (typeof candidate.backend !== "string" || candidate.backend.length === 0) {
     return undefined;
   }
+  const backend = candidate.backend as ModelSettingsRecent["backend"];
+  const serviceTier = typeof candidate.serviceTier === "string"
+    && candidate.serviceTier.length > 0
+    ? candidate.serviceTier
+    : undefined;
+  const fastMode = typeof candidate.fastMode === "boolean"
+    ? candidate.fastMode
+    : undefined;
+  // Speed belongs to Codex alone; canonicalize so equivalent encodings
+  // (`serviceTier: "priority"` + `fastMode: true` vs `fastMode: true`) share
+  // one stored shape and never duplicate or inflate the cap.
+  const speed = backend === "codex"
+    ? selectedCodexSpeed({ serviceTier, fastMode })
+    : "standard";
   return {
-    backend: candidate.backend as ModelSettingsRecent["backend"],
+    backend,
     ...(typeof candidate.model === "string" && candidate.model.length > 0
       ? { model: candidate.model }
       : {}),
@@ -33,14 +48,36 @@ function readEntry(value: unknown): ModelSettingsRecent | undefined {
       && candidate.reasoningEffort.length > 0
       ? { reasoningEffort: candidate.reasoningEffort }
       : {}),
-    ...(typeof candidate.serviceTier === "string"
-      && candidate.serviceTier.length > 0
-      ? { serviceTier: candidate.serviceTier }
-      : {}),
-    ...(typeof candidate.fastMode === "boolean"
-      ? { fastMode: candidate.fastMode }
-      : {}),
+    ...(speed === "fast" ? { fastMode: true } : {}),
+    ...(speed === "ultrafast" ? { serviceTier: "ultrafast" } : {}),
   };
+}
+
+/** Stable identity of a combination, so re-picking one bumps it to the front. */
+function recentKey(recent: ModelSettingsRecent): string {
+  return JSON.stringify([
+    recent.backend,
+    recent.model ?? "",
+    recent.reasoningEffort ?? "",
+    recent.backend === "codex" ? selectedCodexSpeed(recent) : "standard",
+  ]);
+}
+
+function dedupeEntries(entries: readonly ModelSettingsRecent[]): ModelSettingsRecent[] {
+  const merged: ModelSettingsRecent[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const key = recentKey(entry);
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    merged.push(entry);
+    if (merged.length >= MODEL_SETTINGS_RECENTS_CAP) {
+      break;
+    }
+  }
+  return merged;
 }
 
 function readAllScopes(
@@ -65,24 +102,13 @@ function readAllScopes(
       const entries = value
         .map((entry) => readEntry(entry))
         .filter((entry): entry is ModelSettingsRecent => entry !== undefined);
-      scopes[scope as ModelSettingsRecentsScope] = entries;
+      scopes[scope as ModelSettingsRecentsScope] = dedupeEntries(entries);
     }
     return scopes;
   } catch {
     // A corrupt value self-heals on the next record.
     return {};
   }
-}
-
-/** Stable identity of a combination, so re-picking one bumps it to the front. */
-function recentKey(recent: ModelSettingsRecent): string {
-  return JSON.stringify([
-    recent.backend,
-    recent.model ?? "",
-    recent.reasoningEffort ?? "",
-    recent.serviceTier ?? "",
-    recent.fastMode ?? false,
-  ]);
 }
 
 export function listModelSettingsRecents(
@@ -108,19 +134,6 @@ export function recordModelSettingsRecent(
   if (front && recentKey(front) === recentKey(incoming)) {
     return;
   }
-  const merged: ModelSettingsRecent[] = [];
-  const seen = new Set<string>();
-  for (const entry of [incoming, ...(scopes[scope] ?? [])]) {
-    const key = recentKey(entry);
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    merged.push(entry);
-    if (merged.length >= MODEL_SETTINGS_RECENTS_CAP) {
-      break;
-    }
-  }
-  scopes[scope] = merged;
+  scopes[scope] = dedupeEntries([incoming, ...(scopes[scope] ?? [])]);
   stateDb.setMeta(MODEL_SETTINGS_RECENTS_META_KEY, JSON.stringify(scopes));
 }
