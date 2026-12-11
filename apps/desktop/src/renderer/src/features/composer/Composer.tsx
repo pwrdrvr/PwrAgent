@@ -453,6 +453,7 @@ import {
 } from "./composer-command-chip";
 import type { ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
 import { ComposerTiptapInput } from "./ComposerTiptapInput";
+import { ComposerPeekBar } from "./ComposerPeekBar";
 import { ProjectDestinationCombobox } from "./ProjectDestinationCombobox";
 import {
   LaunchpadMachineChip,
@@ -18221,6 +18222,18 @@ function useComposerController(props: ComposerProps) {
             child: in Chromium, the row arriving there in the same frame as
             an `@` pick left the input with no box. See `.composer__input-wrap`
             in app.css. The row holds no controls to disable. */}
+        {isReviewComposerOpen ? null : (
+          <ComposerPeekBar
+            inputWrapRef={inputWrapRef}
+            attachmentCount={
+              imageAttachments.length
+              + visibleFileAttachments.length
+              + pdfPreviewReferences.length
+              + remoteFileUploads.uploads.length
+            }
+            onExpand={() => inputRef.current?.focus()}
+          />
+        )}
         {renderComposerDirectoryReferences()}
         {renderComposerFooter()}
         </div>

@@ -26,6 +26,7 @@ function controller(selected?: string): IntegratedTerminalsController {
     hiddenThreadKeys: new Set(),
     panes: [],
     heightByThread: {},
+    maximizedByThread: {},
     selectedByThread: selected ? { "codex:thread-a": selected } : {},
     pendingCommandBySession: {},
     selectTerminal: vi.fn(),
@@ -39,6 +40,7 @@ function controller(selected?: string): IntegratedTerminalsController {
     closeTerminal: vi.fn(),
     handleExit: vi.fn(),
     setHeight: vi.fn(),
+    setMaximized: vi.fn(),
   };
 }
 
@@ -58,6 +60,25 @@ describe("ThreadTerminalPanel", () => {
   afterEach(() => {
     cleanup();
     delete (window as unknown as { __pwragentHomeDir?: string }).__pwragentHomeDir;
+  });
+
+  it("maximizes from the grip by double-click or Enter, and a keyboard resize restores it", () => {
+    const terminals = controller("a");
+    const view = renderPanel(terminals, [pane("a")]);
+    const grip = () => screen.getByRole("separator", { name: /^Resize terminal/ });
+    fireEvent.doubleClick(grip());
+    expect(terminals.setMaximized).toHaveBeenLastCalledWith("codex:thread-a", true);
+    fireEvent.keyDown(grip(), { key: "Enter" });
+    expect(terminals.setMaximized).toHaveBeenLastCalledWith("codex:thread-a", true);
+
+    const maximized = { ...terminals, maximizedByThread: { "codex:thread-a": true } };
+    view.rerender(<ThreadTerminalPanel terminals={maximized} threadKey="codex:thread-a" panes={[pane("a")]} visible />);
+    expect(grip()).toHaveAccessibleName("Resize terminal, maximized");
+    fireEvent.doubleClick(grip());
+    expect(terminals.setMaximized).toHaveBeenLastCalledWith("codex:thread-a", false);
+    vi.mocked(terminals.setMaximized).mockClear();
+    fireEvent.keyDown(grip(), { key: "ArrowDown" });
+    expect(terminals.setMaximized).toHaveBeenCalledWith("codex:thread-a", false);
   });
 
   it("keeps default names when a sibling closes", () => {
