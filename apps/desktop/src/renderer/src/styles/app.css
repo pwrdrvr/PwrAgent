@@ -19601,6 +19601,12 @@ button.stack-display__thread,
   user-select: text;
 }
 
+/* The value after each name ("Path:", "Version:") reads a step brighter. */
+.settings-field__facts :is(code, strong) {
+  color: var(--text-secondary);
+  font: inherit;
+}
+
 .settings-field__control {
   display: flex;
   flex: 0 1 auto;

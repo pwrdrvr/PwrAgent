@@ -1953,7 +1953,7 @@ describe("SettingsScreen", () => {
     ).toBeInTheDocument();
 
     fireEvent.click(within(sections).getByRole("button", { name: "General" }));
-    expect(screen.getByRole("heading", { name: "Pasted images" })).toBeInTheDocument();
+    expect(screen.getByText("Pasted images", { selector: ".settings-group-label" })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "4096 patches" })).toHaveAttribute(
       "aria-checked",
       "true",
@@ -2953,7 +2953,7 @@ describe("SettingsScreen", () => {
       <SettingsScreen initialSection="general" settings={settings} />,
     );
 
-    const section = screen.getByRole("region", { name: "Markdown rendering" });
+    const section = screen.getByRole("region", { name: "Rendering" });
     const incrementalSwitch = within(section).getByRole("switch", {
       name: "Incremental rendering",
     });
@@ -6338,10 +6338,10 @@ describe("SettingsScreen", () => {
     const panel = screen.getByRole("heading", { name: "Git" }).closest("section")!;
     expect(within(panel).getByText("Available")).toBeInTheDocument();
     expect(within(panel).getByText("bundled")).toBeInTheDocument();
-    // The LFS line is the same mono fact line as Path and Version, not a
-    // bare span in the body font.
+    // The LFS line is a fact beside Path and Version, not a bare span in the
+    // body font.
     const lfsLine = within(panel).getByText("Git LFS:");
-    expect(lfsLine).toHaveClass("settings-pathrow__path");
+    expect(lfsLine.parentElement).toHaveClass("settings-field__facts");
     expect(within(lfsLine).getByText("3.7.1")).toBeInTheDocument();
     expect(within(panel).getByText("2.53.0 · LFS 3.7.1")).toBeInTheDocument();
     expect(within(panel).getByText("In use")).toBeInTheDocument();
@@ -12959,7 +12959,7 @@ describe("SettingsScreen search", () => {
     expect(searchField()).toHaveAttribute("aria-expanded", "true");
     const first = options()[0]!;
     expect(first).toHaveTextContent(QUIT);
-    expect(first).toHaveTextContent("General › Quit confirmation");
+    expect(first).toHaveTextContent("General › App");
     expect(first).toHaveAttribute("aria-selected", "true");
     expect(searchField()).toHaveAttribute("aria-activedescendant", first.id);
     expect(screen.getByRole("status")).toHaveTextContent(/^\d+ results?$/);
@@ -13012,7 +13012,7 @@ describe("SettingsScreen search", () => {
     render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
     // Collapse the card first: a revealed field must not stay behind its header.
     fireEvent.click(screen.getByRole("button", { name: "General" }));
-    const header = await screen.findByRole("button", { name: /Quit confirmation/ });
+    const header = await screen.findByRole("button", { name: "App" });
     fireEvent.click(header);
     expect(header).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(screen.getByRole("button", { name: "About" }));
@@ -13023,7 +13023,7 @@ describe("SettingsScreen search", () => {
 
     const control = await screen.findByRole("switch", { name: QUIT });
     await waitFor(() => expect(control).toHaveFocus());
-    expect(screen.getByRole("button", { name: /Quit confirmation/ })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "App" })).toHaveAttribute("aria-expanded", "true");
     expect(control.closest(".settings-field")).toHaveAttribute("data-search-revealed");
     // The results stay, so another one is a keystroke away.
     expect(options()[0]).toHaveClass("is-opened");

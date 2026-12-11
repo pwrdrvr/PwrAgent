@@ -46,7 +46,7 @@ function settingsState(): DesktopSettingsState {
  *  switches, and card titles. */
 function renderedNames(content: Element): Set<string> {
   return new Set([
-    ...[...content.querySelectorAll(".settings-field__label > span:first-child")].map((element) => element.textContent ?? ""),
+    ...[...content.querySelectorAll(".settings-field__title > span:first-child")].map((element) => element.textContent ?? ""),
     ...[...content.querySelectorAll("[role='switch'][aria-label]")].map((element) => element.getAttribute("aria-label") ?? ""),
     ...[...content.querySelectorAll(".settings-panel h2")].map((element) => element.textContent ?? ""),
   ]);

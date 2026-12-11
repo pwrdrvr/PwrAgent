@@ -211,13 +211,13 @@ export function GitToolSection(props: {
             selected?.command || selected?.version || selected?.lfsVersion ? (
               <>
                 {selected?.command ? (
-                  <span>Path: {selected.command}</span>
+                  <span>Path: <code>{selected.command}</code></span>
                 ) : null}
                 {selected?.version ? (
-                  <span>Version: {selected.version}</span>
+                  <span>Version: <code>{selected.version}</code></span>
                 ) : null}
                 {selected?.lfsVersion ? (
-                  <span>Git LFS: {selected.lfsVersion}</span>
+                  <span>Git LFS: <code>{selected.lfsVersion}</code></span>
                 ) : null}
               </>
             ) : undefined
@@ -684,10 +684,10 @@ export function GhToolSection(props: {
             resolvedCommand || resolvedVersion || status?.account
               || (status?.installed && status.scopes.length > 0) ? (
               <>
-                {resolvedCommand ? <span>Path: {resolvedCommand}</span> : null}
-                {resolvedVersion ? <span>Version: {resolvedVersion}</span> : null}
+                {resolvedCommand ? <span>Path: <code>{resolvedCommand}</code></span> : null}
+                {resolvedVersion ? <span>Version: <code>{resolvedVersion}</code></span> : null}
                 {status?.account ? (
-                  <span>Signed in as {status.account}</span>
+                  <span>Signed in as <strong>{status.account}</strong></span>
                 ) : null}
                 {status?.installed && status.scopes.length > 0 ? (
                   <span>Scopes: {status.scopes.join(", ")}</span>
