@@ -65,15 +65,18 @@ const FONT_PICKER_CLASS = "settings-select settings-select--chip";
 const DEFAULT_GROUP = "PwrAgent";
 const INSTALLED_GROUP = "Installed on this computer";
 const MISSING_GROUP = "Not installed";
+/* A saved family while the installed list is loading or cannot be read:
+   whether it is installed is not known, so it is not filed under either. */
+const SAVED_GROUP = "Saved";
 
 export type InstalledFonts =
   | { status: "loading" }
   | { status: "ready"; families: readonly string[] }
   | { status: "unavailable" };
 
-/** The installed families, read once per window and shared with the
- *  terminal's Nerd Font lookup. A runtime without the API says so on the
- *  first render rather than showing a list that will never load. */
+/** The installed families, read once per window and shared by every font
+ *  picker. A runtime without the API says so on the first render rather
+ *  than showing a list that will never load. */
 function useInstalledFonts(): InstalledFonts {
   const [state, setState] = useState<InstalledFonts>(() =>
     canListInstalledFonts() ? { status: "loading" } : { status: "unavailable" },
@@ -122,7 +125,7 @@ export function fontFamilyOptions(input: {
           group: MISSING_GROUP,
           description: "The default draws until this font is installed",
         }
-        : { value: input.current, label: input.current, group: INSTALLED_GROUP },
+        : { value: input.current, label: input.current, group: SAVED_GROUP },
     );
   }
   for (const family of families) {
@@ -133,12 +136,17 @@ export function fontFamilyOptions(input: {
 
 const DEFAULT_FAMILY = "Geist Sans";
 
-function installedFontsHelp(installed: InstalledFonts): string | undefined {
+function installedFontsHelp(
+  installed: InstalledFonts,
+  family: string,
+): string | undefined {
   switch (installed.status) {
     case "loading":
       return "Listing the fonts installed on this computer…";
     case "unavailable":
-      return "This computer's fonts could not be listed, so only the default is offered.";
+      return family
+        ? "This computer's fonts could not be listed, so only the default and the saved font are offered."
+        : "This computer's fonts could not be listed, so only the default is offered.";
     case "ready":
       return undefined;
   }
@@ -165,7 +173,7 @@ function fontFieldHelp(input: {
   family: string;
   fallback: string;
 }): string | undefined {
-  const listHelp = installedFontsHelp(input.installed);
+  const listHelp = installedFontsHelp(input.installed, input.family);
   if (listHelp) return listHelp;
   if (isMissing(input.installed, input.family)) {
     return `${input.family} isn't installed on this computer, so ${input.fallback} draws instead.`;

@@ -261,6 +261,33 @@ describe("Appearance fonts and text sizes", () => {
     ).toEqual(["Geist Sans"]);
   });
 
+  it("files a saved font under Saved, not Installed, when the list can't be read", async () => {
+    const { fontFamilyOptions } = await import("../FontSettings");
+    const defaultOption = { value: "", label: "Geist Sans" };
+    for (const installed of [
+      { status: "unavailable" as const },
+      { status: "loading" as const },
+    ]) {
+      expect(
+        fontFamilyOptions({ defaultOption, installed, current: "Comic Neue" })
+          .map((option) => [option.label, option.group]),
+      ).toEqual([
+        ["Geist Sans", "PwrAgent"],
+        ["Comic Neue", "Saved"],
+      ]);
+    }
+
+    const FontSettings = await loadFontSettings();
+    render(
+      <FontSettings appearanceController={controller({ interfaceFamily: "Comic Neue" })} />,
+    );
+    expect(
+      screen.getByText(
+        "This computer's fonts could not be listed, so only the default and the saved font are offered.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("captions the editor preview", async () => {
     const FontSettings = await loadFontSettings();
     render(<FontSettings appearanceController={controller()} />);

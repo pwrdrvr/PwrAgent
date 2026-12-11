@@ -382,6 +382,10 @@
      section; `menu-text-size-contract.test.ts` lists the families. */
   --menu-text-offset: 0px;
   --menu-row-offset: 0px;
+  /* Settings field rows: the label column every `.settings-field` lays its
+     control beside. Shared so a row that is not a field (the Appearance
+     editor preview) keeps its sample under the controls. */
+  --settings-field-label-column: 220px;
 
   /* The two body weights a rule names outright. They are tokens, not
      numbers, because the interface weight (Settings → General → Appearance)
@@ -19463,7 +19467,7 @@ button.stack-display__thread,
    (inputs, selects, paths); compact controls use `--trailing` below. */
 .settings-field {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: var(--settings-field-label-column) minmax(0, 1fr);
   align-items: start;
   gap: 6px 24px;
   padding: 14px 18px;
@@ -21466,7 +21470,7 @@ button.stack-display__thread,
    caption in the label column and the sample under the controls. */
 .font-preview {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: var(--settings-field-label-column) minmax(0, 1fr);
   align-items: start;
   gap: 6px 24px;
   margin: 0;

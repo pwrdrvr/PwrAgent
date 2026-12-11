@@ -292,7 +292,7 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
     [updateAxis],
   );
 
-  /* Fonts are one object of five fields, so the keyed updater's identity
+  /* Fonts are one object of six fields, so the keyed updater's identity
      check cannot see a change. Merge, keep only the fields that differ, and
      persist those alone, for the same multi-window reason as `persist`. */
   const setFonts = useCallback((patch: Partial<FontsPreference>) => {
