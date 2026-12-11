@@ -4,6 +4,8 @@ import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connect
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
+import { DEFAULT_APPEARANCE } from "../src/renderer/src/lib/appearance";
+import type { AppearanceController } from "../src/renderer/src/lib/useAppearance";
 import { createSettingsSnapshot } from "../src/renderer/src/test/settings-snapshot";
 import {
   checkFocusRingContainment,
@@ -207,6 +209,23 @@ declare global {
 }
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
 
+// `?appearance=1`: General draws its Appearance card, which needs a live
+// appearance controller. The setters change nothing; the card is under test.
+const appearanceController: AppearanceController | undefined = params.get("appearance") === "1"
+  ? {
+      appearance: { ...DEFAULT_APPEARANCE, resolvedTheme: "dark" },
+      setTheme: () => undefined,
+      setDarkTheme: () => undefined,
+      setLightTheme: () => undefined,
+      setDensity: () => undefined,
+      setSidebarTextSize: () => undefined,
+      setTranscriptTextSize: () => undefined,
+      setCalmMotion: () => undefined,
+      setFonts: () => undefined,
+      setAppearance: () => undefined,
+    }
+  : undefined;
+
 // Settings fills a window-height flex parent in the app, which is what bounds
 // the nav's lane; without one the lane grows to its content and never scrolls.
 const root = document.getElementById("root")!;
@@ -218,6 +237,7 @@ function renderSection(section: SettingsSection | null) {
   reactRoot.render(
     <SettingsScreen
       key={section ?? "default"}
+      appearanceController={section ? appearanceController : undefined}
       desktopApi={section ? desktopApi : undefined}
       initialSection={section ?? undefined}
       settings={settings}

@@ -84,7 +84,7 @@ async function measureCompactRows(page: Page, pane: string): Promise<CompactRow[
     const style = getComputedStyle(field);
     return [{
       pane: paneId,
-      label: label.firstElementChild?.textContent ?? "",
+      label: label.querySelector(":scope > .settings-field__title > span")?.textContent ?? "",
       kind,
       fieldRight: fieldRect.right - Number.parseFloat(style.paddingRight),
       controlLeft: controlRect.left,
@@ -187,11 +187,122 @@ test("a lone button in a field keeps its own width", async ({ page }) => {
   await openPane(page, "general", 1440);
   const button = page.getByRole("button", { name: "Clear acknowledgment" });
   await expect(button).toBeVisible();
-  const [buttonWidth, columnWidth] = await button.evaluate((element) => [
+  const [buttonWidth, rowWidth] = await button.evaluate((element) => [
     element.getBoundingClientRect().width,
-    element.closest(".settings-field__control")!.getBoundingClientRect().width,
+    element.closest(".settings-field")!.getBoundingClientRect().width,
   ]);
-  expect(buttonWidth).toBeLessThan(columnWidth / 2);
+  expect(buttonWidth).toBeLessThan(rowWidth / 2);
+});
+
+// The row grammar: every field names one of three layouts, and each layout
+// has one place for its control. A trailing or value row ends at what it
+// shows, so the row carries no empty tail; a stacked row starts its control
+// under the label. The chrome above the rows says nothing twice: no chip that
+// only reads "default", no card eyebrow that repeats the pane's.
+type FieldLayout = {
+  pane: string;
+  label: string;
+  layouts: string[];
+  besideLabel: boolean;
+  contentRight: number;
+  contentLeft: number;
+  fieldRight: number;
+  labelLeft: number;
+};
+
+async function measureFieldLayouts(page: Page, pane: string): Promise<FieldLayout[]> {
+  return page.locator(".settings-content .settings-field").evaluateAll((fields, paneId) => fields.flatMap((field) => {
+    const label = field.querySelector(":scope > .settings-field__label");
+    const column = field.querySelector(":scope > .settings-field__control");
+    const fieldRect = field.getBoundingClientRect();
+    if (!label || !column || fieldRect.width === 0) return [];
+    const labelRect = label.getBoundingClientRect();
+    // What the control column holds: its elements' boxes and its text, not
+    // the column itself.
+    let contentLeft = Infinity;
+    let contentRight = -Infinity;
+    const take = (rect: DOMRect) => {
+      if (rect.width === 0 || rect.height === 0) return;
+      contentLeft = Math.min(contentLeft, rect.left);
+      contentRight = Math.max(contentRight, rect.right);
+    };
+    for (const element of column.querySelectorAll("*")) take(element.getBoundingClientRect());
+    const walker = document.createTreeWalker(column, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent?.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) take(rect);
+    }
+    if (contentRight === -Infinity) return [];
+    const columnRect = column.getBoundingClientRect();
+    return [{
+      pane: paneId,
+      label: label.querySelector(":scope > .settings-field__title > span")?.textContent
+        ?? label.textContent?.trim().slice(0, 40) ?? "",
+      layouts: [...field.classList].filter((name) => name.startsWith("settings-field--")),
+      besideLabel: columnRect.top < labelRect.bottom - 0.5,
+      contentRight,
+      contentLeft,
+      fieldRight: fieldRect.right - Number.parseFloat(getComputedStyle(field).paddingRight),
+      labelLeft: labelRect.left,
+    }];
+  }), pane);
+}
+
+function layoutProblems(fields: FieldLayout[]) {
+  return fields.flatMap((field) => {
+    const layouts = field.layouts.filter((name) => ["settings-field--trailing", "settings-field--value", "settings-field--stacked"].includes(name));
+    if (layouts.length !== 1) return [{ pane: field.pane, label: field.label, problem: `layouts: ${field.layouts.join(" ") || "none"}` }];
+    const layout = layouts[0]!.slice("settings-field--".length);
+    if (layout === "stacked" || !field.besideLabel) {
+      if (field.besideLabel) return [{ pane: field.pane, label: field.label, problem: "stacked control beside the label" }];
+      return Math.abs(field.contentLeft - field.labelLeft) <= 1
+        ? []
+        : [{ pane: field.pane, label: field.label, problem: `${layout} control does not start under the label` }];
+    }
+    return Math.abs(field.contentRight - field.fieldRight) <= 1
+      ? []
+      : [{ pane: field.pane, label: field.label, problem: `${layout} row ends ${Math.round(field.fieldRight - field.contentRight)}px short of its edge` }];
+  });
+}
+
+test("every field row follows its layout, and card chrome says nothing twice", async ({ page }) => {
+  test.setTimeout(150_000);
+  const problems = new Map<number, ReturnType<typeof layoutProblems>>();
+  const counts = new Map<number, number>();
+  const repeated: Array<{ pane: string; text: string }> = [];
+  for (const width of [...WINDOW_WIDTHS].sort((a, b) => b - a)) {
+    await openPane(page, PANES[0], width);
+    const found: FieldLayout[] = [];
+    for (const id of PANES) {
+      await page.evaluate((section) => window.settingsNavFixture!.selectSection(section), id);
+      await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
+      await settle(page);
+      found.push(...await measureFieldLayouts(page, id));
+      if (width !== WINDOW_WIDTHS[0]) continue;
+      repeated.push(...await page.locator(".settings-content").evaluate((content, paneId) => {
+        const paneEyebrow = content.querySelector(".settings-head__eyebrow")?.textContent?.trim().toLowerCase();
+        const chrome = [
+          ...[...content.querySelectorAll(".settings-section__header-main > .eyebrow")]
+            .filter((eyebrow) => eyebrow.textContent?.trim().toLowerCase() === paneEyebrow)
+            .map((eyebrow) => `eyebrow ${eyebrow.textContent}`),
+          ...[...content.querySelectorAll(".settings-source, .settings-card__chip")]
+            .filter((chip) => chip.textContent?.trim().toLowerCase() === "default")
+            .map((chip) => `chip ${chip.textContent}`),
+        ];
+        return chrome.map((text) => ({ pane: paneId, text }));
+      }, id));
+    }
+    counts.set(width, found.length);
+    problems.set(width, layoutProblems(found));
+  }
+  for (const [width, count] of counts) {
+    // A handful means the panes did not load and every rule passed on nothing.
+    expect.soft(count, `field rows at ${width}px`).toBeGreaterThan(150);
+    expect.soft(problems.get(width), `field layout problems at ${width}px`).toEqual([]);
+  }
+  expect.soft(repeated, "repeated card chrome").toEqual([]);
 });
 
 test("hover lifts an off switch's edge and leaves an on switch's accent edge alone", async ({ page }) => {
