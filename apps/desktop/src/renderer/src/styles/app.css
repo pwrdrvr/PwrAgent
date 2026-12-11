@@ -45210,18 +45210,43 @@ div.composer-error-row__toggle {
   border-color: var(--danger-border);
 }
 
+/* One row: the verb, the chip, any status chip, then copy and the time.
+   A wrapping row pushed the time onto a line of its own whenever the chip
+   fit beside the verb but not beside the verb and the time. Now the chip
+   gives up width first, eliding its title down to a readable floor; only
+   past that floor (a narrow Star Map card) does the verb elide too. */
 .transcript-launched-todo__header {
   display: flex;
-  flex-wrap: wrap;
   min-width: 0;
   align-items: center;
   gap: 8px;
 }
 
+/* A zero basis keeps the chip out of the shrink: it only grows, up to its
+   whole title, into the room the verb and the time leave. */
+.transcript-launched-todo__header > .thread-chip-group,
+.transcript-launched-todo__header > .thread-chip {
+  flex: 1 1 0;
+  min-width: 80px;
+  max-width: max-content;
+}
+
+/* Past the chip's floor the verb and the status chip share the shortfall. */
+.transcript-launched-todo__header > .rail-chip {
+  min-width: 0;
+}
+
+.transcript-launched-todo__status-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .transcript-launched-todo__toggle,
 .transcript-launched-todo__label {
   display: inline-flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   align-items: center;
   gap: 6px;
   color: var(--text-secondary);
@@ -45250,19 +45275,24 @@ div.composer-error-row__toggle {
 
 .transcript-launched-todo__icon {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   color: var(--text-muted);
 }
 
 .transcript-launched-todo__verb {
+  min-width: 0;
+  overflow: hidden;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .transcript-launched-todo__meta {
   display: inline-flex;
-  min-width: 0;
+  flex: 0 0 auto;
   margin-left: auto;
   align-items: center;
   gap: 8px;
@@ -45400,8 +45430,11 @@ div.composer-error-row__toggle {
   gap: 12px;
 }
 
+/* A path or URL with no break point wraps inside the copy instead of
+   running under the time beside it. */
 .transcript-plan__copy {
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .transcript-plan__summary,
