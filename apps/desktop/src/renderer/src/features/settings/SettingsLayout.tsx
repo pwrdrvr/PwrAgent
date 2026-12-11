@@ -80,8 +80,13 @@ export function isDefaultSource(source: ReactNode): boolean {
   return source === "default";
 }
 
-function cardEyebrow(eyebrow: string | undefined, paneEyebrow: string | undefined): string | undefined {
-  return eyebrow && eyebrow.toLowerCase() !== paneEyebrow?.toLowerCase() ? eyebrow : undefined;
+/** A header drops an eyebrow that a label above it already says: the pane
+ *  head's, or the group's around a grouped card. */
+function cardEyebrow(
+  eyebrow: string | undefined,
+  eyebrowsAbove: readonly string[] | undefined,
+): string | undefined {
+  return eyebrow && !eyebrowsAbove?.includes(eyebrow.toLowerCase()) ? eyebrow : undefined;
 }
 
 export function settingsChipClassName(kind?: SettingsChipTone): string {
@@ -115,8 +120,10 @@ type SettingsSectionPaneContextValue = {
   /** `focusSection` for a search result: not recorded as a nav request. */
   revealSection: (slug: string) => boolean;
   paneId: string;
-  /** The pane head's eyebrow. A card whose own eyebrow repeats it drops it. */
-  paneEyebrow: string | undefined;
+  /** Lowercased eyebrows that already label this stack's cards: an
+   *  enclosing stack's, the group's that owns this stack, and this pane
+   *  head's. A card whose own eyebrow repeats one drops it. */
+  eyebrowsAbove: readonly string[];
   setPaneEyebrow: (eyebrow: string | undefined) => void;
   registerSection: (section: SettingsSectionRegistration) => () => void;
   registeredSections: SettingsSectionRegistration[];
@@ -146,6 +153,9 @@ export function SettingsSectionStack(props: {
   "aria-label": string;
   children: ReactNode;
   paneId: string;
+  /** The eyebrow of the container that owns this stack (a group's), which
+   *  its cards should not repeat. */
+  eyebrow?: string;
   /** Section slug the nav wants brought into view (see `SettingsSection`'s
    *  `sectionId`). Scrolls, expands if collapsed, and focuses its header.
    *  Re-honored whenever the value changes, so clicking the same nav child
@@ -159,6 +169,13 @@ export function SettingsSectionStack(props: {
     Record<string, boolean>
   >(() => savedCollapsedSectionsByPane.get(props.paneId) ?? {});
   const [paneEyebrow, setPaneEyebrow] = useState<string | undefined>();
+  const outerEyebrows = useContext(SettingsSectionPaneContext)?.eyebrowsAbove;
+  const eyebrowsAbove = useMemo(
+    () => [...(outerEyebrows ?? []), props.eyebrow, paneEyebrow]
+      .filter((label): label is string => Boolean(label))
+      .map((label) => label.toLowerCase()),
+    [outerEyebrows, paneEyebrow, props.eyebrow],
+  );
   const didRestoreFocusRef = useRef(false);
   const requestedFocusRef = useRef<string | undefined>(undefined);
   const stackRef = useRef<HTMLElement | null>(null);
@@ -393,7 +410,7 @@ export function SettingsSectionStack(props: {
       expandSection,
       focusSection,
       paneId: props.paneId,
-      paneEyebrow,
+      eyebrowsAbove,
       setPaneEyebrow,
       revealSection,
       registerSection,
@@ -409,7 +426,7 @@ export function SettingsSectionStack(props: {
       expandAll,
       expandSection,
       focusSection,
-      paneEyebrow,
+      eyebrowsAbove,
       props.paneId,
       revealSection,
       registerSection,
@@ -527,7 +544,7 @@ export function SettingsSection(props: {
   // "Git" over a Git card on the Git pane repeats the pane head. The same
   // card on another pane (Applications) keeps it: there it says where the
   // card comes from.
-  const eyebrow = cardEyebrow(props.eyebrow, pane?.paneEyebrow);
+  const eyebrow = cardEyebrow(props.eyebrow, pane?.eyebrowsAbove);
   const chip = isDefaultSource(props.chip) ? undefined : props.chip;
 
   const parentScope = useSettingsRevealScope();
@@ -711,7 +728,8 @@ export function SettingsSectionGroup(props: {
   const groupRef = useRef<HTMLElement | null>(null);
   const headerRef = useRef<HTMLDivElement | null>(null);
   const parentScope = useSettingsRevealScope();
-  const eyebrow = cardEyebrow(props.eyebrow, useContext(SettingsSectionPaneContext)?.paneEyebrow);
+  const eyebrow = cardEyebrow(props.eyebrow, useContext(SettingsSectionPaneContext)?.eyebrowsAbove);
+  const chip = isDefaultSource(props.chip) ? undefined : props.chip;
   const groupId = props.groupId;
   const revealScope = useMemo<SettingsRevealScope>(() => ({
     expand: () => {
@@ -784,7 +802,7 @@ export function SettingsSectionGroup(props: {
           ) : null}
         </div>
         <span className="settings-section__header-actions">
-          {props.chip ? <span className={chipClass}>{props.chip}</span> : null}
+          {chip ? <span className={chipClass}>{chip}</span> : null}
         </span>
       </div>
       <div
@@ -797,6 +815,7 @@ export function SettingsSectionGroup(props: {
           <SettingsRevealScopeProvider scope={revealScope}>
             <SettingsSectionStack
               aria-label={props["aria-label"] ?? props.title}
+              eyebrow={props.eyebrow}
               paneId={`${props.groupId}-nested`}
             >
               {props.children}

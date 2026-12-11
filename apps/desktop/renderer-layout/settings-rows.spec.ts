@@ -198,7 +198,7 @@ test("a lone button in a field keeps its own width", async ({ page }) => {
 // has one place for its control. A trailing or value row ends at what it
 // shows, so the row carries no empty tail; a stacked row starts its control
 // under the label. The chrome above the rows says nothing twice: no chip that
-// only reads "default", no card eyebrow that repeats the pane's. A hub index's
+// only reads "default", no card eyebrow that repeats the pane's or its group's. A hub index's
 // rows keep the card's inset, and a control group keeps its source order.
 type FieldLayout = {
   pane: string;
@@ -285,14 +285,28 @@ test("every field row follows its layout, and card chrome says nothing twice", a
         await expandAll.first().click();
         await page.waitForTimeout(250);
       }
+      // So do groups, which Expand all leaves alone.
+      const collapsedGroups = page.locator(
+        ".settings-content .settings-section-group.settings-panel--is-collapsed > .settings-panel__header",
+      );
+      while (await collapsedGroups.count()) {
+        await collapsedGroups.first().click();
+        await page.waitForTimeout(250);
+      }
       await settle(page);
       found.push(...await measureFieldLayouts(page, id));
       if (width !== WINDOW_WIDTHS[0]) continue;
       repeated.push(...await page.locator(".settings-content").evaluate((content, paneId) => {
-        const paneEyebrow = content.querySelector(".settings-head__eyebrow")?.textContent?.trim().toLowerCase();
+        const label = (element: Element | null | undefined) => element?.textContent?.trim().toLowerCase();
+        const paneEyebrow = label(content.querySelector(".settings-head__eyebrow"));
         const chrome = [
+          // Neither the pane head's eyebrow nor, inside a group, the group's.
           ...[...content.querySelectorAll(".settings-section__header-main > .eyebrow")]
-            .filter((eyebrow) => eyebrow.textContent?.trim().toLowerCase() === paneEyebrow)
+            .filter((eyebrow) => {
+              const group = eyebrow.closest(".settings-panel")?.parentElement?.closest(".settings-section-group");
+              const groupEyebrow = label(group?.querySelector(":scope > .settings-panel__header .eyebrow"));
+              return [paneEyebrow, groupEyebrow].includes(label(eyebrow));
+            })
             .map((eyebrow) => `eyebrow ${eyebrow.textContent}`),
           ...[...content.querySelectorAll(".settings-source, .settings-card__chip")]
             .filter((chip) => chip.textContent?.trim().toLowerCase() === "default")
