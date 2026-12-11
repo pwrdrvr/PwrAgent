@@ -126,10 +126,27 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const hiddenThreadKeys = useMemo(() => new Set(sessions
     .filter((session) => session.panelHidden && !sessions.some((other) => other.threadKey === session.threadKey && !other.panelHidden))
     .map((session) => session.threadKey)), [sessions]);
-  const isPanelOpen = useCallback((threadKey: string) =>
-    sessions.some((session) => session.threadKey === threadKey && !session.panelHidden)
-      || Object.values(localPanes).some((pane) => pane.threadKey === threadKey && !pane.hidden),
-  [sessions, localPanes]);
+  const openThreadKeys = useMemo(() => new Set([
+    ...sessions.filter((session) => !session.panelHidden).map((session) => session.threadKey),
+    ...Object.values(localPanes).filter((pane) => !pane.hidden).map((pane) => pane.threadKey),
+  ]), [sessions, localPanes]);
+  const isPanelOpen = useCallback((threadKey: string) => openThreadKeys.has(threadKey), [openThreadKeys]);
+  // A terminal that closes, by any path (the toggle, its last tab closing,
+  // the panel hiding itself), ends its maximize and reopens at its own
+  // height. Only an open-to-closed change counts: Maximize Terminal on a
+  // closed panel sets maximize before the panel has opened.
+  const previousOpenRef = useRef<ReadonlySet<string>>(openThreadKeys);
+  useEffect(() => {
+    const previous = previousOpenRef.current;
+    previousOpenRef.current = openThreadKeys;
+    setMaximizedByThread((current) => {
+      const closed = Object.keys(current).filter((key) => previous.has(key) && !openThreadKeys.has(key));
+      if (closed.length === 0) return current;
+      const next = { ...current };
+      for (const key of closed) delete next[key];
+      return next;
+    });
+  }, [openThreadKeys]);
 
   const selectTerminal = useCallback((threadKey: string, sessionId: string) => {
     selectedRef.current = { ...selectedRef.current, [threadKey]: sessionId };

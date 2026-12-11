@@ -41,8 +41,7 @@ export function useThreadTerminalLayout({
   const maximized = Boolean(threadKey && open && terminals.maximizedByThread[threadKey]);
   const toggle = useEventCallback(() => {
     if (!threadKey || disabled) return;
-    // Closing the terminal ends its maximize; it reopens at its own height.
-    if (open) terminals.setMaximized(threadKey, false);
+    // Closing ends a maximize: the controller clears it on any close.
     terminals.togglePanel(threadKey, cwd, remote);
   });
   const toggleMaximized = useEventCallback(() => {

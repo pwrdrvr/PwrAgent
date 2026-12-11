@@ -90,6 +90,14 @@ export function useThreadColumnFit(column: HTMLElement | null, {
 }): ThreadColumnFitState {
   const [peek, setPeek] = useState(false);
   const fitRef = useRef<ColumnFit>(NO_COLUMN_FIT);
+  // The fit runs every frame something resizes; only a change of fold is
+  // worth a React update (and an update outside it is an unowned render).
+  const peekRef = useRef(false);
+  const updatePeek = (next: boolean) => {
+    if (peekRef.current === next) return;
+    peekRef.current = next;
+    setPeek(next);
+  };
 
   useEffect(() => {
     if (!column) return;
@@ -153,7 +161,7 @@ export function useThreadColumnFit(column: HTMLElement | null, {
         && height(transcript) < COLUMN_FIT_SHORT_TRANSCRIPT_LINES * lineHeight;
       if (short) column.setAttribute(SHORT_ATTRIBUTE, "");
       else column.removeAttribute(SHORT_ATTRIBUTE);
-      setPeek(fit.steps.includes("peek"));
+      updatePeek(fit.steps.includes("peek"));
     };
 
     function schedule() {
@@ -182,6 +190,7 @@ export function useThreadColumnFit(column: HTMLElement | null, {
     fitRef.current = NO_COLUMN_FIT;
     column.removeAttribute(MAXIMIZED_ATTRIBUTE);
     column.removeAttribute(SHORT_ATTRIBUTE);
+    updatePeek(false);
   }, [column]);
 
   return useMemo(() => ({ peek }), [peek]);
