@@ -479,7 +479,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       : peerHostHint)
                     : project.path;
                   const localOnlyLabel = project.isGitRepository && !project.origin ? "Local only" : undefined;
-                  const projectStatus = localOnlyLabel && !readError && !count
+                  const projectStatus = localOnlyLabel && !readError && count === 0
                     ? "No local work yet"
                     : count !== undefined
                     ? `${count} ${count === 1 ? "PR" : "PRs"}`

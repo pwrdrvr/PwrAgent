@@ -30,6 +30,27 @@ async function createTempDb() {
   return { dir, db, store: new SqliteFactoryAutopilotStore(db) };
 }
 
+it("fences a policy write when project resolution outlives Factory ownership", async () => {
+  const { store } = await createTempDb();
+  let held = true;
+  const updateLocalPolicy = vi.fn(async () => {});
+  const runtime = createOwnerFactoryAutopilot({
+    store,
+    leaseHeld: () => held,
+    resolveProjectDir: async () => {
+      held = false;
+      return "/example/aster";
+    },
+    updateLocalPolicy,
+  });
+  await expect(runtime.command({
+    action: "update_local_policy",
+    projectKey: "directory:/example/aster",
+    patch: { autopilotMode: "semi_auto" },
+  })).rejects.toThrow(/active owner lease/);
+  expect(updateLocalPolicy).not.toHaveBeenCalled();
+});
+
 async function git(cwd: string, args: string[]) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
   return await runGitCommand(cwd, args, {

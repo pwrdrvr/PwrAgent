@@ -1,4 +1,6 @@
 {
+  "factory-dispatch-handoff-receipt": {"commits": 3, "note": "One dispatch reservation, one accepted issue and execution lease batch, and one reservation release", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},
+  "factory-profile-timed-recovery": {"commits": 2, "note": "One commit to observe the dead Factory owner and establish grace, one to acquire, zero on the next idle sweep", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},
   "factory-profile-owner-lifecycle": {"commits": 3, "note": "Factory acquisition, explicit takeover, and release each commit once", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},
   "thread-dependency-peer-notice-record": {"commits": 1, "note": "A peer records that it told its prerequisite thread about a marked-done wait, then repeats it, then 10 PR events: one commit per wait and prerequisite, ever.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "thread-dependency-prerequisite-notice": {"commits": 1, "note": "Telling one marked-done prerequisite thread about its wait, after a busy answer, then 20 later turn ends and 20 idle events: one commit per wait and prerequisite, ever. Worker-paced: at about 8 KB of WAL each, 300 told prerequisites a day is ~2.5 MB/day.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

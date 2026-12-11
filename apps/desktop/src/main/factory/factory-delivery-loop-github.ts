@@ -203,6 +203,7 @@ export interface ObservedDeliveryLoopTaskStatus {
 }
 
 export interface FactoryDeliveryLoopGithubClientOptions {
+  requireAutoMergeOwner?: () => void;
   requestGithub: ForgeCiClient["requestGithub"];
   resolveRepository: (projectKey: string) => Promise<ForgeRepository | undefined>;
   isGithubEnabled?: () => boolean;
@@ -1512,6 +1513,7 @@ export function createFactoryDeliveryLoopGithubClient(
             query: ENABLE_AUTO_MERGE_MUTATION,
             variables: { pullRequestId, expectedHeadOid: headOid },
           },
+          beforeDispatch: options.requireAutoMergeOwner,
         },
         signal,
       );

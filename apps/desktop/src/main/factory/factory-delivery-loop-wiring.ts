@@ -683,6 +683,7 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     issue: FactoryDeliveryLoopIssueInput;
     action: FactoryDeliveryLoopPlannedAction;
     policy?: FactoryPolicy;
+    reserveDispatch?: () => void;
     /** Existing owning thread reference to continue for worktree-backed fix/continuation turns. */
     existingThreadId?: string;
     /** Existing isolated worktree path bound to `existingThreadId`, when known. */
@@ -1492,7 +1493,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           subtasks,
         }),
     } : {}),
-    dispatchTask: async ({ projectKey, action, issue, policy, config }) => {
+    dispatchTask: async ({ projectKey, action, issue, policy, config, reserveDispatch }) => {
       const projectDir = projectDirFromKey(projectKey);
       if (!projectDir) {
         throw new Error(`Cannot dispatch delivery loop task: projectKey '${projectKey}' has no local directory.`);
@@ -1521,6 +1522,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         prompt,
         issue,
         action,
+        reserveDispatch,
         ...(policy ? { policy } : {}),
         ...(existingThreadId ? { existingThreadId } : {}),
         ...(existingWorktreePath ? { existingWorktreePath } : {}),

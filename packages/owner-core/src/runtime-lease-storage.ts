@@ -36,6 +36,10 @@ export type MessagingLeaseAcquireResult =
   | { acquired: true; lease: MessagingRuntimeLeaseRecord }
   | { acquired: false; reason: "held"; holder: MessagingRuntimeLeaseRecord };
 
+export type FactoryTakeoverBlocker = "provider_owner" | "dispatch_pending";
+export type FactoryLeaseAcquireResult = MessagingLeaseAcquireResult
+  | { acquired: false; reason: FactoryTakeoverBlocker; holder: MessagingRuntimeLeaseRecord };
+
 export type FederationRuntimeLeaseRecord = MessagingRuntimeLeaseRecord;
 export type FederationLeaseAcquireResult = MessagingLeaseAcquireResult;
 export type McpConnectionsRuntimeLeaseRecord = MessagingRuntimeLeaseRecord;
@@ -77,7 +81,9 @@ export interface RuntimeLeaseStorage {
   acquireFederationLease(params: RuntimeLeaseAcquisition): FederationLeaseAcquireResult;
   acquireMcpConnectionsLease(params: RuntimeLeaseAcquisition): McpConnectionsLeaseAcquireResult;
   acquireBackgroundLease(params: RuntimeLeaseAcquisition): BackgroundLeaseAcquireResult;
-  acquireFactoryLease(params: RuntimeLeaseAcquisition & { expectedOwnerInstanceId?: string }): MessagingLeaseAcquireResult;
+  acquireFactoryLease(params: RuntimeLeaseAcquisition & { expectedOwnerInstanceId?: string }): FactoryLeaseAcquireResult;
+  reserveFactoryDispatch(params: { instanceId: string; now: number }): boolean;
+  releaseFactoryDispatch(params: { instanceId: string; now: number }): boolean;
   releaseMessagingLease(params: { instanceId: string; now: number }): boolean;
   releaseFederationLease(params: { instanceId: string; now: number }): boolean;
   releaseMcpConnectionsLease(params: { instanceId: string; now: number }): boolean;

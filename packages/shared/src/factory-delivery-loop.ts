@@ -327,6 +327,8 @@ export interface FactoryWorktreePoolSnapshot {
 
 export interface FactoryDeliveryLoopConfig {
   projectKey: string;
+  /** Completion receipt from the last successful guided workflow and intake save. */
+  workflowSavedAt?: number;
   worktreePoolSize?: number;
   enrolled: boolean;
   mode: FactoryDeliveryLoopMode;
@@ -907,6 +909,7 @@ export type FactoryDeliveryLoopCommand =
   | {
     action: "set_trackers";
     projectKey: string;
+    completeWorkflowSetup?: boolean;
     /**
      * Omit to leave the tracker selection (and its provenance) unchanged.
      * `null` clears the profile choice so the repository or built-in default

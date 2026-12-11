@@ -2237,6 +2237,7 @@ wireOwnerRendererEvents();
       requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
       isGithubEnabled: () => settings.isForgeEnabled("github"),
       resolveRepository: resolveGithubRepository,
+      requireAutoMergeOwner: () => factoryProfileOwner.require(),
     });
     const localTracker = createLocalFactoryTracker({
       listTodos: () => getThreadTodoService().list({ status: "all" }),
@@ -2696,6 +2697,7 @@ wireOwnerRendererEvents();
       dagStore: factoryWorkItemDag,
       leaseHeld: factoryLeaseHeld,
       requireOwnerLease: () => factoryProfileOwner.require(),
+      reserveDispatch: () => leaseManager.reserveFactoryDispatch(),
       localInstanceId: federationRuntime.localFederationInstanceId(),
       evaluateRefineryAuthority: async (projectKey) =>
         await service.evaluateLocalFactoryRefineryAuthority(projectKey, {

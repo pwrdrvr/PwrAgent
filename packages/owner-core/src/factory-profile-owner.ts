@@ -44,7 +44,14 @@ export class FactoryProfileOwner {
 
   takeOver(expectedOwnerInstanceId: string): FactoryProfileOwnerStatus {
     if (!this.active()) return { held: false };
-    this.leases.takeOverFactoryLease(expectedOwnerInstanceId);
+    const result = this.leases.takeOverFactoryLease(expectedOwnerInstanceId);
+    if (!result.acquired && result.blocker === "provider_owner") {
+      const label = result.holder.deviceName ?? "another device";
+      throw new Error(`PwrAgent on ${label} still controls local threads. Quit that process before taking over Factory.`);
+    }
+    if (!result.acquired && result.blocker === "dispatch_pending") {
+      throw new Error("The Factory owner is recording a dispatch. Try taking over when it finishes.");
+    }
     return this.status();
   }
 }

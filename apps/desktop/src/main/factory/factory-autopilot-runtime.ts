@@ -1562,6 +1562,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         ) {
           throw new Error("Registered project required.");
         }
+        requireLease();
         await options.updateLocalPolicy(parsed.projectKey, parsed.patch);
         return await buildSnapshot(parsed.projectKey);
       case "snapshot":

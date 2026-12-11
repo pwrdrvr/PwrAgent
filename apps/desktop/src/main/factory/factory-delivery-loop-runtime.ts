@@ -338,6 +338,7 @@ export interface FactoryDeliveryLoopLivePorts {
     action: FactoryDeliveryLoopPlannedAction;
     issue: FactoryDeliveryLoopIssueInput;
     policy?: FactoryPolicy;
+    reserveDispatch?: () => void;
     /** The effective config: stored settings over the repository policy. */
     config?: FactoryDeliveryLoopConfig;
   }) => Promise<FactoryDeliveryLoopDispatchResult | void>;
@@ -409,6 +410,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
   dagStore?: FactoryWorkItemDagStore;
   leaseHeld(): boolean;
   requireOwnerLease?(): void;
+  reserveDispatch?(): () => void;
   readRepoThreads?: (projectKey: string) => Promise<readonly FactoryRepoThread[]>;
   readLinearTeamKey?: (projectKey: string) => Promise<string | undefined>;
   readLinearScopeOptions?: (teamKey: string | undefined, signal: AbortSignal) => Promise<FactoryLinearScopeOptions>;
@@ -1417,6 +1419,7 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       return {
         action: "set_trackers",
         projectKey,
+        ...(input.completeWorkflowSetup === true ? { completeWorkflowSetup: true } : {}),
         ...(input.enabledTrackers === null
           ? { enabledTrackers: null }
           : input.enabledTrackers !== undefined
@@ -1723,6 +1726,7 @@ function recordTrackerTransitionStatus(
 interface PartialPortProgress {
   dispatchSucceeded: boolean;
   dispatchMeta?: FactoryDeliveryLoopDispatchResult;
+  executionLease?: FactoryExecutionLease;
   interruptSucceeded: boolean;
   cleanupWorktreeSucceeded: boolean;
   disarmSucceeded: boolean;
@@ -1817,10 +1821,11 @@ function applyPartialIssueProgressOnPortError(params: {
     recordedDisposition: preserveClassificationAndDisposition ? planned.recordedDisposition : undefined,
     clearBlockedDisposition: progress.transitionSucceeded ? planned.clearBlockedDisposition : undefined,
   };
-  const partialExtras = progress.labelApplied || hasCreatedSubtasks
+  const partialExtras = progress.labelApplied || hasCreatedSubtasks || progress.executionLease
     ? {
       ...(progress.labelApplied ? { labelApplied: progress.labelApplied } : {}),
       ...(hasCreatedSubtasks ? { createdSubtasks: progress.createdSubtasks } : {}),
+      ...(progress.executionLease ? { executionLease: progress.executionLease } : {}),
     }
     : undefined;
   return applyPlannedActionToIssue(
@@ -2974,6 +2979,41 @@ export function createFactoryDeliveryLoopRuntime(
     };
     let firstPortError: unknown;
     let portsCompletedCleanly = false;
+    let finishDispatch: (() => void) | undefined;
+    const reserveDispatch = () => {
+      assertCurrentScope();
+      finishDispatch ??= options.reserveDispatch?.();
+    };
+    function acquireDispatchLease(
+      issue: FactoryDeliveryLoopIssueInput,
+      planned: FactoryDeliveryLoopPlannedAction,
+      liveTaskSpec: NonNullable<ReturnType<typeof liveTaskSpecForAction>>,
+      dispatchMeta: FactoryDeliveryLoopDispatchResult | undefined,
+    ): FactoryExecutionLease | undefined {
+      const dispatchedTaskId = dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${evaluatedAt}`;
+      const leaseResult = acquireFactoryExecutionLease({
+        projectKey: input.projectKey,
+        issue,
+        hostInstanceId: dispatchMeta?.hostInstanceId ?? options.localInstanceId ?? "local",
+        ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
+        ...(dispatchMeta?.machineId ? { machineId: dispatchMeta.machineId } : {}),
+        ...(dispatchMeta?.ownerProjectKey ? { ownerProjectKey: dispatchMeta.ownerProjectKey } : {}),
+        ...(dispatchMeta?.isContainedOutpost !== undefined
+          ? { isContainedOutpost: dispatchMeta.isContainedOutpost }
+          : {}),
+        threadRef: dispatchedTaskId,
+        ...(dispatchMeta?.owningWorktreePath ? { worktreePath: dispatchMeta.owningWorktreePath } : {}),
+        role: liveTaskSpec.role,
+        category: planned.dispatchCategory ?? liveTaskSpec.category,
+        refineryEpoch: dispatchMeta?.refineryEpoch ?? currentRefineryEpoch,
+        now: evaluatedAt,
+        ttlMs: leaseTtlMs,
+        ...(dispatchMeta?.cpuCheckoutRequestId ? { cpuCheckoutRequestId: dispatchMeta.cpuCheckoutRequestId } : {}),
+        heartbeatTracker,
+        allowReplaceExisting: true,
+      });
+      return leaseResult.ok ? leaseResult.lease : undefined;
+    }
     try {
       for (const issue of currentIssues) {
         assertCurrentScope();
@@ -3195,6 +3235,7 @@ export function createFactoryDeliveryLoopRuntime(
                   projectKey: input.projectKey,
                   action: planned,
                   issue,
+                  reserveDispatch,
                   ...(policy ? { policy } : {}),
                   config,
                 });
@@ -3328,6 +3369,8 @@ export function createFactoryDeliveryLoopRuntime(
         }
 
         if (issuePortError !== undefined) {
+          const accepted = dispatchSucceeded ? liveTaskSpecForAction(planned.action) : undefined;
+          const executionLease = accepted ? acquireDispatchLease(issue, planned, accepted, dispatchMeta) : undefined;
           // Persist crash-safe partial progress for this issue without starving
           // independent issues later in the tick.
           const applied = recordTrackerTransitionStatus(applyPartialIssueProgressOnPortError({
@@ -3337,6 +3380,7 @@ export function createFactoryDeliveryLoopRuntime(
             progress: {
               dispatchSucceeded,
               dispatchMeta,
+              executionLease,
               interruptSucceeded,
               cleanupWorktreeSucceeded,
               disarmSucceeded,
@@ -3375,34 +3419,7 @@ export function createFactoryDeliveryLoopRuntime(
         const liveTaskSpec = !planned.deferredByTickCap && !placementBlocked
           ? liveTaskSpecForAction(planned.action)
           : undefined;
-        let acquiredLease: FactoryExecutionLease | undefined;
-        if (liveTaskSpec) {
-          const dispatchedTaskId = dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${evaluatedAt}`;
-          const leaseResult = acquireFactoryExecutionLease({
-            projectKey: input.projectKey,
-            issue,
-            hostInstanceId: dispatchMeta?.hostInstanceId ?? options.localInstanceId ?? "local",
-            ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
-            ...(dispatchMeta?.machineId ? { machineId: dispatchMeta.machineId } : {}),
-            ...(dispatchMeta?.ownerProjectKey ? { ownerProjectKey: dispatchMeta.ownerProjectKey } : {}),
-            ...(dispatchMeta?.isContainedOutpost !== undefined
-              ? { isContainedOutpost: dispatchMeta.isContainedOutpost }
-              : {}),
-            threadRef: dispatchedTaskId,
-            ...(dispatchMeta?.owningWorktreePath ? { worktreePath: dispatchMeta.owningWorktreePath } : {}),
-            role: liveTaskSpec.role,
-            category: planned.dispatchCategory ?? liveTaskSpec.category,
-            refineryEpoch: dispatchMeta?.refineryEpoch ?? currentRefineryEpoch,
-            now: evaluatedAt,
-            ttlMs: leaseTtlMs,
-            ...(dispatchMeta?.cpuCheckoutRequestId ? { cpuCheckoutRequestId: dispatchMeta.cpuCheckoutRequestId } : {}),
-            heartbeatTracker,
-            allowReplaceExisting: true,
-          });
-          if (leaseResult.ok) {
-            acquiredLease = leaseResult.lease;
-          }
-        }
+        const acquiredLease = liveTaskSpec ? acquireDispatchLease(issue, planned, liveTaskSpec, dispatchMeta) : undefined;
 
         const nextDispatchSeq = liveTaskSpec ? ++dispatchRunSeq : 0;
         const mergedExtras: Parameters<typeof applyPlannedActionToIssue>[5] = (
@@ -3427,22 +3444,28 @@ export function createFactoryDeliveryLoopRuntime(
       }
       portsCompletedCleanly = firstPortError === undefined && !scopeChanged();
     } finally {
-      const held = options.leaseHeld();
-      if (held && mutatedIssuesById.size > 0) {
-        const mutatedIssues = [...mutatedIssuesById.values()];
-        // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
-        store.saveIssuesBatch(input.projectKey, mutatedIssues);
-        if (dagStore) {
-          syncMutatedDeliveryLoopIssuesToDag({
-            projectKey: input.projectKey,
-            dagStore,
-            issues: mutatedIssues,
-            now: evaluatedAt,
-          });
+      try {
+        const held = options.leaseHeld();
+        // The dispatch reservation still excludes a replacement during a
+        // graceful shutdown, even though the runtime stops admitting new work.
+        if ((held || finishDispatch) && mutatedIssuesById.size > 0) {
+          const mutatedIssues = [...mutatedIssuesById.values()];
+          // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
+          store.saveIssuesBatch(input.projectKey, mutatedIssues);
+          if (dagStore) {
+            syncMutatedDeliveryLoopIssuesToDag({
+              projectKey: input.projectKey,
+              dagStore,
+              issues: mutatedIssues,
+              now: evaluatedAt,
+            });
+          }
         }
-      }
-      if (held && portsCompletedCleanly && hydratedFromSync && (fullLinearSync || githubFullSync) && syncWarnings.length === 0) {
-        store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
+        if (held && portsCompletedCleanly && hydratedFromSync && (fullLinearSync || githubFullSync) && syncWarnings.length === 0) {
+          store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
+        }
+      } finally {
+        finishDispatch?.();
       }
     }
 
@@ -3959,6 +3982,9 @@ export function createFactoryDeliveryLoopRuntime(
         break;
       case "set_trackers": {
         nextConfig = { ...current, updatedAt };
+        if (cmd.completeWorkflowSetup) {
+          nextConfig.workflowSavedAt = Math.max(updatedAt, (current.workflowSavedAt ?? 0) + 1);
+        }
         if (cmd.enabledTrackers === null) {
           // Clear the profile choice: the effective value falls back to the
           // repo `.pwragent/FACTORY.md` (or config.toml) policy, else default.

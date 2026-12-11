@@ -7,6 +7,7 @@ import type {
   MessagingLeaseAcquireResult,
   MessagingRuntimeLeaseRecord,
   RuntimeLeaseAcquisition,
+  FactoryTakeoverBlocker,
 } from "./runtime-lease-storage";
 
 const RUNTIME_BOOT_TIME_TOLERANCE_MS = 5_000;
@@ -30,7 +31,7 @@ export type RuntimeLeaseHolder = {
 
 export type RuntimeLeaseAcquireResult =
   | { acquired: true }
-  | { acquired: false; holder: RuntimeLeaseHolder };
+  | { acquired: false; holder: RuntimeLeaseHolder; blocker?: FactoryTakeoverBlocker };
 
 export type RuntimeLeaseSnapshot = {
   instanceId: string;
@@ -92,6 +93,8 @@ export class RuntimeLeaseManager {
   private readonly claims = new Map<RuntimeLeaseKind, Set<RuntimeLeaseClaim>>();
   private instanceRecorded = false;
   private instanceExited = false;
+  private factoryDispatches = 0;
+  private releaseFactoryAfterDispatch = false;
 
   constructor(options: RuntimeLeaseManagerOptions) {
     this.now = options.now ?? Date.now;
@@ -156,6 +159,27 @@ export class RuntimeLeaseManager {
     return this.acquireWithOwner("factory", "runtime", expectedOwnerInstanceId);
   }
 
+  /** Hold Factory ownership from dispatch admission through the receipt write. */
+  reserveFactoryDispatch(): () => void {
+    if (!this.snapshot("factory").leaseHeld
+      || (this.factoryDispatches === 0 && !this.store.reserveFactoryDispatch({ instanceId: this.instanceId, now: this.now() }))) {
+      throw new Error("Factory lost ownership before reserving dispatch.");
+    }
+    this.factoryDispatches += 1;
+    return () => {
+      this.factoryDispatches -= 1;
+      if (this.factoryDispatches !== 0) return;
+      this.store.releaseFactoryDispatch({ instanceId: this.instanceId, now: this.now() });
+      if (this.releaseFactoryAfterDispatch) {
+        this.releaseFactoryAfterDispatch = false;
+        this.release("factory");
+      }
+      if (this.instanceExited && this.instanceRecorded) {
+        this.store.markInstanceExited({ instanceId: this.instanceId, now: this.now() });
+      }
+    };
+  }
+
   private acquireWithOwner(
     kind: RuntimeLeaseKind, claim: RuntimeLeaseClaim, expectedOwnerInstanceId?: string,
   ): RuntimeLeaseAcquireResult {
@@ -199,15 +223,22 @@ export class RuntimeLeaseManager {
       this.addClaim(kind, claim);
       return { acquired: true };
     }
-    this.heldLeases.delete(kind);
-    this.claims.delete(kind);
+    if (result.reason === "held") {
+      this.heldLeases.delete(kind);
+      this.claims.delete(kind);
+    }
     return {
       acquired: false,
       holder: this.describeLeaseHolder(result.holder, kind),
+      ...(result.reason !== "held" ? { blocker: result.reason } : {}),
     };
   }
 
   release(kind: RuntimeLeaseKind, claim: RuntimeLeaseClaim = "runtime"): boolean {
+    if (kind === "factory" && this.factoryDispatches > 0) {
+      this.releaseFactoryAfterDispatch = true;
+      return false;
+    }
     const claims = this.claims.get(kind);
     // Keep claims on a statement failure so a later close can retry release.
     if (claims && [...claims].some(held => held !== claim)) {
@@ -281,7 +312,7 @@ export class RuntimeLeaseManager {
     this.instanceExited = true;
     this.heldLeases.clear();
     this.claims.clear();
-    if (!this.instanceRecorded || wasExited) {
+    if (!this.instanceRecorded || wasExited || this.factoryDispatches > 0) {
       return;
     }
     this.store.markInstanceExited({

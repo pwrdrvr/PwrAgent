@@ -2562,6 +2562,33 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
   });
 });
 
+it("checks Factory ownership after GitHub node lookup and transport admission before arming auto-merge", async () => {
+  const repo: ForgeRepository = { provider: "github", host: "github.com", owner: "example", repo: "aster" };
+  const sendMutation = vi.fn();
+  let held = true;
+  const client = createFactoryDeliveryLoopGithubClient({
+    resolveRepository: async () => repo,
+    requireAutoMergeOwner: () => {
+      if (!held) throw new Error("Factory owner changed");
+    },
+    requestGithub: async (_repo, request) => {
+      const query = (request.body as { query: string }).query;
+      if (!query.includes("enablePullRequestAutoMerge")) {
+        return { data: { repository: { pullRequest: { id: "PR_1" } } } };
+      }
+      await Promise.resolve(); // The production transport waits for admission and credentials here.
+      held = false;
+      request.beforeDispatch?.();
+      sendMutation();
+      return { data: { enablePullRequestAutoMerge: { pullRequest: { number: 1 } } } };
+    },
+  });
+  await expect(client.armAutoMerge({
+    projectKey: "directory:/example/aster", prNumber: 1, headOid: "a".repeat(40),
+  })).rejects.toThrow("Factory owner changed");
+  expect(sendMutation).not.toHaveBeenCalled();
+});
+
 it("reads every open PR page and retains only linked tracker identifiers from PR bodies", async () => {
   const cursors: unknown[] = [];
   const repo: ForgeRepository = { provider: "github", host: "github.com", owner: "example", repo: "aster" };

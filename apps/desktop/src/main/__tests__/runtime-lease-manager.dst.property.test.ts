@@ -41,8 +41,15 @@ it("observes another process's takeover before a suspended Factory dispatch resu
     const replacement = manager("replacement", 102, "MacBook");
     const staleViewer = manager("stale", 103, "Stale viewer");
     expect(original.acquire("factory").acquired).toBe(true);
+    expect(original.acquire("messaging").acquired).toBe(true);
     expect(original.acquire("federation").acquired).toBe(true);
+    expect(original.acquire("federation", "thread_owner").acquired).toBe(true);
     expect(replacement.acquire("factory")).toMatchObject({ acquired: false, holder: { deviceName: "Studio Mac" } });
+    expect(replacement.takeOverFactoryLease("original")).toMatchObject({ acquired: false, blocker: "provider_owner" });
+    // Turning off Federation releases the network claim only.
+    expect(original.release("federation")).toBe(false);
+    expect(replacement.takeOverFactoryLease("original")).toMatchObject({ acquired: false, blocker: "provider_owner" });
+    expect(original.release("federation", "thread_owner")).toBe(true);
 
     const scheduler = fc.schedulerFor([1]);
     const dispatch = scheduler.schedule(Promise.resolve(), "old owner finishes preparing").then(() =>
@@ -51,8 +58,10 @@ it("observes another process's takeover before a suspended Factory dispatch resu
     expect(staleViewer.takeOverFactoryLease("original").acquired).toBe(false);
     await scheduler.waitAll();
     expect(await dispatch).toBe(false);
-    expect(original.snapshot("federation").leaseHeld).toBe(true);
+    expect(original.snapshot("messaging").leaseHeld).toBe(true);
     expect(original.release("factory")).toBe(false);
+    expect(original.acquire("federation", "thread_owner").acquired).toBe(true);
+    expect(replacement.takeOverFactoryLease("original")).toMatchObject({ acquired: false, blocker: "provider_owner" });
     expect(replacement.snapshot("factory").leaseHeld).toBe(true);
   } finally {
     db.close();
