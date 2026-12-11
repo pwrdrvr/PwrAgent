@@ -209,6 +209,9 @@ export type ResourceDomain = {
 /** How long the serving process keeps observed usage. */
 export const RESOURCE_USAGE_WINDOW_MS = 30 * 60_000;
 
+/** The usage chart's bar width; busy-CPU buckets start at multiples of it. */
+export const RESOURCE_USAGE_BUCKET_MS = 30_000;
+
 /**
  * Held and waiting units as a step function: each point holds until the
  * next one, and the last holds until `unobservedSince` or the snapshot's
@@ -226,6 +229,19 @@ export type ResourceUsageHistory = {
    */
   unobservedSince?: number;
   points: ResourceUsagePoint[];
+  /**
+   * The whole machine's busy CPUs, averaged over each bucket of
+   * `RESOURCE_USAGE_BUCKET_MS` in the window that has samples, oldest
+   * first. Only this machine's CPU pool has it: it shows how much of what
+   * is held is in use.
+   */
+  busy?: ResourceBusyBucket[];
+};
+
+export type ResourceBusyBucket = {
+  /** A multiple of `RESOURCE_USAGE_BUCKET_MS`. */
+  startAt: number;
+  busyCpus: number;
 };
 
 export type ResourceUsagePoint = {

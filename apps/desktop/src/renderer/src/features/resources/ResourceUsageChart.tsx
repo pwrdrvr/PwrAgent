@@ -12,9 +12,11 @@ const SEGMENT_GAP = 0.8;
 
 /**
  * Held and waiting units over the last 30 minutes, one stacked bar per
- * 30 seconds, against the resource's capacity. Pointing at a bar reads it
- * out below the chart; the readout otherwise shows the current bar. Ages
- * are measured from `chart.now`, on the same clock as the bars.
+ * 30 seconds, against the resource's capacity. On this machine's CPU pool a
+ * line shows the whole machine's busy CPUs, so held but idle capacity
+ * stands out. Pointing at a bar reads it out below the chart; the readout
+ * otherwise shows the current bar. Ages are measured from `chart.now`, on
+ * the same clock as the bars.
  */
 export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string }): ReactElement {
   const { chart } = props;
@@ -27,6 +29,7 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
   const firstObserved = chart.bars.findIndex((bar) => bar.observed);
   const lastObserved = chart.bars.findLastIndex((bar) => bar.observed);
   const shown = chart.bars[pointed ?? count - 1];
+  const busyPath = busyLine(chart.bars, (units) => height - scale(units));
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
     if (box.width <= 0) return;
@@ -34,7 +37,12 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
     setPointed(Math.min(count - 1, Math.max(0, index)));
   };
   return (
-    <figure aria-label={`Held and waiting ${props.unitLabel}s over the last 30 minutes`} className="resources-usage">
+    <figure
+      aria-label={chart.peakBusy === undefined
+        ? `Held and waiting ${props.unitLabel}s over the last 30 minutes`
+        : `Held and waiting ${props.unitLabel}s and busy CPUs over the last 30 minutes`}
+      className="resources-usage"
+    >
       <svg
         aria-hidden="true"
         className="resources-usage__plot"
@@ -77,6 +85,9 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
             y={height}
           />
         ))}
+        {busyPath ? (
+          <path className="resources-usage__busy" d={busyPath} data-testid="resources-usage-busy" vectorEffect="non-scaling-stroke" />
+        ) : null}
         <line
           className="resources-usage__capacity"
           vectorEffect="non-scaling-stroke"
@@ -112,6 +123,12 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
         ) : (
           <span className="resources-usage__key">Not recorded</span>
         )}
+        {shown.busyCpus === undefined ? null : (
+          <span className="resources-usage__key">
+            <span aria-hidden="true" className="resources-usage__swatch resources-usage__swatch--busy" />
+            {shown.busyCpus} busy
+          </span>
+        )}
       </figcaption>
       {chart.observedSince === undefined ? null : (
         <p className="resources-note">
@@ -120,6 +137,25 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
       )}
     </figure>
   );
+}
+
+/**
+ * The busy-CPU line through each sampled bar's centre, broken where a
+ * bucket has no samples.
+ */
+function busyLine(bars: readonly UsageBar[], y: (units: number) => number): string | undefined {
+  let path = "";
+  let drawing = false;
+  for (const [index, bar] of bars.entries()) {
+    if (bar.busyCpus === undefined) {
+      drawing = false;
+      continue;
+    }
+    const x = index * BAR_PITCH + BAR_PITCH / 2;
+    path += `${drawing ? "L" : "M"}${x} ${y(bar.busyCpus)}`;
+    drawing = true;
+  }
+  return path || undefined;
 }
 
 /** "just now" under a minute, else "4m ago". */

@@ -10,7 +10,7 @@ import type {
   CheckoutActor, CheckoutDefinition, CheckoutDomainRecord, CheckoutStore,
 } from "@pwragent/owner-core/resource-checkout-storage";
 import {
-  RESOURCE_CHECKOUTS_CONTRACT_VERSION, type ResourceAuthority, type ResourceCheckoutActionResult,
+  RESOURCE_CHECKOUTS_CONTRACT_VERSION, RESOURCE_USAGE_BUCKET_MS, RESOURCE_USAGE_WINDOW_MS, type ResourceAuthority, type ResourceCheckoutActionResult,
   type ResourceCheckoutsSnapshot, type ResourceViewer, type ResourceAdvertisement, type ResourceCheckoutActionRequest,
   type ResourceHolder, type ResourceOwnershipConflict, type ResourceThreadRef,
 } from "@pwragent/shared/contracts/resource-checkouts";
@@ -417,7 +417,13 @@ export class DesktopResourceCheckoutService {
       viewer: this.options.viewer, authorities, registerGate, agentTools,
       resources: resources.map((resource) => {
         const usage = this.usage.history(resource.resourceId);
-        return usage ? { ...resource, usage } : resource;
+        if (!usage) return resource;
+        // Like the rest of usage, outside the fingerprint: time passing
+        // publishes no revision.
+        const busy = resource.resourceId === this.machineDefinition.resourceId
+          ? this.machineLoad.buckets(observedAt - RESOURCE_USAGE_WINDOW_MS, observedAt, RESOURCE_USAGE_BUCKET_MS)
+          : [];
+        return { ...resource, usage: busy.length ? { ...usage, busy } : usage };
       }),
     };
   }

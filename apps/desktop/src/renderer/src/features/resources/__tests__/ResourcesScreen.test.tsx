@@ -539,8 +539,12 @@ describe("ResourcesScreen focus", () => {
         ...resource,
         // No queue order set: a counted resource backfills.
         policy: { ...resource.policy, queueOrder: undefined },
-        // Granted this minute, as a backfilled request is. The screen reads the real clock.
-        allocations: resource.allocations.map((allocation, index) => index === 0 ? { ...allocation, grantedAt: Date.now() } : allocation),
+        // Plain grants, which return their slots at a deadline; the preview's
+        // managed jobs would stop backfill altogether. The first was granted
+        // this minute, as a backfilled request is. The screen reads the real clock.
+        allocations: resource.allocations.map((allocation, index) => ({
+          ...allocation, state: "granted" as const, ...(index === 0 ? { grantedAt: Date.now() } : {}),
+        })),
         queue: [...resource.queue, {
           queueEntryId: "q-small", position: 2, requester: { kind: "operator", label: "You" }, purpose: "Lint",
           requestedAt: NOW - 60_000, units: 1, eligibility: { eligible: true }, viewerOwns: true,
@@ -558,6 +562,28 @@ describe("ResourcesScreen focus", () => {
     expect(within(inspector()).getAllByTestId("resources-queue-hold")[1]).toHaveTextContent(
       "Fits now (1 of 1 free), but would hold #1 back too long. It starts early only if it delays #1 by no more than #1 already has left to wait, and never past the time #1 has waited as long as its own hold.",
     );
+  });
+
+  it("tells every waiter a managed job's cleanup holds the queue while it is in recovery", async () => {
+    const base = buildPreviewSnapshot(NOW);
+    const snapshot: ResourceCheckoutsSnapshot = {
+      ...base,
+      resources: base.resources.map((resource) => resource.resourceId !== "res-compute" ? resource : {
+        ...resource,
+        allocations: resource.allocations.map((allocation, index) => index === 0 ? { ...allocation, state: "recovery_required" } : allocation),
+        queue: [...resource.queue, {
+          queueEntryId: "q-small", position: 2, requester: { kind: "operator", label: "You" }, purpose: "Lint",
+          requestedAt: NOW - 60_000, units: 1, eligibility: { eligible: true }, viewerOwns: true,
+        }],
+      }),
+    };
+    await renderScreen(liveSource(snapshot).source);
+    selectRow("studio-m4 compute");
+    const holds = within(inspector()).getAllByTestId("resources-queue-hold").map((node) => node.textContent);
+    expect(holds).toEqual([
+      "A managed job outlived its hold. Nothing starts until an operator verifies its cleanup.",
+      "A managed job outlived its hold. Nothing starts until an operator verifies its cleanup.",
+    ]);
   });
 });
 

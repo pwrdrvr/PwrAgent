@@ -75,6 +75,53 @@ describe("summarizeMachineLoad", () => {
   });
 });
 
+describe("MachineLoadHistory.buckets", () => {
+  it("averages each aligned bucket over the samples that overlap it, and skips empty ones", () => {
+    fc.assert(fc.property(
+      fc.array(fc.record({ gap: fc.integer({ min: 1, max: 90_000 }), busy: fc.integer({ min: 0, max: 80 }) }), { maxLength: 40 }),
+      fc.integer({ min: 0, max: 600_000 }), fc.integer({ min: 1, max: 1_800_000 }),
+      (steps, offset, span) => {
+        let clock = T0;
+        let busyMs = 0;
+        const history = new MachineLoadHistory(() => ({ busyMs, totalMs: (clock - T0) * 8, cpuCount: 8 }));
+        const samples: LoadSample[] = [];
+        history.sample(clock);
+        for (const { gap, busy } of steps) {
+          const level = busy / 10;
+          const from = clock;
+          clock += Math.max(gap, 1_000);
+          busyMs += (clock - from) * level;
+          history.sample(clock);
+          samples.push({ from, at: clock, busyCpus: level });
+        }
+        const from = T0 + offset;
+        const to = from + span;
+        const buckets = history.buckets(from, to, 30_000);
+        // Oracle: each aligned bucket from the one holding `from` to the
+        // one holding `to`, as the time-weighted mean of what overlaps it.
+        const expected: { startAt: number; busyCpus: number }[] = [];
+        for (let start = Math.floor(from / 30_000) * 30_000; start <= to; start += 30_000) {
+          let weight = 0;
+          let sum = 0;
+          for (const sample of samples) {
+            const overlap = Math.min(sample.at, start + 30_000) - Math.max(sample.from, start);
+            if (overlap > 0) {
+              weight += overlap;
+              sum += overlap * sample.busyCpus;
+            }
+          }
+          if (weight) expected.push({ startAt: start, busyCpus: sum / weight });
+        }
+        expect(buckets.map((bucket) => bucket.startAt)).toEqual(expected.map((bucket) => bucket.startAt));
+        // Rounded to one decimal place.
+        for (const [index, bucket] of buckets.entries()) {
+          expect(Math.abs(bucket.busyCpus - expected[index]!.busyCpus)).toBeLessThanOrEqual(0.05 + 1e-9);
+        }
+      },
+    ));
+  });
+});
+
 type ModelGrant = { id: string; grantedAt: number; deadlineAt: number; releasedAt?: number };
 
 describe("CheckoutEndReports", () => {

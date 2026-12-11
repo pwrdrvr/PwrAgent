@@ -1095,6 +1095,13 @@
   background: var(--usage-series-2);
 }
 
+.resources-usage__busy {
+  fill: none;
+  stroke: var(--usage-series-3);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
 .resources-usage__capacity {
   stroke: var(--text-muted);
   stroke-dasharray: 3 3;
@@ -1147,6 +1154,12 @@
   width: 8px;
   height: 8px;
   border-radius: 2px;
+}
+
+.resources-usage__swatch--busy {
+  height: 0;
+  border-top: 2px solid var(--usage-series-3);
+  border-radius: 0;
 }
 
 .resources-usage__swatch--capacity {

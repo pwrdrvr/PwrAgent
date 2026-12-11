@@ -66,6 +66,34 @@ export class MachineLoadHistory {
   between(from: number, to: number): LoadSample[] {
     return this.samples.filter((sample) => sample.at > from && sample.from < to);
   }
+
+  /**
+   * Average busy CPUs in each `bucketMs` bucket, aligned to multiples of it,
+   * from the bucket holding `from` to the one holding `to`. Buckets without
+   * samples are left out. One pass over the samples and the buckets.
+   */
+  buckets(from: number, to: number, bucketMs: number): { startAt: number; busyCpus: number }[] {
+    const first = Math.floor(from / bucketMs) * bucketMs;
+    const count = Math.max(0, Math.floor(to / bucketMs) * bucketMs - first) / bucketMs + 1;
+    const weight = new Array<number>(count).fill(0);
+    const sum = new Array<number>(count).fill(0);
+    for (const sample of this.samples) {
+      if (sample.at <= first || sample.from >= first + count * bucketMs) continue;
+      for (let index = Math.max(0, Math.floor((sample.from - first) / bucketMs)); index < count; index++) {
+        const start = first + index * bucketMs;
+        if (start >= sample.at) break;
+        const overlap = Math.min(sample.at, start + bucketMs) - Math.max(sample.from, start);
+        if (overlap <= 0) continue;
+        weight[index] += overlap;
+        sum[index] += overlap * sample.busyCpus;
+      }
+    }
+    const buckets: { startAt: number; busyCpus: number }[] = [];
+    for (let index = 0; index < count; index++) {
+      if (weight[index]) buckets.push({ startAt: first + index * bucketMs, busyCpus: round(sum[index]! / weight[index]!) });
+    }
+    return buckets;
+  }
 }
 
 export type MachineLoadSummary = {
