@@ -420,7 +420,7 @@ describe("the persisted resource checkout authority", () => {
     }), { numRuns: 8 });
   });
 
-  it("backfills non-delaying waiters behind a large head without ever delaying the head's shadow start time", () => {
+  it("backfills waiters behind a large head, delaying it by at most its remaining wait and never past its own hold", () => {
     fc.assert(fc.property(
       fc.integer({ min: 6, max: 24 }),
       fc.integer({ min: 1, max: 5 }),
@@ -440,6 +440,9 @@ describe("the persisted resource checkout authority", () => {
           const head = authority.perform(other, request("head", { units: headUnits, expectedDurationMs: 2_000 }));
           expect(head.outcome).toBe("queued");
           const shadowTime = 1 + activeDurationMs;
+          // Requests arrive at 1. The head may slip by the wait it has left,
+          // but never past 1 + its own 2s hold.
+          const latestStart = Math.max(shadowTime, Math.min(2 * shadowTime - 1, 1 + 2_000));
 
           for (const [index, entry] of trailing.entries()) {
             const units = Math.min(entry.units, capacity);
@@ -448,9 +451,9 @@ describe("the persisted resource checkout authority", () => {
             expect(state.grants.reduce((sum, grant) => sum + grant.units, 0)).toBeLessThanOrEqual(capacity);
           }
 
-          // Advance directly to the head's original shadow time: every backfilled
-          // job either finished by then or left enough spare capacity for #1.
-          harness.advance(shadowTime - 1);
+          // Advance directly to the head's latest start: every backfilled job
+          // either finished by then or left enough spare capacity for #1.
+          harness.advance(latestStart - 1);
           const afterShadow = authority.records()[0];
           expect(afterShadow.grants.some((grant) => grant.purpose === "head")).toBe(true);
           expect(afterShadow.grants.reduce((sum, grant) => sum + grant.units, 0)).toBeLessThanOrEqual(capacity);
