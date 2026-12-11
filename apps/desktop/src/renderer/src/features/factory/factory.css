@@ -5368,12 +5368,27 @@
 
 /* ---------- Row 2: Single Workspace Bar (zero-CLS symmetric grid) ---------- */
 
+/*
+ * The view tabs sit centred while both sides fit in half the bar. The right
+ * track never drops below its content: when the fleet strip, Brief, read
+ * status, and Help outgrow half the bar, the tabs move left and the scope
+ * label ellipsizes, instead of the right cluster painting over the tabs.
+ *
+ * --factory-viewbar-layout is the layout the width breakpoints choose (tabs
+ * on their own row below 960px, factory-guided-setup.css). FactoryViewBar
+ * measures its contents against these variables and sets data-layout to a
+ * later layout when they do not fit (factory-viewbar-layout.ts).
+ */
 .factory-viewbar {
+  --factory-viewbar-layout: inline;
+  --factory-viewbar-scope-min: 160px;
+  --factory-viewbar-inline-gap: 12px;
+  --factory-viewbar-stacked-gap: 8px;
   flex-shrink: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
-  gap: 12px;
+  gap: var(--factory-viewbar-inline-gap);
   height: var(--factory-viewbar-h);
   padding: 0 12px;
   border-bottom: 1px solid var(--border-subtle);
@@ -5397,6 +5412,11 @@
   min-width: 0;
 }
 
+/* Each part keeps its natural width, so the bar can measure what it needs. */
+.factory-viewbar__right > * {
+  flex: none;
+}
+
 .factory-scope-trigger {
   display: inline-flex;
   align-items: center;
@@ -5404,6 +5424,7 @@
   height: 28px;
   min-width: 0;
   max-width: min(300px, 100%);
+  overflow: hidden;
   padding: 0 8px 0 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
@@ -5418,12 +5439,16 @@
   flex: none;
 }
 
+/* The untracked count yields before the scope's name does. */
 .factory-scope-trigger__hint {
   color: var(--text-muted);
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
-  flex: none;
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .factory-scope-trigger:hover {
@@ -6821,28 +6846,53 @@
 
 /* ---------- Board v3 Wrapper ---------- */
 
+/* Bar, optional pre-PR read error banner, body. The banner row is always
+   there and collapses to nothing when no banner shows; the body is pinned to
+   the last row so the banner can never take the body's flexible height. */
 .factory-board-v3 {
   display: grid;
-  grid-template-rows: 40px minmax(0, 1fr);
+  grid-template-rows: 40px auto minmax(0, 1fr);
   min-height: 0;
   container-type: inline-size;
 }
 
+/* One row that never outgrows its band: the layout switch and the batch
+   button keep their size, the counts and repository name ellipsize. */
 .factory-board-v3__bar {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   padding: 0 16px;
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-muted);
   font-size: 12px;
 }
 
+.factory-board-v3__bar > .factory-segmented {
+  flex: none;
+}
+
+.factory-board-v3__summary,
+.factory-board-v3__repo {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The repository name is secondary to the counts; it gives way first. */
+.factory-board-v3__repo {
+  flex-shrink: 100;
+}
+
 .factory-board-v3__batch {
+  flex: none;
   margin-left: auto;
 }
 
 .factory-board-v3__workspace {
+  grid-row: -2;
   min-height: 0;
 }
 

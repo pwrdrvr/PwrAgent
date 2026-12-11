@@ -31,7 +31,9 @@ export type InvariantViolation = {
     | "pane-content-inset"
     | "stacked-section-gap"
     | "inline-icon-gap"
-    | "select-browser-chrome";
+    | "select-browser-chrome"
+    | "control-overlap"
+    | "control-outside-bounds";
   surface: string;
   target: string;
   detail: string;
@@ -1165,4 +1167,95 @@ export function checkNoBrowserDefaultSelectChrome(
     }
   }
   return { violations, checked };
+}
+
+/**
+ * Law 11 — Sibling controls never overlap.
+ *
+ * Every visible unit matched by `selector` inside `root` (a toolbar control,
+ * a segmented group, a status label) owns its own box: no two units whose
+ * boxes are not nested may intersect by more than `tolerancePx` on both axes.
+ * Units must also stay inside `root`'s box and the viewport, so a bar that
+ * pushes a control off its edge or below its bottom border fails too.
+ *
+ * A symmetric `minmax(0, 1fr) auto minmax(0, 1fr)` toolbar grid whose side
+ * cluster is wider than its track paints that cluster over the centre tabs
+ * (Factory's Kanban | Timeline over Queue | Board | Backlog); hit tests at a
+ * control's centre can miss it when the intruder covers only an edge.
+ */
+export function checkNoControlOverlap(
+  root: Element,
+  options: { surface: string; selector: string; tolerancePx?: number },
+): { violations: InvariantViolation[]; checkedUnits: number; checkedPairs: number } {
+  const tolerance = options.tolerancePx ?? 0.5;
+  const units = [...root.querySelectorAll(options.selector)].filter((unit) => {
+    if (!isElementVisible(unit)) return false;
+    const rect = unit.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  });
+  const violations: InvariantViolation[] = [];
+  const rootRect = root.getBoundingClientRect();
+  const viewportWidth = document.documentElement.clientWidth;
+  let checkedPairs = 0;
+  for (const unit of units) {
+    const rect = unit.getBoundingClientRect();
+    const escape = Math.max(
+      rootRect.left - rect.left,
+      rect.right - rootRect.right,
+      rootRect.top - rect.top,
+      rect.bottom - rootRect.bottom,
+      -rect.left,
+      rect.right - viewportWidth,
+    );
+    if (escape > tolerance) {
+      violations.push({
+        invariant: "control-outside-bounds",
+        surface: options.surface,
+        target: describeUnit(unit),
+        detail: `${describeUnit(unit)} extends ${escape.toFixed(1)}px outside its bar or the viewport`,
+        measured: {
+          ...prefixRect("unit", rect),
+          ...prefixRect("bar", rootRect),
+          viewportWidth,
+        },
+      });
+    }
+  }
+  for (let i = 0; i < units.length; i += 1) {
+    for (let j = i + 1; j < units.length; j += 1) {
+      const a = units[i]!;
+      const b = units[j]!;
+      if (a.contains(b) || b.contains(a)) continue;
+      checkedPairs += 1;
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      const overlapX = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+      const overlapY = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+      if (overlapX > tolerance && overlapY > tolerance) {
+        violations.push({
+          invariant: "control-overlap",
+          surface: options.surface,
+          target: `${describeUnit(a)} × ${describeUnit(b)}`,
+          detail: `${describeUnit(a)} and ${describeUnit(b)} overlap by ${overlapX.toFixed(1)}×${overlapY.toFixed(1)}px`,
+          measured: { ...prefixRect("a", ra), ...prefixRect("b", rb), overlapX, overlapY },
+        });
+      }
+    }
+  }
+  return { violations, checkedUnits: units.length, checkedPairs };
+}
+
+/** A unit's element description plus its visible text, so sibling tabs differ. */
+function describeUnit(unit: Element): string {
+  const text = (unit.textContent ?? "").replace(/\s+/g, " ").trim();
+  return text ? `${describeElement(unit)} "${text.slice(0, 32)}"` : describeElement(unit);
+}
+
+function prefixRect(prefix: string, rect: DOMRect): Record<string, number> {
+  return {
+    [`${prefix}Left`]: Number(rect.left.toFixed(2)),
+    [`${prefix}Right`]: Number(rect.right.toFixed(2)),
+    [`${prefix}Top`]: Number(rect.top.toFixed(2)),
+    [`${prefix}Bottom`]: Number(rect.bottom.toFixed(2)),
+  };
 }

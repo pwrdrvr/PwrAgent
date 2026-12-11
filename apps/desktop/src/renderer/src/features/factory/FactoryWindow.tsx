@@ -82,7 +82,6 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import type { NativeVoiceApi } from "../../../../shared/native-voice";
-import { LightningIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
@@ -154,6 +153,7 @@ import { FactoryRevertPrModal } from "./FactoryRevertPrModal";
 import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./FactorySlideover";
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
+import { FactoryBoardBar } from "./FactoryBoardBar";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
   factoryRows,
@@ -3966,8 +3966,6 @@ function FactoryWorkspace(props: {
           onSelectHomeView={handleSelectHomeView}
           queueCount={openQueueCount}
           backlogCount={backlogCount}
-          boardViewMode={boardViewMode}
-          onSelectBoardViewMode={handleSelectBoardViewMode}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
           readHealth={readHealth.health}
@@ -4526,43 +4524,39 @@ function FactoryWorkspace(props: {
             </div>
           ) : homeView === "board" ? (
             <div className="factory-board-v3">
-              <div className="factory-board-v3__bar">
-                {(() => {
-                  const localRows = scopedRows.filter((row) => Boolean(row.localItem));
-                  const localRowCount = localRows.length;
-                  const prRowCount = scopedRows.length - localRowCount;
-                  const boardPrePrLabels = resolveFactoryPrePrHostLabels(
-                    localRows.map((row) => row.localItem!),
-                    scopeRemoteOnlyInfo,
-                  );
-                  return (
-                    <span className="factory-num">
-                      {prRowCount} {prRowCount === 1 ? "pull request" : "pull requests"}
-                      {localRowCount > 0 ? ` · ${localRowCount} ${boardPrePrLabels.boardCountSuffix}` : ""}
-                    </span>
-                  );
-                })()}
-                {singleProject ? (() => {
-                  const singleRepo = fleet.entriesByProject.get(singleProject.key)?.repository;
-                  const slug = singleRepo
-                    ? `${singleRepo.owner}/${singleRepo.name}`
-                    : singleProject.origin ? `${singleProject.origin.owner}/${singleProject.origin.repository}` : undefined;
-                  return slug ? <span className="factory-mono">{slug}</span> : null;
-                })() : null}
-                {unstartedPrepareItems.length > 0 ? (
-                  <button
-                    type="button"
-                    className="button button--secondary factory-btn--sm factory-board-v3__batch"
-                    data-testid="factory-board-batch"
-                    onClick={() => props.setOverlay("prepare")}
-                  >
-                    <LightningIcon size={13} />
-                    {actionablePrepareCount > 0
-                      ? `Fix & review ${actionablePrepareCount} unstarted…`
-                      : "Fix & review…"}
-                  </button>
-                ) : null}
-              </div>
+              {(() => {
+                const localRows = scopedRows.filter((row) => Boolean(row.localItem));
+                const localRowCount = localRows.length;
+                const prRowCount = scopedRows.length - localRowCount;
+                const boardPrePrLabels = resolveFactoryPrePrHostLabels(
+                  localRows.map((row) => row.localItem!),
+                  scopeRemoteOnlyInfo,
+                );
+                const singleRepo = singleProject
+                  ? fleet.entriesByProject.get(singleProject.key)?.repository
+                  : undefined;
+                const repositorySlug = singleRepo
+                  ? `${singleRepo.owner}/${singleRepo.name}`
+                  : singleProject?.origin
+                    ? `${singleProject.origin.owner}/${singleProject.origin.repository}`
+                    : undefined;
+                return (
+                  <FactoryBoardBar
+                    viewMode={boardViewMode}
+                    onSelectViewMode={handleSelectBoardViewMode}
+                    summary={`${prRowCount} ${prRowCount === 1 ? "pull request" : "pull requests"}${
+                      localRowCount > 0 ? ` · ${localRowCount} ${boardPrePrLabels.boardCountSuffix}` : ""
+                    }`}
+                    repositorySlug={repositorySlug}
+                    batchLabel={unstartedPrepareItems.length === 0
+                      ? undefined
+                      : actionablePrepareCount > 0
+                        ? `Fix & review ${actionablePrepareCount} unstarted…`
+                        : "Fix & review…"}
+                    onOpenBatch={() => props.setOverlay("prepare")}
+                  />
+                );
+              })()}
 
               {prePrReadState.error ? (
                 <div

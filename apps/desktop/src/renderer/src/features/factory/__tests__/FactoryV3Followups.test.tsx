@@ -783,8 +783,6 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
         onSelectHomeView={vi.fn()}
         queueCount={17}
         backlogCount={0}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={vi.fn()}
         busy={false}
         online
         onRefresh={vi.fn()}
@@ -855,8 +853,6 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
         onSelectHomeView={vi.fn()}
         queueCount={0}
         backlogCount={0}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={vi.fn()}
         busy={false}
         online
         onRefresh={vi.fn()}
@@ -900,8 +896,6 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
         onSelectHomeView={vi.fn()}
         queueCount={0}
         backlogCount={0}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={vi.fn()}
         busy={false}
         online
         onRefresh={vi.fn()}
@@ -940,8 +934,6 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
         onSelectHomeView={vi.fn()}
         queueCount={0}
         backlogCount={0}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={vi.fn()}
         busy={false}
         online
         onRefresh={vi.fn()}
@@ -993,8 +985,6 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
         onSelectHomeView={vi.fn()}
         queueCount={0}
         backlogCount={0}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={vi.fn()}
         busy={false}
         online
         onRefresh={vi.fn()}

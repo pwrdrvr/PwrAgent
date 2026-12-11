@@ -60,8 +60,6 @@ describe("Federated Factory v2 UI", () => {
         onSelectHomeView={() => {}}
         queueCount={4}
         backlogCount={0}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={() => {}}
         busy={false}
         online
         onRefresh={() => {}}

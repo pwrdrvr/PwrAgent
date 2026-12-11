@@ -189,8 +189,6 @@ function FactoryViewBarHarness() {
         onSelectHomeView={vi.fn()}
         queueCount={4}
         backlogCount={2}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={vi.fn()}
         busy={false}
         online={true}
         onRefresh={vi.fn()}

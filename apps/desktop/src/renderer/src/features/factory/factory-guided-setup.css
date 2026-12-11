@@ -2393,11 +2393,12 @@
 /* Wrap center view tabs onto row 2 below 960px so fleet health + read failure never collide with center tabs (0px CLS) */
 @container (max-width: 960px) {
   .factory-viewbar {
+    --factory-viewbar-layout: stacked;
     grid-template-columns: minmax(0, 1fr) auto;
     height: auto;
     min-height: var(--factory-viewbar-h);
     padding: 6px 12px;
-    gap: 6px 8px;
+    gap: 6px var(--factory-viewbar-stacked-gap);
   }
 
   .factory-viewbar > .factory-segmented {
@@ -2405,11 +2406,19 @@
     grid-row: 2;
     justify-self: start;
   }
+
+  /* The bar grows here, so a right cluster wider than its track wraps onto
+     another line instead of overflowing onto the scope trigger. */
+  .factory-viewbar__right {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
 }
 
 /* Below 560px, give the right-hand fleet/read-health strip its own row so it never overlaps left-hand controls across OS font metrics */
 @container (max-width: 560px) {
   .factory-viewbar {
+    --factory-viewbar-layout: split;
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -2429,6 +2438,57 @@
     grid-row: 3;
     justify-self: start;
   }
+}
+
+/*
+ * The same layouts, chosen by FactoryViewBar when its contents do not fit the
+ * one the breakpoints picked (factory-viewbar-layout.ts). It only ever picks
+ * a later layout than the breakpoints, and these selectors outrank theirs, so
+ * the two never mix.
+ */
+.factory-viewbar[data-layout="stacked"],
+.factory-viewbar[data-layout="split"] {
+  height: auto;
+  min-height: var(--factory-viewbar-h);
+  padding: 6px 12px;
+  gap: 6px var(--factory-viewbar-stacked-gap);
+}
+
+.factory-viewbar[data-layout="stacked"] {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.factory-viewbar[data-layout="split"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.factory-viewbar[data-layout="stacked"] .factory-viewbar__right,
+.factory-viewbar[data-layout="split"] .factory-viewbar__right {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.factory-viewbar[data-layout="stacked"] > .factory-segmented {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: start;
+}
+
+.factory-viewbar[data-layout="split"] .factory-viewbar__left {
+  grid-column: 1 / -1;
+  grid-row: 1;
+}
+
+.factory-viewbar[data-layout="split"] .factory-viewbar__right {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-content: flex-end;
+}
+
+.factory-viewbar[data-layout="split"] > .factory-segmented {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  justify-self: start;
 }
 
 /* Keep toolbar popovers strictly inside narrow viewports (e.g. 440px) */
