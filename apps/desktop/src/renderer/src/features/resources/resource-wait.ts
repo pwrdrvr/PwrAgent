@@ -93,7 +93,7 @@ export function describeQueueEntryHold(hold: QueueEntryHold, position: number, u
       return `Fits in the ${hold.free} free. Waiting for the authority to grant it.`;
     case "order":
       if (hold.fitsNow && hold.queueOrder === "backfill") {
-        return `Fits now (${hold.needs} of ${hold.free} free), but would hold #1 back too long. It starts early only if it delays #1 by no more than #1 already has left to wait.`;
+        return `Fits now (${hold.needs} of ${hold.free} free), but would hold #1 back too long. It starts early only if it delays #1 by no more than #1 already has left to wait, and never past the time #1 has waited as long as its own hold.`;
       }
       return hold.fitsNow
         ? `Would fit now (${hold.needs} of ${hold.free} free), but waits for ${position === 2 ? "#1" : `#1 to #${position - 1}`}: first in, first out.`

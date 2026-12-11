@@ -60,6 +60,9 @@ the wait the head already has left, so a request that spends at least half its
 hold beside the current holders starts and one that would mostly run after
 them waits. Backfill never moves the head past the time it has waited as long
 as its own hold; after that, only requests that cannot delay it start early.
+The bound counts every hold back at its deadline. A holder that releases early
+would have let the head start sooner, so the head's real delay can be longer
+than the wait it had left, though never past that own-hold cap.
 Strict EASY backfilling, which allowed no delay, left most of an 18-CPU pool
 idle for ten minutes behind one 4-CPU holder while 24 waiting CPUs asked for
 holds longer than that (2026-12-11). Backfilled
