@@ -38,6 +38,7 @@ let scenario: TerminalDockScenario = { dock: "bottom", sidebarHidden: false, rai
 let placement: TerminalPlacement = { dock: "bottom", fellBack: false };
 let maximize: (value: boolean) => void = () => undefined;
 let toggle: () => void = () => undefined;
+let toggleMaximized: () => void = () => undefined;
 
 const TRANSCRIPT = [
   "Frames that did not change since the last tick are skipped at the encoder, so an idle desktop costs almost nothing.",
@@ -65,6 +66,7 @@ function DockFixture({ value, onDockChange }: {
   useLayoutEffect(() => {
     maximize = (next) => setMaximized(threadKey, next);
     toggle = layout.toggle;
+    toggleMaximized = layout.toggleMaximized;
   });
   useLayoutEffect(() => {
     if (value.terminalWidth !== undefined) setWidth(threadKey, value.terminalWidth);
@@ -95,7 +97,7 @@ function DockFixture({ value, onDockChange }: {
           <div
             ref={layout.setLayout}
             className={`thread-view__layout${value.railPinned ? " has-pinned-context-rail" : ""}`}
-            data-terminal-dock={side && layout.open ? "right" : undefined}
+            data-terminal-dock={layout.layoutDock}
             data-terminal-maximized={side && layout.open && layout.maximized ? "" : undefined}
           >
             <div ref={layout.setColumn} className="thread-view__primary">
@@ -195,6 +197,8 @@ const terminalDock = {
     render();
   },
   maximize: (value: boolean) => flushSync(() => maximize(value)),
+  /** Maximize Terminal as ⇧⌘J runs it, through the layout hook. */
+  toggleMaximized: () => flushSync(() => toggleMaximized()),
   toggle: () => flushSync(() => toggle()),
   /** Marks the live xterm, so a later read can tell it was never rebuilt. */
   tagTerminal() {

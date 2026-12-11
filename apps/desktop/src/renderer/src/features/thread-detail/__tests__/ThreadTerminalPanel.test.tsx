@@ -382,6 +382,37 @@ describe("ThreadTerminalPanel", () => {
       expect(terminals.setWidth).toHaveBeenLastCalledWith("codex:thread-a", 360);
     });
 
+    // Maximized, the panel paints the layout's whole width, which a wide
+    // window puts past the separator's range. Report the remembered width,
+    // as the bottom grip reports its remembered height.
+    it("keeps aria-valuenow inside the separator's range when maximized", () => {
+      class ImmediateResizeObserver {
+        constructor(private readonly callback: () => void) {}
+        observe() { this.callback(); }
+        disconnect() {}
+      }
+      vi.stubGlobal("ResizeObserver", ImmediateResizeObserver);
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ width: 2512, height: 800 } as DOMRect);
+      try {
+        const terminals = {
+          ...controller("a"),
+          maximizedByThread: { "codex:thread-a": true },
+          widthByThread: { "codex:thread-a": 540 } as Record<string, number>,
+        };
+        render(
+          <ThreadTerminalPanel terminals={terminals} threadKey="codex:thread-a" panes={[pane("a")]}
+            visible placement={right} />,
+        );
+        const grip = screen.getByRole("separator", { name: "Resize terminal, maximized" });
+        expect(grip).toHaveAttribute("aria-valuenow", "540");
+        expect(Number(grip.getAttribute("aria-valuenow")))
+          .toBeLessThanOrEqual(Number(grip.getAttribute("aria-valuemax")));
+      } finally {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+      }
+    });
+
     it("maximizes with Enter and gives the column back on an arrow key", () => {
       const terminals = { ...controller("a"), maximizedByThread: { "codex:thread-a": true } };
       render(

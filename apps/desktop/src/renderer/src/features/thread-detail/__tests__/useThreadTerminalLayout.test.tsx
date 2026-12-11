@@ -117,6 +117,9 @@ describe("useThreadTerminalLayout", () => {
     it("writes nothing while the terminal is closed", () => {
       const { result, view } = renderDocked(controller(false), 1400, true);
       expect(result.current.placement).toEqual({ dock: "right", fellBack: false });
+      // The layout keeps the rail's gutter unanimated whenever Right is set,
+      // so dropping the cap on close never animates it.
+      expect(result.current.layoutDock).toBe("right");
       expect(view.style.getPropertyValue("--thread-terminal-side-width")).toBe("");
       expect(view.style.getPropertyValue("--thread-terminal-rail-cap")).toBe("");
     });
@@ -124,6 +127,7 @@ describe("useThreadTerminalLayout", () => {
     it("falls back to the bottom in a window too narrow for the chat beside it", () => {
       const { result, view } = renderDocked(controller(true), 834, true);
       expect(result.current.placement).toEqual({ dock: "bottom", fellBack: true });
+      expect(result.current.layoutDock).toBe("right");
       expect(view.style.getPropertyValue("--thread-terminal-side-width")).toBe("");
     });
 
@@ -137,6 +141,7 @@ describe("useThreadTerminalLayout", () => {
       expect(view.style.getPropertyValue("--thread-terminal-side-width")).not.toBe("");
       hook.rerender({ dockPreference: "bottom" });
       expect(hook.result.current.placement).toEqual({ dock: "bottom", fellBack: false });
+      expect(hook.result.current.layoutDock).toBeUndefined();
       expect(view.style.getPropertyValue("--thread-terminal-side-width")).toBe("");
     });
 

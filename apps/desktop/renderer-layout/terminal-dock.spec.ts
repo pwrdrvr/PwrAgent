@@ -166,6 +166,20 @@ test("maximized at the right, the terminal covers the chat column without rewrap
   expect(pageErrors).toEqual([]);
 });
 
+// Maximized at the right, the terminal hides the chat column. Focus held
+// there fell to the page: the next keystrokes reached neither the draft nor
+// the shell.
+test("maximizing a right terminal from the composer takes focus into the shell", async ({ page }) => {
+  const pageErrors = await openFixture(page);
+  await mount(page, 1500, { dock: "right", sidebarHidden: true, railPinned: false });
+  await page.locator(".composer-tiptap-input__editor").focus();
+  await page.evaluate(() => window.terminalDock.toggleMaximized());
+  const maximized = await measure(page);
+  expect(maximized.chatVisible, "the column is covered").toBe(false);
+  expect(maximized.terminalFocused, "focus follows into the shell").toBe(true);
+  expect(pageErrors).toEqual([]);
+});
+
 test("the vertical grip steps the width with the arrow keys", async ({ page }) => {
   const pageErrors = await openFixture(page);
   await mount(page, 1500, { dock: "right", sidebarHidden: true, railPinned: false, terminalWidth: 520 });
@@ -195,6 +209,33 @@ test("closing a right terminal gives the chat its width back, and reopening dock
   const reopened = await measure(page);
   expect(reopened.terminal!.width).toBeCloseTo(open.terminal!.width, 0);
   expectTerminalSized(reopened, "reopened");
+  expect(pageErrors).toEqual([]);
+});
+
+// The pinned rail's cap comes and goes with a right terminal. The gutter it
+// reserves must follow in the same frame: when the gutter animated back over
+// 160ms while the panel snapped wide, the panel covered the chat's right edge
+// for the length of the transition, on close and on falling back alike.
+test("the pinned rail never covers the chat while a right terminal closes or falls back", async ({ page }) => {
+  const pageErrors = await openFixture(page);
+  const firstFrame = () => page.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const chat = document.querySelector(".thread-view__primary")!.getBoundingClientRect();
+    const panel = document.querySelector(".context-rail .context-panel")!.getBoundingClientRect();
+    return { chatRight: chat.right, panelLeft: panel.left };
+  });
+  await mount(page, 1500, { dock: "right", sidebarHidden: false, railPinned: true });
+  expect((await measure(page)).placement.dock).toBe("right");
+  await page.evaluate(() => window.terminalDock.toggle());
+  const closing = await firstFrame();
+  expect(closing.chatRight, "closing: the chat ends at the rail panel").toBeLessThanOrEqual(closing.panelLeft + EPSILON);
+
+  await page.evaluate(() => window.terminalDock.toggle());
+  expect((await measure(page)).placement.dock).toBe("right");
+  await page.setViewportSize({ width: 1000, height: WINDOW_HEIGHT });
+  const fallingBack = await firstFrame();
+  expect(fallingBack.chatRight, "falling back: the chat ends at the rail panel").toBeLessThanOrEqual(fallingBack.panelLeft + EPSILON);
+  expect((await measure(page)).placement).toEqual({ dock: "bottom", fellBack: true });
   expect(pageErrors).toEqual([]);
 });
 

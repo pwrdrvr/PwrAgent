@@ -420,7 +420,10 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
         <div className="integrated-terminal__resize-handle is-vertical" role="separator" tabIndex={0}
           aria-label={maximized ? "Resize terminal, maximized" : "Resize terminal"} aria-orientation="vertical"
           aria-valuemin={TERMINAL_SIDE_MIN_WIDTH} aria-valuemax={TERMINAL_SIDE_MAX_WIDTH}
-          aria-valuenow={painted?.width ?? rememberedWidth ?? TERMINAL_SIDE_MIN_WIDTH}
+          aria-valuenow={clampTerminalSideWidth(Math.min(
+            painted?.width ?? rememberedWidth ?? TERMINAL_SIDE_MIN_WIDTH,
+            rememberedWidth ?? Number.POSITIVE_INFINITY,
+          ))}
           onPointerDown={resize} onDoubleClick={toggleMaximized} onKeyDown={(event) => {
             if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
               event.preventDefault();

@@ -33709,10 +33709,13 @@ button.stack-display__thread,
   transition: none;
 }
 
-/* Beside a right terminal the pinned rail's width follows the terminal's (its
-   cap is written with the terminal's width), and an animated gutter would
-   lag the panel it reserves: the panel would cover the terminal's right edge
-   for the length of the transition. */
+/* With Terminal position set to Right, the pinned rail's width follows the
+   right terminal's (its cap is written with the terminal's width, and dropped
+   when the terminal closes or falls back to the bottom). An animated gutter
+   would lag the panel it reserves, so the panel would cover the terminal or
+   the chat for the length of the transition. The attribute follows the
+   setting, not the open terminal, so the cap never comes or goes with the
+   transition on. */
 .thread-view__layout[data-terminal-dock="right"] {
   transition: none;
 }

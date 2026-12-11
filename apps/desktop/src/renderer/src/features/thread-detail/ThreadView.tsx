@@ -2014,6 +2014,7 @@ export function ThreadView(props: ThreadViewProps) {
     maximized: selectedThreadTerminalMaximized,
     placement: terminalPlacement,
     sideOpen: terminalSideOpen,
+    layoutDock: terminalLayoutDock,
     setColumn: setPrimaryColumn,
     setLayout: setThreadLayout,
   } = useThreadTerminalLayout({
@@ -3995,7 +3996,7 @@ export function ThreadView(props: ThreadViewProps) {
             className={`thread-view__layout${
               contextRailPinned ? " has-pinned-context-rail" : ""
             }${contextRailResizing ? " is-resizing-context-rail" : ""}`}
-            data-terminal-dock={terminalSideOpen ? "right" : undefined}
+            data-terminal-dock={terminalLayoutDock}
             data-terminal-maximized={
               terminalSideOpen && selectedThreadTerminalMaximized ? "" : undefined
             }

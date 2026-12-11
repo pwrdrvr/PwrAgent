@@ -56,7 +56,6 @@ export function useThreadTerminalDock(layout: HTMLElement | null, {
 }): TerminalPlacement {
   const [placement, setPlacement] = useState<TerminalPlacement>(BOTTOM_TERMINAL_PLACEMENT);
   const preferredRef = useRef(preferredWidth);
-  preferredRef.current = preferredWidth;
   const runRef = useRef<() => void>(() => undefined);
 
   useLayoutEffect(() => {
@@ -108,6 +107,7 @@ export function useThreadTerminalDock(layout: HTMLElement | null, {
   // A drag or arrow key on the grip changes the remembered width. Fit it
   // before paint, as the bottom grip's height applies in the same commit.
   useLayoutEffect(() => {
+    preferredRef.current = preferredWidth;
     runRef.current();
   }, [preferredWidth]);
 
