@@ -10,7 +10,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
-import { modelSettingsPill, openModelSettings } from "../../../test/model-settings";
+import { chooseEffort, modelSettingsPill, openModelSettings } from "../../../test/model-settings";
 import { Composer as ProductionComposer } from "../Composer";
 
 function Composer(props: ComponentProps<typeof ProductionComposer>) {
@@ -110,6 +110,7 @@ function renderLaunchpad(
   options: {
     initial?: NavigationLaunchpadDraft;
     backends?: BackendSummary[];
+    codexFastAllowed?: boolean;
     onProviderSelected?: ComponentProps<typeof ProductionComposer>["onProviderSelected"];
   } = {},
 ) {
@@ -124,6 +125,7 @@ function renderLaunchpad(
     return (
       <Composer
         backends={backends}
+        {...(options.codexFastAllowed !== undefined ? { codexFastAllowed: options.codexFastAllowed } : {})}
         desktopApi={{
           listBackends: vi.fn(async () => ({ fetchedAt: 1, backends })),
           listModelSettingsRecents: listModelSettingsRecents as unknown as DesktopApi["listModelSettingsRecents"],
@@ -254,6 +256,122 @@ describe("new-thread Recent settings", () => {
     expect(rows.filter((row) => row.getAttribute("aria-selected") === "true")).toHaveLength(1);
     expect(rows[0]).toHaveAttribute("aria-selected", "true");
     // Opening reads the lists again; let that read land.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  });
+
+  it("honors explicit codexFastAllowed=true over a stale cached backend.codexFastAllowed=false", async () => {
+    const staleCodex = { ...codex, codexFastAllowed: false } as BackendSummary;
+    const { listModelSettingsRecents } = renderLaunchpad({
+      composer: [
+        { backend: "codex", model: "gpt-6-sol", reasoningEffort: "medium", fastMode: true },
+        { backend: "codex", model: "gpt-6-sol", reasoningEffort: "medium" },
+      ],
+      todoDispatch: [],
+    }, {
+      backends: [staleCodex, claude],
+      codexFastAllowed: true,
+      initial: { ...launchpad, backend: "codex", model: "gpt-6-sol", reasoningEffort: "medium", fastMode: true },
+    });
+    await settleRecents(listModelSettingsRecents);
+    const panel = openModelSettings();
+    const rows = within(within(panel).getByRole("listbox", { name: "Recent settings" })).getAllByRole("option");
+    expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+      "OpenAI, GPT-6-Sol, medium effort, Fast",
+      "OpenAI, GPT-6-Sol, medium effort",
+    ]);
+    expect(rows[0]).toHaveAttribute("aria-selected", "true");
+    expect(rows[1]).toHaveAttribute("aria-selected", "false");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  });
+
+  it("reads Fast from priority serviceTier in fastOnly mode and clears priority when switching to Standard", async () => {
+    const { patches, listModelSettingsRecents } = renderLaunchpad({
+      composer: [],
+      todoDispatch: [],
+    }, {
+      initial: {
+        ...launchpad,
+        backend: "codex",
+        model: "gpt-6-sol",
+        reasoningEffort: "medium",
+        serviceTier: "priority",
+      },
+    });
+    await waitFor(() => expect(listModelSettingsRecents).toHaveBeenCalled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const panel = openModelSettings();
+    const speedGroup = within(panel).getByRole("radiogroup", { name: "Speed" });
+    expect(within(speedGroup).getByRole("radio", { name: "Fast" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(within(speedGroup).getByRole("radio", { name: "Standard" }));
+    await waitFor(() => expect(patches.at(-1)).toMatchObject({ fastMode: false, serviceTier: undefined }));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  });
+
+  it("deduplicates reviewer recents across bare and Default-window Claude ids and keeps the active reviewer selected", async () => {
+    const claudePaired = {
+      ...claude,
+      capabilities: { ...capabilities, startReview: true, reviewRunner: true },
+      launchpadOptions: {
+        models: [
+          { id: "opus[200k]", label: "Opus 5.5", supportsReasoning: true, reasoningEfforts: ["low", "high"], defaultContextVariant: false },
+          { id: "opus[1m]", label: "Opus 5.5 1M", supportsReasoning: true, reasoningEfforts: ["low", "high", "max"], defaultContextVariant: true },
+        ],
+      },
+    } as BackendSummary;
+    const codexReview = {
+      ...codex,
+      capabilities: { ...capabilities, startReview: true, reviewRunner: true },
+    } as BackendSummary;
+    const listModelSettingsRecents = vi.fn(async ({ scope }: { scope: string }) => ({
+      recents: scope === "review"
+        ? [
+            { backend: "claude" as const, model: "opus", reasoningEffort: "high" },
+            { backend: "claude" as const, model: "opus[1m]", reasoningEffort: "high" },
+          ]
+        : [],
+    }));
+    render(
+      <Composer
+        backends={[codexReview, claudePaired]}
+        desktopApi={{
+          onAgentEvent: () => () => undefined,
+          listModelSettingsRecents: listModelSettingsRecents as unknown as DesktopApi["listModelSettingsRecents"],
+          recordModelSettingsRecent: vi.fn(async () => undefined),
+          startReview: vi.fn(),
+        }}
+        disabled={false}
+        skills={[]}
+        thread={{
+          id: "thread-review-recents",
+          title: "Review thread",
+          titleSource: "explicit",
+          source: "codex",
+          model: "gpt-6-sol",
+          reasoningEffort: "high",
+          executionMode: "default",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
+    fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+    await waitFor(() => expect(listModelSettingsRecents).toHaveBeenCalledWith({ scope: "review" }));
+    const reviewCard = screen.getByRole("group", { name: "Review target" });
+    const panel = openModelSettings("Reviewer model", within(reviewCard));
+    fireEvent.click(within(panel).getByRole("button", { name: "Recent" }));
+    const rows = within(within(panel).getByRole("listbox", { name: "Recent reviewers" })).getAllByRole("option");
+    expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+      "Claude, Opus 5.5 1M, high effort",
+    ]);
+    // Pick the explicit opus[1m] variant + high effort from the Claude editor while the surviving recent stores bare "opus".
+    fireEvent.click(within(panel).getByRole("option", { name: "Claude" }));
+    fireEvent.click(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" }));
+    chooseEffort("high", "Reviewer model");
+    fireEvent.click(within(panel).getByRole("button", { name: "Recent" }));
+    const updatedRows = within(within(panel).getByRole("listbox", { name: "Recent reviewers" })).getAllByRole("option");
+    expect(updatedRows).toHaveLength(1);
+    expect(updatedRows[0]).toHaveAttribute("aria-selected", "true");
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   });
 

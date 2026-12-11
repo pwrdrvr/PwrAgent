@@ -68,7 +68,7 @@ function resolve(
   // A tier the model no longer offers would not run, so the row does not
   // claim it.
   const wanted = backend.kind === "codex" ? selectedCodexSpeed(recent) : "standard";
-  const fastAllowed = backend.codexFastAllowed !== false && codexFastAllowed !== false;
+  const fastAllowed = codexFastAllowed ?? (backend.codexFastAllowed !== false);
   const offered = backend.kind === "codex"
     ? codexSpeedOptions(model, fastAllowed, backend.launchpadOptions?.supportsFastMode ?? false)
     : ["standard"];

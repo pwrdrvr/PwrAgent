@@ -5,6 +5,7 @@ import type { ModelSettingsRecent } from "@pwragent/shared/contracts/agent";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
 import { resolveModelSettingsFromOptions } from "../app-server/thread-model-options";
 import { listModelSettingsRecents, recordModelSettingsRecent } from "../state/model-settings-recents-store";
+import type { StateDb } from "../state/state-db";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const codexOptions: BackendLaunchpadOptions = {
@@ -69,8 +70,11 @@ function effectiveIdentity(recent: ModelSettingsRecent): string {
   return JSON.stringify([recent.backend, recent.model ?? "", recent.reasoningEffort ?? "", speed]);
 }
 
-function replayLaunchpadToStore(commands: Command[]) {
-  const db = openInMemoryStateDb({ profileName: "dev" });
+function replayLaunchpadToStore(commands: Command[], sharedDb?: StateDb) {
+  const db = sharedDb ?? openInMemoryStateDb({ profileName: "dev" });
+  if (sharedDb) {
+    db.raw.prepare("DELETE FROM meta WHERE key = ?").run("modelSettingsRecents");
+  }
   let launchpad: LaunchpadState = {
     backend: "codex",
     model: "gpt-6.2-astra",
@@ -129,7 +133,9 @@ function replayLaunchpadToStore(commands: Command[]) {
       }
     }
   } finally {
-    db.close();
+    if (!sharedDb) {
+      db.close();
+    }
   }
 }
 
@@ -182,10 +188,18 @@ describe("model settings recents store model", () => {
   });
 
   it("deduplicates equivalent Codex speed representations across real launchpad transitions", () => {
-    fc.assert(
-      fc.property(fc.array(commandArbitrary, { minLength: 1, maxLength: 24, size: "max" }), replayLaunchpadToStore),
-      { numRuns: 5 },
-    );
+    const db = openInMemoryStateDb({ profileName: "dev" });
+    try {
+      fc.assert(
+        fc.property(
+          fc.array(commandArbitrary, { minLength: 1, maxLength: 24, size: "max" }),
+          (commands) => replayLaunchpadToStore(commands, db),
+        ),
+        { numRuns: 5 },
+      );
+    } finally {
+      db.close();
+    }
   });
 
   it("collapses legacy duplicate speed entries already persisted in SQLite on read", () => {

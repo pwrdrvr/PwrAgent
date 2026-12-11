@@ -284,6 +284,43 @@ describe("to-do dispatch model picker", () => {
     expect(api.listModelSettingsRecents).toHaveBeenCalledWith({ scope: "todo-dispatch", federationTarget });
   });
 
+  it("deduplicates Recent rows across bare/Default-window Claude ids and effort casing while keeping selection matched", async () => {
+    const pairedCatalog: BackendSummary[] = [
+      {
+        kind: "claude",
+        label: "Claude",
+        available: true,
+        capabilities: { createThread: true },
+        launchpadOptions: {
+          models: [
+            { id: "opus[200k]", label: "Opus 5.5", reasoningEfforts: ["medium", "high"], defaultContextVariant: false },
+            { id: "opus[1m]", label: "Opus 5.5 1M", current: true, reasoningEfforts: ["medium", "high", "max"], defaultContextVariant: true },
+          ],
+        },
+      } as BackendSummary,
+      backends[1]!,
+    ];
+    const todo: ThreadTodo = {
+      ...base,
+      dispatchDefaults: { thread: { backend: "claude", model: "opus", reasoningEffort: "high" } },
+    };
+    setup(todo, [
+      { backend: "claude", model: "opus[1m]", reasoningEffort: "High" },
+      { backend: "claude", model: "opus", reasoningEffort: "high" },
+      codex,
+    ], pairedCatalog);
+    const panel = await openPicker();
+    const recentGroup = within(panel).getByRole("group", { name: "Recent" });
+    const rows = within(recentGroup).getAllByRole("option");
+    expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+      "Claude, Opus 5.5 1M, High effort",
+      "Codex, GPT-6.1-Sol, high effort",
+    ]);
+    // Active selection uses bare "opus" + lowercase "high", which must still select the surviving opus[1m] / High row.
+    expect(rows[0]!.getAttribute("aria-selected")).toBe("true");
+    expect(rows[1]!.getAttribute("aria-selected")).toBe("false");
+  });
+
   it("freezes a failed attempt for Retry even if another dispatch changes memory", () => {
     const { rerender, tree, onRun } = setup();
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));

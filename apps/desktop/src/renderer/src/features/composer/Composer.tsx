@@ -12682,15 +12682,26 @@ function useComposerController(props: ComposerProps) {
       }
       return rows;
     })();
-    // Identity is the list position, not the rendered label: the store dedupes
-    // on a wider tuple than the label shows, so two distinct entries can format
-    // identically.
-    const activeReviewerRecentIndex = resolvableReviewerRecents.findIndex(
-      (recent) =>
-        recent.backend === reviewConfig?.reviewer?.backend
-        && recent.model === reviewConfig?.reviewer?.model
-        && recent.reasoningEffort === reviewConfig?.reviewer?.reasoningEffort,
-    );
+    // Match by resolved model id so a bare Claude id and its Default-window
+    // variant stay highlighted after deduplication.
+    const activeReviewer = reviewConfig?.reviewer;
+    const activeReviewerBackend = activeReviewer
+      ? reviewerBackendOptions.find((candidate) => candidate.kind === activeReviewer.backend)
+      : undefined;
+    const activeReviewerModels = activeReviewerBackend?.launchpadOptions?.models ?? [];
+    const activeReviewerModelId = activeReviewer?.model
+      ? (findOfferedModelOption(activeReviewerModels, activeReviewer.model)?.id ?? activeReviewer.model)
+      : "";
+    const activeReviewerRecentIndex = activeReviewer
+      ? resolvableReviewerRecents.findIndex((recent) => {
+          if (recent.backend !== activeReviewer.backend) return false;
+          const recentModelId = recent.model
+            ? (findOfferedModelOption(activeReviewerModels, recent.model)?.id ?? recent.model)
+            : "";
+          return recentModelId === activeReviewerModelId
+            && (recent.reasoningEffort ?? "") === (activeReviewer.reasoningEffort ?? "");
+        })
+      : -1;
 
     const patchReviewer = (
       build: (current: ModelSettingsRecent | undefined) => ModelSettingsRecent | undefined,

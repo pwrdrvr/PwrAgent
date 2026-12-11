@@ -90,21 +90,25 @@ export function TodoModelPicker(props: MachinePickerProps) {
   const model = findModelOption(models, selection.settings.model);
   const efforts = model?.supportsReasoning === false ? [] : model?.reasoningEfforts ?? backend?.launchpadOptions?.reasoningEfforts ?? [];
   const { stops, hasModelDefault } = splitEffortChoices(efforts);
+  const todoSettingsIdentity = (settings: ThreadTodoModelSettings): string => {
+    const summary = backends.find((entry) => entry.kind === settings.backend);
+    const resolvedModel = settings.model
+      ? findOfferedModelOption(summary?.launchpadOptions?.models ?? [], settings.model)
+      : undefined;
+    return JSON.stringify([
+      settings.backend,
+      resolvedModel?.id ?? settings.model ?? "",
+      (settings.reasoningEffort ?? "").toLowerCase(),
+    ]);
+  };
+  const selectedIdentity = todoSettingsIdentity(selection.settings);
   const recentRows = (() => {
     const seen = new Set<string>();
     const rows: ModelSettingsRecent[] = [];
     for (const recent of recents) {
       if (rows.length >= 5) break;
       if (!todoDispatchRecentResolves(recent, backends)) continue;
-      const summary = backends.find((entry) => entry.kind === recent.backend);
-      const resolvedModel = recent.model
-        ? findOfferedModelOption(summary?.launchpadOptions?.models ?? [], recent.model)
-        : undefined;
-      const key = JSON.stringify([
-        recent.backend,
-        resolvedModel?.id ?? recent.model ?? "",
-        (recent.reasoningEffort ?? "").toLowerCase(),
-      ]);
+      const key = todoSettingsIdentity(recent);
       if (seen.has(key)) continue;
       seen.add(key);
       rows.push(recent);
@@ -134,7 +138,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
       model: entry?.label ?? settings.model ?? "Default model",
       ...(settings.reasoningEffort ? { effort: settings.reasoningEffort, effortStops: stopsFor(settings) } : {}),
       ...(detail ? { detail } : {}),
-      selected: sameThreadTodoModelSettings(selection.settings, settings),
+      selected: todoSettingsIdentity(settings) === selectedIdentity,
       onPick: () => {
         props.onPick(settings);
         close();

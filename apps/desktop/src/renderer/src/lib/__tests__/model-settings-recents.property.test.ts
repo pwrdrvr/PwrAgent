@@ -63,7 +63,11 @@ const recentArbitrary: fc.Arbitrary<ModelSettingsRecent> = fc.record({
 ) as ModelSettingsRecent);
 
 /** The effective setting a Recent row stands for in this catalog, or undefined if unstartable. */
-function effectiveSetting(recent: ModelSettingsRecent, backends: BackendSummary[]): {
+function effectiveSetting(
+  recent: ModelSettingsRecent,
+  backends: BackendSummary[],
+  codexFastAllowed?: boolean,
+): {
   key: string;
   speed: CodexSpeed;
 } | undefined {
@@ -78,8 +82,9 @@ function effectiveSetting(recent: ModelSettingsRecent, backends: BackendSummary[
     if (efforts.length > 0 && !efforts.includes(recent.reasoningEffort)) return undefined;
   }
   const wanted: CodexSpeed = summary.kind === "codex" ? selectedCodexSpeed(recent) : "standard";
+  const fastAllowed = codexFastAllowed ?? (summary.codexFastAllowed !== false);
   const offered = summary.kind === "codex"
-    ? codexSpeedOptions(model, summary.codexFastAllowed !== false, summary.launchpadOptions?.supportsFastMode ?? false)
+    ? codexSpeedOptions(model, fastAllowed, summary.launchpadOptions?.supportsFastMode ?? false)
     : (["standard"] as CodexSpeed[]);
   const speed: CodexSpeed = offered.includes(wanted) ? wanted : "standard";
   return {
@@ -94,14 +99,21 @@ describe("new-thread Recent rows", () => {
       fc.array(recentArbitrary, { maxLength: 10, size: "max" }),
       fc.array(recentArbitrary, { maxLength: 10, size: "max" }),
       backendsArbitrary,
+      fc.option(fc.boolean(), { nil: undefined }),
       fc.integer({ min: 1, max: 8 }),
-      (composer, todoDispatch, backends, limit) => {
-        const rows = newThreadRecents({ composer, todoDispatch, backends, limit });
+      (composer, todoDispatch, backends, codexFastAllowed, limit) => {
+        const rows = newThreadRecents({
+          composer,
+          todoDispatch,
+          backends,
+          ...(codexFastAllowed !== undefined ? { codexFastAllowed } : {}),
+          limit,
+        });
         const expected: ModelSettingsRecent[] = [];
         const seen = new Set<string>();
         for (const recent of [...composer, ...todoDispatch]) {
           if (expected.length >= limit) break;
-          const resolved = effectiveSetting(recent, backends);
+          const resolved = effectiveSetting(recent, backends, codexFastAllowed);
           if (!resolved || seen.has(resolved.key)) continue;
           seen.add(resolved.key);
           expected.push(recent);
@@ -258,6 +270,29 @@ describe("new-thread Recent pinned regressions", () => {
     });
     expect(rows.map((row) => [row.model?.id, row.recent.reasoningEffort, row.speed])).toEqual([
       ["gpt-6.2-astra", "xhigh", "standard"],
+    ]);
+  });
+
+  // Counterexample: enabling Allow Fast mode in Settings passes explicit
+  // codexFastAllowed: true before cached backend.codexFastAllowed refreshes;
+  // an explicit override must take precedence in both directions.
+  it("lets an explicit codexFastAllowed override a stale backend.codexFastAllowed", () => {
+    const recents: ModelSettingsRecent[] = [
+      { backend: "codex", model: "gpt-6.2-astra", reasoningEffort: "xhigh", fastMode: true },
+      { backend: "codex", model: "gpt-6.2-astra", reasoningEffort: "xhigh" },
+    ];
+    expect(
+      newThreadRecents({ composer: recents, todoDispatch: [], backends: [codexCatalog(false)], codexFastAllowed: true })
+        .map((row) => [row.model?.id, row.speed]),
+    ).toEqual([
+      ["gpt-6.2-astra", "fast"],
+      ["gpt-6.2-astra", "standard"],
+    ]);
+    expect(
+      newThreadRecents({ composer: recents, todoDispatch: [], backends: [codexCatalog(true)], codexFastAllowed: false })
+        .map((row) => [row.model?.id, row.speed]),
+    ).toEqual([
+      ["gpt-6.2-astra", "standard"],
     ]);
   });
 
