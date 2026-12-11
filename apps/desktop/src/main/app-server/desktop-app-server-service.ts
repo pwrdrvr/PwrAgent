@@ -15699,7 +15699,7 @@ class DesktopAppServerService {
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
       "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
-      "wakeOn",
+      "wakeOn", "includeActivity",
     ].includes(key))) throw new Error("Unknown dependency request field.");
     // Reviewed cleanup is the operator's: an agent dismisses one claim it was told about.
     if (request.dependencyIds !== undefined && actor.startsWith("agent:")) {
