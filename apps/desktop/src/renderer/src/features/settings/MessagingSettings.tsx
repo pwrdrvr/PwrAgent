@@ -82,6 +82,7 @@ import {
   SegmentedField,
   SettingsContextStrip,
   SettingsField,
+  SettingsGroupLabel,
   SettingsIndexRow,
   SettingsPanelHead,
   SettingsSection,
@@ -2796,11 +2797,6 @@ function chipKindForBotToken(
   if (botToken.source === "env") return "warn";
   if (botToken.configured) return "ok";
   return "default";
-}
-
-/** Uppercase labeled divider that groups related fields within a section. */
-function SettingsGroupLabel(props: { children: ReactNode }) {
-  return <div className="settings-group-label">{props.children}</div>;
 }
 
 function ToolUpdateBindingResetActions(props: {

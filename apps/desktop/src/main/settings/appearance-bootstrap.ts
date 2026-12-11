@@ -15,6 +15,7 @@
 
 import type {
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -22,6 +23,7 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import {
   DESKTOP_APPEARANCE_DENSITY_DEFAULT,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_DARK_THEME_DEFAULT,
   DESKTOP_LIGHT_THEME_DEFAULT,
   DESKTOP_APPEARANCE_THEME_DEFAULT,
@@ -30,6 +32,7 @@ import {
   isDesktopDarkTheme,
   isDesktopLightTheme,
   isDesktopTextSize,
+  normalizeDesktopAppearanceFonts,
 } from "@pwragent/shared/contracts/settings";
 import { resolveDesktopConfigPath } from "./desktop-config";
 import { readProfileConfigFile } from "./config-store/profile-config-file";
@@ -43,6 +46,10 @@ export type BootstrapAppearance = {
   sidebarTextSize: DesktopTextSize;
   transcriptTextSize: DesktopTextSize;
   calmMotion: boolean;
+  /** Installed fonts chosen for the interface and the editor. Bridged with
+   *  the rest so a window paints in them from its first frame: a font that
+   *  arrived with React would reflow every line already laid out. */
+  fonts: DesktopAppearanceFonts;
 };
 
 export const BOOTSTRAP_APPEARANCE_ARG_PREFIX = "--pwragent-appearance=";
@@ -89,6 +96,10 @@ export function readBootstrapAppearance(
         config.general?.appearance?.transcriptTextSize
         ?? DESKTOP_TEXT_SIZE_DEFAULT,
       calmMotion: config.general?.appearance?.calmMotion ?? false,
+      fonts: {
+        ...DESKTOP_APPEARANCE_FONTS_DEFAULT,
+        ...config.general?.appearance?.fonts,
+      },
     };
   } catch {
     // Config missing / unreadable / malformed → fall back to defaults.
@@ -102,6 +113,7 @@ export function readBootstrapAppearance(
       sidebarTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
       transcriptTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
       calmMotion: false,
+      fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
     };
   }
 }
@@ -158,6 +170,7 @@ export function parseBootstrapAppearanceArg(
         sidebarTextSize,
         transcriptTextSize,
         calmMotion,
+        fonts: normalizeDesktopAppearanceFonts(raw?.fonts),
       };
     } catch {
       return undefined;

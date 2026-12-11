@@ -687,7 +687,7 @@
 
 .factory-setup__step[data-state="done"] .factory-setup__steptitle {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .factory-setup__step[data-state="todo"] .factory-setup__steptitle {
@@ -1632,7 +1632,7 @@
   gap: 2px;
   min-width: 0;
   max-width: 360px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .factory-plan__ref {
@@ -1647,7 +1647,7 @@
   overflow: hidden;
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2054,7 +2054,7 @@
   grid-area: title;
   overflow: hidden;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2139,7 +2139,7 @@
 .factory-diagnostics__meta {
   margin-left: auto;
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .factory-diagnostics__log {

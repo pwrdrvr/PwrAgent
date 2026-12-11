@@ -108,7 +108,7 @@
 .remote-project__mode small,
 .remote-project__fields small {
   font-size: inherit;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   color: var(--text-secondary);
 }
 
@@ -180,7 +180,7 @@
   background: var(--bg-input);
   color: var(--text-primary);
   font: inherit;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .remote-project__fields input,
@@ -193,7 +193,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .remote-project__destination-row,

@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
+import { sameDesktopAppearanceFonts } from "@pwragent/shared/contracts/settings";
 import {
   applyAppearanceAttributes,
+  applyFontAttributes,
   DEFAULT_APPEARANCE,
   readBridgedAppearance,
   resolveTheme,
   type AppearancePreference,
   type DensityPreference,
   type DarkThemePreference,
+  type FontsPreference,
   type LightThemePreference,
   type ResolvedTheme,
   type TextSizePreference,
@@ -29,6 +32,8 @@ export type AppearanceController = {
   setSidebarTextSize(sidebarTextSize: TextSizePreference): void;
   setTranscriptTextSize(transcriptTextSize: TextSizePreference): void;
   setCalmMotion(calmMotion: boolean): void;
+  /** Changes only the font fields named, and persists only those. */
+  setFonts(fonts: Partial<FontsPreference>): void;
   setAppearance(preference: AppearancePreference): void;
 };
 
@@ -68,6 +73,15 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
   const snapshotSidebarTextSize = snapshotPreference?.sidebarTextSize;
   const snapshotTranscriptTextSize = snapshotPreference?.transcriptTextSize;
   const snapshotCalmMotion = snapshotPreference?.calmMotion;
+  // Field by field: the caller rebuilds the fonts object every render, so
+  // the object itself would re-run the adoption effect each time.
+  const snapshotInterfaceFamily = snapshotPreference?.fonts.interfaceFamily;
+  const snapshotInterfaceWeight = snapshotPreference?.fonts.interfaceWeight;
+  const snapshotInterfaceTextSize =
+    snapshotPreference?.fonts.interfaceTextSize;
+  const snapshotEditorFamily = snapshotPreference?.fonts.editorFamily;
+  const snapshotEditorWeight = snapshotPreference?.fonts.editorWeight;
+  const snapshotEditorTextSize = snapshotPreference?.fonts.editorTextSize;
 
   const [appearance, setAppearanceState] = useState<AppearanceState>(() => {
     const initial = snapshotPreference ?? readBridgedAppearance();
@@ -90,9 +104,23 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
       || !snapshotSidebarTextSize
       || !snapshotTranscriptTextSize
       || snapshotCalmMotion === undefined
+      || snapshotInterfaceFamily === undefined
+      || !snapshotInterfaceWeight
+      || !snapshotInterfaceTextSize
+      || snapshotEditorFamily === undefined
+      || !snapshotEditorWeight
+      || !snapshotEditorTextSize
     ) {
       return;
     }
+    const snapshotFonts: FontsPreference = {
+      interfaceFamily: snapshotInterfaceFamily,
+      interfaceWeight: snapshotInterfaceWeight,
+      interfaceTextSize: snapshotInterfaceTextSize,
+      editorFamily: snapshotEditorFamily,
+      editorWeight: snapshotEditorWeight,
+      editorTextSize: snapshotEditorTextSize,
+    };
     setAppearanceState((current) => {
       if (
         current.theme === snapshotTheme
@@ -102,6 +130,7 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
         && current.sidebarTextSize === snapshotSidebarTextSize
         && current.transcriptTextSize === snapshotTranscriptTextSize
         && current.calmMotion === snapshotCalmMotion
+        && sameDesktopAppearanceFonts(current.fonts, snapshotFonts)
       ) {
         return current;
       }
@@ -109,6 +138,7 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
         calmMotion: snapshotCalmMotion,
         density: snapshotDensity,
         darkTheme: snapshotDarkTheme,
+        fonts: snapshotFonts,
         lightTheme: snapshotLightTheme,
         resolvedTheme: resolveTheme(snapshotTheme),
         sidebarTextSize: snapshotSidebarTextSize,
@@ -124,6 +154,12 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
     snapshotSidebarTextSize,
     snapshotTranscriptTextSize,
     snapshotCalmMotion,
+    snapshotInterfaceFamily,
+    snapshotInterfaceWeight,
+    snapshotInterfaceTextSize,
+    snapshotEditorFamily,
+    snapshotEditorWeight,
+    snapshotEditorTextSize,
   ]);
 
   // Apply DOM attributes whenever the resolved appearance changes. No
@@ -148,6 +184,10 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
     appearance.transcriptTextSize,
     appearance.calmMotion,
   ]);
+
+  useEffect(() => {
+    applyFontAttributes(appearance.fonts);
+  }, [appearance.fonts]);
 
   // Subscribe to prefers-color-scheme changes so `theme: "system"` flips
   // live when the OS theme changes. Unsubscribe on unmount.
@@ -252,6 +292,26 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
     [updateAxis],
   );
 
+  /* Fonts are one object of six fields, so the keyed updater's identity
+     check cannot see a change. Merge, keep only the fields that differ, and
+     persist those alone, for the same multi-window reason as `persist`. */
+  const setFonts = useCallback((patch: Partial<FontsPreference>) => {
+    setAppearanceState((current) => {
+      const changed: Partial<FontsPreference> = {};
+      for (const key of Object.keys(patch) as (keyof FontsPreference)[]) {
+        const value = patch[key];
+        if (value !== undefined && value !== current.fonts[key]) {
+          Object.assign(changed, { [key]: value });
+        }
+      }
+      if (Object.keys(changed).length === 0) return current;
+      void writeConfigRef.current({
+        general: { appearance: { fonts: changed } },
+      });
+      return { ...current, fonts: { ...current.fonts, ...changed } };
+    });
+  }, []);
+
   const setAppearance = useCallback(
     (preference: AppearancePreference) => {
       setAppearanceState((current) => {
@@ -263,6 +323,7 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
           && current.sidebarTextSize === preference.sidebarTextSize
           && current.transcriptTextSize === preference.transcriptTextSize
           && current.calmMotion === preference.calmMotion
+          && sameDesktopAppearanceFonts(current.fonts, preference.fonts)
         ) {
           return current;
         }
@@ -287,6 +348,7 @@ export function useAppearance(input: UseAppearanceInput): AppearanceController {
     setSidebarTextSize,
     setTranscriptTextSize,
     setCalmMotion,
+    setFonts,
     setAppearance,
   };
 }
@@ -295,6 +357,7 @@ export { DEFAULT_APPEARANCE };
 export type {
   ThemePreference,
   DarkThemePreference,
+  FontsPreference,
   LightThemePreference,
   DensityPreference,
   ResolvedTheme,

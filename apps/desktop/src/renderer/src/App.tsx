@@ -65,6 +65,7 @@ import {
   type DesktopBootInfo,
   type DesktopSettingsSnapshot,
   type PrAutoDispatchBudgetStatus,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
 } from "@pwragent/shared/contracts/settings";
 import { resolveNewThreadBackend } from "@pwragent/shared/backend-selection";
@@ -488,6 +489,9 @@ export function App() {
         transcriptTextSize:
           settings.snapshot.general.appearance.transcriptTextSize.value,
         calmMotion: settings.snapshot.general.appearance.calmMotion.value,
+        fonts:
+          settings.snapshot.general.appearance.fonts?.value
+          ?? DESKTOP_APPEARANCE_FONTS_DEFAULT,
       }
       : undefined,
     writeConfig: settings.writeConfig,

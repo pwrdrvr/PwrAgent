@@ -213,6 +213,8 @@ describe("PrRollupChip", () => {
       />,
     );
     expect(document.querySelector(".pr-chip__lead")).toHaveTextContent("acme/orbit#11");
+    // The number is its own run: a draft bar centers under it, not the name.
+    expect(document.querySelector(".pr-chip__lead .pr-chip__number")).toHaveTextContent(/^#11$/);
   });
 
   it("opens a list of every PR, least ready first, without selecting the row", () => {

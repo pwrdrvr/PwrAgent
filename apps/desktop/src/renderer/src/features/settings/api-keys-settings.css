@@ -105,7 +105,7 @@
   padding: 2px 7px;
   border-radius: 4px;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.4;
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
@@ -297,7 +297,7 @@
   background: var(--bg-input);
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -392,7 +392,7 @@
 .api-key-features__item-label {
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .api-key-features__item-sub {

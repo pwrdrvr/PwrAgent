@@ -2,6 +2,7 @@ import React, { Suspense, lazy, type ReactElement } from "react";
 import ReactDOM from "react-dom/client";
 import type {
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -12,7 +13,11 @@ import { RendererErrorBoundary } from "./features/diagnostics/RendererErrorBound
 import { DataTooltipLayer } from "./lib/DataTooltipLayer";
 import { ImageGalleryLayer } from "./features/thread-detail/ImageGalleryLayer";
 import { RendererRecoveryStateProvider } from "./lib/RendererRecoveryState";
-import { applyAppearanceAttributes, resolveTheme } from "./lib/appearance";
+import {
+  applyAppearanceAttributes,
+  applyFontAttributes,
+  resolveTheme,
+} from "./lib/appearance";
 import { installDevPerformancePruning } from "./lib/dev-performance-pruning";
 import { installGlobalRendererErrorHandlers } from "./lib/renderer-error-reporting";
 import { mountRendererRoot } from "./lib/renderer-root";
@@ -51,6 +56,7 @@ const desktopApi = (
           sidebarTextSize: DesktopTextSize;
           transcriptTextSize: DesktopTextSize;
           calmMotion?: boolean;
+          fonts?: DesktopAppearanceFonts;
         }) => void,
       ) => () => void;
       onWindowFullscreen?: (
@@ -89,6 +95,9 @@ const unsubscribeAppearance = desktopApi?.onAppearanceChanged?.(
       appearance.transcriptTextSize,
       appearance.calmMotion === true,
     );
+    if (appearance.fonts) {
+      applyFontAttributes(appearance.fonts);
+    }
   },
 );
 
