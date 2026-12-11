@@ -48,11 +48,23 @@ export function FactoryBoardBar(props: FactoryBoardBarProps) {
           Timeline
         </button>
       </div>
-      <span className="factory-num factory-board-v3__summary" title={summary}>
+      {/* The full counts and repository name when the bar cuts them. */}
+      <span
+        className="factory-num factory-board-v3__summary tooltip-target"
+        data-tooltip={summary}
+        data-tooltip-if-clipped=""
+        data-tooltip-clip=""
+      >
         {summary}
       </span>
       {repositorySlug ? (
-        <span className="factory-mono factory-board-v3__repo" title={repositorySlug}>
+        <span
+          className="factory-mono factory-board-v3__repo tooltip-target"
+          data-tooltip={repositorySlug}
+          data-tooltip-format="identifier"
+          data-tooltip-if-clipped=""
+          data-tooltip-clip=""
+        >
           {repositorySlug}
         </span>
       ) : null}
