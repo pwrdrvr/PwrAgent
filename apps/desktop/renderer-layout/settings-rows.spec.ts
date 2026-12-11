@@ -198,7 +198,8 @@ test("a lone button in a field keeps its own width", async ({ page }) => {
 // has one place for its control. A trailing or value row ends at what it
 // shows, so the row carries no empty tail; a stacked row starts its control
 // under the label. The chrome above the rows says nothing twice: no chip that
-// only reads "default", no card eyebrow that repeats the pane's.
+// only reads "default", no card eyebrow that repeats the pane's. A hub index's
+// rows keep the card's inset.
 type FieldLayout = {
   pane: string;
   label: string;
@@ -290,6 +291,12 @@ test("every field row follows its layout, and card chrome says nothing twice", a
           ...[...content.querySelectorAll(".settings-source, .settings-card__chip")]
             .filter((chip) => chip.textContent?.trim().toLowerCase() === "default")
             .map((chip) => `chip ${chip.textContent}`),
+          // A hub index row keeps the card's 18px row inset on both sides.
+          ...[...content.querySelectorAll(".settings-section__body .settings-index__row")].filter((row) => {
+            const box = row.getBoundingClientRect();
+            const card = row.closest(".settings-panel")!.getBoundingClientRect();
+            return box.width > 0 && (box.left - card.left < 17 || card.right - box.right < 17);
+          }).map((row) => `index row at the card edge ${row.querySelector(".settings-index__name")?.textContent ?? ""}`),
         ];
         return chrome.map((text) => ({ pane: paneId, text }));
       }, id));

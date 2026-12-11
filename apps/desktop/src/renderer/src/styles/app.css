@@ -22813,6 +22813,12 @@ button.stack-display__thread,
   padding: 14px 18px;
 }
 
+/* A hub index (AI Providers, Messaging Platforms) as a card's whole body
+   keeps the row inset, so its bordered rows do not touch the card edge. */
+.settings-section__body > .settings-index {
+  padding: 14px 18px;
+}
+
 /* Connection-test affordance — one block per credential
    (Messaging → Telegram / Discord, Models → Grok / Codex). Mirrors
    the v2 design's `.pa-testblock`. The status pill on the right
