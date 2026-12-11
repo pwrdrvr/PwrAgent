@@ -166,6 +166,7 @@ export function useArchiveSettledRun(params: {
     const reporter: ArchiveBatchReporter = {
       archived: (thread, result) => { ledger.archived(thread, result); publish(); },
       cleanupCompleted: (key, completion) => { ledger.cleanupCompleted(key, completion); publish(); },
+      cleanupAbandoned: (key) => { ledger.cleanupAbandoned(key); publish(); },
       failed: (thread, message) => {
         ledger.failed(threadSummaryIdentityKey(thread), thread, message);
         publish();

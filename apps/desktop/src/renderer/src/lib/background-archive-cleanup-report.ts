@@ -140,9 +140,12 @@ export class BackgroundArchiveCleanupReport {
   }
 
   /** The report as one notice. A report with nothing kept or failed shows
-   * only with `showRemoved` and a removed worktree, and then dismisses itself. */
-  notice(options: { id?: string; title?: string; showRemoved?: boolean } = {}): AppNoticeToastNotice | undefined {
-    const attentionNeeded = this.kept > 0 || this.failed > 0;
+   * only with `showRemoved` and a removed worktree, and then dismisses itself.
+   * `notReceived` counts cleanups whose result never arrived; their worktrees
+   * may still be on disk, so the notice shows and stays. */
+  notice(options: { id?: string; title?: string; showRemoved?: boolean; notReceived?: number } = {}): AppNoticeToastNotice | undefined {
+    const notReceived = options.notReceived ?? 0;
+    const attentionNeeded = this.kept > 0 || this.failed > 0 || notReceived > 0;
     if (this.dismissed || !(attentionNeeded || (options.showRemoved && this.removed > 0))) return undefined;
     const title = options.title ?? "Background worktree cleanup";
     const retained = this.outcomes.map(({ outcome }) => outcome).sort((a, b) => priority(b.kind) - priority(a.kind));
@@ -154,15 +157,18 @@ export class BackgroundArchiveCleanupReport {
     const limit = omitted ? `Storage limit: ${this.omitted.failed} failed, ${this.omitted.kept} kept, ${this.omitted.removed} removed and ${this.omitted.absent} absent outcomes omitted from this view and Copy.` : undefined;
     const truncated = retained.some((outcome) => outcome.textTruncated || outcome.blockerCount > outcome.blockers.length)
       ? "Some text or blocking references were truncated at the storage limit; Copy states the limits." : undefined;
-    const message = `${this.results} cleanup results · ${this.removed} worktrees removed · ${this.kept} kept · ${this.failed} failed${this.absent ? ` · ${this.absent} already absent` : ""}.`;
-    const detail = [hiddenFailed + hiddenKept ? `${hiddenFailed} failed and ${hiddenKept} kept outcomes not shown. Copy includes all ${retained.length} retained outcomes.`
+    const message = `${this.results} cleanup results · ${this.removed} worktrees removed · ${this.kept} kept · ${this.failed} failed${this.absent ? ` · ${this.absent} already absent` : ""}${notReceived ? ` · ${notReceived} not received` : ""}.`;
+    const missing = notReceived
+      ? `${notReceived === 1 ? "1 cleanup result was" : `${notReceived} cleanup results were`} not received; ${notReceived === 1 ? "its worktree" : "their worktrees"} may still be on disk.`
+      : undefined;
+    const detail = [missing, hiddenFailed + hiddenKept ? `${hiddenFailed} failed and ${hiddenKept} kept outcomes not shown. Copy includes all ${retained.length} retained outcomes.`
       : `Copy includes all ${retained.length} retained outcomes.`, limit, truncated].filter(Boolean).join("\n");
     return {
       id: options.id ?? BACKGROUND_CLEANUP_SUMMARY_ID, title, message, detail,
       body: createElement(BackgroundArchiveCleanupDetails, { outcomes: visible }),
       copyText: [title, message, detail, ...retained.map(outcomeText)].join("\n\n"),
       autoDismiss: !attentionNeeded,
-      tone: this.failed ? "warning" : "neutral",
+      tone: this.failed || notReceived ? "warning" : "neutral",
     };
   }
 

@@ -87,6 +87,7 @@ export function archiveSettledCounts(run: ArchiveSettledRunView): { status: stri
   const parts = [
     run.archivingDone ? `${run.cleaned.toLocaleString()} of ${run.archived.toLocaleString()} cleaned up` : `${run.cleaned.toLocaleString()} cleaned up`,
     ...(kept ? [`${kept} kept`] : []),
+    ...(run.unreported ? [`${plural(run.unreported, "cleanup result")} not received`] : []),
     ...(run.failed ? [`${run.failed} not archived`] : []),
     ...(run.notArchived ? [`${run.notArchived} stayed in Settled`] : []),
   ];
@@ -274,7 +275,7 @@ export function useArchiveSettledView(props: {
   const { run, scope } = state;
   const counts = archiveSettledCounts(run);
   const archivePercent = run.total ? Math.round(((run.archived + run.failed) / run.total) * 100) : 100;
-  const cleanupPercent = run.archived ? Math.round((run.cleaned / run.archived) * 100) : run.archivingDone ? 100 : 0;
+  const cleanupPercent = run.archived ? Math.round(((run.cleaned + run.unreported) / run.archived) * 100) : run.archivingDone ? 100 : 0;
   const rows = props.cleanup && !run.finished
     ? archiveCleanupSlotRows(props.cleanup.progress, { slots: props.cleanup.slots })
     : [undefined, undefined, undefined, undefined];

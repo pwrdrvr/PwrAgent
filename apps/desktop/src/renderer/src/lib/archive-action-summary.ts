@@ -32,6 +32,10 @@ export class ArchiveActionSummary {
   private readonly pending = new Set<string>();
   /** Completions that arrived before their archive's reply. */
   private readonly completedEarly = new Set<string>();
+  /** Cleanups given up on before their archive's reply. */
+  private readonly abandonedEarly = new Set<string>();
+  /** Pending cleanups whose result will never reach this action. */
+  private notReceived = 0;
   private archiving = true;
   private reported = false;
 
@@ -39,14 +43,27 @@ export class ArchiveActionSummary {
 
   /** The owner archived the thread; its cleanup is here, or comes later. */
   archived(key: string, result: ArchiveActionCleanup & { cleanupPending: boolean }): void {
+    const abandoned = this.abandonedEarly.delete(key);
     if (!result.cleanupPending) this.record(result);
-    else if (!this.completedEarly.delete(key)) this.pending.add(key);
+    else if (this.completedEarly.delete(key)) return;
+    else if (abandoned) this.notReceived++;
+    else this.pending.add(key);
   }
 
   /** A cleanup the owner finished after replying, or before it replied. */
   cleanupCompleted(key: string, result: ArchiveActionCleanup): void {
     if (!this.pending.delete(key)) this.completedEarly.add(key);
     this.record(result);
+  }
+
+  /**
+   * A cleanup whose result will not reach this action: its route was dropped
+   * or it never reported. It stops holding the action open, and the notice
+   * counts it as not received. Its archive's reply may still be on the way.
+   */
+  cleanupAbandoned(key: string): void {
+    if (this.pending.delete(key)) this.notReceived++;
+    else if (!this.completedEarly.has(key)) this.abandonedEarly.add(key);
   }
 
   /** No thread will be archived after this. */
@@ -67,7 +84,8 @@ export class ArchiveActionSummary {
   takeNotice(): AppNoticeToastNotice | undefined {
     if (!this.settled || this.reported) return undefined;
     this.reported = true;
-    return this.report.notice({ id: this.id, title: "Worktree cleanup finished", showRemoved: true });
+    return this.report.notice({ id: this.id, title: "Worktree cleanup finished", showRemoved: true,
+      notReceived: this.notReceived });
   }
 
   private record(result: ArchiveActionCleanup): void {
