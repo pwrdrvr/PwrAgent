@@ -89,7 +89,14 @@ export interface ViewbarFixtureState {
   view: FactoryHomeView;
   mode: FactoryViewMode;
   fleet: FleetLoad;
+  /** Shows the Board's "Couldn't refresh pre-PR work" banner above its body. */
+  prePrError?: boolean;
+  /** Leaves Brief or the fleet strip out of the right cluster, as the app does when unavailable. */
+  noBrief?: boolean;
+  noFleet?: boolean;
 }
+
+const BOARD_ROWS = Array.from({ length: 40 }, (_, index) => `Outcome ${index + 1}`);
 
 function Bars(props: ViewbarFixtureState) {
   return (
@@ -107,9 +114,9 @@ function Bars(props: ViewbarFixtureState) {
           onSelectHomeView={() => {}}
           queueCount={4}
           backlogCount={57}
-          onOpenBrief={() => {}}
+          onOpenBrief={props.noBrief ? undefined : () => {}}
           observedAt={NOW}
-          fleetHealth={fleetFor(props.fleet)}
+          fleetHealth={props.noFleet ? undefined : fleetFor(props.fleet)}
           outsideThreads={outsideThreads}
           busy={false}
           online
@@ -117,15 +124,41 @@ function Bars(props: ViewbarFixtureState) {
           onOpenShortcuts={() => {}}
         />
         {props.view === "board" ? (
-          <div className="factory-board-v3">
-            <FactoryBoardBar
-              viewMode={props.mode}
-              onSelectViewMode={() => {}}
-              summary="125 pull requests · 48 pre-PR"
-              repositorySlug="pwrdrvr/docs.pwragent.ai"
-              batchLabel="Fix & review 12 unstarted…"
-              onOpenBatch={() => {}}
-            />
+          <div className="factory-v3-body">
+            <div className="factory-board-v3">
+              <FactoryBoardBar
+                viewMode={props.mode}
+                onSelectViewMode={() => {}}
+                summary="125 pull requests · 48 pre-PR"
+                repositorySlug="pwrdrvr/docs.pwragent.ai"
+                batchLabel="Fix & review 12 unstarted…"
+                onOpenBatch={() => {}}
+              />
+              {props.prePrError ? (
+                <div
+                  className="factory-prepr-error factory-prepr-error--board"
+                  role="alert"
+                  data-testid="factory-prepr-read-error"
+                >
+                  <div className="factory-prepr-error__body">
+                    <strong className="factory-prepr-error__title">Couldn&apos;t refresh pre-PR work</strong>
+                    <p className="factory-prepr-error__detail">
+                      Pre-PR rows may be missing until this read succeeds. gh: HTTP 502 from api.github.com
+                    </p>
+                  </div>
+                  <button type="button" className="button button--secondary factory-btn--sm">Retry</button>
+                </div>
+              ) : null}
+              <div className="factory-workspace factory-board-v3__workspace">
+                <section className="factory-queue" data-view={props.mode} aria-label="Outcomes" tabIndex={-1}>
+                  {BOARD_ROWS.map((row) => (
+                    <p key={row} className="factory-queue-note">
+                    <button type="button" className="button button--secondary factory-btn--sm">{row}</button>
+                  </p>
+                  ))}
+                </section>
+              </div>
+            </div>
           </div>
         ) : null}
       </div>
@@ -133,7 +166,8 @@ function Bars(props: ViewbarFixtureState) {
   );
 }
 
-const reactRoot = createRoot(document.getElementById("root")!);
+const rootElement = document.getElementById("root")!;
+const reactRoot = createRoot(rootElement);
 
 async function settle(): Promise<void> {
   await document.fonts?.ready;
@@ -155,6 +189,38 @@ export interface ViewbarCheck {
   /** Visible width of the text that names the scope and the Board's counts. */
   scopeLabelWidth: number;
   boardSummaryWidth: number | null;
+  /** The Board body's geometry, when the Board is shown. */
+  board: BoardBodyGeometry | null;
+  /** The view bar's data-layout, or "none" before the bar has measured. */
+  layout: string;
+}
+
+export interface BoardBodyGeometry {
+  viewportHeight: number;
+  boardBottom: number;
+  bannerBottom: number | null;
+  workspaceTop: number;
+  workspaceBottom: number;
+  queueClientHeight: number;
+  queueScrollHeight: number;
+}
+
+function boardBodyGeometry(): BoardBodyGeometry | null {
+  const board = rootElement.querySelector<HTMLElement>(".factory-board-v3");
+  const workspace = board?.querySelector<HTMLElement>(":scope > .factory-board-v3__workspace");
+  const queue = workspace?.querySelector<HTMLElement>(".factory-queue");
+  if (!board || !workspace || !queue) return null;
+  const banner = board.querySelector<HTMLElement>(":scope > .factory-prepr-error");
+  const workspaceBox = workspace.getBoundingClientRect();
+  return {
+    viewportHeight: window.innerHeight,
+    boardBottom: board.getBoundingClientRect().bottom,
+    bannerBottom: banner ? banner.getBoundingClientRect().bottom : null,
+    workspaceTop: workspaceBox.top,
+    workspaceBottom: workspaceBox.bottom,
+    queueClientHeight: queue.clientHeight,
+    queueScrollHeight: queue.scrollHeight,
+  };
 }
 
 const handle = {
@@ -171,7 +237,7 @@ const handle = {
     const violations: InvariantViolation[] = [];
     const bars: ViewbarCheck["bars"] = [];
     let hitTested = 0;
-    for (const bar of document.querySelectorAll<HTMLElement>(".factory-viewbar, .factory-board-v3__bar")) {
+    for (const bar of rootElement.querySelectorAll<HTMLElement>(".factory-viewbar, .factory-board-v3__bar")) {
       const surface = bar.classList.contains("factory-viewbar") ? "factory-viewbar" : "factory-board-bar";
       const overlap = checkNoControlOverlap(bar, { surface, selector: BAR_UNITS });
       violations.push(...overlap.violations);
@@ -190,7 +256,7 @@ const handle = {
       bars.push({ bar: surface, units: overlap.checkedUnits, pairs: overlap.checkedPairs, height: bar.offsetHeight });
     }
     const visibleWidth = (selector: string) => {
-      const element = document.querySelector<HTMLElement>(selector);
+      const element = rootElement.querySelector<HTMLElement>(selector);
       return element ? element.getBoundingClientRect().width : null;
     };
     return {
@@ -199,9 +265,35 @@ const handle = {
       hitTested,
       scopeLabelWidth: visibleWidth(".factory-scope-trigger__label") ?? 0,
       boardSummaryWidth: visibleWidth(".factory-board-v3__summary"),
+      board: boardBodyGeometry(),
+      layout: barLayout(rootElement),
     };
   },
+  /**
+   * The layout a freshly mounted bar picks for this state at this width: the
+   * oracle for a bar that reached the same state through a history of
+   * changes. It mounts out of sight beside the live bar, at the same width,
+   * and unmounts after reading.
+   */
+  async freshLayout(state: ViewbarFixtureState): Promise<string> {
+    const container = document.createElement("div");
+    container.style.cssText = "position: fixed; inset: 0; visibility: hidden; pointer-events: none;";
+    document.body.append(container);
+    const oracle = createRoot(container);
+    try {
+      oracle.render(<Bars {...state} />);
+      await settle();
+      return barLayout(container);
+    } finally {
+      oracle.unmount();
+      container.remove();
+    }
+  },
 };
+
+function barLayout(scope: HTMLElement): string {
+  return scope.querySelector<HTMLElement>(".factory-viewbar")?.dataset.layout ?? "none";
+}
 
 declare global {
   interface Window {

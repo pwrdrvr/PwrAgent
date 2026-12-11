@@ -7154,9 +7154,12 @@
 
 /* ---------- Board v3 Wrapper ---------- */
 
+/* Bar, optional pre-PR read error banner, body. The banner row is always
+   there and collapses to nothing when no banner shows; the body is pinned to
+   the last row so the banner can never take the body's flexible height. */
 .factory-board-v3 {
   display: grid;
-  grid-template-rows: 40px minmax(0, 1fr);
+  grid-template-rows: 40px auto minmax(0, 1fr);
   min-height: 0;
   container-type: inline-size;
 }
@@ -7197,6 +7200,7 @@
 }
 
 .factory-board-v3__workspace {
+  grid-row: -2;
   min-height: 0;
 }
 
