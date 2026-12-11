@@ -45,6 +45,7 @@ import {
 import {
   checkFocusRingContainment,
   checkInteractiveHitTests,
+  checkNoControlOverlap,
   checkNoHorizontalOverflow,
   checkPopoverViewportBounds,
   type InvariantViolation,
@@ -797,7 +798,11 @@ window.guidedSetupInvariants = {
     const root = document.querySelector<HTMLElement>('[data-testid="factory-window"]') ?? document.body;
     const overflow = checkNoHorizontalOverflow(root, { surface });
     const hit = checkInteractiveHitTests(root, { surface, clipElement: root });
-    return [...overflow.violations, ...hit.violations];
+    const profileOverlap = scene.startsWith("s1-") ? checkNoControlOverlap(root, {
+      surface,
+      selector: ".factory-rail-track-row > *, .factory-owner-banner > *, .factory-setup-receipt--compact > *",
+    }).violations : [];
+    return [...overflow.violations, ...hit.violations, ...profileOverlap];
   },
   checkPopover(selector: string, surface: string) {
     const el = document.querySelector<HTMLElement>(selector);

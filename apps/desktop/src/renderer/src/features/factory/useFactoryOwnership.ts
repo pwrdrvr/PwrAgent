@@ -11,10 +11,9 @@ export function useFactoryOwnership(command?: (request: FactoryAutopilotCommand)
     if (!command) return;
     const id = ++revision.current;
     const result = await command(request) as FactoryProfileOwnerStatus | undefined;
-    if (id === revision.current && typeof result?.held === "boolean") {
-      setOwner(result);
-      return result;
-    }
+    if (typeof result?.held !== "boolean") return;
+    if (id === revision.current) setOwner(result);
+    return result;
   }, [command]);
 
   const refresh = useCallback(async () => {

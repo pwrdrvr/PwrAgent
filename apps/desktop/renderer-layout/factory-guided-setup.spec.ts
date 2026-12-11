@@ -69,8 +69,12 @@ for (const theme of ["light", "dark"]) {
     await open("s1-settings-return");
     const workflow = page.getByTestId("factory-setup-step-workflow");
     await expect(workflow.getByTestId("factory-workflow-tracking-receipt")).toContainText("Tracking Dormer");
+    const todos = workflow.getByRole("switch", { name: "Watch To-dos" });
+    await expect(todos).toBeChecked();
+    await todos.click();
     await page.evaluate(() => window.returnFromTrackerSettings!());
     await expect(workflow.getByText(/Linear.*connected · back to step 2/)).toBeVisible();
+    await expect(todos).toHaveAttribute("aria-checked", "false");
     await expect(workflow.getByRole("button", { name: "Save and preview a dry run" })).toBeInViewport({ ratio: 1 });
     await fits("Settings return");
   });

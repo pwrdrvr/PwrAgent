@@ -243,6 +243,7 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
     return JSON.parse((await runGhCommand("/fixture/gh", args)).stdout);
   });
   const federation = {
+    factoryLocalIdentity: () => owner,
     knownLocalInstanceId: () => owner.instanceId,
     factoryExecutorHost: () => owner,
   } as unknown as Parameters<typeof createOwnerFactoryPublication>[0]["federation"];

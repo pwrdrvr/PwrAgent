@@ -506,11 +506,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const connectedIntake = intakeSources.filter((source) => source.connected);
   const unconnectedIntake = intakeSources.filter((source) => !source.connected);
   const [timing, setTiming] = useState<"early" | "late">(props.prTiming);
-  const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>(() => {
-    const map: Record<string, boolean> = {};
-    for (const src of intakeSources) map[src.id] = src.enabled;
-    return map;
-  });
+  const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>({});
   const [selectedMode, setSelectedMode] = useState<"off" | "observe" | "semi_auto">(
     props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode,
   );
@@ -527,16 +523,9 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     setTiming(props.prTiming);
   }, [props.prTiming]);
 
-  const intakeSignature = intakeSources.map((s) => `${s.id}:${s.connected ? 1 : 0}:${s.enabled ? 1 : 0}`).join("|");
   useEffect(() => {
-    const map: Record<string, boolean> = {};
-    for (const entry of intakeSignature.split("|")) {
-      if (!entry) continue;
-      const [id, , enabled] = entry.split(":");
-      if (id) map[id] = enabled === "1";
-    }
-    setEnabledMap(map);
-  }, [intakeSignature]);
+    if (stepId !== "workflow") setEnabledMap({});
+  }, [stepId]);
 
   useEffect(() => {
     setSelectedMode(props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode);

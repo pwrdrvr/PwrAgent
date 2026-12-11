@@ -104,6 +104,7 @@ async function fixture(workItem?: FactoryWorkItem) {
     },
   }));
   const federation = {
+    factoryLocalIdentity: () => owner,
     knownLocalInstanceId: () => owner.instanceId,
     factoryExecutorHost: () => owner,
     localBackend: () => ({ resolveThreadAdmissionState: threadState }),

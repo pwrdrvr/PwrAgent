@@ -56,7 +56,7 @@ for (const theme of (captureDir ? ["light", "dark"] : ["dark"]) as ("light" | "d
         return;
       }
       await expect(factory.getByTestId("factory-workflow-tracking-receipt")).toContainText("Tracking Dormer");
-      const preview = await factory.evaluate((key) => (window as Window & { pwragent: DesktopApi }).pwragent.factoryDeliveryLoop!({
+      const preview = await factory.evaluate((key) => (window as Window & { pwragent?: DesktopApi }).pwragent!.factoryDeliveryLoop!({
         action: "evaluate_tick", projectKey: key, dryRunOverride: true,
       }), projectKey);
       expect(preview.lastTick?.dryRun).toBe(true);

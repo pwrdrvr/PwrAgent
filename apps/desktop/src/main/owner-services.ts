@@ -1307,6 +1307,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           backend,
           threadId: started.threadId,
           input: [{ type: "text", text: brief }],
+          canAdmit: factoryLeaseHeld,
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
@@ -1359,6 +1360,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             backend,
             threadId: started.threadId,
             input: [{ type: "text", text: brief }],
+            canAdmit: factoryLeaseHeld,
             origin: "automation",
             messageOrigin: { kind: "automation" },
           });
@@ -1393,6 +1395,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           backend,
           threadId: started.threadId,
           input: [{ type: "text", text: brief }],
+          canAdmit: factoryLeaseHeld,
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
@@ -1594,6 +1597,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           backend,
           threadId,
           input: [{ type: "text", text: prompt }],
+          canAdmit: factoryLeaseHeld,
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
@@ -2400,6 +2404,7 @@ wireOwnerRendererEvents();
             backend,
             threadId,
             input: [{ type: "text", text: turnPrompt }],
+            canAdmit: factoryLeaseHeld,
             origin: "automation",
             messageOrigin: { kind: "automation" },
           });

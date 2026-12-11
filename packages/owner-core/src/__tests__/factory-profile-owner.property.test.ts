@@ -74,7 +74,8 @@ function replay(operations: readonly Operation[]) {
     }
     tracked = false;
     if (expected === "MacBook") expect(setProjectTracking, op).not.toThrow();
-    else expect(setProjectTracking, op).toThrow(/Factory/);
+    else if (expected === "Studio Mac") expect(setProjectTracking, op).toThrow("Factory is owned by Studio Mac.");
+    else expect(setProjectTracking, op).toThrow("Factory requires the active owner profile lease.");
     expect(tracked).toBe(expected === "MacBook");
     expect(secondOwner.status().held).toBe(expected === "Studio Mac");
   }
