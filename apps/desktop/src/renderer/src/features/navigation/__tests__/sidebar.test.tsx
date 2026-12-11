@@ -24,6 +24,7 @@ import {
 } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { THREAD_SETTLE_FEDERATION_CAPABILITY } from "@pwragent/shared/contracts/thread-settle";
 import {
   DEFAULT_PROJECT_FORGE_AUTOMATION,
   type ProjectForgeAutomation,
@@ -14042,6 +14043,298 @@ describe("Sidebar thread shortcuts", () => {
       target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
     });
   };
+
+  it.each([
+    ["threads.settle", "settle", true],
+    ["threads.subthread_same_worktree", "subthread", "same-worktree"],
+    ["threads.subthread_new_worktree", "subthread", "new-worktree"],
+    ["threads.fork_same_worktree", "fork", "same-worktree"],
+    ["threads.fork_new_worktree", "fork", "new-worktree"],
+    ["threads.unlink_from_parent", "unlink", undefined],
+  ] as const)("dispatches %s after a binding is set", async (action, handler, argument) => {
+    const { _resetKeybindingsStoreForTests } = await import("../../../lib/keybindings-store");
+    const handlers = {
+      settle: vi.fn(async () => undefined),
+      subthread: vi.fn(async () => undefined),
+      fork: vi.fn(async () => undefined),
+      unlink: vi.fn(async () => undefined),
+    };
+    const thread = action === "threads.unlink_from_parent"
+      ? { ...sharedThread, parentThreadId: secondThread.id }
+      : sharedThread;
+    const readThreadWorktreeAvailability = vi.fn(async () => ({ available: true, thread }));
+    renderShortcutSidebar({
+      backends: [{ ...backends[0]!, capabilities: { ...backends[0]!.capabilities, forkThread: true } }],
+      threads: [thread, secondThread],
+      inboxThreads: [thread, secondThread],
+      readThreadWorktreeAvailability,
+      onSetThreadSettled: handlers.settle,
+      onCreateSubthread: handlers.subthread,
+      onForkThread: handlers.fork,
+      onSetThreadParent: handlers.unlink,
+    });
+    const chord = { key: "F8", code: "F8" };
+    await pressAndSettle(document.body, chord);
+    expect(handlers[handler]).not.toHaveBeenCalled();
+
+    try {
+      act(() => _resetKeybindingsStoreForTests({
+        overrides: { [action]: ["F8"] },
+        filePath: "/tmp/keybindings.toml",
+      }));
+      if (argument === "new-worktree") {
+        readThreadWorktreeAvailability.mockResolvedValueOnce({ available: false, thread });
+        await pressAndSettle(document.body, chord);
+        expect(handlers[handler]).not.toHaveBeenCalled();
+      }
+      await pressAndSettle(document.body, chord);
+      expect(handlers[handler]).toHaveBeenCalledExactlyOnceWith(thread, argument);
+    } finally {
+      act(() => _resetKeybindingsStoreForTests());
+    }
+  });
+
+  it("shows each new thread action's chord on its context-menu row", async () => {
+    const { _resetKeybindingsStoreForTests } = await import("../../../lib/keybindings-store");
+    const thread = { ...sharedThread, parentThreadId: secondThread.id };
+    const rows = [
+      ["threads.settle", "F5", /^Settle$/],
+      ["threads.subthread_same_worktree", "F6", /^Sub-thread in (Same Worktree|This Directory)$/],
+      ["threads.subthread_new_worktree", "F7", /^Sub-thread in New Worktree$/],
+      ["threads.fork_same_worktree", "F8", /^Fork (into Same Worktree|in This Directory)$/],
+      ["threads.fork_new_worktree", "F9", /^Fork into New Worktree$/],
+      ["threads.unlink_from_parent", "F10", /^Unlink from Parent$/],
+    ] as const;
+    try {
+      act(() => _resetKeybindingsStoreForTests({
+        overrides: Object.fromEntries(rows.map(([action, key]) => [action, [key]])),
+        filePath: "/tmp/keybindings.toml",
+      }));
+      renderShortcutSidebar({
+        backends: [{ ...backends[0]!, capabilities: { ...backends[0]!.capabilities, forkThread: true } }],
+        threads: [thread, secondThread],
+        inboxThreads: [thread, secondThread],
+        readThreadWorktreeAvailability: async () => ({ available: true, thread }),
+        onSetThreadSettled: async () => undefined,
+        onCreateSubthread: async () => undefined,
+        onForkThread: async () => undefined,
+        onSetThreadParent: async () => undefined,
+      });
+      const row = screen.getByRole("button", { name: new RegExp(sharedThread.title) })
+        .closest(".thread-row-shell") as HTMLElement;
+      fireEvent.click(row.querySelector(".thread-row__overflow-button") as HTMLButtonElement);
+      await screen.findAllByRole("menuitem", { name: /New Worktree/ });
+      await waitFor(() => {
+        expect(screen.getAllByRole("menuitem", { name: /New Worktree/ })
+          .every((item) => !(item as HTMLButtonElement).disabled)).toBe(true);
+      });
+      for (const [, key, label] of rows) {
+        const item = screen.getAllByRole("menuitem").find((candidate) => label.test(menuItemLabel(candidate)));
+        expect(item, String(label)).toBeDefined();
+        expect(item).toHaveAttribute("aria-keyshortcuts", key);
+        expect(item!.querySelector(".thread-context-menu__shortcut")).toHaveTextContent(key);
+      }
+    } finally {
+      act(() => _resetKeybindingsStoreForTests());
+    }
+  });
+
+  // Differential model: a bound shortcut does exactly what the thread's own
+  // context-menu row would do, and nothing when the menu offers no such row.
+  // Scope: the main window (no federation window), one thread at a time.
+  describe("thread action shortcuts agree with the context menu", () => {
+    const CHORDS = [
+      ["threads.settle", "F5"],
+      ["threads.subthread_same_worktree", "F6"],
+      ["threads.subthread_new_worktree", "F7"],
+      ["threads.fork_same_worktree", "F8"],
+      ["threads.fork_new_worktree", "F9"],
+      ["threads.unlink_from_parent", "F10"],
+    ] as const;
+    type Action = (typeof CHORDS)[number][0];
+    // What a menu row's click does, keyed by the label it shows.
+    const MENU_ROWS: Record<string, [Action, string | boolean]> = {
+      "Settle": ["threads.settle", true],
+      "Sub-thread in Same Worktree": ["threads.subthread_same_worktree", "same-worktree"],
+      "Sub-thread in This Directory": ["threads.subthread_same_worktree", "local"],
+      "Sub-thread in New Worktree": ["threads.subthread_new_worktree", "new-worktree"],
+      "Fork into Same Worktree": ["threads.fork_same_worktree", "same-worktree"],
+      "Fork in This Directory": ["threads.fork_same_worktree", "local"],
+      "Fork into New Worktree": ["threads.fork_new_worktree", "new-worktree"],
+      "Unlink from Parent": ["threads.unlink_from_parent", "unlinked"],
+    };
+    const ROUTED_CAPABILITIES = [
+      "environment_actions",
+      "launchpad_metadata",
+      "thread_navigation",
+      "turn_control",
+      THREAD_SETTLE_FEDERATION_CAPABILITY,
+    ] as const;
+
+    type Scenario = {
+      source: "codex" | "claude";
+      forkCapable: boolean;
+      directory: "worktree" | "local" | "local-no-path" | "none";
+      child: boolean;
+      settle: "open" | "settled" | "settled-pinned" | "parent-settled";
+      busy: boolean;
+      federation?: { connected: boolean; capabilities: string[] };
+      handlers: { settle: boolean; subthread: boolean; fork: boolean; unlink: boolean };
+      worktree: "available" | "unavailable" | "rejects";
+    };
+    const scenario: fc.Arbitrary<Scenario> = fc.record({
+      source: fc.constantFrom("codex" as const, "claude" as const),
+      forkCapable: fc.boolean(),
+      directory: fc.constantFrom("worktree" as const, "local" as const, "local-no-path" as const, "none" as const),
+      child: fc.boolean(),
+      settle: fc.constantFrom("open" as const, "settled" as const, "settled-pinned" as const, "parent-settled" as const),
+      busy: fc.boolean(),
+      federation: fc.option(fc.record({
+        connected: fc.boolean(),
+        capabilities: fc.subarray([...ROUTED_CAPABILITIES]),
+      }), { nil: undefined }),
+      handlers: fc.record({ settle: fc.boolean(), subthread: fc.boolean(), fork: fc.boolean(), unlink: fc.boolean() }),
+      worktree: fc.constantFrom("available" as const, "unavailable" as const, "rejects" as const),
+    });
+
+    const linkedDirectories = (directory: Scenario["directory"]): NavigationThreadSummary["linkedDirectories"] => {
+      switch (directory) {
+        case "worktree":
+          return sharedThread.linkedDirectories;
+        case "local":
+          return [{ id: "dir-local", label: "PwrAgent", path: "/Users/fixture-user/pwrdrvr/PwrAgent", kind: "local" }];
+        case "local-no-path":
+          return [{ id: "dir-local", label: "PwrAgent", path: "", kind: "local" }];
+        case "none":
+          return [];
+      }
+    };
+
+    async function replay(input: Scenario): Promise<void> {
+      const { _resetKeybindingsStoreForTests } = await import("../../../lib/keybindings-store");
+      const parent: NavigationThreadSummary = {
+        ...secondThread,
+        subthreadsCollapsed: false,
+        ...(input.child && input.settle === "parent-settled" ? { settledAt: 10 } : {}),
+      };
+      const thread: NavigationThreadSummary = {
+        ...sharedThread,
+        source: input.source,
+        linkedDirectories: linkedDirectories(input.directory),
+        ...(input.child ? { parentThreadId: parent.id } : {}),
+        ...(input.settle === "settled" || input.settle === "settled-pinned" ? { settledAt: 10 } : {}),
+        ...(input.settle === "settled-pinned" && !input.child ? { pinnedRank: "a0" } : {}),
+        ...(input.busy ? { threadStatus: "active" as const } : {}),
+        ...(input.federation
+          ? {
+              federation: {
+                instanceLabel: "Peer",
+                peerStatus: input.federation.connected ? "connected" as const : "disconnected" as const,
+                capabilities: input.federation.capabilities as FederationCapability[],
+                ref: { backend: "codex" as const, threadId: sharedThread.id, target: { scope: "remote" as const, instanceId: "peer" } },
+              },
+            }
+          : {}),
+      };
+      const calls: Array<[Action | "settle" | "subthread" | "fork" | "unlink", unknown]> = [];
+      const record = (kind: "settle" | "subthread" | "fork" | "unlink") =>
+        vi.fn(async (_thread: NavigationThreadSummary, argument?: unknown): Promise<undefined> => {
+          calls.push([kind, kind === "unlink" ? "unlinked" : argument]);
+          return undefined;
+        });
+      try {
+        act(() => _resetKeybindingsStoreForTests({
+          overrides: Object.fromEntries(CHORDS.map(([action, key]) => [action, [key]])),
+          filePath: "/tmp/keybindings.toml",
+        }));
+        // Directories, with the project and its Settled tray open, so a
+        // settled thread still has a row to open the menu from. A peer's
+        // thread joins no local project, so it is read from Recents.
+        const project: NavigationDirectorySummary = {
+          ...directories[0]!,
+          threadKeys: [thread, parent].map(threadSummaryIdentityKey),
+          settledCollapsed: false,
+        };
+        renderShortcutSidebar({
+          browseMode: input.federation ? "recents" : "directories",
+          directories: [project],
+          backends: backends.map((backend) => ({
+            ...backend,
+            capabilities: { ...backend.capabilities, forkThread: input.forkCapable },
+          })),
+          threads: [thread, parent],
+          inboxThreads: [thread, parent],
+          selectedItemKey: threadSummaryIdentityKey(thread),
+          readThreadWorktreeAvailability: async () => {
+            if (input.worktree === "rejects") throw new Error("owner unreachable");
+            return { available: input.worktree === "available", thread };
+          },
+          ...(input.handlers.settle ? { onSetThreadSettled: record("settle") } : {}),
+          ...(input.handlers.subthread ? { onCreateSubthread: record("subthread") } : {}),
+          ...(input.handlers.fork ? { onForkThread: record("fork") } : {}),
+          ...(input.handlers.unlink ? { onSetThreadParent: record("unlink") } : {}),
+        });
+        // The open thread's project starts expanded.
+        const button = screen.queryByRole("button", { name: new RegExp(sharedThread.title) });
+        // A peer's settled thread has no row in Recents.
+        fc.pre(button !== null);
+        fireEvent.click(button!.closest(".thread-row-shell")!.querySelector(".thread-row__overflow-button")!);
+        const menu = await screen.findByRole("menu");
+        // The New Worktree rows wait on the owner's worktree check.
+        await waitFor(() => {
+          expect(within(menu).queryAllByRole("menuitem", { name: /New (Worktree|Workspace)/ })
+            .filter((item) => (item as HTMLButtonElement).disabled)).toEqual([]);
+        });
+        const offered: Partial<Record<Action, string | boolean>> = {};
+        for (const item of within(menu).getAllByRole("menuitem")) {
+          const row = MENU_ROWS[menuItemLabel(item)];
+          if (row && item.getAttribute("aria-disabled") !== "true" && !(item as HTMLButtonElement).disabled) {
+            offered[row[0]] = row[1];
+          }
+        }
+        await act(async () => {
+          fireEvent.keyDown(menu, { key: "Escape" });
+        });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+        const pressed: Partial<Record<Action, unknown>> = {};
+        for (const [action, key] of CHORDS) {
+          calls.length = 0;
+          await pressAndSettle(document.body, { key, code: key });
+          if (calls.length > 0) pressed[action] = calls.length === 1 ? calls[0]![1] : calls;
+        }
+        expect({ scenario: input, pressed }).toEqual({ scenario: input, pressed: offered });
+      } finally {
+        cleanup();
+        act(() => _resetKeybindingsStoreForTests());
+      }
+    }
+
+    const plain: Scenario = {
+      source: "codex",
+      forkCapable: false,
+      directory: "worktree",
+      child: false,
+      settle: "open",
+      busy: false,
+      handlers: { settle: true, subthread: true, fork: false, unlink: false },
+      worktree: "available",
+    };
+    // Each case below failed against one broken variant of the shortcut's own
+    // gate (the parts the menu does not share).
+    it("leaves a working thread unsettled, as the menu refuses it", () =>
+      replay({ ...plain, busy: true }));
+    it("leaves a thread in a settled parent's tray alone", () =>
+      replay({ ...plain, child: true, settle: "parent-settled" }));
+    it("does not settle a thread that is already settled", () =>
+      replay({ ...plain, settle: "settled" }));
+    it("makes no new worktree when the owner says it cannot", () =>
+      replay({ ...plain, worktree: "unavailable" }));
+
+    it("for generated thread states", async () => {
+      await fc.assert(fc.asyncProperty(scenario, replay), { numRuns: 5 });
+    });
+  });
 
   it("renames the open thread in its row from the Rename shortcut", () => {
     const onRenameThread = vi.fn(async () => undefined);

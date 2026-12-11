@@ -21,6 +21,12 @@ export type KeybindingActionId =
   | "threads.new"
   | "threads.rename"
   | "threads.archive"
+  | "threads.settle"
+  | "threads.subthread_same_worktree"
+  | "threads.subthread_new_worktree"
+  | "threads.fork_same_worktree"
+  | "threads.fork_new_worktree"
+  | "threads.unlink_from_parent"
   | "threads.toggle_pin"
   | "threads.toggle_keep_at_top"
   | "threads.toggle_unread"
@@ -113,6 +119,54 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
       mac: ["CmdOrCtrl+Shift+Backspace"],
       other: ["CmdOrCtrl+Shift+Backspace"],
     },
+  },
+  {
+    id: "threads.settle",
+    group: "threads",
+    label: "Settle Thread",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.subthread_same_worktree",
+    group: "threads",
+    label: "Sub-thread in Same Worktree",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.subthread_new_worktree",
+    group: "threads",
+    label: "Sub-thread in New Worktree",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.fork_same_worktree",
+    group: "threads",
+    label: "Fork into Same Worktree",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.fork_new_worktree",
+    group: "threads",
+    label: "Fork into New Worktree",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.unlink_from_parent",
+    group: "threads",
+    label: "Unlink from Parent",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
   },
   {
     id: "threads.toggle_pin",
