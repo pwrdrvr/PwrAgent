@@ -31,7 +31,7 @@ import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thre
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
   appendPeerDependents, collectPeerActiveDependencies, collectUntoldPeerNoticeWaits, hasPeerNoticeOwners,
-  manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, recordPeerNotices,
+  manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, recordPeerNotices, SentPeerNotices,
   readFederationThreadDependenciesRequest,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
@@ -267,8 +267,8 @@ import {
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import {
-  evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator, validateDependencyCreate,
-  type DependencyThreadSnapshot, type ThreadDependencyUnreadablePr,
+  canTellPrerequisiteNow, evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
+  validateDependencyCreate, type DependencyThreadSnapshot, type ThreadDependencyUnreadablePr,
 } from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
@@ -772,12 +772,6 @@ let nextTransientNavigationConsumer = 0;
 
 const isDevelopment = process.env.NODE_ENV !== "production";
 const PR_STATUS_WATCH_CURRENT_OUTCOME_MAX_AGE_MS = 30_000;
-/**
- * How long after a prerequisite thread's turn its provider's prompt cache
- * stays warm (Anthropic's default TTL). A notice after it would pay for the
- * whole thread uncached, so it waits for that thread's next turn.
- */
-export const DEPENDENCY_NOTICE_WARM_MS = 5 * 60_000;
 /**
  * GitHub can take this long to show a queued re-run, so a status read this
  * soon after `rerun_failed_ci_jobs` may still be the attempt it replaced.
@@ -1750,6 +1744,8 @@ class DesktopAppServerService {
     requestedAt: number;
   }>();
   private threadDependencyCoordinator: ThreadDependencyCoordinator | undefined;
+  /** Peer notices sent this run, so a lost `record_notice` never tells a thread twice. */
+  private readonly sentPeerNotices = new SentPeerNotices();
   /** Checks CI runs that Continue After waits on; armed only while one waits. */
   private localFilePoller: LocalFilePoller | undefined;
   private resourceCheckoutPoller: LocalFilePoller | undefined;
@@ -15610,17 +15606,15 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     if (!this.ownerNavigationActive || registry.isRestartGateClosed?.()) return "busy";
     if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return "busy";
-    const activity = await this.readDependencyPrerequisiteActivity(target);
-    if (!activity || activity.working || activity.latestStatus !== "completed") return "busy";
-    const warm = context.justEnded
-      || (activity.lastTurnEndedAt !== undefined && Date.now() - activity.lastTurnEndedAt <= DEPENDENCY_NOTICE_WARM_MS);
-    if (!warm) return "busy";
+    // Peer waits first: with none and no local wait, the thread is not read.
     const runtime = getDesktopFederationRuntime();
     const localInstanceId = context.justEnded ? (await runtime.health().catch(() => undefined))?.instanceId : undefined;
     const peerWaits = localInstanceId
-      ? await collectUntoldPeerNoticeWaits(runtime, target, localInstanceId).catch(() => [])
+      ? this.sentPeerNotices.unsent(await collectUntoldPeerNoticeWaits(runtime, target, localInstanceId).catch(() => []))
       : [];
     if (!waits.length && !peerWaits.length) return "busy";
+    const activity = await this.readDependencyPrerequisiteActivity(target).catch(() => undefined);
+    if (!canTellPrerequisiteNow(activity, context.justEnded, Date.now())) return "busy";
     const text = buildDependencyPrerequisiteNotice([...waits, ...peerWaits].map((wait) => {
       const title = registry.getThreadInfo({
         backend: wait.backend as AppServerBackendKind, threadId: wait.threadId, ...wait.instanceId ? { instanceId: wait.instanceId } : {},
@@ -15646,7 +15640,12 @@ class DesktopAppServerService {
         summary: summarizeProjectHeldWakeup("Continue After: a thread waits for this work to be marked done"),
       });
     }
-    if (peerWaits.length && localInstanceId) await recordPeerNotices(runtime, peerWaits, localInstanceId);
+    if (peerWaits.length && localInstanceId) {
+      this.sentPeerNotices.add(peerWaits);
+      // Outside the coordinator's queue: a slow peer must not hold up other
+      // dependency events. A lost record is covered by sentPeerNotices.
+      void recordPeerNotices(runtime, peerWaits, localInstanceId).catch(() => undefined);
+    }
     return "told";
   }
 

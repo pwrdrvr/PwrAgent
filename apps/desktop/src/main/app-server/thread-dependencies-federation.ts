@@ -365,3 +365,39 @@ export async function recordPeerNotices(
     invalidatePeerActiveDependencies(runtime, wait.instanceId);
   }));
 }
+
+/**
+ * The peer notices this owner has sent, by the wait's owner, wait and
+ * condition. A notice whose `record_notice` the peer refused or never
+ * received would otherwise be offered again after the thread's next turn,
+ * and each offer is a turn on that thread. Memory only: after a restart the
+ * peer's own record decides.
+ */
+export class SentPeerNotices {
+  private readonly keys = new Set<string>();
+
+  constructor(private readonly limit = 4096) {}
+
+  /** The waits, keeping only conditions this owner has not told yet. */
+  unsent(waits: readonly DependencyPrerequisiteNoticeWait[]): DependencyPrerequisiteNoticeWait[] {
+    return waits.flatMap((wait) => {
+      const conditionIndexes = wait.conditionIndexes.filter((index) => !this.keys.has(sentPeerNoticeKey(wait, index)));
+      return conditionIndexes.length ? [{ ...wait, conditionIndexes }] : [];
+    });
+  }
+
+  add(waits: readonly DependencyPrerequisiteNoticeWait[]): void {
+    for (const wait of waits) {
+      for (const index of wait.conditionIndexes) {
+        this.keys.add(sentPeerNoticeKey(wait, index));
+        // Oldest first: a wait that old has long been recorded or ended.
+        if (this.keys.size > this.limit) this.keys.delete(this.keys.values().next().value!);
+      }
+    }
+  }
+}
+
+function sentPeerNoticeKey(wait: DependencyPrerequisiteNoticeWait, conditionIndex: number): string {
+  return JSON.stringify([wait.instanceId, wait.backend, wait.threadId, wait.dependencyId, conditionIndex]);
+}
+

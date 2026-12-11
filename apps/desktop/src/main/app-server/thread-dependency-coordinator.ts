@@ -1576,6 +1576,28 @@ export class ThreadDependencyCoordinator {
 
 class LostDependencyClaim extends Error {}
 
+/**
+ * How long after a prerequisite thread's turn its provider's prompt cache
+ * stays warm (Anthropic's default TTL). A notice after it would pay for the
+ * whole thread uncached, so it waits for that thread's next turn.
+ */
+export const DEPENDENCY_NOTICE_WARM_MS = 5 * 60_000;
+
+/**
+ * Whether a prerequisite thread may be told now: idle, its latest turn
+ * completed (an interrupted or failed turn is the operator's to resume),
+ * and its prompt cache still warm, right after that turn or within
+ * `DEPENDENCY_NOTICE_WARM_MS` of it.
+ */
+export function canTellPrerequisiteNow(
+  activity: (ThreadDependencyPrerequisiteActivity & { latestStatus?: string }) | undefined,
+  justEnded: boolean,
+  now: number,
+): boolean {
+  if (!activity || activity.working || activity.latestStatus !== "completed") return false;
+  return justEnded || (activity.lastTurnEndedAt !== undefined && now - activity.lastTurnEndedAt <= DEPENDENCY_NOTICE_WARM_MS);
+}
+
 const MARKED_DONE_WAITING_REASON = "Waiting to be marked done";
 
 /**

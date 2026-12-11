@@ -12,7 +12,7 @@ import { buildDependencyPrerequisiteNotice, summarizeThreadDependencyPrompt } fr
 import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
 import {
-  ThreadDependencyCoordinator, buildDependencyPrompt, buildDependencyTodo,
+  ThreadDependencyCoordinator, buildDependencyPrompt, buildDependencyTodo, canTellPrerequisiteNow, DEPENDENCY_NOTICE_WARM_MS,
   type DependencyThreadSnapshot, type OperatorTodoDelivery,
 } from "../app-server/thread-dependency-coordinator";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
@@ -1052,6 +1052,21 @@ describe("marked-done prerequisites", () => {
     });
     expect(store.get("codex", "dependencies", item!.id)!.evidence[0]).toMatchObject({ state: "waiting", notifiedAt: now - 1_000 });
     expectSqliteWriteBudget({ scenario: "thread-dependency-peer-notice-record", note: "A peer records that it told its prerequisite thread about a marked-done wait, then repeats it, then 10 PR events: one commit per wait and prerequisite, ever.", writes });
+  });
+
+  // A notice is a turn on the prerequisite thread: only an idle thread whose
+  // latest turn completed, and only while its prompt cache is warm.
+  it.each([
+    ["no activity read", undefined, false, false],
+    ["still working", { working: true, latestStatus: "completed", lastTurnEndedAt: 0 }, true, false],
+    ["latest turn interrupted", { working: false, latestStatus: "interrupted", lastTurnEndedAt: 0 }, true, false],
+    ["latest turn failed", { working: false, latestStatus: "failed" }, true, false],
+    ["right after a completed turn", { working: false, latestStatus: "completed" }, true, true],
+    ["warm: ended at the window's edge", { working: false, latestStatus: "completed", lastTurnEndedAt: -DEPENDENCY_NOTICE_WARM_MS }, false, true],
+    ["cold: ended just past the window", { working: false, latestStatus: "completed", lastTurnEndedAt: -DEPENDENCY_NOTICE_WARM_MS - 1 }, false, false],
+    ["no end time and no turn event", { working: false, latestStatus: "completed" }, false, false],
+  ] as const)("tells a prerequisite thread only when idle, completed and warm: %s", (_name, activity, justEnded, expected) => {
+    expect(canTellPrerequisiteNow(activity, justEnded, 0)).toBe(expected);
   });
 
   it("keeps the notice short and names the exact call, with the peer owner when there is one", () => {

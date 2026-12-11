@@ -188,10 +188,16 @@ and the notice asks for a short note and a one-sentence reply.
   one listing per connected peer (the same short-lived snapshot Settle and
   the windows use). It joins the same notice, and this owner then sends
   `record_notice` to the wait's owner, which records `notifiedAt` the same
-  way. Only an owner that advertises `thread_dependency_notices_v1` is asked,
-  and only the machine a condition names may record its notice. A peer
-  without the capability, or one that does not answer, keeps its wait
-  untold. A `subject` is never told.
+  way. The record is sent after the notice, outside the coordinator's queue,
+  and this owner also remembers in memory which peer notices it sent, so a
+  record the peer refuses or never receives does not tell the thread again
+  in this run. Only an owner that advertises `thread_dependency_notices_v1`
+  is asked, and only the machine a condition names may record its notice. A
+  peer without the capability keeps its wait untold. A `subject` is never
+  told. Peer waits are looked up only after the thread completes a turn,
+  never when a peer registers a wait or reconnects. A peer's wait registered
+  after the thread's last turn, or while the peer was offline, is told after
+  the thread's next turn, not before.
 
 The notice does not replace a handoff prompt that says when to mark done;
 it covers the worker that was not told. A thread marks done only when its
