@@ -152,18 +152,19 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Start pairing" }));
 
+    // The heading can render before the passive effect moves focus.
     await waitFor(() => {
-      expect(
-        screen.getByRole("heading", { name: "Type this code on the other computer" }),
-      ).toBeTruthy();
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Copy code" }),
+      );
     });
+    expect(
+      screen.getByRole("heading", { name: "Type this code on the other computer" }),
+    ).toBeTruthy();
     expect(settings.writeConfig).toHaveBeenCalledWith({
       federation: { mode: "gateway", listenHost: "0.0.0.0" },
     });
     expect(screen.getByLabelText("Pairing code K 7 M 9, P 4 X 2")).toBeTruthy();
-    expect(document.activeElement).toBe(
-      screen.getByRole("button", { name: "Copy code" }),
-    );
 
     // Emit live enrolled event from main.
     const enrolledSession: FederationPairingSessionSnapshot = {
