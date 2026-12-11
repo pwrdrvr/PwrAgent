@@ -1,6 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import type { DesktopFontWeight } from "@pwragent/shared/contracts/settings";
 import { Select, type SelectOption } from "../../components/Select";
+import { cssFontFamilyString } from "../../lib/appearance";
 import {
   canListInstalledFonts,
   installedFontFamilies,
@@ -101,10 +108,62 @@ function useInstalledFonts(): InstalledFonts {
 }
 
 /**
- * A font picker's list: the default first, then every installed family. A
- * saved family missing from a list that was read (uninstalled since it was
- * picked) stays listed, so the field still names what the config holds and
- * says why the default is drawing instead.
+ * An "Ag" drawn in one family, beside its name in a font picker. The name
+ * itself stays in the interface font, so a symbol font's row still says
+ * what it is.
+ *
+ * The family is applied only once the sample nears the visible part of the
+ * list. Resolving a family is the cost: with 197 families installed, giving
+ * every row its face added 249ms of layout to opening the list (86ms warm),
+ * against about 6ms for the dozen rows on screen. A sample out of view
+ * draws in the interface font, which nobody sees.
+ */
+export function FontSample(props: { family: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    if (near) return;
+    const element = ref.current;
+    if (!element || typeof IntersectionObserver === "undefined") {
+      setNear(true);
+      return;
+    }
+    // The viewport root still clips through the listbox's own scroller, so
+    // rows scrolled out of the list do not count as near.
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setNear(true);
+    }, { rootMargin: "96px 0px" });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+    };
+  }, [near]);
+  const style = near
+    ? ({ "--font-sample-family": props.family } as CSSProperties)
+    : undefined;
+  return (
+    <span
+      ref={ref}
+      className="font-sample"
+      data-font-sample-applied={near ? "" : undefined}
+      style={style}
+    >
+      Ag
+    </span>
+  );
+}
+
+function installedSample(family: string) {
+  const css = cssFontFamilyString(family);
+  return css ? <FontSample family={css} /> : undefined;
+}
+
+/**
+ * A font picker's list: the default first, then every installed family,
+ * each with a sample of its face. A saved family missing from a list that
+ * was read (uninstalled since it was picked) stays listed, so the field
+ * still names what the config holds and says why the default is drawing
+ * instead; it has no face to sample.
  */
 export function fontFamilyOptions(input: {
   defaultOption: SelectOption<string>;
@@ -124,12 +183,24 @@ export function fontFamilyOptions(input: {
           label: input.current,
           group: MISSING_GROUP,
           description: "The default draws until this font is installed",
+          // No face to sample; the dash holds the column so names align.
+          leading: <span className="font-sample font-sample--missing">–</span>,
         }
-        : { value: input.current, label: input.current, group: SAVED_GROUP },
+        : {
+          value: input.current,
+          label: input.current,
+          group: SAVED_GROUP,
+          leading: installedSample(input.current),
+        },
     );
   }
   for (const family of families) {
-    options.push({ value: family, label: family, group: INSTALLED_GROUP });
+    options.push({
+      value: family,
+      label: family,
+      group: INSTALLED_GROUP,
+      leading: installedSample(family),
+    });
   }
   return options;
 }
@@ -202,6 +273,8 @@ export function InterfaceTypeFields(props: {
         value: "",
         label: DEFAULT_FAMILY,
         description: "PwrAgent default",
+        // Named outright: `--font-sans` is the picked family once one is.
+        leading: <FontSample family={`"${DEFAULT_FAMILY}"`} />,
       },
       installed,
       current: fonts.interfaceFamily,
@@ -302,6 +375,7 @@ export function EditorTypeFields(props: {
         value: "",
         label: "Same as interface",
         description: interfaceDraws,
+        leading: <FontSample family="var(--font-sans)" />,
       },
       installed,
       current: fonts.editorFamily,

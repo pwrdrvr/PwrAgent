@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -14,6 +15,7 @@ import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 afterEach(() => {
   cleanup();
   Reflect.deleteProperty(window, "queryLocalFonts");
+  vi.unstubAllGlobals();
   vi.resetModules();
 });
 
@@ -286,6 +288,61 @@ describe("Appearance fonts and text sizes", () => {
         "This computer's fonts could not be listed, so only the default and the saved font are offered.",
       ),
     ).toBeTruthy();
+  });
+
+  it("samples each listed face, but not a missing one", async () => {
+    const { fontFamilyOptions } = await import("../FontSettings");
+    const options = fontFamilyOptions({
+      defaultOption: { value: "", label: "Geist Sans" },
+      installed: { status: "ready", families: ["Menlo", "Fira Sans"] },
+      current: "Comic Neue",
+    });
+    const sampled = (option: (typeof options)[number]) => {
+      const { container } = render(<>{option.leading}</>);
+      const sample = container.querySelector(".font-sample");
+      const kind = !sample ? "none"
+        : sample.classList.contains("font-sample--missing") ? "missing"
+        : "face";
+      cleanup();
+      return kind;
+    };
+    expect(options.map((option) => [option.label, sampled(option)])).toEqual([
+      ["Geist Sans", "none"],
+      ["Comic Neue", "missing"],
+      ["Menlo", "face"],
+      ["Fira Sans", "face"],
+    ]);
+    // A saved family the list could not confirm may still draw: sample it.
+    expect(
+      fontFamilyOptions({
+        defaultOption: { value: "", label: "Geist Sans" },
+        installed: { status: "unavailable" },
+        current: "Comic Neue",
+      })[1]?.leading,
+    ).toBeTruthy();
+  });
+
+  it("gives a sample its face only once it nears the visible list", async () => {
+    let reveal: ((entries: Partial<IntersectionObserverEntry>[]) => void) | undefined;
+    const disconnect = vi.fn();
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: (entries: Partial<IntersectionObserverEntry>[]) => void) {
+        reveal = callback;
+      }
+      observe() {}
+      disconnect = disconnect;
+    });
+    const { FontSample } = await import("../FontSettings");
+    const { container } = render(<FontSample family={'"Menlo"'} />);
+    const sample = container.querySelector<HTMLElement>(".font-sample")!;
+    expect(sample.style.getPropertyValue("--font-sample-family")).toBe("");
+
+    act(() => reveal?.([{ isIntersecting: false }]));
+    expect(sample.style.getPropertyValue("--font-sample-family")).toBe("");
+
+    act(() => reveal?.([{ isIntersecting: true }]));
+    expect(sample.style.getPropertyValue("--font-sample-family")).toBe('"Menlo"');
+    expect(disconnect).toHaveBeenCalled();
   });
 
   it("captions the editor preview", async () => {

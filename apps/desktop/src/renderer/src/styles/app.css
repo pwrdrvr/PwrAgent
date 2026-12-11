@@ -21516,6 +21516,27 @@ button.stack-display__thread,
   line-height: 1.6;
 }
 
+/* A font picker row's sample of its face (FontSample in FontSettings.tsx).
+   The name beside it stays in the interface font. Until the row nears the
+   visible part of the list the family is unset, and the sample draws in the
+   interface font like the rest of the row. A fixed width keeps every name
+   on one edge, whatever the face's "Ag" measures. */
+.font-sample {
+  width: 2.2em;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-family: var(--font-sample-family, var(--font-sans)), var(--font-sans);
+  font-weight: var(--font-weight-regular);
+  line-height: 1;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* A saved family that is not installed has no face to show. */
+.font-sample--missing {
+  color: var(--text-muted);
+}
+
 .font-preview__sample code {
   font-family: var(--font-mono);
   font-size: 0.92em;
