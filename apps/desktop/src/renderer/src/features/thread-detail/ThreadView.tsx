@@ -38,6 +38,7 @@ import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { useThreadTerminalLayout } from "./useThreadTerminalLayout";
+import type { TerminalPlacement } from "./terminal-dock";
 import { useIncrementalMarkdownRenderer } from "../../lib/markdown-rendering-options";
 import { useDismissedOperatorQuestions } from "../operator-requests/useDismissedOperatorQuestions";
 import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
@@ -94,6 +95,7 @@ import type {
   DesktopChatReplyComposer,
   DesktopProviderModelDefaults,
   DesktopProviderThreadModelMigration,
+  DesktopTerminalDock,
   MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
 import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -786,6 +788,11 @@ export type ThreadViewProps = {
    */
   terminals: IntegratedTerminalsController;
   terminalSlotRef?: (slot: HTMLDivElement | null) => void;
+  /** The Terminal position setting (Settings → General → Appearance). */
+  terminalDock?: DesktopTerminalDock;
+  /** Where the open thread's terminal shows, after the window-width
+   *  fallback. App hands it to the terminal panel. */
+  onTerminalPlacementChange?: (placement: TerminalPlacement) => void;
   addOptimisticReviewEntry?: (displayText: string) => string;
   bindOptimisticReviewEntryToTurn?: (id: string, turnId: string) => void;
   beginReviewSubmission?: () => (() => void) | undefined;
@@ -2004,13 +2011,22 @@ export function ThreadView(props: ThreadViewProps) {
     disabledReason: selectedThreadTerminalDisabledReason,
     remote: selectedThreadTerminalRemote,
     toggle: toggleSelectedThreadTerminal,
+    maximized: selectedThreadTerminalMaximized,
+    placement: terminalPlacement,
+    sideOpen: terminalSideOpen,
+    layoutDock: terminalLayoutDock,
     setColumn: setPrimaryColumn,
+    setLayout: setThreadLayout,
   } = useThreadTerminalLayout({
     terminals,
     thread: selectedThread,
     threadKey: selectedThreadKey,
     threadView,
+    dockPreference: props.terminalDock,
+    railPinned: contextRailPinned,
+    onPlacementChange: props.onTerminalPlacementChange,
   });
+  const terminalSideDocked = threadView && terminalPlacement.dock === "right";
   const canRunInSelectedThreadTerminal = Boolean(
     selectedThreadKey && !selectedThreadTerminalDisabledReason,
   );
@@ -3976,9 +3992,14 @@ export function ThreadView(props: ThreadViewProps) {
         ) : (
           <div
             key="layout"
+            ref={setThreadLayout}
             className={`thread-view__layout${
               contextRailPinned ? " has-pinned-context-rail" : ""
             }${contextRailResizing ? " is-resizing-context-rail" : ""}`}
+            data-terminal-dock={terminalLayoutDock}
+            data-terminal-maximized={
+              terminalSideOpen && selectedThreadTerminalMaximized ? "" : undefined
+            }
           >
             <div
               ref={setPrimaryColumn}
@@ -4032,10 +4053,22 @@ export function ThreadView(props: ThreadViewProps) {
                   }}
                 />
               ) : null}
+              {/* Both slots stay mounted and the host's ref moves between
+                  them, so a dock change carries the live terminal across
+                  without remounting it (see `useThreadTerminalHost`). */}
               {threadView && props.terminalSlotRef ? (
-                <div className="thread-terminal-slot" ref={props.terminalSlotRef} />
+                <div
+                  className="thread-terminal-slot"
+                  ref={terminalSideDocked ? undefined : props.terminalSlotRef}
+                />
               ) : null}
             </div>
+            {threadView && props.terminalSlotRef ? (
+              <div
+                className={`thread-terminal-side${terminalSideOpen ? " is-open" : ""}`}
+                ref={terminalSideDocked ? props.terminalSlotRef : undefined}
+              />
+            ) : null}
             <ThreadContextPanel
               activeTab={activeContextTab}
               backendError={props.backendError}

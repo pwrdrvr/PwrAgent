@@ -27,6 +27,9 @@ export type IntegratedTerminalsController = {
   hiddenThreadKeys: ReadonlySet<string>;
   panes: IntegratedTerminalPane[];
   heightByThread: Record<string, number>;
+  /** A right-docked terminal's remembered width per thread (window-local,
+   *  like the height). Unset until its grip moves. */
+  widthByThread: Readonly<Record<string, number>>;
   /** Threads whose terminal takes the column (window-local, not remembered
    *  across launches). Only meaningful while the panel is open. */
   maximizedByThread: Readonly<Record<string, boolean>>;
@@ -48,6 +51,7 @@ export type IntegratedTerminalsController = {
   closeTerminal: (pane: { threadKey: string; sessionId?: string }) => void;
   handleExit: (threadKey: string) => void;
   setHeight: (threadKey: string, height: number) => void;
+  setWidth: (threadKey: string, width: number) => void;
   setMaximized: (threadKey: string, maximized: boolean) => void;
 };
 
@@ -57,6 +61,7 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const [sessions, setSessions] = useState<IntegratedTerminalSessionSummary[]>([]);
   const [localPanes, setLocalPanes] = useState<Record<string, LocalPane>>({});
   const [heightByThread, setHeightByThread] = useState<Record<string, number>>({});
+  const [widthByThread, setWidthByThread] = useState<Readonly<Record<string, number>>>({});
   const [maximizedByThread, setMaximizedByThread] = useState<Readonly<Record<string, boolean>>>({});
   const [selectedByThread, setSelectedByThread] = useState<Record<string, string>>({});
   const [pendingCommandBySession, setPendingCommandBySession] = useState<Record<string, PendingTerminalCommand>>({});
@@ -280,6 +285,9 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const setHeight = useCallback((threadKey: string, height: number) => {
     setHeightByThread((current) => ({ ...current, [threadKey]: height }));
   }, []);
+  const setWidth = useCallback((threadKey: string, width: number) => {
+    setWidthByThread((current) => current[threadKey] === width ? current : { ...current, [threadKey]: width });
+  }, []);
   const setMaximized = useCallback((threadKey: string, maximized: boolean) => {
     setMaximizedByThread((current) => {
       if (Boolean(current[threadKey]) === maximized) return current;
@@ -296,13 +304,14 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   }), [desktopApi, sessions, selectTerminal]);
 
   return {
-    sessions, liveThreadKeys, hiddenThreadKeys, panes, heightByThread, maximizedByThread,
+    sessions, liveThreadKeys, hiddenThreadKeys, panes, heightByThread, widthByThread, maximizedByThread,
     selectedByThread, pendingCommandBySession, selectTerminal, createTerminal,
     runInTerminal, consumePendingCommand, renameTerminal,
     isPanelOpen, togglePanel, openPanel, closeTerminal,
     // Natural exit remains a tab containing its last screen.
     handleExit: () => undefined,
     setHeight,
+    setWidth,
     setMaximized,
   };
 }

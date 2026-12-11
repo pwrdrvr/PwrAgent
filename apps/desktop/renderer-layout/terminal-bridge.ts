@@ -21,11 +21,12 @@ function eventChannel<T>() {
 }
 
 /** An in-memory stand-in for the integrated-terminal IPC bridge: records the
- *  PTY row count each resize asks for and emits session, output, exit and
+ *  PTY size (rows and columns) each resize asks for and emits session, output, exit and
  *  error events on demand. Shared by the terminal layout fixtures. */
 export function makeTerminalBridge() {
   const sessions = new Map<string, IntegratedTerminalSessionSummary>();
   const ptyRows = new Map<string, number>();
+  const ptyCols = new Map<string, number>();
   const sessionEvents = eventChannel<IntegratedTerminalSessionsEvent>();
   const output = eventChannel<IntegratedTerminalOutputEvent>();
   const exit = eventChannel<IntegratedTerminalExitEvent>();
@@ -33,7 +34,7 @@ export function makeTerminalBridge() {
   const publishSessions = () => sessionEvents.emit({ sessions: [...sessions.values()] });
   const api = {
     platform: "linux",
-    createIntegratedTerminal: async ({ sessionId, rows, threadKey }) => {
+    createIntegratedTerminal: async ({ sessionId, rows, cols, threadKey }) => {
       if (!sessionId) throw new Error("The terminal panel must address a session");
       const existing = sessions.get(sessionId);
       if (existing) return existing;
@@ -43,10 +44,14 @@ export function makeTerminalBridge() {
       } as const;
       sessions.set(sessionId, session);
       ptyRows.set(sessionId, rows);
+      ptyCols.set(sessionId, cols);
       publishSessions();
       return { ...session, buffer: "fixture-ready" };
     },
-    resizeIntegratedTerminal: async ({ sessionId, rows }) => { ptyRows.set(sessionId, rows); },
+    resizeIntegratedTerminal: async ({ sessionId, rows, cols }) => {
+      ptyRows.set(sessionId, rows);
+      ptyCols.set(sessionId, cols);
+    },
     setIntegratedTerminalPanelHidden: async ({ sessionId, hidden }) => {
       const session = sessions.get(sessionId);
       if (!session) return;
@@ -71,6 +76,7 @@ export function makeTerminalBridge() {
   return {
     api: api as DesktopApi,
     ptyRows,
+    ptyCols,
     write: (sessionId: string, data: string) => output.emit({ sessionId, data }),
     fail: (sessionId: string) => error.emit({ sessionId, message: "Fixture terminal IPC error" }),
     end: (sessionId: string) => {

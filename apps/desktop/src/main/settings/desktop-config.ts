@@ -109,6 +109,7 @@ import type {
   DesktopTelegramConnection,
   DesktopCodexProfileModel,
   DesktopContextMoonStyle,
+  DesktopTerminalDock,
   DesktopOpenAIDecisionsSettings,
   DesktopFederationMode,
   DesktopGithubEnterpriseHostsSetting,
@@ -153,6 +154,7 @@ import {
   DESKTOP_APPEARANCE_THEME_DEFAULT,
   DESKTOP_TEXT_SIZE_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_TERMINAL_DOCK_DEFAULT,
   DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
   DESKTOP_FEDERATION_MODE_DEFAULT,
   DESKTOP_INTEGRATED_TERMINAL_WINDOWS_SHELL_DEFAULT,
@@ -162,6 +164,7 @@ import {
   isDesktopAppearanceTheme,
   isDesktopTextSize,
   isDesktopContextMoonStyle,
+  isDesktopTerminalDock,
   isDesktopFontWeight,
   normalizeDesktopFontFamily,
   DESKTOP_FONT_WEIGHT_DEFAULT,
@@ -275,6 +278,7 @@ export type DesktopSettingsConfig = {
       sidebarTextSize?: DesktopTextSize;
       transcriptTextSize?: DesktopTextSize;
       contextMoon?: DesktopContextMoonStyle;
+      terminalDock?: DesktopTerminalDock;
       /** Only the font keys present and valid in the file. */
       fonts?: Partial<DesktopAppearanceFonts>;
     };
@@ -1587,6 +1591,21 @@ export function desktopSettingsPatchToEdits(
       set(
         ["general", "appearance", "context_moon"],
         patch.general.appearance.contextMoon,
+      );
+    }
+  }
+
+  if (patch.general?.appearance?.terminalDock !== undefined) {
+    // The default is not written, so a later default change reaches it.
+    if (patch.general.appearance.terminalDock === DESKTOP_TERMINAL_DOCK_DEFAULT) {
+      edits.push({
+        op: "delete",
+        path: ["general", "appearance", "terminal_dock"],
+      });
+    } else {
+      set(
+        ["general", "appearance", "terminal_dock"],
+        patch.general.appearance.terminalDock,
       );
     }
   }
@@ -3008,6 +3027,7 @@ function normalizeDesktopConfig(
           generalAppearance?.transcript_text_size,
         ),
         contextMoon: readContextMoonStyle(generalAppearance?.context_moon),
+        terminalDock: readTerminalDock(generalAppearance?.terminal_dock),
         fonts: readAppearanceFonts(generalAppearance),
       },
       // The current key wins; a profile last saved by an older build still
@@ -4220,6 +4240,14 @@ function readContextMoonStyle(
   value: TomlScalar | undefined,
 ): DesktopContextMoonStyle | undefined {
   return typeof value === "string" && isDesktopContextMoonStyle(value)
+    ? value
+    : undefined;
+}
+
+function readTerminalDock(
+  value: TomlScalar | undefined,
+): DesktopTerminalDock | undefined {
+  return typeof value === "string" && isDesktopTerminalDock(value)
     ? value
     : undefined;
 }

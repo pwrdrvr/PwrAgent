@@ -6,11 +6,21 @@ import { InstanceChip } from "../federation/InstanceGlyph";
 import { copyText } from "../../lib/copy-text";
 import { tildifyPath } from "../../lib/tildify-path";
 import type { DesktopApi } from "../../lib/desktop-api";
-import type { MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
+import type {
+  DesktopTerminalDock,
+  MarkdownFileViewerContext,
+} from "@pwragent/shared/contracts/settings";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { IntegratedTerminalPane, IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
+import {
+  BOTTOM_TERMINAL_PLACEMENT,
+  clampTerminalSideWidth,
+  TERMINAL_SIDE_MAX_WIDTH,
+  TERMINAL_SIDE_MIN_WIDTH,
+  type TerminalPlacement,
+} from "./terminal-dock";
 
 type TerminalState = "starting" | "running" | "unseen" | "exited" | "failed" | "saved";
 
@@ -88,17 +98,41 @@ const ICON_PROPS = {
 const RAIL_OPEN_DELAY_MS = 120;
 const RAIL_CLOSE_DELAY_MS = 180;
 
-export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileViewerContext, onAttachSnippet, terminals, threadKey, panes, visible }: {
+/** The dock button: where a press moves the terminal, and what it says. A
+ *  right terminal the window is too narrow for shows at the bottom with the
+ *  Right glyph marked, and a press keeps it at the bottom. */
+function dockAction(placement: TerminalPlacement): { target: DesktopTerminalDock; text: string; label: string; glyph: DesktopTerminalDock } {
+  if (placement.fellBack) {
+    return {
+      target: "bottom",
+      text: "Too narrow for right",
+      label: "Docked at the bottom: the window is too narrow for a right terminal. Keep it at the bottom",
+      glyph: "right",
+    };
+  }
+  return placement.dock === "right"
+    ? { target: "bottom", text: "Dock at bottom", label: "Dock terminal at the bottom", glyph: "bottom" }
+    : { target: "right", text: "Dock at right", label: "Dock terminal at the right", glyph: "right" };
+}
+
+export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileViewerContext, onAttachSnippet, onDockChange, placement = BOTTOM_TERMINAL_PLACEMENT, terminals, threadKey, panes, visible }: {
   desktopApi?: DesktopApi;
   disconnected?: boolean;
   fileViewerContext?: MarkdownFileViewerContext;
   onAttachSnippet?: (snippet: string) => void;
+  /** Changes the Terminal position setting; without it the strip has no
+   *  dock button. */
+  onDockChange?: (dock: DesktopTerminalDock) => void;
+  /** Where the panel shows: under the composer, or beside the chat. */
+  placement?: TerminalPlacement;
   terminals: IntegratedTerminalsController;
   threadKey: string;
   panes: IntegratedTerminalPane[];
   visible: boolean;
 }) {
   const height = terminals.heightByThread[threadKey] ?? 260;
+  const side = placement.dock === "right";
+  const rememberedWidth = terminals.widthByThread[threadKey];
   const selected = panes.find((pane) => pane.sessionId === terminals.selectedByThread[threadKey]) ?? panes[0];
   const selectedId = selected?.sessionId;
   const remote = panes[0]?.remote;
@@ -140,17 +174,30 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
     getAnchorRect: getRailTooltipAnchorRect,
     getHorizontalBounds: getRailTooltipHorizontalBounds,
   });
-  /** What the panel paints, which a short window can hold below `height`. */
+  /** What the panel paints along its grip's axis: the height at the bottom
+   *  (a short window can hold it below `height`), the width at the right (a
+   *  narrow one can hold it below the remembered width). Only that axis, so a
+   *  resize across it (a bottom panel widening with the window) re-renders
+   *  nothing. */
   const [painted, setPainted] = useState<number>();
   useEffect(() => {
     const section = sectionRef.current;
     if (!visible || !section || typeof ResizeObserver === "undefined") return;
-    const measure = () => setPainted(Math.round(section.getBoundingClientRect().height));
+    // An unchanged size sets nothing: even a same-value update can cost the
+    // panel a render before React bails out.
+    let last: number | undefined;
+    const measure = () => {
+      const box = section.getBoundingClientRect();
+      const next = Math.round(side ? box.width : box.height);
+      if (next === last) return;
+      last = next;
+      setPainted(next);
+    };
     const observer = new ResizeObserver(measure);
     observer.observe(section);
     measure();
     return () => observer.disconnect();
-  }, [visible]);
+  }, [visible, side]);
   const cancelRenameRef = useRef(false);
   const menuIndex = menu ? panes.findIndex((pane) => pane.sessionId === menu.sessionId) : -1;
   // The menu's terminal can go away under it (closed elsewhere, or a remote
@@ -260,24 +307,39 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
     const next = painted + delta;
     changeHeight(delta >= 0 ? Math.max(next, height) : next);
   };
+  /** The right terminal's grip, on the same model: shrinking goes from the
+   *  painted width (a narrow window paints it below the remembered width),
+   *  growing never forgets the remembered width. A thread with no remembered
+   *  width takes the painted one as its first. */
+  const paintedWidth = (grip: HTMLElement) =>
+    Math.round(grip.parentElement?.getBoundingClientRect().width ?? rememberedWidth ?? TERMINAL_SIDE_MIN_WIDTH);
+  const resizeWidthFrom = (painted: number, delta: number) => {
+    const next = painted + delta;
+    terminals.setWidth(threadKey, clampTerminalSideWidth(
+      delta >= 0 ? Math.max(next, rememberedWidth ?? next) : next,
+    ));
+  };
   const maximized = Boolean(terminals.maximizedByThread[threadKey]);
   const toggleMaximized = () => terminals.setMaximized(threadKey, !maximized);
   const resize = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    const start = event.clientY;
+    // A bottom terminal grows upward, a right one leftward.
+    const start = side ? event.clientX : event.clientY;
     const target = event.currentTarget;
-    const startHeight = paintedHeight(target);
+    const startSize = side ? paintedWidth(target) : paintedHeight(target);
     // Dragging a maximized terminal gives the column back and sizes from
     // where it is. Only on movement: a double-click's presses must not.
     let restored = !maximized;
     const move = (next: globalThis.PointerEvent) => {
-      if (!restored && next.clientY !== start) {
+      const position = side ? next.clientX : next.clientY;
+      if (!restored && position !== start) {
         restored = true;
         terminals.setMaximized(threadKey, false);
       }
-      resizeFrom(startHeight, start - next.clientY);
+      if (side) resizeWidthFrom(startSize, start - position);
+      else resizeFrom(startSize, start - position);
     };
     const end = () => {
       target.removeEventListener("pointermove", move);
@@ -356,21 +418,40 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
   const labels = panes.map((pane) => terminalLabel(pane, ordinals.get(pane.sessionId) ?? 1));
   const states = panes.map((pane) => terminalState(pane, unseen.has(pane.sessionId)));
   const editingIndex = panes.findIndex((pane) => pane.sessionId === editing);
+  const dock = onDockChange ? dockAction(placement) : undefined;
 
   return (
     <section ref={sectionRef} className="thread-terminal-panel" aria-label="Thread terminals" hidden={!visible}
       style={{ "--integrated-terminal-height": `${height}px` } as CSSProperties}
       onKeyDown={handlePanelKeyDown}>
-      <div className="integrated-terminal__resize-handle" role="separator" tabIndex={0}
-        aria-label={maximized ? "Resize terminal, maximized" : "Resize terminal"} aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={Math.min(height, painted ?? height)}
-        onPointerDown={resize} onDoubleClick={toggleMaximized} onKeyDown={(event) => {
-          if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-            event.preventDefault();
-            if (maximized) terminals.setMaximized(threadKey, false);
-            resizeFrom(paintedHeight(event.currentTarget), event.key === "ArrowUp" ? 16 : -16);
-          }
-          if (event.key === "Enter") { event.preventDefault(); toggleMaximized(); }
-        }} />
+      {side ? (
+        <div className="integrated-terminal__resize-handle is-vertical" role="separator" tabIndex={0}
+          aria-label={maximized ? "Resize terminal, maximized" : "Resize terminal"} aria-orientation="vertical"
+          aria-valuemin={TERMINAL_SIDE_MIN_WIDTH} aria-valuemax={TERMINAL_SIDE_MAX_WIDTH}
+          aria-valuenow={clampTerminalSideWidth(Math.min(
+            painted ?? rememberedWidth ?? TERMINAL_SIDE_MIN_WIDTH,
+            rememberedWidth ?? Number.POSITIVE_INFINITY,
+          ))}
+          onPointerDown={resize} onDoubleClick={toggleMaximized} onKeyDown={(event) => {
+            if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+              event.preventDefault();
+              if (maximized) terminals.setMaximized(threadKey, false);
+              resizeWidthFrom(paintedWidth(event.currentTarget), event.key === "ArrowLeft" ? 16 : -16);
+            }
+            if (event.key === "Enter") { event.preventDefault(); toggleMaximized(); }
+          }} />
+      ) : (
+        <div className="integrated-terminal__resize-handle" role="separator" tabIndex={0}
+          aria-label={maximized ? "Resize terminal, maximized" : "Resize terminal"} aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={Math.min(height, painted ?? height)}
+          onPointerDown={resize} onDoubleClick={toggleMaximized} onKeyDown={(event) => {
+            if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+              event.preventDefault();
+              if (maximized) terminals.setMaximized(threadKey, false);
+              resizeFrom(paintedHeight(event.currentTarget), event.key === "ArrowUp" ? 16 : -16);
+            }
+            if (event.key === "Enter") { event.preventDefault(); toggleMaximized(); }
+          }} />
+      )}
       <div className="thread-terminal-panel__body">
         <div className="thread-terminal-panel__screens">
           {panes.map((pane, index) => {
@@ -528,6 +609,27 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileView
                 </form>
               ) : null}
             </div>
+            {onDockChange && dock ? (
+              <button type="button" className={`thread-terminal-panel__dock${placement.fellBack ? " is-fell-back" : ""}`}
+                aria-label={dock.label}
+                onMouseEnter={(event) => railTooltip.show(event.currentTarget, dock.label)}
+                onMouseLeave={railTooltip.hide}
+                onFocus={(event) => railTooltip.show(event.currentTarget, dock.label)}
+                onBlur={railTooltip.hide}
+                onClick={() => {
+                  railTooltip.hide();
+                  onDockChange(dock.target);
+                }}>
+                <span className="thread-terminal-panel__dock-text" aria-hidden="true">{dock.text}</span>
+                <span className="thread-terminal-panel__tile" aria-hidden="true">
+                  <svg {...ICON_PROPS}>
+                    <rect x="2.5" y="3" width="11" height="10" rx="1.5" />
+                    {dock.glyph === "right" ? <path d="M9.5 3v10" /> : <path d="M2.5 9.5h11" />}
+                  </svg>
+                  {placement.fellBack ? <span className="thread-terminal-panel__dot is-fell-back" /> : null}
+                </span>
+              </button>
+            ) : null}
           </div>
         </aside>
       </div>

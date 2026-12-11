@@ -1,11 +1,13 @@
 import { useState } from "react";
 import {
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_TERMINAL_DOCK_DEFAULT,
   MAX_AGENT_NOTIFICATION_BOUND,
   type DesktopAgentNotificationPolicy,
   type DesktopColorTheme,
   type DesktopContextMoonStyle,
   type DesktopSettingsSnapshot,
+  type DesktopTerminalDock,
 } from "@pwragent/shared/contracts/settings";
 import {
   DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
@@ -42,6 +44,15 @@ const CONTEXT_MOON_OPTIONS: Array<{
 }> = [
   { label: "Wax to full", meta: "Full at 100%", value: "wax" },
   { label: "Lunar cycle", meta: "Full at 50%, then wanes", value: "lunar-cycle" },
+];
+
+const TERMINAL_DOCK_OPTIONS: Array<{
+  label: string;
+  meta: string;
+  value: DesktopTerminalDock;
+}> = [
+  { label: "Bottom", meta: "Under the composer", value: "bottom" },
+  { label: "Right", meta: "Beside the chat", value: "right" },
 ];
 
 const THEME_OPTIONS: Array<{
@@ -241,6 +252,7 @@ export function GeneralSettings(props: {
   onThemedDockIconChange: (value: boolean) => Promise<void>;
   onTerminalMinimumContrastChange: (value: boolean) => Promise<void>;
   onContextMoonChange: (value: DesktopContextMoonStyle) => Promise<void>;
+  onTerminalDockChange: (value: DesktopTerminalDock) => Promise<void>;
   onClearMessagingAcknowledgment: () => Promise<void>;
 }) {
   const pastedImageMaxPatches =
@@ -285,6 +297,10 @@ export function GeneralSettings(props: {
   const calmMotion = props.snapshot.general.appearance.calmMotion;
   const contextMoon = props.snapshot.general.appearance.contextMoon ?? {
     value: DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+    source: "default" as const,
+  };
+  const terminalDock = props.snapshot.general.appearance.terminalDock ?? {
+    value: DESKTOP_TERMINAL_DOCK_DEFAULT,
     source: "default" as const,
   };
   const messagingAcknowledgment =
@@ -461,6 +477,19 @@ export function GeneralSettings(props: {
               value={contextMoon.value}
               onChange={(value) => {
                 return props.onContextMoonChange(value);
+              }}
+            />
+            <SegmentedField
+              label="Terminal position"
+              searchKeywords={["dock", "split", "side", "integrated terminal"]}
+              sub="Where a thread's terminal opens. Right keeps it beside the chat, left of the context rail."
+              help="When the window is too narrow to keep the chat at least 400px wide beside it, the terminal opens at the bottom."
+              source={sourceBadge(terminalDock)}
+              disabled={props.saving}
+              options={TERMINAL_DOCK_OPTIONS}
+              value={terminalDock.value}
+              onChange={(value) => {
+                return props.onTerminalDockChange(value);
               }}
             />
             {/* Type by surface: the interface's font, weight and text sizes,
