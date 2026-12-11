@@ -158,7 +158,7 @@ export function ResourceInspector(props: {
         />
 
         {usage ? (
-          <Section title="Last 30 minutes" aside={`peak ${usage.peakHeld} held · ${usage.peakWaiting} waiting`}>
+          <Section title="Last 30 minutes" aside={`peak ${usage.peakHeld} held · ${usage.peakWaiting} waiting${usage.peakBusy === undefined ? "" : ` · ${usage.peakBusy} busy`}`}>
             <ResourceUsageChart chart={usage} unitLabel={unitLabel} />
           </Section>
         ) : null}
