@@ -262,7 +262,7 @@ import {
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import {
   evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator, validateDependencyCreate,
-  type DependencyThreadSnapshot,
+  type DependencyThreadSnapshot, type ThreadDependencyUnreadablePr,
 } from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
@@ -771,6 +771,12 @@ const PR_STATUS_WATCH_CURRENT_OUTCOME_MAX_AGE_MS = 30_000;
  * soon after `rerun_failed_ci_jobs` may still be the attempt it replaced.
  */
 const RERUN_SETTLE_MS = 20_000;
+/**
+ * How long Continue After readability checks share one poller target list:
+ * long enough to cover a sweep over every wait, short enough that a target
+ * change it misses is seen at the wait's next evaluation.
+ */
+const DEPENDENCY_POLL_SNAPSHOT_MAX_AGE_MS = 2_000;
 /** A recorded re-run older than this no longer explains a cached outcome. */
 const RERUN_RECORD_MAX_AGE_MS = 24 * 60 * 60_000;
 /** How long a merge/close wake waits for sandbox cleanup to report. */
@@ -1774,6 +1780,20 @@ class DesktopAppServerService {
   private prPollingSettingsUnsubscribe: (() => void) | undefined;
   /** Monotonically increases so an older settings read cannot overwrite a newer one. */
   private prPollingSettingsSyncGeneration = 0;
+  /** The background PR polling setting the last settings read settled on. */
+  private settledBackgroundPrPolling: boolean | undefined;
+  /**
+   * The poller's full target list, by canonical key, and the PR watches,
+   * shared by the Continue After readability checks of one sweep: each wait
+   * held for fresh CI checks every evaluation, so a sweep over many waits
+   * would otherwise collect every target once per wait. Cleared when a
+   * project or the polling setting stops or starts reads.
+   */
+  private dependencyPollSnapshot: {
+    takenAt: number;
+    listed: Promise<Map<string, string>>;
+    watches?: Promise<ThreadPullRequestWatchSummary[]>;
+  } | undefined;
   /**
    * Threads the operator currently has selected / on screen, pushed from the
    * renderer per window. Drives the poller's fast tier — main cannot infer
@@ -11185,6 +11205,19 @@ class DesktopAppServerService {
       }
 
       this.backgroundPrPollingEnabled = backgroundPollingEnabled;
+      const pollingChanged = this.settledBackgroundPrPolling !== undefined
+        && this.settledBackgroundPrPolling !== backgroundPollingEnabled;
+      this.settledBackgroundPrPolling = backgroundPollingEnabled;
+      if (pollingChanged) this.dependencyPollSnapshot = undefined;
+      if (pollingChanged && this.threadDependencyCoordinator && getAppStateMode()) {
+        // Turning polling off sends no PR event: re-evaluate, so a held
+        // Continue After wait says why instead of claiming a recheck.
+        void this.threadDependencyCoordinator.handlePrEvent().catch((error: unknown) => {
+          appServerLog.warn("dependency re-evaluation after PR polling change failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
       // CI run and merge build waits are checked under the same switch as PR polling.
       this.threadDependencyCiRunPoller?.sync();
       this.threadDependencyMergeBuildPoller?.sync();
@@ -13983,6 +14016,7 @@ class DesktopAppServerService {
       this.ciApprovalPoller?.sync();
     }
     if (!projectAllowsPrWatches(previous) && projectAllowsPrWatches(next) && getAppStateMode()) {
+      this.dependencyPollSnapshot = undefined;
       await this.getThreadDependencyCoordinator().handlePrEvent();
       // A merge or close seen while watches were held left its watch
       // pending, and the poller no longer fetches a terminal PR. Re-offer it.
@@ -13990,6 +14024,12 @@ class DesktopAppServerService {
         const identity = parseThreadIdentityKey(threadKey);
         if (identity) await this.retryPendingPrTerminalWatches(identity);
       }
+    } else if (projectAllowsPrWatches(previous) && !projectAllowsPrWatches(next) && getAppStateMode()) {
+      // Pausing sends no PR event, and a paused project's PRs send none
+      // after it. Re-evaluate now, so a wait whose read was just dropped
+      // says it is not being checked instead of claiming a recheck.
+      this.dependencyPollSnapshot = undefined;
+      await this.getThreadDependencyCoordinator().handlePrEvent();
     }
   }
 
@@ -15091,7 +15131,7 @@ class DesktopAppServerService {
         // reconciles again (see `startAppServerOwnerNavigation`).
         canDispatch: (dependency) => this.describeDependencyDispatchBlock(dependency) === undefined,
         describeDispatchBlock: (dependency) => this.describeDependencyDispatchBlock(dependency),
-        refreshPrStatus: (prUrls) => this.refreshDependencyPrStatus(prUrls),
+        refreshPrStatus: (request) => this.refreshDependencyPrStatus(request),
         changed: async (dependency) => {
           // A wait that starts, fires or ends changes which runs need checks.
           // After close() the poller is gone; a late change must not rebuild it.
@@ -15421,17 +15461,83 @@ class DesktopAppServerService {
     return undefined;
   }
 
-  /** Continue After needs these PRs read together now: one batched poll. */
-  private refreshDependencyPrStatus(prUrls: readonly string[]): void {
+  /**
+   * Continue After needs the `read` PRs read together now: one batched poll
+   * of the ones the poller lists. `refreshNow` silently drops a PR its full
+   * pass does not list, so each `check` PR it does not list is returned with
+   * why, for the wait's note.
+   */
+  private async refreshDependencyPrStatus({ check, read }: { check: readonly string[]; read: readonly string[] }):
+    Promise<ThreadDependencyUnreadablePr[]> {
     const scheduler = this.prPollingScheduler;
-    if (!scheduler || !this.backgroundPrPollingEnabled) return;
-    const keys = prUrls.flatMap((url) => {
-      const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(url));
-      return ref ? [this.prRepositoryAliases.canonicalizeKey(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))] : [];
+    const unreadable = (reason: string) => check.map((prUrl) => ({ prUrl, reason }));
+    if (!this.backgroundPrPollingEnabled) return unreadable("background pull request status is off in Settings → Git.");
+    if (!scheduler) return unreadable("PwrAgent's pull request poller is not running.");
+    const snapshot = this.readDependencyPollSnapshot();
+    const listed = await snapshot.listed;
+    const keys: string[] = [];
+    const unlisted: { prUrl: string; prKey: string }[] = [];
+    const result: ThreadDependencyUnreadablePr[] = [];
+    const wanted = new Set(read);
+    for (const prUrl of check) {
+      const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(prUrl));
+      if (!ref) {
+        result.push({ prUrl, reason: "PwrAgent cannot read a pull request from its URL." });
+        continue;
+      }
+      const prKey = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }));
+      const targetKey = listed.get(prKey);
+      if (!targetKey) unlisted.push({ prUrl, prKey });
+      else if (wanted.has(prUrl)) keys.push(targetKey);
+    }
+    if (keys.length) {
+      void scheduler.refreshNow(keys).catch((error: unknown) => {
+        appServerLog.debug("Continue After PR refresh failed", { error: error instanceof Error ? error.message : String(error) });
+      });
+    }
+    if (!unlisted.length) return result;
+    // The reads above have started; a failed watch read only loses the cause.
+    snapshot.watches ??= this.getOverlayStore().listAllActiveThreadPrStatusWatches().catch(() => []);
+    const watches = await snapshot.watches;
+    for (const { prUrl, prKey } of unlisted) result.push({ prUrl, reason: this.describeUnpolledPr(prKey, watches) });
+    return result;
+  }
+
+  private readDependencyPollSnapshot(): NonNullable<typeof this.dependencyPollSnapshot> {
+    const now = Date.now();
+    const current = this.dependencyPollSnapshot;
+    if (current && now >= current.takenAt && now - current.takenAt < DEPENDENCY_POLL_SNAPSHOT_MAX_AGE_MS) return current;
+    // Attachment targets keep the key they were attached under, which can name
+    // a renamed repository's old path. Match on the canonical key, and ask the
+    // poller for the target's own key: `refreshNow` matches that exactly.
+    const listed = this.collectPrPollTargetsWithWatches().then((targets) =>
+      new Map(targets.map((target) => [this.prRepositoryAliases.canonicalizeKey(target.prKey), target.prKey])));
+    const snapshot = { takenAt: now, listed };
+    this.dependencyPollSnapshot = snapshot;
+    listed.catch(() => {
+      if (this.dependencyPollSnapshot === snapshot) this.dependencyPollSnapshot = undefined;
     });
-    void scheduler.refreshNow(keys).catch((error: unknown) => {
-      appServerLog.debug("Continue After PR refresh failed", { error: error instanceof Error ? error.message : String(error) });
-    });
+    return snapshot;
+  }
+
+  /** Why the PR poller's full pass does not list this PR, completing "is not being checked: ". */
+  private describeUnpolledPr(prKey: string, watches: readonly ThreadPullRequestWatchSummary[]): string {
+    const known = this.prStatusRegistry.get(prKey);
+    if (known && isTerminalPullRequest(known.pr)) return "it is merged or closed.";
+    const projects = [
+      ...[...this.attachedPrsByThreadKey].flatMap(([threadKey, attachment]) =>
+        attachment.prs.some((pr) => this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr)) === prKey)
+          ? [this.threadKeyForgeAutomation(threadKey)] : []),
+      ...watches.flatMap((watch) => this.prRepositoryAliases.canonicalizeKey(watch.prKey) === prKey
+        ? [this.threadForgeAutomation(watch)] : []),
+    ];
+    if (projects.length && projects.every((project) => !projectAllowsForgePolling(project))) {
+      return "its project is paused in Forge Automation.";
+    }
+    if (projects.length && projects.every((project) => !projectAllowsPrWatches(project))) {
+      return "PR watches are off in its project's Forge Automation.";
+    }
+    return "no active thread tracks it, so PwrAgent does not poll it.";
   }
 
   private async confirmDependencyConsumerIdle(target: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {
