@@ -876,7 +876,7 @@ export function SettingsField(props: {
     // A div, not a span: `SegmentedField`'s control is a `role="radiogroup"`
     // div, and flow content inside phrasing content is invalid markup that an
     // HTML parser reparents out of the flex row.
-    <div className="settings-control-row">
+    <div className="settings-control-row settings-control-row--pending">
       {props.control}
       <SettingsPendingIndicator
         label={props.pendingLabel}

@@ -19496,7 +19496,10 @@ button.stack-display__thread,
 
 /* Contradiction state: the setting says on, the runtime says it never loaded.
    Semantic warning, not the accent — this reports health, not emphasis. */
-.settings-field__value--warn {
+/* Paired with `.settings-field__value` too: that rule sets the primary text
+   color later in this file and would otherwise win. */
+.settings-field__value--warn,
+.settings-field__value.settings-field__value--warn {
   color: var(--status-warning-text);
 }
 
@@ -19656,8 +19659,9 @@ button.stack-display__thread,
 }
 
 /* The indicator lands before a trailing control, so the control keeps its
-   place at the row's end while a write is out. */
-.settings-field--trailing .settings-control-row {
+   place at the row's end while a write is out. Only the pending wrapper: a
+   row's own control group (a select and its button) keeps its order. */
+.settings-field--trailing .settings-control-row--pending {
   flex-direction: row-reverse;
 }
 
@@ -19687,8 +19691,12 @@ button.stack-display__thread,
 }
 
 .settings-field--value > .settings-field__control :is(code, .settings-field__value) {
-  color: inherit;
   font: inherit;
+}
+
+/* A warning value (a setting on that never loaded) keeps its warning color. */
+.settings-field--value > .settings-field__control :is(code, .settings-field__value):not(.settings-field__value--warn) {
+  color: inherit;
 }
 
 /* Stacked row: a control wider than the end of a row goes under the text,

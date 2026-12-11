@@ -199,7 +199,7 @@ test("a lone button in a field keeps its own width", async ({ page }) => {
 // shows, so the row carries no empty tail; a stacked row starts its control
 // under the label. The chrome above the rows says nothing twice: no chip that
 // only reads "default", no card eyebrow that repeats the pane's. A hub index's
-// rows keep the card's inset.
+// rows keep the card's inset, and a control group keeps its source order.
 type FieldLayout = {
   pane: string;
   label: string;
@@ -279,6 +279,12 @@ test("every field row follows its layout, and card chrome says nothing twice", a
     for (const id of PANES) {
       await page.evaluate((section) => window.settingsNavFixture!.selectSection(section), id);
       await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
+      // Cards that start collapsed hold rows too.
+      const expandAll = page.locator(".settings-content").getByRole("button", { name: "Expand all" });
+      if (await expandAll.count() && await expandAll.first().isEnabled()) {
+        await expandAll.first().click();
+        await page.waitForTimeout(250);
+      }
       await settle(page);
       found.push(...await measureFieldLayouts(page, id));
       if (width !== WINDOW_WIDTHS[0]) continue;
@@ -297,6 +303,20 @@ test("every field row follows its layout, and card chrome says nothing twice", a
             const card = row.closest(".settings-panel")!.getBoundingClientRect();
             return box.width > 0 && (box.left - card.left < 17 || card.right - box.right < 17);
           }).map((row) => `index row at the card edge ${row.querySelector(".settings-index__name")?.textContent ?? ""}`),
+          // A row's own control group (a select and its button, a button and
+          // its status) reads in source order; only the pending wrapper puts
+          // its indicator first.
+          ...[...content.querySelectorAll(".settings-field .settings-control-row:not(.settings-control-row--pending)")]
+            .filter((group) => {
+              const boxes = [...group.children].map((child) => child.getBoundingClientRect())
+                .filter((box) => box.width > 0);
+              // On one line (their boxes overlap vertically), each item
+              // starts after the one before it.
+              return boxes.some((box, index) => index > 0
+                && box.top < boxes[index - 1]!.bottom && box.bottom > boxes[index - 1]!.top
+                && box.left < boxes[index - 1]!.right - 1);
+            })
+            .map((group) => `controls out of order ${group.closest(".settings-field")?.querySelector(".settings-field__title > span")?.textContent ?? ""}`),
         ];
         return chrome.map((text) => ({ pane: paneId, text }));
       }, id));
@@ -310,6 +330,26 @@ test("every field row follows its layout, and card chrome says nothing twice", a
     expect.soft(problems.get(width), `field layout problems at ${width}px`).toEqual([]);
   }
   expect.soft(repeated, "repeated card chrome").toEqual([]);
+});
+
+// A value row draws its value in the row's secondary color, but a warning
+// value (a setting that is on and never loaded) keeps the warning color.
+test("a warning value in a value row keeps its warning color", async ({ page }) => {
+  await openPane(page, "general", 1440);
+  const [warning, expected] = await page.locator(".settings-content").evaluate((content) => {
+    const row = document.createElement("div");
+    row.className = "settings-field settings-field--value";
+    row.innerHTML = '<div class="settings-field__label"><span class="settings-field__title"><span>Gate</span></span></div>'
+      + '<div class="settings-field__control"><span class="settings-field__value settings-field__value--warn">Enabled, not running</span></div>';
+    const reference = document.createElement("span");
+    reference.style.color = "var(--status-warning-text)";
+    content.append(row, reference);
+    return [
+      getComputedStyle(row.querySelector(".settings-field__value--warn")!).color,
+      getComputedStyle(reference).color,
+    ];
+  });
+  expect(warning).toBe(expected);
 });
 
 test("hover lifts an off switch's edge and leaves an on switch's accent edge alone", async ({ page }) => {
