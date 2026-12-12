@@ -802,21 +802,27 @@ is never superseded. A different continuation, thread set, PR or delivery is
 an independent wait and is kept.
 
 The coordinator serializes local events and uses a SQLite compare-and-swap
-to claim delivery across instances sharing a profile. Busy consumers retain
-readiness; their terminal turn event retries admission after rechecking the
-prerequisites. CI continuations wait outside the send queue until the owner
-can start them with current evidence.
+to claim delivery across instances sharing a profile. Compatible wakes waiting
+together share one steer into the running turn, or one new turn when the
+provider cannot steer and the thread becomes idle. Each wait keeps its own
+queue entry and receipt. CI wakes recheck their stack and evidence at dispatch.
+If a head moves while queued, the owner withdraws just that member and
+reevaluates its wait. A quiet restart also returns saved CI wakes to the
+coordinator for validation because the queue cannot persist a live check.
 
-A `ci_passed` prerequisite counts only on PR status read in the last
-minute. PRs poll on their own cadences (150 s warm, 300 s cold, four times
+An active worker's open PR counts for `ci_passed` only on status read in
+the last minute. Archive stops polling the worker's PR. Admission rechecks
+the archive decision against the last known status, including a failure if
+the PR never passed. A restored worker again needs fresh status. A settled
+worker's open PR still needs a fresh read to decide the wait.
+PRs poll on their own cadences (150 s warm, 300 s cold, four times
 longer while every window is hidden), so a PR event finds the other PRs'
 reads older than that. When stale CI status is all that holds a wait the
 stored evidence would release, the owner asks the PR poller to read every
 `ci_passed` PR of that wait together, ahead of its cadence and even when
 iceboxed. One evaluation then sees them all fresh. Each wait asks at most
-once a minute, and never while PR watches are held, the owner is starting
-or restarting, or its thread is in a turn; the event that clears that gate
-asks then. Each forced read spends the PR poller's normal token budget. Stack holds follow the PR that supplied
+once a minute. A hold on PR watches, owner startup or restart, or a
+confirmed busy refusal defers that request until the gate clears. Each forced read spends the PR poller's normal token budget. Stack holds follow the PR that supplied
 the evidence, including when another thread owns that PR. A held CI success
 also leaves failure-only waits active. Dependencies leave unrelated manual
 messages alone.
@@ -825,15 +831,14 @@ an active turn is a confirmed busy result, before `turn/start`. It retains the
 wait for an idle event. Transport errors and errors after sending `turn/start`
 remain uncertain and are never automatically retried.
 
-A busy refusal or a started continuation holds the consumer until its own
+A busy refusal holds the consumer until its own
 terminal or idle notification. The registry tracks only turns it started, so
 an active turn started elsewhere can refuse admission and its idle notification
 can be delayed or lost. The owner then confirms idle: the registry holds no
 turn for the thread, the thread is not locked, and the provider's thread read
 shows no turn in progress. The coordinator asks on a prerequisite's thread
 event, on `list` (opening Continue After), and on reconcile. It does not poll.
-After confirmation it evaluates the ready waits and admits at most one; the
-next waits for that turn to end.
+After confirmation it reevaluates ready waits for the same queue.
 
 Watching/ready registrations survive restart and reconcile through the
 provider protocol. Runtime code never reads Codex storage. An admitted turn

@@ -3730,6 +3730,10 @@ export type AppServerNotification =
       params: {
         threadId: string;
         queueEntryId: string;
+        /** The queue withdrew an unsent wake for its owner to re-evaluate. */
+        recheck?: true;
+        /** More terminal receipts for this same delivery follow. */
+        moreMembers?: true;
         /** Owner-clock creation time for ordering against navigation snapshots. */
         queueEntryCreatedAt?: number;
         messageOrigin?: AppServerThreadMessageOrigin;

@@ -195,6 +195,7 @@ import { getDesktopStackReader, StackReadObservation, stackMemberships, type Sta
 import { GithubForgeStackDiscovery, githubForgeStackRepository, type GithubForgeStack } from "../stacks/github-forge-stacks";
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { StackOperationError } from "@pwragent/owner-core/stacks/stack-coordinator";
+import { PrStatusRegistry, type PrStatusRegistryEntry } from "../pr-status/pr-status-registry";
 import { assertGithubStackMergeAllowed, githubStackRepository, isObservedStackParent } from "../stacks/stack-merge-guard";
 import { readStackPublishHead } from "../stacks/github-stack-publish";
 import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-status";
@@ -270,8 +271,8 @@ import {
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import {
-  canTellPrerequisiteNow, evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
-  validateDependencyCreate, type DependencyThreadSnapshot, type ThreadDependencyUnreadablePr,
+  canTellPrerequisiteNow, evaluateCondition, evaluateEndedPr, isPrDependencyCondition, THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
+  validateDependencyCreate, type DependencyThreadSnapshot, type EndedCiPrerequisites, type ThreadDependencyUnreadablePr,
 } from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
@@ -1550,13 +1551,6 @@ function normalizePrWatchUrl(url: string | undefined): string | undefined {
   return normalized || undefined;
 }
 
-type PrStatusRegistryEntry = {
-  pr: PrSummary;
-  fetchedAt: number;
-  lastScheduledRefreshRequestedAt?: number;
-  lastUserRefreshRequestedAt?: number;
-};
-
 function isStalePrStatus(current: PrStatusRegistryEntry, pr: PrSummary, fetchedAt: number): boolean {
   // A merge is irreversible, including across a restart or a racing read.
   return current.fetchedAt > fetchedAt
@@ -1634,7 +1628,7 @@ class DesktopAppServerService {
     string,
     Promise<ResolveEditCommitStatesResponse>
   >();
-  private readonly prStatusRegistry = new Map<string, PrStatusRegistryEntry>();
+  private readonly prStatusRegistry = new PrStatusRegistry();
   private readonly prCardMerges = new Map<string, { transition?: PrStatusTransition }>();
   private readonly stackReader = getDesktopStackReader();
   private readonly stackPublishAttempts = new Map<string,
@@ -8473,7 +8467,7 @@ class DesktopAppServerService {
     const tracked = catalogs.some((read) => read.status === "ok" && read.catalog.repository.toLowerCase() === repository
       && read.catalog.stacks.some((stack) => stack.branches.some((layer) =>
         layer.pullRequest?.number === pr.number || layer.branch === pr.headRefName)));
-    if (!tracked && !this.knownStackPullRequests().some((lower) => isObservedStackParent(lower, pr))) return [];
+    if (!tracked && ![...this.prStatusRegistry.baseCandidates(pr)].some((lower) => isObservedStackParent(lower, pr))) return [];
     const scoped = await scope.project();
     if (scoped.catalogs.some(({ status }) => status === "unavailable")) throw new Error("Stack catalog evidence is unavailable.");
     return scoped.stacks.filter(matches);
@@ -15189,11 +15183,12 @@ class DesktopAppServerService {
         canonicalizePrUrl: (url) => this.prRepositoryAliases.canonicalizeUrl(url),
         resolvePrUrl: async (url) => await this.resolveCurrentPullRequestUrl(url),
         submit: async (request) => await this.submitDependencyWakeup(request),
-        stackHold: async (dependency) => {
-          const hold = await this.dependencyCiHold(dependency);
+        stackHold: async (dependency, endedCi) => {
+          const hold = await this.dependencyCiHold(dependency, endedCi);
           if (hold) appServerLog.debug("Continue After CI held", { threadId: dependency.threadId, reason: hold });
           return hold;
         },
+        currentCiHold: (dependency, endedCi) => this.currentDependencyCiHold(dependency, endedCi),
         recoverCompaction: async (dependency, prompt, canSubmit, admit) => {
           const registry = getDesktopBackendRegistry();
           return await registry.steerCompactionRecovery({
@@ -15211,9 +15206,7 @@ class DesktopAppServerService {
         readPullRequest: async (prUrl) => {
           // An archived thread's PR is no longer polled: its last status lives in the cache.
           await this.loadPrStatusRegistry();
-          const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(prUrl));
-          return ref ? this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(
-            getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))) : undefined;
+          return this.cachedDependencyPr(prUrl);
         },
         notifyPrerequisite: async (target, waits, context) => await this.notifyDependencyPrerequisite(target, waits, context),
         peerMayNameThread: (target) => this.peerNamedThreads.has(target) && hasPeerNoticeOwners(getDesktopFederationRuntime()),
@@ -15459,25 +15452,22 @@ class DesktopAppServerService {
     return { githubEnterpriseHosts: getDesktopSettingsService().resolveGithubEnterpriseHosts() };
   }
 
-  private async dependencyCiHold(dependency: ThreadDependency): Promise<string | undefined> {
+  private cachedDependencyPr(prUrl: string): PrStatusRegistryEntry | undefined {
+    const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(prUrl));
+    return ref ? this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(
+      getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))) : undefined;
+  }
+
+  /** One synchronous pass after all stack reads, including those of later conditions. */
+  private currentDependencyCiHold(dependency: ThreadDependency, endedCi: EndedCiPrerequisites): string | undefined {
     const state = dependency.outcome === "success" ? "satisfied" : "failed";
-    for (const entry of dependency.evidence) {
-      if (entry.state !== state) continue;
-      const { condition } = entry;
-      if (condition.when === "ci_run" && condition.ciRun && entry.ciRun?.headSha) {
-        const ref = parseCiRunUrl(condition.ciRun.url, this.ciRunUrlOptions());
-        if (!ref) continue;
-        const repo = githubStackRepository(ref.repository);
-        for (const { pr } of this.prStatusRegistry.values()) {
-          if (pr.headSha !== entry.ciRun.headSha || isTerminalPullRequest(pr)
-            || (entry.ciRun.branch !== undefined && pr.headRefName !== entry.ciRun.branch)
-            || `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase() !== repo) continue;
-          const hold = await this.prStackHold(pr, this.createPrStackScopeReader("dependency"));
-          if (hold) return hold;
-        }
-      } else if ((condition.when === "ci_passed" || condition.when === "merge_build") && entry.prUrl) {
-        const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(entry.prUrl));
-        const fresh = ref && this.prStatusRegistry.get(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }));
+    for (const [index, entry] of dependency.evidence.entries()) {
+      if (entry.state !== state || !entry.prUrl) continue;
+      const end = endedCi.get(index);
+      if (!end) {
+        const { condition } = entry;
+        if (condition.when !== "ci_passed" && condition.when !== "merge_build") continue;
+        const fresh = this.cachedDependencyPr(entry.prUrl);
         if (!fresh) return "Waiting for fresh CI status for the prerequisite PR";
         if (entry.headSha !== fresh.pr.headSha) return "Waiting for CI evidence for the prerequisite PR's current head";
         if (condition.when === "ci_passed") {
@@ -15487,12 +15477,46 @@ class DesktopAppServerService {
             return "Waiting for fresh CI status for the prerequisite PR";
           }
         }
+        continue;
+      }
+      const current = evaluateEndedPr(entry, end, entry.prUrl, this.cachedDependencyPr(entry.prUrl), Date.now());
+      if (current?.state !== entry.state || current.reason !== entry.reason || current.headSha !== entry.headSha) {
+        return "Waiting for current CI evidence for the ended prerequisite";
+      }
+    }
+  }
+
+  private async dependencyCiHold(dependency: ThreadDependency, endedCi: EndedCiPrerequisites): Promise<string | undefined> {
+    const state = dependency.outcome === "success" ? "satisfied" : "failed";
+    const readScope = this.createPrStackScopeReader("dependency");
+    for (const [index, entry] of dependency.evidence.entries()) {
+      if (entry.state !== state) continue;
+      const { condition } = entry;
+      if (condition.when === "ci_run" && condition.ciRun && entry.ciRun?.headSha) {
+        const ref = parseCiRunUrl(condition.ciRun.url, this.ciRunUrlOptions());
+        if (!ref) continue;
+        const repo = githubStackRepository(ref.repository);
+        for (const pr of this.prStatusRegistry.atHead(entry.ciRun.headSha)) {
+          if (isTerminalPullRequest(pr)
+            || (entry.ciRun.branch !== undefined && pr.headRefName !== entry.ciRun.branch)
+            || `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase() !== repo) continue;
+          const hold = await this.prStackHold(pr, readScope);
+          if (hold) return hold;
+        }
+      } else if ((condition.when === "ci_passed" || condition.when === "merge_build") && entry.prUrl) {
+        const fresh = this.cachedDependencyPr(entry.prUrl);
+        if (!fresh) {
+          // An ended prerequisite can have a final failure with no cached PR.
+          if (endedCi.has(index)) continue;
+          return "Waiting for fresh CI status for the prerequisite PR";
+        }
         if (!isTerminalPullRequest(fresh.pr)) {
-          const hold = await this.prStackHold(fresh.pr, this.createPrStackScopeReader("dependency"));
+          const hold = await this.prStackHold(fresh.pr, readScope);
           if (hold) return hold;
         }
       }
     }
+    return this.currentDependencyCiHold(dependency, endedCi);
   }
 
   /**
@@ -15507,13 +15531,12 @@ class DesktopAppServerService {
     origin: "automation";
     messageOrigin: import("@pwragent/shared/contracts/normalized-app-server").AppServerThreadMessageOrigin;
     canAdmit?: () => Promise<boolean>;
+    stillCurrent?: () => boolean;
   }): Promise<{ status: "started" | "queued" | "busy" | "held" | "discarded"; turnId?: string }> {
     const registry = getDesktopBackendRegistry();
     const project = this.resolveThreadForgeProject(request);
-    if (request.canAdmit) {
-      if (!this.backgroundPrPollingEnabled || !projectAllowsPrWatches(this.threadForgeAutomation(request))) return { status: "busy" };
-      const submitted = await registry.submitTurnIfIdle(request);
-      return submitted.status === "started" ? { status: "started", turnId: submitted.turnId } : { status: submitted.status };
+    if (request.canAdmit && (!this.backgroundPrPollingEnabled || !projectAllowsPrWatches(this.threadForgeAutomation(request)))) {
+      return { status: "busy" };
     }
     // A lock already holds every source, so it wins: the dependency waits
     // for unlock exactly as it does in an active project.
@@ -16157,16 +16180,23 @@ class DesktopAppServerService {
       }
     } else if (notification.method === "thread/turnQueue/updated" && typeof notification.params.status === "string"
       && ["started", "cancelled", "terminal"].includes(notification.params.status)) {
+      // Keep every receipt, but only the final one signals availability.
+      if (notification.params.status === "terminal" && notification.params.moreMembers) return;
       const coordinator = this.getThreadDependencyCoordinator();
       const { status, threadId, turnId } = notification.params;
       const dependencyId = (notification.params.messageOrigin as import("@pwragent/shared/contracts/normalized-app-server").AppServerThreadMessageOrigin | undefined)?.dependencyId;
       // A continuation that waited in the queue is delivered by its own event.
-      const progress = dependencyId && (status === "started" || status === "cancelled")
-        ? coordinator.handleDeliveryProgress({ backend: event.backend, threadId, dependencyId, status,
-          ...(typeof turnId === "string" ? { turnId } : {}) })
-        : Promise.resolve();
-      task = status === "started" ? progress
-        : progress.then(async () => await coordinator.handleThreadEvent({ backend: event.backend, threadId }, undefined, true));
+      if (dependencyId && status === "cancelled" && notification.params.recheck) {
+        // The queue never sent this member. Only its wait needs another look.
+        task = coordinator.handleDeliveryProgress({ backend: event.backend, threadId, dependencyId, status: "recheck" });
+      } else {
+        const progress = dependencyId && (status === "started" || status === "cancelled")
+          ? coordinator.handleDeliveryProgress({ backend: event.backend, threadId, dependencyId, status,
+            ...(typeof turnId === "string" ? { turnId } : {}) })
+          : Promise.resolve();
+        task = status === "started" ? progress
+          : progress.then(async () => await coordinator.handleThreadEvent({ backend: event.backend, threadId }, undefined, true));
+      }
     } else if (notification.method === "pullRequest/status/updated") {
       const pr = notification.params.pr;
       if (pr && typeof pr === "object" && "url" in pr && typeof pr.url === "string") {

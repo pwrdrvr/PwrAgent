@@ -13312,6 +13312,54 @@ describe("app server ipc", () => {
     });
   });
 
+  it.each(["github.com", "gitlab.com"] as const)("wakes the parent once on scheduled %s branch discovery", async (provider) => {
+    const appState = await import("../state/app-state");
+    const { buildThreadIdentityKey } = await import("@pwragent/shared/contracts/navigation");
+    await withRenamedRepositoryStore("dependency-discovery-", async ({ db, refresh }) => {
+      const { appServerService, service, submitTurnIfIdle, restore } = await renamedRepositoryService();
+      const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+      const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+      const child = { backend: "codex", threadId: "branch-worker" } as const;
+      const parent = { backend: "acp:antigravity", threadId: "supervisor" } as const;
+      const branch = "feature/discovered";
+      const repo = provider + "/fixture/project";
+      const url = "https://" + repo + (provider === "github.com" ? "/pull/104" : "/-/merge_requests/104");
+      const pr = { ...githubPr({ org: "fixture", repo: "project", number: 104, url, headRefName: branch, state: "pending" }), provider };
+      service.setThreadPrAttachment(buildThreadIdentityKey(child.backend, child.threadId), {
+        backend: child.backend, primaryRepoKey: repo, prs: [],
+        workspace: { gitOriginUrl: "https://" + repo + ".git", linkedDirectories: [] },
+      });
+      // Route what discovery actually publishes, as the owner subscription does.
+      const events: AgentEvent[] = [];
+      publishLocalEvent.mockImplementation(async (value) => {
+        const event = value as AgentEvent;
+        if (event.notification.method !== "thread/pullRequests/updated") return;
+        events.push(event);
+        appServerService.handleAgentEventForDependencies(event);
+      });
+      try {
+        const { dependencies: [wait] } = await appServerService.manageThreadDependencies({
+          ...parent, action: "create", conditions: [{ ...child, when: "pr_attached" }], continuation: "Review the PR.",
+        });
+        expect(wait?.status).toBe("waiting");
+        detectPullRequestsForThread.mockResolvedValueOnce([pr]);
+        await refresh({ ...child, provider, branch, directoryPaths: ["/repo/project"], trigger: "scheduled" });
+        expect(events).toHaveLength(1);
+        appServerService.handleAgentEventForDependencies(events[0]!);
+        const result = await appServerService.manageThreadDependencies({ ...parent, action: "list" });
+        expect(result.dependencies[0]).toMatchObject({
+          status: "delivered", outcome: "success", evidence: [{ prUrl: url, state: "satisfied" }],
+        });
+        expect(submitTurnIfIdle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(parent));
+      } finally {
+        publishLocalEvent.mockImplementation(async () => undefined);
+        stateDb.mockRestore();
+        mode.mockRestore();
+        restore();
+      }
+    });
+  });
+
   it("reassesses a child investigation once from its local PR status stream", async () => {
     const appState = await import("../state/app-state");
     const { buildThreadIdentityKey } = await import("@pwragent/shared/contracts/navigation");

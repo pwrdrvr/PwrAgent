@@ -98,6 +98,32 @@ beforeEach(() => {
 afterEach(() => { db.close(); removeTempStateDbDir(tempDir); vi.unstubAllEnvs(); });
 
 describe("durable thread dependencies", () => {
+  it.each(["quiet", "reminder"] as const)("keeps a %s wait live when restore races delivery", async (path) => {
+    let archived = true;
+    vi.spyOn(store, "isConsumerArchived").mockImplementation((target) => target.threadId === "foundation" && archived);
+    const agent = coordinator(store, undefined, {
+      readPullRequest: async () => ({ pr: pr({ state: "passing", checkState: "passing" }), fetchedAt: 1 }),
+      stackHold: async () => {
+        if (path === "quiet") archived = false;
+        return undefined;
+      },
+      operatorTodos: operatorTodos(db, async () => {
+        archived = false;
+        return {};
+      }),
+    });
+    await create(agent, [{ ...condition("foundation"), prUrl: pr().url }],
+      path === "quiet" ? { wakeOn: "failure" } : { deliver: "operator", continuation: "Review." });
+    expect({ archived, active: store.active().length, cards: cards().length }).toEqual({ archived: false, active: 1, cards: 0 });
+    // A fresh live result can still complete the original wait exactly once.
+    snapshots.get("foundation")!.prs = [{ pr: pr({ state: "passing", checkState: "passing" }), fetchedAt: now }];
+    await agent.handlePrEvent(pr().url);
+    await agent.handlePrEvent(pr().url);
+    expect(store.active()).toEqual([]);
+    expect(cards()).toHaveLength(path === "quiet" ? 0 : 1);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
   it("keeps a failure-only wait live through held green CI from another thread", async () => {
     let held = true;
     const agent = coordinator(store, undefined, {
