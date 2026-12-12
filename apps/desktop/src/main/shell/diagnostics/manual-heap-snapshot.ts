@@ -10,6 +10,7 @@ import type {
   HeapSnapshotTarget,
 } from "../../../shared/heap-snapshot";
 import { getMainLogger } from "../../log";
+import { HEAP_CAPTURE_COMPLETION_FILE } from "../../diagnostics/diagnostic-capture-retention";
 
 const logger = getMainLogger("pwragent:heap-snapshot");
 
@@ -61,7 +62,8 @@ export async function captureHeapSnapshot(
   const artifacts: HeapSnapshotArtifact[] = [];
   const errors: string[] = [];
 
-  await fs.mkdir(sessionDirectory, { recursive: true });
+  await fs.mkdir(options.outputRoot, { recursive: true });
+  await fs.mkdir(sessionDirectory);
 
   if (target === "main" || target === "both") {
     const filename = "main.heapsnapshot";
@@ -112,6 +114,16 @@ export async function captureHeapSnapshot(
     artifacts,
     errors,
   };
+  if (errors.length === 0 && artifacts.every(({ bytes }) => bytes > 0)) {
+    // Publish only after every requested snapshot has finished. Previous
+    // versions left no durable way to distinguish a partial manual capture.
+    await fs.writeFile(path.join(sessionDirectory, HEAP_CAPTURE_COMPLETION_FILE), JSON.stringify({
+      target,
+      completedAt: new Date().toISOString(),
+    }), { flag: "wx" }).catch((error: unknown) => {
+      logger.warn("heap-snapshot-completion-marker-failed", { error: errorMessage(error) });
+    });
+  }
   logger.info("captured", {
     artifacts: artifacts.map((artifact) => artifact.filename),
     errors,

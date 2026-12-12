@@ -103,6 +103,7 @@ function recordProfileStartup(profile: { profileName: string; profileDir: string
 
 export function initializeAppState(
   mode: AppStateMode = "active-profile",
+  onPeriodicCleanup?: () => void,
 ): {
   autoVacuum: AutoVacuumConversion | null;
   stateDb: StateDb;
@@ -149,7 +150,7 @@ export function initializeAppState(
     const dbPath = resolveActiveProfilePath("state/state.db");
     existingDatabase = fs.existsSync(dbPath);
     stateDb = StateDb.open(dbPath, { profileName });
-    stateDb.startDeferredGc();
+    stateDb.startDeferredGc(undefined, onPeriodicCleanup);
 
     recordProfileStartup(profile);
     const processIdentity = getProcessRuntimeIdentity();

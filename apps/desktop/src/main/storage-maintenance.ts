@@ -8,8 +8,22 @@ import { storageProcessAlive } from "./storage/desktop-storage-maintenance";
 import { type StorageMaintenanceStatus } from "../shared/storage-maintenance";
 import { getMainLogger } from "./log";
 import { hasAntigravityRolloutDirectory } from "./acp/acp-rollout-compaction";
+import { pruneDiagnosticCaptures } from "./diagnostics/diagnostic-capture-retention";
 
 const storageLog = getMainLogger("pwragent:storage-maintenance");
+
+let diagnosticSweep: Promise<void> | undefined;
+
+export async function runDiagnosticCaptureMaintenance(retentionHours?: number): Promise<void> {
+  diagnosticSweep ??= Promise.resolve()
+    .then(() => pruneDiagnosticCaptures(resolveActiveProfilePath("state/diagnostics"), retentionHours))
+    .then((removed) => {
+      if (removed > 0) storageLog.info("expired diagnostic captures removed", { removed });
+    })
+    .catch((error: unknown) => storageLog.warn("diagnostic capture cleanup failed", { error: String(error) }))
+    .finally(() => { diagnosticSweep = undefined; });
+  await diagnosticSweep;
+}
 
 /**
  * Startup waits for this window before it creates the main window, and the
@@ -31,8 +45,12 @@ export async function runStartupStorageMaintenance(options: {
   storage: StorageMaintenanceStorage;
   existingDatabase: boolean;
   onboardingCompleted: boolean;
+  diagnosticCaptureRetentionHours?: number;
   discover: () => Promise<{ archived: StorageThreadIdentity[]; active: StorageThreadIdentity[] }>;
 }): Promise<void> {
+  // Diagnostic expiry has its own lifetime. The interactive startup job must
+  // register its quit handler before yielding to asynchronous work.
+  void runDiagnosticCaptureMaintenance(options.diagnosticCaptureRetentionHours);
   const storage = options.storage;
   const record = storage.read();
   const policy = storageHistoryPolicy(record);
