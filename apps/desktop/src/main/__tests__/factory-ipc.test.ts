@@ -6,7 +6,7 @@ import {
   FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
   FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
-  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
 import { resetFactoryCommandBus, sendFactoryUiCommand } from "../shell/factory-command-bus";
@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   primary: vi.fn(),
   route: vi.fn(),
   showFactory: vi.fn(),
+  factoryContents: vi.fn<() => { send: (channel: string) => void } | undefined>(() => undefined),
   openSettings: vi.fn(),
   localInstanceId: vi.fn<() => string | undefined>(() => undefined),
 }));
@@ -32,7 +33,10 @@ vi.mock("electron", () => ({
 vi.mock("../federation/federation-runtime", () => ({
   getDesktopFederationRuntime: () => ({ localFederationInstanceId: mocks.localInstanceId }),
 }));
-vi.mock("../shell/factory-window", () => ({ showFactoryWindow: mocks.showFactory }));
+vi.mock("../shell/factory-window", () => ({
+  showFactoryWindow: mocks.showFactory,
+  factoryWindowWebContents: mocks.factoryContents,
+}));
 vi.mock("../shell/primary-main-window", () => ({ primaryMainWindowWebContents: mocks.primary }));
 vi.mock("../shell/window-show-thread", () => ({ requestShowThread: mocks.route }));
 vi.mock("../shell/window-open-settings", () => ({ requestOpenSettings: mocks.openSettings }));
@@ -295,6 +299,33 @@ it("limits Factory Federation v2 policy and Refinery controls to local operator 
     invoke(channel, local, { repositoryKey: "github.com/pwrdrvr/pwragent" });
     expect(handler).toHaveBeenCalledTimes(2);
   }
+});
+
+it("I5: Back to Factory tells an already-open Factory window its place is ready, after raising it", () => {
+  const main = windowFrame(WINDOW_KIND_MAIN);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const returnState = { projectKey: "directory:/repo/aster", view: "backlog" };
+  const calls: string[] = [];
+  const send = vi.fn((channel: string) => { calls.push(`send:${channel}`); });
+  mocks.showFactory.mockImplementation(() => { calls.push("show"); });
+
+  // Open window: raise it, then say the place is ready (no focus event fires).
+  mocks.factoryContents.mockReturnValue({ send });
+  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
+  invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, main, true);
+  expect(calls).toEqual(["show", `send:${FACTORY_SETTINGS_RESTORE_READY_CHANNEL}`]);
+
+  // Stay in Settings: nothing is raised or announced.
+  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
+  invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, main, false);
+  expect(send).toHaveBeenCalledOnce();
+
+  // Closed window: reopening takes the place on mount; there is no window to tell.
+  mocks.factoryContents.mockReturnValue(undefined);
+  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
+  invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, main, true);
+  expect(mocks.showFactory).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenCalledOnce();
 });
 
 it("I5: Connect opens the tracker's Settings section and Back to Factory restores project, view and step once", () => {

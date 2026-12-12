@@ -3687,6 +3687,36 @@ it("I5: Connect opens the tracker's Settings section with the project and view t
   });
 });
 
+it("I5: a raised Factory window restores the held view when main says it is ready, with no focus event", async () => {
+  // Raising a window Chromium already treats as focused fires no "focus"
+  // event, so the raised return must not depend on one.
+  const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+  const ready: Array<() => void> = [];
+  const onFactorySettingsRestoreReady = vi.fn((callback: () => void) => {
+    ready.push(callback);
+    return () => {
+      ready.splice(ready.indexOf(callback), 1);
+    };
+  });
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore, onFactorySettingsRestoreReady });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(ready).toHaveLength(1);
+
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "backlog" });
+  await act(async () => { ready[0]!(); });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(JSON.parse(window.localStorage.getItem("pwragent.factory.viewPreferences")!)).toMatchObject({ scope: birchKey });
+});
+
 it("I5: coming back from Settings restores the held project and view on mount and on window focus", async () => {
   const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
   const birchKey = birchWindowApi({ takeFactorySettingsRestore });

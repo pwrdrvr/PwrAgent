@@ -1217,6 +1217,8 @@ export const FACTORY_READ_SETTINGS_RETURN_CHANNEL = "factory:readSettingsReturn"
 export const FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL = "factory:completeSettingsReturn";
 /** Factory window → main: the place to restore after a Settings detour, exactly once. */
 export const FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL = "factory:takeSettingsRestore";
+/** Main → an already-open Factory window: a Settings place is ready to take (raising a window fires no focus event). */
+export const FACTORY_SETTINGS_RESTORE_READY_CHANNEL = "factory:settingsRestoreReady";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
 export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
 export const FACTORY_UI_COMMAND_CHANNEL = "factory:uiCommand";

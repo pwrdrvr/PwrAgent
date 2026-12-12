@@ -3119,8 +3119,10 @@ function FactoryWorkspace(props: {
 
   // I5: coming back from a Connect → Settings detour restores the project,
   // view and setup step Factory held when Connect was pressed. Main hands the
-  // place over once, after the Settings bar's Back to Factory.
+  // place over once, after the Settings bar's Back to Factory: a reopened
+  // window takes it on mount, a raised one when main says it is ready.
   const takeSettingsRestore = api?.takeFactorySettingsRestore;
+  const onSettingsRestoreReady = api?.onFactorySettingsRestoreReady;
   const reopenSetup = guided.reopenSetup;
   const projectsRef = useRef(props.projects);
   projectsRef.current = props.projects;
@@ -3143,12 +3145,14 @@ function FactoryWorkspace(props: {
       }).catch(() => undefined);
     };
     restore();
+    const unsubscribe = onSettingsRestoreReady?.(restore);
     window.addEventListener("focus", restore);
     return () => {
       active = false;
+      unsubscribe?.();
       window.removeEventListener("focus", restore);
     };
-  }, [handleSelectHomeView, reopenSetup, takeSettingsRestore]);
+  }, [handleSelectHomeView, onSettingsRestoreReady, reopenSetup, takeSettingsRestore]);
 
   // I5: Connect opens the tracker's Settings section in the main window and
   // hands main the place to come back to.

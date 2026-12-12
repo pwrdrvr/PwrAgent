@@ -1786,6 +1786,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   completeFactorySettingsReturn?: (returnToFactory: boolean) => Promise<void>;
   /** Factory window: the place to restore after a Settings detour, exactly once. */
   takeFactorySettingsRestore?: () => Promise<FactoryReturnState | null>;
+  /** Main says a Settings place is ready for this already-open Factory window to take. */
+  onFactorySettingsRestoreReady?: (callback: () => void) => () => void;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
   mergeFactoryPullRequest?: (request: FactoryMergeRequest) => Promise<FactoryMergeResult>;
   listFactoryQueueSnoozes?: () => Promise<FactoryQueueSnoozeRecord[]>;

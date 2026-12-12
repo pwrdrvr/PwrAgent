@@ -48,6 +48,7 @@ import {
   FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
   FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
+  FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
@@ -77,7 +78,7 @@ import {
   parseFactoryReturnState,
 } from "@pwragent/shared/factory-settings-return";
 import { createFactorySettingsReturnStore } from "../factory-settings-return";
-import { showFactoryWindow } from "../factory-window";
+import { factoryWindowWebContents, showFactoryWindow } from "../factory-window";
 import { requestOpenSettings } from "../window-open-settings";
 import { isFederationWindowWebContents } from "../federation-window-registry";
 import { primaryMainWindowWebContents } from "../primary-main-window";
@@ -221,9 +222,12 @@ export function registerFactoryIpcHandlers(
       return;
     }
     if (!settingsReturn.complete()) return;
-    // Raises the open Factory window, or reopens it; either way the window
-    // takes the place to restore on mount or focus.
+    // Raises the open Factory window, or reopens it. A reopened window takes
+    // the place on mount. Raising an open window fires no renderer focus event
+    // when Chromium already thinks it is focused, so tell that window directly.
+    const openFactory = factoryWindowWebContents();
     showFactoryWindow({ sourceWindow: BrowserWindow.fromWebContents(event.sender) });
+    openFactory?.send(FACTORY_SETTINGS_RESTORE_READY_CHANNEL);
   });
   ipcMain.handle(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, (event) => {
     requireFactoryWindow(event);
