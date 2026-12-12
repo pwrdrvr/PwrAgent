@@ -2966,7 +2966,8 @@ export class DesktopFederationRuntime {
     return this.outpostModelProxyManager.snapshot();
   }
 
-  async reconcileOutpostModelProxies(): Promise<OutpostModelProxyRuntimeSnapshot> {
+  async reconcileOutpostModelProxies(retry = false): Promise<OutpostModelProxyRuntimeSnapshot> {
+    if (retry) this.outpostSync.retry();
     return await this.outpostModelProxyManager.reconcile();
   }
 
@@ -3067,10 +3068,14 @@ export class DesktopFederationRuntime {
   private syncOutpostProxies(byPeer: Map<string, ProxyDeclaration[]>): void {
     if (!isAppStateInitialized() || localMemberRole() !== "full") return;
     // Even an empty snapshot matters when the last grant was removed offline.
-    for (const peer of this.store().listPeers()) {
-      if (peer.host?.outpost?.kind !== "outpost" && !byPeer.has(peer.id)) continue;
-      this.outpostSync.update(peer.id, !this.router?.getConnection(peer.id) ? "offline"
-        : this.canProvisionOutpost(peer.id) ? byPeer.get(peer.id) ?? [] : "manual");
+    const enrolled = new Set(this.enrolledOutposts());
+    for (const id of enrolled) {
+      const connection = this.router?.getConnection(id);
+      this.outpostSync.update(id, !connection ? "offline"
+        : this.canProvisionOutpost(id) ? byPeer.get(id) ?? [] : "manual", connection);
+    }
+    for (const id of byPeer.keys()) {
+      if (!enrolled.has(id)) this.outpostSync.update(id, "manual");
     }
   }
 
@@ -6615,6 +6620,7 @@ export class DesktopFederationRuntime {
     this.removeEventSubscriptionsForPeer(peerId);
     this.checkoutRoster = undefined;
     this.router?.unregisterConnection(peerId);
+    if (this.outpostSync.status(peerId)) this.outpostSync.update(peerId, "offline");
     // Remote PTY sessions this peer opened get the 10s reap grace; if the
     // peer reconnects first, registerGatewayConnection cancels the reap.
     this.ptyService?.notifyPeerDisconnected(peerId);

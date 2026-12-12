@@ -8,6 +8,8 @@ import {
 } from "@pwragent/shared/contracts/federation";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import type { FederationRuntimeConfig } from "../federation/federation-runtime-config";
+import * as memberContainment from "../member-containment";
+import type { OutpostModelSync, ProxyDeclaration } from "../federation/outpost-model-sync";
 import * as appStateModule from "../state/app-state";
 import * as runtimeFederationLeaseModule from "../runtime-federation-lease";
 
@@ -581,6 +583,30 @@ describe("Outpost model proxy port blocking and peer-relevance filtering", () =>
       }),
     ).resolves.toMatchObject({ port: 9123, name: "allowed-dev-server" });
     services.dispose();
+  });
+
+  it("classifies indirect grants as manual and keeps offline direct enrollments pending", ({ onTestFinished }) => {
+    const initialized = vi.spyOn(appStateModule, "isAppStateInitialized").mockReturnValue(true);
+    const full = vi.spyOn(memberContainment, "localMemberRole").mockReturnValue("full");
+    onTestFinished(() => {
+      initialized.mockRestore();
+      full.mockRestore();
+    });
+    const runtime = new DesktopFederationRuntime() as unknown as {
+      store(): { listPeers(): unknown[] };
+      gatewayInstanceId: string;
+      syncOutpostProxies(rows: Map<string, ProxyDeclaration[]>): void;
+      outpostSync: OutpostModelSync;
+    };
+    runtime.gatewayInstanceId = "gateway";
+    vi.spyOn(runtime, "store").mockReturnValue({
+      listPeers: () => ["gateway", "direct"].map((id) => ({ id, host: { outpost: { kind: "outpost" } } })),
+    });
+    const row = { id: "shared", name: "Shared", port: 8787, placeholder: "ph_example_123456" };
+    runtime.syncOutpostProxies(new Map([["direct", [row]], ["sibling", [row]], ["gateway", [row]]]));
+    expect(runtime.outpostSync.status("direct")).toBe("offline");
+    expect(runtime.outpostSync.status("sibling")).toBe("manual");
+    expect(runtime.outpostSync.status("gateway")).toBe("manual");
   });
 
   it("skips Outpost model proxy reconciliation when unrelated peer directory entries churn", () => {

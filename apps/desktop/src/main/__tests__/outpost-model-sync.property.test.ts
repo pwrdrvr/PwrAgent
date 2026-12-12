@@ -1,3 +1,5 @@
+import { suggestOutpostModelProxyId } from "@pwragent/shared/outpost-model-proxy";
+import { isValidCodexModelProviderId } from "@pwragent/shared/codex-model-providers";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
@@ -109,4 +111,75 @@ it("delivers an authoritative empty snapshot after offline removal over the Fede
   expect(sync.snapshot("outpost", "private").provisioning).toBe("conflict");
   await apply([]);
   expect(providers).toEqual([local]);
+});
+
+it("isolates legacy reserved IDs while applying other changes and removing stale grants", () => {
+  const reserved = ["openai", "azure", "google"];
+  const previous = mergeOutpostProviders("host", [{ ...row, id: "stale" }], []).providers;
+  const result = mergeOutpostProviders("host", [...reserved.map((id) => ({ ...row, id })), row], previous);
+  expect(result.result).toEqual({ conflicts: reserved });
+  expect(result.providers.map((provider) => provider.id)).toEqual([row.id]);
+});
+
+it("suggests usable Codex IDs even for reserved names", () => {
+  for (const name of ["OpenAI", "Azure", "Google"]) {
+    expect(isValidCodexModelProviderId(suggestOutpostModelProxyId(name, new Set()))).toBe(true);
+  }
+});
+
+it("sends one replacement per connection, including empty snapshots, and replays on demand", async () => {
+  const counts: number[] = [];
+  for (const size of [4, 8, 16]) {
+    const send = vi.fn(async () => "synced");
+    const sync = new OutpostModelSync(send, () => {});
+    const connections = Array.from({ length: size }, () => ({}));
+    for (let joined = 1; joined <= size; joined++) {
+      for (let i = 0; i < joined; i++) sync.update(String(i), [], connections[i]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    counts.push(send.mock.calls.length);
+  }
+  expect(counts).toEqual([4, 8, 16]);
+
+  const send = vi.fn(async () => "synced");
+  const sync = new OutpostModelSync(send, () => {});
+  const connection = {};
+  sync.update("a", [row], connection);
+  sync.update("a", [{ ...row }], connection);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(send).toHaveBeenCalledTimes(1);
+  const replacement = {};
+  sync.update("a", [row], replacement);
+  expect(send).toHaveBeenCalledTimes(2);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  sync.retry();
+  sync.update("a", [row], replacement);
+  expect(send).toHaveBeenCalledTimes(3);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  sync.update("a", [{ ...row, discoverModels: false, models: ["manual"] }], replacement);
+  expect(send).toHaveBeenCalledTimes(4);
+});
+
+it("ignores a late failure from a replaced connection", async () => {
+  const old = Promise.withResolvers<string>();
+  const current = Promise.withResolvers<string>();
+  const send = vi.fn<() => Promise<string>>().mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+  const sync = new OutpostModelSync(send, () => {});
+  sync.update("a", [row], {});
+  sync.update("a", [row], {});
+  current.resolve("synced");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  old.resolve("failed");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(sync.snapshot("a", row.id).provisioning).toBe("synced");
+});
+
+it("never reports a removed or unsent grant as acknowledged", async () => {
+  const sync = new OutpostModelSync(async () => "synced", () => {});
+  for (const rows of [[row], []]) {
+    sync.update("a", rows);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(sync.snapshot("a", "disabled").provisioning).toBeUndefined();
+    expect(sync.snapshot("a", row.id).provisioning).toBe(rows.length ? "synced" : undefined);
+  }
 });

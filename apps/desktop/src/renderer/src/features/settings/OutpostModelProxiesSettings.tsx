@@ -25,6 +25,8 @@ import type {
   DesktopSettingsConfigPatch,
   DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
+import { isValidCodexModelProviderId } from "@pwragent/shared/codex-model-providers";
+import { selectableOutposts } from "./codex-outpost-sharing";
 import { Select } from "../../components/Select";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -77,9 +79,7 @@ type GeneratedSnippet = {
 };
 
 function emptyDraft(peers: readonly FederationPeerSummary[], openMigration = false): ProxyDraft {
-  const defaultOutpost = peers.find((peer) =>
-    peer.status !== "revoked" && peer.host?.outpost?.kind === "outpost")
-    ?? peers.find((peer) => peer.status !== "revoked" && peer.permissionRole === "contained");
+  const defaultOutpost = peers[0];
   return {
     name: "",
     id: "",
@@ -164,6 +164,7 @@ export function OutpostModelProxiesSettings(props: {
   desktopApi?: DesktopApi;
   snapshot: DesktopSettingsSnapshot;
   peers: readonly FederationPeerSummary[];
+  gatewayId?: string;
   initialRuntime?: OutpostModelProxyRuntimeSnapshot;
   saving: boolean;
   onWriteConfig: (patch: DesktopSettingsConfigPatch) => Promise<boolean>;
@@ -255,8 +256,7 @@ export function OutpostModelProxiesSettings(props: {
   const match = !draft?.codexProviderId && draft?.apiKeyId
     ? providers.find((provider) => provider.baseUrl === draft.upstreamUrl && provider.apiKeyId === draft.apiKeyId)
     : undefined;
-  const peers = props.peers.filter((peer) => peer.status !== "revoked" && !peer.revokedAt
-    && (peer.host?.outpost?.kind === "outpost" || peer.permissionRole === "contained"));
+  const peers = selectableOutposts(props.peers, props.gatewayId);
   const peerIds = [...new Set([...peers.map((peer) => peer.id), ...draft?.peerIds ?? []])];
 
   const disabled = busy || props.saving;
@@ -272,6 +272,10 @@ export function OutpostModelProxiesSettings(props: {
       ?? (draft.idEdited ? draft.id.trim() : suggestOutpostModelProxyId(draft.name, taken));
     if (!isValidOutpostModelProxyId(id)) {
       setError("Proxy ID must start with a lowercase letter and use only lowercase letters, digits, _ or -.");
+      return false;
+    }
+    if (!draft.existingId && !isValidCodexModelProviderId(id)) {
+      setError("This ID is reserved by Codex. Choose another proxy ID.");
       return false;
     }
     if (taken.has(id)) {
@@ -447,7 +451,7 @@ export function OutpostModelProxiesSettings(props: {
     setRetrying(true);
     setError(undefined);
     try {
-      const next = await props.desktopApi.reconcileOutpostModelProxies();
+      const next = await props.desktopApi.reconcileOutpostModelProxies({ retry: true });
       setRuntime(next);
     } catch (retryError) {
       setError(retryError instanceof Error ? retryError.message : String(retryError));
@@ -543,7 +547,7 @@ export function OutpostModelProxiesSettings(props: {
 
       {match ? (
         <button className="button button--secondary" type="button"
-          onClick={() => setDraft({ ...draft, codexProviderId: match.id, placeholderMode: "keep" })}>
+          onClick={() => setDraft({ ...draft, codexProviderId: match.id })}>
           Link to provider · {match.name}
         </button>
       ) : null}
@@ -957,7 +961,7 @@ export function OutpostModelProxiesSettings(props: {
               disabled={disabled || atLimit}
               type="button"
               onClick={() => {
-                setDraft(emptyDraft(props.peers, false));
+                setDraft(emptyDraft(peers, false));
                 setError(undefined);
               }}
             >
@@ -968,7 +972,7 @@ export function OutpostModelProxiesSettings(props: {
               disabled={disabled || atLimit}
               type="button"
               onClick={() => {
-                setDraft(emptyDraft(props.peers, true));
+                setDraft(emptyDraft(peers, true));
                 setError(undefined);
               }}
             >

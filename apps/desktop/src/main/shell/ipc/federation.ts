@@ -444,8 +444,8 @@ export function registerFederationIpcHandlers(): void {
   );
   ipcMain.handle(
     FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
-    async (): Promise<ReadOutpostModelProxiesResponse> =>
-      await getDesktopFederationRuntime().reconcileOutpostModelProxies(),
+    async (_event, options?: { retry: boolean }): Promise<ReadOutpostModelProxiesResponse> =>
+      await getDesktopFederationRuntime().reconcileOutpostModelProxies(options?.retry === true),
   );
   ipcMain.handle(
     FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,

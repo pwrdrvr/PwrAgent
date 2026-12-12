@@ -45,7 +45,7 @@ export type OutpostModelProxyApiKeyLookup =
   | { status: "missing" | "unreadable" | "ineligible"; reason: string };
 
 export type OutpostModelProxyManagerDeps = {
-  readConfigs: () => readonly OutpostModelProxyConfig[];
+  readConfigs: () => readonly ProxyGrant[];
   sync?: (byPeer: Map<string, ProxyDeclaration[]>) => void;
   provisioning?: (peer: string, proxyId: string) => Pick<OutpostModelProxyStatusEntry, "provisioning" | "provisionedAt" | "provisioningError">;
   readPlaceholder: (proxyId: string) => Promise<{ value?: string; error?: string }>;
@@ -94,20 +94,23 @@ function originOf(url: string): string {
   }
 }
 
+type ProxyGrant = OutpostModelProxyConfig & Pick<ProxyDeclaration, "models" | "discoverModels">;
+
 export function expandOutpostProxyGrants(
   proxies: readonly OutpostModelProxyConfig[],
-  providers: readonly { id: string; baseUrl: string }[],
+  providers: readonly { id: string; baseUrl: string; models?: string[]; discoverModels?: boolean }[],
   enrolled: readonly string[] = [],
-): OutpostModelProxyConfig[] {
+): ProxyGrant[] {
   return proxies.flatMap((proxy) => {
-    const upstreamUrl = proxy.codexProviderId
-      ? providers.find((provider) => provider.id === proxy.codexProviderId)?.baseUrl ?? ""
-      : proxy.upstreamUrl;
+    const linked = providers.find((provider) => provider.id === proxy.codexProviderId);
+    const upstreamUrl = proxy.codexProviderId ? linked?.baseUrl ?? "" : proxy.upstreamUrl;
     return outpostProxyPeers(proxy, enrolled).map((peer) => ({
       ...proxy,
       id: outpostProxyGrantId(proxy.id, peer),
       authorizedPeerId: peer,
       upstreamUrl,
+      ...(linked?.models ? { models: linked.models } : {}),
+      ...(linked?.discoverModels !== undefined ? { discoverModels: linked.discoverModels } : {}),
     }));
   });
 }
@@ -229,7 +232,7 @@ export class OutpostModelProxyManager {
       const metrics = this.metricsByProxyId.get(id);
       proxies.push({
         ...entry,
-        ...this.deps.provisioning?.(entry.authorizedPeerId, entry.id),
+        ...(entry.state === "listening" ? this.deps.provisioning?.(entry.authorizedPeerId, entry.id) : {}),
         requestCount: metrics?.requestCount ?? 0,
         rejectedCount: metrics?.rejectedCount ?? 0,
         ...(metrics?.lastStartedAt !== undefined ? { lastStartedAt: metrics.lastStartedAt } : {}),
@@ -475,7 +478,7 @@ export class OutpostModelProxyManager {
     }
 
     type PendingRoute = {
-      config: OutpostModelProxyConfig;
+      config: ProxyGrant;
       listenHost: string;
       listenPort: number;
       peer: OutpostModelProxyPeerCheck;
@@ -772,11 +775,15 @@ export class OutpostModelProxyManager {
     if (this.deps.sync && this.pendingTasks.length === 0) {
       const byPeer = new Map<string, ProxyDeclaration[]>();
       for (const entries of runnableByEndpoint.values()) {
-        for (const { route } of entries) {
+        for (const { route, config } of entries) {
           const status = nextStatus.get(route.id);
           if (!status?.boundPort || status.state !== "listening") continue;
           const rows = byPeer.get(route.authorizedPeerId) ?? [];
-          rows.push({ id: status.id, name: status.name, port: status.boundPort, placeholder: route.placeholder });
+          rows.push({
+            id: status.id, name: status.name, port: status.boundPort, placeholder: route.placeholder,
+            ...(config.models ? { models: config.models } : {}),
+            ...(config.discoverModels !== undefined ? { discoverModels: config.discoverModels } : {}),
+          });
           byPeer.set(route.authorizedPeerId, rows);
         }
       }

@@ -8,7 +8,7 @@ import {
   parseLegacyOutpostModelProxyInput,
   type OutpostModelProxyConfig,
 } from "@pwragent/shared/outpost-model-proxy";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   expandOutpostProxyGrants,
   OutpostModelProxyManager,
@@ -19,6 +19,8 @@ import type { ProxyDeclaration } from "../federation/outpost-model-sync";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { StateDb } from "../state/state-db";
 
 const AUTHORIZED_OUTPOST_ID = "4f9b407d-2bb9-4893-9b98-28b88952a3de";
@@ -158,9 +160,12 @@ describe("durable host-owned Outpost model proxy lifecycle", () => {
     const logEvents: Array<{ event: string; fields: Record<string, unknown> }> = [];
     const manager = new OutpostModelProxyManager({
       readConfigs: () => options.sync
-        ? expandOutpostProxyGrants(settings.resolveOutpostModelProxies(), settings.resolveCodexModelProviders())
+        ? expandOutpostProxyGrants(settings.resolveOutpostModelProxies(), settings.resolveCodexModelProviders(), [...options.peers.keys()])
         : settings.resolveOutpostModelProxies(),
-      ...(options.sync ? { sync: options.sync, readPlaceholders: () => settings.prepareOutpostModelProxyPlaceholders() } : {}),
+      ...(options.sync ? {
+        sync: options.sync,
+        readPlaceholders: () => settings.prepareOutpostModelProxyPlaceholders(true, [...options.peers.keys()]),
+      } : {}),
       readPlaceholder: (proxyId) => settings.readOutpostModelProxyPlaceholder(proxyId),
       resolveApiKey: (proxy) => settings.resolveOutpostModelProxyApiKey(proxy),
       readFederationGate: options.gate ?? (() => ({ allowed: true })),
@@ -190,6 +195,45 @@ describe("durable host-owned Outpost model proxy lifecycle", () => {
     return { configPath, settings, manager, logEvents, closeHost, secretStore };
   }
 
+  it("budgets real secret writes for automatic grants, enrollment, reconnect and migration", async ({ onTestFinished }) => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const peer = { label: "Docker", role: "contained" as const };
+    const peers = new Map([[AUTHORIZED_OUTPOST_ID, peer]]);
+    const host = openHostProfile({ profileDir: path.join(rootDir, "budget"), peers, sync: () => {} });
+    const provider = { id: "existing", name: "Shared", baseUrl: upstreamUrl };
+    await host.settings.setCodexModelProviderApiKey(provider.id, REAL_UPSTREAM_KEY);
+    // Seed the provider before linking it so no key-change listener races the measurement.
+    await host.settings.writeConfigPatchTargeted({ models: { codex: { providers: [provider] } } });
+    await host.settings.writeConfigPatchTargeted({
+      federation: { outpostModelProxies: [{
+        id: "shared", name: "Shared", allOutposts: true, authorizedPeerId: "",
+        codexProviderId: provider.id, upstreamUrl: "", listenPort: await allocateFreePort(),
+      }] },
+    });
+    const initial = await measureSqliteWrites(() => host.manager.reconcile());
+    peers.set(OTHER_OUTPOST_ID, peer);
+    const expanded = await measureSqliteWrites(() => host.manager.reconcile());
+    const reconnect = await measureSqliteWrites(() => host.manager.reconcile());
+    expect(initial.result.proxies.map((grant) => grant.state)).toEqual(["listening"]);
+    expect(expanded.result.proxies.map((grant) => grant.state)).toEqual(["listening", "listening"]);
+    expect(reconnect.result.proxies).toEqual(expanded.result.proxies);
+    const legacy = openHostProfile({ profileDir: path.join(rootDir, "migration"), peers });
+    await legacy.settings.writeConfigPatchTargeted({ federation: { outpostModelProxies: [
+      { id: "old", name: "Old", upstreamUrl, authorizedPeerId: AUTHORIZED_OUTPOST_ID },
+    ] } });
+    await legacy.secretStore.setSecret("outpostModelProxyPlaceholders", JSON.stringify({ old: MIGRATED_PLACEHOLDER }));
+    const migrated = await measureSqliteWrites(() => legacy.settings.prepareOutpostModelProxyPlaceholders());
+    for (const [scenario, note, { writes }] of [
+      ["outpost-grant-initial", "Create the first all-enrolled placeholder", initial],
+      ["outpost-grant-expand", "Add one enrollment to a shared provider", expanded],
+      ["outpost-grant-reconnect", "Reconcile two unchanged grants", reconnect],
+      ["outpost-grant-migrate", "Bind one legacy placeholder to its original peer", migrated],
+    ] as const) {
+      expectSqliteWriteBudget({ scenario, note, writes });
+    }
+  });
+
   it("shares a linked provider, persists isolated grants, refreshes only managed rows and revokes one peer", async () => {
     const a = AUTHORIZED_OUTPOST_ID;
     const b = OTHER_OUTPOST_ID;
@@ -198,7 +242,7 @@ describe("durable host-owned Outpost model proxy lifecycle", () => {
     const host = openHostProfile({ profileDir: path.join(rootDir, "gateway"), peers, sync: (rows) => { wire = rows; } });
     const remote = openHostProfile({ profileDir: path.join(rootDir, "outpost"), peers });
     const listenPort = await allocateFreePort();
-    const provider = { id: "existing", name: "Shared", baseUrl: upstreamUrl };
+    const provider = { id: "existing", name: "Shared", baseUrl: upstreamUrl, discoverModels: false, models: ["manual-model"] };
     const proxy = { id: "shared", name: "Shared", authorizedPeerId: a, additionalPeerIds: [b],
       listenPort, codexProviderId: provider.id, upstreamUrl: "" };
     const local = { id: "localtest", name: "Local", baseUrl: "http://localhost:9999/v1" };
@@ -225,7 +269,7 @@ describe("durable host-owned Outpost model proxy lifecycle", () => {
     for (const _attempt of [1, 2]) expect(await remote.settings.syncOutpostProviders("gateway", wire.get(b))).toBe("synced");
     expect(reloads).toBe(1);
     expect(remote.settings.resolveCodexModelProviders()).toMatchObject([local, {
-      id: "shared", baseUrl: `http://pwragent-outpost-egress:${listenPort}/${second!.placeholder}/v1`,
+      id: "shared", discoverModels: false, models: ["manual-model"], baseUrl: `http://pwragent-outpost-egress:${listenPort}/${second!.placeholder}/v1`,
     }]);
     expect(readFileSync(remote.configPath, "utf8")).not.toContain(REAL_UPSTREAM_KEY);
     const stream = (row: ProxyDeclaration) => new Promise<http.IncomingMessage>((resolve, reject) => {

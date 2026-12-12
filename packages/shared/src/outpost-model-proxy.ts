@@ -141,7 +141,7 @@ export function suggestOutpostModelProxyId(
     .replace(/-+$/u, "")
     .slice(0, 32)
     .replace(/-+$/u, "") || "proxy";
-  const free = (id: string) => isValidOutpostModelProxyId(id) && !taken.has(id);
+  const free = (id: string) => isValidCodexModelProviderId(id) && !taken.has(id);
   if (free(stem)) return stem;
   for (let suffix = 2; ; suffix += 1) {
     const tail = `-${suffix}`;

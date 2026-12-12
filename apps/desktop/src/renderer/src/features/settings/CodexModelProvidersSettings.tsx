@@ -26,9 +26,9 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { ApiKeyPicker } from "./ApiKeyPicker";
-import type { OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
+import { validateOutpostModelProxies, type OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
 import { formatFederationPeerDisplayLabel, type FederationHealthStatus } from "@pwragent/shared/contracts/federation";
-import { readSharing, updateSharing, type OutpostSharing } from "./codex-outpost-sharing";
+import { readSharing, selectableOutposts, updateSharing, type OutpostSharing } from "./codex-outpost-sharing";
 import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
 import { SettingsSwitch } from "./SettingsSwitch";
@@ -158,6 +158,7 @@ export function CodexModelProvidersSettings(props: {
   const save = async (): Promise<boolean> => {
     if (!draft) return true;
     let next: CodexModelProviderSettings[];
+    let sharing: OutpostModelProxyConfig[] | undefined;
     try {
       const provider = providerFromDraft(draft, providerModelSource(draft, editingCatalog, test).models);
       if (provider.toolDiscovery === "portable" && !provider.modelMetadata?.some(model => model.supportsPortableDiscovery)) {
@@ -171,6 +172,9 @@ export function CodexModelProvidersSettings(props: {
           ? props.providers.map((entry) => entry.id === draft.existingId ? provider : stripKeyState(entry))
           : [...others, provider],
       );
+      if (draft.sharing) {
+        sharing = validateOutpostModelProxies(updateSharing(proxies, provider, draft.sharing));
+      }
     } catch (problem) {
       setError(describeError(problem));
       return false;
@@ -183,9 +187,7 @@ export function CodexModelProvidersSettings(props: {
       if (draft.removeKey && editing?.hasApiKey && props.desktopApi?.setCodexModelProviderApiKey) {
         await props.desktopApi.setCodexModelProviderApiKey({ providerId: id });
       }
-      const saved = draft.sharing
-        ? await props.onSave(next, updateSharing(proxies, { id, name: draft.name }, draft.sharing))
-        : await props.onSave(next);
+      const saved = sharing ? await props.onSave(next, sharing) : await props.onSave(next);
       if (!saved) {
         setError("Could not save the provider.");
         return false;
@@ -515,9 +517,8 @@ function ProviderOutposts(props: {
     return () => { active = false; };
   }, [api]);
   const { mode, ids } = props.sharing;
-  const peers = health?.peers.filter((peer) => peer.host?.outpost?.kind === "outpost"
-    && peer.status !== "revoked" && !peer.revokedAt) ?? [];
-  const listed = [...new Set([...peers.map((peer) => peer.id), ...ids])];
+  const peers = selectableOutposts(health?.peers ?? [], health?.clientEnrollment?.gatewayInstanceId);
+  const listed = [...new Set([...peers.map((peer) => peer.id), ...(mode === "selected" ? ids : [])])];
   return (
     <>
       <p className="codex-provider-editor__group">Outposts</p>

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { isValidCodexModelProviderId, validateCodexModelProviders, type CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
-import { OUTPOST_MODEL_PROXY_LIMIT, validateOutpostModelProxyListenPort, validateOutpostModelProxyPlaceholder } from "@pwragent/shared/outpost-model-proxy";
+import { isValidOutpostModelProxyId, OUTPOST_MODEL_PROXY_LIMIT, validateOutpostModelProxyListenPort, validateOutpostModelProxyPlaceholder } from "@pwragent/shared/outpost-model-proxy";
 
 export function mergeOutpostProviders(
   gateway: string,
@@ -14,7 +14,7 @@ export function mergeOutpostProviders(
   const next = [...retained];
   const conflicts: string[] = [];
   for (const row of declarations) {
-    if (!row || typeof row.id !== "string" || !isValidCodexModelProviderId(row.id)
+    if (!row || typeof row.id !== "string" || !isValidOutpostModelProxyId(row.id)
       || typeof row.name !== "string" || !row.name.trim() || row.name.length > 60
       || [...row.name].some((ch) => ch.charCodeAt(0) < 32) || typeof row.port !== "number") {
       throw new Error("Invalid proxy declaration.");
@@ -22,6 +22,10 @@ export function mergeOutpostProviders(
     const port = validateOutpostModelProxyListenPort(row.port);
     const token = validateOutpostModelProxyPlaceholder(row.placeholder);
     const baseUrl = `http://pwragent-outpost-egress:${port}/${encodeURIComponent(token)}/v1`;
+    if (!isValidCodexModelProviderId(row.id)) {
+      conflicts.push(row.id);
+      continue;
+    }
     const existing = retained.find((provider) => provider.id === row.id);
     if (existing) {
       // Adopt only the exact keyless manual snippet this grant would produce.
@@ -31,7 +35,11 @@ export function mergeOutpostProviders(
       }
       next.splice(next.indexOf(existing), 1);
     }
-    next.push({ id: row.id, name: row.name, baseUrl, managedByGateway: gateway });
+    next.push({
+      id: row.id, name: row.name, baseUrl, managedByGateway: gateway,
+      ...(row.models !== undefined ? { models: row.models } : {}),
+      ...(typeof row.discoverModels === "boolean" ? { discoverModels: row.discoverModels } : {}),
+    });
   }
   const providers = validateCodexModelProviders(next);
   return {

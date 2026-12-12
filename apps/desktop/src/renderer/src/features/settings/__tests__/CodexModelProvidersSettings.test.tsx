@@ -85,7 +85,8 @@ function renderSettings(
   const scanCodexModelProviderImports = vi.fn(async () => scan ?? { candidates: [], skipped: [] });
   const desktopApi = {
     readFederationHealth: async () => ({ health: { peers: [
-      { id: "outpost", label: "Build runner", status: "connected", host: { outpost: { kind: "outpost" } } },
+      { id: "sibling", label: "Relayed runner", canRevoke: false, status: "connected", host: { outpost: { kind: "outpost" } } },
+      { id: "outpost", label: "Build runner", canRevoke: true, status: "connected", host: { outpost: { kind: "outpost" } } },
     ] } }),
     setCodexModelProviderApiKey,
     createApiKey,
@@ -131,6 +132,30 @@ it("saves selected Outposts with a Codex provider and never exposes a managed en
   await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.any(Array), [
     expect.objectContaining({ codexProviderId: "refuseless", authorizedPeerId: "outpost", upstreamUrl: "" }),
   ]));
+});
+
+it("does not clear a legacy key if sharing fails validation", async () => {
+  const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
+  const { onSave, setCodexModelProviderApiKey } = renderSettings([refuseless], undefined, undefined, snapshot);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+  await chooseSelectOption(screen.getByRole("combobox", { name: "API key" }), "None");
+  fireEvent.click(screen.getByText("Selected"));
+  await screen.findByRole("switch", { name: /Build runner/ });
+  fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+  expect(await screen.findByText(/Select at least one Outpost/)).toBeInTheDocument();
+  expect(setCodexModelProviderApiKey).not.toHaveBeenCalled();
+  expect(onSave).not.toHaveBeenCalled();
+});
+
+it("offers only directly enrolled Outposts for automatic sharing", async () => {
+  const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
+  renderSettings([refuseless], undefined, undefined, snapshot);
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  for (const mode of ["All enrolled", "Selected"]) {
+    fireEvent.click(screen.getByText(mode));
+    expect(await screen.findByRole("switch", { name: /Build runner/ })).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /Relayed runner/ })).toBeNull();
+  }
 });
 
 const mathos: DesktopCodexModelProvider = {

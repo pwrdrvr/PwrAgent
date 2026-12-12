@@ -1,14 +1,25 @@
+import { isDeepStrictEqual } from "node:util";
 import type { FederationRouter } from "@pwragent/federation/federation-router";
 import type { OutpostModelProxyStatusEntry } from "@pwragent/shared/outpost-model-proxy";
 
 export const OUTPOST_SYNC_METHOD = "federation.outpostModels.replace.v1";
 export const OUTPOST_SYNC_CAPABILITY = "outpost_model_sync_v1";
-export type ProxyDeclaration = { id: string; name: string; port: number; placeholder: string };
-const conflict = "A local provider uses this ID. Rename it or choose another proxy ID.";
+export type ProxyDeclaration = {
+  id: string;
+  name: string;
+  port: number;
+  placeholder: string;
+  models?: string[];
+  discoverModels?: boolean;
+};
+const conflict = "Codex reserves this ID or a local provider uses it. Choose another proxy ID.";
 const failure = "The Outpost could not save the provider list. Check its config and provider limit.";
 type SyncResult = "synced" | { conflicts: string[] };
 type SyncState = {
   status: SyncStatus;
+  connection?: object;
+  requested?: ProxyDeclaration[];
+  force?: boolean;
   sending?: boolean;
   next?: ProxyDeclaration[];
   time?: number;
@@ -52,6 +63,7 @@ export class OutpostModelSync {
 
   snapshot(peer: string, proxyId?: string) {
     const state = this.states.get(peer);
+    if (proxyId && state?.requested && !state.requested.some((row) => row.id === proxyId)) return {};
     if (proxyId && state?.conflicts?.has(proxyId)) {
       return { provisioning: "conflict" as const, provisioningError: conflict };
     }
@@ -66,13 +78,24 @@ export class OutpostModelSync {
     this.states.clear();
   }
 
-  update(peer: string, rows: ProxyDeclaration[] | "offline" | "manual"): void {
+  retry(): void {
+    for (const state of this.states.values()) state.force = true;
+  }
+
+  update(peer: string, rows: ProxyDeclaration[] | "offline" | "manual", connection?: object): void {
     if (typeof rows === "string") {
       this.states.set(peer, { status: rows });
       return;
     }
-    const state: SyncState = this.states.get(peer) ?? { status: "pending" };
+    const previous = this.states.get(peer);
+    // A replacement connection must get a complete snapshot, even when empty.
+    // A late reply on the old connection must not settle the new request.
+    const state: SyncState = previous && previous.connection === connection
+      ? previous : { status: "pending", connection };
+    if (!state.force && isDeepStrictEqual(state.requested, rows)) return;
     this.states.set(peer, state);
+    state.force = false;
+    state.requested = rows;
     state.next = rows;
     state.status = "pending";
     state.reason = undefined;
