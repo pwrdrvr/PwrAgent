@@ -474,7 +474,9 @@ export class ManagedReviewService {
       // awaiting this terminal. Hold the FIFO until the drain can take over.
       const resume = this.host().threadTurnQueue.suspendDispatch(terminal);
       delivery.afterDelivery = async () => {
-        resume();
+        // A synchronous wake would see only the newer, deferred requests.
+        // Let the terminal claim those and its own requests in admission order.
+        this.resumeWithoutDeferredReviewWake(buildThreadIdentityKey(terminal.backend, terminal.threadId), resume);
         await this.drainPendingReviewStartsForTerminalTurn(terminal).catch(error => {
           backendRegistryLog.warn("Could not release queued reviews", { threadId: terminal.threadId, error: String(error) });
         });
@@ -549,7 +551,7 @@ export class ManagedReviewService {
   private readonly drainingDeferredReviews = new Set<string>();
   /** Threads whose deferred drain was requested while a start or drain was in flight. */
   private readonly pendingDeferredReviewDrains = new Set<string>();
-  /** Threads suppressing synchronous self-wakeup when releasing a busy-deferred drain guard. */
+  /** Threads whose review drain owns the synchronous dispatch wake-up. */
   private readonly suppressedSelfDeferredWakeThreads = new Set<string>();
 
 
@@ -1868,6 +1870,16 @@ export class ManagedReviewService {
     return this.context.lifecycle.closed || Boolean(this.host().stoppingRunningTurnsForShutdown);
   }
 
+  private resumeWithoutDeferredReviewWake(key: string, resume: () => void): void {
+    if (this.suppressedSelfDeferredWakeThreads.has(key)) return resume();
+    this.suppressedSelfDeferredWakeThreads.add(key);
+    try {
+      resume();
+    } finally {
+      this.suppressedSelfDeferredWakeThreads.delete(key);
+    }
+  }
+
   private flushPendingDeferredReviewDrain(
     thread: { backend: AppServerBackendKind; threadId: string },
     key: string,
@@ -2146,11 +2158,10 @@ export class ManagedReviewService {
         if (this.activeReviewStartThreads.get(threadKey) === guardOwner) {
           this.activeReviewStartThreads.delete(threadKey);
         }
-        if (deferredForBusy) this.suppressedSelfDeferredWakeThreads.add(threadKey);
-        try {
+        if (deferredForBusy && resumeQueueDispatch) {
+          this.resumeWithoutDeferredReviewWake(threadKey, resumeQueueDispatch);
+        } else {
           resumeQueueDispatch?.();
-        } finally {
-          if (deferredForBusy) this.suppressedSelfDeferredWakeThreads.delete(threadKey);
         }
       }
       if (deferredForBusy) return;

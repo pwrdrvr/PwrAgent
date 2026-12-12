@@ -414,6 +414,57 @@ describe("review Auto-fix handoff", () => {
     }
   });
 
+  it.each(["ordinary", "ordered"] as const)(
+    "preserves review FIFO when a second request arrives during %s terminal delivery",
+    async (delivery) => {
+      const client = new MockBackendClient({
+        initializeResult: { methods: ["turn/start", "review/start"] },
+        startTurnResults: [{ threadId: thread.threadId, turnId: "author" }],
+      });
+      const registry = createDesktopBackendRegistry({
+        codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+      });
+      const targets = ["a", "b"].map(char => ({ type: "commit" as const, sha: char.repeat(40), title: null }));
+      const submit = (index: number) => registry.submitReview({
+        ...thread, target: targets[index]!, idempotencyKey: `review-${index}`,
+      });
+      const starts = vi.spyOn(client, "startReview")
+        .mockResolvedValueOnce({ threadId: thread.threadId, reviewThreadId: thread.threadId, turnId: "first" })
+        .mockResolvedValueOnce({ threadId: thread.threadId, reviewThreadId: thread.threadId, turnId: "second" });
+      const first = createDeferred<void>();
+      const second = createDeferred<void>();
+      let later: Awaited<ReturnType<typeof submit>> | undefined;
+      registry.onEvent(async ({ notification }) => {
+        if (notification.method === "turn/completed" && notification.params.turnId === "author") {
+          // Hold delivery until the new request is admitted, before afterDelivery can run.
+          later = await submit(1);
+        }
+        if (notification.method === "thread/reviewStart/updated" && notification.params.status === "started") {
+          if (notification.params.reviewTurnId === "first") first.resolve();
+          if (notification.params.reviewTurnId === "second") second.resolve();
+        }
+      });
+      try {
+        await registry.submitTurn({ ...thread, input: [{ type: "text", text: "Author" }] });
+        expect(await submit(0)).toMatchObject({ status: "scheduled", invokingTurnId: "author" });
+        if (delivery === "ordered") installCommandCleanup(registry, "author");
+        await client.emit({ method: "thread/status/changed", params: { threadId: thread.threadId, status: { type: "idle" } } });
+        await client.emit(completed("author"));
+        expect(later).toMatchObject({ status: "scheduled" });
+        await first.promise;
+        expect(starts.mock.calls.map(([request]) => request.target)).toEqual(targets.slice(0, 1));
+        await client.emit(completed("first"));
+        await second.promise;
+        expect(starts.mock.calls.map(([request]) => request.target)).toEqual(targets);
+        await client.emit(completed("second"));
+        expect(registry.isThreadTurnOccupied(thread)).toBe(false);
+      } finally {
+        resetReviewAutoFixArmingForTests();
+        await registry.close();
+      }
+    },
+  );
+
   it("releases a scheduled managed review, Auto-fix and the FIFO after ordered command cleanup", async () => {
     const temp = createTempStateDb("pwragent-review-cleanup-");
     db = StateDb.open(temp.dbPath);
