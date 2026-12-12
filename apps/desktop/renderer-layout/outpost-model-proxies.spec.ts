@@ -76,3 +76,41 @@ for (const theme of ["dark", "light"] as const) {
     expect.soft(await cardViolations(page), "after save").toEqual([]);
   });
 }
+
+test("entering an existing placeholder drops the snippet for the one it replaced", async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 900 });
+  const section = await mountProxies(page, "dark");
+  const snippet = section.getByRole("status").filter({ hasText: "config.toml" });
+
+  await section.getByRole("button", { name: "Edit", exact: true }).click();
+  await section.getByText("Generate new", { exact: true }).click();
+  await section.getByRole("button", { name: "Save proxy" }).click();
+  await expect(snippet).toBeVisible();
+
+  // The generated token is replaced, so its snippet would now configure the
+  // Outpost with a placeholder the host rejects.
+  await section.getByRole("button", { name: "Edit", exact: true }).click();
+  await section.getByText("Enter existing", { exact: true }).click();
+  await section.getByLabel("Existing placeholder token").fill("ph_aa11bb22cc33dd44ee55ff6677889900");
+  await section.getByRole("button", { name: "Save proxy" }).click();
+  await expect(section.locator("[data-outpost-proxy-id='refuseless']")).toHaveClass(/outpost-proxy-entry/);
+  await expect(snippet).toHaveCount(0);
+});
+
+test("cancelling an Outpost proxy edit keeps the proxy on screen and focuses its Edit", async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 900 });
+  const section = await mountProxies(page, "dark");
+  await section.getByRole("button", { name: "Edit", exact: true }).click();
+  // The status line stays with the proxy while it is edited.
+  await expect(section.locator(".codex-provider-card .outpost-proxy-entry__status")).toHaveCount(1);
+  const cancel = section.getByRole("button", { name: "Cancel" });
+  await cancel.evaluate((button) => button.scrollIntoView({ block: "end" }));
+  await cancel.click();
+
+  const entry = section.locator("[data-outpost-proxy-id='refuseless']");
+  await expect(entry).toHaveClass(/outpost-proxy-entry/);
+  const placement = await scrollportPlacement(page, entry);
+  expect(placement.top, "entry top is on screen").toBeGreaterThanOrEqual(0);
+  expect(placement.bottom, "entry bottom is on screen").toBeGreaterThanOrEqual(0);
+  await expect(entry.getByRole("button", { name: "Edit", exact: true })).toBeFocused();
+});

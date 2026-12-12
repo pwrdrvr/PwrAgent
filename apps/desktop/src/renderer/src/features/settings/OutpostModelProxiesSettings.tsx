@@ -180,15 +180,20 @@ export function OutpostModelProxiesSettings(props: {
     setRevealAfterClose(undefined);
     const list = listRef.current;
     if (!list) return;
+    // Matched by value, not an attribute selector: an id from a hand-edited
+    // config.toml can hold characters a selector would choke on.
     const entry = revealAfterClose.proxyId
-      ? list.querySelector<HTMLElement>(`[data-outpost-proxy-id="${revealAfterClose.proxyId}"]`)
-      : null;
+      ? [...list.querySelectorAll<HTMLElement>("[data-outpost-proxy-id]")]
+        .find((element) => element.dataset.outpostProxyId === revealAfterClose.proxyId)
+      : undefined;
     const target = entry ?? list.querySelector<HTMLElement>("[data-outpost-proxy-actions]");
     if (!target) return;
     scrollUnderPinnedHeader(target);
-    // The snippet's Copy button when a save made one, else the entry's Edit.
-    const focusTarget = target.querySelector<HTMLElement>("[data-outpost-proxy-focus]")
-      ?? target.querySelector<HTMLElement>("button.settings-pathrow__action");
+    // The snippet's Copy button when a save made one, else the entry's Edit,
+    // else the first action that can take focus (Add is disabled at the limit).
+    const focusTarget = target.querySelector<HTMLElement>("[data-outpost-proxy-focus]:enabled")
+      ?? target.querySelector<HTMLElement>("button.settings-pathrow__action:enabled")
+      ?? target.querySelector<HTMLElement>("button:enabled");
     focusTarget?.focus({ preventScroll: true });
   }, [revealAfterClose]);
 
@@ -283,7 +288,9 @@ export function OutpostModelProxiesSettings(props: {
     }
     const peerId = draft.authorizedPeerId.trim();
     if (!isFederationInstanceId(peerId)) {
-      setError("Select an enrolled Outpost peer (or enter its valid Federation instance ID).");
+      setError(peerOptions.length > 0
+        ? "Select an enrolled Outpost."
+        : "Enter the Outpost's Federation instance ID.");
       return false;
     }
     let upstreamUrl: string;
@@ -343,6 +350,12 @@ export function OutpostModelProxiesSettings(props: {
         setDraft((current) =>
           current ? { ...current, existingId: id, id, idEdited: true } : current,
         );
+      }
+
+      // A snippet from an earlier Generate names the placeholder this save
+      // replaces, so it would hand the Outpost a token the host now rejects.
+      if (draft.placeholderMode === "set") {
+        setGeneratedSnippet((current) => (current?.proxyId === id ? undefined : current));
       }
 
       if (draft.placeholderMode === "set" && placeholderToSave && props.desktopApi?.setOutpostModelProxyPlaceholder) {
@@ -793,6 +806,7 @@ export function OutpostModelProxiesSettings(props: {
             return (
               <div key={entry.id} className="codex-provider-card" data-outpost-proxy-id={entry.id}>
                 {row}
+                {statusLine}
                 {editor}
               </div>
             );
