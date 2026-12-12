@@ -27920,7 +27920,7 @@ export class DesktopBackendRegistry {
         });
         return event;
       }) : event;
-      await this.emitEvent(materialized, codexStatusSequence, codexStartDelivery);
+      await this.emitEvent(materialized, codexStatusSequence, codexStartDelivery, "ordered");
     })();
     this.transcriptImageWork.set(key, work);
     void work.finally(() => {
@@ -28288,7 +28288,12 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private emitEvent(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
+  private emitEvent(
+    event: AgentEvent,
+    codexStatusSequence?: number,
+    codexStartDelivery?: CodexStartDeliveryReceipt,
+    deliveryOrder?: "ordered",
+  ): Promise<void> {
     this.codexRuntimeSupervisor.trackLiveCodexToolItem(event);
     if (
       (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity")
@@ -28375,6 +28380,7 @@ export class DesktopBackendRegistry {
       precedingLiveThreadUsageBarrier,
       codexStatusSequence,
       codexStartDelivery,
+      deliveryOrder,
     );
     return liveThreadUsageWork
       ? emitted.finally(() => {

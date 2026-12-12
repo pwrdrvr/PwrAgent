@@ -10,6 +10,8 @@ export interface TurnEventDelivery {
   readonly precedingLiveThreadUsageBarrier: Promise<void> | undefined;
   readonly codexStatusSequence: number | undefined;
   readonly codexStartDelivery: CodexStartDeliveryReceipt | undefined;
+  /** Later transcript and lifecycle events on this thread wait for this delivery. */
+  readonly deliveryOrder?: "ordered";
   managedReview?: ReviewSubAgentRecord;
   lifecycleTurnId?: string;
   /** Provider work that can wait for the consumer that emitted this event. */
@@ -45,9 +47,10 @@ export class TurnEventObservers {
     precedingLiveThreadUsageBarrier: Promise<void> | undefined,
     codexStatusSequence?: number,
     codexStartDelivery?: CodexStartDeliveryReceipt,
+    deliveryOrder?: "ordered",
   ): Promise<void> {
     const delivery: TurnEventDelivery = {
-      event, liveThreadUsageWork, precedingLiveThreadUsageBarrier, codexStatusSequence, codexStartDelivery,
+      event, liveThreadUsageWork, precedingLiveThreadUsageBarrier, codexStatusSequence, codexStartDelivery, deliveryOrder,
     };
     try {
       for (const observer of this.observers) {

@@ -465,15 +465,20 @@ export class ManagedReviewService {
       method: event.notification.method,
     };
     delivery.lifecycleTurnId = lifecycleTurnId;
-    if (terminal.backend === "claude" && terminal.method === "turn/completed"
+    if ((terminal.backend === "claude" || delivery.deliveryOrder === "ordered") && terminal.method === "turn/completed"
       && this.context.turnState.reviewAdmissionsForThread(terminal).some(candidate =>
         candidate.status === "scheduled"
         && (candidate.invokingTurnId === terminal.turnId || candidate.awaitingTurnBoundary === true))) {
-      // A new Claude turn may relaunch the live query and join its consumer.
-      // That consumer is still awaiting this terminal delivery.
-      delivery.afterDelivery = () => this.drainPendingReviewStartsForTerminalTurn(terminal).catch(error => {
-        backendRegistryLog.warn("Could not release queued Claude reviews", { threadId: terminal.threadId, error: String(error) });
-      });
+      // A managed review awaits its synthetic parent start, which an ordered
+      // terminal holds behind itself. Claude can also rejoin the consumer
+      // awaiting this terminal. Hold the FIFO until the drain can take over.
+      const resume = this.host().threadTurnQueue.suspendDispatch(terminal);
+      delivery.afterDelivery = async () => {
+        resume();
+        await this.drainPendingReviewStartsForTerminalTurn(terminal).catch(error => {
+          backendRegistryLog.warn("Could not release queued reviews", { threadId: terminal.threadId, error: String(error) });
+        });
+      };
       return;
     }
     await this.drainPendingReviewStartsForTerminalTurn(terminal);

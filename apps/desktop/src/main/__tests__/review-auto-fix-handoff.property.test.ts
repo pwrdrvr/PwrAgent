@@ -16,10 +16,22 @@ vi.mock("../state/app-state", async (importOriginal) => ({
 
 const thread = { backend: "codex" as const, threadId: "review-owner" };
 const reviewTurnId = "turn-review-1";
-const completed = (turnId: string) => ({
+const completed = (turnId: string, threadId = thread.threadId) => ({
   method: "turn/completed" as const,
-  params: { threadId: thread.threadId, turnId, turn: { id: turnId, status: "completed" as const, output: [] } },
+  params: { threadId, turnId, turn: { id: turnId, status: "completed" as const, output: [] } },
 });
+
+// A remembered command orders the terminal behind cleanup even without images.
+function installCommandCleanup(registry: ReturnType<typeof createDesktopBackendRegistry>, turnId: string) {
+  const endTurn = vi.fn(async () => {});
+  Object.assign(registry, { automaticCommandTokenMiser: {
+    hasTurnWork: (_backend: string, _threadId: string, id: string) => id === turnId,
+    endTurn,
+    close: async () => {},
+  } });
+  return endTurn;
+}
+
 const findings = {
   method: "item/completed" as const,
   params: { threadId: thread.threadId, turnId: reviewTurnId, item: {
@@ -402,10 +414,87 @@ describe("review Auto-fix handoff", () => {
     }
   });
 
+  it("releases a scheduled managed review, Auto-fix and the FIFO after ordered command cleanup", async () => {
+    const temp = createTempStateDb("pwragent-review-cleanup-");
+    db = StateDb.open(temp.dbPath);
+    const child = "review-child";
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      startThreadResult: { threadId: child },
+      models: [{ id: "gpt-6.1-terra", label: "Terra", current: true, supportsReasoning: true }],
+      startTurnResults: [
+        { threadId: thread.threadId, turnId: "author" },
+        { threadId: child, turnId: reviewTurnId },
+        { threadId: thread.threadId, turnId: "fix" },
+        { threadId: thread.threadId, turnId: "follow-up" },
+      ],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    const events: string[] = [];
+    const reviewStarted = createDeferred<void>();
+    const fixStarted = createDeferred<void>();
+    const followUpStarted = createDeferred<void>();
+    try {
+      installThreadTodoRuntime({
+        registry, broadcast: () => {}, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
+        readReviewStackHold: async () => undefined,
+        feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
+      });
+      registry.onEvent(({ notification }) => {
+        if (notification.method === "turn/completed" && notification.params.turnId === "author") events.push("author");
+        if (notification.method === "turn/started" && notification.params.threadId === thread.threadId
+          && notification.params.turnId === reviewTurnId) {
+          events.push("review");
+          reviewStarted.resolve();
+        }
+        if (notification.method !== "thread/turnQueue/updated" || notification.params.status !== "started") return;
+        if (notification.params.turnId === "fix") fixStarted.resolve();
+        if (notification.params.turnId === "follow-up") followUpStarted.resolve();
+      });
+      await registry.submitTurn({ ...thread, input: [{ type: "text", text: "Author" }] });
+      expect(await registry.submitReview({
+        ...thread, model: "gpt-6.1-terra", runMode: "pwragent-sub-agent",
+        target: { type: "uncommittedChanges" }, afterReview: "auto-fix",
+      })).toMatchObject({ status: "scheduled", invokingTurnId: "author" });
+      const cleanup = installCommandCleanup(registry, "author");
+      await client.emit({ method: "thread/status/changed", params: { threadId: thread.threadId, status: { type: "idle" } } });
+      await client.emit(completed("author"));
+      expect(cleanup).toHaveBeenCalledOnce();
+      // A message admitted between the terminal and the deferred start must wait.
+      await registry.submitTurn({ ...thread, input: [{ type: "text", text: "Follow-up" }] });
+      await reviewStarted.promise;
+      expect(events).toEqual(["author", "review"]);
+      expect(registry.getActiveTurnForThread(thread)?.turnId).toBe(reviewTurnId);
+      await client.emit({
+        method: "item/completed",
+        params: { threadId: child, turnId: reviewTurnId, item: {
+          id: "report", type: "agentMessage", text: JSON.stringify(findings.params.item.reviewOutput),
+        } },
+      });
+      await client.emit(completed(reviewTurnId, child));
+      await fixStarted.promise;
+      expect(client.startTurnCalls[2]?.input[0]).toMatchObject({ text: expect.stringContaining("Preserve the draft") });
+      await client.emit(completed("fix"));
+      await followUpStarted.promise;
+      expect(client.startTurnCalls[3]?.input[0]).toMatchObject({ text: "Follow-up" });
+      await client.emit(completed("follow-up"));
+      expect(registry.isThreadTurnOccupied(thread)).toBe(false);
+      expect(registry.getQueuedTurnsForThread(thread)).toEqual([]);
+    } finally {
+      resetThreadTodoServiceForTests();
+      resetReviewAutoFixArmingForTests();
+      await registry.close();
+      db.close();
+      removeTempStateDbDir(temp.tempDir);
+    }
+  });
+
   // A terminal may start another review, whose synthetic turn/started event
   // is itself delivered on the parent thread. The terminal and start must
   // both settle even when delivery of the first review's result overlaps.
-  async function checkScheduledReview(overlap: boolean): Promise<void> {
+  async function checkScheduledReview(overlap: boolean, cleanup = false): Promise<void> {
     const client = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start", "review/start"] },
       startThreadResult: { threadId: "review-child" },
@@ -441,6 +530,7 @@ describe("review Auto-fix handoff", () => {
         releaseResult.resolve();
         await result;
       }
+      if (cleanup) installCommandCleanup(registry, reviewTurnId);
       const terminal = client.emit(completed(reviewTurnId));
       if (overlap) await new Promise<void>((resolve) => setImmediate(resolve));
       releaseResult.resolve();
@@ -459,7 +549,7 @@ describe("review Auto-fix handoff", () => {
   });
 
   it("settles both reviews across overlapping and consecutive deliveries", async () => {
-    await fc.assert(fc.asyncProperty(fc.boolean(), checkScheduledReview), { numRuns: 8 });
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), checkScheduledReview), { numRuns: 8 });
   });
 
   it("gives the review and fix consecutive turns across queued messages and guidance", async () => {
