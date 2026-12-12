@@ -69,8 +69,11 @@ import {
   isValidCodexModelProviderId,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import { mergeOutpostProviders } from "./outpost-model-providers";
 import {
   isValidOutpostModelProxyId,
+  outpostProxyGrantId,
+  outpostProxyPeers,
   validateOutpostModelProxyPlaceholder,
   type DesktopOutpostModelProxySnapshotEntry,
   type OutpostModelProxyConfig,
@@ -1514,10 +1517,6 @@ export class DesktopSettingsService {
           false,
         ),
         fileOutlineEnabled: this.resolveConfigBoolean(config.experimental?.fileOutlineEnabled, false),
-        resourceCheckoutsEnabled: this.resolveConfigBoolean(
-          config.experimental?.resourceCheckoutsEnabled,
-          false,
-        ),
         codexDefaultModeRequestUserInput: this.resolveConfigBoolean(
           config.experimental?.codexDefaultModeRequestUserInput,
           false,
@@ -1592,49 +1591,7 @@ export class DesktopSettingsService {
         },
       },
       federation: {
-        mode: this.resolveFederationMode(config.federation?.mode),
-        memberRole: this.resolveFederationMemberRole(config.federation?.memberRole),
-        instanceLabel: this.resolveConfigString(config.federation?.instanceLabel),
-        instanceNotes: this.resolveConfigString(config.federation?.instanceNotes),
-        listenHost: this.resolveConfigStringWithDefault(
-          config.federation?.listenHost,
-          "127.0.0.1",
-        ),
-        listenPort: this.resolveConfigNumber(config.federation?.listenPort, 47830),
-        compressionEnabled: this.resolveConfigBoolean(
-          config.federation?.compressionEnabled,
-          true,
-        ),
-        allowRemoteShells: this.resolveConfigBoolean(config.federation?.allowRemoteShells, true),
-        allowPortForwarding: this.resolveConfigBoolean(config.federation?.allowPortForwarding, false),
-        allowFilePush: this.resolveConfigBoolean(config.federation?.allowFilePush, false),
-        allowFilePull: this.resolveConfigBoolean(config.federation?.allowFilePull, false),
-        allowFilePullOutsideThreadDirectories: this.resolveConfigBoolean(config.federation?.allowFilePullOutsideThreadDirectories, false),
-        filePushDirectory: this.resolveConfigString(config.federation?.filePushDirectory),
-        publicUrl: this.resolveConfigString(config.federation?.publicUrl),
-        gatewayUrl: this.resolveConfigString(config.federation?.gatewayUrl),
-        gatewayEndpoints: this.resolveFederationEndpointList(
-          config.federation?.gatewayEndpoints,
-          config.federation?.gatewayUrl,
-        ),
-        advertisedEndpoints: this.resolveFederationEndpointList(
-          config.federation?.advertisedEndpoints,
-        ),
-        cloudflareEndpoint: this.resolveConfigString(
-          config.federation?.cloudflareEndpoint,
-        ),
-        cloudflareMtlsEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareMtlsEnabled,
-          false,
-        ),
-        cloudflareAccessServiceAuthEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareAccessServiceAuthEnabled,
-          false,
-        ),
-        cloudflareAccessOAuthEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareAccessOAuthEnabled,
-          false,
-        ),
+        ...this.resolveFederationSettings(config.federation),
         instancePrivateKey: federationInstancePrivateKey,
         noiseStaticPrivateKey: federationNoiseStaticPrivateKey,
         cloudflareClientCertificate: federationCloudflareClientCertificate,
@@ -1644,18 +1601,23 @@ export class DesktopSettingsService {
         ...(configuredOutpostProxies.length > 0
           ? {
               outpostModelProxies: configuredOutpostProxies.map((proxy): DesktopOutpostModelProxySnapshotEntry => {
-                const boundKey = proxy.apiKeyId ? apiKeysById.get(proxy.apiKeyId) : undefined;
+                const linked = config.models?.codex?.providers?.find((provider) => provider.id === proxy.codexProviderId);
+                const keyId = linked?.apiKeyId ?? proxy.apiKeyId;
+                const boundKey = keyId ? apiKeysById.get(keyId) : undefined;
                 const eligibleKey = boundKey
-                  ? evaluateApiKeyEligibility(boundKey, "outpost_model_proxy", proxy.upstreamUrl).eligible
+                  ? evaluateApiKeyEligibility(boundKey, "outpost_model_proxy", linked?.baseUrl ?? proxy.upstreamUrl).eligible
+                    && (!linked || evaluateApiKeyEligibility(boundKey, "codex_model_provider", linked.baseUrl).eligible)
                   : false;
-                const hasApiKey = Boolean(boundKey?.secretStored && eligibleKey);
+                const hasApiKey = Boolean(boundKey?.secretStored && eligibleKey)
+                  || Boolean(linked && !keyId && codexModelProviderKeyIds.has(linked.id));
                 const apiKeyError = boundKey?.secretError
                   ?? (!secretStorage.available && proxy.apiKeyId
                     ? secretStorage.unavailableReason ?? "Secret storage is unavailable."
                     : undefined);
                 return {
                   ...proxy,
-                  hasPlaceholder: outpostProxyPlaceholderIds.has(proxy.id),
+                  hasPlaceholder: Boolean(proxy.allOutposts) || outpostProxyPlaceholderIds.has(proxy.id)
+                    || outpostProxyPlaceholderIds.has(outpostProxyGrantId(proxy.id, proxy.authorizedPeerId)),
                   ...(outpostProxyPlaceholderError ? { placeholderError: outpostProxyPlaceholderError } : {}),
                   hasApiKey,
                   ...(apiKeyError ? { apiKeyError } : {}),
@@ -2875,9 +2837,13 @@ export class DesktopSettingsService {
     return this.readExperimentalConfig().researchEnabled === true;
   }
 
-  /** Federation and local resource checkout tools for agents. Disabled by default. */
+  /** Federation and local resource checkout tools for agents. On by default. */
   resolveResourceCheckoutsEnabled(): boolean {
-    return this.readExperimentalConfig().resourceCheckoutsEnabled === true;
+    return this.resolveResourceCheckoutSetting(this.readFederationConfig()).value;
+  }
+
+  private resolveResourceCheckoutSetting(federation: DesktopSettingsConfig["federation"]): DesktopSettingsValue<boolean> {
+    return this.resolveConfigBoolean(federation?.resourceCheckoutsEnabled, true);
   }
 
   resolveManagedReviewEnabled(): boolean {
@@ -3112,12 +3078,23 @@ export class DesktopSettingsService {
     if (disablingManagedCodex) {
       this.abortManagedCodexUpdate();
     }
+    // Bind pre-upgrade, proxy-only tokens to the original peer before any reassignment.
+    if (patch.federation?.outpostModelProxies && this.resolveOutpostModelProxies().some((old) =>
+      !patch.federation?.outpostModelProxies?.some((next) =>
+        next.id === old.id && next.authorizedPeerId === old.authorizedPeerId))) {
+      const prepared = await this.prepareOutpostModelProxyPlaceholders(false);
+      if (prepared.error && patch.federation.outpostModelProxies.some((next) =>
+        this.resolveOutpostModelProxies().some((old) => old.id === next.id && old.authorizedPeerId !== next.authorizedPeerId))) {
+        throw new Error("Unlock Secure Storage before reassigning a proxy placeholder.");
+      }
+    }
     const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS);
     if (patch.models?.codex?.providers !== undefined) {
       this.emitCodexModelProviderKeysChanged();
     }
     if (patch.federation?.outpostModelProxies !== undefined) {
-      const validIds = new Set(patch.federation.outpostModelProxies.map((entry) => entry.id));
+      const validIds = new Set(this.resolveOutpostModelProxies().flatMap((entry) =>
+        [entry.id, ...outpostProxyPeers(entry).map((peer) => outpostProxyGrantId(entry.id, peer))]));
       await this.pruneOutpostModelProxyPlaceholders(validIds);
     }
     if (
@@ -4601,13 +4578,16 @@ export class DesktopSettingsService {
     const legacy = await this.readLegacyCodexModelProviderKeys();
     const resolved: Record<string, string> = { ...legacy };
     const providers = this.resolveCodexModelProviders();
+    for (const provider of providers) {
+      if (provider.managedByGateway) delete resolved[provider.id];
+    }
     if (!providers.some((provider) => provider.apiKeyId)) {
       return resolved;
     }
     const recordsById = new Map(this.readApiKeyRecords().map((record) => [record.id, record]));
     const decryptedById = new Map<string, string | undefined>();
     for (const provider of providers) {
-      if (!provider.apiKeyId) continue;
+      if (!provider.apiKeyId || provider.managedByGateway) continue;
       const record = recordsById.get(provider.apiKeyId);
       if (!record || !evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
         continue;
@@ -4697,6 +4677,9 @@ export class DesktopSettingsService {
   }
 
   private emitCodexModelProviderKeysChanged(): void {
+    if (this.resolveOutpostModelProxies().some((proxy) => proxy.codexProviderId)) {
+      this.emitOutpostModelProxySecretsChanged();
+    }
     for (const listener of this.codexModelProviderKeyListeners) {
       try {
         listener();
@@ -4706,8 +4689,66 @@ export class DesktopSettingsService {
     }
   }
 
+  async syncOutpostProviders(gateway: string, declarations: unknown): Promise<"synced" | { conflicts: string[] }> {
+    this.configStore.reloadFromDisk("watch");
+    if (this.configStore.fileStatus().kind === "invalid") throw new Error("Invalid Outpost config.");
+    const current = this.resolveCodexModelProviders();
+    const { providers, result } = mergeOutpostProviders(gateway, declarations, current);
+    if (providers !== current) {
+      await this.writeConfigPatchTargeted({ models: { codex: { providers } } });
+    }
+    return result;
+  }
+
   resolveOutpostModelProxies(): OutpostModelProxyConfig[] {
     return [...(this.readFederationConfig().outpostModelProxies ?? [])];
+  }
+
+  // A single serialized map update covers every grant, including upgrades from
+  // the old proxy-only slot. Never regenerate a token on a storage read error.
+  async prepareOutpostModelProxyPlaceholders(generate = true, enrolled?: readonly string[]): Promise<{
+    placeholders: Record<string, string>; error?: string;
+  }> {
+    const task = this.outpostModelProxyPlaceholderWrites.catch(() => undefined).then(async () => {
+      const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
+      if (error) return { placeholders: {}, error };
+      let changed = false;
+      const proxies = this.resolveOutpostModelProxies();
+      // Only an authoritative enrollment snapshot can retire dynamic grants.
+      // Offline peers remain enrolled. A future enrollment needs a fresh token.
+      if (enrolled) {
+        const roster = new Set(enrolled);
+        const dynamic = new Set(proxies.filter((proxy) => proxy.allOutposts).map((proxy) => proxy.id));
+        for (const slot of Object.keys(placeholders)) {
+          const [id, peer] = slot.replace(/^cleared:/u, "").split(":");
+          if (id && peer && dynamic.has(id) && !roster.has(peer)) {
+            delete placeholders[slot];
+            changed = true;
+          }
+        }
+      }
+      for (const proxy of proxies) {
+        if (!proxy.allOutposts && Object.hasOwn(placeholders, proxy.id)) {
+          placeholders[outpostProxyGrantId(proxy.id, proxy.authorizedPeerId)] ??= placeholders[proxy.id]!;
+          delete placeholders[proxy.id];
+          changed = true;
+        }
+        if (!generate || proxy.enabled === false) continue;
+        for (const peer of outpostProxyPeers(proxy, enrolled)) {
+          const id = outpostProxyGrantId(proxy.id, peer);
+          if (placeholders[id] || placeholders[`cleared:${id}`]) continue;
+          placeholders[id] = `ph_${randomBytes(16).toString("hex")}`;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await this.options.secretStore.setSecret("outpostModelProxyPlaceholders", JSON.stringify(placeholders));
+        this.outpostModelProxyPlaceholderIds = new Set(Object.keys(placeholders));
+      }
+      return { placeholders };
+    });
+    this.outpostModelProxyPlaceholderWrites = task.then(() => undefined, () => undefined);
+    return await task;
   }
 
   private outpostModelProxyPlaceholderIds?: Set<string>;
@@ -4769,31 +4810,30 @@ export class DesktopSettingsService {
     return this.outpostModelProxyPlaceholderIds ?? new Set();
   }
 
-  async readOutpostModelProxyPlaceholders(): Promise<{
-    placeholders: Record<string, string>;
-    error?: string;
-  }> {
-    const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
-    if (error) return { placeholders: {}, error };
-    return { placeholders: { ...placeholders } };
-  }
-
   async readOutpostModelProxyPlaceholder(
     proxyId: string,
   ): Promise<{ value?: string; error?: string }> {
     if (!isValidOutpostModelProxyId(proxyId)) return {};
     const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
     if (error) return { error };
-    return { value: placeholders[proxyId] };
+    const proxy = this.resolveOutpostModelProxies().find((entry) => entry.id === proxyId);
+    return { value: (proxy && placeholders[outpostProxyGrantId(proxyId, proxy.authorizedPeerId)]) ?? placeholders[proxyId] };
   }
 
   async setOutpostModelProxyPlaceholder(
     proxyId: string,
     placeholder: string | undefined,
+    peerId?: string,
   ): Promise<{ fingerprint?: string }> {
     if (!isValidOutpostModelProxyId(proxyId)) {
       throw new Error("Unknown Outpost model proxy id.");
     }
+    const proxy = this.resolveOutpostModelProxies().find((entry) => entry.id === proxyId);
+    if (peerId !== undefined && (!proxy || (!proxy.allOutposts && !outpostProxyPeers(proxy).includes(peerId)))) {
+      throw new Error("Unknown Outpost grant.");
+    }
+    const primary = !peerId || peerId === proxy?.authorizedPeerId;
+    const slot = proxy ? outpostProxyGrantId(proxyId, peerId ?? proxy.authorizedPeerId) : proxyId;
     const validated = placeholder === undefined || placeholder.trim() === ""
       ? undefined
       : validateOutpostModelProxyPlaceholder(placeholder);
@@ -4810,11 +4850,15 @@ export class DesktopSettingsService {
             throw new Error(error);
           }
         }
+        if (primary) delete placeholders[proxyId];
         if (validated) {
-          placeholders[proxyId] = validated;
+          delete placeholders[`cleared:${slot}`];
+          placeholders[slot] = validated;
           fingerprint = deriveApiKeyFingerprint(validated);
         } else {
-          delete placeholders[proxyId];
+          delete placeholders[slot];
+          // An explicit clear must remain disabled through reconnects.
+          if (proxy) placeholders[`cleared:${slot}`] = "true";
         }
         if (Object.keys(placeholders).length > 0) {
           await this.options.secretStore.setSecret(
@@ -4829,7 +4873,7 @@ export class DesktopSettingsService {
     this.outpostModelProxyPlaceholderWrites = write;
     await write;
     const configured = this.resolveOutpostModelProxies();
-    if (configured.some((entry) => entry.id === proxyId)) {
+    if (primary && configured.some((entry) => entry.id === proxyId && entry.authorizedPeerId === proxy?.authorizedPeerId)) {
       const nextProxies = configured.map((entry) => {
         if (entry.id !== proxyId) return entry;
         const { placeholderFingerprint: _old, ...rest } = entry;
@@ -4845,9 +4889,10 @@ export class DesktopSettingsService {
 
   async generateOutpostModelProxyPlaceholder(
     proxyId: string,
+    peerId?: string,
   ): Promise<{ placeholder: string; fingerprint: string }> {
     const placeholder = `ph_${randomBytes(16).toString("hex")}`;
-    const { fingerprint } = await this.setOutpostModelProxyPlaceholder(proxyId, placeholder);
+    const { fingerprint } = await this.setOutpostModelProxyPlaceholder(proxyId, placeholder, peerId);
     return {
       placeholder,
       fingerprint: fingerprint ?? deriveApiKeyFingerprint(placeholder),
@@ -4865,8 +4910,10 @@ export class DesktopSettingsService {
         const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
         if (error) return;
         let changed = false;
+        const all = new Set(this.resolveOutpostModelProxies().filter((proxy) => proxy.allOutposts).map((proxy) => proxy.id));
         for (const id of Object.keys(placeholders)) {
-          if (!validProxyIds.has(id)) {
+          const grant = id.replace(/^cleared:/u, "");
+          if (!validProxyIds.has(grant) && !all.has(grant.split(":")[0]!)) {
             delete placeholders[id];
             changed = true;
           }
@@ -4893,6 +4940,19 @@ export class DesktopSettingsService {
     | { status: "ok"; value: string; keyId: string }
     | { status: "missing" | "unreadable" | "ineligible"; reason: string }
   > {
+    if (proxy.codexProviderId) {
+      const provider = this.resolveCodexModelProviders().find((entry) => entry.id === proxy.codexProviderId);
+      if (!provider || provider.baseUrl !== proxy.upstreamUrl || provider.managedByGateway) {
+        return { status: "missing", reason: "Select an available host Codex provider." };
+      }
+      if (!provider.apiKeyId) {
+        const keys = await this.readLegacyCodexModelProviderKeys();
+        const key = Object.hasOwn(keys, provider.id) ? keys[provider.id]?.trim() : undefined;
+        return key ? { status: "ok", value: key, keyId: provider.id }
+          : { status: "missing", reason: "Store an API key for this provider in AI Providers → Codex." };
+      }
+      proxy = { ...proxy, apiKeyId: provider.apiKeyId };
+    }
     if (!proxy.apiKeyId) {
       return {
         status: "missing",
@@ -4912,6 +4972,9 @@ export class DesktopSettingsService {
         status: "missing",
         reason: "The bound API key no longer exists. Select or add a replacement key in Settings → Federation.",
       };
+    }
+    if (proxy.codexProviderId && !evaluateApiKeyEligibility(record, "codex_model_provider", proxy.upstreamUrl).eligible) {
+      return { status: "ineligible", reason: "The key is no longer eligible for this Codex provider." };
     }
     const eligibility = evaluateApiKeyEligibility(record, "outpost_model_proxy", proxy.upstreamUrl);
     if (!eligibility.eligible) {
@@ -5806,6 +5869,55 @@ export class DesktopSettingsService {
     return {
       value: configValue ?? DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
       source: configValue === undefined ? "default" : "config",
+    };
+  }
+
+  private resolveFederationSettings(federation: DesktopSettingsConfig["federation"]) {
+    return {
+      mode: this.resolveFederationMode(federation?.mode),
+      memberRole: this.resolveFederationMemberRole(federation?.memberRole),
+      instanceLabel: this.resolveConfigString(federation?.instanceLabel),
+      instanceNotes: this.resolveConfigString(federation?.instanceNotes),
+      listenHost: this.resolveConfigStringWithDefault(
+        federation?.listenHost,
+        "127.0.0.1",
+      ),
+      listenPort: this.resolveConfigNumber(federation?.listenPort, 47830),
+      compressionEnabled: this.resolveConfigBoolean(
+        federation?.compressionEnabled,
+        true,
+      ),
+      resourceCheckoutsEnabled: this.resolveResourceCheckoutSetting(federation),
+      allowRemoteShells: this.resolveConfigBoolean(federation?.allowRemoteShells, true),
+      allowPortForwarding: this.resolveConfigBoolean(federation?.allowPortForwarding, false),
+      allowFilePush: this.resolveConfigBoolean(federation?.allowFilePush, false),
+      allowFilePull: this.resolveConfigBoolean(federation?.allowFilePull, false),
+      allowFilePullOutsideThreadDirectories: this.resolveConfigBoolean(federation?.allowFilePullOutsideThreadDirectories, false),
+      filePushDirectory: this.resolveConfigString(federation?.filePushDirectory),
+      publicUrl: this.resolveConfigString(federation?.publicUrl),
+      gatewayUrl: this.resolveConfigString(federation?.gatewayUrl),
+      gatewayEndpoints: this.resolveFederationEndpointList(
+        federation?.gatewayEndpoints,
+        federation?.gatewayUrl,
+      ),
+      advertisedEndpoints: this.resolveFederationEndpointList(
+        federation?.advertisedEndpoints,
+      ),
+      cloudflareEndpoint: this.resolveConfigString(
+        federation?.cloudflareEndpoint,
+      ),
+      cloudflareMtlsEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareMtlsEnabled,
+        false,
+      ),
+      cloudflareAccessServiceAuthEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareAccessServiceAuthEnabled,
+        false,
+      ),
+      cloudflareAccessOAuthEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareAccessOAuthEnabled,
+        false,
+      ),
     };
   }
 

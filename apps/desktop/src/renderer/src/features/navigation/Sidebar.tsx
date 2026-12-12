@@ -71,7 +71,7 @@ import type { PendingSidebarRow } from "./StartingThreadRow";
 import { resolveContextMenuWorktreeState } from "./context-menu-worktree";
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
+import { ArchiveSettledLauncherContext, ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
 import type {
   ComponentType,
   KeyboardEvent as ReactKeyboardEvent,
@@ -218,7 +218,7 @@ import { applyDirectoryDrop, type DirectoryDrop } from "./directory-pin-drop";
 import { ProjectIndex, type ProjectIndexEntry } from "./ProjectIndex";
 import { projectTurnMarks } from "./project-index";
 import { ForgeAutomationDialog } from "../forge-automation/ForgeAutomationDialog";
-import { SidebarArchiveSettledOverlays, useSidebarArchiveSettled } from "./ArchiveSettledDialog";
+import { SidebarArchiveSettledOverlays, useSidebarArchiveSettled } from "./ArchiveSettledMenu";
 import { SettleUnpinnedDialog } from "./SettleUnpinnedDialog";
 import { SidebarSnoozeCustomDialog, SnoozeMenuCascade } from "./SnoozeCustomTimeDialog";
 import { buildThreadCardSettleAction } from "./thread-card-settle";
@@ -1314,6 +1314,7 @@ function SidebarContent(props: SidebarProps) {
     instanceId: resolveThreadOwnerFederationTarget(thread, federationTarget?.instanceId)?.instanceId,
   });
   const openThreadMaintenance = useContext(ThreadMaintenanceLauncherContext);
+  const openArchiveSettled = useContext(ArchiveSettledLauncherContext);
   const dependencyIndicators = useThreadDependencyIndicatorsContext();
   const contextMenuRef = useRef<HTMLDivElement>(null);
   // What had focus when the thread context menu opened: the row's ⋮ button,
@@ -1405,9 +1406,7 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryContextMenu(undefined);
     setDirectoryTargetMenu(undefined);
     setSubthreadDraftMenu(undefined);
-  }, openThreadMaintenance
-    ? (directory, option) => openThreadMaintenance({ settled: { directory, optionId: option.id } })
-    : undefined);
+  }, openArchiveSettled);
   /** The thread(s) whose custom Snooze time dialog is open. */
   const [snoozeCustomTargets, setSnoozeCustomTargets] = useState<NavigationThreadSummary[]>();
   /** The project whose Forge Automation dialog is open. */
@@ -5005,7 +5004,10 @@ function SidebarContent(props: SidebarProps) {
                   hoverReleasedListHandlers.setDirectorySettledCollapsed
                 }
                 onOpenArchiveSettledMenu={
-                  (props.onArchiveThreads || props.onArchiveThread)
+                  // The app's Archive Settled session runs the choice; a host
+                  // without one offers no menu.
+                  openArchiveSettled
+                  && (props.onArchiveThreads || props.onArchiveThread)
                   && (!federationTarget || props.federationOwnerSettle === true)
                     ? archiveSettled.openMenu
                     : undefined
@@ -6410,21 +6412,7 @@ function SidebarContent(props: SidebarProps) {
           />
         ) : null}
 
-        <SidebarArchiveSettledOverlays
-          controller={archiveSettled}
-          loadedThreads={navigationThreads}
-          canArchive={(thread) => canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")}
-          archive={(threads, prerequisiteKeysByThreadKey, reporter) =>
-            revealHoverStableSnapshot(() =>
-              archiveThreads(threads, {
-                includeSubthreads: false,
-                sequential: true,
-                prerequisiteKeysByThreadKey,
-                reporter,
-              }),
-            )
-          }
-        />
+        <SidebarArchiveSettledOverlays controller={archiveSettled} />
 
         <SidebarSnoozeCustomDialog
           targets={snoozeCustomTargets}

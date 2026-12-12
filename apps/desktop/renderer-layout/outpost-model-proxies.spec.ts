@@ -6,7 +6,7 @@ async function mountProxies(page: Page, theme: TailscaleFixtureConfig["theme"]) 
   await page.waitForFunction(() => Boolean(window.tailscaleAuditFixture));
   const config: TailscaleFixtureConfig = { theme, scenario: "outpost-proxies" };
   await page.evaluate(config => window.tailscaleAuditFixture!.mount(config), config);
-  const section = page.getByRole("region", { name: "Outpost Model Proxies" });
+  const section = page.getByRole("region", { name: "Outpost model access" });
   await section.evaluate((element) => element.setAttribute("data-audit", "outpost-proxies"));
   return section;
 }

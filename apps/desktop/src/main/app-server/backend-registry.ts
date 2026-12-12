@@ -1210,6 +1210,8 @@ type IdleSubmission = {
   messageOrigin?: AppServerThreadMessageOrigin;
   isCompactCommand?: boolean;
   canAdmit?: () => boolean | Promise<boolean>;
+  /** Final synchronous check after every member has prepared for dispatch. */
+  stillCurrent?: () => boolean;
 };
 
 /** What `submitTurnIfIdle` returns when a wake may join a running turn. */
@@ -3563,7 +3565,7 @@ export class DesktopBackendRegistry {
     this.checkoutHandler = handler
       ? (operation, args, context) => {
         if (!this.resourceCheckoutsEnabled() && !isResourceCheckoutCleanupCall(operation, args)) {
-          throw new Error("Federation resource tools are disabled. Enable Federation resources in Settings → Experimental.");
+          throw new Error("Resource checkout tools are disabled. Turn them on in Settings → Federation → Resource checkouts.");
         }
         if (!this.isLiveDynamicToolCall(context.backend, context)) throw new Error("Resource tools require an active thread turn.");
         if (operation === "resource_checkout_acquire" && context.turnId) {
@@ -4568,12 +4570,14 @@ export class DesktopBackendRegistry {
                       ? {
                           ...baseParams,
                           status: "cancelled",
+                          ...(event.recheck ? { recheck: true } : {}),
                         }
                       : {
                           ...baseParams,
                           status: "terminal",
                           turnId: event.turnId,
                           terminalStatus: event.status,
+                          ...(event.moreMembers ? { moreMembers: true } : {}),
                         },
       },
     });
@@ -13678,7 +13682,7 @@ export class DesktopBackendRegistry {
         callerOrigin: "automation",
       });
     }
-    const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, ...entry } = params;
+    const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, stillCurrent, ...entry } = params;
     const join = joinRunningTurn && isSteerableAgentTraffic(entry.messageOrigin);
     const handoff = reviewAutoFixHandoff && Boolean(entry.messageOrigin?.reviewAutoFix);
     const overlay = await this.overlayStore.getThreadOverlayState({ backend: params.backend, threadId: params.threadId });
@@ -13706,6 +13710,12 @@ export class DesktopBackendRegistry {
     try {
       return await this.admitThreadAttachments(entry, async (input, onAdmission): Promise<JoinedSubmissionResult> => {
         // Attachment preparation can yield to a new stack or archive observation.
+        if (join && canAdmit) {
+          return this.threadTurnQueue.submitSteer({ ...entry, input, origin }, {
+            onAdmission,
+            guard: { prepare: passesAdmission, current: () => !isArchived() && stillCurrent?.() !== false },
+          });
+        }
         if (!guard && !await passesAdmission()) return { status: "busy" };
         return join
           ? this.threadTurnQueue.submitSteer({ ...entry, input, origin }, { onAdmission })
@@ -22085,7 +22095,12 @@ export class DesktopBackendRegistry {
             backend === "codex" &&
             notification.method === "thread/codexSettings/observed"
           ) {
-            await this.recordObservedCodexSettings(notification);
+            // Notifications are partial patches. Apply each read, write and
+            // update event in wire order without blocking unrelated threads.
+            await this.threadModelSettings.runCodexSettingsObservation(
+              notification.params.threadId,
+              () => this.recordObservedCodexSettings(notification),
+            );
           }
           if (this.shouldInvalidateThreadListCacheForNotification(notification) && !this.navigationDirectoryScope.knownCodexStart(backend, notification)) {
             this.invalidateThreadListCache(backend);
@@ -22198,6 +22213,7 @@ export class DesktopBackendRegistry {
       return;
     }
     const observed = {
+      ...this.observedCodexSettingsByThread.get(params.threadId),
       ...(typeof params.fastMode === "boolean" ? { fastMode: params.fastMode } : {}),
       ...(typeof params.serviceTier === "string" || params.serviceTier === null
         ? { serviceTier: params.serviceTier }
@@ -22222,6 +22238,7 @@ export class DesktopBackendRegistry {
         serviceTier: current?.serviceTier,
         fastMode: current?.fastMode,
       };
+      if (current?.model === modelSettings.model && current?.reasoningEffort === modelSettings.reasoningEffort) return;
       await this.overlayStore.setThreadModelSettings({
         backend: "codex",
         threadId: params.threadId,

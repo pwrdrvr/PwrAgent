@@ -1367,9 +1367,6 @@ function SettingsSectionBody(props: {
         onResearchEnabledChange={async (enabled: boolean) => {
           await props.settings.writeConfig({ experimental: { researchEnabled: enabled } });
         }}
-        onResourceCheckoutsEnabledChange={async (enabled: boolean) => {
-          await props.settings.writeConfig({ experimental: { resourceCheckoutsEnabled: enabled } });
-        }}
         onWriteConfig={props.settings.writeConfig}
         onClearSecret={props.settings.clearSecret}
         onReplaceSecret={props.settings.replaceSecret}
@@ -1894,8 +1891,11 @@ function SettingsSectionBody(props: {
       onSaveUsageAccountGroups={async (usageAccountGroups) => {
         return await props.settings.writeConfig({ models: { usageAccountGroups } });
       }}
-      onSaveCodexModelProviders={async (providers) => {
-        return await props.settings.writeConfig({ models: { codex: { providers } } });
+      onSaveCodexModelProviders={async (providers, outpostModelProxies) => {
+        return await props.settings.writeConfig({
+          models: { codex: { providers } },
+          ...(outpostModelProxies ? { federation: { outpostModelProxies } } : {}),
+        });
       }}
       onSaveCodexSkillProfiles={async (skillProfiles) => {
         return await props.settings.writeConfig({ models: { codex: { skillProfiles } } });

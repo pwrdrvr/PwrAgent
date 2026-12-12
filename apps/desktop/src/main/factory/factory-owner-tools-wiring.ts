@@ -32,6 +32,7 @@ import {
   createFactoryAgentToolsHandler,
   resolveFactoryPrReviewCoverage,
   type FactoryDispatchThreadResult,
+  type FactoryOwningThreadReviewResult,
 } from "./factory-agent-tools-service";
 import type { FactoryAutopilotLanding } from "./factory-autopilot-landing";
 import { evaluateProjectAutopilotGuards } from "./factory-autopilot-landing";
@@ -255,6 +256,31 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       }
     }
     return false;
+  };
+
+  // A Factory review runs as a managed review in the PR's owning thread, here
+  // or on its peer, so the ThreadReview it records feeds Factory coverage.
+  const startManagedPrReview = async (target: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    instanceId?: string;
+    prUrl: string;
+  }): Promise<FactoryOwningThreadReviewResult> => {
+    const request = {
+      backend: target.backend,
+      threadId: target.threadId,
+      target: { type: "pullRequest" as const, url: target.prUrl },
+    };
+    if (target.instanceId) {
+      const response = await federationRuntime
+        .remoteBackend({ scope: "remote", instanceId: target.instanceId })
+        .startReview(request);
+      return { status: "started", reviewThreadId: response.reviewThreadId, turnId: response.turnId };
+    }
+    const submitted = await registry.submitReview(request);
+    return submitted.status === "started"
+      ? { status: "started", reviewThreadId: submitted.response.reviewThreadId, turnId: submitted.response.turnId }
+      : { status: "scheduled", pendingReviewId: submitted.pendingReviewId };
   };
 
   const resolveDecisionAuthority = async () => {
@@ -569,20 +595,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           if (hasLiveReviewForPr(gate.repository, gate.prNumber)) {
             return false;
           }
-          if (gate.threadInstanceId) {
-            await federationRuntime
-              .remoteBackend({ scope: "remote", instanceId: gate.threadInstanceId })
-              .startReview({
-                backend: gate.threadBackend,
-                threadId: gate.threadId,
-                target: { type: "pullRequest", url: gate.prUrl },
-              });
-            return true;
-          }
-          await registry.submitReview({
+          await startManagedPrReview({
             backend: gate.threadBackend,
             threadId: gate.threadId,
-            target: { type: "pullRequest", url: gate.prUrl },
+            ...(gate.threadInstanceId ? { instanceId: gate.threadInstanceId } : {}),
+            prUrl: gate.prUrl,
           });
           return true;
         },
@@ -846,6 +863,12 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     },
     mergePullRequest,
     conditionalMerge,
+    startOwningThreadReview: ({ target, prUrl }) => startManagedPrReview({
+      backend: target.backend,
+      threadId: target.threadId,
+      ...(target.instanceId ? { instanceId: target.instanceId } : {}),
+      prUrl,
+    }),
   });
 
   registry.setPwrAgentFactoryHandler(factoryHandler);

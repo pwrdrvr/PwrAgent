@@ -1,3 +1,4 @@
+import type { OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { CodexSkillProfilesSettings, type SkillProfileDirectory } from "./CodexSkillProfilesSettings";
@@ -252,7 +253,7 @@ export function ModelsSettings(props: {
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSaveCodexFastAllowed: (allowed: boolean) => Promise<boolean>;
   /** Persist Settings → Codex → Model providers. */
-  onSaveCodexModelProviders?: (providers: CodexModelProviderSettings[]) => Promise<boolean>;
+  onSaveCodexModelProviders?: (providers: CodexModelProviderSettings[], proxies?: OutpostModelProxyConfig[]) => Promise<boolean>;
   /** Persist Defaults → Decisions and the decision provider screens. */
   onSaveDecisionModels?: (settings: DesktopDecisionModelSettings) => Promise<unknown>;
   /** Persist AI Providers → OpenAI Decisions account ids. */

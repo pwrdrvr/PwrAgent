@@ -1,4 +1,11 @@
 {
+  "thread-dependency-remote-turn": {"commits": 6, "note": "Two continuations on one peer completion, including an unrelated event and duplicate reconnect. No idle writes.", "observedWalBytes": 49440, "rowsChanged": 6, "statements": 6},
+  "outpost-grant-retire-last": {"commits": 1, "note": "Retire the final dynamic grant", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "outpost-grant-retire": {"commits": 1, "note": "Retire one dynamic grant", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "outpost-grant-migrate": {"commits": 1, "note": "Bind one legacy placeholder to its original peer", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "outpost-grant-reconnect": {"commits": 0, "note": "Reconcile two unchanged grants", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "outpost-grant-expand": {"commits": 1, "note": "Add one enrollment to a shared provider", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "outpost-grant-initial": {"commits": 1, "note": "Create the first all-enrolled placeholder", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "factory-dispatch-handoff-receipt": {"commits": 3, "note": "One dispatch reservation, one accepted issue and execution lease batch, and one reservation release", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},
   "factory-profile-timed-recovery": {"commits": 2, "note": "One commit to observe the dead Factory owner and establish grace, one to acquire, zero on the next idle sweep", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},
   "factory-profile-owner-lifecycle": {"commits": 3, "note": "Factory acquisition, explicit takeover, and release each commit once", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},

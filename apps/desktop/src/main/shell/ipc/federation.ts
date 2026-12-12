@@ -444,8 +444,8 @@ export function registerFederationIpcHandlers(): void {
   );
   ipcMain.handle(
     FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
-    async (): Promise<ReadOutpostModelProxiesResponse> =>
-      await getDesktopFederationRuntime().reconcileOutpostModelProxies(),
+    async (_event, options?: { retry: boolean }): Promise<ReadOutpostModelProxiesResponse> =>
+      await getDesktopFederationRuntime().reconcileOutpostModelProxies(options?.retry === true),
   );
   ipcMain.handle(
     FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
@@ -460,17 +460,17 @@ export function registerFederationIpcHandlers(): void {
       let generatedPlaceholder: string | undefined;
       let fingerprint: string | undefined;
       if (request.mode === "generate") {
-        const generated = await settings.generateOutpostModelProxyPlaceholder(request.proxyId);
+        const generated = await settings.generateOutpostModelProxyPlaceholder(request.proxyId, request.peerId);
         generatedPlaceholder = generated.placeholder;
         fingerprint = generated.fingerprint;
       } else if (request.mode === "set") {
         if (typeof request.placeholder !== "string" || !request.placeholder.trim()) {
           throw new Error("Enter a placeholder token to store in Secure Storage.");
         }
-        const saved = await settings.setOutpostModelProxyPlaceholder(request.proxyId, request.placeholder);
+        const saved = await settings.setOutpostModelProxyPlaceholder(request.proxyId, request.placeholder, request.peerId);
         fingerprint = saved.fingerprint;
       } else if (request.mode === "clear") {
-        await settings.setOutpostModelProxyPlaceholder(request.proxyId, undefined);
+        await settings.setOutpostModelProxyPlaceholder(request.proxyId, undefined, request.peerId);
       } else {
         throw new Error("Invalid Outpost model proxy placeholder action.");
       }

@@ -689,8 +689,10 @@ and PR watch wakes enter the same way, through `submitTurnIfIdle` with
 `joinRunningTurn`: a running turn no longer reads as busy, while a lock, an
 archive, a handoff, a workspace move or a checkout restore still does. A
 queued Continue After claim stays `dispatching` until its own `started` queue
-event delivers it, including after a quiet restart restores the queue; one the
-operator cancels ends as `cancelled` without waking the thread. A receipt for
+event delivers it. Cancelling a queued wake ends it as `cancelled`. CI waits
+revalidate each member after input preparation. The queue reports a withdrawal
+with `recheck` when evidence changes or a quiet restart loses the in-memory
+guard. The owner reevaluates that wait while valid siblings go through. A receipt for
 crash recovery is any persisted message origin naming the dependency, alone or
 inside a combined delivery's `deliveredMessages`. A
 review's Auto-fix and a PR Auto-fix repair keep their own turns. A mutable batch

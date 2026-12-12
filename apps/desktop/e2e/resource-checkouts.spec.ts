@@ -148,7 +148,6 @@ test("an enrolled Federation peer reconnects to the same external authority", as
       fixturePath, secretStorage: "memory",
       async preLaunchHook(homeRoot) {
         await seedCheckoutFederation(homeRoot, clientId);
-        await writeFile(configTomlPathForHomeRoot(homeRoot), "[experimental]\nresource_checkouts_enabled = true\n");
       },
     });
     const readExternal = async (page: Page) => (await read(page)).resources.find((item) => item.resourceId === resourceId);

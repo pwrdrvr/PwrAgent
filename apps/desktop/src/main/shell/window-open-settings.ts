@@ -3,6 +3,22 @@ import { WINDOW_OPEN_SETTINGS_CHANNEL } from "../../shared/ipc";
 import { subscribersForChannel } from "./window-channels";
 import { isFederationWindowWebContents } from "./window";
 
+export type SettingsWindowRequest = { section?: string; subsection?: string };
+
+let settingsWindowOpener: ((request: SettingsWindowRequest) => void) | undefined;
+
+/**
+ * Registers how to open a local main window that shows Settings once its
+ * renderer is ready. Startup owns window creation, its quit-on-close wiring
+ * and the shutdown gate, so it supplies this rather than this module creating
+ * a window itself.
+ */
+export function registerSettingsWindowOpener(
+  opener: ((request: SettingsWindowRequest) => void) | undefined,
+): void {
+  settingsWindowOpener = opener;
+}
+
 /**
  * Main → renderer push: tell the main-window renderer to open the
  * Settings overlay. Triggered from the PwrAgent → Settings… menu
@@ -18,9 +34,11 @@ import { isFederationWindowWebContents } from "./window";
  * the menu so the main window IS the focused one), then falls back
  * to any main-window subscriber from the window-channel registry.
  * The fallback matters when the focused surface is a secondary
- * window (Messaging Activity, Logs, Changelog) — those don't host
- * the Settings overlay, so we have to dispatch to the actual main
- * window.
+ * window (Messaging Activity, Logs, Changelog, Factory) — those don't
+ * host the Settings overlay, so we have to dispatch to the actual main
+ * window. With no local main window at all, it opens one that shows
+ * Settings when its renderer is ready; a federation window never
+ * receives the request.
  */
 export function requestOpenSettings(
   section?: string,
@@ -51,6 +69,10 @@ export function requestOpenSettings(
 
   const fallback = subscribers[0];
   if (!fallback) {
+    settingsWindowOpener?.({
+      ...(section !== undefined ? { section } : {}),
+      ...(subsection !== undefined ? { subsection } : {}),
+    });
     return;
   }
   const fallbackWindow = BrowserWindow.fromWebContents(fallback);

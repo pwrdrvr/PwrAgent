@@ -64,7 +64,7 @@ type Options = {
    * title they had when they asked, so a rename shows on the next read.
    */
   threadTitle?: (thread: ResourceThreadRef) => string | undefined;
-  /** Settings → Experimental → Federation resources, read on every observation. */
+  /** Settings → Federation → Resource checkouts, read on every observation. */
   agentToolsEnabled?: () => boolean;
   /** Publishes active local machine CPU grants so child commands can honor them. */
   machineCpuBudgetPublisher?: MachineCpuBudgetPublisher;
@@ -484,7 +484,7 @@ export class DesktopResourceCheckoutService {
     } catch (error) {
       if (!this.agentToolsReadFailing) {
         this.agentToolsReadFailing = true;
-        this.options.warn(new Error("Couldn't read the Federation resources setting; showing agent checkouts as off.", { cause: error }));
+        this.options.warn(new Error("Couldn't read the resource checkouts setting; showing agent checkouts as off.", { cause: error }));
       }
       return "disabled";
     }

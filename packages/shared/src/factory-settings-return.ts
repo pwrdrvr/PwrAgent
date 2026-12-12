@@ -119,3 +119,50 @@ export interface FactoryOpenTrackerSettingsRequest {
   tracker: FactoryConnectTracker;
   returnState: FactoryReturnState;
 }
+
+/**
+ * A Settings destination Factory opens without a round trip: no return state
+ * and no back bar, because the control that asks for it floats over every
+ * Factory view rather than belonging to one project's place.
+ */
+export type FactorySettingsDestination = "director-voice";
+
+/**
+ * Where Director voice is configured. Voice runs on the local Codex App
+ * Server's realtime session, so what it needs (a Codex sign-in and a Codex
+ * runtime new enough for realtime) is the Codex provider in AI Providers.
+ */
+export const DIRECTOR_VOICE_SETTINGS_ROUTE = {
+  section: "models",
+  subsection: "codex",
+} as const satisfies FactorySettingsRoute;
+
+export const FACTORY_DESTINATION_SETTINGS_ROUTES: Readonly<
+  Record<FactorySettingsDestination, FactorySettingsRoute>
+> = {
+  "director-voice": DIRECTOR_VOICE_SETTINGS_ROUTE,
+};
+
+export function factoryDestinationSettingsRoute(
+  destination: FactorySettingsDestination,
+): FactorySettingsRoute {
+  return FACTORY_DESTINATION_SETTINGS_ROUTES[destination];
+}
+
+export function parseFactorySettingsDestination(
+  value: unknown,
+): FactorySettingsDestination | undefined {
+  return typeof value === "string" && Object.hasOwn(FACTORY_DESTINATION_SETTINGS_ROUTES, value)
+    ? value as FactorySettingsDestination
+    : undefined;
+}
+
+/** Factory window → main: open `destination`'s Settings with no way back bar. */
+export interface FactoryOpenDestinationSettingsRequest {
+  destination: FactorySettingsDestination;
+}
+
+/** Everything Factory's open-settings channel carries. */
+export type FactoryOpenSettingsRequest =
+  | FactoryOpenTrackerSettingsRequest
+  | FactoryOpenDestinationSettingsRequest;

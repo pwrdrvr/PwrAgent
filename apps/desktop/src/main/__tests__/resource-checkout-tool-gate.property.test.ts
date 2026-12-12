@@ -43,18 +43,18 @@ function flattenTools(specs: DynamicToolSpec[]): Array<{ name: string; deferLoad
 }
 
 /**
- * Rule: Federation/local resource checkout tools are gated by the Experimental
- * flag across every agent surface (Codex dynamic tools + tool search, and the
+ * Rule: Federation/local resource checkout tools follow the configured
+ * predicate across every agent surface (Codex dynamic tools + tool search, and the
  * PwrAgent MCP server used by Claude and ACP).
  *
- * - While the flag is off (including the default when no predicate is passed),
+ * - While the predicate is false (including when no predicate is passed),
  *   threads without outstanding checkouts see no tools. Cleanup still reaches
  *   the authority through a live turn, including with a stale tool catalog.
  * - While the flag is on, all checkout tools are advertised/listed and live calls
  *   reach the checkout handler. Without tool discovery, the Codex tools load
  *   eagerly so a provider without search can use them.
  */
-describe("resource checkout experimental gate", () => {
+describe("resource checkout tool gate", () => {
   it("defaults to off when setResourceCheckoutHandler receives no enabled predicate", async () => {
     const codexClient = new MockBackendClient({ threads: [] });
     const registry = createDesktopBackendRegistry({
@@ -602,11 +602,18 @@ describe("resource checkout experimental gate", () => {
 
     const thread = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
     expect(thread.threadId).toBe(threadId);
-    const listCheckoutTools = async () => (await client.listTools()).tools
-      .map(({ name }) => name)
-      .filter((name) => name.startsWith("resource_checkout_"));
-    const discover = async () => await client.callTool({ name: "resource_checkout_discover", arguments: {} });
-    expect(await listCheckoutTools()).toEqual([]);
+    const searchCheckoutTools = async () => {
+      const result = await client.callTool({
+        name: "tool_search", arguments: { query: RESOURCE_CHECKOUT_TOOLS.join(" ") },
+      });
+      const { tools } = result.structuredContent as { tools: Array<{ name: string }> };
+      return tools.map(({ name }) => name).filter((name) => name.startsWith("resource_checkout_")).sort();
+    };
+    const invoke = (toolName: CheckoutTool, args: object) => client.callTool({
+      name: "call_pwragent_tool", arguments: { toolName, arguments: args },
+    });
+    const discover = () => invoke("resource_checkout_discover", {});
+    expect((await client.listTools()).tools.filter(({ name }) => name.startsWith("resource_checkout_"))).toEqual([]);
 
     enabled = true;
     expect(await discover()).toMatchObject({ isError: true });
@@ -618,23 +625,24 @@ describe("resource checkout experimental gate", () => {
     await promptStarted.promise;
     const context = expect.objectContaining({ backend, threadId, turnId });
     const allTools = [...RESOURCE_CHECKOUT_TOOLS].sort();
-    expect(await listCheckoutTools()).toEqual(allTools);
+    expect((await client.listTools()).tools.filter(({ name }) => name.startsWith("resource_checkout_"))).toEqual([]);
+    expect(await searchCheckoutTools()).toEqual(allTools);
     expect((await discover()).isError).not.toBe(true);
     expect(handler).toHaveBeenCalledExactlyOnceWith("resource_checkout_discover", {}, context);
 
     // Disabling the flag hides the catalog immediately for a nonholder on this connection.
     enabled = false;
-    expect(await listCheckoutTools()).toEqual([]);
+    expect(await searchCheckoutTools()).toEqual([]);
     handler.mockClear();
     expect(await discover()).toMatchObject({ isError: true });
     expect(handler).not.toHaveBeenCalled();
 
     enabled = true;
-    expect(await listCheckoutTools()).toEqual(allTools);
+    expect(await searchCheckoutTools()).toEqual(allTools);
 
-    // The same client can still call cleanup tools from its previous listing.
+    // The same client can still call cleanup tools from its previous search.
     hasCheckout = true;
-    expect(await listCheckoutTools()).toEqual(allTools);
+    expect(await searchCheckoutTools()).toEqual(allTools);
     enabled = false;
     const resourceId = "machine:fixture:cpu";
     const status = { resourceId, idempotencyKey: "request" };
@@ -643,14 +651,19 @@ describe("resource checkout experimental gate", () => {
     };
     for (const ownsCheckout of [true, false]) {
       hasCheckout = ownsCheckout;
-      expect(await listCheckoutTools()).toEqual(ownsCheckout ? CHECKOUT_CLEANUP_TOOLS : []);
+      expect(await searchCheckoutTools()).toEqual(ownsCheckout ? CHECKOUT_CLEANUP_TOOLS : []);
       handler.mockClear();
-      expect((await client.callTool({ name: "resource_checkout_status", arguments: status })).isError).not.toBe(true);
+      // A stale direct call can still check the final status after the checkout disappears.
+      const result = ownsCheckout
+        ? await invoke("resource_checkout_status", status)
+        : await client.callTool({ name: "resource_checkout_status", arguments: status });
+      expect(result.isError).not.toBe(true);
       expect(handler).toHaveBeenCalledExactlyOnceWith("resource_checkout_status", status, context);
 
       handler.mockClear();
       for (const name of RESOURCE_CHECKOUT_TOOLS.filter((tool) => tool !== "resource_checkout_status")) {
         const args = name === "resource_checkout_action" ? request : {};
+        expect(await invoke(name, args)).toMatchObject({ isError: true });
         expect(await client.callTool({ name, arguments: args })).toMatchObject({ isError: true });
       }
       expect(handler).not.toHaveBeenCalled();
@@ -662,14 +675,14 @@ describe("resource checkout experimental gate", () => {
         ]) {
           handler.mockClear();
           const args = { action };
-          expect((await client.callTool({ name: "resource_checkout_action", arguments: args })).isError).not.toBe(true);
+          expect((await invoke("resource_checkout_action", args)).isError).not.toBe(true);
           expect(handler).toHaveBeenCalledExactlyOnceWith("resource_checkout_action", args, context);
         }
       }
     }
 
     enabled = true;
-    expect(await listCheckoutTools()).toEqual(allTools);
+    expect(await searchCheckoutTools()).toEqual(allTools);
     handler.mockClear();
     expect((await discover()).isError).not.toBe(true);
     expect(handler).toHaveBeenCalledExactlyOnceWith("resource_checkout_discover", {}, context);

@@ -23,7 +23,7 @@ import {
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
-  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL,
@@ -615,7 +615,7 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_OPEN_WINDOW_CHANNEL, policy: "local_main_only", spy: () => ipcMocks.showFactory },
     { channel: FACTORY_ADMISSION_CHANNEL, policy: "local_main_only", payload: { action: "status" }, spy: () => admissionCommand },
     {
-      channel: FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL,
+      channel: FACTORY_OPEN_SETTINGS_CHANNEL,
       policy: "local_factory_only",
       payload: { tracker: "linear", returnState: { projectKey: "directory:/repo", view: "backlog" } },
       spy: () => ipcMocks.openSettings,

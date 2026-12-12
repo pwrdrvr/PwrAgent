@@ -405,6 +405,7 @@ vi.mock("../shell/window-frame-sync", () => ({
 }));
 
 vi.mock("../shell/window-open-settings", () => ({
+  registerSettingsWindowOpener: vi.fn(),
   requestOpenSettings: requestOpenSettingsMock,
 }));
 
@@ -774,6 +775,7 @@ vi.mock("../settings/desktop-settings-singleton", () => { const mocked = {
         : { settings: { developerMode: resolveDeveloperModeMock() } },
     ),
     subscribe: vi.fn(() => () => undefined),
+    subscribeCodexModelProviders: vi.fn(() => () => undefined),
   })),
   getDesktopSettingsService: getDesktopSettingsServiceMock,
 }; return { ...mocked, initializeDesktopSettingsService: mocked.getDesktopSettingsService }; });
@@ -999,7 +1001,7 @@ describe("bootstrapApp", async () => {
     const records = [
       ...recordOwnerCalls(getDesktopBackendRegistry, "registry", /^(set|on)/),
       ...recordOwnerCalls(getDesktopFederationRuntime, "federation", /^(set|on)/),
-      ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe$/),
+      ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe(CodexModelProviders)?$/),
       ...recordCall("setBundledGitLfsAdvisory", advisorySpy),
       ...recordCall("setNavigationDetailPendingWakesProjector", projectorSpy),
       ...recordCall("subscribeManagedRuntimeProgress", progressSpy),
@@ -1062,8 +1064,12 @@ describe("bootstrapApp", async () => {
     };
     const originalStarts = legacyOwnerBoot.events.flatMap((name) => starts[name.replace(/\s+/g, "")] ?? []);
     expect(events.filter((name) => name.endsWith(".start"))).toEqual(originalStarts);
-    // Research observes its experiment gate in addition to the existing config owners.
-    expect(events.filter((name) => name.startsWith("config."))).toEqual(["config.subscribe", "config.subscribe", "config.subscribe"]);
+    expect(events.filter((name) => name.startsWith("config."))).toEqual([
+      "config.subscribe",
+      "config.subscribe",
+      "config.subscribeCodexModelProviders",
+      "config.subscribe",
+    ]);
     expect(events.filter((name) => name.startsWith("federation.on"))).toEqual([
       "federation.onRemoteBackendEvent",
       "federation.onRemoteBackendEvent",
@@ -3659,7 +3665,7 @@ describe("bootstrapApp", async () => {
     // Open decision → today's flow. No bootstrap cleanup needed
     // mid-boot (the previous-boot's bootstrap dir, if any, gets
     // wiped only on `open` decisions — see comment in index.ts).
-    expect(initializeAppStateMock).toHaveBeenCalledWith("active-profile");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("active-profile", expect.any(Function));
     expect(cleanupBootstrapProfileMock).toHaveBeenCalledTimes(1);
   });
 
@@ -3683,7 +3689,7 @@ describe("bootstrapApp", async () => {
     // Bootstrap mode runs the wizard against the .bootstrap/ dir.
     // No cleanup at boot — we ARE the bootstrap session that will
     // own that dir; cleanup happens at graduation in Task E.
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
     expect(runStartupStorageMaintenanceMock).not.toHaveBeenCalled();
     expect(cleanupBootstrapProfileMock).not.toHaveBeenCalled();
     if (process.platform === "darwin") {
@@ -3731,7 +3737,7 @@ describe("bootstrapApp", async () => {
     // profile dir: pre-#524 silently materialized one. Now we drop
     // into bootstrap mode so the wizard can ask "set up ghost,
     // or exit?" before committing anything to disk.
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
   });
 
   it("does not register runtime identity IPC in production", async () => {
@@ -4116,7 +4122,7 @@ describe("bootstrapApp", async () => {
 
     // Active-profile state must never have been initialized after quit began.
     expect(initializeAppStateMock).toHaveBeenCalledTimes(1);
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
     expect(rebindAutoUpdaterConfigStoreSubscriptionMock).not.toHaveBeenCalled();
   });
 });

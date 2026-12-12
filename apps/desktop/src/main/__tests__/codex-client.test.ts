@@ -5628,6 +5628,50 @@ describe("CodexAppServerClient", () => {
       },
     );
 
+    it.each(["turn", "review"])("checks Persistent against the recovered server before %s submission", async (action) => {
+      const model = "gpt-6.3-astra";
+      MockTransport.modelListResult = createModelListResponse([createCodexModel({
+        id: model,
+        supportedReasoningEfforts: [{ reasoningEffort: "persistent", description: "Persistent" }],
+      })]);
+      const blocked = deferred();
+      const release = deferred();
+      const pauseAt = action === "review" ? "thread/settings/update" : "thread/resume";
+      let paused = false;
+      const { client, transport, methods } = await fixture({
+        connectionObserver: {
+          onMessage: async (event) => {
+            if (!paused && event.direction === "outbound" && event.envelope.method === pauseAt) {
+              paused = true;
+              blocked.resolve();
+              await release.promise;
+            }
+          },
+        },
+      });
+      try {
+        await client.listModels();
+        const settings = { threadId: "thread-2", model, reasoningEffort: "persistent" };
+        const operation = action === "review"
+          ? client.startReview({ ...settings, target: { type: "uncommittedChanges" } })
+          : client.startTurn({ ...settings, input: [] });
+        await Promise.race([blocked.promise, operation]);
+        const recovery = client.recoverInvalidPersistedResponseMessageIds(recoveryParams);
+        release.resolve();
+        await Promise.all([operation, recovery]);
+        const calls = methods();
+        expect(calls.filter((method) => method === "model/list")).toHaveLength(2);
+        expect(calls.filter((method) => method === action + "/start")).toHaveLength(1);
+        const payloads = transport.sentMessages.map((message) => JSON.parse(message))
+          .filter((message) => message.method === (action === "review" ? "thread/settings/update" : "turn/start"));
+        expect(payloads).toHaveLength(action === "review" ? 2 : 1);
+        expect(payloads.at(-1)?.params).toMatchObject({ model, effort: "persistent" });
+      } finally {
+        release.resolve();
+        await client.close();
+      }
+    });
+
     it("replays review settings as well as resume after a restart", async () => {
       const updating = deferred();
       const finishUpdate = deferred();

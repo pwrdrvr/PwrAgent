@@ -499,6 +499,20 @@ describe("Continue After dialog", () => {
     expect(screen.queryByText(/available for local threads/)).not.toBeInTheDocument();
   });
 
+  it("shows a tool-created remote turn wait without a manual sign-off action", async () => {
+    const condition = {
+      backend: "codex", threadId: "validation", when: "turn_completed", title: "Windows validation",
+      target: { scope: "remote", instanceId: "win-lab" }, turnId: "check-1",
+    } as const;
+    const wait: ThreadDependency = { ...dependency, conditions: [condition],
+      evidence: [{ condition, state: "waiting", reason: "Waiting for turn check-1", observedAt: 2 }] };
+    renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [wait] }))));
+    expect(await screen.findByText("Windows validation")).toBeInTheDocument();
+    expect(screen.getByText("finishes its turn")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for turn check-1")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Mark Done/ })).not.toBeInTheDocument();
+  });
+
   it("marks its own marked-done prerequisite done with a note", async () => {
     const waitingForDone: ThreadDependency = {
       ...dependency, holdMerge: true,

@@ -261,6 +261,7 @@ export type DesktopSettingsConfig = {
     hotCpuProfilingCaptureChromiumTrace?: boolean;
     hotCpuProfilingCaptureHeapSnapshot?: boolean;
     hotCpuProfilingHeapSnapshotLimit?: number;
+    diagnosticCaptureRetentionHours?: number;
     notificationsEnabled?: boolean;
     /** Legacy location used by Token Miser development builds. */
     tokenMiserEnabled?: boolean;
@@ -308,7 +309,6 @@ export type DesktopSettingsConfig = {
     codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
     fileOutlineEnabled?: boolean;
-    resourceCheckoutsEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
     tokenMiserPollingReviewsEnabled?: boolean;
     tokenMiserDiagnosticsEnabled?: boolean;
@@ -363,6 +363,7 @@ export type DesktopSettingsConfig = {
     listenHost?: string;
     listenPort?: number;
     compressionEnabled?: boolean;
+    resourceCheckoutsEnabled?: boolean;
     allowRemoteShells?: boolean;
     allowPortForwarding?: boolean;
     allowFilePush?: boolean;
@@ -808,6 +809,10 @@ export type LegacySettingRetirement = Readonly<{
 
 const LEGACY_CODEX_TOOL_DISCOVERY = ["experimental", "codex_tool_discovery"] as const;
 const LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION = "1.5.2";
+const LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS = ["experimental", "resource_checkouts_enabled"] as const;
+const LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS_LAST_VERSION = "1.6.19";
+const LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS_SHAPE = "boolean";
+const FEDERATION_RESOURCE_CHECKOUTS = ["federation", "resource_checkouts_enabled"] as const;
 const LEGACY_CAPTURE_HELPER = ["experimental", "token_miser_bounded_helper"] as const;
 const LEGACY_CAPTURE_HELPER_LAST_VERSION = "1.5.2";
 const LEGACY_CAPTURE_HELPER_SHAPE = "excerpt-selector";
@@ -817,6 +822,15 @@ export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
   // The retired selector never authorized either broader inference policy. Both default off.
   { legacy: LEGACY_CAPTURE_HELPER, keptThroughSeries: "1.6" },
   { legacy: LEGACY_CODEX_TOOL_DISCOVERY, keptThroughSeries: "1.6" },
+  {
+    legacy: LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS,
+    keptThroughSeries: "1.7",
+    migrate: (tables) => {
+      if (readBoolean(tables.federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]]) !== undefined) return [];
+      const enabled = readBoolean(tables.experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]);
+      return enabled === undefined ? [] : [{ op: "set", path: FEDERATION_RESOURCE_CHECKOUTS, value: enabled }];
+    },
+  },
   // PwrAgent retired its custom Grok Build fork in favor of SpaceXAI's official release.
   { legacy: LEGACY_GROK_MANAGED_BUILDS, keptThroughSeries: "1.6" },
   { legacy: LEGACY_GROK_MANAGED_BUILD_CHANNEL, keptThroughSeries: "1.6" },
@@ -1350,12 +1364,6 @@ export function desktopSettingsPatchToEdits(
   if (patch.experimental?.fileOutlineEnabled !== undefined) {
     set(["experimental", "file_outline_enabled"], patch.experimental.fileOutlineEnabled);
   }
-  if (patch.experimental?.resourceCheckoutsEnabled !== undefined) {
-    set(
-      ["experimental", "resource_checkouts_enabled"],
-      patch.experimental.resourceCheckoutsEnabled,
-    );
-  }
   if (patch.apiKeys?.keys !== undefined) {
     edits.push(...apiKeyConfigTableEdits(patch.apiKeys.keys));
   }
@@ -1873,6 +1881,19 @@ export function desktopSettingsPatchToEdits(
   }
   if (patch.federation?.compressionEnabled !== undefined) {
     set(["federation", "compression_enabled"], patch.federation.compressionEnabled);
+  }
+  if (patch.federation?.resourceCheckoutsEnabled !== undefined) {
+    const enabled = patch.federation.resourceCheckoutsEnabled;
+    set(FEDERATION_RESOURCE_CHECKOUTS, enabled);
+    if (readBoolean(currentTables.experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]) !== undefined) {
+      set(LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS, enabled);
+      edits.push({
+        op: "ensureCommentBefore",
+        path: LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS,
+        marker: `${LEGACY_SETTINGS_MARKER} key=${LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]} `,
+        comment: `# ${LEGACY_SETTINGS_MARKER} key=${LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]} shape=${LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS_SHAPE} used_through=${LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS_LAST_VERSION} kept_for_older_clients`,
+      });
+    }
   }
   if (patch.federation?.listenPort !== undefined) {
     if (patch.federation.listenPort === 0) {
@@ -2964,6 +2985,7 @@ function normalizeDesktopConfig(
       hotCpuProfilingHeapSnapshotLimit: readNumber(
         general?.hot_cpu_profiling_heap_snapshot_limit,
       ),
+      diagnosticCaptureRetentionHours: readNumber(general?.diagnostic_capture_retention_hours),
       notificationsEnabled: readBoolean(general?.notifications_enabled),
       toolOutputAlerts: {
         outputCapHitsEnabled: readBoolean(
@@ -3083,9 +3105,6 @@ function normalizeDesktopConfig(
       codexAgentToolsMcp: readBoolean(experimental?.codex_agent_tools_mcp),
       researchEnabled: readBoolean(experimental?.research_enabled),
       fileOutlineEnabled: readBoolean(experimental?.file_outline_enabled),
-      resourceCheckoutsEnabled: readBoolean(
-        experimental?.resource_checkouts_enabled,
-      ),
       codexDefaultModeRequestUserInput: readBoolean(
         experimental?.codex_default_mode_request_user_input,
       ),
@@ -3144,6 +3163,8 @@ function normalizeDesktopConfig(
       listenHost: readString(federation?.listen_host),
       listenPort: readNumber(federation?.listen_port),
       compressionEnabled: readBoolean(federation?.compression_enabled),
+      resourceCheckoutsEnabled: readBoolean(federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]])
+        ?? readBoolean(experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]),
       allowRemoteShells: readBoolean(federation?.allow_remote_shells),
       allowPortForwarding: readBoolean(federation?.allow_port_forwarding),
       allowFilePush: readBoolean(federation?.allow_file_push),
@@ -3688,6 +3709,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     config.general?.hotCpuProfilingCaptureHeapSnapshot;
   const hotCpuProfilingHeapSnapshotLimit =
     config.general?.hotCpuProfilingHeapSnapshotLimit;
+  const diagnosticCaptureRetentionHours = config.general?.diagnosticCaptureRetentionHours;
   const confirmQuitWithInProgressThreads =
     config.general?.confirmQuitWithInProgressThreads;
   const attentionPromoteOnTurnEnd = config.general?.attentionPromoteOnTurnEnd;
@@ -3724,6 +3746,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     hotCpuProfilingCaptureChromiumTrace !== undefined ||
     hotCpuProfilingCaptureHeapSnapshot !== undefined ||
     hotCpuProfilingHeapSnapshotLimit !== undefined ||
+    diagnosticCaptureRetentionHours !== undefined ||
     confirmQuitWithInProgressThreads !== undefined ||
     attentionPromoteOnTurnEnd !== undefined ||
     pinnedThreadsOnTop !== undefined ||
@@ -3773,6 +3796,9 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     if (hotCpuProfilingHeapSnapshotLimit !== undefined) {
       pruned.general.hotCpuProfilingHeapSnapshotLimit =
         hotCpuProfilingHeapSnapshotLimit;
+    }
+    if (diagnosticCaptureRetentionHours !== undefined) {
+      pruned.general.diagnosticCaptureRetentionHours = diagnosticCaptureRetentionHours;
     }
     if (confirmQuitWithInProgressThreads !== undefined) {
       pruned.general.confirmQuitWithInProgressThreads =
@@ -5320,6 +5346,7 @@ function readCodexModelProviders(
       id,
       name: entry.name,
       baseUrl: entry.base_url,
+      managedByGateway: entry.managed_by_gateway,
       ...(entry.models === undefined ? {} : { models: entry.models }),
       ...(entry.discover_models === undefined ? {} : { discoverModels: entry.discover_models }),
       ...(entry.local === undefined ? {} : { local: entry.local }),
@@ -5433,6 +5460,7 @@ function codexModelProviderTableEdits(
     id: provider.id,
     name: provider.name,
     base_url: provider.baseUrl,
+    ...(provider.managedByGateway ? { managed_by_gateway: provider.managedByGateway } : {}),
     ...(provider.models?.length ? { models: provider.models } : {}),
     ...(provider.discoverModels === undefined ? {} : { discover_models: provider.discoverModels }),
     ...(provider.local ? { local: true } : {}),
@@ -5489,6 +5517,9 @@ function readOutpostModelProxies(
       name: entry.name,
       ...(entry.enabled === undefined ? {} : { enabled: entry.enabled }),
       authorizedPeerId: entry.authorized_peer_id,
+      additionalPeerIds: entry.additional_peer_ids,
+      allOutposts: entry.all_outposts,
+      codexProviderId: entry.codex_provider_id,
       upstreamUrl: entry.upstream_url,
       ...(entry.listen_host === undefined ? {} : { listenHost: entry.listen_host }),
       ...(entry.listen_port === undefined ? {} : { listenPort: entry.listen_port }),
@@ -5508,8 +5539,9 @@ function outpostModelProxyTableEdits(
     id: proxy.id,
     name: proxy.name,
     ...(proxy.enabled === false ? { enabled: false } : {}),
-    authorized_peer_id: proxy.authorizedPeerId,
-    upstream_url: proxy.upstreamUrl,
+    ...(proxy.allOutposts ? { all_outposts: true } : { authorized_peer_id: proxy.authorizedPeerId }),
+    ...(proxy.additionalPeerIds?.length ? { additional_peer_ids: proxy.additionalPeerIds } : {}),
+    ...(proxy.codexProviderId ? { codex_provider_id: proxy.codexProviderId } : { upstream_url: proxy.upstreamUrl }),
     ...(proxy.listenHost ? { listen_host: proxy.listenHost } : {}),
     ...(proxy.listenPort !== undefined ? { listen_port: proxy.listenPort } : {}),
     ...(proxy.apiKeyId ? { api_key_id: proxy.apiKeyId } : {}),

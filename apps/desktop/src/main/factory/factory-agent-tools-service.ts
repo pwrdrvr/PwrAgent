@@ -14,6 +14,7 @@ import type {
   PwrAgentFactoryResponse,
   ReadFactoryPrEvidenceToolArgs,
   ReadFactoryStateToolArgs,
+  ReviewFactoryPrToolArgs,
   ScheduleFactoryMergeAfterReadyToolArgs,
 } from "@pwragent/shared/contracts/factory-tools";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
@@ -73,6 +74,7 @@ import {
   type GithubPrLiveSnapshot,
 } from "./factory-autopilot-live-pr";
 import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
+import { selectFactoryReviewTarget, type FactoryReviewTarget } from "./factory-review-target";
 import {
   selectReviewCoverageAnchor,
   type EvaluateFactoryReviewCoverage,
@@ -99,6 +101,10 @@ export interface FactoryDispatchThreadResult {
   turnId?: string;
   queueEntryId?: string;
 }
+
+export type FactoryOwningThreadReviewResult =
+  | { status: "started"; reviewThreadId?: string; turnId?: string }
+  | { status: "scheduled"; pendingReviewId?: string };
 
 export interface FactoryGithubTrackerStatus {
   enabled: boolean;
@@ -419,6 +425,13 @@ export interface FactoryAgentToolsDeps {
     headOid: string;
     method: FactoryMergeMethod;
   }) => Promise<{ merged: boolean; queued?: boolean; summary: string }>;
+  /** Starts a managed review of the PR in its owning thread; never starts a thread. */
+  startOwningThreadReview?: (params: {
+    target: FactoryReviewTarget;
+    repository: string;
+    prNumber: number;
+    prUrl: string;
+  }) => Promise<FactoryOwningThreadReviewResult>;
   conditionalMerge?: ConditionalMergeCoordinator;
   now?: () => number;
 }
@@ -1582,6 +1595,81 @@ export function createFactoryAgentToolsHandler(
     };
   }
 
+  async function handleReviewPr(args: ReviewFactoryPrToolArgs): Promise<PwrAgentFactoryResponse> {
+    if (!deps.startOwningThreadReview) {
+      return { ok: false, error: { code: "provider_unavailable", message: "Factory reviews require an active owner profile." } };
+    }
+    const projects = await deps.listProjects();
+    const focus = deps.readFocus()?.focus;
+    const project = resolveProjectFromQuery(projects, args, focus);
+    if (!project || !project.origin) {
+      return { ok: false, error: { code: "not_found", message: "No registered Factory project with a GitHub origin was found." } };
+    }
+    const prNumber = args.prNumber ?? (focus?.view === "factory" ? focus.factory?.focusedPr?.number : undefined);
+    if (!prNumber) {
+      return { ok: false, error: { code: "focus_required", message: "Provide prNumber or focus a pull request in the Factory window." } };
+    }
+
+    const { projection, repository, pr } = await loadPrProjection(project, prNumber, false);
+    const currentHead = (
+      pr?.revision?.headOid
+      ?? (projection.selected?.kind === "observed" ? projection.selected.evidence.revision?.headOid : undefined)
+    )?.toLowerCase();
+    if (args.expectedHeadSha && currentHead && currentHead !== args.expectedHeadSha.toLowerCase()) {
+      return {
+        ok: false,
+        error: {
+          code: "stale_head",
+          message: `Pull request #${prNumber} head moved from ${args.expectedHeadSha.slice(0, 7)} to ${currentHead.slice(0, 7)}. Refresh before starting a review.`,
+        },
+      };
+    }
+    const prUrl = pr?.url ?? `https://github.com/${repository}/pull/${prNumber}`;
+    const receipt = { repository, prNumber, prUrl, ...(currentHead ? { headSha: currentHead } : {}) };
+    if (pr?.localState?.managedReview === "running" || deps.hasLiveReviewForPr?.({ repository, prNumber })) {
+      return {
+        ok: true,
+        data: { ...receipt, reviewStarted: false, alreadyRunning: true, summary: `A managed review of PR #${prNumber} is already running.` },
+      };
+    }
+
+    const selection = selectFactoryReviewTarget(pr?.localState?.threads ?? []);
+    if (selection.kind === "unreachable") {
+      return {
+        ok: false,
+        error: {
+          code: "provider_unavailable",
+          message: `${selection.instanceLabel ?? `The peer that owns PR #${prNumber}`} is ${selection.peerStatus}, so no review was started.`,
+        },
+      };
+    }
+    if (selection.kind === "none") {
+      return {
+        ok: false,
+        error: {
+          code: "not_found",
+          message: `PR #${prNumber} is not attached to a thread on this machine or a connected peer, so no review was started. Attach the PR to the thread that owns it with attach_thread_pull_request, then ask again.`,
+        },
+      };
+    }
+
+    const { target } = selection;
+    const started = await deps.startOwningThreadReview({ target, repository, prNumber, prUrl });
+    return {
+      ok: true,
+      data: {
+        ...receipt,
+        reviewStarted: true,
+        ...started,
+        threadRef: target.threadRef,
+        backend: target.backend,
+        threadId: target.threadId,
+        ...(target.instanceId ? { instanceId: target.instanceId } : {}),
+        ...(target.instanceLabel ? { instanceLabel: target.instanceLabel } : {}),
+      },
+    };
+  }
+
   async function handleMergePr(args: MergeFactoryPrToolArgs): Promise<PwrAgentFactoryResponse> {
     const focus = deps.readFocus()?.focus;
     const projects = await deps.listProjects();
@@ -1856,6 +1944,8 @@ export function createFactoryAgentToolsHandler(
           return await handleMergePr(request.args);
         case "schedule_factory_merge_after_ready":
           return await handleScheduleMergeAfterReady(request.args);
+        case "review_factory_pr":
+          return await handleReviewPr(request.args);
       }
     } catch (error) {
       return {

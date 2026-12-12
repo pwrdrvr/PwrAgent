@@ -54,6 +54,12 @@ export class ThreadModelSettings {
     private readonly host: RegistryHost<ThreadModelSettingsHost>,
   ) {}
 
+  // Observations also read and replace the full overlay. A separate queue
+  // would let an in-flight speed edit restore the previous reasoning effort.
+  runCodexSettingsObservation(threadId: string, observe: () => Promise<void>): Promise<void> {
+    return this.threadModelSettingsLocks.run(buildThreadIdentityKey("codex", threadId), observe);
+  }
+
   async setThreadModelSettings(
     params: SetThreadModelSettingsRequest
   ): Promise<SetThreadModelSettingsResponse> {
@@ -91,10 +97,11 @@ export class ThreadModelSettings {
     const requestedModel = params.model;
     const hasExplicitEffort = "reasoningEffort" in params;
     // Older or externally created threads may lack a PwrAgent model overlay.
-    const needsProviderSettings = !hasExplicitEffort && (
-      current?.model === undefined
-      || (requestedModel !== undefined && requestedModel !== current.model && current.reasoningEffort === undefined)
-    );
+    // An effort-only edit still needs the model against which to validate it.
+    const needsProviderSettings = current?.model === undefined
+      ? !hasExplicitEffort || requestedModel === undefined
+      : !hasExplicitEffort && requestedModel !== undefined && requestedModel !== current.model
+        && current.reasoningEffort === undefined;
     const liveCodexSettings = needsProviderSettings && params.backend === "codex"
       ? observedCodexSettings ?? await this.codexClient.readThreadModelSettings?.({ threadId: params.threadId })
         .catch(() => undefined)

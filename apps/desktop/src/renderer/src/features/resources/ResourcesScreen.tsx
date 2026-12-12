@@ -334,7 +334,7 @@ export function ResourcesScreen(props: {
             <span className="resources-agent-tools-banner__label">Agent checkouts off</span>
             <span>
               Agents on the {snapshot.viewer.profile} profile can't find or reserve resources.
-              {" "}Turn on Federation resources in Settings › Experimental.
+              {" "}Turn them on in Settings › Federation › Resource checkouts.
               {operatorCanRequest ? " You can still request a checkout yourself." : null}
             </span>
           </div>

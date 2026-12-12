@@ -32,6 +32,7 @@ function renderSettings(
   scan?: CodexModelProviderImportScan,
   backends?: BackendSummary[],
   snapshot?: DesktopSettingsSnapshot,
+  health?: { peers: unknown[]; outpostModelProxies: unknown[] },
 ) {
   const onSave = vi.fn(async (_providers: CodexModelProviderSettings[]) => true);
   const onRefresh = vi.fn(async () => undefined);
@@ -84,6 +85,10 @@ function renderSettings(
   }));
   const scanCodexModelProviderImports = vi.fn(async () => scan ?? { candidates: [], skipped: [] });
   const desktopApi = {
+    readFederationHealth: async () => ({ health: health ?? { peers: [
+      { id: "sibling", label: "Relayed runner", canRevoke: false, status: "connected", host: { outpost: { kind: "outpost" } } },
+      { id: "outpost", label: "Build runner", canRevoke: true, status: "connected", host: { outpost: { kind: "outpost" } } },
+    ] } }),
     setCodexModelProviderApiKey,
     createApiKey,
     testCodexModelProvider,
@@ -114,6 +119,69 @@ function renderSettings(
     scanCodexModelProviderImports,
   };
 }
+
+it("saves selected Outposts with a Codex provider and never exposes a managed endpoint for editing", async () => {
+  const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
+  const { onSave } = renderSettings([refuseless, {
+    ...refuseless, id: "managed", name: "Managed", managedByGateway: "gateway", baseUrl: "http://egress/secret/v1",
+  }], undefined, undefined, snapshot);
+  expect(screen.queryByText(/secret/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  fireEvent.click(screen.getByText("Selected"));
+  fireEvent.click(await screen.findByRole("switch", { name: /Build runner/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+  await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.any(Array), [
+    expect.objectContaining({ codexProviderId: "refuseless", authorizedPeerId: "outpost", upstreamUrl: "" }),
+  ]));
+});
+
+it("does not clear a legacy key if sharing fails validation", async () => {
+  const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
+  const { onSave, setCodexModelProviderApiKey } = renderSettings([refuseless], undefined, undefined, snapshot);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+  await chooseSelectOption(screen.getByRole("combobox", { name: "API key" }), "None");
+  fireEvent.click(screen.getByText("Selected"));
+  await screen.findByRole("switch", { name: /Build runner/ });
+  fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+  expect(await screen.findByText(/Select at least one Outpost/)).toBeInTheDocument();
+  expect(setCodexModelProviderApiKey).not.toHaveBeenCalled();
+  expect(onSave).not.toHaveBeenCalled();
+});
+
+it.each([8, 16, 32])("indexes the roster and provisioning states once for %i enrolled peers", async (size) => {
+  let grantReads = 0;
+  let peerReads = 0;
+  const ids = Array.from({ length: size }, (_, index) => `worker-${index}`);
+  const snapshot = { federation: {
+    memberRole: { value: "full" },
+    outpostModelProxies: [{ id: "shared", codexProviderId: refuseless.id, allOutposts: true }],
+  } } as DesktopSettingsSnapshot;
+  renderSettings([refuseless], undefined, undefined, snapshot, {
+    peers: ids.map((id) => ({
+      get id() { peerReads++; return id; },
+      label: id, canRevoke: true, status: "connected", host: { outpost: { kind: "outpost" } },
+    })),
+    outpostModelProxies: ids.map((authorizedPeerId) => ({
+      get id() { grantReads++; return "shared"; },
+      authorizedPeerId, provisioning: "synced",
+    })),
+  });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+  expect(screen.getAllByText("synced")).toHaveLength(size);
+  expect.soft(grantReads).toBeLessThanOrEqual(size);
+  expect(peerReads).toBeLessThanOrEqual(4 * size);
+});
+
+it("offers only directly enrolled Outposts for automatic sharing", async () => {
+  const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
+  renderSettings([refuseless], undefined, undefined, snapshot);
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  for (const mode of ["All enrolled", "Selected"]) {
+    fireEvent.click(screen.getByText(mode));
+    expect(await screen.findByRole("switch", { name: /Build runner/ })).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /Relayed runner/ })).toBeNull();
+  }
+});
 
 const mathos: DesktopCodexModelProvider = {
   id: "mathos",

@@ -219,10 +219,12 @@ export type ThreadTurnQueueLifecycleEvent =
       type: "cancelled";
       entry: ThreadTurnQueueEntry;
       reason?: string;
+      recheck?: true;
     }
   | {
       type: "terminal";
       entry: ThreadTurnQueueEntry;
+      moreMembers?: true;
       turnId?: string;
       status?: string;
     };
@@ -281,6 +283,14 @@ export type ThreadTurnQueueOptions = {
 };
 
 type ThreadTurnQueueSteer = (entry: ThreadTurnQueueEntry) => Promise<ThreadTurnQueueStartResult | "retry" | undefined>;
+
+// The id survives a quiet restart. An entry without its owner's in-memory
+// guard must go back for evaluation, never send its saved prompt unchecked.
+const GUARDED_ENTRY_PREFIX = "thread-turn:guarded:";
+type DispatchGuard = {
+  prepare: () => Promise<boolean>;
+  current: () => boolean;
+};
 
 export class ThreadTurnQueueDispatchRefused extends Error {}
 /** The owning feature withdrew this delivery before it reached the provider. */
@@ -619,6 +629,7 @@ function restoreAfter(
 }
 
 export class ThreadTurnQueue {
+  private readonly dispatchGuards = new Map<string, DispatchGuard>();
   private readonly queuedEntries = new Map<string, ThreadTurnFifo>();
   // Controls can replace or release a row's current hold. Retain only the
   // original held admission intent until cancellation or native acceptance;
@@ -708,7 +719,7 @@ export class ThreadTurnQueue {
   async submitSteer(
     input: Omit<ThreadTurnQueueEntry, "id" | "createdAt" | "delivery" | "agentMessages"> &
       Partial<Pick<ThreadTurnQueueEntry, "id" | "createdAt">>,
-    options?: { deferStart?: boolean; onAdmission?: () => void },
+    options?: { deferStart?: boolean; onAdmission?: () => void; guard?: DispatchGuard },
   ): Promise<ThreadTurnQueueSubmissionResult> {
     return await this.withDispatchSuspended(input, async () => {
       this.assertAdmission();
@@ -716,9 +727,11 @@ export class ThreadTurnQueue {
       const fifo = this.fifoFor(key);
       const queue = fifo.entries;
       const holdReason = this.joiningHoldReason(key, input);
+      const guard = options?.guard;
+      if (guard && input.id !== undefined) throw new Error("Guarded deliveries require a queue-owned id");
       const entry: ThreadTurnQueueEntry = {
         ...input,
-        id: input.id ?? `thread-turn:${randomUUID()}`,
+        id: input.id ?? `${guard ? GUARDED_ENTRY_PREFIX : "thread-turn:"}${randomUUID()}`,
         createdAt: input.createdAt ?? this.now(),
         delivery: "queued-steer",
         ...(holdReason ? { manualReleaseRequired: true, holdReason } : {}),
@@ -737,7 +750,7 @@ export class ThreadTurnQueue {
       }
       let heldWaitState: ProviderConcurrencyWaitState | undefined;
       if (
-        !options?.deferStart
+        !guard && !options?.deferStart
         && !hasWaitingEntry(queue)
         && this.dispatchSuspensions.get(key) === 1
         && !this.admissions.has(key)
@@ -773,6 +786,7 @@ export class ThreadTurnQueue {
       const queuedEntry = heldWaitState
         ? { ...baseQueued, concurrencyWait: heldWaitState }
         : baseQueued;
+      if (guard) this.dispatchGuards.set(entry.id, guard);
       fifo.insert(queuedEntry);
       options?.onAdmission?.();
       const position = queue.length;
@@ -784,6 +798,7 @@ export class ThreadTurnQueue {
   close(): void {
     this.closed = true;
     this.heldAdmissionReasons.clear();
+    this.dispatchGuards.clear();
     for (const timer of this.drainTimers.values()) clearImmediate(timer);
     this.drainTimers.clear();
     for (const [key, info] of this.preAdmittedSlots) {
@@ -1962,9 +1977,10 @@ export class ThreadTurnQueue {
     // The head and the agent messages waiting right behind it that can share
     // its delivery. The head starts its own group: everything before it is
     // paused, and a paused row ends a run.
-    const plannedSize = planQueuedDeliveries(queue.slice(index), { maxGroups: 1 })[0]?.entryIds.length ?? 1;
+    const window = queue.slice(index, index + COMBINED_DELIVERY_MAX_MESSAGES);
+    const plannedSize = planQueuedDeliveries(window, { maxGroups: 1 })[0]?.entryIds.length ?? 1;
     const freshSlotIndex = this.options.needsFreshDispatchSlot
-      ? queue.slice(index, index + plannedSize).findIndex(this.options.needsFreshDispatchSlot)
+      ? window.slice(0, plannedSize).findIndex(this.options.needsFreshDispatchSlot)
       : -1;
     const size = freshSlotIndex < 0 ? plannedSize : Math.max(1, freshSlotIndex);
     const removed = fifo.remove(index, size);
@@ -1984,7 +2000,7 @@ export class ThreadTurnQueue {
       if (queue.length > 0) this.scheduleDrain(key);
       return "none";
     }
-    const next = combineQueuedDelivery(members);
+    const next = members[0]!;
     const holdRevision = this.heldQueues.get(key)?.revision;
     let accepted = false;
     try {
@@ -1997,8 +2013,8 @@ export class ThreadTurnQueue {
         let delivered = false;
         try {
           const refreshed = this.prepareDeliveryMembers(members);
-          const deliveryMembers = refreshed ? await refreshed : members;
-          const result = await send(refreshed ? combineQueuedDelivery(deliveryMembers) : next);
+          const deliveryMembers = refreshed ? (await refreshed)() : members;
+          const result = await send(combineQueuedDelivery(deliveryMembers));
           const admission = this.admissions.get(key);
           if (admission?.phase !== "starting" || admission.attempt !== attempt) return "none";
           if (!result || result === "retry") {
@@ -2056,7 +2072,7 @@ export class ThreadTurnQueue {
       // Cover every waiting input before a blocked observer can cancel this
       // row and await a drain, including when that observer rejects.
       await this.holdQueue(key, normalized.message, { keepHeld: true });
-      const held = this.findQueuedEntry(next.id)?.entry;
+      const held = this.findQueuedEntry(members[0]!.id)?.entry;
       // Hold observers can cancel, release or replace this row's review.
       // Their newer publication must not be overwritten by the old refusal.
       if (held?.manualReleaseRequired && held.holdReason === normalized.message) {
@@ -2167,24 +2183,51 @@ export class ThreadTurnQueue {
     }
   }
 
-  private prepareDeliveryMembers(members: readonly ThreadTurnQueueEntry[]): Promise<ThreadTurnQueueEntry[]> | undefined {
+  /** Finish all asynchronous preparation before checking any member's final
+   * evidence. Keep the retry list in step with what actually reached send. */
+  private prepareDeliveryMembers(members: ThreadTurnQueueEntry[]): Promise<() => ThreadTurnQueueEntry[]> | undefined {
     const prepare = this.options.prepareInput;
-    if (!prepare) return undefined;
+    const guarded = members.some((member) => member.id.startsWith(GUARDED_ENTRY_PREFIX));
+    if (!prepare && !guarded) return undefined;
     const rejectUnsent = (error: unknown): never => {
       this.options.onDispatchNotSent?.(members);
       throw error;
     };
     let inputs;
     try {
-      inputs = members.map(prepare);
+      inputs = members.map((member) => prepare?.(member));
     } catch (error) {
       return rejectUnsent(error);
     }
-    if (!inputs.some(Boolean)) return undefined;
+    if (!guarded && !inputs.some(Boolean)) return undefined;
     return Promise.all(members.map(async (member, index) => {
       const input = inputs[index];
       return input ? { ...member, input: await input } : member;
-    })).catch(rejectUnsent);
+    })).then(async (prepared) => {
+      if (!guarded) return () => prepared;
+      const checks = await Promise.all(members.map(async ({ id }) => {
+        if (!id.startsWith(GUARDED_ENTRY_PREFIX)) return undefined;
+        const guard = this.dispatchGuards.get(id);
+        return guard && await guard.prepare() ? guard.current : () => false;
+      }));
+      return () => {
+        const rejected: ThreadTurnQueueEntry[] = [];
+        const delivery = prepared.filter((_, index) => {
+          if (checks[index]?.() !== false) return true;
+          rejected.push(members[index]!);
+          return false;
+        });
+        if (!rejected.length) return delivery;
+        const ids = new Set(rejected.map(({ id }) => id));
+        members.splice(0, members.length, ...members.filter((member) => !ids.has(member.id)));
+        for (const entry of rejected) {
+          this.recentlyAdmittedEntries.delete(entry.id);
+          void this.emit({ type: "cancelled", entry, recheck: true }).catch(() => undefined);
+        }
+        if (!members.length) throw new ThreadTurnQueueDispatchCancelled("Queued evidence changed");
+        return delivery;
+      };
+    }).catch(rejectUnsent);
   }
 
   private async startEntry(
@@ -2192,7 +2235,7 @@ export class ThreadTurnQueue {
     options?: {
       deferFailureEvent?: boolean;
       /** The queued entries a combined `entry` delivers; each is reported. */
-      members?: readonly ThreadTurnQueueEntry[];
+      members?: ThreadTurnQueueEntry[];
     },
   ): Promise<ThreadTurnQueueStartResult> {
     if (!options?.members) {
@@ -2209,8 +2252,8 @@ export class ThreadTurnQueue {
     let accepted: ThreadTurnQueueStartResult | undefined;
     try {
       const refreshed = this.prepareDeliveryMembers(members);
-      const deliveryMembers = refreshed ? await refreshed : members;
-      const delivery = refreshed ? combineQueuedDelivery(deliveryMembers) : entry;
+      const deliveryMembers = refreshed ? (await refreshed)() : members;
+      const delivery = combineQueuedDelivery(deliveryMembers);
       const result = await this.options.startTurn(delivery);
       accepted = result;
       const admission = this.applyAdmission(key, { type: "acknowledge", attempt, turnId: result.turnId });
@@ -2523,6 +2566,7 @@ export class ThreadTurnQueue {
   }
 
   private async emit(event: ThreadTurnQueueLifecycleEvent): Promise<void> {
+    if (event.type === "started" || event.type === "cancelled") this.dispatchGuards.delete(event.entry.id);
     await this.options.onLifecycle?.(event);
   }
 
@@ -2538,7 +2582,9 @@ export class ThreadTurnQueue {
     let failure: { error: unknown } | undefined;
     for (const member of members) {
       try {
-        await this.emit(event(member));
+        const notification = event(member);
+        if (notification.type === "terminal" && member !== members.at(-1)) notification.moreMembers = true;
+        await this.emit(notification);
       } catch (error) {
         failure ??= { error };
       }

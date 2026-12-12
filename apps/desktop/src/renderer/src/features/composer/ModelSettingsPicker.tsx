@@ -23,6 +23,11 @@ import { CheckIcon, ChevronDownIcon, ChevronRightIcon, HistoryIcon, LightningIco
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import {
   CODEX_SPEED_DESCRIPTIONS,
+  PERSISTENT_EFFORT,
+  PERSISTENT_EFFORT_DESCRIPTION,
+  PERSISTENT_ONLY_EFFORT_NOTE,
+  effortAfterPersistent,
+  effortBar,
   effortMeterHeights,
   effortStopLabelled,
   heldPanelFoot,
@@ -160,6 +165,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const anchorRef = useRef<{ left: number; foot: number }>(undefined);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const lastEffortLevelRef = useRef<string>(undefined);
   const panelRef = useRef<HTMLDivElement>(null);
   // Set by a Tab keydown inside the panel, read by the blur it causes.
   const tabbedRef = useRef(false);
@@ -298,13 +304,18 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
     }
   }, [open, placement, portalled]);
 
-  const effortIndex = props.effort ? props.effort.stops.indexOf(props.effort.value ?? "") : -1;
+  const effortLevels = props.effort ? effortBar(props.effort.stops).levels : [];
+  const effortIndex = props.effort ? effortLevels.indexOf(props.effort.value ?? "") : -1;
   const effortIsDefault = Boolean(props.effort?.defaultOption)
     && props.effort?.value === props.effort?.defaultOption?.value;
+  // Persistent is not a level, so the pill names it without a meter.
+  const effortIsPersistent = props.effort?.value === PERSISTENT_EFFORT;
+  // Turning Persistent off returns to the level chosen before it.
+  if (effortIndex >= 0) lastEffortLevelRef.current = effortLevels[effortIndex];
   const effortText = !props.effort
     ? undefined
     : effortIndex >= 0
-      ? props.effort.stops[effortIndex]
+      ? effortLevels[effortIndex]
       : effortIsDefault
         ? props.effort.defaultOption?.label.toLowerCase()
         : props.effort.value || undefined;
@@ -411,7 +422,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
             {showRecents && recents ? (
               <div className="model-settings__recent">{recents.content(closeAndFocus)}</div>
             ) : (
-              <PanelSections props={props} />
+              <PanelSections lastEffortLevel={lastEffortLevelRef.current} props={props} />
             )}
           </div>
         </div>
@@ -426,7 +437,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
             </div>
           ) : null}
           <div className="model-settings__main">
-            <PanelSections props={props} />
+            <PanelSections lastEffortLevel={lastEffortLevelRef.current} props={props} />
           </div>
         </>
       )}
@@ -495,8 +506,8 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
         <span className="model-settings__pill-model">{props.model.label}</span>
         {" "}
         {showEffortInPill && props.effort ? (
-          <span className="model-settings__pill-effort">
-            <EffortMeter count={props.effort.stops.length} index={effortIndex} />
+          <span className={`model-settings__pill-effort${effortIsPersistent ? " is-persistent" : ""}`}>
+            {effortIsPersistent ? null : <EffortMeter count={effortLevels.length} index={effortIndex} />}
             <span>{effortText}</span>
           </span>
         ) : null}
@@ -537,14 +548,14 @@ function EffortMeter(props: { count: number; index: number }) {
   );
 }
 
-function PanelSections({ props }: { props: ModelSettingsPickerProps }) {
+function PanelSections({ props, lastEffortLevel }: { props: ModelSettingsPickerProps; lastEffortLevel?: string }) {
   const speed = props.speed;
   const showSpeed = Boolean(speed && (speed.options.length > 1 || speed.lockedReason));
   const showEffort = Boolean(props.effort && (props.effort.stops.length > 0 || props.effort.defaultOption));
   return (
     <>
       <ModelList model={props.model} />
-      {showEffort && props.effort ? <EffortSection effort={props.effort} /> : null}
+      {showEffort && props.effort ? <EffortSection effort={props.effort} lastLevel={lastEffortLevel} /> : null}
       {showSpeed && speed ? <SpeedSection speed={speed} /> : null}
     </>
   );
@@ -885,17 +896,31 @@ function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
   );
 }
 
-function EffortSection({ effort }: { effort: NonNullable<ModelSettingsPickerProps["effort"]> }) {
-  const count = effort.stops.length;
-  const index = effort.stops.indexOf(effort.value ?? "");
+function EffortSection({ effort, lastLevel }: {
+  effort: NonNullable<ModelSettingsPickerProps["effort"]>;
+  lastLevel?: string;
+}) {
+  const { levels, persistent } = effortBar(effort.stops);
+  const count = levels.length;
+  const index = levels.indexOf(effort.value ?? "");
   const [preview, setPreview] = useState<number>();
+  const persistentNoteId = useId();
   const shown = preview ?? index;
   const isDefault = Boolean(effort.defaultOption) && effort.value === effort.defaultOption?.value;
+  const isPersistent = effort.value === PERSISTENT_EFFORT;
+  // With no level and no model default to return to, a chosen Persistent is
+  // the only effort the model offers: it shows as fixed, not as a switch.
+  const effortOffPersistent = isPersistent
+    ? effortAfterPersistent(levels, lastLevel, effort.defaultOption?.value)
+    : PERSISTENT_EFFORT;
+  const persistentFixed = effortOffPersistent === undefined;
   const heading = shown >= 0
-    ? effort.stops[shown]
+    ? levels[shown]
     : isDefault
       ? effort.defaultOption?.label
-      : effort.value;
+      : isPersistent
+        ? "Persistent"
+        : effort.value;
 
   return (
     <section aria-label="Effort" className="model-settings__section model-settings__effort">
@@ -926,19 +951,42 @@ function EffortSection({ effort }: { effort: NonNullable<ModelSettingsPickerProp
             dataAttribute="effort"
             disabled={effort.disabled}
             labelled={(stop, chosen) => effortStopLabelled(stop, count, chosen)}
-            stops={effort.stops.map((stop) => ({ key: stop, tick: stop }))}
+            stops={levels.map((stop) => ({ key: stop, tick: stop }))}
             value={index}
-            valueText={index >= 0 ? effort.stops[index]!
+            valueText={index >= 0 ? levels[index]!
               : isDefault ? effort.defaultOption?.label ?? ""
+              : isPersistent ? "Persistent"
               : effort.value || "Not set"}
             onCommit={(stop) => {
-              const value = effort.stops[stop];
+              const value = levels[stop];
               if (value !== undefined && value !== effort.value) effort.onChange(value);
             }}
             onPreviewChange={setPreview}
           />
         ) : null}
       </div>
+      {persistent ? (
+        <div className="model-settings__persistent">
+          <button
+            aria-describedby={persistentNoteId}
+            aria-pressed={isPersistent}
+            className={`model-settings__persistent-toggle${isPersistent ? " is-on" : ""}`}
+            disabled={effort.disabled || persistentFixed}
+            type="button"
+            onClick={() => {
+              if (effortOffPersistent !== undefined) effort.onChange(effortOffPersistent);
+            }}
+          >
+            <span aria-hidden="true" className="model-settings__persistent-switch" />
+            Persistent
+          </button>
+          <p className="model-settings__persistent-note" id={persistentNoteId}>
+            {persistentFixed
+              ? `${PERSISTENT_EFFORT_DESCRIPTION} ${PERSISTENT_ONLY_EFFORT_NOTE}`
+              : PERSISTENT_EFFORT_DESCRIPTION}
+          </p>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -1027,7 +1075,7 @@ export function ModelSettingsQuickList(props: {
   if (rows.length === 0) return null;
   const tabbable = rows.find((row) => row.selected)?.key ?? rows[0]?.key;
   const renderRow = (row: ModelSettingsQuickRow) => {
-    const stops = row.effortStops ?? [];
+    const stops = row.effort === PERSISTENT_EFFORT ? [] : effortBar(row.effortStops ?? []).levels;
     return (
       <button
         aria-description={row.detail}
@@ -1057,7 +1105,7 @@ export function ModelSettingsQuickList(props: {
           ) : null}
           <span className="model-settings__quick-model">{row.model}</span>
           {row.effort ? (
-            <span className="model-settings__pill-effort">
+            <span className={`model-settings__pill-effort${row.effort === PERSISTENT_EFFORT ? " is-persistent" : ""}`}>
               {stops.length > 0 ? <EffortMeter count={stops.length} index={stops.indexOf(row.effort)} /> : null}
               <span>{row.effort}</span>
             </span>

@@ -125,6 +125,7 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
       listenHost: { value: listenHost, source: "config" },
       listenPort: { value: listenPort, source: "config" },
       compressionEnabled: { value: true, source: "default" },
+      resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },
@@ -488,7 +489,7 @@ window.tailscaleAuditFixture = {
                 kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
               } } },
           ] : config.scenario === "outpost-proxies" ? [
-            { id: OUTPOST_PROXY_PEER_ID, label: "Docker smoke outpost", role: "client", status: "connected",
+            { id: OUTPOST_PROXY_PEER_ID, label: "Docker smoke outpost", canRevoke: true, role: "client", status: "connected",
               capabilities: ["remote_window"], permissionRole: "contained", host: { outpost: {
                 kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
               } } },
