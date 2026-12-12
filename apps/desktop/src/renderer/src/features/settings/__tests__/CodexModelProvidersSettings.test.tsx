@@ -84,6 +84,9 @@ function renderSettings(
   }));
   const scanCodexModelProviderImports = vi.fn(async () => scan ?? { candidates: [], skipped: [] });
   const desktopApi = {
+    readFederationHealth: async () => ({ health: { peers: [
+      { id: "outpost", label: "Build runner", status: "connected", host: { outpost: { kind: "outpost" } } },
+    ] } }),
     setCodexModelProviderApiKey,
     createApiKey,
     testCodexModelProvider,
@@ -114,6 +117,21 @@ function renderSettings(
     scanCodexModelProviderImports,
   };
 }
+
+it("saves selected Outposts with a Codex provider and never exposes a managed endpoint for editing", async () => {
+  const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
+  const { onSave } = renderSettings([refuseless, {
+    ...refuseless, id: "managed", name: "Managed", managedByGateway: "gateway", baseUrl: "http://egress/secret/v1",
+  }], undefined, undefined, snapshot);
+  expect(screen.queryByText(/secret/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  fireEvent.click(screen.getByText("Selected"));
+  fireEvent.click(await screen.findByRole("switch", { name: /Build runner/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+  await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.any(Array), [
+    expect.objectContaining({ codexProviderId: "refuseless", authorizedPeerId: "outpost", upstreamUrl: "" }),
+  ]));
+});
 
 const mathos: DesktopCodexModelProvider = {
   id: "mathos",

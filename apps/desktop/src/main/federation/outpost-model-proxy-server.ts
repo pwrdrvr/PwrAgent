@@ -247,6 +247,11 @@ export class OutpostModelProxyListener {
     });
   }
 
+  retainRoutes(allowed: (route: ActiveOutpostProxyRoute) => boolean): void {
+    const retained = this.routes.filter(allowed);
+    if (retained.length !== this.routes.length) this.updateRoutes(retained);
+  }
+
   updateRoutes(nextRoutes: readonly ActiveOutpostProxyRoute[]): void {
     const previousById = new Map(this.routes.map((route) => [route.id, route]));
     const nextById = new Map(nextRoutes.map((route) => [route.id, route]));

@@ -1894,8 +1894,11 @@ function SettingsSectionBody(props: {
       onSaveUsageAccountGroups={async (usageAccountGroups) => {
         return await props.settings.writeConfig({ models: { usageAccountGroups } });
       }}
-      onSaveCodexModelProviders={async (providers) => {
-        return await props.settings.writeConfig({ models: { codex: { providers } } });
+      onSaveCodexModelProviders={async (providers, outpostModelProxies) => {
+        return await props.settings.writeConfig({
+          models: { codex: { providers } },
+          ...(outpostModelProxies ? { federation: { outpostModelProxies } } : {}),
+        });
       }}
       onSaveCodexSkillProfiles={async (skillProfiles) => {
         return await props.settings.writeConfig({ models: { codex: { skillProfiles } } });

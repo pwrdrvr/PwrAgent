@@ -91,6 +91,8 @@ export const DATA_NAMED_COMPONENTS = {
   GithubEnterpriseHostsSettings: "One row per configured host.",
   KeyboardSettings: "Shortcut groups are named from the keyboard action catalog.",
   ManagedMcpConnectionRow: "Per-connection switches are named after the connection.",
+  OutpostModelProxiesSettings: "Access switches are named after enrolled Outposts.",
+  ProviderOutposts: "One sharing switch per enrolled Outpost.",
   ProviderModelDefaultField: "One row per backend, named from the backend list.",
   PwrAgentProfileCard: "Each profile's switch is named after the profile.",
   SavedPromptsSettings: "Groups are named after projects.",

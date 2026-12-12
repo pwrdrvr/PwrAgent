@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import { chooseSelectOption } from "../../../test/select";
 import { OutpostModelProxiesSettings } from "../OutpostModelProxiesSettings";
 
 afterEach(() => {
@@ -94,6 +95,33 @@ const PEERS: FederationPeerSummary[] = [
 ];
 
 describe("OutpostModelProxiesSettings", () => {
+  it("saves both grants and a provider reference without copying credentials or requesting a snippet", async () => {
+    const snapshot = makeSnapshot();
+    snapshot.models = { codex: { providers: [
+      { id: "shared", name: "Shared", baseUrl: "https://example.org/v1", hasApiKey: true },
+    ] } } as DesktopSettingsSnapshot["models"];
+    const save = vi.fn().mockResolvedValue(true);
+    const generate = vi.fn();
+    render(<OutpostModelProxiesSettings
+      snapshot={snapshot}
+      peers={[...PEERS, { ...PEERS[0]!, id: "second", label: "Other Outpost", status: "disconnected" }]}
+      desktopApi={{ setOutpostModelProxyPlaceholder: generate }}
+      saving={false}
+      onWriteConfig={save}
+      onSettingsChanged={vi.fn()}
+    />);
+    fireEvent.click(screen.getByRole("button", { name: "Add Outpost proxy" }));
+    chooseSelectOption(screen.getByRole("combobox", { name: "Codex provider" }), /Shared/);
+    fireEvent.click(screen.getByRole("switch", { name: /Other Outpost/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Save proxy" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0]![0].federation.outpostModelProxies).toMatchObject([
+      { authorizedPeerId: PEER_ID, additionalPeerIds: ["second"], codexProviderId: "shared" },
+    ]);
+    expect(JSON.stringify(save.mock.calls)).not.toContain("example.org");
+    expect(generate).not.toHaveBeenCalled();
+  });
+
   it("surfaces actionable degraded errors and triggers Retry listeners", async () => {
     const reconcile = vi.fn().mockResolvedValue({
       proxies: [
@@ -261,6 +289,7 @@ describe("OutpostModelProxiesSettings", () => {
     rerenderRef.current = rendered.rerender;
 
     fireEvent.click(screen.getByRole("button", { name: "Add Outpost proxy" }));
+    fireEvent.click(screen.getByText("Generate new"));
     fireEvent.change(screen.getByPlaceholderText("Refuseless"), { target: { value: "Refuseless" } });
     fireEvent.change(screen.getByPlaceholderText("https://api.example.com/v1"), {
       target: { value: "https://api.refuseless.invalid/v1" },

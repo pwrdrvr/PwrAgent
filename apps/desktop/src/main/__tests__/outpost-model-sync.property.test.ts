@@ -1,0 +1,112 @@
+import fc from "fast-check";
+import { expect, it, vi } from "vitest";
+import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
+import { FederationRouter } from "@pwragent/federation/federation-router";
+import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
+import { OUTPOST_SYNC_CAPABILITY, OUTPOST_SYNC_METHOD, OutpostModelSync, registerOutpostModelSync } from "../federation/outpost-model-sync";
+import { mergeOutpostProviders } from "../settings/outpost-model-providers";
+import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+
+const row = { id: "proxy", name: "Shared", port: 8787, placeholder: "ph_example_123456" };
+
+it("requires the direct pinned gateway, full sender role, Outpost receiver and negotiated capability together", async () => {
+  const flags = [false, true];
+  for (const full of flags) for (const direct of flags) for (const granted of flags)
+    for (const pinned of ["gateway", "other", undefined]) {
+      const router = new FederationRouter({
+        localInstanceId: "outpost",
+        peerRole: () => full ? "full" : "contained",
+        trustedRelayPeerId: () => "gateway",
+        methodCapabilities: { [OUTPOST_SYNC_METHOD]: OUTPOST_SYNC_CAPABILITY },
+      });
+      router.registerConnection({ peerId: "gateway", sendEnvelope: () => undefined,
+        capabilities: granted ? [OUTPOST_SYNC_CAPABILITY] : [] });
+      const replace = vi.fn().mockResolvedValue("synced");
+      registerOutpostModelSync(router, { pinnedGatewayOnOutpost: () => pinned, replace });
+      await router.routeEnvelope({ sourcePeerId: "gateway", envelope: {
+        kind: "request", id: "apply", protocolVersion: FEDERATION_PROTOCOL_VERSION, createdAt: 1,
+        sourceInstanceId: direct ? "gateway" : "sibling", targetInstanceId: "outpost",
+        method: OUTPOST_SYNC_METHOD, params: [row],
+      } });
+      expect(replace.mock.calls).toEqual(full && direct && granted && pinned === "gateway" ? [["gateway", [row]]] : []);
+    }
+});
+
+it("constructs a fixed Docker endpoint, ignores extra fields and preserves unrelated providers", () => {
+  const local = { id: "private", name: "Private", baseUrl: "https://local.invalid/v1", apiKeyId: "ak_refuseless_1234" };
+  const { providers } = mergeOutpostProviders("host", [{ ...row, baseUrl: local.baseUrl, apiKeyId: "local" }], [local]);
+  expect(providers).toEqual([local, { id: row.id, name: row.name, managedByGateway: "host",
+    baseUrl: "http://pwragent-outpost-egress:8787/ph_example_123456/v1" }]);
+  const { managedByGateway: _owner, ...manual } = providers[1]!;
+  expect(mergeOutpostProviders("host", [row], [local, manual]).providers).toEqual(providers);
+  expect(mergeOutpostProviders("other", [], providers).providers).toEqual(providers);
+  expect(mergeOutpostProviders("host", [{ ...row, id: "private" }], providers)).toEqual({
+    result: { conflicts: ["private"] }, providers: [local],
+  });
+  for (const invalid of [{ port: -1 }, { placeholder: "ph_bad/segment" }, { id: "bad id" }]) {
+    expect(() => mergeOutpostProviders("host", [{ ...row, ...invalid }], providers)).toThrow();
+  }
+});
+
+it("latest desired snapshot wins across failed, delayed and superseded acknowledgements", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.record({
+    peer: fc.constantFrom("a", "b"), grant: fc.boolean(), offline: fc.boolean(), fail: fc.boolean(),
+  }), { minLength: 1, maxLength: 14, size: "max" }), async (scheduler, edits) => {
+    const expected = new Map<string, string>();
+    const sync = new OutpostModelSync(async (peer, rows) => {
+      const result = rows[0]?.name === "fail" ? "failed" : "synced";
+      return await scheduler.schedule(Promise.resolve(result), peer);
+    }, () => {});
+    for (const { peer, grant, offline, fail } of edits) {
+      sync.update(peer, offline ? "offline" : grant ? [{ ...row, name: fail ? "fail" : "ok" }] : []);
+      expected.set(peer, offline ? "offline" : grant && fail ? "failed" : "synced");
+    }
+    await drainSchedulerUntil(scheduler, () => scheduler.count() === 0
+      && [...expected.keys()].every((peer) => sync.status(peer) !== "pending"));
+    for (const [peer, status] of expected) expect(sync.status(peer)).toBe(status);
+  }), { numRuns: dstRunCount(10) });
+});
+
+it("delivers an authoritative empty snapshot after offline removal over the Federation RPC channel", async () => {
+  const router = new FederationRouter({
+    localInstanceId: "outpost",
+    methodCapabilities: { [OUTPOST_SYNC_METHOD]: OUTPOST_SYNC_CAPABILITY },
+  });
+  const rpc = new FederationRpcEndpoint({
+    localInstanceId: "gateway",
+    remoteInstanceId: "outpost",
+    sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "gateway" }); },
+  });
+  router.registerConnection({ peerId: "gateway", capabilities: [OUTPOST_SYNC_CAPABILITY],
+    sendEnvelope: (reply) => { rpc.receiveEnvelope(reply); } });
+  let providers: ReturnType<typeof mergeOutpostProviders>["providers"] = [];
+  registerOutpostModelSync(router, {
+    pinnedGatewayOnOutpost: () => "gateway",
+    replace: async (gateway, rows) => {
+      const merged = mergeOutpostProviders(gateway, rows, providers);
+      providers = merged.providers;
+      return merged.result;
+    },
+  });
+  let done!: () => void;
+  const sync = new OutpostModelSync(async (_peer, rows) =>
+    await rpc.request({ method: OUTPOST_SYNC_METHOD, params: rows }), () => done());
+  const apply = (rows: typeof row[]) => new Promise<void>((resolve) => {
+    done = resolve;
+    sync.update("outpost", rows);
+  });
+  await apply([row]);
+  expect(sync.snapshot("outpost")).toMatchObject({ provisioning: "synced", provisionedAt: expect.any(Number) });
+  expect(providers[0]?.baseUrl).toContain(row.placeholder);
+  await apply([{ ...row, port: 8910 }]);
+  expect(providers[0]?.baseUrl).toContain(":8910/");
+  sync.update("outpost", "offline");
+  expect(sync.status("outpost")).toBe("offline");
+  const local = { id: "private", name: "Private", baseUrl: "https://local.invalid/v1" };
+  providers.push(local);
+  await apply([row, { ...row, id: "private" }]);
+  expect(sync.snapshot("outpost", row.id).provisioning).toBe("synced");
+  expect(sync.snapshot("outpost", "private").provisioning).toBe("conflict");
+  await apply([]);
+  expect(providers).toEqual([local]);
+});

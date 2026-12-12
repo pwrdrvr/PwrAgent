@@ -50,9 +50,12 @@ import { OUTPOST_HOST_POLICY_CAPABILITY, OUTPOST_HOST_POLICY_METHOD, type Federa
 import { decodeOutpostHostPolicy, OUTPOST_HOST_POLICY_METHOD_CAPABILITIES, projectOutpostHostPolicy,
   registerOutpostHostPolicyHandler } from "./outpost-host-policy";
 import {
+  expandOutpostProxyGrants,
   OutpostModelProxyManager,
   type OutpostModelProxyPeerCheck,
 } from "./outpost-model-proxy-manager";
+import { OUTPOST_SYNC_CAPABILITY, OUTPOST_SYNC_METHOD, OutpostModelSync, registerOutpostModelSync,
+  type ProxyDeclaration } from "./outpost-model-sync";
 import type { OutpostModelProxyRuntimeSnapshot } from "@pwragent/shared/outpost-model-proxy";
 import { applicationHost as app, getOwnerHostServices, type RendererEventSink } from "../owner-host";
 import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
@@ -881,6 +884,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "peer_roles_v1",
   "member_role_declaration_v1",
   OUTPOST_HOST_POLICY_CAPABILITY,
+  OUTPOST_SYNC_CAPABILITY,
   "contained_messaging_upload_v1",
   // Federation is a same-operator trust domain and turn_control already
   // permits code execution via agent turns, so the direct shell defaults to
@@ -2004,12 +2008,21 @@ export class DesktopFederationRuntime {
   private ptyService?: FederationPtyService;
   private services?: FederationServices;
   private readonly serviceForwarder = new FederationServiceForwarder();
+  private readonly outpostSync = new OutpostModelSync(async (peer, rows) => {
+    if (!this.canProvisionOutpost(peer)) return "failed";
+    return await this.rpcFor({ scope: "remote", instanceId: peer }).request({
+      method: OUTPOST_SYNC_METHOD, params: rows, timeoutMs: 10_000,
+    });
+  }, () => this.publishHealthChanged());
+
   private readonly outpostModelProxyManager = new OutpostModelProxyManager({
     readConfigs: () => this.readConfiguredOutpostModelProxies(),
     readPlaceholder: (proxyId) =>
       getDesktopSettingsService().readOutpostModelProxyPlaceholder(proxyId),
     readPlaceholders: () =>
-      getDesktopSettingsService().readOutpostModelProxyPlaceholders(),
+      getDesktopSettingsService().prepareOutpostModelProxyPlaceholders(true, this.enrolledOutposts()),
+    sync: (byPeer) => this.syncOutpostProxies(byPeer),
+    provisioning: (peer, id) => this.outpostSync.snapshot(peer, id),
     resolveApiKey: (proxy) =>
       getDesktopSettingsService().resolveOutpostModelProxyApiKey(proxy),
     readFederationGate: () => this.readOutpostModelProxyGate(),
@@ -2568,6 +2581,7 @@ export class DesktopFederationRuntime {
     this.parked = false;
     this.shortNames.dispose();
     await this.cloudflareGateway.stop();
+    this.outpostSync.reset();
     await this.outpostModelProxyManager.stop();
     this.connectionAttempt = undefined;
     for (const peer of this.shutdown.snapshot()) this.shutdown.disconnected(peer.instanceId);
@@ -2960,6 +2974,9 @@ export class DesktopFederationRuntime {
     | { allowed: true }
     | { allowed: false; reason: "federation_disabled" | "standby"; detail: string } {
     const config = this.readRuntimeConfig();
+    if (localMemberRole() === "contained") {
+      return { allowed: false, reason: "federation_disabled", detail: "Only a full host can serve Outpost model proxies." };
+    }
     if (config.mode === "disabled") {
       return {
         allowed: false,
@@ -3031,12 +3048,38 @@ export class DesktopFederationRuntime {
     return { authorized: false, code: "peer_not_enrolled" };
   }
 
+  private enrolledOutposts(): string[] {
+    if (!isAppStateInitialized()) return [];
+    return this.store().listPeers().filter((peer) =>
+      peer.host?.outpost?.kind === "outpost" && !peer.revokedAt && peer.status !== "revoked"
+      && peer.id !== this.gatewayInstanceId).map((peer) => peer.id);
+  }
+
+  private canProvisionOutpost(id: string): boolean {
+    if (localMemberRole() !== "full" || !isAppStateInitialized() || !this.readOutpostModelProxyGate().allowed
+      || id === this.gatewayInstanceId || !this.router?.getConnection(id)?.capabilities.includes(OUTPOST_SYNC_CAPABILITY)) {
+      return false;
+    }
+    const peer = this.store().getPeer(id);
+    return peer?.host?.outpost?.kind === "outpost" && !peer.revokedAt && peer.status !== "revoked";
+  }
+
+  private syncOutpostProxies(byPeer: Map<string, ProxyDeclaration[]>): void {
+    if (!isAppStateInitialized() || localMemberRole() !== "full") return;
+    // Even an empty snapshot matters when the last grant was removed offline.
+    for (const peer of this.store().listPeers()) {
+      if (peer.host?.outpost?.kind !== "outpost" && !byPeer.has(peer.id)) continue;
+      this.outpostSync.update(peer.id, !this.router?.getConnection(peer.id) ? "offline"
+        : this.canProvisionOutpost(peer.id) ? byPeer.get(peer.id) ?? [] : "manual");
+    }
+  }
+
   private readConfiguredOutpostModelProxies() {
     try {
       const settings = getDesktopSettingsService();
-      return typeof settings.resolveOutpostModelProxies === "function"
-        ? settings.resolveOutpostModelProxies()
-        : [];
+      const proxies = settings.resolveOutpostModelProxies?.() ?? [];
+      return expandOutpostProxyGrants(proxies, settings.resolveCodexModelProviders?.() ?? [],
+        proxies.some((proxy) => proxy.allOutposts) ? this.enrolledOutposts() : []);
     } catch {
       return [];
     }
@@ -3046,12 +3089,13 @@ export class DesktopFederationRuntime {
     affectedPeerIds?: Iterable<string>,
   ): void {
     const configured = this.readConfiguredOutpostModelProxies();
-    if (configured.length === 0) {
+    if (configured.length === 0 && !this.outpostModelProxyManager.snapshot().proxies.length) {
       return;
     }
     if (affectedPeerIds !== undefined) {
       const affected = affectedPeerIds instanceof Set ? affectedPeerIds : new Set(affectedPeerIds);
-      if (affected.size === 0 || !configured.some((proxy) => affected.has(proxy.authorizedPeerId))) {
+      if (affected.size === 0 || (!configured.some((proxy) => affected.has(proxy.authorizedPeerId))
+        && !this.outpostModelProxyManager.snapshot().proxies.some((proxy) => affected.has(proxy.authorizedPeerId)))) {
         return;
       }
     }
@@ -5364,6 +5408,7 @@ export class DesktopFederationRuntime {
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
         ...OUTPOST_HOST_POLICY_METHOD_CAPABILITIES,
+        [OUTPOST_SYNC_METHOD]: OUTPOST_SYNC_CAPABILITY,
         [FEDERATION_MEMBER_ROLE_DECLARE_METHOD]: "member_role_declaration_v1",
         [FEDERATION_PROBE_ROUTE_METHOD]: "peer_roles_v1",
         ...FEDERATION_BACKEND_METHOD_CAPABILITIES,
@@ -5401,6 +5446,12 @@ export class DesktopFederationRuntime {
     });
     router.registerHandler(FEDERATION_PEER_ROLE_METHOD, (envelope) => ({ role: this.peerRole(envelope.sourceInstanceId) }));
     registerOutpostHostPolicyHandler(router, () => this.localOutpostHostPolicy());
+    registerOutpostModelSync(router, {
+      pinnedGatewayOnOutpost: () => !this.stopping && this.localHostInfo?.outpost?.kind === "outpost"
+        && this.gatewayInstanceId && this.gatewayInstanceId === desktopFederationState.read("gatewayInstanceId")
+        && desktopFederationState.read("gatewayPublicKey") ? this.gatewayInstanceId : undefined,
+      replace: (gateway, declarations) => getDesktopSettingsService().syncOutpostProviders(gateway, declarations),
+    });
     router.registerNotificationHandler(FEDERATION_PEER_ROLE_CHANGED_METHOD, (envelope, sourcePeerId) =>
       this.receivePeerRoleChanged(envelope, sourcePeerId));
     router.registerHandler(FEDERATION_MEMBER_ROLE_DECLARE_METHOD, (envelope, sourcePeerId) =>
@@ -6533,7 +6584,11 @@ export class DesktopFederationRuntime {
       this.shortNames.announce(connection.peerId);
     }
     this.declareMemberRole(connection.peerId, connection.capabilities);
-    this.scheduleOutpostModelProxyReconcileIfConfigured([connection.peerId]);
+    if (connection.capabilities.includes(OUTPOST_SYNC_CAPABILITY) && this.canProvisionOutpost(connection.peerId)) {
+      void this.reconcileOutpostModelProxies().catch(() => log.warn("Outpost model sync failed"));
+    } else {
+      this.scheduleOutpostModelProxyReconcileIfConfigured([connection.peerId]);
+    }
   }
 
   private unregisterGatewayConnection(connection: FederationGatewayConnection): void {

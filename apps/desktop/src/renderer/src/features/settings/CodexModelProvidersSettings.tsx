@@ -26,7 +26,10 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { ApiKeyPicker } from "./ApiKeyPicker";
-import { SettingsField, SettingsSection } from "./SettingsLayout";
+import type { OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
+import { formatFederationPeerDisplayLabel, type FederationHealthStatus } from "@pwragent/shared/contracts/federation";
+import { readSharing, updateSharing, type OutpostSharing } from "./codex-outpost-sharing";
+import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
@@ -35,6 +38,7 @@ import { Select } from "../../components/Select";
 type RateDraft = { input: string; output: string; cached: string };
 
 type ProviderDraft = {
+  sharing?: OutpostSharing;
   /** The id of the provider being edited; absent while adding one. */
   existingId?: string;
   name: string;
@@ -102,7 +106,7 @@ export function CodexModelProvidersSettings(props: {
   /** The owner's backend summaries, which carry each provider's last model read. */
   backends?: readonly BackendSummary[];
   onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
-  onSave: (providers: CodexModelProviderSettings[]) => Promise<boolean>;
+  onSave: (providers: CodexModelProviderSettings[], proxies?: OutpostModelProxyConfig[]) => Promise<boolean>;
   onRefresh: () => Promise<void>;
   /** Read one saved provider's model list again, then the summaries. */
   onRefreshCatalogs?: (providerId: string) => Promise<void>;
@@ -134,7 +138,9 @@ export function CodexModelProvidersSettings(props: {
   const editing = draft
     ? props.providers.find((provider) => provider.id === draft.existingId)
     : undefined;
-  const dirty = draft ? isDraftDirty(draft, editing) : false;
+  const proxies = props.snapshot?.federation?.outpostModelProxies ?? [];
+  const linked = proxies.find((proxy) => proxy.codexProviderId && proxy.codexProviderId === editing?.id);
+  const dirty = draft ? Boolean(draft.sharing) || isDraftDirty(draft, editing) : false;
   // Rebuilt when the owner's summaries change, not on every keystroke.
   const editingCatalog = useMemo(
     () => editing ? savedProviderCatalog(props.backends, editing) : undefined,
@@ -177,7 +183,10 @@ export function CodexModelProvidersSettings(props: {
       if (draft.removeKey && editing?.hasApiKey && props.desktopApi?.setCodexModelProviderApiKey) {
         await props.desktopApi.setCodexModelProviderApiKey({ providerId: id });
       }
-      if (!await props.onSave(next)) {
+      const saved = draft.sharing
+        ? await props.onSave(next, updateSharing(proxies, { id, name: draft.name }, draft.sharing))
+        : await props.onSave(next);
+      if (!saved) {
         setError("Could not save the provider.");
         return false;
       }
@@ -198,7 +207,11 @@ export function CodexModelProvidersSettings(props: {
     setBusy(true);
     setError(undefined);
     try {
-      if (!await props.onSave(props.providers.filter((entry) => entry.id !== id).map(stripKeyState))) {
+      const remaining = props.providers.filter((entry) => entry.id !== id).map(stripKeyState);
+      const saved = linked
+        ? await props.onSave(remaining, proxies.filter((proxy) => proxy.codexProviderId !== id))
+        : await props.onSave(remaining);
+      if (!saved) {
         setError("Could not remove the provider.");
         return;
       }
@@ -302,6 +315,7 @@ export function CodexModelProvidersSettings(props: {
   const editingListed = Boolean(editing);
   const editor = draft ? (
     <ProviderEditor
+      linked={linked}
       draft={draft}
       editing={editing}
       catalog={editingCatalog}
@@ -344,12 +358,12 @@ export function CodexModelProvidersSettings(props: {
             <SettingsPathRow
               title={provider.name}
               meta={provider.id}
-              path={provider.baseUrl}
+              path={provider.managedByGateway ? "Managed by the Federation gateway" : provider.baseUrl}
               chips={providerChips(provider, codexCatalogState(props.backends, provider.id))}
               selected={false}
               useLabel="Edit"
               disabled={disabled || Boolean(draft)}
-              onUse={draft?.existingId === provider.id ? undefined : () => {
+              onUse={provider.managedByGateway || draft?.existingId === provider.id ? undefined : () => {
                 setDraft(draftFromProvider(provider));
                 setError(undefined);
                 setTest(undefined);
@@ -485,7 +499,57 @@ const FALLBACK_KEY_SNAPSHOT = {
   models: {},
 } as unknown as DesktopSettingsSnapshot;
 
+function ProviderOutposts(props: {
+  api: DesktopApi;
+  proxy?: OutpostModelProxyConfig;
+  sharing: OutpostSharing;
+  onChange: (sharing: OutpostSharing) => void;
+}) {
+  const [health, setHealth] = useState<FederationHealthStatus>();
+  const api = props.api;
+  useEffect(() => {
+    let active = true;
+    void api.readFederationHealth?.({}).then((response) => {
+      if (active) setHealth(response.health);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [api]);
+  const { mode, ids } = props.sharing;
+  const peers = health?.peers.filter((peer) => peer.host?.outpost?.kind === "outpost"
+    && peer.status !== "revoked" && !peer.revokedAt) ?? [];
+  const listed = [...new Set([...peers.map((peer) => peer.id), ...ids])];
+  return (
+    <>
+      <p className="codex-provider-editor__group">Outposts</p>
+      <SettingsField layout="trailing" label="Share with Outposts"
+        help="The host keeps the key. Allow Outpost model proxies on the key in API Keys. All enrolled includes future Outposts."
+        control={(
+          <SegmentedControl label="Share with Outposts" value={mode}
+            options={[{ value: "off", label: "Off" }, { value: "selected", label: "Selected" }, { value: "all", label: "All enrolled" }]}
+            onChange={(value) => props.onChange({ mode: value, ids })} />
+        )}
+      />
+      {mode === "selected" && !listed.length ? <p className="settings-field__help">Enroll an Outpost in Federation first.</p> : null}
+      {mode !== "off" && listed.map((id) => {
+        const peer = peers.find((item) => item.id === id);
+        const label = peer ? formatFederationPeerDisplayLabel(peer) : id;
+        const grant = health?.outpostModelProxies?.find((item) => item.id === props.proxy?.id && item.authorizedPeerId === id);
+        return (
+          <SettingsField key={id} layout="trailing" label={label}
+            help={grant?.provisioningError ?? (grant?.state === "degraded" ? grant.actionableMessage : grant?.provisioning ?? peer?.status)}
+            control={(
+              <SettingsSwitch label={label} disabled={mode === "all"} checked={mode === "all" || ids.includes(id)}
+                onChange={(checked) => props.onChange({ mode, ids: checked ? [...ids, id] : ids.filter((value) => value !== id) })} />
+            )}
+          />
+        );
+      })}
+    </>
+  );
+}
+
 function ProviderEditor(props: {
+  linked?: OutpostModelProxyConfig;
   draft: ProviderDraft;
   editing?: DesktopCodexModelProvider;
   /** What the owner's last read of this provider found, for a saved provider. */
@@ -677,6 +741,14 @@ function ProviderEditor(props: {
           </>
         }
       />
+      {props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
+        <ProviderOutposts
+          api={props.desktopApi}
+          proxy={props.linked}
+          sharing={draft.sharing ?? readSharing(props.linked)}
+          onChange={(sharing) => props.onChange({ sharing })}
+        />
+      ) : null}
       <p className="codex-provider-editor__group">Models</p>
       <ProviderModels
         catalog={props.catalog}
