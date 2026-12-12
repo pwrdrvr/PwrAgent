@@ -27,7 +27,7 @@ import type {
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryAtlassianScopeOptions, FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
-import type { FactoryOpenTrackerSettingsRequest, FactoryReturnState } from "@pwragent/shared/factory-settings-return";
+import type { FactoryOpenSettingsRequest, FactoryReturnState } from "@pwragent/shared/factory-settings-return";
 import type {
   FactoryProjectOption,
   FactoryProjectProjection,
@@ -1776,10 +1776,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
   openFactoryWindow?: () => Promise<void>;
   /**
-   * Factory window: open the Settings section that connects `tracker` in the
-   * main window, holding Factory's place so Settings can offer the way back.
+   * Factory window: open a Settings section in the main window. `{ tracker,
+   * returnState }` connects that tracker, holding Factory's place so Settings
+   * can offer the way back; `{ destination }` opens that section (Director
+   * voice) with no way back.
    */
-  openFactoryTrackerSettings?: (request: FactoryOpenTrackerSettingsRequest) => Promise<void>;
+  openFactorySettings?: (request: FactoryOpenSettingsRequest) => Promise<void>;
   /** Main window: the Factory place Settings' "Back to Factory" bar returns to. */
   readFactorySettingsReturn?: () => Promise<FactoryReturnState | null>;
   /** Main window: return to Factory (`true`) or forget the way back (`false`). */

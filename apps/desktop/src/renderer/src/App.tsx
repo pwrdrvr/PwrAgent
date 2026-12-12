@@ -374,8 +374,8 @@ import {
   DirectorVoicePanel,
   operatorFocusFor,
   useOperatorFocusPublisher,
-  useDirectorVoiceShortcut,
 } from "./features/native-voice/DirectorVoice";
+import { useMainWindowDirectorVoice } from "./features/native-voice/useMainWindowDirectorVoice";
 import { AutomationsScreen } from "./features/automations/AutomationsScreen";
 import { useAutomationSchedulingStatus } from "./features/automations/useAutomationSchedulingStatus";
 import {
@@ -1882,13 +1882,8 @@ function DesktopAppShell(props: {
     threads: navigation.threads,
     retainedRemoteThreads: recentRemoteThreads,
   });
-  // Director voice and the focus it resolves "this thread" against are local
-  // surfaces: a federation window fronts a peer's threads, not this machine.
-  const directorVoiceApi =
-    !readRendererFederationTarget() && isNativeVoiceApi(desktopApi) && desktopApi.respondToNativeVoice
-      ? desktopApi
-      : undefined;
-  useDirectorVoiceShortcut(directorVoiceApi);
+  const { api: directorVoiceApi, openSettings: openDirectorVoiceSettings } =
+    useMainWindowDirectorVoice(desktopApi, openSettingsSection);
   useNativeVoiceNotices(
     isNativeVoiceApi(desktopApi) ? desktopApi : undefined,
     showAppNotice,
@@ -5258,6 +5253,7 @@ function DesktopAppShell(props: {
               desktopApi={desktopApi}
               focus={navigation.selectedThread}
               launchpad={navigation.selectedLaunchpad}
+              onOpenSettings={openDirectorVoiceSettings}
             />
           ) : null}
         </div>

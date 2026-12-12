@@ -405,6 +405,7 @@ vi.mock("../shell/window-frame-sync", () => ({
 }));
 
 vi.mock("../shell/window-open-settings", () => ({
+  registerSettingsWindowOpener: vi.fn(),
   requestOpenSettings: requestOpenSettingsMock,
 }));
 

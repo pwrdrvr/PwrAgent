@@ -230,7 +230,7 @@ import { requestOpenMainView } from "./window-open-main-view";
 import { requestOpenNewThread } from "./window-open-new-thread";
 import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
 import { requestOpenEvacuation } from "./window-open-evacuation";
-import { requestOpenSettings } from "./window-open-settings";
+import { registerSettingsWindowOpener, requestOpenSettings } from "./window-open-settings";
 import { PROFILES_SETTINGS_CREATE_SUBSECTION } from "../../shared/settings-routes";
 import { requestReplayOnboarding } from "./window-replay-onboarding";
 import { requestCopyLocalDiagnosticsInfo } from "./window-copy-local-diagnostics-info";
@@ -1832,6 +1832,13 @@ export function bootstrapApp(): void {
       if (isWindowCreationBlocked()) return;
       const win = createMainWindow({ onShown: markMainWindowBooted });
       quitAppOnMainWindowClose(win);
+    });
+    // Settings requested from Factory (tracker Connect, Director voice) with
+    // no local main window open: open one, as the Dock's activate does, and
+    // show Settings once its renderer is ready.
+    registerSettingsWindowOpener((initialSettings) => {
+      if (isWindowCreationBlocked()) return;
+      quitAppOnMainWindowClose(createMainWindow({ initialSettings, startupCpuProfiler }));
     });
     recordStartupProfileEvent({ type: "main-window-create:end" });
     recordStartupProfileEvent({ type: "startup-thread-list-prewarm:start" });
