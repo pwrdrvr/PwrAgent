@@ -822,8 +822,15 @@ export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
   // The retired selector never authorized either broader inference policy. Both default off.
   { legacy: LEGACY_CAPTURE_HELPER, keptThroughSeries: "1.6" },
   { legacy: LEGACY_CODEX_TOOL_DISCOVERY, keptThroughSeries: "1.6" },
-  // The old off value belongs to the experiment. Retire it without copying it forward.
-  { legacy: LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS, keptThroughSeries: "1.7" },
+  {
+    legacy: LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS,
+    keptThroughSeries: "1.7",
+    migrate: (tables) => {
+      if (readBoolean(tables.federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]]) !== undefined) return [];
+      const enabled = readBoolean(tables.experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]);
+      return enabled === undefined ? [] : [{ op: "set", path: FEDERATION_RESOURCE_CHECKOUTS, value: enabled }];
+    },
+  },
   // PwrAgent retired its custom Grok Build fork in favor of SpaceXAI's official release.
   { legacy: LEGACY_GROK_MANAGED_BUILDS, keptThroughSeries: "1.6" },
   { legacy: LEGACY_GROK_MANAGED_BUILD_CHANNEL, keptThroughSeries: "1.6" },
@@ -3156,7 +3163,8 @@ function normalizeDesktopConfig(
       listenHost: readString(federation?.listen_host),
       listenPort: readNumber(federation?.listen_port),
       compressionEnabled: readBoolean(federation?.compression_enabled),
-      resourceCheckoutsEnabled: readBoolean(federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]]),
+      resourceCheckoutsEnabled: readBoolean(federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]])
+        ?? readBoolean(experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]),
       allowRemoteShells: readBoolean(federation?.allow_remote_shells),
       allowPortForwarding: readBoolean(federation?.allow_port_forwarding),
       allowFilePush: readBoolean(federation?.allow_file_push),

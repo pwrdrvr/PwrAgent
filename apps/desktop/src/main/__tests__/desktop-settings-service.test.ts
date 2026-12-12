@@ -6437,18 +6437,40 @@ describe("DesktopSettingsService", () => {
     }
   });
 
-  it.each([undefined, false, true])("defaults Federation resource checkouts on with legacy value %s", async (legacy) => {
+  it.each([
+    { canonical: undefined, legacy: undefined, value: true, source: "default" },
+    { canonical: undefined, legacy: false, value: false, source: "config" },
+    { canonical: undefined, legacy: true, value: true, source: "config" },
+    { canonical: "invalid", legacy: false, value: false, source: "config" },
+    { canonical: "invalid", legacy: "invalid", value: true, source: "default" },
+    { canonical: true, legacy: false, value: true, source: "config" },
+    { canonical: false, legacy: true, value: false, source: "config" },
+  ])("resolves and retains checkout preference with canonical=$canonical and legacy=$legacy", async ({ canonical, legacy, value, source }) => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
-    const source = legacy === undefined ? "# existing profile\n" : `[experimental]\nresource_checkouts_enabled = ${legacy}\n`;
-    fs.writeFileSync(configPath, source);
-    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-    expect(service.resolveResourceCheckoutsEnabled()).toBe(true);
-    expect((await service.readSettingsProjection()).federation.resourceCheckoutsEnabled).toEqual({
-      value: true,
-      source: "default",
-    });
-    expect(fs.readFileSync(configPath, "utf8")).toBe(source);
+    const config = [
+      "# existing profile",
+      ...(legacy === undefined ? [] : ["[experimental]", `resource_checkouts_enabled = ${JSON.stringify(legacy)}`]),
+      ...(canonical === undefined ? [] : ["[federation]", `resource_checkouts_enabled = ${JSON.stringify(canonical)}`]),
+      "",
+    ].join("\n");
+    fs.writeFileSync(configPath, config);
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const check = async () => {
+      const service = open();
+      expect(service.resolveResourceCheckoutsEnabled()).toBe(value);
+      expect((await service.readSettingsProjection()).federation.resourceCheckoutsEnabled).toEqual({ value, source });
+    };
+    await check();
+    expect(fs.readFileSync(configPath, "utf8")).toBe(config);
+    expect(retireLegacyDesktopSettings(configPath, "1.7.9").changed).toBe(false);
+    expect(retireLegacyDesktopSettings(configPath, "1.8.0").retired).toEqual(
+      legacy === undefined ? [] : ["experimental.resource_checkouts_enabled"],
+    );
+    const retiredConfig = fs.readFileSync(configPath, "utf8");
+    expect(retiredConfig).toContain("# existing profile");
+    expect(retiredConfig).not.toMatch(/\[experimental\]\nresource_checkouts_enabled/);
+    await check();
   });
 
   it("persists the Federation resource checkout preference", async () => {
@@ -6483,7 +6505,7 @@ describe("DesktopSettingsService", () => {
       "",
     ].join("\n"));
     const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-    expect(service.resolveResourceCheckoutsEnabled()).toBe(true);
+    expect(service.resolveResourceCheckoutsEnabled()).toBe(false);
     for (const enabled of [false, true]) {
       await service.writeConfigPatchTargeted({ federation: { resourceCheckoutsEnabled: enabled } });
       const text = fs.readFileSync(configPath, "utf8");
@@ -6495,16 +6517,6 @@ describe("DesktopSettingsService", () => {
     expect(fs.readFileSync(configPath, "utf8")).toBe(
       "[experimental]\n# keep this operator comment\n[federation]\nresource_checkouts_enabled = true\n",
     );
-  });
-
-  it("retires a legacy experimental opt-out without copying it into Federation", () => {
-    const configPath = path.join(createTempRoot(), "config.toml");
-    fs.writeFileSync(configPath, "[experimental]\nresource_checkouts_enabled = false\n");
-    expect(retireLegacyDesktopSettings(configPath, "1.7.9").changed).toBe(false);
-    expect(retireLegacyDesktopSettings(configPath, "1.8.0").retired).toEqual(["experimental.resource_checkouts_enabled"]);
-    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-    expect(service.resolveResourceCheckoutsEnabled()).toBe(true);
-    expect(fs.readFileSync(configPath, "utf8")).not.toContain("resource_checkouts_enabled");
   });
 
   it("defaults managed review to false and persists the additive flag", async () => {
