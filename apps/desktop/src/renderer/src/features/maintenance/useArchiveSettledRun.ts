@@ -245,7 +245,15 @@ export function archiveSettledArchiving(state: ArchiveSettledState): boolean {
  */
 export function useThreadMaintenanceArchiveSettled(
   threadMaintenance: ThreadMaintenanceSessionController,
-  canMaintainThreads: boolean,
+  access: {
+    /** File → Thread Maintenance…: this machine's scan and run. */
+    canMaintainThreads: boolean;
+    /** The sidebar's Archive Settled, which a window fronting a peer offers
+     * too: it archives the peer's threads through the peer. */
+    canArchiveSettled: boolean;
+    /** The peer this window fronts, whose own threads use `backends`. */
+    windowInstanceId?: string;
+  },
   /** The shell's thread navigation, passed whole to keep the shell small. */
   navigation: {
     threads: readonly NavigationThreadSummary[];
@@ -263,7 +271,11 @@ export function useThreadMaintenanceArchiveSettled(
     archiveThreads: navigation.archiveThreads,
     cleanup: navigation.archiveCleanupProgress,
   };
-  const canArchive = useMemo(() => settledThreadArchivable(backends, remoteBackends), [backends, remoteBackends]);
+  const { canMaintainThreads, canArchiveSettled, windowInstanceId } = access;
+  const canArchive = useMemo(
+    () => settledThreadArchivable(backends, remoteBackends, windowInstanceId),
+    [backends, remoteBackends, windowInstanceId],
+  );
   // The shell's Undo is declared after this hook; it is read when a run ends.
   const offerArchiveUndoRef = useRef<(archived: ArchivedThreadRef[], details: { title?: string }) => void>(undefined);
   const archiveSettled = useArchiveSettledRun({
@@ -281,10 +293,11 @@ export function useThreadMaintenanceArchiveSettled(
   const launch = threadMaintenance.launch;
   const maintenancePhase = threadMaintenance.status?.phase;
   const openThreadMaintenance = useCallback((request: ThreadMaintenanceLaunchRequest = {}) => {
-    if (!canMaintainThreads) return;
+    const settled = request.settled;
+    // A window fronting a peer runs only the sidebar's Archive Settled.
+    if (settled ? !canArchiveSettled : !canMaintainThreads) return;
     // A session at work is only reopened; otherwise the sidebar's project
     // and age start a fresh search.
-    const settled = request.settled;
     if (settled && maintenancePhase !== "scanning" && maintenancePhase !== "running") {
       find({
         option: ARCHIVE_SETTLED_AGE_OPTIONS.find((option) => option.id === settled.optionId) ?? ARCHIVE_SETTLED_AGE_OPTIONS[1]!,
@@ -293,7 +306,10 @@ export function useThreadMaintenanceArchiveSettled(
       });
     }
     launch(request);
-  }, [canMaintainThreads, find, launch, maintenancePhase]);
+  }, [canArchiveSettled, canMaintainThreads, find, launch, maintenancePhase]);
+  const openArchiveSettled = useCallback((directory: ArchiveSettledDirectory, option: ArchiveSettledAgeOption) => {
+    openThreadMaintenance({ settled: { directory, optionId: option.id } });
+  }, [openThreadMaintenance]);
   // Ending the session ends a finished or unstarted Archive Settled with it.
   const maintenanceOpen = Boolean(threadMaintenance.session);
   useEffect(() => {
@@ -307,17 +323,28 @@ export function useThreadMaintenanceArchiveSettled(
     ...(session?.settled?.request ? { project: session.settled.request.directory } : {}),
     open: Boolean(session?.settled),
     compact: session?.settled?.compact === true,
-    onExpand: () => {
-      threadMaintenance.expand();
-      // "All projects…" from a one-project review searches every project.
-      if (archiveSettled.state.phase === "review") find({ option: archiveSettled.state.scope.option, directories });
-    },
+    // The full dialog is Thread maintenance, which a peer's window lacks.
+    ...(canMaintainThreads ? {
+      onExpand: () => {
+        threadMaintenance.expand();
+        // "All projects…" from a one-project review searches every project.
+        if (archiveSettled.state.phase === "review") find({ option: archiveSettled.state.scope.option, directories });
+      },
+    } : {}),
   };
   return {
     archiveSettled, openThreadMaintenance, offerArchiveUndoRef, dialogSettled,
+    /** For the sidebar's Archive Settled ▸ menu; absent where it cannot run. */
+    openArchiveSettled: canArchiveSettled ? openArchiveSettled : undefined,
+    /** The session can only be Archive Settled: no scan, no local run. */
+    settledOnly: !canMaintainThreads,
     /** The cleanup card, hidden while the run draws the queue itself, so one
      * batch never shows two cards. */
     cleanupNotice: archiveSettledBusy(archiveSettled.state) ? undefined : navigation.archiveCleanupProgressNotice,
-    noticeProps: { settled: archiveSettled, ...(params.cleanup ? { cleanup: params.cleanup } : {}) },
+    noticeProps: {
+      settled: archiveSettled,
+      ...(params.cleanup ? { cleanup: params.cleanup } : {}),
+      ...(!canMaintainThreads ? { settledOnly: true } : {}),
+    },
   };
 }

@@ -403,9 +403,10 @@ export type SidebarArchiveSettledState = {
 };
 
 /**
- * `openInMaintenance` hands the choice to Thread Maintenance, which runs it
- * in its compact form; without it (a window fronting a peer) the
- * confirmation dialog here runs it.
+ * `openInMaintenance` hands the choice to the app's Archive Settled session,
+ * which runs it in its compact form and can minimize to a notice, in local
+ * and remote windows alike. Without it (a host with no app shell, such as a
+ * test) the confirmation dialog here runs it.
  */
 export function useSidebarArchiveSettled(
   onBeforeOpen: () => void,

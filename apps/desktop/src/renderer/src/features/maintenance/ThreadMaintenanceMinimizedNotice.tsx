@@ -25,8 +25,12 @@ export function ThreadMaintenanceMinimizedNotice(props: {
   controller: ThreadMaintenanceSessionController;
   settled?: ArchiveSettledController;
   cleanup?: ArchiveSettledCleanup;
+  /** A window fronting a peer, which has no File → Thread Maintenance…: the
+   * sidebar's Archive Settled reopens a session still archiving. */
+  settledOnly?: boolean;
 }) {
   const { session, status, restore, hideNotice, discard } = props.controller;
+  const reopenedBy = props.settledOnly ? "Archive Settled in the sidebar" : "File → Thread Maintenance…";
   const [folded, setFolded] = useState(false);
   if (!session?.minimized || session.noticeHidden) return null;
   const settledState = props.settled?.state;
@@ -47,7 +51,7 @@ export function ThreadMaintenanceMinimizedNotice(props: {
       message: unconfirmed ? `${counts.status} · ${counts.message}` : counts.message,
       autoDismiss: false,
       ...(!unconfirmed ? { status: { label: counts.status, state: run.finished ? "success" : "progress" } } : {}),
-      dismissLabel: "Hide this notice; File → Thread Maintenance… reopens it",
+      dismissLabel: `Hide this notice; ${reopenedBy} reopens it`,
       ...(run.finished ? {} : {
         minimize: { minimized: folded, onToggle: () => setFolded((value) => !value), title: `Archiving settled threads · ${run.archived} of ${run.total}` },
         body: createElement(ArchiveCleanupProgressBody, { percent, label: counts.status, rows, minimized: folded }),
@@ -65,11 +69,11 @@ export function ThreadMaintenanceMinimizedNotice(props: {
     <AppNoticeToast
       notice={{
         id: `thread-maintenance-session:${session.id}`,
-        title: "Thread maintenance",
+        title: props.settledOnly ? "Archive settled threads" : "Thread maintenance",
         message: text.message,
         autoDismiss: false,
         ...(text.state ? { status: { label: text.label, state: text.state } } : {}),
-        dismissLabel: "Hide this notice; File → Thread Maintenance… reopens the session",
+        dismissLabel: `Hide this notice; ${reopenedBy} reopens the session`,
         actions: [
           { label: "Reopen", tone: "primary", onClick: restore },
           ...(sessionCanDiscard(status) ? [{ label: "Discard", tone: "secondary" as const, onClick: discard }] : []),

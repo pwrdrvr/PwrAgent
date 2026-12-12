@@ -7,6 +7,7 @@ import { THREAD_SETTLE_FEDERATION_CAPABILITY } from "@pwragent/shared/contracts/
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { tabEscapes } from "../../../test/tab-walk";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { ArchiveSettledLauncherContext } from "../../maintenance/thread-maintenance-launcher";
 import { ARCHIVE_SETTLED_AGE_OPTIONS } from "../archive-settled";
 import { ArchiveSettledDialog } from "../ArchiveSettledDialog";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
@@ -231,6 +232,50 @@ describe("Archive Settled menu and confirmation dialog", () => {
     expect(await dialog.findByText(/unconfirmed/i)).toBeInTheDocument();
     expect(dialog.queryByText(/remains? in Settled/)).toBeNull();
     expect(dialog.queryByRole("alert")).toBeNull();
+  });
+
+  // App provides the launcher in every window, a peer's included, so the
+  // choice runs in the session that minimizes to a notice, not in this
+  // dialog, whose run is gone once it closes.
+  it("hands the chosen age to the Archive Settled session when the app provides one", () => {
+    const fixture = buildLargeDirectoryFixture({
+      pinnedThreadsPerDirectory: 1,
+      unpinnedThreadsPerDirectory: 2,
+      directoryThreadsCollapsed: false,
+    });
+    fixture.threads[2]!.settledAt = BASE_NOW - 20 * DAY_MS;
+    const openArchiveSettled = vi.fn();
+
+    render(
+      <ArchiveSettledLauncherContext.Provider value={openArchiveSettled}>
+        <Sidebar
+          backends={[CODEX_BACKEND]}
+          browseMode="directories"
+          directories={fixture.directories}
+          loading={false}
+          selectedItemKey={buildThreadIdentityKey(fixture.threads[0]!.source, fixture.threads[0]!.id)}
+          snoozeClockNow={BASE_NOW}
+          threads={fixture.threads}
+          onArchiveThread={async () => undefined}
+          onBrowseModeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          onSetDirectorySettledCollapsed={async () => undefined}
+        />
+      </ArchiveSettledLauncherContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Archive Settled in Project 1" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Older than 7 days…" }));
+
+    expect(openArchiveSettled).toHaveBeenCalledTimes(1);
+    expect(openArchiveSettled).toHaveBeenCalledWith(
+      expect.objectContaining({ label: "Project 1" }),
+      expect.objectContaining({ id: "7d" }),
+    );
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("shows empty state when no settled threads match the chosen age filter", async () => {

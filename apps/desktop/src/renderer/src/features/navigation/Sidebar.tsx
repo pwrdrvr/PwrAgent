@@ -71,7 +71,7 @@ import type { PendingSidebarRow } from "./StartingThreadRow";
 import { resolveContextMenuWorktreeState } from "./context-menu-worktree";
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
+import { ArchiveSettledLauncherContext, ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
 import type {
   ComponentType,
   KeyboardEvent as ReactKeyboardEvent,
@@ -1314,6 +1314,7 @@ function SidebarContent(props: SidebarProps) {
     instanceId: resolveThreadOwnerFederationTarget(thread, federationTarget?.instanceId)?.instanceId,
   });
   const openThreadMaintenance = useContext(ThreadMaintenanceLauncherContext);
+  const openArchiveSettled = useContext(ArchiveSettledLauncherContext);
   const dependencyIndicators = useThreadDependencyIndicatorsContext();
   const contextMenuRef = useRef<HTMLDivElement>(null);
   // What had focus when the thread context menu opened: the row's ⋮ button,
@@ -1405,9 +1406,7 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryContextMenu(undefined);
     setDirectoryTargetMenu(undefined);
     setSubthreadDraftMenu(undefined);
-  }, openThreadMaintenance
-    ? (directory, option) => openThreadMaintenance({ settled: { directory, optionId: option.id } })
-    : undefined);
+  }, openArchiveSettled);
   /** The thread(s) whose custom Snooze time dialog is open. */
   const [snoozeCustomTargets, setSnoozeCustomTargets] = useState<NavigationThreadSummary[]>();
   /** The project whose Forge Automation dialog is open. */

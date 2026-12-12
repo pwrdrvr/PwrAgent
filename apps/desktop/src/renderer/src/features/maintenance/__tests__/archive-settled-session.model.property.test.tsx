@@ -129,7 +129,7 @@ async function replay(commands: readonly Command[]): Promise<void> {
   const hook = renderHook(() => {
     const navigation = useThreadNavigation(api, { onThreadActionError });
     const session = useThreadMaintenanceSession();
-    const settled = useThreadMaintenanceArchiveSettled(session, true, {
+    const settled = useThreadMaintenanceArchiveSettled(session, { canMaintainThreads: true, canArchiveSettled: true }, {
       threads: THREADS, directories: PROJECTS, archiveThreads: navigation.archiveThreads,
       ...(navigation.archiveCleanupProgress ? { archiveCleanupProgress: navigation.archiveCleanupProgress } : {}),
       ...(navigation.archiveCleanupProgressNotice ? { archiveCleanupProgressNotice: navigation.archiveCleanupProgressNotice } : {}),
@@ -206,7 +206,7 @@ async function replay(commands: readonly Command[]): Promise<void> {
           act(() => settled.openThreadMaintenance({}));
           break;
         case "expand":
-          if (session.session?.settled) act(() => settled.dialogSettled.onExpand());
+          if (session.session?.settled) act(() => settled.dialogSettled.onExpand?.());
           break;
         case "toggle":
           act(() => controller.toggle(PROJECTS[cmd.project]!.key));
@@ -368,7 +368,7 @@ it("keeps a run that is still archiving when reset or a new search is asked for"
   const hook = renderHook(() => {
     const navigation = useThreadNavigation(api);
     const session = useThreadMaintenanceSession();
-    return useThreadMaintenanceArchiveSettled(session, true,
+    return useThreadMaintenanceArchiveSettled(session, { canMaintainThreads: true, canArchiveSettled: true },
       { threads: THREADS, directories: PROJECTS, archiveThreads: navigation.archiveThreads }, [CODEX]);
   });
   act(() => hook.result.current.openThreadMaintenance({ settled: { directory: PROJECTS[0]!, optionId: "1d" } }));

@@ -161,6 +161,9 @@ export function ThreadMaintenanceDialog(props: {
     compact: boolean;
     onExpand?: () => void;
   };
+  /** A window fronting a peer: only the sidebar's Archive Settled, never this
+   * machine's scan or a run on it. */
+  settledOnly?: boolean;
 }) {
   const api = props.desktopApi;
   const policy = useMemo(() => normalizeThreadArchivePolicy(props.policy), [props.policy]);
@@ -214,8 +217,10 @@ export function ThreadMaintenanceDialog(props: {
   }, []);
 
   // A run another surface started (an agent tool) shows here as it goes.
+  // It runs on this machine, which a peer's window does not show.
+  const settledOnly = props.settledOnly === true;
   useEffect(() => {
-    if (!api) return;
+    if (!api || settledOnly) return;
     let cancelled = false;
     const unsubscribe = api.onThreadMaintenanceRunChanged?.((next) => {
       if (!cancelled) showRun(next);
@@ -224,7 +229,7 @@ export function ThreadMaintenanceDialog(props: {
       if (!cancelled && current?.running) showRun(current);
     }, () => {});
     return () => { cancelled = true; unsubscribe?.(); };
-  }, [api, showRun]);
+  }, [api, settledOnly, showRun]);
 
   // Only this dialog's current scan moves the status card.
   useEffect(() => api?.onThreadMaintenanceScanProgress?.((next) => {
