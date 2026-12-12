@@ -13410,6 +13410,11 @@ export class CodexAppServerClient {
     });
   }
 
+  /** Stock Codex cannot unload and resume a thread before its first turn. */
+  hasPendingFirstTurn(threadId: string): boolean {
+    return this.pendingFirstTurnThreadResults.has(threadId);
+  }
+
   async startThread(params: {
     cwd?: string;
     ephemeral?: boolean;
@@ -13718,8 +13723,8 @@ export class CodexAppServerClient {
     dynamicTools?: CodexDynamicToolSpec[];
     /** Await successful admission of the thread's required MCP configuration on resume. */
     requireThreadResume?: boolean;
-    /** Confirm unload before resuming an existing thread with a new MCP catalog. */
-    reloadThreadForMcpConfig?: true;
+    /** Require confirmed unload for mandatory catalogs. Optional tools must not block older servers. */
+    reloadThreadForMcpConfig?: true | "if_supported";
     pwrdrvrTokenMiser?: CodexPwrdrvrTokenMiserActivation | null;
   }): Promise<{
     threadId: string;
@@ -13750,7 +13755,7 @@ export class CodexAppServerClient {
     const pendingFirstTurnResult = this.pendingFirstTurnThreadResults.get(params.threadId);
     if (params.reloadThreadForMcpConfig) {
       if (pendingFirstTurnResult || restoreFactoryConfig) throw new Error("Codex cannot reload MCP tools for this session yet.");
-      await this.waitForThreadReload(params.threadId, "MCP tools", true);
+      await this.waitForThreadReload(params.threadId, "MCP tools", params.reloadThreadForMcpConfig === true);
     }
     // thread/resume primes the per-thread permission profile in codex
     // before later turn/start calls. A just-created thread has no rollout

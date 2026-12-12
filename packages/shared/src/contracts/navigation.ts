@@ -4260,6 +4260,8 @@ export type ThreadOverlayState = {
   codexAgentToolsMcp?: true;
   /** Names needed for capability guidance and Research admission in the initial Codex dynamic catalog. */
   codexCapabilityToolNames?: string[];
+  /** Older capability lists omitted checkout tools even when Codex received them. */
+  codexCheckoutToolsRecorded?: true;
   /** Absent follows the profile default. */
   monitorJobSuggestionsEnabled?: boolean;
   jobMonitorCreationEnabled?: boolean;

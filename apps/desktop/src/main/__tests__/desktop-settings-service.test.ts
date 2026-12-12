@@ -6481,6 +6481,7 @@ describe("DesktopSettingsService", () => {
     const service = open();
     for (const enabled of [false, true, false]) {
       await service.writeConfigPatchTargeted({ federation: { resourceCheckoutsEnabled: enabled } });
+      expect(service.resolveResourceCheckoutsEnabled()).toBe(enabled);
       const reopened = open();
       expect((await reopened.readSettingsProjection()).federation.resourceCheckoutsEnabled).toEqual({
         value: enabled,

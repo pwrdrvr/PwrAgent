@@ -215,7 +215,10 @@ their messaging working set. When a saved messaging Agent has no recorded
 native search tool and Codex cannot refresh its declarations, a messaging
 turn uses a thread-bound owner MCP registration for the placement tools. The
 registration does not require a selected MCP connection or change the
-thread's saved transport. The Voice manager has its own eager working set.
+thread's saved transport. When the owner enables Federation resources and
+a frozen native catalog lacks checkout tools, the same turn context points
+to the scoped checkout MCP registration. The Voice manager has its own eager
+working set.
 
 The ACP fallback skips provider slash commands. A successful prompt records
 the guidance and persona receipts in the existing terminal write. Live

@@ -50,9 +50,13 @@ it("discards a response that arrives after revocation and rejects competing owne
   expect(catalog.current().size).toBe(0);
   await catalog.refresh();
   expect(catalog.current().get("lab:one")?.owner).toBe("two");
+  expect(catalog.hasClaim("lab:one")).toBe(true);
   peers.set("one", "connected");
   await catalog.refresh();
   expect(catalog.current().size).toBe(0);
+  expect(catalog.hasClaim("lab:one")).toBe(true);
+  peers.clear();
+  expect(catalog.hasClaim("lab:one")).toBe(false);
 });
 
 it("fetches each owner in bounded pages, and caches a confirmed empty catalog", async () => {
@@ -78,6 +82,32 @@ it("erases a cached catalog when the authority withdraws access on a live connec
   denied = true;
   await expect(catalog.request("owner", { operation: "status" })).rejects.toThrow("Denied");
   expect(catalog.current().size).toBe(0);
+});
+
+it("does not authorize publication from a catalog response after the peer disconnects", async () => {
+  const peers = new Map<string, "connected" | "disconnected">([["owner", "connected"]]);
+  const catalog = new CheckoutPeerCatalog(() => peers, async <T>() => {
+    peers.set("owner", "disconnected");
+    return catalogPage("session", [], 0, (item) => item) as T;
+  }, () => 1);
+  const hasClaim = await catalog.probePublication("lab:one");
+  expect(hasClaim).toThrow(/connected/);
+});
+
+it("keeps the owner route when an earlier empty catalog arrives after a publication conflict", async () => {
+  const peers: CheckoutPeers = new Map([["owner", "connected"]]);
+  const gate = Promise.withResolvers<void>();
+  const catalog = new CheckoutPeerCatalog(() => peers, async <T>(id: string, request: unknown) => {
+    const key = (request as { publicationKey?: string }).publicationKey;
+    if (!key) await gate.promise;
+    return catalogPage("session", key ? [view(id, key)] : [], 0, item => item) as T;
+  }, () => 1);
+  const poll = catalog.refresh();
+  const hasClaim = await catalog.probePublication("lab:one");
+  expect(hasClaim()).toBe(true);
+  gate.resolve();
+  await poll;
+  expect(catalog.destination("lab:one")?.owner).toBe("owner");
 });
 
 it("keeps the previous complete owner page when a peer returns a malformed projection", async () => {

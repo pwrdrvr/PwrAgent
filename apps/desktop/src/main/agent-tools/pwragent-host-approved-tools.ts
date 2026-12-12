@@ -4,6 +4,7 @@ import { PWRAGENT_TERMINAL_OUTPUT_TOOL_NAMES } from "./pwragent-terminal-output-
 
 /**
  * Advisory and local resource-checkout coordination tools. Excludes
+ * `resource_checkout_publish` (publishes an operator binding to peers),
  * `resource_checkout_execute` (runs provider workloads with cost caps) and
  * `resource_checkout_handoff` (delegates to and messages another thread),
  * which remain operator-gated.

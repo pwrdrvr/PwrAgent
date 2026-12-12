@@ -9389,7 +9389,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       executionModeUpdatedAt: params.updatedAt ?? Date.now(),
       ...(params.codexSkillProfile ? { codexSkillProfile: params.codexSkillProfile } : {}),
       ...(params.codexAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
-      ...(params.codexCapabilityToolNames ? { codexCapabilityToolNames: params.codexCapabilityToolNames } : {}),
+      ...(params.codexCapabilityToolNames ? {
+        codexCapabilityToolNames: params.codexCapabilityToolNames, codexCheckoutToolsRecorded: true as const,
+      } : {}),
     };
     // Every turn start re-asserts the mode. Only an ACP thread reads the
     // timestamp (to rank the overlay against a provider snapshot), so an
@@ -9400,6 +9402,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       && stored.codexSkillProfile === nextState.codexSkillProfile
       && stored.codexAgentToolsMcp === nextState.codexAgentToolsMcp
       && stored.codexCapabilityToolNames === nextState.codexCapabilityToolNames
+      && stored.codexCheckoutToolsRecorded === nextState.codexCheckoutToolsRecorded
       && (
         !isAcpBackendId(params.backend)
         || stored.executionModeUpdatedAt === nextState.executionModeUpdatedAt

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { effectiveQueueOrder, type ResourceCheckoutActionRequest, type ResourceCheckoutActionResult } from "@pwragent/shared/contracts/resource-checkouts";
 import type {
   CheckoutActor, CheckoutDefinition, CheckoutDomainRecord, CheckoutGrant,
@@ -42,6 +43,13 @@ export class CheckoutDefinitionConflictError extends Error {
   constructor() {
     super("The durable definition conflicts with the configured authority or capacity.");
     this.name = "CheckoutDefinitionConflictError";
+  }
+}
+
+export class CheckoutRevisionConflictError extends Error {
+  constructor(revision: number) {
+    super(`Definition revision ${revision} is already stored. Save changes with a higher revision.`);
+    this.name = "CheckoutRevisionConflictError";
   }
 }
 
@@ -295,7 +303,7 @@ function applyCheckout(
 export class ResourceCheckoutAuthority {
   constructor(private readonly store: CheckoutStore, private readonly now: () => number, private readonly newId: () => string) {}
 
-  ensure(definition: CheckoutDefinition, options?: { machineCpuPool: true }): void {
+  ensure(definition: CheckoutDefinition, options?: { machineCpuPool?: true; livePublication?: true }): void {
     this.store.change((tx) => {
       const record = tx.read(definition.resourceId);
       if (!record) {
@@ -322,6 +330,12 @@ export class ResourceCheckoutAuthority {
       }
       if (saved.capacity !== definition.capacity) {
         throw new CheckoutDefinitionConflictError();
+      }
+      // Check against durable state inside the same transaction as the write.
+      // Reapplying a revision is safe only if it is the same definition.
+      if (options?.livePublication && definition.revision <= saved.revision
+        && !isDeepStrictEqual(saved, definition)) {
+        throw new CheckoutRevisionConflictError(saved.revision);
       }
       if (definition.revision > saved.revision) {
         record.definition = definition;

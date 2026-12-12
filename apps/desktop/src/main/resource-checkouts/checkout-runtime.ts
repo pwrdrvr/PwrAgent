@@ -68,6 +68,7 @@ export async function initializeResourceCheckouts(
   let machineUnresolved: ResourceOwnershipConflict = OWNERSHIP_CONFLICTS.machineIdMissing;
   let adoptMachineStore: (() => ReturnType<typeof adoptMachineCheckoutStorage>) | undefined;
   let externalStore;
+  let openExternalStore: (() => ReturnType<typeof openFederationCheckoutStorage>) | undefined;
   let externalUnresolved: ResourceOwnershipConflict | undefined;
   try {
     const config = readExternalCheckoutBindings(root);
@@ -92,8 +93,9 @@ export async function initializeResourceCheckouts(
         }
       }
     }
-    if (evidence.hostBinding && bindings.some((binding) => binding.authorityInstanceId === instanceId && binding.authorityMachineId === machineId)) {
-      try { externalStore = await openCheckoutStorage(() => openFederationCheckoutStorage(root, identity)); }
+    if (evidence.hostBinding) openExternalStore = () => openFederationCheckoutStorage(root, identity);
+    if (openExternalStore && bindings.some((binding) => binding.authorityInstanceId === instanceId && binding.authorityMachineId === machineId)) {
+      try { externalStore = await openCheckoutStorage(openExternalStore); }
       catch (error) {
         warn(error);
         if (error instanceof CheckoutStoreIdentityError) externalUnresolved = OWNERSHIP_CONFLICTS.federationCopiedRoot;
@@ -110,6 +112,7 @@ export async function initializeResourceCheckouts(
   runtime = new DesktopResourceCheckoutService({
     viewer: { instanceId, profile, machineId, instanceLabel: defaultInstanceLabel() },
     machineStore, machineUnresolved, adoptMachineStore, machineCpuCount: cpus().length, externalStore, externalUnresolved,
+    readBindings: () => readExternalCheckoutBindings(root).bindings, openExternalStore,
     bindings, factoryCpuBindings, allowAgentDrafts, approvedLabCheckouts, agentToolsEnabled, machineCpuBudgetPublisher, warn,
     bootId: evidence.hostBinding ? evidence.bootId : undefined,
     readMachineAdvertisements: () => buildDockProfileSnapshot().profiles

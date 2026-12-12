@@ -111,6 +111,7 @@ const OPERATOR_GATED_MUTATIONS = [
   "start_thread",
   "handoff_task",
   "resource_checkout_execute",
+  "resource_checkout_publish",
   "resource_checkout_handoff",
 ] as const;
 

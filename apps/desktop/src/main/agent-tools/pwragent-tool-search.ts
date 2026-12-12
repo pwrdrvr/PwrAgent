@@ -40,6 +40,7 @@ In Code Mode: text(await tools.pwragent__tool_search({query: "read thread"})). E
 // Small domain vocabulary supplies words users use that need not appear in a
 // tool's literal name. Ranking otherwise follows the live catalog, not a copy.
 const SEARCH_ALIASES: Record<string, string> = {
+  resource_checkout_publish: "create register publish apply reload update federation resource checkout definition gpu",
   search_threads: "find list model models filter criteria",
   get_forge_status: "forge cache cached github gitlab pr mr pull merge request status checks freshness",
   list_ci_runs: "github actions gitlab ci pipelines workflow runs branch head",

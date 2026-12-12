@@ -23,6 +23,7 @@ import { lazyModule } from "../lazy-module.js";
 import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcpTypes } from "../mcp-connections/mcp-sdk.js";
 import type { ResolvedAgentToolCatalog } from "./agent-tool-catalog-registry.js";
 import { agentToolFailure } from "./agent-tool-definition.js";
+import { RESOURCE_CHECKOUT_TOOL_NAMES } from "./pwragent-resource-checkout-agent-tools.js";
 import {
   ACP_GATEWAY_DIRECT_MCP_TOOLS,
   ACP_MCP_CONNECTION_INSTRUCTIONS,
@@ -133,6 +134,8 @@ export type AgentToolMcpClientContext = {
   threadId?: string;
   /** A saved Codex messaging Agent whose native catalog cannot be refreshed. */
   federationPlacementOnly?: true;
+  /** Supplemental tools for an ordinary Codex thread with frozen native declarations. */
+  checkoutBridge?: "checkouts" | "checkouts_and_placement";
   /** Stdio has a restricted catalog. The managed gateway includes selected connections. */
   stdioFallback?: boolean | "managed-connections";
   managedReview?: boolean;
@@ -165,6 +168,7 @@ export type AgentToolMcpRegistration = {
   revokeUnbound?: () => void;
   releaseSessionRegistration?: () => void;
   readListedJobMonitorCreation?: () => boolean | undefined;
+  readListedCheckoutTools?: () => readonly string[] | undefined;
   /** The live tool description. Use catalog scope for a deferred invocation's target. */
   readTool?: (name: string, scope?: "listed" | "catalog") => Promise<AgentMcpTool | undefined>;
   readCapabilityOrientation?: () => Promise<string | undefined>;
@@ -242,6 +246,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     AgentToolMcpClientContext
   >();
   private readonly tokensByBoundThread = new Map<string, string>();
+  private readonly codexCheckoutListings = new Map<string, readonly string[]>();
   private readonly jobMonitorListings = new Map<string, JobMonitorCatalogListing>();
   private readonly sessionSigningKey = randomBytes(32);
   private readonly connectionsWithoutRequests = new Set<Socket>();
@@ -286,6 +291,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       ...(listing ? {
         readListedJobMonitorCreation: () => this.jobMonitorListings.get(token) === listing ? listing.enabled : undefined,
       } : {}),
+      readListedCheckoutTools: () => this.codexCheckoutListings.get(token),
       readCapabilityOrientation: async () => {
         const current = this.contextsByToken.get(token);
         if (!current || current.managedReview) return undefined;
@@ -306,11 +312,13 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       revokeUnbound: () => {
         if (this.contextsByToken.get(token)?.threadId) return;
         this.contextsByToken.delete(token);
+        this.codexCheckoutListings.delete(token);
         this.jobMonitorListings.delete(token);
       },
       ...(context.sessionRegistration ? {
         releaseSessionRegistration: () => {
           this.contextsByToken.delete(token);
+          this.codexCheckoutListings.delete(token);
           this.jobMonitorListings.delete(token);
         },
       } : {}),
@@ -366,6 +374,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     this.contextsByToken.clear();
     this.tokensByBoundThread.clear();
     this.jobMonitorListings.clear();
+    this.codexCheckoutListings.clear();
   }
 
   private tokenForContext(context: AgentToolMcpClientContext): string {
@@ -376,6 +385,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       ...(context.managedReview ? { managedReview: true } : {}),
       ...(context.taskMonitor ? { taskMonitor: true as const } : {}),
       ...(context.federationPlacementOnly ? { federationPlacementOnly: true as const } : {}),
+      ...(context.checkoutBridge ? { checkoutBridge: context.checkoutBridge } : {}),
       ...(context.tokenMiserEnabled ? { tokenMiserEnabled: true } : {}),
       ...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
     };
@@ -595,6 +605,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           : !params.clientContext.stdioFallback || !ORIENTED_PWRAGENT_TOOLS.has(name)),
         ...discoveryTools,
       ];
+      if (params.clientContext.backend === "codex" && this.contextsByToken.has(params.token)) {
+        this.codexCheckoutListings.set(params.token, tools.filter(tool => tool.name.startsWith("resource_checkout_")).map(tool => tool.name));
+      }
       if (observedListing && sessionNonce) {
         observedListing.enabled = (deferTools ? catalog : tools).some(({ name }) => name === CREATE_JOB_MONITOR);
       }
@@ -1080,6 +1093,10 @@ function unsupportedMcpTool(): AgentMcpToolCallResponse {
 
 function allowsClientTool(context: AgentToolMcpClientContext, name: string): boolean {
   if (context.federationPlacementOnly) return FEDERATION_THREAD_PLACEMENT_TOOLS.has(name);
+  if (context.checkoutBridge) {
+    return RESOURCE_CHECKOUT_TOOL_NAMES.some(tool => tool === name)
+      || (context.checkoutBridge === "checkouts_and_placement" && FEDERATION_THREAD_PLACEMENT_TOOLS.has(name));
+  }
   return !context.stdioFallback || name === "agent_memory" || name === "list_reviews"
     || (context.taskMonitor && (name === "inject_progress" || name === "complete_monitoring"))
     || (usesAcpCatalogDiscovery(context) && (
@@ -1124,6 +1141,7 @@ function boundThreadKey(
     context.managedReview === true,
     context.taskMonitor === true,
     context.federationPlacementOnly === true,
+    context.checkoutBridge,
   ]);
 }
 

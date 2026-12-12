@@ -36,6 +36,15 @@ afterEach(() => {
   stateDb.close();
 });
 
+it("preserves an explicitly empty checkout inventory when the execution mode changes", async () => {
+  const identity = { backend: "codex" as const, threadId: "frozen" };
+  await store.setThreadExecutionMode({ ...identity, executionMode: "default", codexCapabilityToolNames: ["tool_search"] });
+  await store.setThreadExecutionMode({ ...identity, executionMode: "auto" });
+  expect(await new SqliteOverlayStore(stateDb).getThreadOverlayState(identity)).toMatchObject({
+    codexCapabilityToolNames: ["tool_search"], codexCheckoutToolsRecorded: true,
+  });
+});
+
 describe("SqliteOverlayStore — permission transition log", () => {
   it("appends a transition entry that getThreadOverlayState surfaces", async () => {
     await store.appendPermissionTransition({

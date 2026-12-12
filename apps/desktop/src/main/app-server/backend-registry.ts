@@ -19,7 +19,10 @@ import {
 } from "../acp/antigravity-sandbox-git-config";
 import { snapshotCodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
-import { isResourceCheckoutCleanupCall, type CheckoutToolHandler, type CheckoutToolMode } from "../agent-tools/pwragent-resource-checkout-agent-tools";
+import {
+  isResourceCheckoutCleanupCall, LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES, RESOURCE_CHECKOUT_TOOL_NAMES,
+  type CheckoutToolHandler, type CheckoutToolMode,
+} from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import type { ThreadModelSettings } from "./thread-model-settings";
 import type { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import type { HeadlessAutomationTurns } from "./headless-automation-turns";
@@ -1234,6 +1237,10 @@ export class DesktopBackendRegistry {
     providerMayHaveStarted: boolean;
   }>();
   readonly context: RegistryContext;
+  /** Native search may narrow the declarations Codex received, never add a checkout tool mid-turn. */
+  private readonly codexCheckoutDeclarations = new Map<string, readonly string[]>();
+  /** Codex can continue a goal without a registry turn start. Never infer its tools from live settings. */
+  private readonly lastCodexCheckoutTools = new Map<string, readonly string[]>();
   private readonly jobMonitorCreationDeferredTurns = new Set<string>();
   /** The PR and forge domain: forge tools, PR bindings and PR attachment. Importers use the facade below. */
   private readonly forgeToolBridge: ForgeToolBridge;
@@ -2358,6 +2365,7 @@ export class DesktopBackendRegistry {
     this.context = dependencies.context;
     this.context.turnState.onTurnUnregistered((key) => {
       this.jobMonitorCreationDeferredTurns.delete(key);
+      this.codexCheckoutDeclarations.delete(key);
       this.blockingCheckoutTurns.get(key)?.abort();
       this.blockingCheckoutTurns.delete(key);
     });
@@ -5766,6 +5774,7 @@ export class DesktopBackendRegistry {
           } else if (dynamicTools !== undefined) {
             await client.refreshThreadTools!({ threadId: params.threadId, dynamicTools });
           }
+          if (dynamicTools) this.rememberCodexCheckoutTools(params.threadId, checkoutDeclarations(dynamicTools));
         });
       }
       // Clearing the request and changing authority share one overlay commit.
@@ -11725,6 +11734,7 @@ export class DesktopBackendRegistry {
             ...(useAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
             ...(dynamicTools ? { codexCapabilityToolNames: codexCapabilityToolNames(dynamicTools, startEagerTools) } : {}),
           });
+          if (dynamicTools) this.rememberCodexCheckoutTools(identity.threadId, checkoutDeclarations(dynamicTools));
           metadata.codexSkillProfile = codexSkillProfile;
         } catch (error) {
           if (codexSkillProfile) {
@@ -14687,11 +14697,41 @@ export class DesktopBackendRegistry {
     threadId?: string;
     tokenMiserEnabled: boolean;
     federationPlacementOnly?: true;
+    checkoutBridge?: AgentToolMcpClientContext["checkoutBridge"];
   }): Promise<AgentToolMcpRegistration> {
     if (!this.agentToolMcpServer) {
       throw new Error("PwrAgent tools via MCP are unavailable on this instance.");
     }
     return await this.agentToolMcpServer.registerClient({ backend: "codex", ...params });
+  }
+
+  /** Stock Codex can keep both a frozen native namespace and a cached MCP listing.
+   * Only reload a resumable session that needs additional tools. The saved transport stays fixed. */
+  private async codexCheckoutRefresh(
+    threadId: string,
+    overlay: ThreadOverlayState | undefined,
+    fullRegistration: AgentToolMcpRegistration | undefined,
+    placement: boolean,
+  ) {
+    if (!this.checkoutHandler || !this.agentToolMcpServer || (!fullRegistration && !overlay?.codexCapabilityToolNames)
+      || this.subAgentMonitorService.isTaskMonitorThread({ backend: "codex", threadId })) return;
+    const mode = this.resourceCheckoutToolMode({ backend: "codex", threadId });
+    if (mode === "hidden") return;
+    const needed = RESOURCE_CHECKOUT_TOOL_NAMES.filter(name => isAgentToolAdvertisedLocally(name)
+      && (mode === "enabled" || name === "resource_checkout_status" || name === "resource_checkout_action"));
+    if (!needed.length) return;
+    if (fullRegistration) {
+      const listed = fullRegistration.readListedCheckoutTools?.();
+      return { reload: listed !== undefined && needed.some(name => !listed.includes(name)) };
+    }
+    // Pre-upgrade overlays omitted checkout names even if they were delivered.
+    // An additive, restricted registration also covers that ambiguous case.
+    if (needed.every(name => overlay?.codexCapabilityToolNames?.includes(name))) return;
+    const registration = await this.registerCodexAgentToolsMcp({
+      threadId, tokenMiserEnabled: false, checkoutBridge: placement ? "checkouts_and_placement" : "checkouts",
+    });
+    const listed = registration.readListedCheckoutTools?.();
+    return { registration, reload: needed.some(name => !listed?.includes(name)), tools: needed };
   }
 
   private async buildCodexAgentToolsMcpConfigForThread(
@@ -15165,6 +15205,7 @@ export class DesktopBackendRegistry {
     let cwd: string | undefined;
     let activeTurnMode: ThreadExecutionMode | undefined;
     let codexThreadConfig: CodexThreadStartParams["config"] | undefined;
+    let fullRegistration: AgentToolMcpRegistration | undefined;
     let legacyTokenMiserEnabledForThread = false;
     let tokenMiserEnabledForThread = false;
     const builderRun = params.backend === "codex" ? this.factoryBuilderStarts.get(params.threadId) : undefined;
@@ -15228,7 +15269,7 @@ export class DesktopBackendRegistry {
           ? this.registerPdfMcpClient({ threadId: params.threadId })
           : Promise.resolve(undefined);
         const agentToolsMcpPreparation = overlay?.codexAgentToolsMcp
-          ? this.buildCodexAgentToolsMcpConfigForThread(params.threadId, tokenMiserEnabledForThread)
+          ? this.registerCodexAgentToolsMcp({ threadId: params.threadId, tokenMiserEnabled: tokenMiserEnabledForThread })
           : Promise.resolve(undefined);
         // Re-read per turn so a mid-thread change to the selection or the
         // provider policy lands on the operator's next message.
@@ -15262,17 +15303,18 @@ export class DesktopBackendRegistry {
             : params.reasoningEffort ?? overlay?.reasoningEffort,
           fastMode: params.backend === "codex" ? params.fastMode ?? overlay?.fastMode : undefined,
         });
-        const [, connectionConfig, preparedInput, settings, resolvedCwd, pdfRegistration, agentToolsMcpConfig] = await joinConcurrent([
+        const [, connectionConfig, preparedInput, settings, resolvedCwd, pdfRegistration, agentToolsRegistration] = await joinConcurrent([
           runtimePreparation, connectionPreparation, inputPreparation, settingsPreparation, cwdPreparation, pdfPreparation, agentToolsMcpPreparation,
         ]);
         cwd = resolvedCwd;
         turnParams = settings;
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
+        fullRegistration = agentToolsRegistration;
         codexThreadConfig = mergeCodexThreadConfigs(
           hasPdfMcpToolCatalog ? (pdfRegistration ? buildCodexPdfMcpConfig(pdfRegistration) : buildCodexPdfMcpDisabledConfig()) : undefined,
           connectionConfig,
-          agentToolsMcpConfig,
+          fullRegistration ? buildCodexAgentToolsMcpConfig(fullRegistration) : undefined,
         );
       },
       announce: (pendingTurnId) => {
@@ -15377,15 +15419,16 @@ export class DesktopBackendRegistry {
               codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
               messagingTurn: resolveTurnInputSource(params) === "messaging",
             });
-          // Stock Codex keeps an older thread's native declarations. Give an
-          // existing messaging Agent just the placement tools via owner MCP.
-          const placementRegistration = dynamicTools === undefined && !overlay?.codexAgentToolsMcp
-            && overlay?.agent && !overlay.codexCapabilityToolNames?.includes(PWRAGENT_TOOL_SEARCH)
-            && this.federationHandler && this.agentToolMcpServer
-            && isAgentToolAdvertisedLocally("create_instance_thread")
-            && resolveTurnInputSource(params) === "messaging"
-            ? await this.registerCodexAgentToolsMcp({ threadId: params.threadId, tokenMiserEnabled: false, federationPlacementOnly: true })
+          const placement = dynamicTools === undefined && !overlay?.codexAgentToolsMcp
+            && !!overlay?.agent && !overlay.codexCapabilityToolNames?.includes(PWRAGENT_TOOL_SEARCH)
+            && !!this.federationHandler && !!this.agentToolMcpServer
+            && isAgentToolAdvertisedLocally("create_instance_thread") && resolveTurnInputSource(params) === "messaging";
+          const checkout = dynamicTools === undefined && !builderRun && !client.hasPendingFirstTurn?.(params.threadId)
+            ? await this.codexCheckoutRefresh(params.threadId, overlay, fullRegistration, placement)
             : undefined;
+          const supplement = checkout?.registration ?? (placement
+            ? await this.registerCodexAgentToolsMcp({ threadId: params.threadId, tokenMiserEnabled: false, federationPlacementOnly: true })
+            : undefined);
           const pwrdrvrTokenMiser =
             await this.buildSupportedPwrdrvrTokenMiserActivation({
               client,
@@ -15394,13 +15437,19 @@ export class DesktopBackendRegistry {
           const supportedCodexThreadConfig = mergeCodexThreadConfigs(
             codexThreadConfig,
             tokenMiserConfig,
-            placementRegistration ? buildCodexAgentToolsMcpConfig(placementRegistration) : undefined,
+            supplement ? buildCodexAgentToolsMcpConfig(supplement) : undefined,
           );
           const agentMemoryContext = await this.readAgentMemoryContext(params);
           const generalOrientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools);
-          const orientation = placementRegistration
-            ? [generalOrientation, "For work on another machine, call the PwrAgent MCP tools list_federation_instances, list_instance_projects and create_instance_thread. Report refusals in this thread."].filter(Boolean).join(" ")
-            : generalOrientation;
+          if (!overlay?.codexAgentToolsMcp) {
+            const declared = dynamicTools ? checkoutDeclarations(dynamicTools) : frozenCheckoutDeclarations(overlay);
+            this.codexCheckoutDeclarations.set(buildActiveTurnKey("codex", params.threadId, syntheticStartedTurnId), declared);
+          }
+          const orientation = [
+            generalOrientation,
+            placement && "For work on another machine, call the PwrAgent MCP tools list_federation_instances, list_instance_projects and create_instance_thread. Report refusals in this thread.",
+            checkout?.tools && `For resource checkouts, look for the registered ${PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME} MCP tools ${checkout.tools.join(", ")}.`,
+          ].filter(Boolean).join(" ");
           const start = () => listingDiagnostics.trace("workflow", { query: "provider-turn-start" }, () => client.startTurn({
             threadId: params.threadId,
             ...(builderRun ? { onFactoryBuilderConfigReplaced: () => {
@@ -15438,7 +15487,8 @@ export class DesktopBackendRegistry {
               this.resolveCodexDefaultModeRequestUserInputFn(),
             ...(dynamicTools !== undefined ? { dynamicTools } : {}),
             ...(overlay?.codexAgentToolsMcp ? { requireThreadResume: true } : {}),
-            ...(placementRegistration ? { reloadThreadForMcpConfig: true } : {}),
+            ...(placement ? { reloadThreadForMcpConfig: true }
+              : checkout?.reload ? { reloadThreadForMcpConfig: "if_supported" } : {}),
             ...(pwrdrvrTokenMiser !== undefined
               ? { pwrdrvrTokenMiser }
               : {}),
@@ -15494,7 +15544,7 @@ export class DesktopBackendRegistry {
     const result = submitted.turn;
     const retryTerminalObserved = () => Boolean(retryableCodexTurnStart
       && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
-    if (!retryTerminalObserved()) this.bindDeferredJobMonitorCreation(result.threadId, result.turnId);
+    if (!retryTerminalObserved()) this.bindCodexTurnToolAvailability(result.threadId, result.turnId);
     return await this.threadStarts.finalizeCodex({
       identity: params, turn: result, settings: turnParams, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
@@ -21007,11 +21057,25 @@ export class DesktopBackendRegistry {
       ?? (this.context.turnState.hasRegisteredTurn({ ...identity, turnId: pendingId }) ? pendingId : undefined);
   }
 
-  private bindDeferredJobMonitorCreation(threadId: string, turnId: string): void {
+  private rememberCodexCheckoutTools(threadId: string, declared: readonly string[]): void {
+    // Only recent, confirmed deliveries can seed a provider-initiated turn.
+    // Eviction loses a discovery hint, never grants a tool.
+    this.lastCodexCheckoutTools.delete(threadId);
+    rememberBoundedMap(this.lastCodexCheckoutTools, threadId, declared, 256);
+  }
+
+  private bindCodexTurnToolAvailability(threadId: string, turnId: string): void {
     const pendingId = buildPendingTurnId(threadId);
-    if (turnId !== pendingId && this.jobMonitorCreationDeferredTurns.delete(buildActiveTurnKey("codex", threadId, pendingId))) {
-      this.jobMonitorCreationDeferredTurns.add(buildActiveTurnKey("codex", threadId, turnId));
+    if (turnId === pendingId) return;
+    const pending = buildActiveTurnKey("codex", threadId, pendingId);
+    const active = buildActiveTurnKey("codex", threadId, turnId);
+    const declared = this.codexCheckoutDeclarations.get(pending);
+    if (declared) {
+      this.codexCheckoutDeclarations.delete(pending);
+      this.codexCheckoutDeclarations.set(active, declared);
+      this.rememberCodexCheckoutTools(threadId, declared);
     }
+    if (this.jobMonitorCreationDeferredTurns.delete(pending)) this.jobMonitorCreationDeferredTurns.add(active);
   }
 
   private async isJobMonitorCreationEnabled(
@@ -24025,6 +24089,7 @@ export class DesktopBackendRegistry {
     overlay: ThreadOverlayState | undefined,
     dynamicTools: readonly CodexDynamicToolSpec[],
   ): Promise<void> {
+    this.rememberCodexCheckoutTools(threadId, checkoutDeclarations(dynamicTools));
     if (!overlay) return;
     const voiceManager = this.overlayStore.getVoiceManagerThread?.();
     const extraTrackedTools = overlay.agent?.name === VOICE_MANAGER_AGENT_NAME
@@ -25163,10 +25228,15 @@ export class DesktopBackendRegistry {
       }
       const tokenMiserEnabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
       const useManagedDelivery = tokenMiserEnabled && await supportsManagedOwnerDelivery();
+      const catalog = await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
+        caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
+      });
+      const declared = this.codexCheckoutDeclarations.get(buildActiveTurnKey(backend, hostToolCall.threadId, hostToolCall.turnId!.trim()))
+        ?? this.lastCodexCheckoutTools.get(hostToolCall.threadId) ?? [];
       const router = new AgentToolRouter([buildPwrAgentToolSearchDefinition(
-        await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
-          caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
-        }),
+        catalog.map((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
+          ? { ...entry, tools: entry.tools.filter(({ name }) => !name.startsWith("resource_checkout_") || declared.includes(name)) }
+          : entry),
         useManagedDelivery ? this.tokenMiserStore : undefined,
       )]);
       return await router.handleDynamicToolCall({ backend, call: hostToolCall });
@@ -28710,7 +28780,7 @@ export class DesktopBackendRegistry {
           if (pendingSource !== undefined && !pendingReviewFix && !this.isReviewFixTurn(turn)) {
             this.managedReviewService.observeOperatorReviewInput(turn, pendingSource);
           }
-          this.bindDeferredJobMonitorCreation(threadId, turnId);
+          this.bindCodexTurnToolAvailability(threadId, turnId);
         }
         const collaborationMode = canTransferPending ? this.context.turnState.collaborationMode(pendingActiveKey) : undefined;
         const pendingMode = collaborationMode ? this.context.turnState.executionMode(pendingModeKey) : undefined;
@@ -29302,6 +29372,17 @@ function allCodexDynamicToolNames(catalog: readonly CodexDynamicToolSpec[]): str
     : []);
 }
 
+function checkoutDeclarations(catalog: readonly CodexDynamicToolSpec[]): string[] {
+  return codexCapabilityToolNames(catalog).filter((name) => name.startsWith("resource_checkout_"));
+}
+
+function frozenCheckoutDeclarations(overlay: ThreadOverlayState | undefined): readonly string[] {
+  const names = overlay?.codexCapabilityToolNames;
+  if (!names) return [];
+  const recorded = names.filter((name) => name.startsWith("resource_checkout_"));
+  return overlay?.codexCheckoutToolsRecorded || recorded.length ? recorded : LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES;
+}
+
 function codexCapabilityToolNames(
   catalog: readonly CodexDynamicToolSpec[],
   extraTrackedTools?: ReadonlySet<string>,
@@ -29311,6 +29392,7 @@ function codexCapabilityToolNames(
       ORIENTED_PWRAGENT_TOOLS.has(name)
       || name === PWRAGENT_TOOL_SEARCH
       || name === "research_start"
+      || name.startsWith("resource_checkout_")
       || Boolean(extraTrackedTools?.has(name))
     ) && isAgentToolAdvertisedLocally(name))
       .map(({ name }) => name)

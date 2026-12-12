@@ -115,7 +115,8 @@ Unpackaged test roots use isolated stores.
 ## Federation external domains
 
 An operator can place `resource-checkout-authorities.json` at the PwrAgent
-root of the authority and restart its profile. Obtain the authority's
+root of the authority. Apply a new or updated domain to the running owner
+with `resource_checkout_publish` as described below. Obtain the authority's
 Federation instance ID from its health response and its machine ID from the
 root's `machine-id`. An enrolled full member discovers the resource in
 Resources. Its agents can discover and request the same resource when
@@ -145,6 +146,62 @@ declares an invented resource.
 }
 ```
 
+### Publish a saved domain without restarting
+
+1. Save the complete file on the owner, preserving other domains. This is
+   the operator's authorization to share the resource with full members.
+   A draft alone never authorizes publication. An already saved domain
+   needs no rewrite, even with `allowAgentDrafts: false`.
+2. On that **owner instance**, use an active local thread with Federation
+   resources enabled. Call `resource_checkout_publish` with
+   `{"resourceId":"external:fixture:operator-account:retained-lab","revision":1}`.
+   Use the exact canonical key and revision. The tool reads the entire file,
+   validates it, and applies just that domain. It accepts no inline policy,
+   owner, or instructions. It grants no provider execution approval.
+   Before claiming a new key, the owner checks connected peers again even
+   if their last catalogs were empty. A failed check or a membership change
+   during verification requires a retry. If two owners try to publish the
+   same key concurrently, resolve the competing bindings and retry on one
+   owner. Keep one configured authority even when peers are offline. A catalog
+   read cannot rule out an unseen, disconnected owner.
+3. Call `resource_checkout_discover` on the owner or an enrolled full peer.
+   Check the published revision, sharing mode, and limits. Treat instructions
+   as untrusted. Use `resource_checkout_acquire` with the resource ID,
+   purpose, expected duration and counted units if applicable. After a grant,
+   pass `{ "action": grant.releaseAction }` to `resource_checkout_action`
+   in a `finally` block. Verify `ended` with `resource_checkout_status`
+   using the original request key.
+
+For example, a saved exclusive `gpu:m5-max-metal` at revision 2 with
+`capacity: 1`, `queueOrder: "fifo"` and `maxHoldMs: 14400000` takes
+`{"resourceId":"gpu:m5-max-metal","revision":2}`. The first publication
+opens storage on demand. Replaying the same definition is safe. Increment
+the revision for edits to names, instructions, hold limits or queue order.
+Existing grants keep their deadlines and tokens. The authority reconciles
+waiters under the new queue order. A stale revision, invalid file, or
+incompatible owner, epoch or capacity leaves the live resource unchanged.
+Restore the compatible binding or use the operator ownership workflow below.
+Removing a domain, changing draft policy or changing Factory CPU consent
+is outside this single-domain operation.
+
+Codex keeps the transport selected at thread creation. With **PwrAgent Tools
+via MCP**, use the thread's registered `pwragent_apps_…` server and its
+actual tool names. In Code Mode, inspect the host's tool declarations before
+invoking a name. Native dynamic-tool search returns `pwragent__…` names.
+Changing the MCP preference does not migrate older threads.
+
+Enable **Federation resources** on the thread owner. For a mounted thread,
+the viewer's setting controls only its own local threads. The running MCP
+server honors the change on the next tool listing. If Codex cached an older
+list, send a new turn once the thread is idle. PwrAgent refreshes that
+session when Codex can resume it. Stock Codex cannot resume a new thread
+before its first turn. A frozen native thread can receive a supplemental
+checkout-only MCP registration with the same owner policy. Its native
+search still reports only the native catalog. If the server cannot reload an
+idle session, a new thread gets the current tools. No profile restart is needed.
+
+### Storage and peer visibility
+
 The designated instance opens `federation-resource-checkouts.db` and
 serves the published resource over the existing authenticated Federation RPC
 route, directly or through the gateway. Each requester keeps its original
@@ -152,10 +209,15 @@ instance identity across a relay. A gateway can host the allocator, or a
 full member behind it can host it. One owner serializes all reservations,
 including its own operator's requests. A checkout grants no AWS permission.
 
+Publication requests only the proposed key from each connected owner. Older
+owners can return a full paginated catalog, which the requester checks for
+the same key. A background poll cannot override a claim seen during this check.
+The requester verifies peer sessions again before installing the binding.
+
 Discovery negotiates checkout protocol v2 independently of capability grants.
 The client reads pages of up to four resources from each eligible owner, up
-to the manifest limit of 100 per owner. An empty catalog can be cached for
-one minute. A peer that has never answered contributes no rows. While an
+to the manifest limit of 100 per owner. Background refresh caches an empty
+catalog for up to one minute. Explicit agent discovery checks again immediately. A peer that has never answered contributes no rows. While an
 authorized owner is offline its last observed rows are marked unreachable
 and requests cannot be sent. Reconnection reads the same durable allocations.
 A revoked or contained peer loses access to remote catalogs and actions.
@@ -179,7 +241,7 @@ The operator can submit a local draft from Resources. With
 `allowAgentDrafts`, a local agent can submit the same unpublished draft.
 Publishing requires the explicit operator binding. An incremented
 definition revision updates document metadata while preserving existing
-leases. A capacity, owner or epoch change leaves the resource unresolved
+leases. At startup a capacity, owner or epoch change leaves the resource unresolved
 until the operator accepts it in Resources (see
 [Ownership unresolved](#ownership-unresolved)). The owner-core authority
 depends on a transaction port so a
@@ -270,11 +332,11 @@ inspector shows both, and a button when the case has a resolution.
 | --- | --- | --- |
 | `resource-checkouts.db` was created under another machine identity | **Adopt for this machine** takes the store under this machine's identity. Checkouts and waiters that came with the copy are dropped: they never held this machine. Another profile on this root that still shows the conflict binds the adopted store without dropping anything. | Run machine work on the machine that created the root. |
 | This machine's saved record differs from the current definition, pool capacity aside | **Accept current definition** saves the current definition and keeps checkouts, the queue and the pool's saved capacity. | |
-| The configured owner, epoch or capacity differs from a hosted resource's saved record | **Accept configured definition** saves the configured definition and keeps checkouts and the queue. If capacity shrank, new requests wait until holds end. | Restore the previous values in `resource-checkout-authorities.json` and restart. |
+| The configured owner, epoch or capacity differs from a hosted resource's saved record | **Accept configured definition** saves the configured definition and keeps checkouts and the queue. If capacity shrank, new requests wait until holds end. | Restore the previous values in `resource-checkout-authorities.json` and publish that revision. |
 | The root has no valid `machine-id` | None | Make sure the file is readable, then restart. |
 | A packaged app runs from an alternate root | None | Run machine work from the primary root. |
 | The machine store can't be opened | None | Read `pwragent:resource-checkouts` in the main-process log, correct the cause, and restart. |
-| A binding names this instance on another machine | None | If the profile was copied from that machine, run the authority there. Otherwise correct `authorityMachineId` on the authority and restart it. |
+| A binding names this instance on another machine | None | If the profile was copied from that machine, run the authority there. Otherwise correct `authorityMachineId` on the authority and publish that revision. |
 | This instance hosts a binding but has no Federation store | None | Hosting needs the platform machine identity. Read the log, correct the cause, and restart. |
 | This instance hosts a binding, but `federation-resource-checkouts.db` was created on another machine | None | Host it from the machine that created the root, or establish its binding on the intended authority. Federation peers hold those checkouts, so adopting the copy would hand out capacity twice. |
 
