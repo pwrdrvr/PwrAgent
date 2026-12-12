@@ -66,7 +66,10 @@ export function pickTurnAssistantReplyMessage(
 /** The registry reads an owner answers a peer's transcript requests with. */
 export type FederationOwnerThreadReadRegistry = Pick<
   DesktopBackendRegistry,
-  "getThreadTranscriptImageRoots" | "readThread" | "readThreadTurnReplay"
+  | "getThreadTranscriptImageRoots"
+  | "getThreadTranscriptRelativeLinkBase"
+  | "readThread"
+  | "readThreadTurnReplay"
 >;
 
 /**
@@ -82,6 +85,10 @@ export async function materializeTranscriptImagesForPeer(
   return await materializeTranscriptImageUrlsForRenderer(response, {}, {
     includeTemporaryImageRoots: true,
     resolveApprovedLocalImageRoots: () => registry.getThreadTranscriptImageRoots({
+      backend: thread.backend,
+      threadId: thread.threadId,
+    }),
+    resolveRelativeImageLinkBase: () => registry.getThreadTranscriptRelativeLinkBase({
       backend: thread.backend,
       threadId: thread.threadId,
     }),

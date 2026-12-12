@@ -137,6 +137,7 @@ it("keeps compact evaluations separate from full accounting reads", async () => 
   const owner = {
     readThread: async (request: AppServerReadThreadRequest) => ownerRead(request, 64),
     getThreadTranscriptImageRoots: vi.fn(async () => []),
+    getThreadTranscriptRelativeLinkBase: vi.fn(async () => undefined),
     readThreadTurnReplay: vi.fn(),
   };
   const request = vi.fn(async ({ params }: { params: FederationThreadReadRequest }) => {
