@@ -8,6 +8,7 @@ import type {
   AppServerThreadImagePart,
   AppServerThreadReasoningEntry,
   AppServerThreadTurnMetadata,
+  AppServerThreadTurnStatus,
 } from "./contracts/normalized-app-server";
 
 const BASE64_IMAGE_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -268,21 +269,27 @@ export function buildCodexImageGenerationDetail(
 
 /**
  * Shared live + replay normalizer for Codex `sleep` (`clock.sleep`) items.
+ *
+ * Live rows come from a notification. Replay has no item lifecycle, only the
+ * turn's status: a turn completes after its tools return, so a completed turn
+ * proves the sleep ran its full duration. Under any other turn the row
+ * records only what the agent asked for ("Sleep requested for X").
  */
 export function buildCodexSleepDetail(
   item: Record<string, unknown>,
   options: {
     notificationMethod?: "item/started" | "item/completed";
+    turnStatus?: AppServerThreadTurnStatus;
   } = {},
 ): AppServerThreadActivityDetail {
   const itemId = readString(item, ["id", "itemId", "item_id"]) ?? "sleep";
   const durationMs = readNumber(item, ["durationMs", "duration_ms"]);
   const status: AppServerThreadActivityStatus =
     options.notificationMethod === "item/started" ? "in_progress" : "completed";
+  const sleptFully = options.notificationMethod === "item/completed" || options.turnStatus === "completed";
+  const verb = status === "in_progress" ? "Sleeping" : sleptFully ? "Slept" : "Sleep requested";
   const durationText = durationMs !== undefined ? formatDurationCompact(durationMs) : undefined;
-  const label = status === "in_progress"
-    ? (durationText ? `Sleeping for ${durationText}` : "Sleeping")
-    : (durationText ? `Slept for ${durationText}` : "Slept");
+  const label = durationText ? `${verb} for ${durationText}` : verb;
 
   return {
     id: itemId,

@@ -5439,7 +5439,7 @@ function summarizeActivityItems(
     const normalizedItemType = normalizeItemType(itemType);
     if (normalizedItemType === "imagegeneration" || normalizedItemType === "sleep") {
       const detail = normalizedItemType === "sleep"
-        ? buildCodexSleepDetail(item)
+        ? buildCodexSleepDetail(item, { turnStatus: turn?.status })
         : buildCodexImageGenerationDetail(item, { toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString() });
       toolCalls += 1;
       lifecycle.include(detail.status, times);

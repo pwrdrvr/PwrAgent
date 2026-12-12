@@ -10,7 +10,10 @@ import {
   hasReasoningEntryText,
   type CodexReasoningDeltaNotification,
 } from "../codex-protocol-items";
-import type { AppServerThreadReasoningEntry } from "../contracts/normalized-app-server";
+import type {
+  AppServerThreadReasoningEntry,
+  AppServerThreadTurnStatus,
+} from "../contracts/normalized-app-server";
 
 describe("codex-protocol-items properties", () => {
   it("keeps live streaming reasoning deltas in exact parity with completed replay items", () => {
@@ -199,6 +202,44 @@ describe("codex-protocol-items properties", () => {
         },
       ),
       { numRuns: 5, examples: [[43_200_000, "item/started"], [undefined, "item/completed"]] },
+    );
+  });
+
+  it("claims time slept on replay only when the sleep's turn completed", () => {
+    // Replay has no item lifecycle. A turn completes only after its tools
+    // return, so only a completed turn proves the sleep ran its full
+    // duration; any other turn records just what the agent asked for.
+    fc.assert(
+      fc.property(
+        fc.option(fc.integer({ min: 0, max: 3_600_000 }), { nil: undefined }),
+        fc.constantFrom<AppServerThreadTurnStatus | undefined>(
+          undefined,
+          "in_progress",
+          "completed",
+          "failed",
+          "cancelled",
+          "interrupted",
+        ),
+        (durationMs, turnStatus) => {
+          const item = { id: "sleep-1", ...(durationMs !== undefined ? { durationMs } : {}) };
+          const detail = buildCodexSleepDetail(item, { turnStatus });
+          const duration = buildCodexSleepDetail(item, { notificationMethod: "item/completed" })
+            .label.replace(/^Slept/, "");
+          expect(detail).toEqual({
+            id: "sleep-1",
+            kind: "command",
+            label: turnStatus === "completed" ? `Slept${duration}` : `Sleep requested${duration}`,
+            status: "completed",
+            sleep: durationMs !== undefined ? { requestedDurationMs: durationMs } : {},
+          });
+          expect(detail.label).not.toMatch(/sleeping/i);
+          // A live notification is direct evidence; the turn status does not
+          // override it.
+          expect(buildCodexSleepDetail(item, { notificationMethod: "item/started", turnStatus }).status)
+            .toBe("in_progress");
+        },
+      ),
+      { numRuns: 5, examples: [[300_000, "interrupted"], [2_500, "completed"], [undefined, undefined]] },
     );
   });
 

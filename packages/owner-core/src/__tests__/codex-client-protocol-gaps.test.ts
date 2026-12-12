@@ -583,6 +583,22 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
                   },
                 ],
               },
+              {
+                id: "turn-2",
+                status: "interrupted",
+                items: [
+                  {
+                    type: "userMessage",
+                    id: "u-2",
+                    content: [{ type: "text", text: "Wait for the build" }],
+                  },
+                  {
+                    type: "sleep",
+                    id: "sleep-2",
+                    durationMs: 300_000,
+                  },
+                ],
+              },
             ],
           },
         };
@@ -611,6 +627,16 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
         label: "Slept for 1.5s",
         status: "completed",
         sleep: { requestedDurationMs: 1_500 },
+      }),
+    );
+    // Its turn was interrupted, so replay cannot say the sleep ran its full
+    // duration; it records only what the agent asked for.
+    expect(allDetails).toContainEqual(
+      expect.objectContaining({
+        id: "sleep-2",
+        label: "Sleep requested for 5m",
+        status: "completed",
+        sleep: { requestedDurationMs: 300_000 },
       }),
     );
     expect(allDetails).toContainEqual(

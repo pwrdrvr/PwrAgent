@@ -113,7 +113,7 @@ describe("Codex sleep display", () => {
           return;
         }
         expect(detail).toMatchObject(completed
-          ? { status: "completed", label: buildCodexSleepDetail(item).label }
+          ? { status: "completed", label: buildCodexSleepDetail(item, { notificationMethod: "item/completed" }).label }
           : { status: "cancelled", label: CODEX_SLEEP_CANCELLED_LABEL });
         expect(summarizeLiveActivity(details)).not.toMatch(/sleeping/i);
       },

@@ -40,8 +40,9 @@ type Step =
 
 /**
  * What a history read returns after the turn ends: nothing yet (the read
- * stays in flight), or the owner's replay, which records the sleep as
- * completed ("Slept for 2.5s").
+ * stays in flight), or the owner's replay. Replay has no item lifecycle, so
+ * it says "Slept for 2.5s" only when the turn completed (a turn completes
+ * after its tools return) and "Sleep requested for 2.5s" otherwise.
  */
 type Hydration = "inFlight" | "replay";
 
@@ -82,7 +83,7 @@ function replayAfterTurn(status: "completed" | "interrupted"): AppServerReadThre
     startedAt: STARTED_AT,
     completedAt: STARTED_AT + 5_000,
   };
-  const detail = buildCodexSleepDetail(SLEEP_ITEM);
+  const detail = buildCodexSleepDetail(SLEEP_ITEM, { turnStatus: status });
   return readResponse(
     [
       {
@@ -193,7 +194,12 @@ async function replay(steps: Step[], hydration: Hydration): Promise<void> {
     expect(detail.status, context).not.toBe("in_progress");
     expect(detail.label, context).not.toMatch(/sleeping/i);
     expect(row.summary, context).not.toMatch(/sleeping/i);
-    if (sleepCompleted || hydration === "replay") {
+    if (hydration === "replay") {
+      expect(detail, context).toMatchObject({
+        status: "completed",
+        label: turnEnd === "completed" ? "Slept for 2.5s" : "Sleep requested for 2.5s",
+      });
+    } else if (sleepCompleted) {
       expect(detail, context).toMatchObject({ status: "completed", label: "Slept for 2.5s" });
     } else {
       // Cut short by its turn: no claim about how long it slept.
