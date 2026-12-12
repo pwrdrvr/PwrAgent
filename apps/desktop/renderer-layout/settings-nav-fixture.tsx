@@ -92,10 +92,19 @@ function failedRun(revision: number): ProviderCatalogRefreshState {
     providers: [{ id: "codex", label: "Codex", status: "failed", error: "Discovery timed out" }],
   };
 }
+function succeededRun(revision: number): ProviderCatalogRefreshState {
+  return {
+    runId: 1, revision, status: "completed", startedAt: Date.now(), finishedAt: Date.now(),
+    providers: [{ id: "codex", label: "Codex", status: "succeeded", modelCount: 3 }],
+  };
+}
 const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line"] as const;
 const desktopApi: DesktopApi = {
   platform: "darwin",
-  listBackends: async () => ({ fetchedAt: 1000, backends: [] }),
+  listBackends: async () => {
+    if (window.catalogFails) throw new Error("Catalog read failed");
+    return { fetchedAt: 1000, backends: [] };
+  },
   ...(params.has("messaging") ? {
     getMessagingPlatformStatuses: async () => platforms.map((platform) => ({
       platform, health: "enabled", changedAt: 1000,
@@ -104,9 +113,12 @@ const desktopApi: DesktopApi = {
   } : {}),
   // `delayed`: main reports the failure in a broadcast once the test calls
   // `finishDiscovery`. `persisted`: the mount read returns an earlier failed
-  // run once the test calls `finishRead`.
+  // run once the test calls `finishRead`. `catalog`: the run succeeds, and the
+  // catalog re-read after it fails once the test sets `catalogFails`.
   onProviderCatalogRefresh: (listener: (state: ProviderCatalogRefreshState) => void) => {
-    window.finishDiscovery = () => listener(failedRun(2));
+    window.finishDiscovery = () => listener(
+      refreshFailure === "catalog" ? succeededRun(2) : failedRun(2),
+    );
     return () => undefined;
   },
   ...(refreshFailure === "persisted" ? {
@@ -248,15 +260,33 @@ function checkMcpGatewayInvariants() {
   };
 }
 
-function checkProviderHeader() {
-  const violations: InvariantViolation[] = [];
+/**
+ * The window title bar and the Providers list's model catalog bar: nothing
+ * overflows, every control is the topmost element at its corners, and the
+ * Refresh button never covers the status line beside it.
+ */
+function checkProviderCatalog() {
+  const violations: Array<InvariantViolation | { invariant: "action-covers-text"; surface: string; target: string; detail: string }> = [];
   let checked = 0;
-  for (const surface of [".settings-titlebar", ".settings-content .settings-head"]) {
-    const root = document.querySelector<HTMLElement>(surface)!;
+  for (const surface of [".settings-titlebar", ".settings-content .provider-catalog__bar"]) {
+    const root = document.querySelector<HTMLElement>(surface);
+    if (!root) throw new Error(`${surface} not found`);
     const overflow = checkNoHorizontalOverflow(root, { surface });
     const hits = checkInteractiveHitTests(root, { surface, clipElement: root, probeCorners: true });
     violations.push(...overflow.violations, ...hits.violations);
     checked += hits.checked;
+  }
+  const status = document.querySelector<HTMLElement>(".provider-catalog__status")!;
+  const button = document.querySelector<HTMLElement>(".provider-catalog__bar > button")!;
+  const s = status.getBoundingClientRect();
+  const b = button.getBoundingClientRect();
+  if (b.left < s.right && s.left < b.right && b.top < s.bottom && s.top < b.bottom) {
+    violations.push({
+      invariant: "action-covers-text",
+      surface: "provider-catalog__bar",
+      target: describeElement(button),
+      detail: `button covers ${describeElement(status)}`,
+    });
   }
   return { checked, violations };
 }
@@ -282,7 +312,9 @@ function checkSettingsHeading(minHelpWidth: number) {
   ];
   const headWidth = head.clientWidth;
   const helpWidth = help?.getBoundingClientRect().width ?? 0;
-  const helpMax = help ? parseFloat(getComputedStyle(help).maxWidth) : 0;
+  // `max-width: none` parses as NaN, which would pass every width.
+  const helpMaxValue = help ? parseFloat(getComputedStyle(help).maxWidth) : 0;
+  const helpMax = Number.isFinite(helpMaxValue) ? helpMaxValue : Infinity;
   if (help && helpWidth + 1 < Math.min(minHelpWidth, headWidth, helpMax)) {
     violations.push({
       invariant: "help-readable",
@@ -307,19 +339,21 @@ function checkSettingsHeading(minHelpWidth: number) {
       }
     }
   }
-  // The buttons' one-line width, from their own boxes and the slot's gaps.
+  // The slot's one-line width, from its items' own boxes and its gaps. An
+  // item can be a wrapper around buttons, so count items, not buttons.
   const wrapped = action ? action.getBoundingClientRect().top >= text.getBoundingClientRect().bottom - 1 : false;
   if (action && wrapped) {
     const gap = parseFloat(getComputedStyle(head).columnGap) || 0;
     const actionGap = parseFloat(getComputedStyle(action).columnGap) || 0;
-    const oneLine = buttons.reduce((sum, button) => sum + button.getBoundingClientRect().width, 0)
-      + actionGap * Math.max(0, buttons.length - 1);
+    const items = [...action.children] as HTMLElement[];
+    const oneLine = items.reduce((sum, item) => sum + item.getBoundingClientRect().width, 0)
+      + actionGap * Math.max(0, items.length - 1);
     if (minHelpWidth + gap + oneLine + 1 < headWidth) {
       violations.push({
         invariant: "needless-wrap",
         surface: "settings-head",
         target: describeElement(action),
-        detail: `${oneLine.toFixed(1)}px of buttons dropped below the text in a ${headWidth}px heading`,
+        detail: `${oneLine.toFixed(1)}px of actions dropped below the text in a ${headWidth}px heading`,
       });
     }
   }
@@ -337,16 +371,17 @@ function checkSettingsHeading(minHelpWidth: number) {
 declare global {
   interface Window {
     checkSettingsHeading: typeof checkSettingsHeading;
+    catalogFails?: boolean;
     finishDiscovery?: () => void;
     finishRead?: () => void;
     noticeMessage?: string;
-    checkProviderHeader: typeof checkProviderHeader;
+    checkProviderCatalog: typeof checkProviderCatalog;
     mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
     settingsNavFixture?: { selectSection: (section: SettingsSection) => void };
   }
 }
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
-window.checkProviderHeader = checkProviderHeader;
+window.checkProviderCatalog = checkProviderCatalog;
 window.checkSettingsHeading = checkSettingsHeading;
 
 // `?appearance=1`: General draws its Appearance card, which needs a live
