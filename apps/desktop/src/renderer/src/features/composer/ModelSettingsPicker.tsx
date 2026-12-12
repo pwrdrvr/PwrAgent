@@ -25,6 +25,7 @@ import {
   CODEX_SPEED_DESCRIPTIONS,
   PERSISTENT_EFFORT,
   PERSISTENT_EFFORT_DESCRIPTION,
+  PERSISTENT_ONLY_EFFORT_NOTE,
   effortAfterPersistent,
   effortBar,
   effortMeterHeights,
@@ -907,6 +908,12 @@ function EffortSection({ effort, lastLevel }: {
   const shown = preview ?? index;
   const isDefault = Boolean(effort.defaultOption) && effort.value === effort.defaultOption?.value;
   const isPersistent = effort.value === PERSISTENT_EFFORT;
+  // With no level and no model default to return to, a chosen Persistent is
+  // the only effort the model offers: it shows as fixed, not as a switch.
+  const effortOffPersistent = isPersistent
+    ? effortAfterPersistent(levels, lastLevel, effort.defaultOption?.value)
+    : PERSISTENT_EFFORT;
+  const persistentFixed = effortOffPersistent === undefined;
   const heading = shown >= 0
     ? levels[shown]
     : isDefault
@@ -964,20 +971,19 @@ function EffortSection({ effort, lastLevel }: {
             aria-describedby={persistentNoteId}
             aria-pressed={isPersistent}
             className={`model-settings__persistent-toggle${isPersistent ? " is-on" : ""}`}
-            disabled={effort.disabled}
+            disabled={effort.disabled || persistentFixed}
             type="button"
             onClick={() => {
-              const next = isPersistent
-                ? effortAfterPersistent(levels, lastLevel, effort.defaultOption?.value)
-                : PERSISTENT_EFFORT;
-              if (next !== undefined) effort.onChange(next);
+              if (effortOffPersistent !== undefined) effort.onChange(effortOffPersistent);
             }}
           >
             <span aria-hidden="true" className="model-settings__persistent-switch" />
             Persistent
           </button>
           <p className="model-settings__persistent-note" id={persistentNoteId}>
-            {PERSISTENT_EFFORT_DESCRIPTION}
+            {persistentFixed
+              ? `${PERSISTENT_EFFORT_DESCRIPTION} ${PERSISTENT_ONLY_EFFORT_NOTE}`
+              : PERSISTENT_EFFORT_DESCRIPTION}
           </p>
         </div>
       ) : null}

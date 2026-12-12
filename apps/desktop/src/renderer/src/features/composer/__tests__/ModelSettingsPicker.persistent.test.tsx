@@ -105,6 +105,42 @@ describe("ModelSettingsPicker Persistent effort", () => {
     expect(changes).toEqual([PERSISTENT, "low"]);
   });
 
+  it("never offers an enabled Persistent toggle that a click cannot change", () => {
+    // The rule: clicking an enabled toggle always changes the effort. With no
+    // level and no model default to return to, Persistent is the only effort
+    // the model offers; once chosen it shows as fixed, not as a dead switch.
+    fc.assert(fc.property(
+      fc.subarray(LEVELS),
+      fc.boolean(),
+      fc.boolean(),
+      (levels, listsDefault, startsPersistent) => {
+        const efforts = [...(listsDefault ? [MODEL_DEFAULT_EFFORT] : []), ...levels, PERSISTENT];
+        const initial = startsPersistent ? PERSISTENT : levels[0];
+        const changes: string[] = [];
+        render(<Harness efforts={efforts} initial={initial} changes={changes} />);
+        try {
+          const toggle = persistentToggle()!;
+          const onlyChoice = levels.length === 0 && !listsDefault;
+          if (toggle.hasAttribute("disabled")) {
+            expect(onlyChoice && startsPersistent).toBe(true);
+            expect(toggle).toHaveAttribute("aria-pressed", "true");
+            expect(toggle).toHaveAccessibleDescription(/only effort this model offers/);
+            return;
+          }
+          fireEvent.click(toggle);
+          expect(changes).toHaveLength(1);
+          expect(changes[0]).not.toBe(initial);
+        } finally {
+          cleanup();
+        }
+      },
+    ), {
+      numRuns: 5,
+      // The counterexample: a catalog listing only Persistent, already chosen.
+      examples: [[[], false, true], [[], false, false], [[], true, true]],
+    });
+  });
+
   it("turns a saved Persistent off to the model default, else a middle level", () => {
     const withDefault: string[] = [];
     render(<Harness efforts={[MODEL_DEFAULT_EFFORT, "low", "high", PERSISTENT]} initial={PERSISTENT} changes={withDefault} />);

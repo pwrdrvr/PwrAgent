@@ -26,6 +26,9 @@ export const PERSISTENT_EFFORT = "persistent";
 export const PERSISTENT_EFFORT_DESCRIPTION =
   "Works toward your goal in this same turn, possibly for hours, and may use substantially more tokens. It can finish early.";
 
+/** Added when the catalog lists no fixed level and no default to switch to. */
+export const PERSISTENT_ONLY_EFFORT_NOTE = "It is the only effort this model offers.";
+
 /** The effort levels providers name, least to most. */
 const EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -60,7 +63,7 @@ export function effortBar(stops: readonly string[]): { levels: string[]; persist
 /**
  * The fixed effort that turning Persistent off returns to: the last level
  * chosen in this picker, else the model's default, else Medium, else the
- * middle level.
+ * middle level. Undefined when the catalog lists nothing else.
  */
 export function effortAfterPersistent(
   levels: readonly string[],
