@@ -101,4 +101,25 @@ describe("FactoryFleetHealthStrip pill", () => {
     expect(within(context).getByText("2 issues held")).toBeVisible();
     expect(popover).toHaveTextContent("1 other thread in scope is idle. They aren’t counted above.");
   });
+
+  it.each([
+    [["offline"], "1 other thread in scope is offline."],
+    [["offline", "offline"], "2 other threads in scope are offline."],
+    [["idle", "offline"], "2 other threads in scope: 1 is idle and 1 is offline."],
+    [["idle", "idle", "offline"], "3 other threads in scope: 2 are idle and 1 is offline."],
+  ] as const)("never calls an offline outside thread idle (%j)", (statuses, text) => {
+    const { fleetHealth } = deriveFactoryFleetHealthAndProblems({ workers: [], refinery: { state: "none" }, now: NOW });
+    render(
+      <FactoryFleetHealthStrip
+        fleet={fleetHealth}
+        outsideThreads={statuses.map((status, index) => outside(index, status))}
+        onReviewOutside={() => undefined}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("factory-fleet-health"));
+    const popover = screen.getByRole("dialog", { name: "Fleet" });
+    expect(popover).toHaveTextContent(text);
+    const idle = statuses.filter((status) => status === "idle").length;
+    if (idle === 0) expect(popover.textContent).not.toMatch(/\bidle\b/);
+  });
 });

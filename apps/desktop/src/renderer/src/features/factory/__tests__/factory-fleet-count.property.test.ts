@@ -103,10 +103,14 @@ describe("Fleet headline", () => {
             ...headline.adoptable.map(({ thread }) => thread.threadRef),
             ...headline.watching.map((thread) => thread.threadRef),
             ...headline.idle.map((thread) => thread.threadRef),
+            ...headline.offline.map((thread) => thread.threadRef),
           ];
           expect([...placed].sort()).toEqual(outsideThreads.map((thread) => thread.threadRef).sort());
           const adoptableKeys = headline.adoptable.flatMap(({ issueKeys }) => issueKeys);
           expect(new Set(adoptableKeys).size).toBe(adoptableKeys.length);
+          // An unreachable owner is never reported as idle.
+          expect(headline.idle.every((thread) => thread.status === "idle")).toBe(true);
+          expect(headline.offline.every((thread) => thread.status === "offline")).toBe(true);
           expect(headline.held).toBe(heldCount);
         },
       ),

@@ -3126,12 +3126,17 @@ function FactoryWorkspace(props: {
   const reopenSetup = guided.reopenSetup;
   const projectsRef = useRef(props.projects);
   projectsRef.current = props.projects;
+  // An overlay opened during the Settings detour would cover the restored
+  // place, so the restore closes it through the guarded close path.
+  const restoreOverlayRef = useRef({ overlay: props.overlay, closeOverlay: props.closeOverlay });
+  restoreOverlayRef.current = { overlay: props.overlay, closeOverlay: props.closeOverlay };
   useEffect(() => {
     if (!takeSettingsRestore) return;
     let active = true;
     const restore = () => {
       void takeSettingsRestore().then((place) => {
         if (!active || !place) return;
+        if (restoreOverlayRef.current.overlay !== null) restoreOverlayRef.current.closeOverlay();
         if (projectsRef.current.some((project) => project.key === place.projectKey)) {
           const scope = { include: [place.projectKey], exclude: [] };
           setScopeFilter(scope);

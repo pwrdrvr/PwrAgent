@@ -111,7 +111,6 @@ export function FactoryConfluencePrdRow(props: {
   as?: "li" | "div";
   scope: FactoryAtlassianPrdScope | undefined;
   site?: string | null;
-  sync?: string;
 }) {
   const label = describeAtlassianPrdScope(props.scope);
   const [open, setOpen] = useState(false);
@@ -147,7 +146,6 @@ export function FactoryConfluencePrdRow(props: {
       icon={<PlanIcon size={14} />}
       name="Confluence PRD"
       scope={label}
-      sync={props.sync}
       action={(
         <span className="factory-tracker__popover-anchor">
           <button
