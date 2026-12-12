@@ -71,6 +71,7 @@ import {
   subAgentActivitySummaryParts,
   subAgentTargetLabel,
 } from "@pwragent/shared/subagent-activity";
+import { sortCodexModels } from "@pwragent/shared/codex-model-order";
 import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { formatCodexProviderModelId, parseCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
@@ -399,25 +400,6 @@ const LEGACY_CODEX_THREAD_TITLE_CONFIG: NonNullable<CodexThreadStartParams["conf
 };
 const CODEX_DEFAULT_MODE_REQUEST_USER_INPUT_CONFIG_KEY =
   "features.default_mode_request_user_input";
-// Rank familiar models, but let the server decide which models are available.
-// An allowlist here would silently hide every newly released model on refresh.
-const PREFERRED_CODEX_MODEL_ORDER = [
-  "gpt-6.2-astra",
-  "gpt-6-astra",
-  "gpt-6.2-sol",
-  "gpt-6.1-sol",
-  "gpt-6-sol",
-  "gpt-6.1-terra",
-  "gpt-6-luna",
-  "gpt-5.6-sol",
-  "gpt-5.6-terra",
-  "gpt-5.6-luna",
-  "gpt-5.5",
-  "gpt-5.4",
-  "gpt-5.4-mini",
-  "gpt-5.3-codex-spark",
-  "gpt-5.2",
-] as const;
 const MAX_INLINE_FILE_DIFF_CHARS = 512 * 1024;
 const THREAD_METADATA_READ_RETRY_DELAYS_MS = [50, 150, 300] as const;
 
@@ -1699,6 +1681,7 @@ function normalizeFailedTurnCompletedNotification(
   record: Record<string, unknown>,
   metadata: { threadId?: string; turnId?: string },
   guardianDenialLimitMessage?: string,
+  modelCatalog?: readonly BackendModelOption[],
 ): AppServerNotification | undefined {
   if (method !== "turn/completed") {
     return undefined;
@@ -1723,9 +1706,17 @@ function normalizeFailedTurnCompletedNotification(
     return undefined;
   }
 
-  const message = parseCodexTurnErrorMessage(
+  const providerMessage = parseCodexTurnErrorMessage(
     pickStringAllowEmpty(turnError, ["message"]) ?? guardianDenialLimitMessage,
   );
+  // A model listed by this process can still be rejected on an individual
+  // turn. Codex supplies the rejected ID only in the message. Never infer it
+  // from a mutable thread selection or invalidate the catalog for other threads.
+  const listedModelRejected = status === "failed" && turnError?.codexErrorInfo === "modelNotFound"
+    && modelCatalog?.some(({ id }) => providerMessage.startsWith(`The '${id}' model is not supported when using Codex`));
+  const message = listedModelRejected
+    ? `Codex listed this model but rejected it for this turn. Try a new thread or choose another model.\n\n${providerMessage}`
+    : providerMessage;
   const block = detectProviderResponseBlock(turnError);
   // The provider's text is the instruction; the tag only lets the owner offer
   // a fresh Codex sign-in beside it.
@@ -1955,6 +1946,7 @@ function normalizeServerNotification(
   liveToolStarts: Map<string, LiveItemMetadata>,
   holdAgentText: boolean,
   guardianDenialLimitMessage?: string,
+  modelCatalog?: readonly BackendModelOption[],
 ): AppServerNotification {
   const autoReview = normalizeAutoReviewNotification(method, params);
   if (autoReview) return autoReview;
@@ -2023,6 +2015,7 @@ function normalizeServerNotification(
     turnWithSafeItems ? { ...record, turn: turnWithSafeItems } : record,
     metadata,
     guardianDenialLimitMessage,
+    modelCatalog,
   );
   if (failedTurn) {
     return failedTurn;
@@ -2092,9 +2085,11 @@ function normalizeThreadSettingsUpdatedNotification(
 ): AppServerNotification {
   const record = asRecord(params) ?? {};
   const settings = asRecord(record.threadSettings) ?? asRecord(record.thread_settings) ?? {};
-  const rawServiceTier =
-    readNullableString(settings, ["serviceTier", "service_tier"]) ??
-    readNullableString(record, ["serviceTier", "service_tier"]);
+  // Null explicitly resets Fast. Only an absent field admits the legacy fallback.
+  const tier = readNullableString(settings, ["serviceTier", "service_tier"]);
+  const rawServiceTier = tier === undefined
+    ? readNullableString(record, ["serviceTier", "service_tier"])
+    : tier;
   const normalizedServiceTier = normalizeObservedCodexServiceTier(rawServiceTier);
   const threadId =
     pickString(record, ["threadId", "thread_id"]) ??
@@ -7166,18 +7161,6 @@ function formatCodexModelLabel(id: string, displayName?: string): string {
   return suffix ? `GPT-${version}-${suffix}` : `GPT-${version}`;
 }
 
-function sortCodexModels(models: BackendModelOption[]): BackendModelOption[] {
-  const order = new Map<string, number>(
-    PREFERRED_CODEX_MODEL_ORDER.map((id, index) => [id, index]),
-  );
-
-  return [...models].sort((left, right) => {
-    const leftOrder = order.get(left.id.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-    const rightOrder = order.get(right.id.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-    return leftOrder - rightOrder;
-  });
-}
-
 function extractTurnIdFromValue(value: unknown): string | undefined {
   const record = asRecord(value);
   if (!record) {
@@ -7756,7 +7739,8 @@ function normalizeCodexReasoningEffort(
     normalized === "high" ||
     normalized === "xhigh" ||
     normalized === "max" ||
-    normalized === "ultra"
+    normalized === "ultra" ||
+    normalized === "persistent"
   ) {
     return normalized as CodexReasoningEffort;
   }
@@ -8464,7 +8448,7 @@ function buildTurnStartPayload(params: {
     collaborationMode: params.collaborationMode,
     fallbackModel: params.collaborationFallbackModel ?? params.model,
     fallbackReasoningEffort:
-      params.collaborationFallbackReasoningEffort ?? params.reasoningEffort,
+      reasoningEffort ?? params.collaborationFallbackReasoningEffort,
   });
   if (collaborationOverrides) {
     base.model = collaborationOverrides.model;
@@ -9024,12 +9008,16 @@ export class CodexAppServerClient {
   private initializeResult: InitializeResult | null = null;
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
   private modelCatalog: BackendModelOption[] = [];
+  private persistentCatalogIndex?: Map<string, BackendModelOption>;
+  private modelCatalogRequestRevision = 0;
+  private modelCatalogSuccessRevision = 0;
   private readonly realtimeListeners = new Set<(event: NativeVoiceNotification) => void>();
   private readonly realtimeDisconnectListeners = new Set<() => void>();
   /** A `model/list` completed, so an empty catalog really is empty. */
   private hasReadModelCatalog = false;
   /** Concurrent turns share the first catalog request for this app-server. */
   private initialModelCatalogRead: Promise<unknown> | null = null;
+  private admittedCatalogRead?: Promise<BackendModelOption[]>;
   /** Skipped helper models already logged since the last catalog read. */
   private readonly helperModelWarnings = new Set<string>();
   private readonly notificationListeners = new Set<
@@ -9220,7 +9208,20 @@ export class CodexAppServerClient {
             }),
           })
           : params;
-        const result = await requestBeforeSubscriptionTracking(method, prepared, timeoutMs, diagnostics);
+        // Recheck at dispatch, including settings replay after process recovery.
+        let effective = prepared;
+        if ((method === "turn/start" || method === "thread/settings/update")
+          && asRecord(prepared)?.effort === "persistent") {
+          if (!this.hasReadModelCatalog) {
+            const generation = this.closeGeneration;
+            await this.loadAdmittedModelCatalog();
+            if (this.pendingCloses > 0 || generation !== this.closeGeneration) {
+              throw new Error("codex app server client closed");
+            }
+          }
+          effective = this.withSupportedPersistentEffort(prepared);
+        }
+        const result = await requestBeforeSubscriptionTracking(method, effective, timeoutMs, diagnostics);
         this.observeThreadSubscription(method, prepared, result);
         return result;
       } catch (error) {
@@ -9375,6 +9376,7 @@ export class CodexAppServerClient {
         this.liveToolStarts,
         this.holdProvisionalAgentText,
         this.takeGuardianDenialLimitMessage(method, params),
+        this.modelCatalog,
       );
       const helperThreadId = extractThreadIdFromNotification(normalized, params);
       const isThreadUnloadedNotice = method === "thread/closed"
@@ -10381,6 +10383,8 @@ export class CodexAppServerClient {
     this.holdProvisionalAgentText = true;
     this.threadGoalSupport = "unknown";
     this.modelCatalog = [];
+    this.persistentCatalogIndex = undefined;
+    this.admittedCatalogRead = undefined;
     this.hasReadModelCatalog = false;
     this.warnedHelperGlobalInstructionSource = false;
     this.rejectHelperTurnWaiters(helperTurnError);
@@ -12345,6 +12349,61 @@ export class CodexAppServerClient {
     await this.initialModelCatalogRead;
   }
 
+  private async loadAdmittedModelCatalog(): Promise<void> {
+    // Already inside the operation's admission. Re-entering the lifecycle
+    // barrier could wait on a recovery that is itself draining this RPC.
+    const read = this.admittedCatalogRead ??= this.requestModelCatalog(
+      undefined, undefined, this.rawConnection,
+    );
+    try {
+      await read;
+    } finally {
+      if (this.admittedCatalogRead === read) this.admittedCatalogRead = undefined;
+    }
+  }
+
+  private withSupportedPersistentEffort(params: unknown): unknown {
+    const request = asRecord(params);
+    if (request?.effort !== "persistent") return params;
+    const threadId = pickString(request, ["threadId"]);
+    const provider = threadId && this.reportedModelProviderForThread(threadId);
+    const id = pickString(request, ["model"]);
+    // Build once on first Persistent dispatch per accepted catalog. Keep
+    // the first listing for duplicate ids, as the ordered picker does.
+    if (!this.persistentCatalogIndex) {
+      const index = new Map<string, BackendModelOption>();
+      for (const entry of this.modelCatalog) {
+        const key = entry.id;
+        if (!index.has(key)) index.set(key, entry);
+      }
+      this.persistentCatalogIndex = index;
+    }
+    const model = id ? this.persistentCatalogIndex.get(id) : undefined;
+    if (!this.getProtocolCompatibility().supportsPersistentEffort
+      || (provider && provider !== "openai") || !id || parseCodexProviderModelId(id).providerId
+      || !model?.reasoningEfforts?.length) {
+      throw new Error("Persistent requires Codex 0.151.0 or later and a supported model on the active provider.");
+    }
+    if (model.reasoningEfforts.includes("persistent")) return params;
+
+    // A saved selection can outlive a catalog refresh. Match Codex's
+    // model_catalog_settings fallback in both fields, since a collaboration
+    // mode replaces the entire top-level model/effort pair.
+    const effort = normalizeCodexReasoningEffort(model.defaultReasoningEffort);
+    if (!effort || !model.reasoningEfforts.includes(effort)) {
+      throw new Error("Persistent is unavailable for this model. Choose a supported effort.");
+    }
+    const mode = asRecord(request.collaborationMode);
+    return {
+      ...request,
+      effort,
+      ...(mode ? { collaborationMode: {
+        ...mode,
+        settings: { ...asRecord(mode.settings), reasoning_effort: effort },
+      } } : {}),
+    };
+  }
+
   private async supportsTurnAudio(input: AppServerTurnInputItem[], model: string | undefined): Promise<boolean> {
     if (!model || !input.some((item) => (item.type === "file" || item.type === "localFile")
       && audioMimeForTurnInput(item))) return false;
@@ -12357,43 +12416,68 @@ export class CodexAppServerClient {
     diagnostics?: JsonRpcObserverDiagnostics,
   ): Promise<BackendModelOption[]> {
     await this.ensureInitialized();
+    return this.requestModelCatalog(diagnostics);
+  }
 
+  /** Background discovery must never wake Codex or reset its idle time. */
+  async listModelsIfRunning(
+    diagnostics?: JsonRpcObserverDiagnostics,
+    sameAccount?: () => boolean,
+  ): Promise<BackendModelOption[] | undefined> {
+    if (!this.initialized || !this.hasAppServerProcess() || this.isAuthenticationRequired()) return undefined;
+    return withCodexRequestActivity({ countsAsActivity: false }, () => this.requestModelCatalog(diagnostics, sameAccount));
+  }
+
+  private async requestModelCatalog(
+    diagnostics?: JsonRpcObserverDiagnostics,
+    sameAccount?: () => boolean,
+    client: Pick<JsonRpcConnection, "request"> = this.connection,
+  ): Promise<BackendModelOption[]> {
     const startedAt = performance.now();
+    const generation = this.closeGeneration;
+    const revision = ++this.modelCatalogRequestRevision;
     const payload: CodexModelListParams = {};
     const result = await requestWithFallbacks({
-      client: this.connection,
+      client,
       diagnostics,
       methods: ["model/list"],
       payloads: [payload],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     });
-
-    if (usesGeneratedCodexModelListResponse(this.initializeResult?.userAgent)) {
-      const parsedResult = parseConsumedCodexModelListResponse(result, this.host.logger);
-      const models = extractGeneratedModelOptions(parsedResult);
-      this.modelCatalog = models;
-      this.hasReadModelCatalog = true;
-      this.helperModelWarnings.clear();
-      this.host.logger.info("model/list", {
-        durationMs: Math.round(performance.now() - startedAt),
-        normalizedModelIds: models.map((model) => model.id),
-      });
-      this.host.logger.debug("model/list raw models", {
-        rawModels: summarizeGeneratedModelList(parsedResult),
-      });
-      return models;
+    if (generation !== this.closeGeneration || !this.initialized || this.retired) {
+      throw new Error("codex app server changed during model/list");
     }
 
-    const models = extractModelOptions(result);
-    this.modelCatalog = models;
-    this.hasReadModelCatalog = true;
-    this.helperModelWarnings.clear();
+    const parsed = usesGeneratedCodexModelListResponse(this.initializeResult?.userAgent)
+      ? parseConsumedCodexModelListResponse(result, this.host.logger)
+      : undefined;
+    const models = parsed ? extractGeneratedModelOptions(parsed) : extractModelOptions(result);
+    // Older servers can advertise arbitrary strings without implementing the
+    // native Persistent turn budget. Never offer that as a selectable mode.
+    if (!this.getProtocolCompatibility().supportsPersistentEffort) {
+      for (const model of models) {
+        if (model.reasoningEfforts?.includes("persistent")) {
+          model.reasoningEfforts = model.reasoningEfforts.filter((effort) => effort !== "persistent");
+          model.supportsReasoning = model.reasoningEfforts.length > 0;
+        }
+        if (model.defaultReasoningEffort === "persistent") delete model.defaultReasoningEffort;
+      }
+    }
+    // A later successful read supersedes this one. A failed overlapping
+    // request must not prevent the last good catalog from reaching helpers.
+    if (revision > this.modelCatalogSuccessRevision && (sameAccount?.() ?? true)) {
+      this.modelCatalogSuccessRevision = revision;
+      this.modelCatalog = models;
+      this.persistentCatalogIndex = undefined;
+      this.hasReadModelCatalog = true;
+      this.helperModelWarnings.clear();
+    }
     this.host.logger.info("model/list", {
       durationMs: Math.round(performance.now() - startedAt),
       normalizedModelIds: models.map((model) => model.id),
     });
     this.host.logger.debug("model/list raw models", {
-      rawModels: summarizeRawModelList(result),
+      rawModels: parsed ? summarizeGeneratedModelList(parsed) : summarizeRawModelList(result),
     });
 
     return models;
@@ -13330,6 +13414,11 @@ export class CodexAppServerClient {
     });
   }
 
+  /** Stock Codex cannot unload and resume a thread before its first turn. */
+  hasPendingFirstTurn(threadId: string): boolean {
+    return this.pendingFirstTurnThreadResults.has(threadId);
+  }
+
   async startThread(params: {
     cwd?: string;
     ephemeral?: boolean;
@@ -13638,8 +13727,8 @@ export class CodexAppServerClient {
     dynamicTools?: CodexDynamicToolSpec[];
     /** Await successful admission of the thread's required MCP configuration on resume. */
     requireThreadResume?: boolean;
-    /** Confirm unload before resuming an existing thread with a new MCP catalog. */
-    reloadThreadForMcpConfig?: true;
+    /** Require confirmed unload for mandatory catalogs. Optional tools must not block older servers. */
+    reloadThreadForMcpConfig?: true | "if_supported";
     pwrdrvrTokenMiser?: CodexPwrdrvrTokenMiserActivation | null;
   }): Promise<{
     threadId: string;
@@ -13670,7 +13759,7 @@ export class CodexAppServerClient {
     const pendingFirstTurnResult = this.pendingFirstTurnThreadResults.get(params.threadId);
     if (params.reloadThreadForMcpConfig) {
       if (pendingFirstTurnResult || restoreFactoryConfig) throw new Error("Codex cannot reload MCP tools for this session yet.");
-      await this.waitForThreadReload(params.threadId, "MCP tools", true);
+      await this.waitForThreadReload(params.threadId, "MCP tools", params.reloadThreadForMcpConfig === true);
     }
     // thread/resume primes the per-thread permission profile in codex
     // before later turn/start calls. A just-created thread has no rollout
@@ -13824,6 +13913,7 @@ export class CodexAppServerClient {
       },
       this.getProtocolCompatibility(),
     );
+    if (payload.effort === "persistent") payload.model ??= resumedModel;
     const codexInput = await prepareCodexUserInput({
       supportsAudio: await this.supportsTurnAudio(params.input, payload.model ?? resumedModel),
       input: params.input,

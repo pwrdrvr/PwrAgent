@@ -112,7 +112,7 @@ function makeDryRunSnapshot(projectKey = "directory:/repo/pwragent"): FactoryDel
     projectKey,
     linearConnected: true,
     githubConnected: true,
-    availableTrackers: { local: true, github: true, linear: true },
+    availableTrackers: { local: true, github: true, linear: true, atlassian: false },
     liveExecutionAvailable: true,
     config,
     issues,
@@ -181,7 +181,7 @@ afterEach(() => {
 });
 
 describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", () => {
-  it("renders Setup pill, checklist, local/remote setup receipt, collapsed 40px strip, and 4/4 watching empty state with zero WCAG 2.5.3 violations", () => {
+  it("renders Setup pill, checklist, local/remote setup receipt, collapsed 40px strip, and completed watching empty state with zero WCAG 2.5.3 violations", () => {
     const progress = deriveFactorySetupProgress({
       projectKey: "directory:/repo/pwragent",
       tracked: true,
@@ -248,7 +248,6 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
         <FactorySetupStepPane
           stepId="track"
           projectName="PwrAgnt"
-          repoSlug="pwrdrvr/PwrAgnt"
           ownerLabel="Lab Outpost"
           receipt={receipt}
           plan={deriveFactoryDryRunPlan({
@@ -268,7 +267,6 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
           autopilotMode="off"
           loopLive={false}
           wipCap={2}
-          inFlightCount={0}
           now={NOW}
           onAdvanceStep={onSelectStep}
           onSaveWorkflowAndIntake={() => undefined}
@@ -278,7 +276,7 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
       </div>,
     );
 
-    expect(screen.getByTestId("factory-setup-pill")).toHaveTextContent("Setup 1/4");
+    expect(screen.getByTestId("factory-setup-pill")).toHaveTextContent("Setup 1/5");
     expect(screen.getByTestId("factory-setup-checklist")).toBeVisible();
     expect(screen.getByTestId("factory-setup-collapsed")).toHaveTextContent("Next: Choose workflow and intake");
     expect(screen.getByTestId("factory-setup-receipt")).toHaveTextContent("Tracking pwrdrvr/PwrAgnt");
@@ -287,7 +285,7 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
     expect(checkLabelContentNameMatch(container)).toEqual([]);
     expect(checkNoNestedInteractive(container)).toEqual([]);
 
-    // Step 4/4 complete hides the Setup pill and renders FactoryWatchingSummary.
+    // First work complete hides the Setup pill and renders FactoryWatchingSummary.
     const completeProgress = deriveFactorySetupProgress({
       projectKey: "directory:/repo/pwragent",
       tracked: true,
@@ -298,6 +296,7 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
       planComputedAt: NOW - 5_000,
       planReviewedAt: NOW,
       autopilotMode: "semi_auto",
+      firstWorkStarted: true,
     });
 
     const onOpenBacklog = vi.fn();
@@ -498,10 +497,10 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
     );
 
     // Popover contract on FleetHealthStrip.
+    // The headline counts only working + needs you; stale workers and the refinery are popover context.
     const fleetTrigger = screen.getByTestId("factory-fleet-health");
-    expect(fleetTrigger).toHaveTextContent("1 stuck");
-    expect(fleetTrigger).toHaveTextContent("1 stale");
-    expect(fleetTrigger).toHaveTextContent("Refinery offline");
+    expect(fleetTrigger).toHaveAccessibleName(`1 working ${derived.fleetHealth.needRecovery} needs you`);
+    expect(fleetTrigger).not.toHaveTextContent(/stale|stuck|Refinery/);
     expect(checkLabelContentNameMatch(container)).toEqual([]);
     expect(checkNoNestedInteractive(container)).toEqual([]);
 
@@ -510,13 +509,17 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
       queryPanel: () => screen.queryByTestId("factory-fleet-popover"),
     })).toEqual([]);
 
-    // Open popover and verify worst-first worker order (stuck -> stale -> working).
+    // Open popover: needs you first (stuck worker), then working, then the uncounted context.
     fireEvent.click(fleetTrigger);
     const popover = screen.getByTestId("factory-fleet-popover");
-    const items = within(popover).getAllByRole("listitem");
-    expect(items[0]).toHaveTextContent("Wedged lint worker");
-    expect(items[1]).toHaveTextContent("Slow review run");
-    expect(items[2]).toHaveTextContent("Normal active build");
+    const needsYou = within(popover).getByRole("region", { name: /^Needs you/ });
+    expect(within(needsYou).getAllByRole("listitem")[0]).toHaveTextContent("Wedged lint worker");
+    const working = within(popover).getByRole("region", { name: /^Working/ });
+    expect(within(working).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(working).getByRole("listitem")).toHaveTextContent("Normal active build");
+    const context = within(popover).getByRole("region", { name: "Not counted above" });
+    expect(within(context).getAllByRole("listitem")[0]).toHaveTextContent("Slow review run");
+    expect(context).toHaveTextContent("Refinery · offline");
     fireEvent.click(within(popover).getByRole("button", { name: /Show in Stuck/i }));
     expect(onShowInStuck).toHaveBeenCalledTimes(1);
 

@@ -1,4 +1,7 @@
+import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
+import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
+import { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
 import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
@@ -20,6 +23,7 @@ import {
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
 import { createGithubFactoryTracker } from "./factory/factory-tracker-github";
 import { createLocalFactoryTracker } from "./factory/factory-tracker-local";
+import { createFactoryAtlassianClient } from "./factory/factory-tracker-atlassian";
 import {
   createFactoryDeliveryLoopStorage,
   createFactoryWorkItemDagStorage,
@@ -46,7 +50,6 @@ import { resolveGitHubRepoForDirectory } from "./pr-status/git-remote";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import {
   createFactoryAutopilotLanding,
-  enqueueAutopilotPullRequest,
   evaluateProjectAutopilotGuards,
   evaluateProjectAutopilotGuardsBatch,
 } from "./factory/factory-autopilot-landing";
@@ -104,8 +107,7 @@ import { createRegistryTurnRecoveryController } from "./app-server/thread-turn-r
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { disposeThreadTodoService, getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
-import { setInboundPreviewSink } from "./messaging/inbound-preview-bus";
-import { setFederationMessagingPlatformStatusReader } from "./federation/federation-runtime";
+import { disposeOwnerMessagingServices, wireOwnerMessagingServices } from "./owner-messaging-wiring";
 import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { createShutdownBarrier } from "./shutdown-barrier";
 import { disposeDesktopSettingsService, closeDesktopSettingsCommandDiscovery } from "./settings/desktop-settings-singleton";
@@ -144,7 +146,7 @@ import { initializeRuntimeMessagingLeaseCoordinator } from "./runtime-messaging-
 import { installOwnerHostServices } from "./owner-host";
 import { markAgentProjectRead } from "./app-server/agent-project-read";
 import { getDesktopBackendRegistry, getExistingDesktopBackendRegistry } from "./app-server/backend-registry";
-import { interruptStartupStorageMaintenance, runStartupStorageMaintenance } from "./storage-maintenance";
+import { interruptStartupStorageMaintenance, runDiagnosticCaptureMaintenance, runStartupStorageMaintenance } from "./storage-maintenance";
 import { removeRetiredCiArtifactStore } from "./pr-status/forge-artifact-download";
 import { hadExistingAppStateDatabase, initializeDesktopState } from "./storage/desktop-state-lifecycle";
 import { getDesktopStorageMaintenanceStorage } from "./storage/desktop-storage-maintenance";
@@ -550,7 +552,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     ],
   });
   const bootMode = options.bootMode;
-  const state = initializeDesktopState(bootMode);
+  const readDiagnosticRetentionHours = () => getDesktopConfigStore().read("general").settings.diagnosticCaptureRetentionHours;
+  const state = initializeDesktopState(bootMode, bootMode === "active-profile" ? () => {
+    if (!ownerShutdownStarted) void runDiagnosticCaptureMaintenance(readDiagnosticRetentionHours());
+  } : undefined);
   options.onStateInitialized?.(state);
   // The startup maintenance worker serializes rollout replacement with this
   // registration before the ACP registry can accept work for the profile.
@@ -641,9 +646,16 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       },
     )
     : undefined;
+  const factoryProfileOwner = new FactoryProfileOwner(leaseManager, () => bootMode === "active-profile" && isRunning());
+  if (bootMode === "active-profile") {
+    await federationRuntime.prepareFactoryLocalIdentity();
+    factoryProfileOwner.recover();
+    ownerSubscriptions.add(() => { leaseManager.release("factory"); });
+  }
+  const factoryLeaseHeld = () => factoryProfileOwner.status().held;
   const factoryOwner = {
     federation: federationRuntime,
-    leaseHeld: () => federationLease.snapshot().leaseHeld,
+    leaseHeld: factoryLeaseHeld,
   };
   const factoryAdmission = resourceCheckouts && createOwnerFactoryAdmission({ ...factoryOwner, checkouts: resourceCheckouts });
   const factoryScaling = resourceCheckouts && lazyFactoryCommand(async () => {
@@ -652,7 +664,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   });
   const factoryOperator = bootMode === "active-profile" && !host.runtimePolicy?.factoryBuilderWorkspaceRoot;
   const factoryBranchReview = bootMode === "active-profile" && createOwnerFactoryBranchReview(
-    registry, federationRuntime, () => federationLease.snapshot().leaseHeld,
+    registry, federationRuntime, factoryLeaseHeld,
   );
   if (resourceCheckouts) registry.setResourceCheckoutHandler(
     createResourceCheckoutToolHandler(
@@ -869,15 +881,18 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     await factoryAutopilotPostMergeRef?.handleTransition(transition);
   };
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
-    leaseHeld: () => federationLease.snapshot().leaseHeld,
+    leaseHeld: factoryLeaseHeld,
+    profileOwner: factoryProfileOwner,
     resolveProjectRepository: (projectKey) => service.resolveFactoryProjectOrigin(projectKey),
+    resolvePolicySelection: (projectKey) => service.resolveFactoryPolicySelection(projectKey),
     requireExactHeadReview: () => settings.resolveFactoryRequireExactHeadReview(),
     readLocalPolicy: (key) => getDesktopConfigStore().read("factory").projectPolicies?.[key],
     updateLocalPolicy: async (projectKey, patch) => {
       await settings.writeConfigPatchTargeted({ factory: { projectPolicy: { projectKey, patch } } });
       service.invalidateFactoryReviewPolicy(projectKey);
     },
-    setProjectTracking: (projectKey, tracked) => service.setFactoryProjectTracking(projectKey, tracked),
+    setProjectTracking: (projectKey, tracked) =>
+      service.setFactoryProjectTracking(projectKey, tracked, () => factoryProfileOwner.require()),
     readGuards: async (lookup) => evaluateProjectAutopilotGuards(lookup),
     readGuardsBatch: async (lookups) => evaluateProjectAutopilotGuardsBatch(lookups),
     resolveLinkedThreads: linkedThreads.readSnapshot,
@@ -995,7 +1010,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       });
       if (!snapshot) return;
       const { policy } = await factoryAutopilot!.readPolicy(projectKey);
-      if (!federationLease.snapshot().leaseHeld) return;
+      if (!factoryLeaseHeld()) return;
       let targetRun = run;
       if (!targetRun) {
         const created = factoryAutopilot!.engine.attachOrUpdateManualPr({
@@ -1164,7 +1179,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }
   if (factoryAutopilot) {
     const scheduler = startFactoryInventoryScheduler({
-      leaseHeld: () => federationLease.snapshot().leaseHeld && settings.isForgeEnabled("github"),
+      leaseHeld: () => factoryLeaseHeld() && settings.isForgeEnabled("github"),
+      recoverOwner: () => { factoryProfileOwner.recover(); },
       list: async () => {
         const factoryConfig = getDesktopConfigStore().read("factory");
         const launchpads = await getDesktopOverlayStore().listDirectoryLaunchpads();
@@ -1186,7 +1202,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         const allowed = () => active() && service.factoryAllowsBackgroundPolling(project.key);
         if (!allowed()) return;
         const refinery = await service.evaluateLocalFactoryRefineryAuthority(project.key, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         });
         if (!refinery.authorized) return;
         await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key, allowed), allowed, factoryAutopilot,
@@ -1209,14 +1225,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }),
       squashMergePullRequest: async ({ run, live, prNumber, prUrl, headOid }) => {
         const refinery = await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         });
         if (!refinery.authorized) {
           throw new Error(refinery.detail);
         }
         const mode = (await factoryAutopilot.readPolicy(run.projectKey)).policy.autopilot.mode;
         const current = factoryAutopilot.engine.readRun(run.projectKey, run.id);
-        if (!federationLease.snapshot().leaseHeld || (mode !== "semi_auto" && mode !== "enforce")
+        if (!factoryLeaseHeld() || (mode !== "semi_auto" && mode !== "enforce")
           || current?.clientMergeQueue?.status !== "merging" || current.clientMergeQueue.armedAt !== run.clientMergeQueue?.armedAt
           || current.headOid !== headOid || normalizeFactoryPrUrl(current.prUrl) !== normalizeFactoryPrUrl(prUrl) || current.repository !== run.repository) {
           throw new Error("Factory no longer authorizes this client merge.");
@@ -1282,16 +1298,19 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           provider: backend,
           callerOrigin: "factory",
         });
+        factoryProfileOwner.require();
         const started = await registry.startThread({
           backend,
           cwd: projectDir,
           directoryKey: run.projectKey,
           workMode: "local",
         });
+        factoryProfileOwner.require();
         await registry.submitTurnIfIdle({
           backend,
           threadId: started.threadId,
           input: [{ type: "text", text: brief }],
+          canAdmit: factoryLeaseHeld,
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
@@ -1307,6 +1326,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           provider: backend,
           callerOrigin: "factory",
         });
+        factoryProfileOwner.require();
         const started = await registry.startThread({
           backend,
           cwd: projectDir,
@@ -1320,7 +1340,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         });
         const worktreePath = state?.thread?.linkedDirectories.find((entry) => entry.kind === "worktree")?.worktreePath
           ?? projectDir;
-        const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+        const owner = localFactoryOwner(federationRuntime, factoryLeaseHeld);
         let approvalId: string | undefined;
         if (factoryAdmission && owner && worktreePath !== projectDir && run.source.kind === "issue") {
           const subject = factoryAdmissionSubject(run.projectKey, run.source.workItem);
@@ -1338,10 +1358,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           approvalId = armed.row.id;
           await factoryAdmission.command({ action: "dispatch", ...subject, brief });
         } else {
+          factoryProfileOwner.require();
           await registry.submitTurnIfIdle({
             backend,
             threadId: started.threadId,
             input: [{ type: "text", text: brief }],
+            canAdmit: factoryLeaseHeld,
             origin: "automation",
             messageOrigin: { kind: "automation" },
           });
@@ -1363,6 +1385,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           provider: backend,
           callerOrigin: "factory",
         });
+        factoryProfileOwner.require();
         const started = await registry.startThread({
           backend,
           cwd: projectDir,
@@ -1370,10 +1393,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           workMode: "worktree",
           requiredWorkMode: "worktree",
         });
+        factoryProfileOwner.require();
         await registry.submitTurnIfIdle({
           backend,
           threadId: started.threadId,
           input: [{ type: "text", text: brief }],
+          canAdmit: factoryLeaseHeld,
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
@@ -1382,14 +1407,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       onTransition: dispatchAutopilotTransition,
       isRefineryAuthorized: async (run) =>
         await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         }),
       onError: (message, details) => mainLog.warn(message, details),
     });
     factoryAutopilotLandingRef = createFactoryAutopilotLanding(factoryAutopilot.engine, {
       isRefineryAuthorized: async (run) =>
         await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         }),
       readGuards: (run) => evaluateProjectAutopilotGuards({
         projectKey: run.projectKey,
@@ -1397,22 +1422,13 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         prUrl: run.prUrl,
         threadId: parseThreadUrl(run.threads.builder ?? run.threads.steward ?? "")?.threadId,
       }),
-      enqueuePullRequest: async ({ run, prNumber, headOid }) =>
-        await enqueueAutopilotPullRequest({
-          run,
-          prNumber,
-          headOid,
-          githubEnabled: () => settings.isForgeEnabled("github"),
-          github: (...args) => service.getForgeCiClient().requestGithub(...args),
-          fetcher: new GithubPrFetcher(),
-        }),
       onError: (message, details) => mainLog.warn(message, details),
     });
     const reviewTriageGit = createGitReviewTriagePort();
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
       isRefineryAuthorized: async (run) =>
         await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
-          leaseHeld: federationLease.snapshot().leaseHeld,
+          leaseHeld: factoryLeaseHeld(),
         }),
       checkCommitAncestor: async ({ run, ancestorOid, descendantOid }) => {
         const projectDir = run.projectKey.startsWith("directory:")
@@ -1559,6 +1575,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         let threadId = target?.threadId;
         if (!threadId) {
           if (!projectDir) return undefined;
+          factoryProfileOwner.require();
           const started = await registry.startThread({
             backend,
             cwd: projectDir,
@@ -1569,10 +1586,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           threadId = started.threadId;
           targetRef = buildThreadUrl({ threadId: started.threadId, backend });
         }
+        factoryProfileOwner.require();
         const submitted = await registry.submitTurnIfIdle({
           backend,
           threadId,
           input: [{ type: "text", text: prompt }],
+          canAdmit: factoryLeaseHeld,
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
@@ -1961,6 +1980,7 @@ wireOwnerRendererEvents();
       storage: getDesktopStorageMaintenanceStorage(),
       existingDatabase: hadExistingAppStateDatabase(),
       onboardingCompleted: getDesktopConfigStore().read("onboarding").completed === true,
+      diagnosticCaptureRetentionHours: readDiagnosticRetentionHours(),
       discover: async () => {
         // Discovery is normally started after the main window appears. This
         // earlier consumer must start it and await only Codex readiness.
@@ -2083,8 +2103,25 @@ wireOwnerRendererEvents();
       });
     },
   ));
+  ownerSubscriptions.add(getDesktopConfigStore().subscribeCodexModelProviders(() => {
+    if (settings.resolveOutpostModelProxies().some((proxy) => proxy.codexProviderId)) {
+      void getExistingDesktopFederationRuntime()?.reconcileOutpostModelProxies()
+        .catch(() => mainLog.warn("Could not refresh linked Outpost proxies"));
+    }
+  }));
+  if (typeof settings.onOutpostModelProxySecretsChanged === "function") {
+    ownerSubscriptions.add(settings.onOutpostModelProxySecretsChanged(() => {
+      void getExistingDesktopFederationRuntime()
+        ?.reconcileOutpostModelProxies()
+        .catch((error) => {
+          mainLog.error("outpost model proxy refresh failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }));
+  }
 
-  const federationStarted = getDesktopFederationRuntime().restart().catch((error) => {
+  void getDesktopFederationRuntime().restart().catch((error) => {
     mainLog.error("federation runtime failed during startup", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -2172,6 +2209,12 @@ wireOwnerRendererEvents();
       listConnections: async () => await mcpGateway.listConnections({ cachedLocalStatus: true }),
       openSession: async (params) => await mcpGateway.openPwrAgentToolSession(params),
     });
+    // Jira and Confluence reach Factory only through an operator-configured
+    // Atlassian Rovo MCP connection on PwrAgent's MCP gateway.
+    const atlassianClient = createFactoryAtlassianClient({
+      listConnections: async () => await mcpGateway.listConnections({ cachedLocalStatus: true }),
+      openSession: async (params) => await mcpGateway.openPwrAgentToolSession(params),
+    });
     const resolveGithubRepository = async (projectKey: string) => {
       const projectDir = projectDirFromKey(projectKey);
       if (!projectDir) return undefined;
@@ -2195,6 +2238,7 @@ wireOwnerRendererEvents();
       requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
       isGithubEnabled: () => settings.isForgeEnabled("github"),
       resolveRepository: resolveGithubRepository,
+      requireAutoMergeOwner: () => factoryProfileOwner.require(),
     });
     const localTracker = createLocalFactoryTracker({
       listTodos: () => getThreadTodoService().list({ status: "all" }),
@@ -2237,25 +2281,19 @@ wireOwnerRendererEvents();
     });
     const linearTracker = createLinearFactoryTracker(linearClient);
     const resolveDeliveryLoopHostLabel = (): string | undefined => {
-      const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+      const owner = localFactoryOwner(federationRuntime, factoryLeaseHeld);
       return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
         || owner?.machineId;
     };
-    const readKnownLocalInstanceId = (): string | undefined => (
-      typeof federationRuntime.knownLocalInstanceId === "function"
-        ? federationRuntime.knownLocalInstanceId()
-        : typeof federationRuntime.localFederationInstanceId === "function"
-          ? federationRuntime.localFederationInstanceId()
-          : undefined
-    );
     const deliveryLoopStore = createFactoryDeliveryLoopStorage();
     const { pool, recoverPool, unsubscribe } = wireFactoryWorktreePool({
       registry, deliveryLoopStore,
-      leaseHeld: () => isRunning() && federationLease.snapshot().leaseHeld,
+      leaseHeld: factoryLeaseHeld,
       readRepoPolicy: factoryAutopilot ? (projectKey) => factoryAutopilot.readPolicy(projectKey) : undefined,
+      readDeliveryRemote: (projectKey) => service.resolveFactoryDeliveryRemoteName(projectKey),
     });
     ownerSubscriptions.add(unsubscribe);
-    void federationStarted.then(recoverPool);
+    void recoverPool();
     const deliveryLoopPlacement = createFactoryFederationPlacementService({
       localIdentity: () => {
         const fedCfg = config.read("federation");
@@ -2263,7 +2301,7 @@ wireOwnerRendererEvents();
         const localPlacement = typeof federationRuntime.localPlacementHostInfo === "function"
           ? federationRuntime.localPlacementHostInfo()
           : {
-            instanceId: readKnownLocalInstanceId() ?? "local",
+            instanceId: federationRuntime.localFederationInstanceId(),
             isOutpost: false,
             effectiveRole: "full" as const,
             isContainedOutpost: false,
@@ -2282,7 +2320,7 @@ wireOwnerRendererEvents();
       },
       evaluateRefineryAuthority: async (projectKey) =>
         await service.evaluateLocalFactoryRefineryAuthority(projectKey, {
-          leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+          leaseHeld: factoryLeaseHeld(),
         }),
       readDeliveryLoopConfig: (projectKey) => deliveryLoopStore.readConfig(projectKey),
       listPersistedIssues: (projectKey) => deliveryLoopStore.listIssues(projectKey),
@@ -2363,10 +2401,12 @@ wireOwnerRendererEvents();
               throw new Error("The adopted thread is no longer using its Factory checkout.");
             }
           }
+          factoryProfileOwner.require();
           return await registry.submitTurnIfIdle({
             backend,
             threadId,
             input: [{ type: "text", text: turnPrompt }],
+            canAdmit: factoryLeaseHeld,
             origin: "automation",
             messageOrigin: { kind: "automation" },
           });
@@ -2390,25 +2430,30 @@ wireOwnerRendererEvents();
             await recoverPool();
             const previous = existingThreadId ?? pool.boundLease(projectKey, issue.id)?.threadId;
             if (previous) await pool.finishThread(projectKey, previous);
-            const slug = issue.key.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
-            factoryCheckout = await pool.claim({ projectKey, issueId: issue.id, branch: branchName ?? `factory/${slug}`, backend });
+            factoryCheckout = await pool.claim({
+              projectKey, issueId: issue.id, branch: branchName ?? factoryPoolBranchName(issue.key, issue.id), backend,
+            });
           }
-          const started = await registry.startThread({
-            backend,
-            cwd: projectDir,
-            directoryKey: projectKey,
-            workMode: startWorkMode,
-            ...(factoryCheckout ? { factoryCheckout } : {}),
-            ...(startWorkMode === "worktree"
-              ? {
-                requiredWorkMode: "worktree" as const,
-                ...(branchName ? { branchName } : {}),
-              }
-              : {}),
-          }).catch(async (error) => {
+          let started: Awaited<ReturnType<typeof registry.startThread>>;
+          try {
+            factoryProfileOwner.require();
+            started = await registry.startThread({
+              backend,
+              cwd: projectDir,
+              directoryKey: projectKey,
+              workMode: startWorkMode,
+              ...(factoryCheckout ? { factoryCheckout } : {}),
+              ...(startWorkMode === "worktree"
+                ? {
+                  requiredWorkMode: "worktree" as const,
+                  ...(branchName ? { branchName } : {}),
+                }
+                : {}),
+            });
+          } catch (error) {
             await factoryCheckout?.workspace.rollback?.();
             throw error;
-          });
+          }
           const worktreePath = startWorkMode === "worktree"
             ? factoryCheckout?.workspace.cwd ?? registry.getCachedThreadSummary({ backend, threadId: started.threadId })
               ?.linkedDirectories
@@ -2464,6 +2509,7 @@ wireOwnerRendererEvents();
               });
               if (!verified) throw new Error("Cannot verify the adopted thread's remote Factory checkout.");
             }
+            factoryProfileOwner.require();
             await remote.startTurn({
               backend: remoteBackendKind,
               threadId: rawThreadId,
@@ -2490,6 +2536,7 @@ wireOwnerRendererEvents();
           throw new Error(`Remote peer '${hostLabel}' returned an invalid ownerProjectKey '${ownerProjectKey}'.`);
         }
         const backendKind = await dispatchBackend(localProjectKey);
+        factoryProfileOwner.require();
         const started = await remote.startThread({
           backend: backendKind,
           cwd: remoteCwd,
@@ -2502,6 +2549,7 @@ wireOwnerRendererEvents();
             }
             : {}),
         });
+        factoryProfileOwner.require();
         await remote.startTurn({
           backend: backendKind,
           threadId: started.threadId,
@@ -2609,21 +2657,29 @@ wireOwnerRendererEvents();
         github: githubTracker,
         linear: linearTracker,
       },
+      atlassianClient,
       githubClient,
       dagStore: factoryWorkItemDag,
-      triageIssue: async ({ issue, existingIssues, specNeededThreshold }) =>
+      triageIssue: async ({ issue, existingIssues, specNeededThreshold, context }) =>
         await deliveryLoopTriager.triageIssue({
           issue,
           existingIssues,
           specNeededThreshold,
+          ...(context ? { context } : {}),
         }),
+      resolveOpenPrAuthority: async (projectKey, policy) => {
+        if (!await service.resolveFactoryDeliveryRemoteName(projectKey)) return "local";
+        const library = await service.readFactoryWorkflowLibrary();
+        const workflow = resolveEffectiveProjectWorkflow(projectKey, library, policy?.workflow);
+        return factoryOpenPrAuthority(workflow.steps.find((step) => step.kind === "open_pr"));
+      },
       dispatchThread: deliveryLoopPlacement.dispatchThread,
       interruptThread: deliveryLoopPlacement.interruptThread,
       cleanupThreadWorktree: deliveryLoopPlacement.cleanupThreadWorktree,
       readTaskStatus: deliveryLoopPlacement.readTaskStatus,
       checkOperatorReply: async (checkInput) => {
         const parsed = parseThreadUrl(checkInput.threadId);
-        const localId = readKnownLocalInstanceId();
+        const localId = federationRuntime.localFederationInstanceId();
         if (parsed?.instanceId && parsed.instanceId !== localId) {
           const remote = federationRuntime.remoteBackend({ scope: "remote", instanceId: parsed.instanceId });
           const response = await remote.readThread({
@@ -2646,11 +2702,13 @@ wireOwnerRendererEvents();
       store: deliveryLoopStore,
       worktreePool: pool,
       dagStore: factoryWorkItemDag,
-      leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),
-      localInstanceId: readKnownLocalInstanceId() ?? "local",
+      leaseHeld: factoryLeaseHeld,
+      requireOwnerLease: () => factoryProfileOwner.require(),
+      reserveDispatch: () => leaseManager.reserveFactoryDispatch(),
+      localInstanceId: federationRuntime.localFederationInstanceId(),
       evaluateRefineryAuthority: async (projectKey) =>
         await service.evaluateLocalFactoryRefineryAuthority(projectKey, {
-          leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+          leaseHeld: factoryLeaseHeld(),
         }),
       checkLeaseReality: deliveryLoopPlacement.checkLeaseReality,
       releaseCpuCheckout: deliveryLoopPlacement.releaseCpuCheckout,
@@ -2660,6 +2718,7 @@ wireOwnerRendererEvents();
         : undefined,
       checkTrackerAvailability: deliveryLoopWiring.checkTrackerAvailability,
       readLinearScopeOptions: (team, signal) => linearClient.readScopeOptions?.(team, signal) ?? Promise.resolve({}),
+      readAtlassianScopeOptions: (site, signal) => atlassianClient.readScopeOptions({ ...(site ? { site } : {}), signal }),
       syncProjectIssues: deliveryLoopWiring.syncProjectIssues,
       readRepoThreads: (projectKey) => service.readFactoryDeliveryRepoThreads(
         projectKey,
@@ -2670,7 +2729,7 @@ wireOwnerRendererEvents();
         armAutoMerge: deliveryLoopWiring.ports.armAutoMerge
           ? async (input) => {
             const refinery = await service.evaluateLocalFactoryRefineryAuthority(input.projectKey, {
-              leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+              leaseHeld: factoryLeaseHeld(),
             });
             if (!refinery.authorized) {
               throw new Error(refinery.detail);
@@ -2780,7 +2839,15 @@ function wireMessagingAppUpdates(options: {
             busy = !release;
             return release;
           },
-          beforeQuit: () => sameTarget(target, messagingInstallTarget()) && beforeQuit?.() === true && beforeHandoff(),
+          beforeQuit: () => {
+            if (!sameTarget(target, messagingInstallTarget())) return false;
+            const authorized = beforeQuit?.() ?? false;
+            // A Linux package install settles later; once it has, the
+            // package is on disk and the handoff must proceed.
+            return typeof authorized === "boolean"
+              ? authorized && beforeHandoff()
+              : authorized.then((ok) => ok && beforeHandoff());
+          },
         }),
       });
       return result.status === "restarting" ? "accepted" : busy ? "busy" : "refused";
@@ -2988,7 +3055,10 @@ export function wireAppServerOwnerServices(): void {
   });
   unsubscribeWorkingStateEvents?.();
   unsubscribeNavigationRemoteEvents?.();
-  unsubscribeNavigationRemoteEvents = getDesktopFederationRuntime().onRemoteBackendEvent(invalidateNavigationEvent);
+  unsubscribeNavigationRemoteEvents = getDesktopFederationRuntime().onRemoteBackendEvent((event) => {
+    invalidateNavigationEvent(event);
+    void appServerService.handlePeerEventForDependencies(event);
+  });
   unsubscribeWorkingStateEvents = getDesktopBackendRegistry().onEvent((event) => {
     invalidateNavigationEvent(event);
     appServerService.handleAgentEventForWorkingState(event);
@@ -3075,7 +3145,9 @@ export function wireAppServerOwnerServices(): void {
   unsubscribeSettledPeerCatchUp?.();
   unsubscribeSettledPeerCatchUp = getDesktopFederationRuntime().onPeerStatusChanged((instanceId, status) => {
     if (status === "connected") {
+      void appServerService.catchUpPeerTurns(instanceId);
       void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
+      void appServerService.catchUpPeerPrerequisiteNotices(instanceId);
       void appServerService.syncRefineryAssignmentsToPeer(instanceId);
       if (typeof appServerService.runFactoryStrandedContinuationSweep === "function") {
         void appServerService.runFactoryStrandedContinuationSweep({ autoDispatch: true }).catch((error: unknown) => {
@@ -3218,15 +3290,4 @@ export function wireOwnerRendererEvents(): void {
 export function disposeOwnerRendererEvents(): void {
   unsubscribeRegistryEvents?.();
   unsubscribeRegistryEvents = undefined;
-}
-
-/** Messaging's owner health and preview publishers exist before any adapter starts. */
-export function wireOwnerMessagingServices(runtime: Pick<DesktopMessagingRuntime, "getPlatformStatuses">): void {
-  setFederationMessagingPlatformStatusReader(() => runtime.getPlatformStatuses());
-  setInboundPreviewSink((message) => getOwnerHostServices().renderer.inboundPreview(message));
-}
-
-export function disposeOwnerMessagingServices(): void {
-  setInboundPreviewSink(undefined);
-  setFederationMessagingPlatformStatusReader(undefined);
 }

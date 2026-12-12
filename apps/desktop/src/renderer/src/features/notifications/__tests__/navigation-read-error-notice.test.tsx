@@ -128,14 +128,14 @@ it("names every affected instance once while distinguishing local failures", () 
   ] });
 });
 
-it("falls back to an unknown owner's instance ID without describing arbitrary failures as slow", () => {
+it("uses a readable name for an unknown owner without describing arbitrary failures as slow", () => {
   const dispatch = vi.fn();
   renderHook(() => useNavigationReadErrorNotices({
     resources: new Map([["failed", peerResource("unknown-peer", "owner exploded")]]),
   }, dispatch));
   expect(dispatch.mock.calls.find(([action]) => action.type === "show")?.[0].notice).toMatchObject({
     title: "Couldn't load threads", message: "Thread lists from this federation instance couldn't be loaded.",
-    facts: [{ label: "Federation instance", value: "unknown-peer" }],
+    facts: [{ label: "Federation instance", value: "Unknown peer" }],
   });
 });
 

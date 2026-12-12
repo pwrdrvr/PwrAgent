@@ -249,11 +249,12 @@ export function ResearchHarnessSettings(props: {
               }}
             />
             <SettingsField
+              layout="trailing"
               label="Team"
               sub="The team whose MathOS VM holds the swarms."
               error={fieldError("team") ?? teamsError}
               control={
-                <div className="settings-harness-path">
+                <div className="settings-control-row">
                   <Select
                     className="settings-input select-trigger"
                     aria-label="Team"
@@ -278,6 +279,7 @@ export function ResearchHarnessSettings(props: {
               help={platformKey.configured ? undefined : "Store the API key, then find your teams."}
             />
             <SettingsField
+              layout="stacked"
               label="Platform address"
               sub="Leave blank for the hosted MathOS Platform."
               error={fieldError("origin")}
@@ -298,6 +300,7 @@ export function ResearchHarnessSettings(props: {
         ) : (
           <>
             <SettingsField
+              layout="stacked"
               label="Bridge program"
               sub="Full path to the installed bridge."
               error={fieldError("command")}
@@ -321,6 +324,7 @@ export function ResearchHarnessSettings(props: {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Arguments"
               sub="One per line, passed as written. No shell."
               error={fieldError("args")}
@@ -337,6 +341,7 @@ export function ResearchHarnessSettings(props: {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Model endpoint"
               sub="Chat Completions URL. Only Run a new swarm uses it."
               error={fieldError("endpoint")}
@@ -359,6 +364,7 @@ export function ResearchHarnessSettings(props: {
               }
             />
             <SettingsField
+              layout="trailing"
               label="Model"
               sub="The model PwrAgent calls for the bridge."
               error={fieldError("model")}
@@ -391,6 +397,7 @@ export function ResearchHarnessSettings(props: {
               }}
             />
             <SettingsField
+              layout="trailing"
               label="Model key variable"
               sub="Optional environment variable override holding the model key. Takes precedence over the selected key above when set."
               help="PwrAgent reads it for its own model calls and never passes it to the bridge. A MathOS model provider under AI Providers keeps its own key."
@@ -431,6 +438,7 @@ export function ResearchHarnessSettings(props: {
         </div>
         {error && !error.field ? <p className="settings-row__error" role="alert">{error.message}</p> : null}
         <SettingsField
+          layout="trailing"
           label={savedSource === "mathos" ? "Connection check" : "Bridge check"}
           sub={savedSource === "mathos"
             ? `Signs in to ${savedOrigin.ok ? hostOf(savedOrigin.origin) : "the platform"} and asks the team’s VM what it offers. Never wakes an asleep VM.`
@@ -473,6 +481,7 @@ export function ResearchHarnessSettings(props: {
         />
         {source === "mathos" ? (
           <SettingsField
+            layout="stacked"
             label="MathOS Platform"
             sub="What a Research run can do with the hosted platform."
             control={

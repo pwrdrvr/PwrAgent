@@ -70,7 +70,7 @@ describe("agent checkout tools in the Resources snapshot", () => {
       expect(service.read().agentTools).toBe("disabled");
       expect(service.read().agentTools).toBe("disabled");
       expect(warnings).toHaveLength(1);
-      expect(String(warnings[0])).toMatch(/Federation resources setting/);
+      expect(String(warnings[0])).toMatch(/resource checkouts setting/);
 
       failing = false;
       expect(service.read().agentTools).toBe("enabled");

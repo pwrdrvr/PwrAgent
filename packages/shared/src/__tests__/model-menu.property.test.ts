@@ -8,7 +8,9 @@ import { buildModelMenu, type ModelMenuEntry } from "../model-menu";
  * supersede it. A model a Codex model provider serves is never superseded,
  * whatever it is called.
  */
-const GPT_6 = ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"];
+const NEW_ASTRA = ["gpt-6.3-astra", "gpt-6.10-astra"];
+const NEW_SOL = ["gpt-6.2-sol", "gpt-6.4-sol"];
+const GPT_6 = [...NEW_ASTRA, ...NEW_SOL, "gpt-6.2-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"];
 const CODEX_MODELS: Array<{ id: string; supersededBy: string[] }> = [
   { id: "gpt-5.4", supersededBy: [] },
   { id: "gpt-5.5", supersededBy: GPT_6 },
@@ -16,10 +18,12 @@ const CODEX_MODELS: Array<{ id: string; supersededBy: string[] }> = [
   { id: "gpt-5.6-sol", supersededBy: GPT_6 },
   { id: "gpt-5.6-terra", supersededBy: GPT_6 },
   { id: "gpt-5.6-luna", supersededBy: GPT_6 },
-  { id: "gpt-6-astra", supersededBy: [] },
-  { id: "gpt-6-sol", supersededBy: ["gpt-6.1-sol", "gpt-6.1-terra"] },
+  ...[...NEW_ASTRA, ...NEW_SOL].map((id) => ({ id, supersededBy: [] })),
+  { id: "gpt-6-astra", supersededBy: NEW_ASTRA },
+  { id: "gpt-6.2-astra", supersededBy: NEW_ASTRA },
+  { id: "gpt-6-sol", supersededBy: [...NEW_SOL, "gpt-6.1-sol", "gpt-6.1-terra"] },
   { id: "gpt-6-luna", supersededBy: [] },
-  { id: "gpt-6.1-sol", supersededBy: [] },
+  { id: "gpt-6.1-sol", supersededBy: NEW_SOL },
   { id: "gpt-6.1-terra", supersededBy: [] },
 ];
 

@@ -1,14 +1,8 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  FactoryAutopilotProjectSnapshot,
-  FactoryPolicy,
-} from "@pwragent/shared/factory-autopilot";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
 import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
-import { useUnsavedSettingsGuard } from "../../settings/UnsavedSettingsChanges";
-import { FactoryPolicyPanel } from "../FactoryPolicyPanel";
 import { FactoryReviewTriageSection } from "../FactoryReviewTriageSection";
 
 afterEach(cleanup);
@@ -118,55 +112,6 @@ function makeTriageSnapshot(overrides: Partial<FactoryReviewTriageSnapshot> = {}
     ],
     triagedAt: 1_790_000_060_000,
     ...overrides,
-  };
-}
-
-function makePolicy(reviewOverrides: Partial<FactoryPolicy["review"]> = {}): FactoryPolicy {
-  return {
-    source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: true },
-    autopilot: { mode: "semi_auto", dailySpendUsd: 40, maxConcurrentRuns: 3 },
-    intake: { label: "factory", redMain: false },
-    triage: { specNeededThreshold: 0.7, sensitiveForcesHuman: true },
-    verify: { commands: [], uiPaths: [] },
-    review: {
-      maxRounds: 3,
-      laterRounds: "new_diff",
-      twoTierEnabled: true,
-      maxAgentBatches: 2,
-      threshold: 0.5,
-      concernThreshold: 0.6,
-      driftThreshold: 0.6,
-      tier1Provider: "auto",
-      ...reviewOverrides,
-    },
-    seats: {
-      byBand: { low: 0, medium: 1, high: 2 },
-      alwaysHuman: ["**/auth/**", "**/migrations/**"],
-      agentApprovalCounts: false,
-    },
-  };
-}
-
-function makeProjectSnapshot(policy: FactoryPolicy): FactoryAutopilotProjectSnapshot {
-  return {
-    projectKey: "directory:/aster",
-    policy,
-    policyWarnings: [],
-    runs: [],
-    todaySpendUsd: 1.25,
-    dailySpendCapUsd: 40,
-    activeRunCount: 1,
-    maxConcurrentRuns: 3,
-    observeSummary: {
-      windowDays: 14,
-      rows: [],
-      mergedCount: 4,
-      revertedCount: 0,
-      spendUsd: 1.25,
-      capUsd: 40,
-    },
-    observeEntries: [],
-    observedAt: 1_790_000_000_000,
   };
 }
 
@@ -280,107 +225,5 @@ describe("FactoryReviewTriageSection", () => {
     const commitsTable = screen.getByRole("table", { name: /Estimated Tier 1 and Tier 2 review costs/i });
     const headRows = commitsTable.querySelectorAll('tbody tr[data-head="true"]');
     expect(headRows).toHaveLength(0);
-  });
-});
-
-describe("FactoryPolicyPanel Review policy explicit-save form", () => {
-  it("preserves unsaved Review policy edits across snapshot refreshes, uses Select (no native <select>), and saves explicitly", async () => {
-    const onSave = vi.fn();
-    const initialSnapshot = makeProjectSnapshot(makePolicy());
-
-    const { container, rerender } = render(
-      <FactoryPolicyPanel
-        snapshot={initialSnapshot}
-        origin={{ owner: "northwind-labs", repository: "Aster-Factory-Fixture" }}
-        onSaveReviewPolicy={onSave}
-        onBack={() => {}}
-      />,
-    );
-
-    // Zero native <select> elements
-    expect(container.querySelectorAll("select")).toHaveLength(0);
-
-    const card = screen.getByRole("article", { name: "Review policy" });
-    const saveBtn = within(card).getByRole("button", { name: "Save review policy" });
-    const discardBtn = within(card).getByRole("button", { name: "Discard" });
-    expect(saveBtn).toBeDisabled();
-    expect(discardBtn).toBeDisabled();
-
-    // Increment max Tier-2 agent batches from 2 -> 3
-    fireEvent.click(within(card).getByRole("button", { name: "Increase max Tier-2 agent batches" }));
-    expect(within(card).getByText("Unsaved edits")).toBeInTheDocument();
-    expect(saveBtn).toBeEnabled();
-    expect(within(card).getByText(/max_agent_batches: 3/)).toBeInTheDocument();
-
-    // Unrelated snapshot refresh must NOT clobber unsaved edits (useSettingsDraft invariant)
-    const refreshedSnapshot = makeProjectSnapshot(makePolicy());
-    refreshedSnapshot.todaySpendUsd = 9.5;
-    rerender(
-      <FactoryPolicyPanel
-        snapshot={refreshedSnapshot}
-        origin={{ owner: "northwind-labs", repository: "Aster-Factory-Fixture" }}
-        onSaveReviewPolicy={onSave}
-        onBack={() => {}}
-      />,
-    );
-    expect(within(card).getByText(/max_agent_batches: 3/)).toBeInTheDocument();
-    expect(within(card).getByText("Unsaved edits")).toBeInTheDocument();
-
-    // Change Tier-1 provider via PwrAgent Select combobox
-    fireEvent.click(within(card).getByRole("combobox", { name: "Tier-1 provider" }));
-    fireEvent.click(screen.getByRole("option", { name: /^Local Clef\b/i }));
-    expect(within(card).getByText(/tier1_provider: local_clef/)).toBeInTheDocument();
-
-    // Explicit Save invokes callback once even on rapid double-click, and discards draft after write
-    fireEvent.click(saveBtn);
-    fireEvent.click(saveBtn);
-    await waitFor(() => {
-      expect(onSave).toHaveBeenCalledTimes(1);
-    });
-    expect(onSave).toHaveBeenCalledWith(
-      expect.objectContaining({
-        maxAgentBatches: 3,
-        tier1Provider: "local_clef",
-        twoTierEnabled: true,
-      }),
-    );
-
-    // Draft is discarded after a successful write per settings-forms.md
-    await waitFor(() => {
-      expect(within(card).queryByText("Unsaved edits")).not.toBeInTheDocument();
-    });
-    expect(within(card).getByText(/max_agent_batches: 2/)).toBeInTheDocument();
-
-    // Edit again and verify Discard restores saved snapshot values
-    fireEvent.click(within(card).getByRole("button", { name: "Increase max Tier-2 agent batches" }));
-    expect(within(card).getByText("Unsaved edits")).toBeInTheDocument();
-    fireEvent.click(discardBtn);
-    expect(within(card).queryByText("Unsaved edits")).not.toBeInTheDocument();
-    expect(within(card).getByText(/max_agent_batches: 2/)).toBeInTheDocument();
-  });
-
-  it("prompts via useUnsavedSettingsGuard before leaving dirty Review policy edits", () => {
-    const onLeft = vi.fn();
-    function GuardedHost() {
-      const guard = useUnsavedSettingsGuard();
-      return guard.provide(
-        <>
-          <FactoryPolicyPanel
-            snapshot={makeProjectSnapshot(makePolicy())}
-            origin={{ owner: "northwind-labs", repository: "Aster-Factory-Fixture" }}
-            onSaveReviewPolicy={() => {}}
-            onBack={() => guard.confirmLeave(onLeft)}
-          />
-          {guard.dialog}
-        </>,
-      );
-    }
-    render(<GuardedHost />);
-    fireEvent.click(screen.getByRole("button", { name: "Increase max Tier-2 agent batches" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back to board" }));
-    expect(onLeft).not.toHaveBeenCalled();
-    expect(screen.getByRole("alertdialog")).toHaveTextContent("Save changes to Review policy?");
-    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(onLeft).toHaveBeenCalledTimes(1);
   });
 });

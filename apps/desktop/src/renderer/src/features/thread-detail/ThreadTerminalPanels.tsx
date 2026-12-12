@@ -1,16 +1,20 @@
-import { lazy, Suspense, useCallback, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   buildThreadIdentityKey,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import type { FederationPeerSummary } from "@pwragent/shared/contracts/federation";
-import type { MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
+import type {
+  DesktopTerminalDock,
+  MarkdownFileViewerContext,
+} from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type {
   IntegratedTerminalPane,
   IntegratedTerminalsController,
 } from "../../lib/useIntegratedTerminals";
+import { BOTTOM_TERMINAL_PLACEMENT, type TerminalPlacement } from "./terminal-dock";
 
 const LazyThreadTerminalPanel = lazy(async () => {
   const module = await import("./ThreadTerminalPanel");
@@ -21,30 +25,79 @@ function panelKey(threadKey: string, instanceId?: string): string {
   return JSON.stringify([threadKey, instanceId]);
 }
 
+type MovableParent = HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void };
+
+/** Puts the host in `slot`. Between two slots that are both on screen,
+ *  `moveBefore` keeps the shell's focus and selection, where removing and
+ *  inserting the host would drop focus to the page. */
+function moveHost(slot: MovableParent, host: HTMLElement): void {
+  if (host.parentNode === slot) return;
+  if (typeof slot.moveBefore === "function" && host.isConnected && slot.isConnected) {
+    try {
+      slot.moveBefore(host, null);
+      return;
+    } catch {
+      // A move the browser refuses (another document, say) still appends.
+    }
+  }
+  slot.append(host);
+}
+
 export function useThreadTerminalHost() {
   // Changing a portal's destination remounts its children. Keep one
-  // destination for the window and move it into each new thread detail slot.
+  // destination for the window and move it into each new thread detail slot,
+  // and between a thread's bottom and right slots when its dock changes.
   const [host] = useState(() => {
     const element = document.createElement("div");
     element.className = "thread-terminal-slot";
     return element;
   });
   const [attached, setAttached] = useState(false);
+  const slotRef = useRef<HTMLElement | null>(null);
   const attach = useCallback((slot: HTMLDivElement | null) => {
-    if (slot) slot.append(host);
-    else host.remove();
-    setAttached(slot !== null);
+    if (slot) {
+      slotRef.current = slot;
+      moveHost(slot, host);
+      setAttached(true);
+      return;
+    }
+    slotRef.current = null;
+    // Within this commit, so the panels hide with the slot. A dock change
+    // attaches the other slot in the same commit, and React batches the two
+    // updates into one.
+    setAttached(false);
+    // A dock change hands the host from one slot to the other in one commit,
+    // and the slot letting go hears about it first. Leave the host where it
+    // is until the commit is over, so the other slot can move it across
+    // while it is still on screen.
+    queueMicrotask(() => {
+      if (!slotRef.current) host.remove();
+    });
   }, [host]);
   return { host, attached, attach };
 }
 
-export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread, peers, onAttachSnippet }: {
+export function ThreadTerminalPanels({
+  desktopApi,
+  terminals,
+  host,
+  activeThread,
+  peers,
+  placement = BOTTOM_TERMINAL_PLACEMENT,
+  onDockChange,
+  onAttachSnippet,
+}: {
   desktopApi?: DesktopApi;
   terminals: IntegratedTerminalsController;
   host: HTMLElement;
   activeThread?: Pick<NavigationThreadSummary, "source" | "id" | "federation">
     & Partial<Pick<NavigationThreadSummary, "title" | "projectKey" | "linkedDirectories">>;
   peers?: readonly FederationPeerSummary[];
+  /** Where the open thread's terminal shows, which ThreadView resolves from
+   *  the setting and the window's width. */
+  placement?: TerminalPlacement;
+  /** Changes the Terminal position setting. */
+  onDockChange?: (dock: DesktopTerminalDock) => void;
   onAttachSnippet?: (snippet: string) => void;
 }) {
   const groups = useMemo(() => {
@@ -100,6 +153,8 @@ export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread
             threadKey={threadKey}
             panes={panes}
             visible={key === activeKey && terminals.isPanelOpen(threadKey)}
+            placement={key === activeKey ? placement : BOTTOM_TERMINAL_PLACEMENT}
+            onDockChange={key === activeKey ? onDockChange : undefined}
           />
         );
       })}

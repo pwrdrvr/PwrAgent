@@ -62,6 +62,19 @@ function phases(install: {
 }
 
 describe("managed runtime progress copy", () => {
+  it("reserves 100% for a download that has reached its known size", () => {
+    fc.assert(fc.property(
+      fc.constantFrom(...RUNTIMES),
+      fc.integer({ min: 200, max: 900 * 1024 * 1024 }),
+      (runtime, totalBytes) => {
+        const progress = { runtime, phase: "downloading", totalBytes, updatedAt: 1 } as const;
+        const percent = (receivedBytes: number) => managedRuntimeProgressCopy({ ...progress, receivedBytes }, false).percent;
+        expect(percent(totalBytes - 1)).toBeLessThan(100);
+        expect(percent(totalBytes)).toBe(100);
+      },
+    ));
+  });
+
   it("keeps the track, the step rail, and a reserved status line from checking to ready", () => {
     fc.assert(
       fc.property(installArb, (install) => {

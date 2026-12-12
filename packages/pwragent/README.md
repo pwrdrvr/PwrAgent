@@ -75,6 +75,7 @@ same parameter object as the desktop owner contracts:
 | `federation-invite` | Optional listening `port` and `label`; creates a local gateway invite |
 | `federation-status`, `federation-leave` | No parameters |
 | `federation-revoke` | `peer` instance ID |
+| `outpost-model-proxy-status` | No parameters; reports host-owned Outpost model proxy listener state and diagnostics |
 
 For example, `show --params-file /request.json` can use
 `{"backend":"codex","threadId":"YOUR_THREAD_ID"}`. Queue controls use the queue
@@ -193,6 +194,42 @@ owner selects an available configured model. Existing OpenAI threads remain
 readable and keep their model metadata. To continue their work through a proxy,
 start a new thread on that provider. Thread naming uses the first prompt as
 its fallback while the OpenAI title helper is disabled.
+
+### Durable host-owned model proxies
+
+For contained Docker Outposts that must not hold real upstream model API keys,
+host PwrAgent serves the model key proxy directly in-process as part of its
+Federation runtime (`[[federation.outpost_model_proxies]]` in the host
+profile's `config.toml`, configured in **Settings → Federation → Outpost
+model access**):
+
+- **Host Secure Storage ownership:** Upstream API keys are stored in host
+  PwrAgent's API Key Vault (with the `outpost_model_proxy` feature allowed and
+  origin-pinned to the provider base URL) and proxy placeholders are stored
+  encrypted in host `state.db` (`safeStorage` on Desktop or AES-256-GCM on
+  headless). Neither the real key nor the placeholder is written to
+  `config.toml`, logs, snapshots, transcripts, or process arguments.
+- **Durable lifecycle:** Listeners start and reconcile automatically with the
+  host profile's Federation lease, survive removal of source/development
+  worktrees, and recover automatically after host PwrAgent or Outpost restarts.
+- **Provider sharing** uses `codex_provider_id` to resolve the host provider’s
+  endpoint and key. Named keys must allow both Codex and Outpost proxies.
+  Standalone proxies retain their existing URL and vault binding.
+- **Per-Outpost authorization** uses the existing `authorized_peer_id` plus
+  optional `additional_peer_ids`, or explicit `all_outposts = true` for a linked
+  provider. Each grant has a separate encrypted token on the shared listener.
+  Revocation cuts off that grant’s HTTP, SSE and WebSocket traffic.
+- **Provisioning** sends only the provider ID, name, listener port and that
+  Outpost’s placeholder over the direct Federation connection. The pinned
+  gateway replaces its own managed entries on reconnect. Model traffic still
+  goes through the Docker egress service. Older peers can use manual setup.
+- **Migration:** Existing manual or worktree-launched `model-key-proxy.mjs`
+  deployments can be imported directly in **Settings → Federation → Outpost
+  model access** (**Migrate existing proxy**) by pasting the legacy `.env`, Outpost
+  `[[models.codex.providers]]` block, or `base_url`, reusing the existing
+  placeholder so the Outpost's `config.toml` needs no edits. Plaintext
+  `MODEL_PROXY_API_KEY` lines are ignored with a warning so the real key is
+  stored only in host Secure Storage.
 
 ### Approvals
 

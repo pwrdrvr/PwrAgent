@@ -428,7 +428,7 @@ export class MessagingAccessControl {
       return this.authorizePlacement(check, source.event, () => this.retainedSourceIsAuthorized(source, true), source);
     }
     if (!await this.retainedSourceIsAuthorized(source, false)) {
-      return { owns: true, allowed: false, permission: "message.reply" };
+      return { owns: true, allowed: false, denialReason: "unverified_messaging_source" };
     }
     return this.checkDynamicToolPermission(check, source);
   }
@@ -439,7 +439,7 @@ export class MessagingAccessControl {
     routeStillAdmits: () => Promise<boolean | undefined>,
     source?: MessagingRequestSource,
   ): Promise<DynamicToolPermissionResult & { owns: boolean }> {
-    if (!await routeStillAdmits()) return { owns: true, allowed: false, permission: "message.reply" };
+    if (!await routeStillAdmits()) return { owns: true, allowed: false, denialReason: "unverified_messaging_source" };
     const decision = this.checkDynamicToolPermission(check, source);
     if (decision.allowed && check.tool === "create_instance_thread" && check.arguments?.executionMode === "full-access") {
       const controls = await this.resolveFullAccessControls();
@@ -449,7 +449,7 @@ export class MessagingAccessControl {
       }
       // The policy lookup can await a contact dismissal. Recheck the route,
       // provider admission and grants before returning approval.
-      if (!await routeStillAdmits()) return { owns: true, allowed: false, permission: "message.reply" };
+      if (!await routeStillAdmits()) return { owns: true, allowed: false, denialReason: "unverified_messaging_source" };
       return this.checkDynamicToolPermission(check, source);
     }
     return decision;

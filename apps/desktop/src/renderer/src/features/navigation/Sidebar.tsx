@@ -71,7 +71,7 @@ import type { PendingSidebarRow } from "./StartingThreadRow";
 import { resolveContextMenuWorktreeState } from "./context-menu-worktree";
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
+import { ArchiveSettledLauncherContext, ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
 import type {
   ComponentType,
   KeyboardEvent as ReactKeyboardEvent,
@@ -218,7 +218,7 @@ import { applyDirectoryDrop, type DirectoryDrop } from "./directory-pin-drop";
 import { ProjectIndex, type ProjectIndexEntry } from "./ProjectIndex";
 import { projectTurnMarks } from "./project-index";
 import { ForgeAutomationDialog } from "../forge-automation/ForgeAutomationDialog";
-import { SidebarArchiveSettledOverlays, useSidebarArchiveSettled } from "./ArchiveSettledDialog";
+import { SidebarArchiveSettledOverlays, useSidebarArchiveSettled } from "./ArchiveSettledMenu";
 import { SettleUnpinnedDialog } from "./SettleUnpinnedDialog";
 import { SidebarSnoozeCustomDialog, SnoozeMenuCascade } from "./SnoozeCustomTimeDialog";
 import { buildThreadCardSettleAction } from "./thread-card-settle";
@@ -266,6 +266,7 @@ import { useHoverStableSnapshot } from "./useHoverStableSnapshot";
 import {
   formatReviewThreadCount,
   getThreadRowStatus,
+  isAgentCommandRunning,
   isThreadRemoteWorkHere,
 } from "./ThreadRowStatus";
 import { SelectedThreadDock } from "./SelectedThreadDock";
@@ -1313,6 +1314,7 @@ function SidebarContent(props: SidebarProps) {
     instanceId: resolveThreadOwnerFederationTarget(thread, federationTarget?.instanceId)?.instanceId,
   });
   const openThreadMaintenance = useContext(ThreadMaintenanceLauncherContext);
+  const openArchiveSettled = useContext(ArchiveSettledLauncherContext);
   const dependencyIndicators = useThreadDependencyIndicatorsContext();
   const contextMenuRef = useRef<HTMLDivElement>(null);
   // What had focus when the thread context menu opened: the row's ⋮ button,
@@ -1404,9 +1406,7 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryContextMenu(undefined);
     setDirectoryTargetMenu(undefined);
     setSubthreadDraftMenu(undefined);
-  }, openThreadMaintenance
-    ? (directory, option) => openThreadMaintenance({ settled: { directory, optionId: option.id } })
-    : undefined);
+  }, openArchiveSettled);
   /** The thread(s) whose custom Snooze time dialog is open. */
   const [snoozeCustomTargets, setSnoozeCustomTargets] = useState<NavigationThreadSummary[]>();
   /** The project whose Forge Automation dialog is open. */
@@ -3167,14 +3167,24 @@ function SidebarContent(props: SidebarProps) {
       ? thread.federation?.instanceLabel ?? target.instanceId
       : federationTarget ? federationLabel ?? "another machine" : undefined;
     const openContext = thread.contextWindow ? undefined : props.readOpenThreadContext?.();
+    const threadKey = threadSummaryIdentityKey(thread);
     const context = thread.contextWindow
-      ?? (openContext?.threadKey === threadSummaryIdentityKey(thread) ? openContext : undefined);
+      ?? (openContext?.threadKey === threadKey ? openContext : undefined);
     return threadInfoRowFacts(thread, {
       backendLabel: formatBackendLabel(thread.source, [...threadBackends(thread)]),
       machine: peerLabel
         ? { label: peerLabel, local: false }
         : { label: props.localMachineLabel ?? thisMachineLabel(props.platform), local: true },
       context,
+      // What the row's Queued / Held, Draft and `>_` marks say.
+      queue: props.queuedMessageThreadKeys?.[threadKey],
+      draft: props.draftThreadKeys?.[threadKey] === true,
+      commandRunning: isAgentCommandRunning(
+        thread,
+        threadKey,
+        getThreadRowStatus(thread, props.thinkingThreadKeys),
+        props.agentCommandThreadKeys,
+      ),
     });
   });
   const threadCardActions = useEventCallback((
@@ -3187,10 +3197,12 @@ function SidebarContent(props: SidebarProps) {
     readThread: readThreadForCard,
     rowFacts: threadCardRowFacts,
     actionsFor: threadCardActions,
-    // Refresh the open card when the row, its owner backend, snooze clock, or handlers change.
+    // Refresh the open card when the row, its owner backend, snooze clock,
+    // row marks (queued, draft, command), or handlers change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [
     presentedByKey, props.contextWindows, props.snoozeClockNow, props.backends, props.remoteBackends,
+    props.queuedMessageThreadKeys, props.draftThreadKeys, props.thinkingThreadKeys, props.agentCommandThreadKeys,
     props.onStopThread, props.onSetThreadSettled, props.onSetThreadSnooze, props.federationOwnerSettle,
     readThreadForCard, threadCardActions, threadCardRowFacts,
   ]);
@@ -3492,12 +3504,12 @@ function SidebarContent(props: SidebarProps) {
   // shortcuts, which act without a menu open.
   const peerGrantsCapability = (
     thread: NavigationThreadSummary,
-    capability: "thread_navigation" | "turn_control",
+    capability: "environment_actions" | "launchpad_metadata" | "thread_navigation" | "turn_control",
   ): boolean => thread.federation?.peerStatus === "connected"
     && thread.federation.capabilities?.includes(capability) === true;
   const threadCanRouteRemoteCapability = (
     thread: NavigationThreadSummary,
-    capability: "thread_navigation" | "turn_control",
+    capability: Parameters<typeof peerGrantsCapability>[1],
   ): boolean =>
     !(thread.federation && !federationTarget)
     || peerGrantsCapability(thread, capability);
@@ -3522,6 +3534,28 @@ function SidebarContent(props: SidebarProps) {
   const threadCanSettle = (thread: NavigationThreadSummary): boolean =>
     Boolean(props.onSetThreadSettled)
     && threadSettleOffered(thread, federationTarget ? props.federationOwnerSettle === true : undefined);
+  const setThreadSettled = (thread: NavigationThreadSummary, settled: boolean): void => {
+    setContextMenu(undefined);
+    void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, settled));
+  };
+  const threadHasWorkspace = (thread: NavigationThreadSummary): boolean => {
+    const directory = getThreadPrimaryDirectory(thread);
+    return directory?.kind === "worktree" || (directory?.kind === "local" && Boolean(directory.path));
+  };
+  const threadCanCreateSubthread = (thread: NavigationThreadSummary): boolean =>
+    Boolean(props.onCreateSubthread)
+    && threadHasWorkspace(thread)
+    && threadCanRouteRemoteCapability(thread, "launchpad_metadata")
+    && threadCanRouteRemoteCapability(thread, "environment_actions");
+  const threadCanFork = (thread: NavigationThreadSummary): boolean =>
+    Boolean(props.onForkThread)
+    && thread.source === "codex"
+    && threadHasWorkspace(thread)
+    && threadCanRouteRemoteCapability(thread, "turn_control")
+    && canForkThread(thread);
+  const threadCanUnlink = (thread: NavigationThreadSummary): boolean =>
+    Boolean(thread.parentThreadId && (props.onUnlinkThreads || props.onSetThreadParent))
+    && threadCanRouteRemoteCapability(thread, "thread_navigation");
 
   /**
    * Rename in place: in the thread's sidebar row when the list shows one,
@@ -3674,6 +3708,37 @@ function SidebarContent(props: SidebarProps) {
       case "threads.send_to_machine":
         handled = sendThreadsToMachine(threads, props.onSendThreadToMachine);
         break;
+      case "threads.settle":
+        handled = single
+          && threadCanSettle(thread)
+          && (thread.settledAt === undefined || Boolean(thread.pinnedRank))
+          && !hasSettledAncestor(thread, navigationThreadByKey)
+          && threadSettleRefusal(thread, loadedDescendants(thread, navigationThreadByKey)) === undefined;
+        if (handled) setThreadSettled(thread, true);
+        break;
+      case "threads.subthread_same_worktree":
+      case "threads.subthread_new_worktree":
+      case "threads.fork_same_worktree":
+      case "threads.fork_new_worktree": {
+        const fork = action === "threads.fork_same_worktree" || action === "threads.fork_new_worktree";
+        const create = fork ? forkThreadFromContextMenu : createSubthreadFromContextMenu;
+        handled = single && (fork ? threadCanFork(thread) : threadCanCreateSubthread(thread));
+        if (!handled) break;
+        if (action === "threads.fork_new_worktree" || action === "threads.subthread_new_worktree") {
+          const check = props.readThreadWorktreeAvailability;
+          handled = Boolean(check);
+          void check?.(thread).then(({ available }) => {
+            if (available) create(thread, "new-worktree");
+          }, () => {});
+        } else {
+          create(thread, getThreadPrimaryDirectory(thread)?.kind === "worktree" ? "same-worktree" : "local");
+        }
+        break;
+      }
+      case "threads.unlink_from_parent":
+        handled = single && threadCanUnlink(thread);
+        if (handled) unlinkSubthreadFromContextMenu(thread);
+        break;
     }
     if (handled) event.preventDefault();
   });
@@ -3813,7 +3878,6 @@ function SidebarContent(props: SidebarProps) {
     : undefined;
   const contextMenuWorktreeCopyPath =
     contextMenuWorktreePath?.worktreePath ?? contextMenuWorktreePath?.path;
-  const contextMenuHasLocalWorkspace = Boolean(contextMenuLocalPath);
   const contextMenuHasWorktreeWorkspace = Boolean(contextMenuWorktreePath);
   // A local directory is not necessarily a Git checkout. Never borrow a
   // local directory's Git status for a thread owned by another instance.
@@ -3888,8 +3952,6 @@ function SidebarContent(props: SidebarProps) {
     resolvedAvailability: worktreeAvailability,
     localCanCreateWorktree: contextMenuCanCreateWorktree,
   });
-  const contextMenuHasWorkspace =
-    contextMenuHasLocalWorkspace || contextMenuHasWorktreeWorkspace;
   const contextMenuBranchName = contextMenu?.thread.gitBranch;
   const contextMenuPullRequest = contextMenu?.pullRequest;
   // A project that never merges this PR's base offers no merge here.
@@ -3927,12 +3989,7 @@ function SidebarContent(props: SidebarProps) {
   // re-parents the new thread to the group root (one level deep, inserted below
   // the source), so there is no orphaned-grandchild risk to gate against.
   const contextMenuCanCreateSubthread = Boolean(
-    contextMenu &&
-      !contextMenuIsBulk &&
-      contextMenuHasWorkspace &&
-      contextMenuCanRouteRemoteCapability("launchpad_metadata") &&
-      contextMenuCanRouteRemoteCapability("environment_actions") &&
-      props.onCreateSubthread,
+    contextMenu && !contextMenuIsBulk && threadCanCreateSubthread(contextMenu.thread),
   );
   // The parent's machine leads, so the first row of the cascade is the one
   // the plain row click would have used.
@@ -4122,18 +4179,10 @@ function SidebarContent(props: SidebarProps) {
         ]
       : undefined;
   const contextMenuCanFork = Boolean(
-    contextMenu &&
-      !contextMenuIsBulk &&
-      contextMenu.thread.source === "codex" &&
-      contextMenuHasWorkspace &&
-      contextMenuCanRouteRemoteCapability("turn_control") &&
-      canForkThread(contextMenu.thread) &&
-      props.onForkThread,
+    contextMenu && !contextMenuIsBulk && threadCanFork(contextMenu.thread),
   );
   const contextMenuCanUnlinkSubthread = Boolean(
-    contextMenuIsSubthread
-    && contextMenuCanRouteRemoteCapability("thread_navigation")
-    && (props.onUnlinkThreads || props.onSetThreadParent),
+    contextMenu && !contextMenuIsBulk && threadCanUnlink(contextMenu.thread),
   );
   // Remote rows CAN pin here: the rank is viewer-owned (stored on the
   // remote_thread_pins row), so the owner's list never learns about it.
@@ -4955,7 +5004,10 @@ function SidebarContent(props: SidebarProps) {
                   hoverReleasedListHandlers.setDirectorySettledCollapsed
                 }
                 onOpenArchiveSettledMenu={
-                  (props.onArchiveThreads || props.onArchiveThread)
+                  // The app's Archive Settled session runs the choice; a host
+                  // without one offers no menu.
+                  openArchiveSettled
+                  && (props.onArchiveThreads || props.onArchiveThread)
                   && (!federationTarget || props.federationOwnerSettle === true)
                     ? archiveSettled.openMenu
                     : undefined
@@ -5069,11 +5121,6 @@ function SidebarContent(props: SidebarProps) {
           const contextMenuThreadSettled = Boolean(
             contextMenuPinThread && contextMenuPinThread.settledAt !== undefined && !contextMenuPinThread.pinnedRank,
           );
-          const settleFromContextMenu = (thread: NavigationThreadSummary): void => {
-            setContextMenu(undefined);
-            const settled = thread.settledAt !== undefined && !thread.pinnedRank;
-            void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, !settled));
-          };
           const contextMenuCanSettle = Boolean(
             contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread)
               && (contextMenuThreadSettled
@@ -5473,9 +5520,13 @@ function SidebarContent(props: SidebarProps) {
                             <button
                               role="menuitem"
                               type="button"
-                              onClick={() => settleFromContextMenu(contextMenuPinThread!)}
+                              aria-keyshortcuts={contextMenuThreadSettled
+                                ? undefined
+                                : ariaKeyShortcutsFor(keybindings, "threads.settle")}
+                              onClick={() => setThreadSettled(contextMenuPinThread!, !contextMenuThreadSettled)}
                             >
-                              {contextMenuThreadSettled ? "Unsettle" : "Settle"}
+                              <span>{contextMenuThreadSettled ? "Unsettle" : "Settle"}</span>
+                              {contextMenuThreadSettled ? null : menuShortcut("threads.settle")}
                             </button>
                           )}
                         {contextMenuCanArchive && contextMenuHasChildThreads ? (
@@ -5529,14 +5580,18 @@ function SidebarContent(props: SidebarProps) {
                             <button
                               role="menuitem"
                               type="button"
+                              aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.subthread_same_worktree")}
                               onClick={() => createSubthreadFromContextMenu(
                                 contextMenu.thread,
                                 contextMenuHasWorktreeWorkspace ? "same-worktree" : "local",
                               )}
                             >
-                              {contextMenuHasWorktreeWorkspace
-                                ? "Sub-thread in Same Worktree"
-                                : "Sub-thread in This Directory"}
+                              <span>
+                                {contextMenuHasWorktreeWorkspace
+                                  ? "Sub-thread in Same Worktree"
+                                  : "Sub-thread in This Directory"}
+                              </span>
+                              {menuShortcut("threads.subthread_same_worktree")}
                             </button>
                             {subthreadMachines ? (
                               <SubthreadMachineCascade
@@ -5569,14 +5624,22 @@ function SidebarContent(props: SidebarProps) {
                                 role="menuitem"
                                 type="button"
                                 disabled={checkingWorktreeAvailability}
+                                aria-keyshortcuts={canCreateContextMenuWorktree
+                                  ? ariaKeyShortcutsFor(keybindings, "threads.subthread_new_worktree")
+                                  : undefined}
                                 onClick={() => createSubthreadFromContextMenu(
                                   contextMenu.thread,
                                   canCreateContextMenuWorktree ? "new-worktree" : "new-workspace",
                                 )}
                               >
+                                <span>
+                                  {canCreateContextMenuWorktree
+                                    ? "Sub-thread in New Worktree"
+                                    : "Sub-thread in New Workspace"}
+                                </span>
                                 {canCreateContextMenuWorktree
-                                  ? "Sub-thread in New Worktree"
-                                  : "Sub-thread in New Workspace"}
+                                  ? menuShortcut("threads.subthread_new_worktree")
+                                  : null}
                               </button>
                             )}
                           </>
@@ -5586,27 +5649,37 @@ function SidebarContent(props: SidebarProps) {
                             <button
                               role="menuitem"
                               type="button"
+                              aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.fork_same_worktree")}
                               onClick={() => forkThreadFromContextMenu(
                                 contextMenu.thread,
                                 contextMenuHasWorktreeWorkspace ? "same-worktree" : "local",
                               )}
                             >
-                              {contextMenuHasWorktreeWorkspace
-                                ? "Fork into Same Worktree"
-                                : "Fork in This Directory"}
+                              <span>
+                                {contextMenuHasWorktreeWorkspace
+                                  ? "Fork into Same Worktree"
+                                  : "Fork in This Directory"}
+                              </span>
+                              {menuShortcut("threads.fork_same_worktree")}
                             </button>
                             <button
                               role="menuitem"
                               type="button"
                               disabled={checkingWorktreeAvailability}
+                              aria-keyshortcuts={canCreateContextMenuWorktree
+                                ? ariaKeyShortcutsFor(keybindings, "threads.fork_new_worktree")
+                                : undefined}
                               onClick={() => forkThreadFromContextMenu(
                                 contextMenu.thread,
                                 canCreateContextMenuWorktree ? "new-worktree" : "new-workspace",
                               )}
                             >
-                              {canCreateContextMenuWorktree
-                                ? "Fork into New Worktree"
-                                : "Fork in New Workspace"}
+                              <span>
+                                {canCreateContextMenuWorktree
+                                  ? "Fork into New Worktree"
+                                  : "Fork in New Workspace"}
+                              </span>
+                              {canCreateContextMenuWorktree ? menuShortcut("threads.fork_new_worktree") : null}
                             </button>
                           </>
                         ) : null}
@@ -5618,11 +5691,13 @@ function SidebarContent(props: SidebarProps) {
                           <button
                             role="menuitem"
                             type="button"
+                            aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.unlink_from_parent")}
                             onClick={() =>
                               unlinkSubthreadFromContextMenu(contextMenu.thread)
                             }
                           >
-                            Unlink from Parent
+                            <span>Unlink from Parent</span>
+                            {menuShortcut("threads.unlink_from_parent")}
                           </button>
                         ) : null}
                         {contextMenuShowMoveItems ? (
@@ -6337,21 +6412,7 @@ function SidebarContent(props: SidebarProps) {
           />
         ) : null}
 
-        <SidebarArchiveSettledOverlays
-          controller={archiveSettled}
-          loadedThreads={navigationThreads}
-          canArchive={(thread) => canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")}
-          archive={(threads, prerequisiteKeysByThreadKey, reporter) =>
-            revealHoverStableSnapshot(() =>
-              archiveThreads(threads, {
-                includeSubthreads: false,
-                sequential: true,
-                prerequisiteKeysByThreadKey,
-                reporter,
-              }),
-            )
-          }
-        />
+        <SidebarArchiveSettledOverlays controller={archiveSettled} />
 
         <SidebarSnoozeCustomDialog
           targets={snoozeCustomTargets}

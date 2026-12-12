@@ -9,10 +9,39 @@ import { expect, test, type Page } from "@playwright/test";
 
 type Theme = "dark" | "light";
 
+async function waitForSettingsLayout(page: Page) {
+  // The baseline and the post-interaction layout must use the same font
+  // metrics. A bundled face downloads only once text asks for it, so the
+  // screen first draws in the fallback face, whose line box differs: on the
+  // Ubuntu CI runner, 25px rows on a 27px pitch, which then grow to Geist's
+  // 26px and 28px. Load every face the screen draws in, then wait for the
+  // swap's layout to paint.
+  const faces = await page.locator("#root").evaluate(async (root) => {
+    const fonts = new Set([root, ...root.querySelectorAll("*")].map((element) => {
+      const style = getComputedStyle(element);
+      return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    }));
+    const loaded = (await Promise.all([...fonts].map((font) => document.fonts.load(font)))).flat();
+    await document.fonts.ready;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    return {
+      loaded: loaded.length,
+      pending: [...document.fonts]
+        .filter((face) => face.status === "loading")
+        .map((face) => `${face.family} ${face.weight}`),
+    };
+  });
+  // Nothing loaded would mean no rule names a bundled face, and the wait
+  // above proved nothing.
+  expect(faces.loaded, "no bundled face matched the Settings screen's fonts").toBeGreaterThan(0);
+  expect(faces.pending, "bundled faces still loading after the font wait").toEqual([]);
+}
+
 async function openNav(page: Page, options: { theme?: Theme; height?: number } = {}) {
   await page.setViewportSize({ width: 1200, height: options.height ?? 1100 });
   await page.goto(`/settings-nav.html?theme=${options.theme ?? "dark"}`);
   await expect(page.locator(".settings-nav__button").first()).toBeVisible();
+  await waitForSettingsLayout(page);
 }
 
 type RowBox = { label: string; category: string; top: number; bottom: number };
@@ -59,6 +88,14 @@ test("every section row sits one lane gap below the row above it, caret or not",
 });
 
 test("an open sublist starts one lane gap below its row and leaves none when it closes", async ({ page }) => {
+  // Hold the bundled faces back, as a loaded CI runner does, so without the
+  // wait in `waitForSettingsLayout` the `before` rows are likely measured in
+  // the fallback face. Likely, not certain: a slow first render can still let
+  // Geist land first.
+  await page.route("**/*.{woff,woff2}", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await route.continue();
+  });
   await openNav(page);
   const gap = await laneGap(page);
   const carets = page.locator(".settings-nav__caret");
@@ -187,6 +224,7 @@ async function openSearch(
   await page.goto(`/settings-nav.html?${query}`);
   const field = page.getByRole("combobox", { name: "Search settings" });
   await expect(field).toBeVisible();
+  await waitForSettingsLayout(page);
   return field;
 }
 
@@ -327,8 +365,8 @@ async function revealedFocus(page: Page, switchName: RegExp) {
 for (const height of [900, 640]) {
   test(`a result on the open page reveals into a card the operator collapsed, at ${height}px`, async ({ page }) => {
     const field = await openSearch(page, { pane: "general", height });
-    await page.getByRole("button", { name: /Quit confirmation/ }).click();
-    await expect(page.getByRole("button", { name: /Quit confirmation/ })).toHaveAttribute("aria-expanded", "false");
+    await page.getByRole("button", { name: "App", exact: true }).click();
+    await expect(page.getByRole("button", { name: "App", exact: true })).toHaveAttribute("aria-expanded", "false");
     await field.fill("confirm quit");
     await field.press("Enter");
     // The switch takes focus as soon as the card stops being inert, while the
@@ -349,14 +387,8 @@ for (const height of [900, 640]) {
     await expect(control).toBeDisabled();
     const row = control.locator("xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' settings-field ')][1]");
     await expect(row).toBeFocused();
-    // One scroll to the settled place: no jump once the group has opened.
-    const topAt = () => row.evaluate((element) =>
-      Math.round(element.getBoundingClientRect().top - element.closest(".settings-content")!.getBoundingClientRect().top));
-    await page.waitForTimeout(250);
-    const settled = await topAt();
-    await page.waitForTimeout(400);
-    expect(await topAt()).toBe(settled);
-    expect(await row.evaluate((element) => {
+    // Focus can land before the reveal scroll brings the row into the pane.
+    await expect.poll(() => row.evaluate((element) => {
       const pane = element.closest(".settings-content")!.getBoundingClientRect();
       const box = element.getBoundingClientRect();
       const style = getComputedStyle(element);
@@ -368,5 +400,12 @@ for (const height of [900, 640]) {
         focusRing: element.matches(":focus-visible") && style.outlineStyle !== "none",
       };
     })).toEqual({ inert: false, topInPane: true, revealed: true, focusRing: true });
+
+    // Once revealed, the row must stay put while the nested group settles.
+    const topAt = () => row.evaluate((element) =>
+      Math.round(element.getBoundingClientRect().top - element.closest(".settings-content")!.getBoundingClientRect().top));
+    const settled = await topAt();
+    await page.waitForTimeout(400);
+    expect(await topAt()).toBe(settled);
   });
 }

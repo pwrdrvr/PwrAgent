@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
@@ -10,11 +11,11 @@ import { chooseSelectOption } from "../../../test/select";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { readFactoryHandoffs, rememberFactoryHandoff } from "../factory-handoffs";
 import { FactoryDecisionInbox } from "../FactoryDecisionInbox";
-import { FactoryPolicyPanel, semiAutoPolicyPrPrompt } from "../FactoryPolicyPanel";
 import { factoryRows } from "../factory-board";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
 import { FactoryProjectBrief, projectBriefMessage } from "../FactoryProjectBrief";
+import { DIRECTOR_VOICE_SLOW_CONNECT_MS } from "../../native-voice/DirectorVoice";
 import { FactoryWindow, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS } from "../FactoryWindow";
 
 const projectKey = "directory:/example/aster";
@@ -649,7 +650,7 @@ it("re-lists registered projects when the window regains focus without reading G
   vi.stubGlobal("pwragent", { listFactoryProjects: projects, readFactoryProject: read, openFactoryThread: vi.fn() });
   render(<FactoryWindow />);
 
-  expect(await screen.findByRole("heading", { name: "Watch every change on its way to main" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "Track a repository to start" })).toBeVisible();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   await click(await screen.findByTestId("factory-scope"));
   expect(await screen.findByRole("button", { name: /^Aster\b/ })).toBeVisible();
@@ -717,7 +718,7 @@ it("clears the active project when only its pin survives a relist", async () => 
   autopilot.mockClear();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBeUndefined());
-  expect(autopilot).not.toHaveBeenCalled();
+  expect(autopilot.mock.calls).toEqual([[{ action: "owner_status" }]]);
 });
 
 it("selects the canonical checkout on each successful pick of a pinned subfolder", async () => {
@@ -1839,54 +1840,6 @@ it("prevents duplicate worktree creation when retrying or re-clicking Prepare in
   expect(drawer.queryByRole("button", { name: /Retry in its thread|Start thread/ })).toBeNull();
 });
 
-it("encodes slash default branches per segment and hides semi-auto setup in enforce mode in FactoryPolicyPanel", async () => {
-  const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
-  try {
-    const basePolicy = {
-      source: { ref: "refs/remotes/origin/release/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
-      autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
-      intake: { label: "factory", redMain: true },
-      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
-      verify: { commands: [], uiPaths: [] },
-      review: { maxRounds: 3, laterRounds: "new_diff" as const },
-      seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false as const },
-    };
-    const makeSnapshot = (mode: "off" | "enforce") => ({
-      projectKey,
-      repository: "northwind-labs/Aster",
-      policy: { ...basePolicy, autopilot: { ...basePolicy.autopilot, mode } },
-      policyWarnings: [],
-      todaySpendUsd: 0,
-      dailySpendCapUsd: 60,
-      activeRunCount: 0,
-      maxConcurrentRuns: 3,
-      linkedThreadsByPrUrl: {},
-      runs: [],
-      observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
-      observeEntries: [],
-      observedAt,
-    });
-
-    const { rerender } = render(
-      <FactoryPolicyPanel snapshot={makeSnapshot("off")} origin={{ owner: repo.owner, repository: repo.name }} onBack={() => {}} />,
-    );
-    await click(screen.getByRole("button", { name: "Create semi-auto policy on GitHub" }));
-    expect(openSpy).toHaveBeenCalledWith(
-      expect.stringContaining("https://github.com/northwind-labs/Aster/new/release/main?"),
-      "_blank",
-      "noopener,noreferrer",
-    );
-    expect(openSpy).not.toHaveBeenCalledWith(expect.stringContaining("release%2Fmain"), expect.anything(), expect.anything());
-
-    rerender(
-      <FactoryPolicyPanel snapshot={makeSnapshot("enforce")} origin={{ owner: repo.owner, repository: repo.name }} onBack={() => {}} />,
-    );
-    expect(screen.queryByRole("heading", { name: "Set up semi-auto" })).toBeNull();
-  } finally {
-    openSpy.mockRestore();
-  }
-});
-
 it("preserves typed feedback across board refreshes and retries worktree turnStartFailure on the created thread in FactoryPreparation", async () => {
   const pr = {
     number: 401,
@@ -2081,190 +2034,13 @@ it("coalesces to-do broadcast bursts with one listener, ignores stale listThread
   expect(screen.getByText("Fresh blocker")).toBeVisible();
 });
 
-it("starts an isolated worktree PR for .pwragent/FACTORY.md in FactoryPolicyPanel and retries turnStartFailure without a second worktree", async () => {
-  const basePolicy = {
-    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
-    autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
-    intake: { label: "factory", redMain: true },
-    triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
-    verify: { commands: [], uiPaths: [] },
-    review: { maxRounds: 3, laterRounds: "new_diff" as const },
-    seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false as const },
-  };
-  const makeSnapshot = (found: boolean) => ({
-    projectKey,
-    repository: "northwind-labs/Aster",
-    policy: { ...basePolicy, source: { ...basePolicy.source, found } },
-    policyWarnings: [],
-    todaySpendUsd: 0,
-    dailySpendCapUsd: 60,
-    activeRunCount: 0,
-    maxConcurrentRuns: 3,
-    linkedThreadsByPrUrl: {},
-    runs: [],
-    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
-    observeEntries: [],
-    observedAt,
-  });
-
-  const materializeDirectoryLaunchpad = vi.fn(async () => ({
-    backend: "codex" as const,
-    threadId: "wt-policy-1",
-    executionMode: "default" as const,
-    workMode: "worktree" as const,
-    turnStartFailure: { message: "Codex busy", phase: "turn" as const },
-  }));
-  const submitThreadReply = vi.fn(async () => ({
-    backend: "codex" as const,
-    threadId: "wt-policy-1",
-    queueStatus: "started" as const,
-    queueEntryId: "q-pol-1",
-  }));
-  const openFactoryThread = vi.fn(async () => {});
-  const onOpenDecisions = vi.fn();
-  const api = {
-    getNavigationLaunchpadConfig: vi.fn(async () => ({
-      defaults: { backend: "codex", executionMode: "default", workMode: "local" },
-    })),
-    materializeDirectoryLaunchpad,
-    submitThreadReply,
-    openFactoryThread,
-  } as never;
-
-  const { rerender } = render(
-    <FactoryPolicyPanel
-      snapshot={makeSnapshot(false)}
-      origin={{ owner: repo.owner, repository: repo.name }}
-      project={aster}
-      api={api}
-      onOpenDecisions={onOpenDecisions}
-      onBack={() => {}}
-    />,
-  );
-
-  await click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
-  expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
-  expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
-    requiredWorkMode: "worktree",
-    worktreeBase: "default_branch",
-    launchpad: expect.objectContaining({
-      directoryKey: aster.key,
-      workMode: "worktree",
-    }),
-    input: [{ type: "text", text: expect.stringContaining(".pwragent/FACTORY.md") }],
-  }));
-  expect(screen.getByRole("alert")).toHaveTextContent("Codex busy");
-  // Even on startup/turn failure, record an attention policy handoff so recovery via Open PR thread still surfaces in Project to-dos.
-  expect(readFactoryHandoffs()).toEqual([expect.objectContaining({
-    kind: "policy",
-    projectKey: aster.key,
-    threadRef: "pwragent://thread/wt-policy-1?backend=codex",
-    delivery: "attention",
-  })]);
-
-  // Retrying after turnStartFailure reuses the created worktree thread instead of spawning a second worktree.
-  await click(screen.getByRole("button", { name: "Retry starting turn" }));
-  expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
-  expect(submitThreadReply).toHaveBeenCalledOnce();
-  expect(submitThreadReply).toHaveBeenCalledWith(expect.objectContaining({
-    backend: "codex",
-    threadId: "wt-policy-1",
-  }));
-  expect(screen.getByRole("status")).toHaveTextContent("Started semi-auto policy PR thread in a worktree.");
-
-  const handoffs = readFactoryHandoffs();
-  expect(handoffs).toEqual([expect.objectContaining({
-    kind: "policy",
-    projectKey: aster.key,
-    threadRef: "pwragent://thread/wt-policy-1?backend=codex",
-    delivery: "new_worktree",
-  })]);
-
-  await click(screen.getByRole("button", { name: "Open PR thread" }));
-  expect(openFactoryThread).toHaveBeenCalledWith("pwragent://thread/wt-policy-1?backend=codex");
-  await click(screen.getByRole("button", { name: "View Project to-dos" }));
-  expect(onOpenDecisions).toHaveBeenCalledOnce();
-
-  // Existing policy file uses the update label and resets when switching projects.
-  rerender(
-    <FactoryPolicyPanel
-      snapshot={{ ...makeSnapshot(true), projectKey: "directory:/example/other" }}
-      origin={{ owner: repo.owner, repository: repo.name }}
-      project={{ ...aster, key: "directory:/example/other", label: "Other" }}
-      api={api}
-      onBack={() => {}}
-    />,
-  );
-  expect(screen.getByRole("button", { name: "Update policy via worktree PR" })).toBeEnabled();
-});
-
-it("keeps Factory prompts aligned with live agent guardrails (deduplicated merge cards, planning-only briefs)", () => {
+it("keeps the project brief prompt aligned with live agent guardrails (planning-only, keyed to-dos)", () => {
   const brief = projectBriefMessage("Aster", "Add exponential backoff");
   expect(brief).toContain("Keep this pass planning-only: do not edit files or start implementation yet");
   expect(brief).toContain("stable key");
-
-  const policyPr = semiAutoPolicyPrPrompt({ projectLabel: "Aster", defaultBranch: "main", policyFound: false });
-  expect(policyPr).toContain("action.type=merge_pull_request");
-  expect(policyPr).toContain("omit unchecked items");
-  expect(policyPr).toContain("prAutomation.reviewReadiness");
-  expect(policyPr).toContain("list_todos");
-  expect(policyPr).toContain("stable key");
 });
 
-it("ignores stale FactoryPolicyPanel submissions after switching away and back to the same project", async () => {
-  let rejectFirst!: (reason: unknown) => void;
-  const materializeDirectoryLaunchpad = vi.fn(() => new Promise((_, reject) => { rejectFirst = reject; }));
-  const api = {
-    getNavigationLaunchpadConfig: vi.fn(async () => ({
-      defaults: { backend: "codex", executionMode: "default", workMode: "local" },
-    })),
-    materializeDirectoryLaunchpad,
-  } as never;
-  const makeSnapshot = (key: string) => ({
-    projectKey: key,
-    repository: "northwind-labs/Aster",
-    policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
-      autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
-      intake: { label: "factory", redMain: true },
-      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
-      verify: { commands: [], uiPaths: [] },
-      review: { maxRounds: 3, laterRounds: "new_diff" as const },
-      seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false as const },
-    },
-    policyWarnings: [],
-    todaySpendUsd: 0,
-    dailySpendCapUsd: 60,
-    activeRunCount: 0,
-    maxConcurrentRuns: 3,
-    linkedThreadsByPrUrl: {},
-    runs: [],
-    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
-    observeEntries: [],
-    observedAt,
-  });
-  const otherProject = { ...aster, key: "directory:/example/other", label: "Other" };
-  const { rerender } = render(
-    <FactoryPolicyPanel snapshot={makeSnapshot(aster.key)} origin={aster.origin} project={aster} api={api} onBack={() => {}} />,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
-  await waitFor(() => expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce());
-
-  // Switch away to another project and back to the original project before the first submission settles.
-  rerender(
-    <FactoryPolicyPanel snapshot={makeSnapshot(otherProject.key)} origin={otherProject.origin} project={otherProject} api={api} onBack={() => {}} />,
-  );
-  rerender(
-    <FactoryPolicyPanel snapshot={makeSnapshot(aster.key)} origin={aster.origin} project={aster} api={api} onBack={() => {}} />,
-  );
-  await act(async () => {
-    rejectFirst(new Error("Stale launch failure"));
-  });
-  expect(screen.queryByRole("alert")).toBeNull();
-  expect(screen.getByRole("button", { name: "Start semi-auto PR in worktree" })).toBeEnabled();
-});
-
-it("clears walkthrough queue and open PR drawer when opening Project to-dos from FactoryPolicyPanel, and hides the button without listThreadTodos", async () => {
+it("saves an Autopilot mode change to the profile and opens Backlog from the drawer, closing the open PR drawer", async () => {
   const autopilotSnapshot = {
     projectKey,
     repository: "northwind-labs/Aster",
@@ -3039,7 +2815,7 @@ it("queues cold-open focus_factory_item commands arriving before listFactoryProj
   });
 
   render(<FactoryWindow />);
-  await waitFor(() => expect(screen.getByText(/Add a project/i)).toBeVisible());
+  await waitFor(() => expect(screen.getByRole("heading", { name: "Track a repository to start" })).toBeVisible());
   await act(async () => {
     commandHandler!({
       requestId: "cmd-empty",
@@ -3109,25 +2885,25 @@ it("resets Delivery loop surface when switching to a non-Linear project and isol
   await click(screen.getByRole("tab", { name: /^Backlog/ }));
   const loopRegion = await screen.findByTestId("factory-delivery-loop");
   expect(within(loopRegion).getByText("Delivery loop")).toBeVisible();
-  expect(within(loopRegion).getByDisplayValue("AST")).toBeVisible();
+  expect(within(screen.getByTestId("factory-trackers")).getByDisplayValue("AST")).toBeVisible();
 
-  // Switch to Cedar: Delivery loop reflects Cedar's team key CDR.
+  // Switch to Cedar: the Linear tracker row reflects Cedar's team key CDR.
   await selectScopeProject(/^Cedar\b/);
   await waitFor(() => {
-    expect(within(screen.getByTestId("factory-delivery-loop")).getByDisplayValue("CDR")).toBeVisible();
+    expect(within(screen.getByTestId("factory-trackers")).getByDisplayValue("CDR")).toBeVisible();
   });
 
   // Switch to non-Linear project (Birch): hides Linear team selector while allowing enrollment against Local to-dos / GitHub.
   await selectScopeProject(/^Birch\b/);
   await waitFor(() => {
-    expect(within(screen.getByTestId("factory-delivery-loop")).queryByDisplayValue("CDR")).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("factory-trackers")).queryByDisplayValue("CDR")).not.toBeInTheDocument();
   });
   const birchLoop = screen.getByTestId("factory-delivery-loop");
-  expect(within(birchLoop).queryByLabelText("Linear team")).not.toBeInTheDocument();
+  const birchSources = screen.getByTestId("factory-trackers");
+  expect(within(birchSources).queryByLabelText("Linear team")).not.toBeInTheDocument();
   expect(within(birchLoop).getByRole("switch", { name: "Enrolled" })).toBeVisible();
-  const birchSources = within(birchLoop).getByRole("group", { name: "Watching" });
-  expect(within(birchSources).getByRole("button", { name: "To-dos" })).toHaveAttribute("aria-pressed", "true");
-  expect(within(birchSources).queryByRole("button", { name: "Linear" })).not.toBeInTheDocument();
+  expect(within(birchSources).getByRole("switch", { name: "Watch To-dos" })).toHaveAttribute("aria-checked", "true");
+  expect(within(birchSources).queryByRole("switch", { name: "Watch Linear" })).not.toBeInTheDocument();
 });
 
 it("updates a pending review-coverage row to covered when the verdict notification arrives, without a manual refresh", async () => {
@@ -3884,4 +3660,214 @@ it("refreshes PR projections and autopilot linked threads when thread PR attachm
   // Coalesced local-items refresh fires at most once per burst, and workflow library is untouched.
   expect(readFactoryLocalItems.mock.calls.length).toBe(initialLocalCalls + 1);
   expect(readFactoryWorkflowLibrary.mock.calls.length).toBe(initialLibraryCalls);
+});
+
+function birchWindowApi(extra: Record<string, unknown>) {
+  const birchKey = "directory:/example/birch";
+  const birch = { key: birchKey, label: "Birch", path: "/example/birch", origin: { owner: "northwind-labs", repository: "Birch" } };
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [birch],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async (req: FactoryProjectReadRequest) => ({ ...list(0), projectKey: req.projectKey })),
+    factoryDeliveryLoop: vi.fn(async () => ({
+      projectKey: birchKey,
+      linearConnected: false,
+      liveExecutionAvailable: false,
+      config: { ...defaultFactoryDeliveryLoopConfig(birchKey), enrolled: true },
+      issues: [],
+    })),
+    ...extra,
+  });
+  return birchKey;
+}
+
+it("I5: Connect opens the tracker's Settings section with the project and view to come back to", async () => {
+  const openFactorySettings = vi.fn(async () => {});
+  const birchKey = birchWindowApi({ openFactorySettings });
+  render(<FactoryWindow />);
+  await selectScopeProject(/^Birch\b/);
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
+  const trackers = await screen.findByTestId("factory-trackers");
+  await click(within(trackers).getByTestId("factory-connect-linear"));
+  expect(openFactorySettings).toHaveBeenCalledExactlyOnceWith({
+    tracker: "linear",
+    returnState: { projectKey: birchKey, projectLabel: "Birch", view: "backlog" },
+  });
+});
+
+it("I5: a raised Factory window restores the held view when main says it is ready, with no focus event", async () => {
+  // Raising a window Chromium already treats as focused fires no "focus"
+  // event, so the raised return must not depend on one.
+  const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+  const ready: Array<() => void> = [];
+  const onFactorySettingsRestoreReady = vi.fn((callback: () => void) => {
+    ready.push(callback);
+    return () => {
+      ready.splice(ready.indexOf(callback), 1);
+    };
+  });
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore, onFactorySettingsRestoreReady });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(ready).toHaveLength(1);
+
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "backlog" });
+  await act(async () => { ready[0]!(); });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(JSON.parse(window.localStorage.getItem("pwragent.factory.viewPreferences")!)).toMatchObject({ scope: birchKey });
+});
+
+it("I5: the restore closes an overlay opened during the Settings detour so the held place is visible", async () => {
+  const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+  const ready: Array<() => void> = [];
+  const onFactorySettingsRestoreReady = vi.fn((callback: () => void) => {
+    ready.push(callback);
+    return () => {
+      ready.splice(ready.indexOf(callback), 1);
+    };
+  });
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore, onFactorySettingsRestoreReady });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+  });
+  await click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+  expect(screen.getByRole("dialog")).toBeVisible();
+
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "backlog" });
+  await act(async () => { ready[0]!(); });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("I5: a StrictMode remount still applies the place main handed over on the first take", async () => {
+  // Main's takeRestore is one-shot: the first take gets the place, later ones
+  // get nothing. React runs the mount effect twice in development, so the
+  // first take's reply arrives after its effect was cleaned up; dropping it
+  // there lost the return for good.
+  let held: unknown = { projectKey: "directory:/example/birch", view: "backlog" };
+  const takeFactorySettingsRestore = vi.fn(async () => {
+    const place = held;
+    held = null;
+    return place;
+  });
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<StrictMode><FactoryWindow /></StrictMode>);
+  await waitFor(() => {
+    expect(takeFactorySettingsRestore.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(JSON.parse(window.localStorage.getItem("pwragent.factory.viewPreferences")!)).toMatchObject({ scope: birchKey });
+});
+
+it("I5: coming back from Settings restores the held project and view on mount and on window focus", async () => {
+  const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore });
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "backlog" });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  await screen.findByTestId("factory-trackers");
+  expect(JSON.parse(window.localStorage.getItem("pwragent.factory.viewPreferences")!)).toMatchObject({ scope: birchKey });
+
+  // A focus with nothing held leaves the view alone.
+  await act(async () => { fireEvent(window, new Event("focus")); });
+  expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+
+  // The native cross-window return raises Factory: focus takes the next place.
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "board" });
+  await act(async () => { fireEvent(window, new Event("focus")); });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+// PWR-549's slow-connect state offers "Voice settings" only when the window
+// passes the panel a way to open them. Factory has no Settings of its own, so
+// it asks main to open Director voice's section in the main window.
+it("Voice settings from a stalled Factory director voice asks main for Director voice's Settings", async () => {
+  const track = { stop: vi.fn(), onended: null, enabled: true };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  const peer = {
+    connectionState: "connected", iceGatheringState: "complete", localDescription: { sdp: "v=0\r\nsample" },
+    addTransceiver: () => ({ sender: { replaceTrack: vi.fn(async () => {}) } }), createDataChannel: vi.fn(),
+    createOffer: vi.fn(async () => ({ type: "offer", sdp: "v=0\r\nsample" })),
+    setLocalDescription: vi.fn(async () => {}), close: vi.fn(), ontrack: null, onconnectionstatechange: null,
+  };
+  const audio = { srcObject: null, pause: vi.fn(), removeAttribute: vi.fn(), autoplay: false };
+  vi.stubGlobal("MediaStream", class MediaStream {});
+  vi.stubGlobal("RTCPeerConnection", class Peer { constructor() { return peer; } });
+  vi.stubGlobal("Audio", class Audio { constructor() { return audio; } });
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia: vi.fn(async () => stream) },
+  });
+  const openFactorySettings = vi.fn(async () => {});
+  // Main never answers the start, so the session stays connecting.
+  const startNativeVoice = vi.fn(() => new Promise<void>(() => {}));
+  birchWindowApi({
+    openFactorySettings,
+    nativeVoiceCapability: vi.fn(async () => ({ available: true, camera: { available: true } })),
+    respondToNativeVoice: vi.fn(async () => {}),
+    startNativeVoice,
+    stopNativeVoice: vi.fn(async () => {}),
+    sendNativeVoiceText: vi.fn(async () => {}),
+    onNativeVoiceEvent: vi.fn(() => () => {}),
+    onAgentEvent: vi.fn(() => () => {}),
+  });
+  try {
+    render(<FactoryWindow />);
+    const mic = await screen.findByRole("button", { name: /director voice/i });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => {
+        fireEvent.click(mic);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(startNativeVoice).toHaveBeenCalledOnce();
+      const panel = screen.getByRole("region", { name: "Director voice" });
+      await act(async () => { await vi.advanceTimersByTimeAsync(DIRECTOR_VOICE_SLOW_CONNECT_MS - 1); });
+      expect(within(panel).queryByRole("button", { name: "Voice settings" })).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(within(panel).getByTestId("director-voice-slow")).toHaveTextContent("Still connecting.");
+      await act(async () => {
+        fireEvent.click(within(panel).getByRole("button", { name: "Voice settings" }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(openFactorySettings).toHaveBeenCalledExactlyOnceWith({ destination: "director-voice" });
+      await act(async () => {
+        fireEvent.click(within(panel).getByRole("button", { name: "Close director voice" }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  } finally {
+    delete (navigator as { mediaDevices?: unknown }).mediaDevices;
+  }
 });

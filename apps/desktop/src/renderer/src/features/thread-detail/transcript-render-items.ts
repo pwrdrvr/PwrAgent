@@ -1,4 +1,5 @@
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
+import { hasReasoningEntryText } from "@pwragent/shared/codex-protocol-items";
 import { collectTurnOutputFiles, supportsThreadOutputFiles } from "./thread-output-files";
 import type {
   AppServerBackendKind,
@@ -15,6 +16,7 @@ import {
   type TurnArtifactItem,
 } from "@pwragent/shared/thread-artifacts";
 import { formatElapsedMs } from "../../lib/format-duration";
+import { entriesForTranscriptTurn } from "../../lib/transcript-append";
 import { projectCodexBrowserUseEntries } from "./codex-browser-completion";
 import { isAutoReviewActivityEntry, isHookActivityEntry } from "./protocol-activity-entries";
 import { isLaunchedTodoEntry } from "./launched-todo-entries";
@@ -58,6 +60,125 @@ export type TranscriptRenderItem =
 
 export const ACTIVE_WORK_GROUP_THRESHOLD_MS = 60_000;
 
+export function selectLivePendingReasoningEntry(params: {
+  entries: readonly AppServerThreadEntry[];
+  activeTurnId?: string;
+  pendingStatusText?: string;
+  alwaysVisibleEntryIds?: ReadonlySet<string>;
+  reviewTurnIds?: ReadonlySet<string>;
+}): AppServerThreadReasoningEntry | undefined {
+  if (params.pendingStatusText !== "Thinking") {
+    return undefined;
+  }
+  const last = params.entries.at(-1);
+  if (
+    !last
+    || last.type !== "reasoning"
+    || last.status !== "in_progress"
+    || !hasReasoningEntryText(last)
+    || params.alwaysVisibleEntryIds?.has(last.id)
+  ) {
+    return undefined;
+  }
+  if (last.turn?.status && last.turn.status !== "in_progress") {
+    return undefined;
+  }
+  if (params.activeTurnId) {
+    if (last.turn?.id !== params.activeTurnId) {
+      return undefined;
+    }
+  } else if (last.turn?.id && last.turn.status !== "in_progress") {
+    return undefined;
+  }
+  // Keep live review work collapsed inside its Reviewing group rather than
+  // surfacing raw review reasoning underneath the pending bar.
+  const turnId = last.turn?.id ?? params.activeTurnId;
+  const rootTurnId = typeof last.turn?.rootTurnId === "string"
+    ? last.turn.rootTurnId
+    : undefined;
+  if (turnId) {
+    if (params.reviewTurnIds) {
+      if (
+        params.reviewTurnIds.has(turnId)
+        || (rootTurnId !== undefined && params.reviewTurnIds.has(rootTurnId))
+      ) {
+        return undefined;
+      }
+    } else {
+      const turnEntries = entriesForTranscriptTurn(params.entries, turnId);
+      if (turnEntries) {
+        const hasReviewInTurn = (entries: Iterable<AppServerThreadEntry>, targetTurnId: string): boolean => {
+          for (const entry of entries) {
+            if (entry.type === "review" && entry.turn?.id === targetTurnId) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const rootTurnEntries =
+          rootTurnId !== undefined && rootTurnId !== turnId
+            ? entriesForTranscriptTurn(params.entries, rootTurnId)
+            : undefined;
+        if (
+          hasReviewInTurn(turnEntries, turnId)
+          || (rootTurnId !== undefined && rootTurnEntries !== undefined && hasReviewInTurn(rootTurnEntries, rootTurnId))
+        ) {
+          return undefined;
+        }
+      } else {
+        for (const entry of params.entries) {
+          if (
+            entry.type === "review"
+            && entry.turn?.id
+            && (entry.turn.id === turnId || entry.turn.id === rootTurnId)
+          ) {
+            return undefined;
+          }
+        }
+      }
+    }
+  }
+  return last;
+}
+
+export function isHiddenReasoningEntry(
+  entry: AppServerThreadEntry,
+  hiddenReasoningEntryId: string | undefined,
+  alwaysVisibleEntryIds: ReadonlySet<string> | undefined,
+): boolean {
+  return (
+    entry.type === "reasoning"
+    && (
+      !hasReasoningEntryText(entry)
+      || (
+        hiddenReasoningEntryId !== undefined
+        && entry.id === hiddenReasoningEntryId
+        && !staysInView(entry, alwaysVisibleEntryIds)
+      )
+    )
+  );
+}
+
+function filterHiddenReasoningEntries(
+  entries: AppServerThreadEntry[],
+  hiddenReasoningEntryId: string | undefined,
+  alwaysVisibleEntryIds: ReadonlySet<string> | undefined,
+): AppServerThreadEntry[] {
+  let hasHidden = false;
+  for (const entry of entries) {
+    if (isHiddenReasoningEntry(entry, hiddenReasoningEntryId, alwaysVisibleEntryIds)) {
+      hasHidden = true;
+      break;
+    }
+  }
+  if (!hasHidden) {
+    return entries;
+  }
+  return entries.filter(
+    (entry) => !isHiddenReasoningEntry(entry, hiddenReasoningEntryId, alwaysVisibleEntryIds),
+  );
+}
+
 export function buildTranscriptRenderItems(params: {
   entries: AppServerThreadEntry[];
   backend?: AppServerBackendKind;
@@ -65,21 +186,27 @@ export function buildTranscriptRenderItems(params: {
   activeTurnStartedAt?: number;
   activeMessageId?: string;
   alwaysVisibleEntryIds?: ReadonlySet<string>;
+  hiddenReasoningEntryId?: string;
   now?: number;
 }, prefix?: {
   hasTurnGroups: boolean;
   onCommentaryFallback: () => void;
   priorArtifactEntries?: readonly AppServerThreadEntry[];
 }): TranscriptRenderItem[] {
+  const visibleEntries = filterHiddenReasoningEntries(
+    params.entries,
+    params.hiddenReasoningEntryId,
+    params.alwaysVisibleEntryIds,
+  );
   const projectedEntries = params.backend === "acp:antigravity"
-    ? groupAntigravityEdits(params.entries, params.alwaysVisibleEntryIds)
+    ? groupAntigravityEdits(visibleEntries, params.alwaysVisibleEntryIds)
     : params.backend === "codex"
       ? projectCodexBrowserUseEntries(
-          params.entries,
+          visibleEntries,
           params.backend,
           params.alwaysVisibleEntryIds,
         )
-      : params.entries;
+      : visibleEntries;
   const entries = coalesceLiveToolTails(projectedEntries, params.alwaysVisibleEntryIds);
   const activeTurnId =
     params.activeTurnId ??
@@ -436,6 +563,29 @@ export function resolveActiveTurnStartedAt(
   relatedTurnIds?: ReadonlySet<string>,
 ): number | undefined {
   let earliest = typeof fallbackStartedAt === "number" ? fallbackStartedAt : undefined;
+  const activeTurnEntries = entriesForTranscriptTurn(entries, activeTurnId);
+  if (activeTurnEntries) {
+    const scanEntries = (turnEntries: Iterable<AppServerThreadEntry>): void => {
+      for (const entry of turnEntries) {
+        const startedAt = entry.turn?.startedAt;
+        if (typeof startedAt === "number" && (earliest === undefined || startedAt < earliest)) {
+          earliest = startedAt;
+        }
+      }
+    };
+    scanEntries(activeTurnEntries);
+    if (relatedTurnIds) {
+      for (const relatedTurnId of relatedTurnIds) {
+        if (relatedTurnId !== activeTurnId) {
+          const relatedEntries = entriesForTranscriptTurn(entries, relatedTurnId);
+          if (relatedEntries) {
+            scanEntries(relatedEntries);
+          }
+        }
+      }
+    }
+    return earliest;
+  }
   for (const entry of entries) {
     const turn = entry.turn;
     if (!turn || (turn.id !== activeTurnId && !relatedTurnIds?.has(turn.id))) {

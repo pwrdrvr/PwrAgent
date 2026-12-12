@@ -269,10 +269,22 @@ for (const theme of ["dark", "light"] as const) {
     // Navigate to Unified Backlog + Delivery loop.
     await page.getByTestId("factory-local-autopilot").getByRole("button", { name: "Backlog" }).click();
     await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
-    await expect(page.getByText("2 of 2 in pipeline")).toBeVisible();
+    await expect(page.getByText("0 of 2 running · 2 ready")).toBeVisible();
     await expect(page.getByText("Loop picks this up when a WIP slot opens").first()).toBeVisible();
     if (process.env.FACTORY_V31_SCREENSHOTS === "1") {
       await page.screenshot({ path: resolve(SCREENSHOT_DIR, `backlog-${theme}.png`) });
+    }
+
+    // The aside summarizes safeguards in one line; Edit opens them in a slideover.
+    const summary = page.getByTestId("factory-safeguards-summary");
+    await expect(summary).toContainText("Pre-flight");
+    await summary.getByRole("button", { name: "Edit safeguards" }).click();
+    const safeguards = page.getByTestId("factory-safeguards-slideover").getByTestId("factory-delivery-loop-safeguards");
+    await expect(safeguards.getByRole("meter", { name: "CI fixes (failed checks, conflicts)" }))
+      .toHaveAttribute("aria-valuetext", "2 of 5, 1 refunded");
+    await expect(safeguards.getByRole("button", { name: "Remove trusted reviewer rivera-ops" })).toBeVisible();
+    if (process.env.FACTORY_V31_SCREENSHOTS === "1") {
+      await safeguards.screenshot({ path: resolve(SCREENSHOT_DIR, `backlog-safeguards-${theme}.png`) });
     }
   });
 }
@@ -370,6 +382,24 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         }));
         expect(backlogCheck.stats.checkedControls, `Backlog controls at ${vp.label}`).toBeGreaterThan(5);
         expect(backlogCheck.violations, `Backlog violations at ${vp.label}`).toEqual([]);
+
+        // Backlog with the safeguards slideover open
+        const summary = page.getByTestId("factory-safeguards-summary");
+        await summary.getByRole("button", { name: "Edit safeguards" }).click();
+        const slideover = page.getByTestId("factory-safeguards-slideover");
+        const safeguards = slideover.getByTestId("factory-delivery-loop-safeguards");
+        await expect(safeguards.getByRole("list", { name: "Failure classification" })).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const safeguardsCheck = await page.evaluate(() => window.factoryInvariants!.checkSurface({
+          surface: "factory-backlog-safeguards",
+          // The modal slideover covers the window on purpose; check the controls inside it.
+          rootSelector: "[data-testid='factory-safeguards-slideover']",
+        }));
+        expect(safeguardsCheck.stats.checkedControls, `Safeguards controls at ${vp.label}`).toBeGreaterThan(5);
+        expect(safeguardsCheck.violations, `Safeguards violations at ${vp.label}`).toEqual([]);
+        await slideover.getByRole("button", { name: "Close" }).click();
+        await expect(slideover).toHaveCount(0);
+        await expect(summary.getByRole("button", { name: "Edit safeguards" })).toBeFocused();
       });
     }
 
@@ -447,7 +477,10 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.mouse.click(width - 10, 12);
         await expect(page.locator(".factory-method-menu")).toHaveCount(0);
 
-        // 3. Drafts popover in Queue rail footer
+        // 3. Drafts popover in Queue rail footer. A narrow window shows the
+        // Queue and the decision one at a time, so return to the Queue first.
+        const narrowBack = page.getByTestId("factory-narrow-back");
+        if (await narrowBack.isVisible()) await narrowBack.click();
         const draftsTrigger = page.getByTestId("factory-drafts");
         await draftsTrigger.scrollIntoViewIfNeeded();
         await draftsTrigger.click();

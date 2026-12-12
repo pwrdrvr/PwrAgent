@@ -39,7 +39,10 @@ export function PrChipFace(props: {
         <span className="pr-chip__label">
           {/* A long `org/repo` prefix ellipsizes; the number it names stays. */}
           {repoPrefix ? <span className="pr-chip__repo">{repoPrefix}</span> : null}
-          {label.slice(repoPrefix.length)}
+          {/* Behind a prefix, the number is what the draft bar marks. */}
+          {repoPrefix
+            ? <span className="pr-chip__number">{label.slice(repoPrefix.length)}</span>
+            : label}
         </span>
         {props.draft ? <span className="pr-chip__draft-bar" aria-hidden="true" /> : null}
       </span>

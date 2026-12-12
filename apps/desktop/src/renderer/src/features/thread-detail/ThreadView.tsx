@@ -37,6 +37,8 @@ import { ThreadServices } from "../federation/ThreadServices";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
+import { useThreadTerminalLayout } from "./useThreadTerminalLayout";
+import type { TerminalPlacement } from "./terminal-dock";
 import { useIncrementalMarkdownRenderer } from "../../lib/markdown-rendering-options";
 import { useDismissedOperatorQuestions } from "../operator-requests/useDismissedOperatorQuestions";
 import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
@@ -93,6 +95,7 @@ import type {
   DesktopChatReplyComposer,
   DesktopProviderModelDefaults,
   DesktopProviderThreadModelMigration,
+  DesktopTerminalDock,
   MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
 import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -117,12 +120,7 @@ import {
   readCodexEnvironmentActionRuns,
   withoutSupersededCodexEnvironmentActionRuns,
 } from "@pwragent/shared/codex-environment-action-runs";
-import { resolveThreadTerminalCwd } from "@pwragent/shared/thread-terminal";
 import type { DesktopApi } from "../../lib/desktop-api";
-import {
-  resolveRemoteTerminalDisabledReason,
-  threadTerminalRemote,
-} from "../../lib/thread-terminal-request";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
 import {
   agentEventMatchesThread,
@@ -153,10 +151,7 @@ import {
 import { buildThreadOwnerKey, readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { isThreadRemoteWorkHere } from "../navigation/ThreadRowStatus";
-import type {
-  IntegratedTerminalPaneRemote,
-  IntegratedTerminalsController,
-} from "../../lib/useIntegratedTerminals";
+import type { IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
 import type { ThreadContextWindowState, ThreadViewportState } from "../../lib/useThreadSessionState";
 import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation } from "../../lib/useThreadNavigation";
 import { useTranscriptWindow } from "./useTranscriptWindow";
@@ -793,6 +788,11 @@ export type ThreadViewProps = {
    */
   terminals: IntegratedTerminalsController;
   terminalSlotRef?: (slot: HTMLDivElement | null) => void;
+  /** The Terminal position setting (Settings → General → Appearance). */
+  terminalDock?: DesktopTerminalDock;
+  /** Where the open thread's terminal shows, after the window-width
+   *  fallback. App hands it to the terminal panel. */
+  onTerminalPlacementChange?: (placement: TerminalPlacement) => void;
   addOptimisticReviewEntry?: (displayText: string) => string;
   bindOptimisticReviewEntryToTurn?: (id: string, turnId: string) => void;
   beginReviewSubmission?: () => (() => void) | undefined;
@@ -2004,34 +2004,29 @@ export function ThreadView(props: ThreadViewProps) {
     directoryPaths: selectedThreadDirectoryPaths,
     fileViewerContext,
   } = useThreadFileViewerContext(selectedThread, selectedThreadKey);
-  const selectedThreadTerminalOpen = selectedThreadKey
-    ? terminals.isPanelOpen(selectedThreadKey)
-    : false;
-  const selectedThreadTerminalRunning = selectedThreadKey
-    ? terminals.liveThreadKeys.has(selectedThreadKey)
-    : false;
-  // A remote thread's terminal attaches to a PTY on the OWNING instance;
-  // the owner resolves shell + cwd from its own thread state, so the viewer
-  // sends no path at all.
-  const selectedThreadTerminalCwd =
-    selectedThread && !selectedThread.federation
-      ? resolveThreadTerminalCwd(selectedThread)
-      : undefined;
-  const selectedThreadTerminalDisabledReason = resolveRemoteTerminalDisabledReason(
-    selectedThread?.federation,
-  );
-  const selectedThreadTerminalRemote = useMemo<
-    IntegratedTerminalPaneRemote | undefined
-  >(() => threadTerminalRemote(selectedThread?.federation), [selectedThread?.federation]);
-  const toggleSelectedThreadTerminal = useEventCallback(() => {
-    if (!selectedThreadKey) return;
-    if (selectedThreadTerminalDisabledReason) return;
-    terminals.togglePanel(
-      selectedThreadKey,
-      selectedThreadTerminalCwd,
-      selectedThreadTerminalRemote,
-    );
+  const {
+    open: selectedThreadTerminalOpen,
+    running: selectedThreadTerminalRunning,
+    cwd: selectedThreadTerminalCwd,
+    disabledReason: selectedThreadTerminalDisabledReason,
+    remote: selectedThreadTerminalRemote,
+    toggle: toggleSelectedThreadTerminal,
+    maximized: selectedThreadTerminalMaximized,
+    placement: terminalPlacement,
+    sideOpen: terminalSideOpen,
+    layoutDock: terminalLayoutDock,
+    setColumn: setPrimaryColumn,
+    setLayout: setThreadLayout,
+  } = useThreadTerminalLayout({
+    terminals,
+    thread: selectedThread,
+    threadKey: selectedThreadKey,
+    threadView,
+    dockPreference: props.terminalDock,
+    railPinned: contextRailPinned,
+    onPlacementChange: props.onTerminalPlacementChange,
   });
+  const terminalSideDocked = threadView && terminalPlacement.dock === "right";
   const canRunInSelectedThreadTerminal = Boolean(
     selectedThreadKey && !selectedThreadTerminalDisabledReason,
   );
@@ -3997,11 +3992,19 @@ export function ThreadView(props: ThreadViewProps) {
         ) : (
           <div
             key="layout"
+            ref={setThreadLayout}
             className={`thread-view__layout${
               contextRailPinned ? " has-pinned-context-rail" : ""
             }${contextRailResizing ? " is-resizing-context-rail" : ""}`}
+            data-terminal-dock={terminalLayoutDock}
+            data-terminal-maximized={
+              terminalSideOpen && selectedThreadTerminalMaximized ? "" : undefined
+            }
           >
-            <div className={`thread-view__primary${threadLock ? " thread-view__primary--locked" : ""}`}>
+            <div
+              ref={setPrimaryColumn}
+              className={`thread-view__primary${threadLock ? " thread-view__primary--locked" : ""}`}
+            >
               <CelestialWatermark
                 icon={threadView ? celestialWatermarkIcon : launchpadWatermarkIcon}
               />
@@ -4050,10 +4053,22 @@ export function ThreadView(props: ThreadViewProps) {
                   }}
                 />
               ) : null}
+              {/* Both slots stay mounted and the host's ref moves between
+                  them, so a dock change carries the live terminal across
+                  without remounting it (see `useThreadTerminalHost`). */}
               {threadView && props.terminalSlotRef ? (
-                <div className="thread-terminal-slot" ref={props.terminalSlotRef} />
+                <div
+                  className="thread-terminal-slot"
+                  ref={terminalSideDocked ? undefined : props.terminalSlotRef}
+                />
               ) : null}
             </div>
+            {threadView && props.terminalSlotRef ? (
+              <div
+                className={`thread-terminal-side${terminalSideOpen ? " is-open" : ""}`}
+                ref={terminalSideDocked ? props.terminalSlotRef : undefined}
+              />
+            ) : null}
             <ThreadContextPanel
               activeTab={activeContextTab}
               backendError={props.backendError}

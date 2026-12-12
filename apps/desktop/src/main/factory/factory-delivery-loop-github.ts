@@ -29,6 +29,7 @@ import {
   type HydratedLinearIssue,
   type LinearWorkflowStatus,
 } from "./factory-delivery-loop-linear";
+import { isJiraFallbackState, sameJiraStatusName } from "./factory-tracker-atlassian";
 
 const DELIVERY_LOOP_PR_FIELDS = `
   id
@@ -202,6 +203,7 @@ export interface ObservedDeliveryLoopTaskStatus {
 }
 
 export interface FactoryDeliveryLoopGithubClientOptions {
+  requireAutoMergeOwner?: () => void;
   requestGithub: ForgeCiClient["requestGithub"];
   resolveRepository: (projectKey: string) => Promise<ForgeRepository | undefined>;
   isGithubEnabled?: () => boolean;
@@ -829,6 +831,10 @@ function preservedPlacementAndLeaseFields(
 export function mergeHydratedDeliveryLoopIssues(input: {
   linearIssues: readonly HydratedLinearIssue[];
   linearFullSync?: boolean;
+  /** Jira issues; they follow the Linear lane but always persist `source: "atlassian"`. */
+  atlassianIssues?: readonly HydratedLinearIssue[];
+  /** `false` keeps persisted Jira rows the read did not cover; `true` retires them. */
+  atlassianFullSync?: boolean;
   localWorkItems?: readonly HydratedLocalWorkItem[];
   githubWorkItems?: readonly HydratedGithubWorkItem[];
   githubFullSync?: boolean;
@@ -844,7 +850,13 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     persistedById.set(issue.id, issue);
   }
   const knownStateById = new Map<string, FactoryDeliveryLoopState>();
-  for (const issue of input.linearIssues) {
+  // Tracker-owned issues: Linear first, then Jira. A Jira id never collides
+  // with a Linear id (`atlassian:` prefix), so emission order is the only effect.
+  const trackerIssues: Array<{ issue: HydratedLinearIssue; jira: boolean }> = [
+    ...input.linearIssues.map((issue) => ({ issue, jira: false })),
+    ...(input.atlassianIssues ?? []).map((issue) => ({ issue, jira: true })),
+  ];
+  for (const { issue } of trackerIssues) {
     knownStateById.set(issue.id, issue.state);
   }
   for (const local of input.localWorkItems ?? []) {
@@ -876,7 +888,8 @@ export function mergeHydratedDeliveryLoopIssues(input: {
   const merged: FactoryDeliveryLoopIssueInput[] = [];
   const emittedIds = new Set<string>();
 
-  for (const linear of input.linearIssues) {
+  for (const { issue: linear, jira } of trackerIssues) {
+    if (emittedIds.has(linear.id)) continue;
     const prev = persistedById.get(linear.id);
     const matchedPr = matchPr({
       key: linear.key,
@@ -900,16 +913,37 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     // Preserve local delivery-loop sub-states (e.g. pending_ci, applying_feedback,
     // external_review_required, approved, input_required, deferred, waiting_on_subtasks)
     // when Linear only has coarse fallback workflow buckets and lacks a dedicated status.
-    const preserveFallbackSubstate = Boolean(
-      prev
-      && isLinearFallbackCoarseState(prev.state, linear.state)
-      && (
-        !input.teamStatuses
-        || input.teamStatuses.length === 0
-        || !hasDedicatedLinearState(prev.state, input.teamStatuses)
-      ),
+    // Jira workflows are per project and not read here, so a coarse Jira
+    // status keeps the finer local state it is a fallback for, but only while
+    // Jira still shows the status that state was reconciled with (normally
+    // the one Factory moved it to). Any other status means a person moved
+    // the issue, and Jira wins. A row with no recorded status, or a read
+    // without a status name, keeps the local state.
+    const currentJiraStatus = jira ? linear.statusName?.trim() || undefined : undefined;
+    const jiraMovedElsewhere = Boolean(
+      currentJiraStatus
+      && prev?.jiraStatusName
+      && !sameJiraStatusName(prev.jiraStatusName, currentJiraStatus),
     );
+    const preserveFallbackSubstate = jira
+      ? Boolean(prev && isJiraFallbackState(prev.state, linear.state) && !jiraMovedElsewhere)
+      : Boolean(
+        prev
+        && isLinearFallbackCoarseState(prev.state, linear.state)
+        && (
+          !input.teamStatuses
+          || input.teamStatuses.length === 0
+          || !hasDedicatedLinearState(prev.state, input.teamStatuses)
+        ),
+      );
     const resolvedState = preserveFallbackSubstate && prev ? prev.state : linear.state;
+    // The status the resolved state is now reconciled with: unchanged while a
+    // substate survives, otherwise the status just read from Jira.
+    const nextJiraStatusName = !jira
+      ? undefined
+      : preserveFallbackSubstate
+        ? prev?.jiraStatusName ?? currentJiraStatus
+        : currentJiraStatus;
     const operatorReply = input.operatorReplies?.get(linear.id);
     const nextOperatorReplyAt = operatorReply
       ? Math.max(operatorReply.at, prev?.operatorReplyAt ?? 0)
@@ -961,9 +995,10 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       key: linear.key,
       title: linear.title,
       ...(linear.description ? { description: linear.description } : {}),
-      ...(prev?.source ? { source: prev.source } : {}),
+      ...(jira ? { source: "atlassian" as const } : prev?.source ? { source: prev.source } : {}),
       ...(linear.url ? { externalUrl: linear.url } : prev?.externalUrl ? { externalUrl: prev.externalUrl } : {}),
       state: resolvedState,
+      ...(nextJiraStatusName ? { jiraStatusName: nextJiraStatusName } : {}),
       labels: linear.labels,
       ...(linear.branchName ? { branchName: linear.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
       ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
@@ -1228,7 +1263,8 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     const isPreservedGithub = prev.source === "github" && input.githubFullSync !== true;
     const isPreservedLinear = (prev.source === undefined || prev.source === "linear")
       && input.linearFullSync === false;
-    if (!isPreservedLocal && !isPreservedGithub && !isPreservedLinear) continue;
+    const isPreservedAtlassian = prev.source === "atlassian" && input.atlassianFullSync === false;
+    if (!isPreservedLocal && !isPreservedGithub && !isPreservedLinear && !isPreservedAtlassian) continue;
     const matchedPr = matchPr({
       key: prev.key,
       branchName: prev.branchName,
@@ -1477,6 +1513,7 @@ export function createFactoryDeliveryLoopGithubClient(
             query: ENABLE_AUTO_MERGE_MUTATION,
             variables: { pullRequestId, expectedHeadOid: headOid },
           },
+          beforeDispatch: options.requireAutoMergeOwner,
         },
         signal,
       );

@@ -7,6 +7,7 @@ import type {
   AppServerThreadImageGenerationDetail,
   AppServerThreadImagePart,
   AppServerThreadReasoningEntry,
+  AppServerThreadSleepDetail,
   AppServerThreadTurnMetadata,
 } from "./contracts/normalized-app-server";
 
@@ -268,28 +269,58 @@ export function buildCodexImageGenerationDetail(
 
 /**
  * Shared live + replay normalizer for Codex `sleep` (`clock.sleep`) items.
+ *
+ * No signal proves how long a sleep ran. Codex completes a sleep early when
+ * new input arrives, and the turn can then complete too, so item/completed
+ * reads "Sleep ended · X requested". Replay has no item lifecycle and reads
+ * "Sleep requested for X"; its marker says it was replayed, so what the
+ * renderer saw live outranks it.
  */
 export function buildCodexSleepDetail(
   item: Record<string, unknown>,
-  options: {
-    notificationMethod?: "item/started" | "item/completed";
-  } = {},
+  options: { notificationMethod?: "item/started" | "item/completed" } = {},
 ): AppServerThreadActivityDetail {
   const itemId = readString(item, ["id", "itemId", "item_id"]) ?? "sleep";
   const durationMs = readNumber(item, ["durationMs", "duration_ms"]);
-  const status: AppServerThreadActivityStatus =
-    options.notificationMethod === "item/started" ? "in_progress" : "completed";
   const durationText = durationMs !== undefined ? formatDurationCompact(durationMs) : undefined;
-  const label = status === "in_progress"
-    ? (durationText ? `Sleeping for ${durationText}` : "Sleeping")
-    : (durationText ? `Slept for ${durationText}` : "Slept");
-
+  const requested: AppServerThreadSleepDetail = durationMs !== undefined ? { requestedDurationMs: durationMs } : {};
+  if (options.notificationMethod === "item/started") {
+    return {
+      id: itemId,
+      kind: "command",
+      label: durationText ? `Sleeping for ${durationText}` : "Sleeping",
+      status: "in_progress",
+      sleep: requested,
+    };
+  }
+  if (options.notificationMethod === "item/completed") {
+    return {
+      id: itemId,
+      kind: "command",
+      label: durationText ? `Sleep ended · ${durationText} requested` : "Sleep ended",
+      status: "completed",
+      sleep: requested,
+    };
+  }
   return {
     id: itemId,
     kind: "command",
-    label,
-    status,
+    label: durationText ? `Sleep requested for ${durationText}` : "Sleep requested",
+    status: "completed",
+    sleep: { ...requested, replayed: true },
   };
+}
+
+export const CODEX_SLEEP_CANCELLED_LABEL = "Sleep cancelled";
+
+/**
+ * A sleep that ends with its turn, before Codex completed it, was cut short:
+ * no claim about how long it slept.
+ */
+export function cancelCodexSleepDetail(
+  detail: AppServerThreadActivityDetail,
+): AppServerThreadActivityDetail {
+  return { ...detail, label: CODEX_SLEEP_CANCELLED_LABEL, status: "cancelled" };
 }
 
 const REASONING_PREVIEW_MAX_LENGTH = 96;

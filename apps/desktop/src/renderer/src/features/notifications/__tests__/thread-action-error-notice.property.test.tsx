@@ -93,6 +93,29 @@ describe("offline peer action notices", () => {
     ));
   });
 
+  it("resolves the origin of backend failures in the status line", () => {
+    const id = "pwr_00000000-0000-4000-8000-000000000002";
+    const view = render(
+      <FederationDisplayLabelsProvider health={peerHealth(id, "Mini")}>
+        <AppNoticeToast onDismiss={() => {}} notice={{
+          id: "turn", title: "Turn failed", message: "Owner refused the request.",
+          status: { state: "error", label: `Remote instance: ${id}` },
+        }} />
+      </FederationDisplayLabelsProvider>,
+    );
+    expect(view.container.textContent).toContain("Remote instance: Mini");
+    expect(view.container.textContent).not.toContain(id);
+  });
+
+  it("names every peer in wrapped errors and keeps the raw diagnostic for Copy", () => {
+    const known = "pwr_00000000-0000-4000-8000-000000000001";
+    const missing = "pwr_00000000-0000-4000-8000-000000000002";
+    const message = `Cannot move from ${known} to ${missing}. Check ${known}.`;
+    expect(renderNotice(message, peerHealth(known, "Mini")).textContent)
+      .toBe("Cannot move from Mini to Unknown peer. Check Mini.");
+    expect(resolveThreadActionErrorNotice({ kind: "archive-thread", message }).copyText).toBe(message);
+  });
+
   it("names the disconnected archive peer in a chip", () => {
     const instanceId = "pwr_00000000-0000-4000-8000-000000000001";
     const message = `Error invoking remote method 'app-server:archive-thread': FederationPeerUnavailableError: Federation peer ${instanceId} is not connected.`;

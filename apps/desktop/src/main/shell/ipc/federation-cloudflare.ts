@@ -1,4 +1,5 @@
-import { dialog, ipcMain, shell } from "electron";
+import { dialog, ipcMain } from "electron";
+import { openExternal } from "../open-external";
 import fs from "node:fs/promises";
 import type {
   CloudflareSetupRequest,
@@ -154,7 +155,7 @@ export function registerCloudflareSetupIpc(): void {
       const state = await loadCloudflareSetup().catch(() => undefined);
       const status = await setup.status().catch(() => undefined);
       const draft = await loadCloudflareSetupDraft().catch(() => undefined);
-      await shell.openExternal(resolveCloudflareLink(template, {
+      await openExternal(resolveCloudflareLink(template, {
         accountId: state?.accountId ?? status?.accountId ?? draft?.accountId,
         zoneId: state?.zoneId ?? status?.zoneId ?? draft?.zoneId,
         applicationId: state?.applicationId ?? status?.applicationId,
@@ -168,14 +169,14 @@ export function registerCloudflareSetupIpc(): void {
         case "token-link": {
           const current = await loadCloudflareSetup().catch(() => undefined);
           const draft = await loadCloudflareSetupDraft().catch(() => undefined);
-          await shell.openExternal(cloudflareTokenTemplateUrl(
+          await openExternal(cloudflareTokenTemplateUrl(
             [current?.accountId, request.accountId, draft?.accountId],
             [current?.zoneId, request.zoneId, draft?.zoneId],
           ));
           break;
         }
         case "install-link":
-          await shell.openExternal("https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/");
+          await openExternal("https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/");
           break;
         case "save-draft":
           await saveCloudflareSetupDraft(request.draft);

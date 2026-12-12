@@ -14,6 +14,7 @@ import type {
 import type { ResourceAllocation, ResourceThreadRef } from "@pwragent/shared/contracts/resource-checkouts";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
+import { formatTranscriptTime } from "../../../lib/transcript-time";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 import { ContinueAfterDialog } from "../ContinueAfterDialog";
 import { buildPreviewSnapshot } from "../../resources/preview/resource-checkouts-preview";
@@ -132,7 +133,7 @@ describe("Continue After dialog", () => {
     const manage = vi.fn(async (request) => ({ dependencies: request.action === "create" ? [dependency] : [] }));
     const api = searchingApi(manage, [thread, target]);
     renderDialog(api);
-    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "waiting" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "waiting", includeActivity: true }));
     // The dialog stays in its loading view until the list response resolves;
     // the call alone does not mean the form has rendered.
     await waitFor(() => expect(dialog()).toHaveAccessibleDescription("Choose what “Dependencies” waits for, and what it does next."));
@@ -321,6 +322,36 @@ describe("Continue After dialog", () => {
     expect(screen.queryByText(/^foundation$/)).not.toBeInTheDocument();
   });
 
+  it("says a wait with every prerequisite met has not resumed yet, and why", async () => {
+    // The reported trading-system wait read "Waiting · 3 of 3 met" while the
+    // owner held it for CI status under a minute old.
+    const ci = (threadId: string) => ({ backend: "codex", threadId, when: "ci_passed", title: threadId } as const);
+    const trio: ThreadDependency = {
+      ...dependency,
+      conditions: [ci("sandbox"), ci("dxlink"), ci("logs")],
+      evidence: [ci("sandbox"), ci("dxlink"), ci("logs")].map((condition) => ({
+        condition, state: "satisfied" as const, reason: "CI passed for the current head", observedAt: 2,
+      })),
+      admission: "Rechecking that CI is still green on the current heads.",
+    };
+    renderDialog({ manageThreadDependencies: vi.fn(async () => ({ dependencies: [trio] })) } as unknown as DesktopApi);
+    expect(await screen.findByText("All 3 met · Not resumed yet")).toBeInTheDocument();
+    expect(screen.queryByText("Waiting · 3 of 3 met")).not.toBeInTheDocument();
+    expect(screen.getByText("Rechecking that CI is still green on the current heads.")).toBeInTheDocument();
+  });
+
+  it("shows why a ready wait has not started its turn", async () => {
+    const condition = { backend: "codex", threadId: "foundation", when: "ci_passed", title: "Foundation" } as const;
+    const ready: ThreadDependency = {
+      ...dependency, status: "ready", outcome: "success", conditions: [condition],
+      evidence: [{ condition, state: "satisfied", reason: "CI passed for the current head", observedAt: 2 }],
+      admission: "PR watches are off in this thread's project Forge Automation.",
+    };
+    renderDialog({ manageThreadDependencies: vi.fn(async () => ({ dependencies: [ready] })) } as unknown as DesktopApi);
+    expect(await screen.findByText("Ready to continue")).toBeInTheDocument();
+    expect(screen.getByText("PR watches are off in this thread's project Forge Automation.")).toBeInTheDocument();
+  });
+
   it("shows the stored terminal PR outcome in history", async () => {
     const condition = { backend: "codex", threadId: "child", when: "pr_terminal" } as const;
     const delivered: ThreadDependency = { ...dependency, status: "delivered", outcome: "success", conditions: [condition],
@@ -463,8 +494,23 @@ describe("Continue After dialog", () => {
     renderDialog(searchingApi(manage, [target]), peerThread);
     await waitFor(() => expect(manage).toHaveBeenCalledWith({
       action: "list", backend: "codex", threadId: "waiting", federationTarget: { scope: "remote", instanceId: "lab" },
+      includeActivity: true,
     }));
     expect(screen.queryByText(/available for local threads/)).not.toBeInTheDocument();
+  });
+
+  it("shows a tool-created remote turn wait without a manual sign-off action", async () => {
+    const condition = {
+      backend: "codex", threadId: "validation", when: "turn_completed", title: "Windows validation",
+      target: { scope: "remote", instanceId: "win-lab" }, turnId: "check-1",
+    } as const;
+    const wait: ThreadDependency = { ...dependency, conditions: [condition],
+      evidence: [{ condition, state: "waiting", reason: "Waiting for turn check-1", observedAt: 2 }] };
+    renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [wait] }))));
+    expect(await screen.findByText("Windows validation")).toBeInTheDocument();
+    expect(screen.getByText("finishes its turn")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for turn check-1")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Mark Done/ })).not.toBeInTheDocument();
   });
 
   it("marks its own marked-done prerequisite done with a note", async () => {
@@ -487,6 +533,36 @@ describe("Continue After dialog", () => {
     // The list is read again after the mark.
     await waitFor(() => expect(manage.mock.calls.filter(([request]) => request.action === "list")).toHaveLength(2));
     expect(screen.queryByRole("textbox", { name: "What finished (optional)" })).not.toBeInTheDocument();
+  });
+
+  it("says when a prerequisite thread went idle without marking done, and when it was told", async () => {
+    const endedAt = new Date(2026, 11, 10, 22, 41).getTime();
+    const told = new Date(2026, 11, 10, 22, 42).getTime();
+    const condition = { backend: "codex" as const, threadId: "foundation", when: "marked_done" as const, title: "Foundation" };
+    const working = { backend: "codex" as const, threadId: "driver", when: "marked_done" as const, title: "Driver bump" };
+    const waitingForWorkers: ThreadDependency = {
+      ...dependency, conditions: [condition, working],
+      evidence: [
+        { condition, state: "waiting", reason: "Waiting to be marked done", observedAt: 1, notifiedAt: told,
+          prerequisiteActivity: { working: false, lastTurnEndedAt: endedAt } },
+        { condition: working, state: "waiting", reason: "Waiting to be marked done", observedAt: 1,
+          prerequisiteActivity: { working: true, lastTurnEndedAt: endedAt } },
+      ],
+    };
+    const manage = vi.fn(async () => ({ dependencies: [waitingForWorkers] }));
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 11, 10, 23, 0) });
+    try {
+      renderDialog(searchingApi(manage));
+      // The host locale prints the clock: "Idle since 10:41 PM · not marked done · told at 10:42 PM" in en-US.
+      const now = Date.now();
+      expect(await screen.findByText(`Idle since ${formatTranscriptTime(endedAt, now)} · not marked done · told at ${formatTranscriptTime(told, now)}`))
+        .toBeInTheDocument();
+      expect(screen.getByText("Working · not marked done")).toBeInTheDocument();
+      expect(screen.queryByText("Waiting to be marked done")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Mark Done… Foundation" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lets this thread mark done the wait another machine keeps on it, on that machine", async () => {
@@ -660,7 +736,7 @@ describe("Continue After dialog", () => {
     const { rerender, onClose } = renderDialog(api);
     rerender(<ContinueAfterDialog thread={target} desktopApi={api} onClose={onClose} />);
     resolve({ dependencies: [dependency] });
-    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "foundation" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "foundation", includeActivity: true }));
     expect(screen.queryByText("Waiting")).not.toBeInTheDocument();
   });
 });

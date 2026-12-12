@@ -904,6 +904,13 @@ describe("Tangerine Terminal theme contract", () => {
       // `.composer-tiptap-input` as a CSS string and drawn by the last
       // paragraph's ::after. Content, not theme.
       "composer-inline-hint",
+      // The operator's installed fonts (Settings → General → Appearance), set
+      // inline on <html> as quoted CSS strings by the pre-paint bootstrap
+      // and `applyFontAttributes`, and read only under the
+      // `data-interface-font` / `data-editor-font` markers. Content, not
+      // theme.
+      "interface-font-family",
+      "editor-font-family",
       // The file preview's horizontal inset, defined on `.file-preview` and
       // set per surface (the dialog and the Files window pad differently).
       // The notice, the line gutter and the table all read it. Geometry, not
@@ -1320,12 +1327,12 @@ describe("Tangerine Terminal theme contract", () => {
     expect(providerSelectRule).toContain("border-radius: 999px;");
     expect(providerSelectRule).toContain("background-color: var(--bg-input);");
     expect(providerSelectRule).toContain("font-size: 13px;");
-    expect(providerSelectRule).toContain("font-weight: 500;");
+    expect(providerSelectRule).toContain("font-weight: var(--font-weight-medium);");
     expect(composerSelectRule).toContain("min-height: 26px;");
     expect(composerSelectRule).toContain("border-radius: 999px;");
     expect(composerSelectRule).toContain("background: var(--bg-input);");
     expect(composerSelectRule).toContain("font-size: 13px;");
-    expect(composerSelectRule).toContain("font-weight: 500;");
+    expect(composerSelectRule).toContain("font-weight: var(--font-weight-medium);");
   });
 
   it("keeps messaging indicators ahead of thread header title overflow", () => {
@@ -1554,9 +1561,11 @@ describe("Tangerine Terminal theme contract", () => {
     // is computed once on `.thread-view`, sidebar-aware (not a bare `vw`) so a
     // wide rail can't starve the chat on a narrow window. The panel renders at
     // it and the chat column reserves it (+ the 48px spine) — same value, so
-    // the panel can never render wider than its reserved gutter.
+    // the panel can never render wider than its reserved gutter. A right-docked
+    // thread terminal caps it further (`--thread-terminal-rail-cap`, written by
+    // `useThreadTerminalDock`), so the chat keeps its 400px with both beside it.
     expect(css).toMatch(
-      /--context-rail-effective:\s*min\(\s*var\(--context-rail-width, 380px\),\s*max\(240px, calc\(100vw - var\(--sidebar-reserve, 408px\) - 448px\)\)\s*\);/
+      /--context-rail-effective:\s*min\(\s*var\(--context-rail-width, 380px\),\s*max\(240px, calc\(100vw - var\(--sidebar-reserve, 408px\) - 448px\)\),\s*var\(--thread-terminal-rail-cap, 100vw\)\s*\);/
     );
     expect(css).toContain(
       "padding-right: calc(var(--context-rail-effective, 380px) + 48px);"
@@ -1719,8 +1728,15 @@ describe("Tangerine Terminal theme contract", () => {
     );
     const pickerReactionRule = extractRuleBody(css, ".reaction-picker__option");
 
+    // The picker is a popover, so it follows the interface text size
+    // (Settings → General → Appearance) while the row chip follows the sidebar's.
+    // The offset is 0px on the bare :root, so at the default both draw the
+    // emoji at 16px.
     expect(threadReactionRule).toContain("font-size: 16px;");
-    expect(pickerReactionRule).toContain("font-size: 16px;");
+    expect(pickerReactionRule).toContain(
+      "font-size: calc(16px + var(--menu-text-offset));",
+    );
+    expect(tokens["menu-text-offset"]).toBe("0px");
     expect(threadReactionRule).toContain("font-variant-emoji: emoji;");
     expect(pickerReactionRule).toContain("font-variant-emoji: emoji;");
   });
@@ -2328,7 +2344,12 @@ describe("Tangerine Terminal theme contract", () => {
     expect(directoryOptionRule).toContain(
       "grid-template-columns: minmax(0, 160px) minmax(0, 1fr);",
     );
-    expect(directoryOptionRule).toContain("min-height: 38px;");
+    // 38px at the default interface text size; the row grows with the
+    // menu axis so larger text still fits.
+    expect(directoryOptionRule).toContain(
+      "min-height: calc(38px + var(--menu-row-offset));",
+    );
+    expect(tokens["menu-row-offset"]).toBe("0px");
     expect(directoryMetaRule).toContain("text-align: right;");
     expect(directoryMetaRule).toContain("white-space: nowrap;");
   });
@@ -2358,8 +2379,19 @@ describe("Tangerine Terminal theme contract", () => {
     // collapsed. Both halves are locked: dropping the fixed one lets the
     // editor grow past the design cap on a tall display, and dropping the
     // `vh` one brings the short-window overflow back.
+    //
+    // The editor text size is an operator axis (Settings → General →
+    // Fonts), so the floor is derived from it: one line rounded DOWN, plus
+    // the padding, plus the border. Rounding down is what keeps it at or
+    // under the natural line at every notch; at the 14px default it is the
+    // 48px above.
     const tiptapRule = extractRuleBody(css, ".composer-tiptap-input");
-    expect(tiptapRule).toMatch(/min-height:\s*48px;/);
+    const floor = (extra: number) => new RegExp(
+      "min-height:\\s*calc\\(round\\(down,\\s*var\\(--editor-text-size\\)\\s*\\*\\s*1\\.6,"
+        + `\\s*1px\\)\\s*\\+\\s*${extra}px\\);`,
+    );
+    expect(tiptapRule).toMatch(floor(26));
+    expect(tiptapRule).toMatch(/line-height:\s*1\.6;/);
     expect(tiptapRule).toMatch(/max-height:\s*min\(280px,\s*34vh\);/);
     expect(tiptapRule).toMatch(/overflow-y:\s*auto;/);
 
@@ -2367,7 +2399,21 @@ describe("Tangerine Terminal theme contract", () => {
     // (-2 for the 1px border on each side of the wrapper) so the
     // editor visually fills the wrapper at the empty-state floor.
     const editorRule = extractRuleBody(css, ".composer-tiptap-input__editor");
-    expect(editorRule).toMatch(/min-height:\s*46px;/);
+    expect(editorRule).toMatch(floor(24));
+
+    const sizes = [...css.matchAll(/--editor-text-size:\s*([0-9.]+)px;/g)].map(
+      ([, size]) => Number(size),
+    );
+    // The :root default first, then the four notches.
+    expect(sizes).toHaveLength(5);
+    expect(sizes[0]).toBe(14);
+    expect(Math.floor(sizes[0]! * 1.6) + 26).toBe(48);
+    expect(Math.floor(sizes[0]! * 1.6) + 24).toBe(46);
+    for (const size of sizes) {
+      expect(Math.floor(size * 1.6) + 26, `${size}px floor`).toBeLessThanOrEqual(
+        size * 1.6 + 26,
+      );
+    }
 
     // The dead `<textarea>` variant (`.composer__input`) used to be
     // pinned here too, on the theory that it shared the floor. It had
@@ -2500,7 +2546,7 @@ describe("Tangerine Terminal theme contract", () => {
     for (const fragment of [
       "color: var(--text-muted);",
       "font-size: 12px;",
-      "font-weight: 500;",
+      "font-weight: var(--font-weight-medium);",
       "gap: 6px;",
     ]) {
       expect(settingsBreadcrumb).toContain(fragment);

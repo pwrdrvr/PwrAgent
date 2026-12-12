@@ -167,7 +167,7 @@ describe("Claude settings", () => {
     expect(setupStep("account")).toHaveTextContent("Waiting for the runtime");
     expect(screen.queryByText("claude auth login")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^sign in/i })).not.toBeInTheDocument();
-    expect(screen.queryByText("Claude Code", { selector: ".settings-field__label > span" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Claude Code", { selector: ".settings-field__title > span" })).not.toBeInTheDocument();
   });
 
   it("shows no install steps before the first check", () => {

@@ -959,7 +959,7 @@ export function createOverlayStoreMock(params?: {
         executionMode,
         ...(codexAgentToolsMcp ? { codexAgentToolsMcp } : {}),
         ...(codexAgentToolsMcpTransport ? { codexAgentToolsMcpTransport } : {}),
-        ...(codexCapabilityToolNames ? { codexCapabilityToolNames } : {}),
+        ...(codexCapabilityToolNames ? { codexCapabilityToolNames, codexCheckoutToolsRecorded: true } : {}),
         extraLinkedDirectories: overlays.get(key)?.extraLinkedDirectories ?? [],
       } as ThreadOverlayState;
       overlays.set(key, next);
@@ -1912,6 +1912,7 @@ export class MockBackendClient {
     config?: CodexThreadForkParams["config"];
   };
   lastStartTurnParams?: {
+    reloadThreadForMcpConfig?: true | "if_supported";
     additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
     rootTurnId?: string;

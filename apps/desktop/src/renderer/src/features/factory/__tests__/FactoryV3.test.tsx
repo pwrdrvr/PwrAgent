@@ -1125,11 +1125,11 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     const intakeList = backlog.querySelector(".factory-backlog__list") as HTMLElement;
     const linearRow = within(intakeList).getByText("Add keyboard navigation for federated pins").closest('[role="listitem"]')!;
     expect(within(linearRow as HTMLElement).queryByRole("button", { name: "Dispatch" })).toBeNull();
-    expect(within(linearRow as HTMLElement).getByText(/Dispatch 1st|Held|Blocked/)).toBeVisible();
+    expect(within(linearRow as HTMLElement).getByText(/Would start|Would wait|Blocked/)).toBeVisible();
     const loopCard = within(backlog).getByTestId("factory-delivery-loop");
     expect(within(loopCard).getByTestId("factory-dry-run-plan")).toBeVisible();
     const modeGroup = within(loopCard).getByRole("group", { name: "Loop mode" });
-    expect(within(modeGroup).getByRole("button", { name: "Dry run" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(modeGroup).getByRole("button", { name: "Paused" })).toHaveAttribute("aria-pressed", "true");
     await act(async () => {
       fireEvent.click(within(modeGroup).getByRole("button", { name: "Live" }));
     });

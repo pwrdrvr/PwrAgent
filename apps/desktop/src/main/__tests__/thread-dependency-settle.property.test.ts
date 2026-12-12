@@ -15,13 +15,15 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
 /**
  * Settle is the operator's judgement that a thread is finished. The rule:
- * after Settle, no wait is still waiting for a settled thread on this
- * machine to be marked done, and Settle ends nothing else. A peer's thread,
- * an outside subject, and a milestone such as CI on the settled thread keep
- * waiting. A wait whose every prerequisite Settle ended is delivered.
+ * after Settle, no condition naming a settled thread on this machine is
+ * still waiting. Marked done counts as met. A milestone such as CI is decided
+ * by the PR this owner last saw; with no PR known it ends as a failure that
+ * names Settle. A peer's thread and an outside subject keep waiting. A wait
+ * whose conditions are then all decided is delivered.
  *
- * Before the fix Settle never touched a wait, so a `marked_done` wait on a
- * thread that was settled instead waited forever.
+ * Before the first fix Settle never touched a wait, so a `marked_done` wait
+ * on a settled thread waited forever. Before the second, a CI wait on a
+ * settled thread still did.
  */
 
 const PREREQUISITES = ["alpha", "beta", "gamma"] as const;
@@ -67,7 +69,7 @@ const condition: fc.Arbitrary<ThreadDependencyCondition> = fc.oneof(
 );
 
 const isSettledPrerequisite = (entry: ThreadDependencyCondition, settled: ReadonlySet<string>) =>
-  entry.when === "marked_done" && entry.target === undefined && entry.subject === undefined && settled.has(entry.threadId);
+  entry.target === undefined && entry.subject === undefined && settled.has(entry.threadId);
 
 describe("Settle and Continue After", () => {
   it("marks done exactly the waits on a settled thread, and delivers a wait only when nothing else is left", async () => {
@@ -90,14 +92,19 @@ describe("Settle and Continue After", () => {
           const after = store.get(item.backend, item.threadId, item.id)!;
           for (const entry of item.conditions) {
             const evidence = after.evidence.find((candidate) => JSON.stringify(candidate.condition) === JSON.stringify(entry));
-            if (isSettledPrerequisite(entry, settled)) {
+            if (isSettledPrerequisite(entry, settled) && entry.when === "marked_done") {
               expect(evidence).toMatchObject({ state: "satisfied", markedDoneBy: "settle", reason: THREAD_DEPENDENCY_SETTLED_REASON });
+            } else if (isSettledPrerequisite(entry, settled)) {
+              // No PR is known here, so CI can never be shown to pass.
+              expect(evidence).toMatchObject({ state: "failed", reason: "Settled before its PR passed CI" });
             } else {
               expect(evidence?.state).not.toBe("satisfied");
             }
           }
-          const released = item.conditions.every((entry) => isSettledPrerequisite(entry, settled));
-          expect(after.status).toBe(released ? "delivered" : "waiting");
+          // A failed condition ends an all-of wait; so does every condition being met.
+          const decided = item.conditions.every((entry) => isSettledPrerequisite(entry, settled))
+            || item.conditions.some((entry) => isSettledPrerequisite(entry, settled) && entry.when === "ci_passed");
+          expect(after.status).toBe(decided ? "delivered" : "waiting");
         }
         // Settling again ends nothing more.
         const before = JSON.stringify(store.active());
@@ -135,7 +142,7 @@ describe("Settle and Continue After", () => {
     expect(buildDependencyPrompt(delivered)).toContain(`"Bound prerelease.4 sidebar refresh fan-out" is marked done: ${THREAD_DEPENDENCY_SETTLED_REASON}`);
   });
 
-  it("budgets the writes Settle adds: one per wait it ends, and none when nothing waits on the thread", async () => {
+  it("budgets the writes Settle adds: one per wait it decides, and none when nothing waits on the thread", async () => {
     const agent = coordinator();
     await agent.manage({ action: "create", backend: "codex", threadId: "cpu-analysis", continuation: "Go.", conditions: [local("fan-out", "marked_done")] });
     await agent.manage({ action: "create", backend: "codex", threadId: "other", continuation: "Go.", conditions: [local("fan-out", "ci_passed")] });
@@ -148,7 +155,7 @@ describe("Settle and Continue After", () => {
     });
     expectSqliteWriteBudget({
       scenario: "thread-dependency-settled-prerequisite",
-      note: "Settling a thread that one marked-done wait names: the wait is marked done and delivered; a milestone wait on it writes nothing. Operator-paced, so ~0 MB/day idle.",
+      note: "Settling a thread that a marked-done wait and a CI wait name: the first is marked done and delivered, the second fails (no PR known) and delivers its failure. Operator-paced, so ~0 MB/day idle.",
       writes,
     });
   });

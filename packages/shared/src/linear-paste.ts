@@ -26,11 +26,54 @@ export type LinearPastedImage = {
   alt?: string;
 };
 
-const LINEAR_IMAGE_TAG = /<linear-image\b[^>]*>([\s\S]*?)<\/linear-image>/g;
+const LINEAR_IMAGE_OPEN = "<linear-image";
+const LINEAR_IMAGE_CLOSE = "</linear-image>";
 const LINEAR_UPLOAD_URL = /^https:\/\/uploads\.linear\.app(\/[A-Za-z0-9._~%/-]*)(?:[?#]\S*)?$/i;
 const LINEAR_MCP_URL = /^https:\/\/mcp\.linear\.app(?:[/?#]|$)/i;
 const SIGNATURE_PARAM = /[?&]signature=([A-Za-z0-9._-]{1,4096})(?:[&#]|$)/;
 const MARKDOWN_IMAGE = /!\[([^\]\n]{0,300})\]\((https:\/\/uploads\.linear\.app\/[^\s)]+)\)/g;
+
+function isWordChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57)
+    || (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || code === 95
+  );
+}
+
+function isWhitespaceChar(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+
+/** Linear-time match of `<linear-image\b[^>]*>([\s\S]*?)</linear-image>`. */
+function scanLinearImageTags(
+  text: string,
+): Array<{ index: number; end: number; content: string }> {
+  const matches: Array<{ index: number; end: number; content: string }> = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const openStart = text.indexOf(LINEAR_IMAGE_OPEN, cursor);
+    if (openStart < 0) break;
+    const afterName = openStart + LINEAR_IMAGE_OPEN.length;
+    if (afterName < text.length && isWordChar(text.charCodeAt(afterName))) {
+      cursor = afterName;
+      continue;
+    }
+    const openEnd = text.indexOf(">", afterName);
+    if (openEnd < 0) break;
+    const closeStart = text.indexOf(LINEAR_IMAGE_CLOSE, openEnd + 1);
+    if (closeStart < 0) break;
+    const end = closeStart + LINEAR_IMAGE_CLOSE.length;
+    matches.push({
+      index: openStart,
+      end,
+      content: text.slice(openEnd + 1, closeStart),
+    });
+    cursor = end;
+  }
+  return matches;
+}
 
 /** Whether a pasted string may carry a Linear image. Cheap enough per paste. */
 export function mayContainLinearPastedImages(text: string): boolean {
@@ -45,9 +88,9 @@ export function mayContainLinearPastedImages(text: string): boolean {
 export function findLinearPastedImages(text: string): LinearPastedImage[] {
   if (!mayContainLinearPastedImages(text)) return [];
   const found: Array<LinearPastedImage & { index: number }> = [];
-  for (const match of text.matchAll(LINEAR_IMAGE_TAG)) {
-    const image = parseLinearImageNode(match[1] ?? "");
-    if (image) found.push({ ...image, index: match.index ?? 0 });
+  for (const match of scanLinearImageTags(text)) {
+    const image = parseLinearImageNode(match.content);
+    if (image) found.push({ ...image, index: match.index });
   }
   for (const match of text.matchAll(MARKDOWN_IMAGE)) {
     const upload = parseLinearUploadUrl(match[2] ?? "");
@@ -156,9 +199,12 @@ export type LinearPasteLayout = {
   after: string;
 };
 
+const ISSUE_OPEN = "<issue";
+const ISSUE_CLOSE = "</issue>";
 const ISSUE_OPEN_TAG = /<issue[\s>]/;
-const ISSUE_ELEMENT = /<issue(\s[^>]*)?>([\s\S]*?)<\/issue>/;
-const CODE_FENCE_LINE = /^ {0,3}(?:```|~~~)/gm;
+const BACKTICK_FENCE_OPEN = /^ {0,3}(`{3,})[^`]*$/;
+const TILDE_FENCE_OPEN = /^ {0,3}(~{3,})/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const EMPTY_ELEMENT = /<([a-z][\w-]*)\b[^>]*>\s*<\/\1>/gi;
 const XML_ENTITIES: Record<string, string> = {
   amp: "&",
@@ -178,23 +224,26 @@ export function parseLinearPaste(text: string): LinearPasteLayout | undefined {
   const hasIssue = ISSUE_OPEN_TAG.test(text);
   if (!hasIssue && !text.includes("<linear-image")) return undefined;
   if (!hasIssue) {
-    // Tags quoted as code are about Linear, not from it.
-    for (const tag of text.matchAll(LINEAR_IMAGE_TAG)) {
-      if (isQuotedAsCode(text, tag.index ?? 0)) return undefined;
+    // Tags quoted as code are about Linear, not from it. Scan code-fence state
+    // incrementally so many tags stay linear in text length.
+    const tags = scanLinearImageTags(text);
+    const quoteTracker = createCodeQuoteTracker(text);
+    for (const tag of tags) {
+      if (quoteTracker.isQuotedAt(tag.index)) return undefined;
     }
-    const body = splitLinearDescription(text);
+    const body = splitLinearDescription(text, tags);
     return body.some((piece) => piece.type === "image")
       ? { before: "", body, after: "" }
       : undefined;
   }
-  const match = ISSUE_ELEMENT.exec(text);
-  if (!match || isQuotedAsCode(text, match.index)) return undefined;
+  const match = findIssueElement(text);
+  if (!match || createCodeQuoteTracker(text).isQuotedAt(match.index)) return undefined;
   const start = match.index;
-  const end = start + match[0].length;
+  const end = match.end;
   // A second wrapper is more than one issue; leave it as it is.
   if (ISSUE_OPEN_TAG.test(text.slice(end))) return undefined;
 
-  let inner = match[2] ?? "";
+  let inner = match.content;
   const take = (name: string): ElementMatch | undefined => {
     const element = findElement(inner, name);
     if (element) inner = inner.slice(0, element.start) + inner.slice(element.end);
@@ -204,12 +253,14 @@ export function parseLinearPaste(text: string): LinearPasteLayout | undefined {
   const description = take("description");
   const team = take("team");
   const project = take("project");
+  const takenLabels = takeAllElements(inner, "label");
+  inner = takenLabels.rest;
   const labels: string[] = [];
-  for (let label = take("label"); label; label = take("label")) {
+  for (const label of takenLabels.elements) {
     const name = elementText(label);
     if (name) labels.push(name);
   }
-  const identifier = readAttribute(match[1] ?? "", "identifier");
+  const identifier = readAttribute(match.attributes, "identifier");
   const issue: LinearPastedIssue = {
     ...(identifier ? { identifier } : {}),
     ...(title && elementText(title) ? { title: elementText(title) } : {}),
@@ -231,37 +282,141 @@ export function parseLinearPaste(text: string): LinearPasteLayout | undefined {
   };
 }
 
-/** Whether `index` falls in a fenced code block or an inline code span. */
-function isQuotedAsCode(text: string, index: number): boolean {
-  // An odd count of backticks earlier on the line opens a code span.
-  const line = text.slice(text.lastIndexOf("\n", index - 1) + 1, index);
-  if ((line.match(/`/g)?.length ?? 0) % 2 === 1) return true;
-  const fences = text.slice(0, index).match(CODE_FENCE_LINE)?.length ?? 0;
-  return fences % 2 === 1;
+/** Linear-time match of `<issue(\s[^>]*)?>([\s\S]*?)</issue>`. */
+function findIssueElement(
+  text: string,
+): { index: number; end: number; attributes: string; content: string } | undefined {
+  let cursor = 0;
+  while (cursor < text.length) {
+    const openStart = text.indexOf(ISSUE_OPEN, cursor);
+    if (openStart < 0) return undefined;
+    const afterName = openStart + ISSUE_OPEN.length;
+    if (afterName >= text.length) return undefined;
+    const nextCode = text.charCodeAt(afterName);
+    if (nextCode !== 62 && !isWhitespaceChar(nextCode)) {
+      cursor = afterName;
+      continue;
+    }
+    const openEnd = text.indexOf(">", afterName);
+    if (openEnd < 0) return undefined;
+    const closeStart = text.indexOf(ISSUE_CLOSE, openEnd + 1);
+    if (closeStart < 0) return undefined;
+    return {
+      index: openStart,
+      end: closeStart + ISSUE_CLOSE.length,
+      attributes: text.slice(afterName, openEnd),
+      content: text.slice(openEnd + 1, closeStart),
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Incremental CommonMark fenced-code-block and inline-code-span tracker.
+ * Callers query monotonic indices so the text is scanned at most once.
+ */
+function createCodeQuoteTracker(text: string): { isQuotedAt: (index: number) => boolean } {
+  let lineStart = 0;
+  let fence: { char: "`" | "~"; length: number } | undefined;
+
+  return {
+    isQuotedAt(index: number): boolean {
+      while (lineStart < index) {
+        const lineEnd = text.indexOf("\n", lineStart);
+        if (lineEnd < 0 || lineEnd >= index) break;
+        const rawEnd = lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13
+          ? lineEnd - 1
+          : lineEnd;
+        const line = text.slice(lineStart, rawEnd);
+        if (fence) {
+          const closeMatch = FENCE_CLOSE.exec(line);
+          if (
+            closeMatch
+            && closeMatch[1]![0] === fence.char
+            && closeMatch[1]!.length >= fence.length
+          ) {
+            fence = undefined;
+          }
+        } else {
+          const backtickOpen = BACKTICK_FENCE_OPEN.exec(line);
+          if (backtickOpen) {
+            fence = { char: "`", length: backtickOpen[1]!.length };
+          } else {
+            const tildeOpen = TILDE_FENCE_OPEN.exec(line);
+            if (tildeOpen) {
+              fence = { char: "~", length: tildeOpen[1]!.length };
+            }
+          }
+        }
+        lineStart = lineEnd + 1;
+      }
+      if (fence) return true;
+      // An odd count of backticks earlier on the current line opens an inline code span.
+      let backticks = 0;
+      for (let i = lineStart; i < index; i += 1) {
+        if (text.charCodeAt(i) === 96) backticks += 1;
+      }
+      return backticks % 2 === 1;
+    },
+  };
 }
 
 type ElementMatch = { attributes: string; content: string; start: number; end: number };
 
 /**
- * The first `<name ...>content</name>` or `<name ... />`. Plain string
- * scanning: these are the few fixed tags Linear writes, not general XML.
+ * The first `<name ...>content</name>` or `<name ... />` at or after `from`.
+ * Plain string scanning: these are the few fixed tags Linear writes, not general XML.
  */
-function findElement(source: string, name: string): ElementMatch | undefined {
-  const open = new RegExp(`<${name}\\b([^>]*?)(/?)>`).exec(source);
-  if (!open) return undefined;
-  const start = open.index;
-  const afterOpen = start + open[0].length;
-  if (open[2] === "/") {
-    return { attributes: open[1] ?? "", content: "", start, end: afterOpen };
+function findElement(source: string, name: string, from = 0): ElementMatch | undefined {
+  const openPrefix = `<${name}`;
+  const closeTag = `</${name}>`;
+  let cursor = from;
+  while (cursor < source.length) {
+    const start = source.indexOf(openPrefix, cursor);
+    if (start < 0) return undefined;
+    const afterName = start + openPrefix.length;
+    if (afterName < source.length && isWordChar(source.charCodeAt(afterName))) {
+      cursor = afterName;
+      continue;
+    }
+    const openEnd = source.indexOf(">", afterName);
+    if (openEnd < 0) return undefined;
+    const selfClosing = openEnd > afterName && source.charCodeAt(openEnd - 1) === 47;
+    const attributes = source.slice(afterName, selfClosing ? openEnd - 1 : openEnd);
+    const afterOpen = openEnd + 1;
+    if (selfClosing) {
+      return { attributes, content: "", start, end: afterOpen };
+    }
+    const close = source.indexOf(closeTag, afterOpen);
+    if (close < 0) return undefined;
+    return {
+      attributes,
+      content: source.slice(afterOpen, close),
+      start,
+      end: close + closeTag.length,
+    };
   }
-  const close = source.indexOf(`</${name}>`, afterOpen);
-  if (close < 0) return undefined;
-  return {
-    attributes: open[1] ?? "",
-    content: source.slice(afterOpen, close),
-    start,
-    end: close + name.length + 3,
-  };
+  return undefined;
+}
+
+/** Remove all `<name ...>` elements in one linear pass. */
+function takeAllElements(
+  source: string,
+  name: string,
+): { elements: ElementMatch[]; rest: string } {
+  const elements: ElementMatch[] = [];
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (;;) {
+    const element = findElement(source, name, cursor);
+    if (!element) break;
+    elements.push(element);
+    chunks.push(source.slice(cursor, element.start));
+    cursor = element.end;
+  }
+  if (elements.length === 0) return { elements, rest: source };
+  chunks.push(source.slice(cursor));
+  return { elements, rest: chunks.join("") };
 }
 
 /** An element's `name` attribute, else its text, on one line. */
@@ -291,19 +446,21 @@ function decodeXmlEntities(value: string): string {
 }
 
 /** A description split around its `<linear-image>` tags. */
-function splitLinearDescription(source: string): LinearPastePiece[] {
+function splitLinearDescription(
+  source: string,
+  preScanned?: Array<{ index: number; end: number; content: string }>,
+): LinearPastePiece[] {
   const pieces: LinearPastePiece[] = [];
   const pushMarkdown = (value: string) => {
     const trimmed = value.replace(/^\s*\n/, "").trimEnd();
     if (trimmed.trim()) pieces.push({ type: "markdown", text: trimmed });
   };
   let cursor = 0;
-  for (const match of source.matchAll(LINEAR_IMAGE_TAG)) {
-    const index = match.index ?? 0;
-    pushMarkdown(source.slice(cursor, index));
-    const name = readLinearImageName(match[1] ?? "");
+  for (const match of preScanned ?? scanLinearImageTags(source)) {
+    pushMarkdown(source.slice(cursor, match.index));
+    const name = readLinearImageName(match.content);
     pieces.push(name ? { type: "image", name } : { type: "image" });
-    cursor = index + match[0].length;
+    cursor = match.end;
   }
   pushMarkdown(source.slice(cursor));
   return pieces;

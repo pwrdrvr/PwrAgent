@@ -51,9 +51,10 @@ The popout shows the local instance's catalog, including external resources
 it can see over Federation. Remote viewer windows have no checkout UI.
 The popout shares the local owner's existing service and monitor.
 
-The Resources window stays available when Settings → Experimental →
-Federation resources is off, but this profile's agents then have no checkout
-tools. The snapshot's `agentTools` reports that setting, and the screen shows
+The Resources window stays available when Settings → Federation →
+Resource checkouts is off. Agents with outstanding checkouts can still check
+status, release holds, and cancel queued requests. The snapshot's
+`agentTools` reports that setting, and the screen shows
 an **Agent checkouts off** strip while it is `disabled`, so an idle pool is
 not mistaken for no demand. The service reads the setting on every
 observation and includes it in the revision fingerprint, so a toggle reaches
@@ -120,7 +121,19 @@ simulated results.
 
 The inspector's **Last 30 minutes** chart stacks held units under waiting
 units, one bar per 30 seconds, against a dashed capacity line. An exclusive
-resource counts one unit per allocation and per queue entry.
+resource counts one unit per allocation and per queue entry. On this
+machine's CPU pool a line shows the whole machine's busy CPUs, so capacity
+that is held but idle stands out.
+
+- **Busy CPUs.** `MachineLoadHistory` (`src/main/resource-checkouts/checkout-usage-report.ts`)
+  samples `os.cpus()` counters on the same poll, in memory only. `read()`
+  averages them into `usage.busy`, one value per 30-second bucket aligned
+  to multiples of `RESOURCE_USAGE_BUCKET_MS`, the same buckets the bars
+  use, and leaves out buckets without samples. The line breaks there. Like
+  the rest of `usage`, it is attached after the fingerprint, and other
+  resources and peers never carry it. Because it moves without a revision,
+  the screen reads the snapshot again on each 30-second tick, and
+  `acceptSnapshot` takes a same-revision snapshot observed later.
 
 - **Memory only.** The checkout store keeps current grants and queues, not
   history, and the chart adds no SQLite reads or writes.

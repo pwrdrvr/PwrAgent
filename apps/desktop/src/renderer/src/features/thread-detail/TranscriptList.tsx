@@ -41,8 +41,12 @@ import type {
   ThreadTodo,
   ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
-import { appendTranscriptSnapshot, isRecordedTranscriptAppend } from "../../lib/transcript-append";
-import { isTranscriptAppend } from "../../lib/segmented-transcript";
+import {
+  appendTranscriptSnapshot,
+  isRecordedTranscriptAppend,
+  replaceTranscriptTail,
+} from "../../lib/transcript-append";
+import { isTranscriptAppend, isTranscriptTailRevision } from "../../lib/segmented-transcript";
 import { projectTranscriptAppend, type TranscriptProjection } from "./transcript-projection";
 import { anchorTurnUsageEntries, turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
 import {
@@ -126,6 +130,7 @@ import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
   asyncQuestionsOfEntry,
   resolveActiveTurnStartedAt,
+  selectLivePendingReasoningEntry,
   type TranscriptRenderItem,
 } from "./transcript-render-items";
 import { readRendererSequence } from "./live-transcript-activity";
@@ -593,6 +598,10 @@ export function TranscriptList(props: TranscriptListProps) {
         : new Set(props.expandedActivityIds),
     [props.expandedActivityIds]
   );
+  const [uncontrolledExpandedReasoningIds, setUncontrolledExpandedReasoningIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const expandedReasoningIds = controlledExpandedActivityIds ?? uncontrolledExpandedReasoningIds;
   const onExpandedWorkPhaseGroupIdsChange =
     props.onExpandedWorkPhaseGroupIdsChange;
   const onExpandedActivityIdsChange = props.onExpandedActivityIdsChange;
@@ -634,13 +643,12 @@ export function TranscriptList(props: TranscriptListProps) {
     olderPageRequestPendingRef.current = false;
     lastUnderflowHistoryRequestRef.current = undefined;
   }, [loading]);
+  const canRequestOlderPage = useCallback(
+    () => canLoadOlder && !loading && !loadingMore && !olderPageRequestPendingRef.current,
+    [canLoadOlder, loading, loadingMore],
+  );
   const requestOlderPage = useCallback((): boolean => {
-    if (
-      !canLoadOlder
-      || loading
-      || loadingMore
-      || olderPageRequestPendingRef.current
-    ) {
+    if (!canRequestOlderPage()) {
       return false;
     }
 
@@ -662,14 +670,13 @@ export function TranscriptList(props: TranscriptListProps) {
       throw error;
     }
     return true;
-  }, [canLoadOlder, loading, loadingMore, onLoadOlder]);
+  }, [canRequestOlderPage, onLoadOlder]);
   const requestOlderPageIfUnderflowing = useCallback(() => {
+    if (!canRequestOlderPage()) {
+      return;
+    }
     const container = scrollContainerRef.current;
-    if (
-      !container
-      || container.clientHeight <= 0
-      || container.scrollHeight > container.clientHeight
-    ) {
+    if (!container) {
       return;
     }
     const historySignature = [
@@ -681,10 +688,15 @@ export function TranscriptList(props: TranscriptListProps) {
     if (lastUnderflowHistoryRequestRef.current === historySignature) {
       return;
     }
+    const viewportHeight = container.clientHeight;
+    if (viewportHeight <= 0 || container.scrollHeight > viewportHeight) {
+      return;
+    }
     if (requestOlderPage()) {
       lastUnderflowHistoryRequestRef.current = historySignature;
     }
   }, [
+    canRequestOlderPage,
     props.pagination?.previousCursor,
     props.entries,
     props.threadId,
@@ -738,6 +750,8 @@ export function TranscriptList(props: TranscriptListProps) {
     entries: AppServerThreadEntry[];
     anchored?: AppServerThreadEntry[];
     totalTurns: Set<string>;
+    reviewTurnIds: Set<string>;
+    turnStartedAt: Map<string, number>;
     replyPairs: Array<[string, string]>;
   }>(undefined);
   const replay = useMemo(() => {
@@ -747,8 +761,42 @@ export function TranscriptList(props: TranscriptListProps) {
       return { ...previous, anchored: previous.totalTurns.size ? anchorTurnUsageEntries(props.entries) : props.entries };
     }
     const append = previous && isTranscriptAppend(previous.entries, props.entries);
+    if (previous && !append && isTranscriptTailRevision(previous.entries, props.entries)) {
+      const prevTail = previous.entries.at(-1);
+      const nextTail = props.entries.at(-1);
+      if (
+        prevTail?.type === "reasoning"
+        && nextTail?.type === "reasoning"
+        && prevTail.turn?.id === nextTail.turn?.id
+        && prevTail.turn?.startedAt === nextTail.turn?.startedAt
+        && (!nextTail.turn?.id || !previous.totalTurns.has(nextTail.turn.id))
+      ) {
+        let anchored: AppServerThreadEntry[] | undefined;
+        if (replayOnly) {
+          if (previous.anchored && previous.anchored !== previous.entries) {
+            anchored = previous.anchored.at(-1) === prevTail
+              ? replaceTranscriptTail(previous.anchored, nextTail)
+              : anchorTurnUsageEntries(props.entries);
+          } else if (previous.totalTurns.size && !previous.anchored) {
+            anchored = anchorTurnUsageEntries(props.entries);
+          } else {
+            anchored = props.entries;
+          }
+        }
+        return {
+          entries: props.entries,
+          anchored,
+          totalTurns: previous.totalTurns,
+          reviewTurnIds: previous.reviewTurnIds,
+          turnStartedAt: previous.turnStartedAt,
+          replyPairs: previous.replyPairs,
+        };
+      }
+    }
     const changed = append ? props.entries.slice(previous.entries.length) : props.entries;
     let totalTurns = append ? previous.totalTurns : new Set<string>();
+    let reviewTurnIds = append ? previous.reviewTurnIds : new Set<string>();
+    let turnStartedAt = append ? previous.turnStartedAt : new Map<string, number>();
     const replies: Array<[string, string]> = [];
     let needsAnchor = false;
     for (const entry of changed) {
@@ -761,6 +809,17 @@ export function TranscriptList(props: TranscriptListProps) {
         needsAnchor = true;
       }
       if (entry.turn?.id && totalTurns.has(entry.turn.id)) needsAnchor = true;
+      if (entry.type === "review" && entry.turn?.id && !reviewTurnIds.has(entry.turn.id)) {
+        if (reviewTurnIds === previous?.reviewTurnIds) reviewTurnIds = new Set(reviewTurnIds);
+        reviewTurnIds.add(entry.turn.id);
+      }
+      if (entry.turn?.id && typeof entry.turn.startedAt === "number") {
+        const existingStartedAt = turnStartedAt.get(entry.turn.id);
+        if (existingStartedAt === undefined || entry.turn.startedAt < existingStartedAt) {
+          if (turnStartedAt === previous?.turnStartedAt) turnStartedAt = new Map(turnStartedAt);
+          turnStartedAt.set(entry.turn.id, entry.turn.startedAt);
+        }
+      }
       if (entry.type === "message" && entry.role === "user") {
         for (const reply of parseCodexAsyncQuestionReply(entry.text) ?? []) replies.push([reply.questionItemId, reply.answer]);
       }
@@ -776,7 +835,7 @@ export function TranscriptList(props: TranscriptListProps) {
         anchored = props.entries;
       }
     }
-    return { entries: props.entries, anchored, totalTurns, replyPairs };
+    return { entries: props.entries, anchored, totalTurns, reviewTurnIds, turnStartedAt, replyPairs };
   }, [props.entries, replayOnly]);
   useLayoutEffect(() => { replayRef.current = replay; }, [replay]);
 
@@ -919,6 +978,24 @@ export function TranscriptList(props: TranscriptListProps) {
         : undefined,
     [pendingApprovalEntries, props.pendingRequest, stableDirectoryPaths],
   );
+  const livePendingReasoning = useMemo(
+    () =>
+      selectLivePendingReasoningEntry({
+        entries: transcriptEntries,
+        activeTurnId: props.activeTurnId,
+        pendingStatusText: props.pendingStatusText,
+        alwaysVisibleEntryIds,
+        reviewTurnIds: replay.reviewTurnIds,
+      }),
+    [
+      alwaysVisibleEntryIds,
+      props.activeTurnId,
+      props.pendingStatusText,
+      replay.reviewTurnIds,
+      transcriptEntries,
+    ],
+  );
+  const livePendingReasoningId = livePendingReasoning?.id;
   const committedProjection = useRef<{ projection: TranscriptProjection; rows: WorkPhaseRows }>(undefined);
   const snapshot = useMemo(() => {
     const previous = committedProjection.current;
@@ -929,9 +1006,15 @@ export function TranscriptList(props: TranscriptListProps) {
       activeTurnStartedAt: props.activeTurnStartedAt,
       activeMessageId: props.transientMessage?.id ?? props.pendingAssistantMessage?.id,
       alwaysVisibleEntryIds,
+      hiddenReasoningEntryId: livePendingReasoningId,
       now: renderNow,
     }, previous?.projection, props.threadId);
-    const rows = reconcileWorkPhaseRows(projection.items, props.threadId, previous?.rows, projection.appendedItems);
+    const rows =
+      previous
+      && projection.items === previous.projection.items
+      && previous.rows.threadId === props.threadId
+        ? previous.rows
+        : reconcileWorkPhaseRows(projection.items, props.threadId, previous?.rows, projection.appendedItems);
     return { projection, rows };
   }, [
     props.activeTurnId,
@@ -941,6 +1024,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.threadId,
     props.transientMessage?.id,
     alwaysVisibleEntryIds,
+    livePendingReasoningId,
     renderNow,
     transcriptEntries,
   ]);
@@ -967,27 +1051,46 @@ export function TranscriptList(props: TranscriptListProps) {
       setUncontrolledExpandedCommentaryGroupIds(new Set());
     }
   }, [props.expandedWorkPhaseGroupIds, props.threadId]);
-
   useEffect(() => {
+    if (props.expandedActivityIds === undefined) {
+      setUncontrolledExpandedReasoningIds(new Set());
+    }
+  }, [props.expandedActivityIds, props.threadId]);
+
+  const resolvedActiveTurnStartedAt = useMemo(() => {
     if (!props.activeTurnId) {
       return undefined;
     }
-
-    const activeTurnStartedAt = resolveActiveTurnStartedAt(
+    if (replayOnly) {
+      const recordedStartedAt = replay.turnStartedAt.get(props.activeTurnId);
+      return typeof props.activeTurnStartedAt === "number" && typeof recordedStartedAt === "number"
+        ? Math.min(props.activeTurnStartedAt, recordedStartedAt)
+        : props.activeTurnStartedAt ?? recordedStartedAt;
+    }
+    return resolveActiveTurnStartedAt(
       transcriptEntries,
       props.activeTurnId,
       props.activeTurnStartedAt,
     );
-    if (typeof activeTurnStartedAt !== "number") {
+  }, [
+    props.activeTurnId,
+    props.activeTurnStartedAt,
+    replay.turnStartedAt,
+    replayOnly,
+    transcriptEntries,
+  ]);
+
+  useEffect(() => {
+    if (typeof resolvedActiveTurnStartedAt !== "number") {
       return undefined;
     }
 
     const firstEligibleAt =
-      activeTurnStartedAt + ACTIVE_WORK_GROUP_THRESHOLD_MS + 1;
+      resolvedActiveTurnStartedAt + ACTIVE_WORK_GROUP_THRESHOLD_MS + 1;
     const delayMs = Math.max(firstEligibleAt - Date.now(), 0);
     if (delayMs === 0) {
       setRenderNow((current) =>
-        current > activeTurnStartedAt + ACTIVE_WORK_GROUP_THRESHOLD_MS
+        current > resolvedActiveTurnStartedAt + ACTIVE_WORK_GROUP_THRESHOLD_MS
           ? current
           : Date.now()
       );
@@ -1000,7 +1103,7 @@ export function TranscriptList(props: TranscriptListProps) {
     return () => {
       window.clearTimeout(timeout);
     };
-  }, [props.activeTurnId, props.activeTurnStartedAt, transcriptEntries]);
+  }, [resolvedActiveTurnStartedAt]);
 
   const controlledExpandedCommentaryGroupIdsRef = useRef(controlledExpandedCommentaryGroupIds);
   controlledExpandedCommentaryGroupIdsRef.current = controlledExpandedCommentaryGroupIds;
@@ -1082,6 +1185,25 @@ export function TranscriptList(props: TranscriptListProps) {
     }
     onExpandedActivityIdsChange?.([...next]);
   }, [controlledExpandedActivityIds, onExpandedActivityIdsChange]);
+
+  const setReasoningExpanded = useCallback((entryId: string, expanded: boolean) => {
+    if (controlledExpandedActivityIds) {
+      setActivityExpanded(entryId, expanded);
+      return;
+    }
+    setUncontrolledExpandedReasoningIds((current) => {
+      if (expanded === current.has(entryId)) {
+        return current;
+      }
+      const next = new Set(current);
+      if (expanded) {
+        next.add(entryId);
+      } else {
+        next.delete(entryId);
+      }
+      return next;
+    });
+  }, [controlledExpandedActivityIds, setActivityExpanded]);
 
   // The to-do view can supply a new opener on a sidebar update. Its availability
   // affects the launch chip, while a click should call the latest opener.
@@ -1186,6 +1308,7 @@ export function TranscriptList(props: TranscriptListProps) {
           entries={item.entries}
           expanded={isWorkPhaseGroupExpanded(toggleDescriptor!, expandedCommentaryGroupIds)}
           expandedActivityIds={controlledExpandedActivityIds}
+          expandedReasoningIds={expandedReasoningIds}
           fileViewerContext={props.fileViewerContext}
           label={item.label}
           parentThreadId={props.parentThreadId ?? ""}
@@ -1195,6 +1318,7 @@ export function TranscriptList(props: TranscriptListProps) {
           threadLinkSource={props.threadLinkSource}
           toggleKey={workPhaseGroupToggleKey(toggleDescriptor!)}
           onActivityExpandedChange={setActivityExpanded}
+          onReasoningExpandedChange={setReasoningExpanded}
           onOpenImage={props.onOpenImage}
           onToggle={toggleCommentaryGroup}
         />
@@ -1265,10 +1389,10 @@ export function TranscriptList(props: TranscriptListProps) {
           desktopApi={props.desktopApi}
           directoryPaths={stableDirectoryPaths}
           entry={item.entry}
-          expanded={controlledExpandedActivityIds?.has(item.entry.id)}
+          expanded={expandedReasoningIds.has(item.entry.id)}
           fileViewerContext={props.fileViewerContext}
           instanceId={props.threadLinkSource?.instanceId}
-          onExpandedChange={setActivityExpanded}
+          onExpandedChange={setReasoningExpanded}
           skills={skills}
           threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
         />
@@ -1341,7 +1465,8 @@ export function TranscriptList(props: TranscriptListProps) {
     transcriptRenderItems, rows, workPhaseGroupDescriptors, highlightedMessageId,
     props.applications, stableDirectoryPaths, props.desktopApi, props.fileViewerContext,
     props.parentThreadId, props.parentThreadBackend, skills, props.subAgents, props.threadLinkSource,
-    expandedCommentaryGroupIds, controlledExpandedActivityIds, setActivityExpanded, toggleCommentaryGroup,
+    expandedCommentaryGroupIds, controlledExpandedActivityIds, expandedReasoningIds,
+    setActivityExpanded, setReasoningExpanded, toggleCommentaryGroup,
     props.onOpenImage, props.onOpenArtifactsInDetails, pendingLinkSource, launchedRecordById, onOpenStartedThread,
     asyncQuestionReplies, props.sentAsyncQuestionAnswers, props.dismissedAsyncQuestionMessageIds,
     props.onAnswerAsyncQuestions, props.onAsyncQuestionsDismissedChange,
@@ -1358,19 +1483,17 @@ export function TranscriptList(props: TranscriptListProps) {
     const firstMessageId =
       props.prependAnchorId ?? transcriptEntries[0]?.id;
     const lastMessageId = transcriptEntries[transcriptEntries.length - 1]?.id;
-    const distanceFromBottom = Math.max(
-      container.scrollHeight - container.clientHeight - container.scrollTop,
-      0
-    );
+    const { scrollHeight, clientHeight, scrollTop } = container;
+    const distanceFromBottom = Math.max(scrollHeight - clientHeight - scrollTop, 0);
 
     return {
-      clientHeight: container.clientHeight,
+      clientHeight,
       distanceFromBottom,
       entryCount: transcriptEntries.length,
       firstMessageId,
       lastMessageId,
-      scrollHeight: container.scrollHeight,
-      scrollTop: container.scrollTop,
+      scrollHeight,
+      scrollTop,
       threadId: props.threadId
     };
   }, [
@@ -1974,7 +2097,7 @@ export function TranscriptList(props: TranscriptListProps) {
         onWheel={(event) => {
           if (event.deltaY < 0) {
             disableBottomGlue();
-            if (event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+            if (canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
               requestOlderPage();
             }
           }
@@ -1988,7 +2111,7 @@ export function TranscriptList(props: TranscriptListProps) {
           }
           if (!isGluedToBottomRef.current) readingAnchor.restore(event.currentTarget);
           syncScrollState({ fromScrollEvent: true });
-          if (event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+          if (canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
             requestOlderPage();
           }
         }}
@@ -2028,20 +2151,45 @@ export function TranscriptList(props: TranscriptListProps) {
               className="transcript-list__item transcript-list__pending-item"
               role="listitem"
             >
-              <div
-                className={`transcript-list__pending${
-                  props.pendingRemoteWork ? " transcript-list__pending--remote" : ""
-                }`}
-                role="status"
-              >
-                {props.pendingStatusText ? <ThinkingScanner /> : null}
-                {props.pendingStatusText ? <span>{props.pendingStatusText}</span> : null}
-                {props.runningTurnUsageText ? (
-                  <span className="transcript-list__pending-usage">
-                    {props.runningTurnUsageText}
-                  </span>
-                ) : null}
-              </div>
+              {livePendingReasoning && props.pendingStatusText ? (
+                <TranscriptReasoning
+                  key={livePendingReasoning.id}
+                  applications={props.applications}
+                  desktopApi={props.desktopApi}
+                  directoryPaths={stableDirectoryPaths}
+                  entry={livePendingReasoning}
+                  expanded={expandedReasoningIds.has(livePendingReasoning.id)}
+                  fileViewerContext={props.fileViewerContext}
+                  instanceId={props.threadLinkSource?.instanceId}
+                  onExpandedChange={setReasoningExpanded}
+                  pendingBar={{
+                    statusText: props.pendingStatusText,
+                    usageText: props.runningTurnUsageText,
+                    remoteWork: props.pendingRemoteWork,
+                  }}
+                  skills={skills}
+                  threadLinkSource={transcriptEntryLinkSource(
+                    livePendingReasoning.id,
+                    props.threadLinkSource,
+                    pendingLinkSource,
+                  )}
+                />
+              ) : (
+                <div
+                  className={`transcript-list__pending${
+                    props.pendingRemoteWork ? " transcript-list__pending--remote" : ""
+                  }`}
+                  role="status"
+                >
+                  {props.pendingStatusText ? <ThinkingScanner /> : null}
+                  {props.pendingStatusText ? <span>{props.pendingStatusText}</span> : null}
+                  {props.runningTurnUsageText ? (
+                    <span className="transcript-list__pending-usage">
+                      {props.runningTurnUsageText}
+                    </span>
+                  ) : null}
+                </div>
+              )}
             </div>
           ) : null}
           {agentCommandsStatus ? (

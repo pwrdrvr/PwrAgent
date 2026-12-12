@@ -12,9 +12,9 @@ export interface FactoryTrackingConfigSlice {
 }
 
 export function localFactoryOwner(federation: DesktopFederationRuntime, leaseHeld: () => boolean): FactoryOwner | undefined {
-  const instanceId = federation.knownLocalInstanceId();
-  const machineId = instanceId && federation.factoryExecutorHost(instanceId)?.machineId;
-  return instanceId && machineId && leaseHeld() ? { instanceId, machineId } : undefined;
+  if (!leaseHeld()) return undefined;
+  const { instanceId, machineId } = federation.factoryLocalIdentity();
+  return machineId ? { instanceId, machineId } : undefined;
 }
 
 /**

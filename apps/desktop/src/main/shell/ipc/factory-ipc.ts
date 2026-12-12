@@ -44,10 +44,16 @@ import {
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL,
+  FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
+  FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
+  FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
+  FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
@@ -66,7 +72,16 @@ import {
 } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { resolveFactoryUiCommand } from "../factory-command-bus";
-import { showFactoryWindow } from "../factory-window";
+import {
+  factoryDestinationSettingsRoute,
+  factoryTrackerSettingsRoute,
+  parseFactoryConnectTracker,
+  parseFactoryReturnState,
+  parseFactorySettingsDestination,
+} from "@pwragent/shared/factory-settings-return";
+import { createFactorySettingsReturnStore } from "../factory-settings-return";
+import { factoryWindowWebContents, showFactoryWindow } from "../factory-window";
+import { requestOpenSettings } from "../window-open-settings";
 import { isFederationWindowWebContents } from "../federation-window-registry";
 import { primaryMainWindowWebContents } from "../primary-main-window";
 import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
@@ -81,10 +96,15 @@ const channels = [
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL,
+  FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
+  FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
+  FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
@@ -127,6 +147,9 @@ function isLocalFactoryOperator(event: IpcMainInvokeEvent): boolean {
     && (isLocalMainWindowWebContents(event.sender) || isFactoryWindowWebContents(event.sender));
 }
 
+// One profile, one Factory window: the Settings detour's way back is global.
+const settingsReturn = createFactorySettingsReturnStore();
+
 function requireFactoryWindow(event: IpcMainInvokeEvent): void {
   if (!isLocalFactoryWindow(event)) {
     throw new Error("Open the Factory window in this profile.");
@@ -166,6 +189,7 @@ export function registerFactoryIpcHandlers(
   autopilot?: false | ((request: unknown) => Promise<unknown>),
   deliveryLoop?: false | ((request: unknown) => Promise<unknown>),
   readLinearScopeOptions?: false | ((teamKey?: unknown) => Promise<unknown>),
+  readAtlassianScopeOptions?: false | ((site?: unknown) => Promise<unknown>),
 ): void {
   disposeFactoryIpcHandlers();
   ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event) => {
@@ -174,6 +198,51 @@ export function registerFactoryIpcHandlers(
     }
     const sourceWindow = BrowserWindow.fromWebContents(event.sender);
     showFactoryWindow({ sourceWindow });
+  });
+  ipcMain.handle(FACTORY_OPEN_SETTINGS_CHANNEL, (event, request: unknown) => {
+    requireFactoryWindow(event);
+    const record = request && typeof request === "object" ? request as Record<string, unknown> : {};
+    const destination = parseFactorySettingsDestination(record.destination);
+    if (destination) {
+      // No way back to hold: drop any older Connect detour so Settings does not
+      // show a "Connecting …" bar for a page that is not about that tracker.
+      settingsReturn.dismiss();
+      const route = factoryDestinationSettingsRoute(destination);
+      requestOpenSettings(route.section, route.subsection);
+      return;
+    }
+    const tracker = parseFactoryConnectTracker(record.tracker);
+    const returnState = parseFactoryReturnState(record.returnState);
+    if (!tracker || !returnState) throw new Error("Choose a tracker to connect.");
+    settingsReturn.begin({ ...returnState, tracker });
+    const route = factoryTrackerSettingsRoute(tracker);
+    requestOpenSettings(route.section, route.subsection);
+  });
+  ipcMain.handle(FACTORY_READ_SETTINGS_RETURN_CHANNEL, (event) => {
+    if (!isLocalMainWindow(event)) {
+      throw new Error("Factory's way back is shown in the local main window.");
+    }
+    return settingsReturn.pending() ?? null;
+  });
+  ipcMain.handle(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, (event, returnToFactory: unknown) => {
+    if (!isLocalMainWindow(event)) {
+      throw new Error("Return to Factory from the local main window.");
+    }
+    if (returnToFactory !== true) {
+      settingsReturn.dismiss();
+      return;
+    }
+    if (!settingsReturn.complete()) return;
+    // Raises the open Factory window, or reopens it. A reopened window takes
+    // the place on mount. Raising an open window fires no renderer focus event
+    // when Chromium already thinks it is focused, so tell that window directly.
+    const openFactory = factoryWindowWebContents();
+    showFactoryWindow({ sourceWindow: BrowserWindow.fromWebContents(event.sender) });
+    openFactory?.send(FACTORY_SETTINGS_RESTORE_READY_CHANNEL);
+  });
+  ipcMain.handle(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, (event) => {
+    requireFactoryWindow(event);
+    return settingsReturn.takeRestore() ?? null;
   });
   ipcMain.handle(FACTORY_ADMISSION_CHANNEL, (event, request: unknown) => {
     if (!isLocalMainWindow(event)) {
@@ -201,6 +270,12 @@ export function registerFactoryIpcHandlers(
       throw new Error("Linear scope options are available to this profile's local operator.");
     }
     return readLinearScopeOptions ? readLinearScopeOptions(teamKey) : {};
+  });
+  ipcMain.handle(FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL, (event, site?: unknown) => {
+    if (!isLocalFactoryOperator(event)) {
+      throw new Error("Atlassian scope options are available to this profile's local operator.");
+    }
+    return readAtlassianScopeOptions ? readAtlassianScopeOptions(site) : {};
   });
   ipcMain.handle(FACTORY_LANDING_CHANNEL, (event, request: unknown) => {
     if (!isLocalFactoryOperator(event)) {

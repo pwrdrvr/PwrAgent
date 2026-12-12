@@ -26,7 +26,8 @@ import type {
 } from "@pwragent/shared/contracts/thread-snooze";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
-import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryAtlassianScopeOptions, FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryOpenSettingsRequest, FactoryReturnState } from "@pwragent/shared/factory-settings-return";
 import type {
   FactoryProjectOption,
   FactoryProjectProjection,
@@ -676,6 +677,7 @@ import type {
   DeleteDesktopPwrAgentProfileRequest,
   DeleteDesktopPwrAgentProfileResponse,
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -827,6 +829,9 @@ import type {
   ReadFederationDiagnosticsResponse,
   ReadOutpostHostPolicyRequest,
   ReadOutpostHostPolicyResponse,
+  ReadOutpostModelProxiesResponse,
+  SetOutpostModelProxyPlaceholderRequest,
+  SetOutpostModelProxyPlaceholderResponse,
   ReadFederationPinImpactRequest,
   ReadFederationPinImpactResponse,
   ReadFederationTailscaleStatusRequest,
@@ -975,6 +980,7 @@ import type {
   AppMetadata,
   AppUpdateCancelResult,
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateInstallResult,
   AppUpdateNoticeAgent,
   AppUpdateNoticeAgentIdentity,
@@ -1169,6 +1175,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     callback: (event: HotCpuProfileCapturedEvent) => void,
   ) => () => void;
   installAppUpdate?: () => Promise<AppUpdateInstallResult>;
+  cancelAppUpdateInstall?: () => Promise<boolean>;
+  readAppUpdateInstallProgress?: () => Promise<AppUpdateInstallProgress | null>;
+  onAppUpdateInstallProgress?: (
+    callback: (progress: AppUpdateInstallProgress | null) => void,
+  ) => () => void;
   listAutomations?: (
     request?: ListAutomationsRequest,
   ) => Promise<ListAutomationsResponse>;
@@ -1297,6 +1308,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openFederationActivity?: () => Promise<void>;
   setFederationActivityTopmost?: (enabled: boolean) => Promise<boolean>;
   readOutpostHostPolicy?: (request: ReadOutpostHostPolicyRequest) => Promise<ReadOutpostHostPolicyResponse>;
+  readOutpostModelProxies?: () => Promise<ReadOutpostModelProxiesResponse>;
+  reconcileOutpostModelProxies?: (options?: { retry: boolean }) => Promise<ReadOutpostModelProxiesResponse>;
+  setOutpostModelProxyPlaceholder?: (
+    request: SetOutpostModelProxyPlaceholderRequest,
+  ) => Promise<SetOutpostModelProxyPlaceholderResponse>;
   readFederationHealth?: (
     request?: ReadFederationHealthRequest,
   ) => Promise<ReadFederationHealthResponse>;
@@ -1759,6 +1775,21 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openResourceCheckoutsWindow?: (focus?: ResourceCheckoutsWindowFocus) => Promise<void>;
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
   openFactoryWindow?: () => Promise<void>;
+  /**
+   * Factory window: open a Settings section in the main window. `{ tracker,
+   * returnState }` connects that tracker, holding Factory's place so Settings
+   * can offer the way back; `{ destination }` opens that section (Director
+   * voice) with no way back.
+   */
+  openFactorySettings?: (request: FactoryOpenSettingsRequest) => Promise<void>;
+  /** Main window: the Factory place Settings' "Back to Factory" bar returns to. */
+  readFactorySettingsReturn?: () => Promise<FactoryReturnState | null>;
+  /** Main window: return to Factory (`true`) or forget the way back (`false`). */
+  completeFactorySettingsReturn?: (returnToFactory: boolean) => Promise<void>;
+  /** Factory window: the place to restore after a Settings detour, exactly once. */
+  takeFactorySettingsRestore?: () => Promise<FactoryReturnState | null>;
+  /** Main says a Settings place is ready for this already-open Factory window to take. */
+  onFactorySettingsRestoreReady?: (callback: () => void) => () => void;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
   mergeFactoryPullRequest?: (request: FactoryMergeRequest) => Promise<FactoryMergeResult>;
   listFactoryQueueSnoozes?: () => Promise<FactoryQueueSnoozeRecord[]>;
@@ -1789,6 +1820,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   readFactoryLinearScopeOptions?: (teamKey?: string) => Promise<FactoryLinearScopeOptions>;
+  readFactoryAtlassianScopeOptions?: (site?: string) => Promise<FactoryAtlassianScopeOptions>;
   openFactoryThread?: (reference: string) => Promise<void>;
   onFactoryUiCommand?: (
     callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,
@@ -2620,6 +2652,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
       sidebarTextSize: DesktopTextSize;
       transcriptTextSize: DesktopTextSize;
       calmMotion: boolean;
+      fonts: DesktopAppearanceFonts;
     }) => void,
   ) => () => void;
   onSettingsRuntimeChanged?: (

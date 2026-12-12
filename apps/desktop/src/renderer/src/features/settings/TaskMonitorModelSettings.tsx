@@ -99,6 +99,7 @@ export function TaskMonitorModelSettings(props: {
     >
       <div className="settings-fields">
         <SettingsField
+          layout="trailing"
           label="Monitor model"
           sub={current?.source === "helper" ? "Runs on Codex." : `Runs on ${props.providerLabel}.`}
           control={

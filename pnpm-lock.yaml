@@ -203,7 +203,7 @@ patchedDependencies:
   '@electron/asar@3.4.1': 832c534c00593f13ae821ffa133ff244413c5317940f92dd3848e8b510f60186
   '@sigstore/core@4.0.1': 114fda379171cf845319631cc801b3ee84fc2b10b7a95e19bd05bc626f050947
   '@tufjs/models@5.0.0': cda0010163043e933ba6f86a04f2852496a944bf384d5bae3cea219e226ff6dc
-  dependency-cruiser@18.7.0: 3dc013a6f77340d0636e61a84c656eaa5d5c0c849d3b9ed4f6d5bea2714f0eb0
+  dependency-cruiser@18.9.1: a75e5e1eb3d3b263b40fa9af4f5e238baa6a2a4cffd59d5ff69b8a781e0dd4a6
   dir-compare@4.2.0: c710b5253a5a38b5f100c39da679af788635c08dafbb94f46079142420c372c6
   glob@7.2.3: a3adbd52146b551c396de60757d254b6a90c1f4dec601cb652096ca65ca0a617
   khroma@2.1.0: 2d947e3babbdfcfad137cbccca33429445e6e185c1c94a32039fe95af34623c7
@@ -222,8 +222,8 @@ importers:
         specifier: ^24.12.4
         version: 24.19.2
       dependency-cruiser:
-        specifier: ^18.0.0
-        version: 18.7.0(patch_hash=3dc013a6f77340d0636e61a84c656eaa5d5c0c849d3b9ed4f6d5bea2714f0eb0)
+        specifier: ^18.9.1
+        version: 18.9.1(patch_hash=a75e5e1eb3d3b263b40fa9af4f5e238baa6a2a4cffd59d5ff69b8a781e0dd4a6)
       esbuild:
         specifier: 0.28.1
         version: 0.28.1
@@ -3291,6 +3291,10 @@ packages:
     resolution: {integrity: sha512-z67u4ZhzCL/Tydu1lJARtEZYWbWaN7oYLHbsuzocr6y4N6WZAagG3RQ4FW61V1/0+jImpj293XfrcYnd1qxtPg==}
     engines: {node: '>=22.12.0'}
 
+  commander@15.1.0:
+    resolution: {integrity: sha512-cgnQ88TRrWcC7pVq46RzJVRMktu3W2RcbnoidnfBsl1bmDCBwJS/udcIZpKoCrbAYYaCqsz1yZCVIgbIaU3ddQ==}
+    engines: {node: '>=22.12.0'}
+
   commander@5.1.0:
     resolution: {integrity: sha512-P0CysNDQ7rtVw4QIQtm+MRxV66vKFSvlsQvGYXZWR3qFU0jlMKHZZZgw8e+8DSah4UDKMqnknRDQz+xuQXQ/Zg==}
     engines: {node: '>= 6'}
@@ -3576,8 +3580,8 @@ packages:
     resolution: {integrity: sha512-g7nH6P6dyDioJogAAGprGpCtVImJhpPk/roCzdb3fIh61/s/nPsfR6onyMwkCAR/OlC3yBC0lESvUoQEAssIrw==}
     engines: {node: '>= 0.8'}
 
-  dependency-cruiser@18.7.0:
-    resolution: {integrity: sha512-WexT4OswA6Gy86ms2J7SJ4FJscN43dyS+i5skpbtXlPTFQW4yWbontjFip1TOBAVnc+U+9zdH0a56YTRZX/IGw==}
+  dependency-cruiser@18.9.1:
+    resolution: {integrity: sha512-lZMYHa2KCOL5HH6meS+MDiyhfjQmx2eDh3zx//QEjkiAEwbmS4lu0gfklRuHy1vUXMR2/IqfaZ+6FFuGC5gU6Q==}
     engines: {node: ^22||^24||>=26}
     hasBin: true
 
@@ -3709,6 +3713,10 @@ packages:
 
   enhanced-resolve@5.26.0:
     resolution: {integrity: sha512-9vhedylFonb2YGogzUKX6+Ja72gOJbN1QHAqdrvqLwhdl/QWbKopzoUC9EbQNVsAns/bx/4uyqalrQAoy1IByw==}
+    engines: {node: '>=10.13.0'}
+
+  enhanced-resolve@5.27.2:
+    resolution: {integrity: sha512-Cpp3nuaI7ZdgEsvVP6zzk08uxrfGTSUnDwijv6PZfe8qHjcUYv5X9bJF71WTt5HwOeaeVandf9zACK4jcWroNw==}
     engines: {node: '>=10.13.0'}
 
   entities@6.0.1:
@@ -4233,6 +4241,10 @@ packages:
 
   ignore@7.0.12:
     resolution: {integrity: sha512-/8UvqAPU9DGTI9k4mxtf49U37Isfwr8Uts96+SBHIkFxPJnHS0Ew4f00sM4Scd8V8EjM0jUNtVDdv1kPdt35lg==}
+    engines: {node: '>= 4'}
+
+  ignore@7.0.17:
+    resolution: {integrity: sha512-0c3zcBRlWmcKhcIQWckzkYncJRv5HHB8O32wO/FcWL8DDXWDJgiEF6SX9ThbTv5h/eZ+xJK+VvDjjQ+cQJhp3Q==}
     engines: {node: '>= 4'}
 
   import-meta-resolve@4.2.0:
@@ -5562,6 +5574,11 @@ packages:
 
   semver@7.8.5:
     resolution: {integrity: sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==}
+    engines: {node: '>=10'}
+    hasBin: true
+
+  semver@7.8.6:
+    resolution: {integrity: sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==}
     engines: {node: '>=10'}
     hasBin: true
 
@@ -8614,6 +8631,8 @@ snapshots:
 
   commander@15.0.0: {}
 
+  commander@15.1.0: {}
+
   commander@5.1.0: {}
 
   commander@7.2.0: {}
@@ -8907,16 +8926,16 @@ snapshots:
 
   depd@2.0.0: {}
 
-  dependency-cruiser@18.7.0(patch_hash=3dc013a6f77340d0636e61a84c656eaa5d5c0c849d3b9ed4f6d5bea2714f0eb0):
+  dependency-cruiser@18.9.1(patch_hash=a75e5e1eb3d3b263b40fa9af4f5e238baa6a2a4cffd59d5ff69b8a781e0dd4a6):
     dependencies:
       acorn: 8.19.0
       acorn-jsx: 5.3.2(acorn@8.19.0)
       acorn-jsx-walk: 2.0.0
       acorn-loose: 8.5.2
       acorn-walk: 8.3.5
-      commander: 15.0.0
-      enhanced-resolve: 5.26.0
-      ignore: 7.0.12
+      commander: 15.1.0
+      enhanced-resolve: 5.27.2
+      ignore: 7.0.17
       interpret: 3.1.1
       is-installed-globally: 1.0.1
       json5: 2.2.3
@@ -8924,7 +8943,7 @@ snapshots:
       prompts: 2.4.2
       rechoir: 0.8.0
       safe-regex: 2.1.1
-      semver: 7.8.5
+      semver: 7.8.6
       tsconfig-paths-webpack-plugin: 4.2.0
       watskeburt: 6.0.0
 
@@ -9122,6 +9141,11 @@ snapshots:
       once: 1.4.0
 
   enhanced-resolve@5.26.0:
+    dependencies:
+      graceful-fs: 4.2.11
+      tapable: 2.3.3
+
+  enhanced-resolve@5.27.2:
     dependencies:
       graceful-fs: 4.2.11
       tapable: 2.3.3
@@ -9870,6 +9894,8 @@ snapshots:
   ignore@5.3.2: {}
 
   ignore@7.0.12: {}
+
+  ignore@7.0.17: {}
 
   import-meta-resolve@4.2.0: {}
 
@@ -11585,6 +11611,8 @@ snapshots:
   semver@7.7.4: {}
 
   semver@7.8.5: {}
+
+  semver@7.8.6: {}
 
   send@1.2.1(supports-color@7.2.0):
     dependencies:

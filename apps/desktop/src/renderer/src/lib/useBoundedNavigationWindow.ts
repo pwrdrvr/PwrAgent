@@ -11,6 +11,7 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "./desktop-api";
+import { readRendererFederationLabel } from "./federation-window";
 import { federationTargetsEqual } from "./federated-thread-events";
 import {
   addVisibleMountedOwnerDemand,
@@ -310,7 +311,7 @@ export function useBoundedNavigationWindow(params: Demand & {
         const peer = event.notification.params as { instanceId: string; status: string; unavailableReason?: string };
         if (target?.scope !== "remote" || target.instanceId !== peer.instanceId) return;
         const next = { target: JSON.stringify(target), connected: peer.status === "connected",
-          error: peer.status === "connected" ? undefined : peer.unavailableReason ?? `Federation peer ${peer.instanceId} is ${peer.status}.` };
+          error: peer.status === "connected" ? undefined : peer.unavailableReason ?? `${readRendererFederationLabel() ?? "The remote peer"} is ${peer.status}.` };
         if (!next.connected) controllerRef.current?.invalidate();
         setConnection((previous) => previous?.target === next.target && previous.connected === next.connected && previous.error === next.error ? previous : next);
         return;

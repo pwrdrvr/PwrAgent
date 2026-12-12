@@ -252,6 +252,7 @@ before you start a thread. The workspace root is always listed, as
 - For research with an untrusted model and no network, use the bundled
   `outpost-security-research` skill
   (`apps/desktop/src/main/agent-tools/skills/outpost-security-research/`). It
-  adds an internal Docker network, a model key proxy on the host, and scripts
-  that move repositories and dependencies in without giving the container a
-  route out.
+  pairs an internal Docker network and read-only egress relay with host
+  PwrAgent's durable in-process Outpost Model Proxies (**Settings → Federation →
+  Outpost Proxies**, backed by host Secure Storage) so keys never enter the
+  container and proxy listeners never depend on disposable worktrees.

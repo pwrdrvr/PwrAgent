@@ -7,6 +7,7 @@ import { createOpenThreadInUi } from "./native-voice/open-thread-in-ui";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { createStorageMaintenanceView } from "./storage-maintenance-window";
 import { app, BrowserWindow, dialog, nativeImage, safeStorage, shell } from "electron";
+import { openExternal, openPath } from "./open-external";
 import type { OwnerHostServices } from "../owner-host";
 import { broadcastAppearanceChange } from "./appearance-broadcast";
 import { syncThemedDockIcon } from "./themed-dock-icon";
@@ -16,6 +17,7 @@ import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
 import { getDesktopNotificationService } from "./notifications/desktop-notification-service";
 import { cancelAppUpdateDownload, checkForAppUpdatesNow, downloadAppUpdate, installDownloadedAppUpdate, readAppUpdateStateToken, readAppUpdateStatus, readMessagingInstallTarget, reserveAppUpdateQuit, subscribeAppUpdateNotices } from "./auto-updater";
 import { getCurrentQuitBlockers, requestQuit } from "./quit-manager";
+import { relaunchDesktop } from "./desktop-relaunch";
 import { sendStarMapCommand } from "./star-map/star-map-command-bus";
 import { readStarMapView } from "./star-map/star-map-view-registry";
 import { sendFactoryUiCommand } from "./factory-command-bus";
@@ -43,13 +45,13 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       getVersion: () => app.getVersion(),
       get isPackaged() { return app.isPackaged; },
       getPath: (name) => app.getPath(name),
-      relaunch: () => app.relaunch(),
+      relaunch: relaunchDesktop,
       quit: () => app.quit(),
     },
     secrets: tagSecretEncryption(safeStorage, "desktop-safe-storage"),
     links: {
-      openExternal: (url) => shell.openExternal(url),
-      openPath: (path) => shell.openPath(path),
+      openExternal: (url) => openExternal(url),
+      openPath,
       showItemInFolder: (path) => shell.showItemInFolder(path),
       trashItem: (path) => shell.trashItem(path),
     },
@@ -85,7 +87,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       noLink: true,
     });
     if (response === 1) {
-      await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork");
+      await openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork");
     }
   },
     },

@@ -174,12 +174,18 @@ export const TranscriptLaunchedTodo = memo(function TranscriptLaunchedTodo(
           />
         ) : (
           <span className="chip thread-chip">
-            #{presentation.linkRef.fallbackLabel.replace(/^#/, "")}
+            {/* An ellipsis applies to a label element, never to text sitting
+                directly in the flex chip. */}
+            <span className="thread-chip__label" dir="auto">
+              #{presentation.linkRef.fallbackLabel.replace(/^#/, "")}
+            </span>
           </span>
         )}
         {presentation.statusChipLabel ? (
           <RailStatusChip alert tone="error">
-            {presentation.statusChipLabel}
+            <span className="transcript-launched-todo__status-label">
+              {presentation.statusChipLabel}
+            </span>
           </RailStatusChip>
         ) : null}
         <span className="transcript-launched-todo__meta">

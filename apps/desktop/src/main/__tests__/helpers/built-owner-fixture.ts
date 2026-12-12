@@ -119,12 +119,14 @@ export async function buildOwnerFixture(
         export const broadcastAgentEvent = () => {}, broadcastCodexEnvironmentSetupProgress = () => {}, broadcastAppearanceChange = () => {}, syncThemedDockIcon = () => {};
         export const requestShowThread = () => {}, requestOpenThreadMaintenance = () => false;
         export const checkForAppUpdatesNow = () => {}, installDownloadedAppUpdate = () => {}, readAppUpdateStatus = () => {}, requestQuit = () => {};
+        export const relaunchDesktop = () => { throw new Error("The built owner fixture cannot relaunch the desktop"); };
         export const readAppUpdateStateToken = () => "fixture", reserveAppUpdateQuit = () => () => {};
         export const readMessagingInstallTarget = () => undefined, getCurrentQuitBlockers = () => ({ count: 0 });
         export const subscribeAppUpdateNotices = () => () => {};
         export const downloadAppUpdate = () => {}, cancelAppUpdateDownload = () => ({ canceled: false });
         export const sendStarMapCommand = () => {}, readStarMapView = () => {}, readOperatorFocus = () => {}, sendFactoryUiCommand = async () => undefined;
-        export const integratedTerminalOutputSource = () => undefined;`, loader: "js" }));
+        export const integratedTerminalOutputSource = () => undefined;
+        export const openExternal = async () => {}, openPath = async () => "";`, loader: "js" }));
       builder.onResolve({ filter: /acp-instance-discovery$/ }, () => ({ path: "acp", namespace: "no-installed-agents" }));
       builder.onLoad({ filter: /.*/, namespace: "no-installed-agents" }, () => ({ contents: "export const discoverLocalAcpAgentRecords = async () => [];", loader: "js" }));
     }

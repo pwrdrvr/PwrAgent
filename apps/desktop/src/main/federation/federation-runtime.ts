@@ -49,6 +49,14 @@ import { OUTPOST_HOST_POLICY_CAPABILITY, OUTPOST_HOST_POLICY_METHOD, type Federa
   type ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
 import { decodeOutpostHostPolicy, OUTPOST_HOST_POLICY_METHOD_CAPABILITIES, projectOutpostHostPolicy,
   registerOutpostHostPolicyHandler } from "./outpost-host-policy";
+import {
+  expandOutpostProxyGrants,
+  OutpostModelProxyManager,
+  type OutpostModelProxyPeerCheck,
+} from "./outpost-model-proxy-manager";
+import { OUTPOST_SYNC_CAPABILITY, OUTPOST_SYNC_METHOD, OutpostModelSync, registerOutpostModelSync,
+  type ProxyDeclaration } from "./outpost-model-sync";
+import type { OutpostModelProxyRuntimeSnapshot } from "@pwragent/shared/outpost-model-proxy";
 import { applicationHost as app, getOwnerHostServices, type RendererEventSink } from "../owner-host";
 import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
 import { installOwnerEgressPolicy } from "./owner-egress-policy";
@@ -336,6 +344,7 @@ import {
   isFederationInstanceId,
   isFederationEventClass,
   formatFederationPeerDisplayLabel,
+  formatFederationPeerShortDisplayLabel,
   formatFederationPeerTargetLabels,
   isRemoteFederationTarget,
   type FederationRemoteTarget,
@@ -545,6 +554,7 @@ import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
   TurnInputViewers,
   mountCreatedThreadOnTurnViewers,
+  type CreatedThreadPublication,
   startTurnInputOutcome,
   steerInputOutcome,
   type CreatedThread,
@@ -605,6 +615,7 @@ import { FederatedSearchService } from "./federated-search-service";
 import {
   collectFederationHostInfo,
   collectFederationLoadStatus,
+  readOrCreateFederationMachineId,
 } from "./federation-host-info";
 import { defaultInstanceLabel } from "./federation-instance-label";
 import {
@@ -713,9 +724,9 @@ const log = getMainLogger("pwragent:federation-runtime");
 export class FederationNavigationUpgradeRequiredError extends Error {
   readonly code = "navigation_upgrade_required";
 
-  constructor(instanceId: FederationInstanceId) {
+  constructor(label: string) {
     super(
-      `Federation peer ${instanceId} does not support bounded navigation reads. Upgrade that peer before browsing its threads.`,
+      `${label} does not support bounded navigation reads. Upgrade that peer before browsing its threads.`,
     );
     this.name = "FederationNavigationUpgradeRequiredError";
   }
@@ -725,12 +736,6 @@ export class FederationNavigationUpgradeRequiredError extends Error {
 function peerThreadPullRequestMergeDeps() {
   return desktopThreadPullRequestMergeDeps(async (thread) => await getDesktopBackendRegistry()
     .refreshOwnedThreadPullRequests({ backend: thread.backend, threadId: thread.threadId, trigger: "user" }));
-}
-
-function navigationUpgradeRequired(
-  instanceId: FederationInstanceId,
-): FederationNavigationUpgradeRequiredError {
-  return new FederationNavigationUpgradeRequiredError(instanceId);
 }
 
 export function navigationWireResponseThreadCount(
@@ -879,6 +884,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "peer_roles_v1",
   "member_role_declaration_v1",
   OUTPOST_HOST_POLICY_CAPABILITY,
+  OUTPOST_SYNC_CAPABILITY,
   "contained_messaging_upload_v1",
   // Federation is a same-operator trust domain and turn_control already
   // permits code execution via agent turns, so the direct shell defaults to
@@ -921,6 +927,8 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_pull_request_merge_v1",
   "thread_dependencies_v1",
   "thread_dependency_provenance_v1",
+  "thread_dependency_notices_v1",
+  "thread_dependency_turns_v1",
   "thread_research",
   "agent_notifications",
   "thread_settle_snooze",
@@ -1709,6 +1717,18 @@ export class DesktopFederationRuntime {
     return undefined;
   }
 
+  async prepareFactoryLocalIdentity(): Promise<void> {
+    this.ensureLocalInstanceId();
+    this.factoryLocalMachineId = await readOrCreateFederationMachineId();
+  }
+
+  factoryLocalIdentity(): { instanceId: FederationInstanceId; machineId?: string } {
+    return {
+      instanceId: this.ensureLocalInstanceId(),
+      machineId: this.factoryLocalMachineId ?? this.localHostInfo?.machineId,
+    };
+  }
+
   private durableTurnRequests?: DurableTurnRequestService;
   private unsubscribeDurableTurnEvents?: () => void;
   /** Which peer viewers sent input to each running turn on this owner. */
@@ -1772,7 +1792,7 @@ export class DesktopFederationRuntime {
     }
   }
 
-  private connectedOwnerGrants(instanceId: FederationInstanceId): readonly FederationCapability[] | undefined {
+  connectedOwnerGrants(instanceId: FederationInstanceId): readonly FederationCapability[] | undefined {
     if (instanceId === this.localInstanceId) return undefined;
     const direct = this.router?.getConnection(instanceId);
     if (direct) return direct.capabilities;
@@ -1901,6 +1921,7 @@ export class DesktopFederationRuntime {
   private instanceLabel?: string;
   private instanceNotes?: string;
   private localHostInfo?: FederationHostInfo;
+  private factoryLocalMachineId?: string;
   private listenUrl?: string;
   private gatewayUrl?: string;
   private gatewayInstanceId?: FederationInstanceId;
@@ -1988,6 +2009,28 @@ export class DesktopFederationRuntime {
   private ptyService?: FederationPtyService;
   private services?: FederationServices;
   private readonly serviceForwarder = new FederationServiceForwarder();
+  private readonly outpostSync = new OutpostModelSync(async (peer, rows) => {
+    if (!this.canProvisionOutpost(peer)) return "failed";
+    return await this.rpcFor({ scope: "remote", instanceId: peer }).request({
+      method: OUTPOST_SYNC_METHOD, params: rows, timeoutMs: 10_000,
+    });
+  }, () => this.publishHealthChanged());
+
+  private readonly outpostModelProxyManager = new OutpostModelProxyManager({
+    readConfigs: () => this.readConfiguredOutpostModelProxies(),
+    readPlaceholder: (proxyId) =>
+      getDesktopSettingsService().readOutpostModelProxyPlaceholder(proxyId),
+    readPlaceholders: () =>
+      getDesktopSettingsService().prepareOutpostModelProxyPlaceholders(true, this.enrolledOutposts()),
+    sync: (byPeer) => this.syncOutpostProxies(byPeer),
+    provisioning: (peer, id) => this.outpostSync.snapshot(peer, id),
+    resolveApiKey: (proxy) =>
+      getDesktopSettingsService().resolveOutpostModelProxyApiKey(proxy),
+    readFederationGate: () => this.readOutpostModelProxyGate(),
+    authorizePeer: (peerId) => this.authorizeOutpostModelProxyPeer(peerId),
+    log: (event, fields) => log.info("outpost model proxy", { event, ...fields }),
+    onStatusChanged: () => this.publishHealthChanged(),
+  });
   private readonly serviceViews = new Map<number, { viewId: string; instanceId: string; thread: ServiceThread }>();
   private releaseWorktreeTerminalOwner?: () => void;
   private filePushReceiver?: FederationFilePushReceiver;
@@ -2393,6 +2436,7 @@ export class DesktopFederationRuntime {
     platform?: string;
   } {
     const host = this.localHostInfo;
+    const machineId = this.factoryLocalMachineId ?? host?.machineId;
     const isOutpost = host?.outpost?.kind === "outpost";
     const effectiveRole: FederationPeerRole = localMemberRole();
     const isContainedOutpost = isOutpost && effectiveRole === "contained";
@@ -2400,7 +2444,7 @@ export class DesktopFederationRuntime {
     const isInteractive = !isAlwaysOn && Boolean(process.versions.electron);
     return {
       instanceId: this.knownLocalInstanceId() ?? "local",
-      ...(host?.machineId ? { machineId: host.machineId } : {}),
+      ...(machineId ? { machineId } : {}),
       isOutpost,
       effectiveRole,
       isContainedOutpost,
@@ -2469,17 +2513,17 @@ export class DesktopFederationRuntime {
     target: FederationRemoteTarget,
   ): void {
     const id = target.instanceId;
-    if (id === this.localInstanceId) throw new FederationPeerUnavailableError(id);
+    if (id === this.localInstanceId) throw this.peerUnavailable(id);
     const direct = this.router?.getConnection(id);
     const peer = direct ? { status: "connected", navigationQueryProtocol: direct.navigationQueryProtocol }
       : this.navigationPeer(id);
     // Remembered metadata is not a protocol negotiation. During reconnect the
     // peer may still carry the previous process's capabilities.
     if (!peer || peer.status !== "connected") {
-      throw new FederationPeerUnavailableError(target.instanceId);
+      throw this.peerUnavailable(target.instanceId);
     }
     if (peer.navigationQueryProtocol !== 2) {
-      throw navigationUpgradeRequired(target.instanceId);
+      throw this.navigationUpgradeRequired(target.instanceId);
     }
   }
 
@@ -2538,6 +2582,8 @@ export class DesktopFederationRuntime {
     this.parked = false;
     this.shortNames.dispose();
     await this.cloudflareGateway.stop();
+    this.outpostSync.reset();
+    await this.outpostModelProxyManager.stop();
     this.connectionAttempt = undefined;
     for (const peer of this.shutdown.snapshot()) this.shutdown.disconnected(peer.instanceId);
     this.connectionGeneration += 1;
@@ -2910,7 +2956,160 @@ export class DesktopFederationRuntime {
     if (this.sessionEnabledOverride === false) {
       health.unavailableReason = "Federation is stopped for this app instance.";
     }
+    const outpostModelProxies = this.outpostModelProxyManager.snapshot().proxies;
+    if (outpostModelProxies.length > 0) {
+      health.outpostModelProxies = outpostModelProxies;
+    }
     return health;
+  }
+
+  readOutpostModelProxies(): OutpostModelProxyRuntimeSnapshot {
+    return this.outpostModelProxyManager.snapshot();
+  }
+
+  async reconcileOutpostModelProxies(retry = false): Promise<OutpostModelProxyRuntimeSnapshot> {
+    if (retry) this.outpostSync.retry();
+    return await this.outpostModelProxyManager.reconcile();
+  }
+
+  private readOutpostModelProxyGate():
+    | { allowed: true }
+    | { allowed: false; reason: "federation_disabled" | "standby"; detail: string } {
+    const config = this.readRuntimeConfig();
+    if (localMemberRole() === "contained") {
+      return { allowed: false, reason: "federation_disabled", detail: "Only a full host can serve Outpost model proxies." };
+    }
+    if (config.mode === "disabled") {
+      return {
+        allowed: false,
+        reason: "federation_disabled",
+        detail: "Federation is disabled. Enable Federation (gateway, client, or dual) so host PwrAgent can authorize the Outpost.",
+      };
+    }
+    if (isAppStateInitialized()) {
+      const lease = getExistingRuntimeFederationLeaseCoordinator()?.snapshot();
+      if (lease && !lease.leaseHeld && lease.disabledReasonKind === "lease_held") {
+        return {
+          allowed: false,
+          reason: "standby",
+          detail: "Another active PwrAgent instance for this profile holds the Federation lease and serves this proxy.",
+        };
+      }
+    }
+    if (this.stopping) {
+      return {
+        allowed: false,
+        reason: "federation_disabled",
+        detail: "Federation runtime is stopped.",
+      };
+    }
+    return { allowed: true };
+  }
+
+  private authorizeOutpostModelProxyPeer(peerId: string): OutpostModelProxyPeerCheck {
+    const enrolled = isAppStateInitialized()
+      ? this.store().getPeer(peerId)
+      : undefined;
+    if (enrolled) {
+      const revoked = enrolled.status === "revoked" || Boolean(enrolled.revokedAt);
+      if (revoked) {
+        return {
+          authorized: false,
+          code: "peer_revoked",
+          label: enrolled.label,
+          role: enrolled.permissionRole,
+          connected: false,
+        };
+      }
+      return {
+        authorized: true,
+        label: enrolled.label,
+        role: enrolled.permissionRole,
+        connected: Boolean(this.router?.getConnection(peerId)) || enrolled.status === "connected",
+      };
+    }
+    const sibling = this.remotePeerDirectory.get(peerId);
+    if (sibling) {
+      const revoked = sibling.status === "revoked" || Boolean(sibling.revokedAt);
+      if (revoked) {
+        return {
+          authorized: false,
+          code: "peer_revoked",
+          label: sibling.label,
+          role: sibling.permissionRole,
+          connected: false,
+        };
+      }
+      return {
+        authorized: true,
+        label: sibling.label,
+        role: sibling.permissionRole,
+        connected: sibling.status === "connected",
+      };
+    }
+    return { authorized: false, code: "peer_not_enrolled" };
+  }
+
+  private enrolledOutposts(): string[] {
+    if (!isAppStateInitialized()) return [];
+    return this.store().listPeers().filter((peer) =>
+      peer.host?.outpost?.kind === "outpost" && !peer.revokedAt && peer.status !== "revoked"
+      && peer.id !== this.gatewayInstanceId).map((peer) => peer.id);
+  }
+
+  private canProvisionOutpost(id: string): boolean {
+    if (localMemberRole() !== "full" || !isAppStateInitialized() || !this.readOutpostModelProxyGate().allowed
+      || id === this.gatewayInstanceId || !this.router?.getConnection(id)?.capabilities.includes(OUTPOST_SYNC_CAPABILITY)) {
+      return false;
+    }
+    const peer = this.store().getPeer(id);
+    return peer?.host?.outpost?.kind === "outpost" && !peer.revokedAt && peer.status !== "revoked";
+  }
+
+  private syncOutpostProxies(byPeer: Map<string, ProxyDeclaration[]>): void {
+    if (!isAppStateInitialized() || localMemberRole() !== "full") return;
+    // Even an empty snapshot matters when the last grant was removed offline.
+    const enrolled = new Set(this.enrolledOutposts());
+    for (const id of enrolled) {
+      const connection = this.router?.getConnection(id);
+      this.outpostSync.update(id, !connection ? "offline"
+        : this.canProvisionOutpost(id) ? byPeer.get(id) ?? [] : "manual", connection);
+    }
+    for (const id of byPeer.keys()) {
+      if (!enrolled.has(id)) this.outpostSync.update(id, "manual");
+    }
+  }
+
+  private readConfiguredOutpostModelProxies() {
+    try {
+      const settings = getDesktopSettingsService();
+      const proxies = settings.resolveOutpostModelProxies?.() ?? [];
+      return expandOutpostProxyGrants(proxies, settings.resolveCodexModelProviders?.() ?? [],
+        proxies.some((proxy) => proxy.allOutposts) ? this.enrolledOutposts() : []);
+    } catch {
+      return [];
+    }
+  }
+
+  private scheduleOutpostModelProxyReconcileIfConfigured(
+    affectedPeerIds?: Iterable<string>,
+  ): void {
+    const configured = this.readConfiguredOutpostModelProxies();
+    if (configured.length === 0 && !this.outpostModelProxyManager.snapshot().proxies.length) {
+      return;
+    }
+    if (affectedPeerIds !== undefined) {
+      const affected = affectedPeerIds instanceof Set ? affectedPeerIds : new Set(affectedPeerIds);
+      if (affected.size === 0 || (!configured.some((proxy) => affected.has(proxy.authorizedPeerId))
+        && !this.outpostModelProxyManager.snapshot().proxies.some((proxy) => affected.has(proxy.authorizedPeerId)))) {
+        return;
+      }
+    }
+    void this.reconcileOutpostModelProxies().catch((error) => {
+      log.warn("outpost model proxy reconcile failed", {
+        error: redactFederationDiagnostic(error instanceof Error ? error.message : String(error)),
+      });
+    });
   }
 
   private readClientEnrollment(
@@ -3126,6 +3325,7 @@ export class DesktopFederationRuntime {
       method: FEDERATION_PEER_ROLE_CHANGED_METHOD, params: { role }, protocolVersion: FEDERATION_PROTOCOL_VERSION,
       sourceInstanceId: this.ensureLocalInstanceId(), targetInstanceId: peerId, createdAt: Date.now() });
     this.broadcastPeerDirectory();
+    this.scheduleOutpostModelProxyReconcileIfConfigured([peerId]);
     return publicPeerSummary(this.store().getPeer(peerId)!);
   }
 
@@ -3148,6 +3348,7 @@ export class DesktopFederationRuntime {
         .catch((error) => log.warn("Could not clean up Codex goals after peer access was revoked", { peerId, error }));
     }
     this.remotePeerDirectory.delete(peerId);
+    this.scheduleOutpostModelProxyReconcileIfConfigured([peerId]);
     this.publishPeerStatus(peerId, "revoked");
     this.broadcastPeerDirectory();
     // Free the revoked instance's celestial icon and propagate the removal
@@ -3724,7 +3925,7 @@ export class DesktopFederationRuntime {
           )
         ) {
           throw new Error(
-            `Federation instance ${target.instanceId} does not support binary turn attachments.`,
+            `${this.peerErrorLabel(target.instanceId)} does not support binary turn attachments.`,
           );
         }
         return await prepareOutgoingFederationTurnInput({
@@ -3922,7 +4123,15 @@ export class DesktopFederationRuntime {
     this.services ??= new FederationServices({
       instanceId: this.ensureLocalInstanceId(),
       allowForwarding: () => this.receiverPermissions().portForwarding,
-      blockedPorts: () => [getDesktopSettingsService().readFederationConfig().listenPort ?? 47830],
+      blockedPorts: () => {
+        const ports = new Set<number>([
+          getDesktopSettingsService().readFederationConfig().listenPort ?? 47830,
+        ]);
+        for (const port of this.outpostModelProxyManager.activeAndConfiguredPorts()) {
+          ports.add(port);
+        }
+        return [...ports];
+      },
       threadExists: async (thread) => await getDesktopBackendRegistry().isThreadActiveForService(thread),
     });
     return this.services;
@@ -4137,7 +4346,7 @@ export class DesktopFederationRuntime {
         const rpc = this.rpcFor(target);
         const didDisconnect = (): boolean => this.rpcByPeer.get(target.instanceId) !== rpc;
         return { rpc, didDisconnect, send: async (envelope) => {
-          if (didDisconnect()) throw new FederationPeerUnavailableError(target.instanceId);
+          if (didDisconnect()) throw this.peerUnavailable(target.instanceId);
           await this.sendEnvelopeToTargetWithBackpressure(target.instanceId, envelope);
         } };
       },
@@ -4252,7 +4461,7 @@ export class DesktopFederationRuntime {
     }
     const backend = this.remoteBackend(target);
     if (!backend.getNavigationQueryPage) {
-      throw navigationUpgradeRequired(target.instanceId);
+      throw this.navigationUpgradeRequired(target.instanceId);
     }
     const ownerRequest = navigationRequestForOwner(request, target);
     let page: FederationNavigationPageResult;
@@ -4260,7 +4469,7 @@ export class DesktopFederationRuntime {
       page = await backend.getNavigationQueryPage(ownerRequest, rpcOptions);
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
-        throw navigationUpgradeRequired(target.instanceId);
+        throw this.navigationUpgradeRequired(target.instanceId);
       }
       throw error;
     }
@@ -4352,7 +4561,7 @@ export class DesktopFederationRuntime {
     try {
       return await this.remoteBackend(target).markNavigationDirectorySeen(ownerRequest);
     } catch (error) {
-      if (hasFederationErrorCode(error, "method_not_found")) throw navigationUpgradeRequired(target.instanceId);
+      if (hasFederationErrorCode(error, "method_not_found")) throw this.navigationUpgradeRequired(target.instanceId);
       throw error;
     }
   }
@@ -4363,7 +4572,7 @@ export class DesktopFederationRuntime {
     try {
       return await this.remoteBackend(target).removeNavigationDirectory(ownerRequest);
     } catch (error) {
-      if (hasFederationErrorCode(error, "method_not_found")) throw navigationUpgradeRequired(target.instanceId);
+      if (hasFederationErrorCode(error, "method_not_found")) throw this.navigationUpgradeRequired(target.instanceId);
       throw error;
     }
   }
@@ -4375,12 +4584,12 @@ export class DesktopFederationRuntime {
   ): Promise<NavigationLaunchpadConfigResponse> {
     this.assertRemoteNavigationQueryProtocol(target);
     const backend = this.remoteBackend(target);
-    if (!backend.getNavigationLaunchpadConfig) throw navigationUpgradeRequired(target.instanceId);
+    if (!backend.getNavigationLaunchpadConfig) throw this.navigationUpgradeRequired(target.instanceId);
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     try {
       return await backend.getNavigationLaunchpadConfig(ownerRequest, rpcOptions);
     } catch (error) {
-      if (hasFederationErrorCode(error, "method_not_found")) throw navigationUpgradeRequired(target.instanceId);
+      if (hasFederationErrorCode(error, "method_not_found")) throw this.navigationUpgradeRequired(target.instanceId);
       throw error;
     }
   }
@@ -4393,7 +4602,7 @@ export class DesktopFederationRuntime {
     this.assertRemoteNavigationQueryProtocol(target);
     const backend = this.remoteBackend(target);
     if (!backend.getNavigationSelectedDetail) {
-      throw navigationUpgradeRequired(target.instanceId);
+      throw this.navigationUpgradeRequired(target.instanceId);
     }
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     const ownerRef = {
@@ -4408,7 +4617,7 @@ export class DesktopFederationRuntime {
       );
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
-        throw navigationUpgradeRequired(target.instanceId);
+        throw this.navigationUpgradeRequired(target.instanceId);
       }
       throw error;
     }
@@ -4448,7 +4657,7 @@ export class DesktopFederationRuntime {
     this.assertRemoteNavigationQueryProtocol(target);
     const backend = this.remoteBackend(target);
     if (!backend.getNavigationQueueProjection) {
-      throw navigationUpgradeRequired(target.instanceId);
+      throw this.navigationUpgradeRequired(target.instanceId);
     }
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     const ownerRef = {
@@ -4466,7 +4675,7 @@ export class DesktopFederationRuntime {
       };
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
-        throw navigationUpgradeRequired(target.instanceId);
+        throw this.navigationUpgradeRequired(target.instanceId);
       }
       throw error;
     }
@@ -4478,28 +4687,37 @@ export class DesktopFederationRuntime {
     _selectionOverride?: FederationThreadSelection,
     _rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSnapshot> {
-    throw navigationUpgradeRequired(target.instanceId);
+    throw this.navigationUpgradeRequired(target.instanceId);
   }
 
-  /** Identify a failed navigation action without creating an instance identity or requiring a live connection. */
-  navigationActionOwnerLabel(target?: FederationTarget): string {
+  /** Resolve even a disconnected owner without requiring a live connection
+   * or creating a local identity during startup and shutdown. */
+  peerErrorLabel(id: FederationInstanceId): string {
     try {
-      if (target?.scope === "remote") {
-        const peersById = new Map(this.remotePeerDirectory);
-        if (isAppStateInitialized()) {
-          for (const peer of this.store().listPeers({ includeRevoked: true })) peersById.set(peer.id, peer);
-        }
-        const peer = peersById.get(target.instanceId);
-        return peer ? `${formatFederationPeerDisplayLabel(peer)} (${target.instanceId})` : target.instanceId;
+      const peer = (isAppStateInitialized() ? this.store().getPeer(id) : undefined)
+        ?? this.remotePeerDirectory.get(id);
+      if (peer?.label && peer.label !== id) {
+        return formatFederationPeerShortDisplayLabel({
+          ...peer, shortLabel: this.shortNames.shortLabelFor(id, peer.label),
+        });
       }
-      const label = this.readRuntimeConfig().instanceLabel || defaultInstanceLabel();
-      const instanceId = this.localInstanceId
-        ?? (isAppStateInitialized() ? desktopFederationState.read("instanceId") : undefined);
-      return instanceId ? `${label} (${instanceId}, local)` : `${label} (local)`;
     } catch {
-      if (target?.scope === "remote") return target.instanceId;
-      return this.localInstanceId ? `${this.localInstanceId} (local)` : "local instance";
+      // The profile may already be closed when outstanding requests fail.
     }
+    return "Unknown peer";
+  }
+
+  private navigationUpgradeRequired(id: FederationInstanceId): FederationNavigationUpgradeRequiredError {
+    return new FederationNavigationUpgradeRequiredError(this.peerErrorLabel(id));
+  }
+
+  private peerUnavailable(id: FederationInstanceId): FederationPeerUnavailableError {
+    return new FederationPeerUnavailableError(id, `Federation peer “${this.peerErrorLabel(id)}” is not connected.`);
+  }
+
+  navigationActionOwnerLabel(target?: FederationTarget): string {
+    if (target?.scope === "remote") return this.peerErrorLabel(target.instanceId);
+    return "this machine";
   }
 
   private diagnosticInstanceLabel(instanceId: string): string {
@@ -5027,7 +5245,7 @@ export class DesktopFederationRuntime {
       this.assertRemoteNavigationQueryProtocol(target);
       if (!this.remoteTargetSupportsCapability(target, "thread_grouping")
         || !this.remoteTargetSupportsCapability(target, "archive_subthread_promotion_v1")) {
-        throw new Error(`Archive child promotion is unavailable or denied on ${instanceId}.`);
+        throw new Error(`Archive child promotion is unavailable or denied on ${this.peerErrorLabel(instanceId)}.`);
       }
     }
     const apply = async (instanceId: string, dryRun: boolean) => {
@@ -5133,6 +5351,7 @@ export class DesktopFederationRuntime {
           if (leaseGate.disabledReasonKind === "lease_held") {
             this.lastConnectionError = leaseGate.disabledReason;
           }
+          await this.outpostModelProxyManager.reconcile();
           return;
         }
         try {
@@ -5148,6 +5367,7 @@ export class DesktopFederationRuntime {
         return;
       }
       if (mode === "disabled") {
+        await this.outpostModelProxyManager.reconcile();
         return;
       }
       await this.startAfterLeaseAcquired(mode, config);
@@ -5194,6 +5414,7 @@ export class DesktopFederationRuntime {
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
         ...OUTPOST_HOST_POLICY_METHOD_CAPABILITIES,
+        [OUTPOST_SYNC_METHOD]: OUTPOST_SYNC_CAPABILITY,
         [FEDERATION_MEMBER_ROLE_DECLARE_METHOD]: "member_role_declaration_v1",
         [FEDERATION_PROBE_ROUTE_METHOD]: "peer_roles_v1",
         ...FEDERATION_BACKEND_METHOD_CAPABILITIES,
@@ -5231,6 +5452,12 @@ export class DesktopFederationRuntime {
     });
     router.registerHandler(FEDERATION_PEER_ROLE_METHOD, (envelope) => ({ role: this.peerRole(envelope.sourceInstanceId) }));
     registerOutpostHostPolicyHandler(router, () => this.localOutpostHostPolicy());
+    registerOutpostModelSync(router, {
+      pinnedGatewayOnOutpost: () => !this.stopping && this.localHostInfo?.outpost?.kind === "outpost"
+        && this.gatewayInstanceId && this.gatewayInstanceId === desktopFederationState.read("gatewayInstanceId")
+        && desktopFederationState.read("gatewayPublicKey") ? this.gatewayInstanceId : undefined,
+      replace: (gateway, declarations) => getDesktopSettingsService().syncOutpostProviders(gateway, declarations),
+    });
     router.registerNotificationHandler(FEDERATION_PEER_ROLE_CHANGED_METHOD, (envelope, sourcePeerId) =>
       this.receivePeerRoleChanged(envelope, sourcePeerId));
     router.registerHandler(FEDERATION_MEMBER_ROLE_DECLARE_METHOD, (envelope, sourcePeerId) =>
@@ -5620,6 +5847,9 @@ export class DesktopFederationRuntime {
           this.handleClientConnectionFailure(error);
         });
       }
+    }
+    if (!startupAborted()) {
+      await this.outpostModelProxyManager.reconcile();
     }
   }
 
@@ -6329,7 +6559,7 @@ export class DesktopFederationRuntime {
     // replacement must not reuse any selection state from the prior session.
 
     const replacingPeer = this.router?.getConnection(connection.peerId) !== undefined;
-    this.rpcByPeer.get(connection.peerId)?.rejectAll(new FederationPeerUnavailableError(connection.peerId));
+    this.rpcByPeer.get(connection.peerId)?.rejectAll(this.peerUnavailable(connection.peerId));
     this.rpcByPeer.delete(connection.peerId);
     this.checkoutRoster = undefined;
     this.flushSubscriptionsForRoute(connection.peerId);
@@ -6360,6 +6590,17 @@ export class DesktopFederationRuntime {
       this.shortNames.announce(connection.peerId);
     }
     this.declareMemberRole(connection.peerId, connection.capabilities);
+    if (connection.capabilities.includes(OUTPOST_SYNC_CAPABILITY) && this.canProvisionOutpost(connection.peerId)) {
+      const rows = this.outpostModelProxyManager.refreshPeerConnection(connection.peerId, true,
+        getDesktopSettingsService().resolveOutpostModelProxies());
+      if (rows) {
+        this.outpostSync.update(connection.peerId, rows, this.router?.getConnection(connection.peerId));
+      } else {
+        void this.reconcileOutpostModelProxies().catch(() => log.warn("Outpost model sync failed"));
+      }
+    } else {
+      this.scheduleOutpostModelProxyReconcileIfConfigured([connection.peerId]);
+    }
   }
 
   private unregisterGatewayConnection(connection: FederationGatewayConnection): void {
@@ -6367,6 +6608,7 @@ export class DesktopFederationRuntime {
     if (activeConnection?.sendEnvelope !== connection.sendEnvelope) {
       return;
     }
+    const provisioned = connection.capabilities.includes(OUTPOST_SYNC_CAPABILITY) && this.canProvisionOutpost(connection.peerId);
     this.unregisterPeer(connection.peerId);
     this.publishPeerStatus(
       connection.peerId,
@@ -6374,6 +6616,9 @@ export class DesktopFederationRuntime {
       "Federation peer connection closed.",
     );
     this.broadcastPeerDirectory();
+    if (provisioned && this.outpostModelProxyManager.refreshPeerConnection(connection.peerId, false,
+      getDesktopSettingsService().resolveOutpostModelProxies())) return;
+    this.scheduleOutpostModelProxyReconcileIfConfigured([connection.peerId]);
   }
 
   private unregisterPeer(peerId: FederationInstanceId): void {
@@ -6385,15 +6630,11 @@ export class DesktopFederationRuntime {
     this.removeEventSubscriptionsForPeer(peerId);
     this.checkoutRoster = undefined;
     this.router?.unregisterConnection(peerId);
+    if (this.outpostSync.status(peerId)) this.outpostSync.update(peerId, "offline");
     // Remote PTY sessions this peer opened get the 10s reap grace; if the
     // peer reconnects first, registerGatewayConnection cancels the reap.
     this.ptyService?.notifyPeerDisconnected(peerId);
-    this.rpcByPeer.get(peerId)?.rejectAll(
-      new FederationPeerUnavailableError(
-        peerId,
-        `Federation peer ${peerId} disconnected.`,
-      ),
-    );
+    this.rpcByPeer.get(peerId)?.rejectAll(this.peerUnavailable(peerId));
     this.rpcByPeer.delete(peerId);
 
   }
@@ -6655,7 +6896,7 @@ export class DesktopFederationRuntime {
       return;
     }
 
-    throw new FederationPeerUnavailableError(targetInstanceId);
+    throw this.peerUnavailable(targetInstanceId);
   }
 
   /**
@@ -6695,7 +6936,7 @@ export class DesktopFederationRuntime {
       return;
     }
 
-    throw new FederationPeerUnavailableError(targetInstanceId);
+    throw this.peerUnavailable(targetInstanceId);
   }
 
   private sendEnvelopeToEventSubscriber(
@@ -6934,12 +7175,22 @@ export class DesktopFederationRuntime {
       }));
     }
     const previousPeers = new Map(this.remotePeerDirectory);
+    const changedProxyPeerIds = new Set<string>();
     let policyReadInvalidated = false;
     this.connectedDefaultLabels = undefined;
     this.remotePeerDirectory.clear();
     for (const peer of peers) {
       if (peer.id !== this.ensureLocalInstanceId()) {
         const previous = previousPeers.get(peer.id);
+        if (
+          !previous
+          || previous.status !== peer.status
+          || previous.revokedAt !== peer.revokedAt
+          || previous.permissionRole !== peer.permissionRole
+          || previous.label !== peer.label
+        ) {
+          changedProxyPeerIds.add(peer.id);
+        }
         this.remotePeerDirectory.set(peer.id, {
           ...peer,
           lastConnectedAt: peer.lastConnectedAt ?? previous?.lastConnectedAt,
@@ -6973,6 +7224,7 @@ export class DesktopFederationRuntime {
       }
     }
     for (const peerId of previousPeers.keys()) {
+      changedProxyPeerIds.add(peerId);
       if (previousPeers.get(peerId)?.status === "connected") {
         this.ptyService?.notifyPeerDisconnected(peerId);
       }
@@ -6982,6 +7234,7 @@ export class DesktopFederationRuntime {
         "Federation peer is no longer advertised by the gateway.",
       );
     }
+    this.scheduleOutpostModelProxyReconcileIfConfigured(changedProxyPeerIds);
     if (labelsChanged) {
       this.publishPeerLabelsChanged();
     }
@@ -7113,6 +7366,7 @@ export class DesktopFederationRuntime {
       & Partial<Pick<CreatedThread, "instanceId" | "instanceLabel">>
       & { parent?: Omit<NonNullable<CreatedThread["parent"]>, "instanceId"> & { instanceId?: FederationInstanceId } };
     alreadyMountedOn?: FederationInstanceId;
+    publication?: CreatedThreadPublication;
   }): Promise<FederationInstanceId[]> {
     let localInstanceId: FederationInstanceId;
     let localLabel: string;
@@ -7135,6 +7389,7 @@ export class DesktopFederationRuntime {
       },
       localInstanceId,
       ...(params.alreadyMountedOn ? { alreadyMountedOn: params.alreadyMountedOn } : {}),
+      publication: params.publication,
       mount: (viewer, request) => this.remoteBackend({ scope: "remote", instanceId: viewer }).mountRemoteChild(request),
       onError: (viewer, error) => log.warn("failed to mount a created thread on the viewer that asked for it", {
         error: error instanceof Error ? error.message : String(error),
@@ -9426,14 +9681,14 @@ function localBackendOperations(
         // Without a federation identity no remote child can match a local parent.
       }
       const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
-      await getDesktopOverlayStore().addRemoteThreadPin({
+      const mounted = await getDesktopOverlayStore().addRemoteChildMountOnce({
         ref: request.ref,
         summary: request.summary,
         instanceLabel: request.instanceLabel,
-        pinnedVia: "child",
         localInstanceId,
         onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
       });
+      if (!mounted) return { mounted: true };
       for (const parent of updatedParentOrders) {
         await getDesktopBackendRegistry().publishLocalEvent({
           backend: parent.backend,

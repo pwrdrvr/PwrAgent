@@ -8,6 +8,7 @@ import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
 import { buildPwrAgentFederationToolRouter } from "../agent-tools/pwragent-federation-agent-tools";
+import { buildResourceCheckoutToolDefinitions } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import { buildResearchToolDefinitions } from "../agent-tools/pwragent-research-agent-tools";
 import { createResearchAgentHandler } from "../research/research-runtime";
 
@@ -15,22 +16,39 @@ it("isolates the legacy placement MCP registration from the full catalog for the
   const identity = { backend: "codex" as const, threadId: "old-manager", turnId: "current-turn" };
   const handler = vi.fn(async () => ({ ok: true as const, data: { federationEnabled: true, instances: [], totalCount: 0 } }));
   const server = new AgentToolMcpServer({ verifyCodexThreadId: true, resolveCallContext: () => identity,
-    resolveCatalogs: () => [{ id: "federation", router: buildPwrAgentFederationToolRouter(handler) }] });
+    resolveCatalogs: () => [
+      { id: "federation", router: buildPwrAgentFederationToolRouter(handler) },
+      { id: "thread_orchestration", router: new AgentToolRouter(buildResourceCheckoutToolDefinitions(async () => [])) },
+    ] });
   const scoped = new Client({ name: "placement", version: "1" });
   const full = new Client({ name: "full", version: "1" });
-  const connect = async (client: Client, federationPlacementOnly?: true) => {
-    const { server: registration } = await server.registerClient({ ...identity, federationPlacementOnly });
+  const checkout = new Client({ name: "checkout", version: "1" });
+  const combined = new Client({ name: "combined", version: "1" });
+  const connect = async (client: Client, scope: { federationPlacementOnly?: true; checkoutBridge?: "checkouts" | "checkouts_and_placement" } = {}) => {
+    const { server: registration } = await server.registerClient({ ...identity, ...scope });
     await client.connect(new StreamableHTTPClientTransport(new URL(registration.url), { requestInit: {
       headers: Object.fromEntries(registration.headers.map(({ name, value }) => [name, value])),
     } }));
   };
   try {
-    await connect(scoped, true);
+    await connect(scoped, { federationPlacementOnly: true });
+    await connect(checkout, { checkoutBridge: "checkouts" });
+    await connect(combined, { checkoutBridge: "checkouts_and_placement" });
     await connect(full);
     expect((await full.listTools()).tools.some(({ name }) => name === "push_instance_file")).toBe(true);
     expect((await scoped.listTools()).tools.map(({ name }) => name)).toEqual([
       "create_instance_thread", "list_federation_instances", "list_instance_projects",
     ]);
+    const checkoutTools = (await checkout.listTools()).tools.map(({ name }) => name);
+    expect(checkoutTools).toContain("resource_checkout_discover");
+    expect(checkoutTools.every(name => name.startsWith("resource_checkout_"))).toBe(true);
+    expect((await combined.listTools()).tools.map(({ name }) => name)).toEqual([
+      "create_instance_thread", "list_federation_instances", "list_instance_projects", ...checkoutTools,
+    ]);
+    expect(await checkout.callTool({ name: "list_federation_instances", arguments: {}, _meta: { threadId: identity.threadId } }))
+      .toMatchObject({ isError: true });
+    expect(await scoped.callTool({ name: "resource_checkout_discover", arguments: {}, _meta: { threadId: identity.threadId } }))
+      .toMatchObject({ isError: true });
     expect(await scoped.callTool({ name: "push_instance_file", arguments: {}, _meta: { threadId: identity.threadId } }))
       .toMatchObject({ isError: true });
     expect(await scoped.callTool({ name: "list_federation_instances", arguments: {}, _meta: { threadId: "child" } }))
@@ -39,7 +57,10 @@ it("isolates the legacy placement MCP registration from the full catalog for the
     expect(await scoped.callTool({ name: "list_federation_instances", arguments: {}, _meta: { threadId: identity.threadId } }))
       .not.toMatchObject({ isError: true });
     expect(handler).toHaveBeenCalledOnce();
-  } finally { await Promise.all([scoped.close(), full.close()]); await server.close(); }
+  } finally {
+    await Promise.all([scoped.close(), full.close(), checkout.close(), combined.close()]);
+    await server.close();
+  }
 });
 
 it("retires a bound Antigravity HTTP registration without revoking ordinary, replacement, or peer clients", async () => {

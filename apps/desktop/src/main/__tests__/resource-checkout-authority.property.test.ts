@@ -302,7 +302,7 @@ describe("the persisted resource checkout authority", () => {
       else process.env[SQLITE_WRITE_METRICS_ENV] = old;
     }
   });
-  it("agrees with an EASY-backfill FIFO capacity model across profile writers, replays, expiry and reopen", () => {
+  it("agrees with a bounded-backfill FIFO capacity model across profile writers, replays, expiry and reopen", () => {
     fc.assert(fc.property(fc.integer({ min: 1, max: 6 }), fc.array(fc.record({
       command: fc.constantFrom("request", "release", "expire", "reopen", "cancel", "replay"),
       units: fc.integer({ min: -1, max: 6 }),
@@ -314,7 +314,7 @@ describe("the persisted resource checkout authority", () => {
         let first = harness.open();
         const second = harness.open();
         let modelNow = 1;
-        type Item = { purpose: string; units: number; durationMs: number; deadlineAt?: number; actor: CheckoutActor };
+        type Item = { purpose: string; units: number; durationMs: number; requestedAt: number; deadlineAt?: number; actor: CheckoutActor; backfilled?: true };
         let held: Item[] = [];
         const queue: Item[] = [];
         const requests: Array<{ key: string; who: CheckoutActor; units: number; durationMs: number; receipt: unknown }> = [];
@@ -328,30 +328,32 @@ describe("the persisted resource checkout authority", () => {
             generation++;
           }
           if (capacity <= 1 || queue.length <= 1 || free <= 0) return;
-          const ordered = [...held].sort((a, b) => (a.deadlineAt ?? 0) - (b.deadlineAt ?? 0));
-          let projected = free;
-          let shadowTime: number | undefined;
-          for (const grant of ordered) {
-            projected += grant.units;
-            if (projected >= queue[0].units) {
-              shadowTime = grant.deadlineAt;
-              break;
+          // When the head could start if every hold ended at its deadline.
+          const headStart = (holds: Item[], spare: number) => {
+            if (spare >= queue[0].units) return modelNow;
+            let projected = spare;
+            for (const grant of [...holds].sort((a, b) => (a.deadlineAt ?? 0) - (b.deadlineAt ?? 0))) {
+              projected += grant.units;
+              if (projected >= queue[0].units) return grant.deadlineAt ?? 0;
             }
-          }
+            return undefined;
+          };
+          const shadowTime = headStart(held, free);
           if (shadowTime === undefined) return;
-          let extraAtShadow = free
-            + ordered.filter((grant) => (grant.deadlineAt ?? 0) <= shadowTime).reduce((sum, grant) => sum + grant.units, 0)
-            - queue[0].units;
+          // Backfills together delay the head by at most the wait it would
+          // have left without them, and never past the time it has waited as
+          // long as its own hold.
+          const fifo = held.filter((item) => !item.backfilled);
+          const baseline = headStart(fifo, capacity - fifo.reduce((sum, item) => sum + item.units, 0)) ?? modelNow;
+          const latest = Math.max(shadowTime, baseline, Math.min(2 * baseline - modelNow, queue[0].requestedAt + queue[0].durationMs));
           let i = 1;
           while (i < queue.length && free > 0) {
-            const candidate = queue[i]!;
-            const finishesBeforeHead = modelNow + candidate.durationMs <= shadowTime;
-            const fitsInSpare = candidate.units <= extraAtShadow;
-            if (candidate.units <= free && (finishesBeforeHead || fitsInSpare)) {
+            const candidate = { ...queue[i]!, deadlineAt: modelNow + queue[i]!.durationMs };
+            const start = candidate.units <= free ? headStart([...held, candidate], free - candidate.units) : undefined;
+            if (start !== undefined && start <= latest) {
               queue.splice(i, 1);
               free -= candidate.units;
-              if (!finishesBeforeHead) extraAtShadow -= candidate.units;
-              held.push({ ...candidate, deadlineAt: modelNow + candidate.durationMs });
+              held.push({ ...candidate, backfilled: true });
               generation++;
             } else {
               i++;
@@ -370,7 +372,7 @@ describe("the persisted resource checkout authority", () => {
             const holds = held.some((item) => item.actor === who);
             if (step.units > 0 && step.units <= capacity && !queue.some((item) => item.actor === who)) {
               const before = { held: [...held], queue: [...queue], generation };
-              queue.push({ purpose: key, units: step.units, durationMs: step.durationMs, actor: who });
+              queue.push({ purpose: key, units: step.units, durationMs: step.durationMs, requestedAt: modelNow, actor: who });
               wake();
               const startedAtOnce = held.some((item) => item.purpose === key);
               if (holds && !startedAtOnce) {
@@ -422,7 +424,7 @@ describe("the persisted resource checkout authority", () => {
     }), { numRuns: 8 });
   });
 
-  it("backfills non-delaying waiters behind a large head without ever delaying the head's shadow start time", () => {
+  it("backfills waiters behind a large head, delaying it by at most its remaining wait and never past its own hold", () => {
     fc.assert(fc.property(
       fc.integer({ min: 6, max: 24 }),
       fc.integer({ min: 1, max: 5 }),
@@ -442,6 +444,9 @@ describe("the persisted resource checkout authority", () => {
           const head = authority.perform(other, request("head", { units: headUnits, expectedDurationMs: 2_000 }));
           expect(head.outcome).toBe("queued");
           const shadowTime = 1 + activeDurationMs;
+          // Requests arrive at 1. The head may slip by the wait it has left,
+          // but never past 1 + its own 2s hold.
+          const latestStart = Math.max(shadowTime, Math.min(2 * shadowTime - 1, 1 + 2_000));
 
           for (const [index, entry] of trailing.entries()) {
             const units = Math.min(entry.units, capacity);
@@ -450,9 +455,9 @@ describe("the persisted resource checkout authority", () => {
             expect(state.grants.reduce((sum, grant) => sum + grant.units, 0)).toBeLessThanOrEqual(capacity);
           }
 
-          // Advance directly to the head's original shadow time: every backfilled
-          // job either finished by then or left enough spare capacity for #1.
-          harness.advance(shadowTime - 1);
+          // Advance directly to the head's latest start: every backfilled job
+          // either finished by then or left enough spare capacity for #1.
+          harness.advance(latestStart - 1);
           const afterShadow = authority.records()[0];
           expect(afterShadow.grants.some((grant) => grant.purpose === "head")).toBe(true);
           expect(afterShadow.grants.reduce((sum, grant) => sum + grant.units, 0)).toBeLessThanOrEqual(capacity);

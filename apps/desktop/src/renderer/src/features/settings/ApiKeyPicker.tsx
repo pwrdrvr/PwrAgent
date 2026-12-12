@@ -441,6 +441,7 @@ export function ApiKeyPicker(props: ApiKeyPickerProps) {
 
   return (
     <SettingsField
+      layout="stacked"
       label={props.label}
       sub={props.sub}
       help={props.help}

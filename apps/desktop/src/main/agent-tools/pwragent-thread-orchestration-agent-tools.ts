@@ -224,7 +224,7 @@ function descriptionForOperation(
     case "register_thread_worktree":
       return "Register a known current-profile thread's existing linked checkout for snapshot and cleanup, including outside PwrAgent roots. Use only when the operator explicitly requests ownership registration. Pass the target backend, threadId and exact canonical worktreePath. Find them with search_threads/get_thread_status. Register and unregister always show an operator approval card, including in Full Access. Registration changes no files and grants no immediate removal: idle, activity, shared-owner and snapshot protections still apply. Tracked edits and non-ignored untracked files are saved before removal. Ignored files are deleted without recovery. Main checkouts, aliases and unrelated paths are refused. Use action=inspect to read the receipt and validity without writes, or action=unregister to revoke authorization. Provider cwd, PR links, directory trust and to-project moves never authorize registration.";
     case "handoff_task":
-      return "Create a PwrAgent-managed thread for delegated work. Prefer this to backend spawning unless the user requests it or needs an unsupported feature. Agent settings inherit from the current turn. Same-project handoffs create grouped subthreads in new worktrees by default. Assigned worktrees remain authoritative for child threads. Children must not edit, build, or run Git in another worktree because a branch is checked out there. When the user names another local project, pass its path as cwd. Also pass cwd when the user links or references a local directory. Never put the target path only in task or context. For an isolated worktree in that project, set workspaceMode=new_worktree. Set branchName only to an existing base ref. Omit cwd only to inherit the current project. Cross-project handoffs are not grouped. Use fork or same_workspace only when the user requests them. Use project_local for the project checkout. workspaceMode=none creates an unscoped scratch workspace. Do not use none as a fallback for work in a named project. Provider overrides need a registered backend and exact model ID. Set environment to an environment id or name from the project's .codex/environments, or environment=none for no environment. Omit it to give a same-project child this thread's environment. Report a failed setup from the result's environment field. For PR investigations, follow the waiting-on-work guide. Pass continueAfter to register a wait when the child starts. Omit backend and threadId to wait on this thread. Do not retry while startup is pending. Inspect pendingHandoffs and return threadLink verbatim.";
+      return "Delegate to a PwrAgent child thread. Prefer this to backend spawning unless requested or required. Agent settings inherit from the current turn. Same-project handoffs create grouped subthreads in new worktrees by default. Children must edit, build and run Git only in their assigned worktree, even if another holds the branch. For any named or linked local project or directory, pass its path as cwd. For an isolated worktree in that project, set workspaceMode=new_worktree. Set branchName only to an existing base ref. Omit cwd only to inherit the current project. Cross-project handoffs are not grouped. Use fork or same_workspace only when the user requests them. Use project_local for the project checkout. workspaceMode=none creates an unscoped scratch workspace. Do not use none as a fallback for work in a named project. Provider overrides need a registered backend and exact model ID. Set environment to an environment id or name from the project's .codex/environments, or environment=none for no environment. Omit it to give a same-project child this thread's environment. Report a failed setup from the result's environment field. For PR investigations, follow the waiting-on-work guide. With continueAfter the child waits on the parent by default. To wake the parent, call manage_thread_dependencies after handoff with the child backend and threadId in conditions. Do not retry while startup is pending. Inspect pendingHandoffs and return threadLink verbatim.";
     case "attach_thread_directory":
       return "Attach another Git directory to the current PwrAgent thread. Use this for user-requested cross-project work. Omit backend for the current thread. Use workspaceMode=local for the repository or new_worktree for a managed worktree. Default Access requires confirmation for an untrusted path. This tool does not change the primary cwd. To continue this thread in an existing worktree, use move_thread_workspace with direction=to-project and targetPath. Use detach_thread_directory to remove a temporary link.";
     case "detach_thread_directory":
@@ -241,6 +241,9 @@ function descriptionForOperation(
       return "Schedule a code review of this PwrAgent thread after the current turn ends successfully. Supports all Review composer options: target, runMode, reviewBackend, model, reasoningEffort, afterReview, serviceTier, fastMode, and cwd. Target types are uncommittedChanges, baseBranch, pullRequest, pullRequests, commit, custom, branch, and path. Pass exact model IDs or display names like Astra 6.2. Set afterReview to auto-fix to automatically fix findings, or wait to leave them for the operator. Use this only after an explicit operator request. Do not use computer use to click the Review composer. After success, stop work and end the turn. Do not poll or call this tool again.";
   }
 }
+
+const reasoningEffortDescription =
+  "Use a model-supported effort. Codex persistent can use far more tokens.";
 
 function inputSchemaForOperation(
   operation: PwrAgentThreadOrchestrationOperationName,
@@ -330,12 +333,12 @@ function inputSchemaForOperation(
           title: {
             type: "string",
             description:
-              "Optional short title for the created thread or handoff task.",
+              "Short child title.",
           },
           context: {
             type: "string",
             description:
-              "Optional bounded context the parent Agent wants to include in the created thread's first prompt.",
+              "Bounded context for the child's first prompt.",
           },
           seedMode: {
             type: "string",
@@ -374,9 +377,12 @@ function inputSchemaForOperation(
           model: {
             type: "string",
             description:
-              "Exact model ID for the selected backend. Match the requested UI label in list_instance_projects backends[].modelOptions and pass its id. IDs may be aliases. backends[].models also lists the exact IDs.",
+              "Match the UI label in list_instance_projects backends[].modelOptions and pass its exact id, including aliases.",
           },
-          reasoningEffort: { type: "string" },
+          reasoningEffort: {
+            type: "string",
+            description: reasoningEffortDescription,
+          },
           serviceTier: { type: "string" },
           fastMode: { type: "boolean" },
           executionMode: { type: "string" },
@@ -398,7 +404,7 @@ function inputSchemaForOperation(
               "Environment id or name from the project's `.codex/environments/*.toml`, or `none`. PwrAgent runs its setup in the child's workspace before the first turn. The child gets its Run commands and captured shell environment, such as PATH. Omit it and a same-project child inherits the parent thread's environment. A cross-project child gets none. An unknown name fails before a child exists and lists the available environments.",
           },
           continueAfter: buildInitialContinueAfterInputSchema(
-            "Continue After wait registered after Turn 1.",
+            "The child waits after its first turn starts.",
           ),
         },
       };
@@ -466,11 +472,11 @@ function inputSchemaForOperation(
           backend: {
             type: "string",
             description:
-              "Backend type for the target thread. PwrAgent resolves its owning instance automatically.",
+              "Target backend. PwrAgent resolves the owner.",
           },
           threadId: {
             type: "string",
-            description: "Existing target thread id that should receive the prompt.",
+            description: "Target thread id.",
           },
           instanceId: {
             type: "string",
@@ -480,7 +486,7 @@ function inputSchemaForOperation(
           includeRemote: {
             type: "boolean",
             description:
-              "Defaults to true. Set false to restrict resolution to the local instance.",
+              "Set false for local lookup only. Defaults to true.",
           },
           replaceQueueEntryId: {
             type: "string",
@@ -497,7 +503,10 @@ function inputSchemaForOperation(
               "The guidance to deliver to the target thread.",
           },
           model: { type: "string" },
-          reasoningEffort: { type: "string" },
+          reasoningEffort: {
+            type: "string",
+            description: reasoningEffortDescription,
+          },
           serviceTier: { type: "string" },
           fastMode: { type: "boolean" },
           executionMode: { type: "string" },

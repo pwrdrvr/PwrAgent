@@ -24,6 +24,8 @@ import {
   relaunchForLinuxSecretStore,
 } from "./linux-password-store";
 import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, session, shell } from "electron";
+import { openExternal, openPath } from "./open-external";
+import { restoreStartupEnvironmentAfterToolkit } from "./startup-environment";
 import { performance } from "node:perf_hooks";
 
 
@@ -228,7 +230,7 @@ import { requestOpenMainView } from "./window-open-main-view";
 import { requestOpenNewThread } from "./window-open-new-thread";
 import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
 import { requestOpenEvacuation } from "./window-open-evacuation";
-import { requestOpenSettings } from "./window-open-settings";
+import { registerSettingsWindowOpener, requestOpenSettings } from "./window-open-settings";
 import { PROFILES_SETTINGS_CREATE_SUBSECTION } from "../../shared/settings-routes";
 import { requestReplayOnboarding } from "./window-replay-onboarding";
 import { requestCopyLocalDiagnosticsInfo } from "./window-copy-local-diagnostics-info";
@@ -248,6 +250,7 @@ import {
   type QuitRequestSource,
 } from "./quit-manager";
 import { retryQuitAfterDispatch } from "./quit-retry";
+import { relaunchDesktop } from "./desktop-relaunch";
 import { watchSystemShutdown } from "./system-shutdown";
 import {
   createCachedFederatedImageResolver,
@@ -430,7 +433,7 @@ function surfaceBootFailure(reason: string, error?: unknown): void {
     });
   }
   if (logFilePath && choice === 0) {
-    void shell.openPath(logFilePath);
+    void openPath(logFilePath);
   } else if (logFilePath && choice === 1) {
     shell.showItemInFolder(logFilePath);
   } else {
@@ -1077,7 +1080,7 @@ function installApplicationMenu(): void {
         requestOpenMainView("automations");
       },
       openDocumentation: async () => {
-        await shell.openExternal(PWRAGENT_DOCUMENTATION_URL);
+        await openExternal(PWRAGENT_DOCUMENTATION_URL);
       },
       openFederationWindow: (peer) => {
         const connectedPeer = getDesktopFederationRuntime()
@@ -1090,7 +1093,7 @@ function installApplicationMenu(): void {
         createFederationWindow({ peer: connectedPeer });
       },
       openIssueReporter: async () => {
-        await shell.openExternal(PWRAGENT_ISSUE_REPORTER_URL);
+        await openExternal(PWRAGENT_ISSUE_REPORTER_URL);
       },
       openNewProfile: () => {
         requestOpenSettings("profiles", PROFILES_SETTINGS_CREATE_SUBSECTION);
@@ -1105,13 +1108,13 @@ function installApplicationMenu(): void {
         requestOpenSettings("profiles");
       },
       openSecurityReporter: async () => {
-        await shell.openExternal(PWRAGENT_SECURITY_REPORTER_URL);
+        await openExternal(PWRAGENT_SECURITY_REPORTER_URL);
       },
       openSettings: () => {
         requestOpenSettings();
       },
       openSource: async () => {
-        await shell.openExternal(PWRAGENT_SOURCE_URL);
+        await openExternal(PWRAGENT_SOURCE_URL);
       },
       openThreadMaintenance: () => {
         requestOpenThreadMaintenance();
@@ -1123,7 +1126,7 @@ function installApplicationMenu(): void {
         requestOpenMainView("search");
       },
       openWebsite: async () => {
-        await shell.openExternal(PWRAGENT_HOMEPAGE_URL);
+        await openExternal(PWRAGENT_HOMEPAGE_URL);
       },
       pasteWithoutFormatting: requestPasteWithoutFormatting,
       undoThreadAction: () => {
@@ -1389,6 +1392,9 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
     ownerServices.factoryDeliveryLoop
       ? (teamKey) => ownerServices.factoryDeliveryLoop!.readLinearScopeOptions(teamKey)
       : false,
+    ownerServices.factoryDeliveryLoop
+      ? (site) => ownerServices.factoryDeliveryLoop!.readAtlassianScopeOptions(site)
+      : false,
   );
   registerAgentIpcHandlers();
   registerThreadTodoIpcHandlers(ownerServices.queues.events);
@@ -1613,6 +1619,9 @@ export function bootstrapApp(): void {
   }
 
   app.whenReady().then(async () => {
+    // Before anything here starts a process: Chromium set NO_AT_BRIDGE
+    // while starting GTK, and children would inherit it.
+    restoreStartupEnvironmentAfterToolkit();
     watchSystemShutdown(() => {
       beginQuitInProgress("system-shutdown");
       // Like a process signal, OS shutdown cannot wait for the interactive
@@ -1627,9 +1636,7 @@ export function bootstrapApp(): void {
       selectedStore: rememberedLinuxPasswordStore,
       encryptionAvailable: safeStorage.isEncryptionAvailable(),
       backend: safeStorage.getSelectedStorageBackend?.() ?? null,
-      relaunch: (args) => {
-        app.relaunch({ args });
-      },
+      relaunch: relaunchDesktop,
       exit: (code) => {
         app.exit(code);
       },
@@ -1825,6 +1832,13 @@ export function bootstrapApp(): void {
       if (isWindowCreationBlocked()) return;
       const win = createMainWindow({ onShown: markMainWindowBooted });
       quitAppOnMainWindowClose(win);
+    });
+    // Settings requested from Factory (tracker Connect, Director voice) with
+    // no local main window open: open one, as the Dock's activate does, and
+    // show Settings once its renderer is ready.
+    registerSettingsWindowOpener((initialSettings) => {
+      if (isWindowCreationBlocked()) return;
+      quitAppOnMainWindowClose(createMainWindow({ initialSettings, startupCpuProfiler }));
     });
     recordStartupProfileEvent({ type: "main-window-create:end" });
     recordStartupProfileEvent({ type: "startup-thread-list-prewarm:start" });

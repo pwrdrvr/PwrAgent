@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { openExternal, openPath } from "../open-external";
 import { promises as fs } from "node:fs";
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../../../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL } from "../../../shared/ipc";
@@ -38,11 +39,11 @@ export function registerReceivingFolderIpc(): void {
     }
     if (request.action === "privacy") {
       if (!response.privacySettingsSupported) throw new Error("Files & Folders settings are available on macOS only. Use Browse to choose another folder or check its permissions in your file manager.");
-      await shell.openExternal(FILES_AND_FOLDERS_URL);
+      await openExternal(FILES_AND_FOLDERS_URL);
     } else {
       if (!(await fs.stat(directory)).isDirectory()) throw new Error("The incoming files path is not a folder.");
       // Open the folder itself in Finder, Explorer, or the default file manager.
-      const error = await shell.openPath(directory);
+      const error = await openPath(directory);
       if (error) throw new Error(`Could not reveal the incoming files folder: ${error}`);
     }
     return response;

@@ -1,9 +1,11 @@
+import { factoryFirstWorkItem } from "./FactoryFirstWork";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import {
   deriveFactoryAuthoritySummary,
   deriveFactoryDryRunPlan,
@@ -36,6 +38,7 @@ import {
   type FactoryProjectSetupLocalState,
 } from "./factory-guided-setup-storage";
 import type { FactorySetupIntakeOption } from "./FactorySetupGuide";
+import { isAtlassianConfigured } from "./FactoryAtlassianScope";
 
 export interface UseFactoryGuidedWorkspaceInput {
   primaryProject?: FactoryProjectOption;
@@ -50,6 +53,7 @@ export interface UseFactoryGuidedWorkspaceInput {
   readHealthBySource: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
   attemptsByItem: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
   prTiming?: "early" | "late";
+  workflowRevision?: string;
   openPrAuthority?: import("@pwragent/shared/factory-workflow").FactoryOpenPrAuthority;
   trackingError?: string;
 }
@@ -65,7 +69,6 @@ export interface UseFactoryGuidedWorkspaceResult {
   fleetHealth: FactoryFleetHealth;
   problems: FactoryProblem[];
   markPlanReviewed: (projectKey: string, computedAt: number) => void;
-  markWorkflowSaved: (projectKey: string, savedAt?: number) => void;
   dismissSetup: (projectKey: string) => void;
   reopenSetup: (projectKey: string) => void;
 }
@@ -86,6 +89,7 @@ export function useFactoryGuidedWorkspace(
     readHealthBySource,
     attemptsByItem,
     prTiming = "early",
+    workflowRevision,
     openPrAuthority,
     trackingError,
   } = input;
@@ -126,13 +130,18 @@ export function useFactoryGuidedWorkspace(
 
   const actingOwner = remoteOwner ?? localHost;
 
+  const config = deliveryLoopSnapshot?.config;
+  const planRevision = JSON.stringify([
+    workflowRevision ?? prTiming, config?.workflowSavedAt, config?.worktreePoolSize,
+    config?.enabledTrackers?.slice().sort(), config?.redMainEnabled, config?.linearTeamKey, config?.linearProjectId,
+    config?.atlassianSite, config?.atlassianProjectKey, config?.atlassianJql,
+  ]);
   const markPlanReviewed = useCallback((projectKey: string, computedAt: number) => {
-    setSetupStateByProject(writeFactorySetupLocalState(projectKey, { planReviewedAt: Math.max(computedAt, Date.now()) }));
-  }, []);
-
-  const markWorkflowSaved = useCallback((projectKey: string, savedAt = Date.now()) => {
-    setSetupStateByProject(writeFactorySetupLocalState(projectKey, { workflowSavedAt: savedAt }));
-  }, []);
+    setSetupStateByProject(writeFactorySetupLocalState(projectKey, {
+      planReviewedAt: Math.max(computedAt, Date.now()),
+      planReviewedRevision: planRevision,
+    }));
+  }, [planRevision]);
 
   const dismissSetup = useCallback((projectKey: string) => {
     setSetupStateByProject(writeFactorySetupLocalState(projectKey, { dismissedAt: Date.now() }));
@@ -184,13 +193,30 @@ export function useFactoryGuidedWorkspace(
         enabled: linearConnected && enabledTrackers.includes("linear"),
       },
     ];
-    return options.filter((source) => !localOnly || source.kind === "todo" || source.kind === "linear");
+    // Jira is offered only on a machine with an Atlassian Rovo MCP connection.
+    if (isAtlassianConfigured(deliveryLoopSnapshot)) {
+      const { atlassianSite, atlassianProjectKey } = deliveryLoopSnapshot!.config;
+      options.push({
+        id: "atlassian",
+        kind: "atlassian",
+        label: "Jira",
+        detail: atlassianSite && atlassianProjectKey
+          ? `${atlassianProjectKey} on ${atlassianSite}`
+          : "Choose a site and project",
+        connected: true,
+        enabled: enabledTrackers.includes("atlassian"),
+      });
+    }
+    return options.filter((source) => (
+      !localOnly || source.kind === "todo" || source.kind === "linear" || source.kind === "atlassian"
+    ));
   }, [deliveryLoopSnapshot, localOnly, primaryProject?.origin]);
 
   const setupPlan = useMemo<FactoryDryRunPlan | undefined>(() => {
     if (!primaryProject) return undefined;
     return deriveFactoryDryRunPlan({
       projectKey: primaryProject.key,
+      localOnly,
       snapshot: deliveryLoopSnapshot,
       ownerLabel: actingOwner.label,
       wipCap: deliveryLoopSnapshot?.config.caps.perTick.implement ?? 2,
@@ -198,7 +224,7 @@ export function useFactoryGuidedWorkspace(
       readHealthBySource,
       now: deliveryLoopSnapshot?.lastTick?.evaluatedAt ?? Date.now(),
     });
-  }, [actingOwner.label, attemptsByItem, deliveryLoopSnapshot, primaryProject, readHealthBySource]);
+  }, [actingOwner.label, attemptsByItem, deliveryLoopSnapshot, localOnly, primaryProject, readHealthBySource]);
 
   const setupGates = useMemo<FactoryLandingGate[]>(() => {
     const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicy, actingOwner);
@@ -228,7 +254,7 @@ export function useFactoryGuidedWorkspace(
         ? {
           enrolled: deliveryLoopSnapshot.config.enrolled,
           live: deliveryLoopSnapshot.config.mode === "live",
-          wipCap: deliveryLoopSnapshot.config.caps.perTick.implement,
+          wipCap: deliveryLoopSnapshot.config.caps.stageWip?.implement ?? deliveryLoopSnapshot.config.caps.perTick.implement,
           lastEvaluatedAt: deliveryLoopSnapshot.lastTick?.evaluatedAt,
         }
         : undefined,
@@ -246,11 +272,8 @@ export function useFactoryGuidedWorkspace(
     const firstReadError = trackingError ?? fleetEntry?.error;
     const firstReadSucceeded = localOnly || Boolean(fleetEntry?.inventory);
     const enabledCount = setupIntakeSources.filter((s) => s.connected && s.enabled).length;
-    const workflowConfigured = Boolean(
-      localState?.workflowSavedAt
-      || deliveryLoopSnapshot?.config.enrolled
-      || autopilotSnapshot?.repoPolicyFound,
-    );
+    const workflowSavedAt = config?.workflowSavedAt ?? localState?.workflowSavedAt;
+    const workflowConfigured = workflowSavedAt !== undefined || Boolean(config?.enrolled || autopilotSnapshot?.repoPolicyFound);
     const dispatchCount = setupPlan?.rows.filter((r) => r.decision === "dispatch").length ?? 0;
     const mode = autopilotSnapshot?.policy.autopilot.mode ?? "off";
     const modeLabel = mode === "semi_auto" ? "Semi-auto" : mode === "observe" ? "Observe" : mode === "enforce" ? "Enforce" : "Off";
@@ -265,11 +288,15 @@ export function useFactoryGuidedWorkspace(
         ? `${repoSlug} · ${actingOwner.label}`
         : `${repoSlug} · main`,
       workflowConfigured,
+      localOnly,
+      authoritySaved: config?.authoritySaved,
+      firstWorkStarted: Boolean(factoryFirstWorkItem(deliveryLoopSnapshot)),
+      remoteOnly: primaryProject.remoteOnly,
       workflowSummary: `${timingLabel} · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
       enabledIntakeCount: enabledCount,
-      workflowSavedAt: localState?.workflowSavedAt,
       planComputedAt: setupPlan?.computedAt,
-      planReviewedAt: localState?.planReviewedAt,
+      workflowSavedAt,
+      planReviewedAt: localState?.planReviewedRevision === planRevision ? localState.planReviewedAt : undefined,
       dryRunSummary: `${dispatchCount} would dispatch`,
       autopilotMode: mode,
       authoritySummary: `${modeLabel} · ${actingOwner.label}`,
@@ -280,10 +307,14 @@ export function useFactoryGuidedWorkspace(
     actingOwner.label,
     autopilotSnapshot?.policy.autopilot.mode,
     autopilotSnapshot?.repoPolicyFound,
-    deliveryLoopSnapshot?.config.enrolled,
+    config?.enrolled,
+    config?.authoritySaved,
+    deliveryLoopSnapshot,
+    config?.workflowSavedAt,
     fleetEntry?.error,
     fleetEntry?.inventory,
     localOnly,
+    planRevision,
     prTiming,
     primaryProject,
     setupIntakeSources,
@@ -335,7 +366,7 @@ export function useFactoryGuidedWorkspace(
       status,
       firstReadAt: fleetEntry?.inventory?.authority.observedAt ?? Date.now(),
       checkoutPath: primaryProject.path || repoSlug,
-      branch: localOnly ? autopilotSnapshot?.policy.source.ref.replace(/^refs\/heads\//, "") || "main" : "main",
+      branch: localOnly ? formatLocalBranchRef(autopilotSnapshot?.policy.source.ref ?? "") || "main" : "main",
       owner: actingOwner,
       remote: Boolean(primaryProject.remoteOnly),
       localOnly,
@@ -519,7 +550,6 @@ export function useFactoryGuidedWorkspace(
     fleetHealth,
     problems,
     markPlanReviewed,
-    markWorkflowSaved,
     dismissSetup,
     reopenSetup,
   };

@@ -18,6 +18,7 @@ import {
   type PwrAgentFactoryResponse,
   type ReadFactoryPrEvidenceToolArgs,
   type ReadFactoryStateToolArgs,
+  type ReviewFactoryPrToolArgs,
   type ScheduleFactoryMergeAfterReadyToolArgs,
 } from "@pwragent/shared/contracts/factory-tools";
 import {
@@ -74,7 +75,7 @@ const configureInputSchema = {
   required: ["projectKey", "action"],
   properties: {
     projectKey: setupProjectKey,
-    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_item_placement", "adopt_current_thread", "set_worktree_pool_size", "purge_worktree_pool"] },
+    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_atlassian_scope", "set_item_placement", "adopt_current_thread", "set_worktree_pool_size", "purge_worktree_pool"] },
     worktreePoolSize: { type: "integer", minimum: 0, maximum: 8 },
     workflowId: stepId,
     openPrAuthority: { type: "string", enum: FACTORY_OPEN_PR_AUTHORITIES },
@@ -103,6 +104,9 @@ const configureInputSchema = {
     },
     linearTeamKey: { anyOf: [{ ...stepId, maxLength: 64 }, { type: "null" }] },
     linearProjectId: { anyOf: [stepId, { type: "null" }] },
+    atlassianSite: { type: ["string", "null"] },
+    atlassianProjectKey: { type: ["string", "null"] },
+    atlassianJql: { type: ["string", "null"] },
     issueId: { type: "string", minLength: 1, maxLength: 256 },
     issueKeys: { type: "array", minItems: 1, maxItems: 100, items: stepId },
     executionTarget: { anyOf: [{ type: "string", enum: FACTORY_EXECUTION_TARGETS }, { type: "null" }] },
@@ -159,7 +163,7 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "read_factory_project_setup":
       return "Inspect the local project's default-branch Factory policy, workflows, skills, delivery loop and tracker readiness.";
     case "configure_factory_project_workflow":
-      return "Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
+      return "Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Set Linear or Jira intake scope. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
       return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
     case "read_factory_pr_evidence":
@@ -174,6 +178,8 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
       return "Merge the focused Factory PR at expectedHeadSha after verifying focus, green CI, and settled independent review.";
     case "schedule_factory_merge_after_ready":
       return "Dispatch PR follow-up instructions or skills and arm a durable post-CI, post-review conditional merge gate.";
+    case "review_factory_pr":
+      return "Start a managed review of a Factory PR in its owning thread, local or peer, updating review coverage. Never starts a thread.";
   }
 }
 
@@ -273,6 +279,17 @@ function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Recor
           skills: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 10 },
           method: { type: "string", enum: [...FACTORY_MERGE_METHODS] },
           createIsolatedWorktree: { type: "boolean" },
+        },
+      };
+    case "review_factory_pr":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          projectKey: { type: "string" },
+          repository: { type: "string" },
+          prNumber: { type: "integer", minimum: 1 },
+          expectedHeadSha: { type: "string", minLength: 40, maxLength: 64 },
         },
       };
   }
@@ -564,6 +581,28 @@ async function parseArgs(
         ...(skills.value !== undefined ? { skills: skills.value } : {}),
         ...(method.value !== undefined ? { method: method.value } : {}),
         ...(createIsolatedWorktree.value !== undefined ? { createIsolatedWorktree: createIsolatedWorktree.value } : {}),
+      };
+      return { args: parsed };
+    }
+    case "review_factory_pr": {
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "prNumber", "expectedHeadSha"]);
+      if (unknown) return { error: unknown };
+      const projectKey = optionalText(obj.projectKey, "projectKey");
+      if ("error" in projectKey) return projectKey;
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository) return repository;
+      const prNumber = optionalPositiveInt(obj.prNumber, "prNumber");
+      if ("error" in prNumber) return prNumber;
+      const expectedHeadSha = optionalText(obj.expectedHeadSha, "expectedHeadSha", 64);
+      if ("error" in expectedHeadSha) return expectedHeadSha;
+      if (expectedHeadSha.value && (!isGitObjectId(expectedHeadSha.value) || /^0+$/.test(expectedHeadSha.value))) {
+        return { error: "expectedHeadSha must be a full non-zero Git commit SHA." };
+      }
+      const parsed: ReviewFactoryPrToolArgs = {
+        ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
+        ...(repository.value !== undefined ? { repository: repository.value } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        ...(expectedHeadSha.value !== undefined ? { expectedHeadSha: expectedHeadSha.value.toLowerCase() } : {}),
       };
       return { args: parsed };
     }

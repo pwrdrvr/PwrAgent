@@ -1,5 +1,9 @@
 import type { CelestialIconId } from "./celestial";
 import type {
+  OutpostModelProxyRuntimeSnapshot,
+  OutpostModelProxyStatusEntry,
+} from "../outpost-model-proxy";
+import type {
   AppServerBackendKind,
   AppServerBackendScope,
   AppServerThreadSummary,
@@ -40,6 +44,7 @@ export const FEDERATION_CAPABILITIES = [
   /** A member declares its own containment; a contained declaration is sticky at the receiver. */
   "member_role_declaration_v1",
   "outpost_host_policy_v1",
+  "outpost_model_sync_v1",
   "contained_messaging_upload_v1",
   "remote_pty",
   "service_forward_v1",
@@ -183,6 +188,14 @@ export const FEDERATION_CAPABILITIES = [
    * would run the wait as the peer.
    */
   "thread_dependency_provenance_v1",
+  /**
+   * The owner records, on its `marked_done` wait, that the owner of the
+   * prerequisite thread told that thread about it (`record_notice`). The
+   * prerequisite's owner tells a peer's wait only through an owner with it,
+   * so an owner that cannot keep the record is never told again and again.
+   */
+  "thread_dependency_notices_v1",
+  "thread_dependency_turns_v1",
   /**
    * Owner-local Research runs, Harness reads/imports/execution, and live
    * `thread/research/changed` notifications. The owner stays the only writer
@@ -837,6 +850,25 @@ export type FederationHealthStatus = {
   clientEnrollment?: FederationClientEnrollment;
   /** This instance's own containment as a federation member. */
   memberContainment?: FederationMemberContainment;
+  /** Live status of host-owned Outpost model proxies when configured. */
+  outpostModelProxies?: OutpostModelProxyStatusEntry[];
+};
+
+export type ReadOutpostModelProxiesResponse = OutpostModelProxyRuntimeSnapshot;
+
+export type SetOutpostModelProxyPlaceholderRequest = {
+  peerId?: string;
+  proxyId: string;
+  mode: "set" | "generate" | "clear";
+  /** Required when `mode === "set"`. Stored only in host Secure Storage. */
+  placeholder?: string;
+};
+
+export type SetOutpostModelProxyPlaceholderResponse = {
+  runtime: OutpostModelProxyRuntimeSnapshot;
+  /** Returned once when `mode === "generate"` so the local operator can configure the Outpost. */
+  generatedPlaceholder?: string;
+  fingerprint?: string;
 };
 
 export type ReadFederationHealthRequest = Record<string, never>;

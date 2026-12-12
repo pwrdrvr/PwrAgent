@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { wcagWithExtraRules } from "./axe-audit";
 import type { McpAddCardScenario } from "./mcp-add-server-card-fixture";
 
 const VIEWPORTS: ReadonlyArray<{ label: string; width: number; height: number }> = [
@@ -192,14 +193,10 @@ test.describe("McpAddServerCard geometric, sticky & accessibility invariants", (
 
           const results = await new AxeBuilder({ page })
             .include(".settings-content")
-            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-            .analyze();
-          const extra = await new AxeBuilder({ page })
-            .include(".settings-content")
-            .withRules(A11Y_EXTRA_RULES)
+            .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
             .analyze();
 
-          const violations = [...results.violations, ...extra.violations].map((violation) => ({
+          const violations = results.violations.map((violation) => ({
             id: violation.id,
             impact: violation.impact,
             nodes: violation.nodes.map((node) => ({

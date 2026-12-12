@@ -123,6 +123,12 @@ export function ResourcesScreen(props: {
 }): ReactElement {
   const { view, snapshotClock, pending, settled, perform, refresh, dismissSettled } = useResourceCheckouts(props.source);
   const tick = useNow(30_000);
+  // Usage moves without a revision (this machine's busy CPUs above all), so
+  // read the snapshot again on each tick after the first.
+  const firstTick = useRef(tick.monotonic);
+  useEffect(() => {
+    if (tick.monotonic !== firstTick.current) void refresh();
+  }, [tick.monotonic, refresh]);
   const now = tick.wall;
   // The tick on the snapshot's clock, which stamped the usage points.
   const chartNow = snapshotClock ? snapshotNow(snapshotClock, tick.monotonic) : now;
@@ -328,7 +334,7 @@ export function ResourcesScreen(props: {
             <span className="resources-agent-tools-banner__label">Agent checkouts off</span>
             <span>
               Agents on the {snapshot.viewer.profile} profile can't find or reserve resources.
-              {" "}Turn on Federation resources in Settings › Experimental.
+              {" "}Turn them on in Settings › Federation › Resource checkouts.
               {operatorCanRequest ? " You can still request a checkout yourself." : null}
             </span>
           </div>

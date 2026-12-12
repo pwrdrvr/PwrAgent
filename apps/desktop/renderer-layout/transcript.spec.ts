@@ -246,6 +246,85 @@ test("renders collapsible bounded ACP reasoning blocks alongside split interject
   expect(scrollable).toBe(true);
 });
 
+test("keeps transcript geometry stable across empty reasoning and unifies live streaming thoughts into the pending bar", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const turn = { id: "turn-live-thinking", status: "in_progress" as const, startedAt: 1_000 };
+    window.transcriptLayout.renderEntries([
+      { type: "message", id: "user-1", role: "user", text: "Check disk usage", turn, createdAt: 1_000 },
+      {
+        type: "activity",
+        id: "tool-1",
+        summary: "Used 9 tools",
+        status: "completed",
+        details: [{ id: "d-1", kind: "command", label: "du -sh *" }],
+        turn,
+        createdAt: 2_000,
+      },
+    ], {
+      height: 520,
+      activeTurnId: turn.id,
+      activeTurnStartedAt: 1_000,
+      pendingStatusText: "Thinking",
+    });
+  });
+
+  const toolRow = page.locator(".transcript-activity").first();
+  const pendingRow = page.locator(".transcript-list__pending");
+  await expect(pendingRow).toHaveCount(1);
+  const toolBoxBefore = await toolRow.boundingBox();
+  const pendingBoxBefore = await pendingRow.boundingBox();
+  expect(toolBoxBefore).not.toBeNull();
+  expect(pendingBoxBefore).not.toBeNull();
+
+  // Appending an empty in-progress reasoning entry (encrypted-only Codex reasoning)
+  // must not render a "Thinking…" row or shift either the tool row or pending bar.
+  await page.evaluate(() => {
+    const turn = { id: "turn-live-thinking", status: "in_progress" as const, startedAt: 1_000 };
+    window.transcriptLayout.appendEntry({
+      type: "reasoning",
+      id: "rs-empty-live",
+      status: "in_progress",
+      summary: [],
+      content: [],
+      turn,
+      createdAt: 3_000,
+    });
+  });
+
+  await expect(page.locator(".transcript-reasoning")).toHaveCount(0);
+  const toolBoxEmpty = await toolRow.boundingBox();
+  const pendingBoxEmpty = await pendingRow.boundingBox();
+  expect(toolBoxEmpty?.y).toBe(toolBoxBefore?.y);
+  expect(pendingBoxEmpty?.y).toBe(pendingBoxBefore?.y);
+  expect(pendingBoxEmpty?.height).toBe(pendingBoxBefore?.height);
+
+  // Streaming real reasoning text unifies into the same pending header (one
+  // Thinking row) with the bounded live box directly underneath.
+  await page.evaluate(() => {
+    const turn = { id: "turn-live-thinking", status: "in_progress" as const, startedAt: 1_000 };
+    window.transcriptLayout.appendEntry({
+      type: "reasoning",
+      id: "rs-stream-live",
+      status: "in_progress",
+      summary: ["Comparing APFS snapshot sizes across worktrees."],
+      content: [],
+      turn,
+      createdAt: 4_000,
+    });
+  });
+
+  await expect(page.locator(".transcript-reasoning")).toHaveCount(1);
+  await expect(pendingRow).toHaveCount(1);
+  await expect(page.getByText("Thinking…")).toHaveCount(0);
+  const liveBox = page.locator(".transcript-reasoning__live");
+  await expect(liveBox).toBeVisible();
+  const pendingBoxLive = await pendingRow.boundingBox();
+  const liveBoxRect = await liveBox.boundingBox();
+  expect(Math.abs((pendingBoxLive?.height ?? 0) - (pendingBoxBefore?.height ?? 0))).toBeLessThanOrEqual(4);
+  expect((liveBoxRect?.y ?? 0)).toBeGreaterThanOrEqual((pendingBoxLive?.y ?? 0) + (pendingBoxLive?.height ?? 0) - 1);
+});
+
 // Draws a real PNG in the page, so decode, alpha probing, and aspect
 // classification run exactly as they do in the app.
 function installImageFactory() {
@@ -990,6 +1069,58 @@ test("bounds the mounted window across replay sizes and preserves selected text 
     await expect.poll(() => page.evaluate(() => document.getSelection()?.toString())).toBe("Message 0");
     await expect(first).toBeInViewport();
   }
+});
+
+test("keeps mounted rows while wheel scrolling inside the measured window", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 120 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: `Measured message ${i}`,
+  })), { height: 360 }));
+  const list = page.locator(".transcript-list__items");
+  const box = (await list.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  const scrollTop = () => list.evaluate(element => element.scrollTop);
+  const bottom = await scrollTop();
+  await page.mouse.wheel(0, -600);
+  await expect.poll(scrollTop).toBeLessThan(bottom - 300);
+  const measure = () => list.evaluate(async element => {
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    const { top } = element.getBoundingClientRect();
+    const mounted = Array.from(element.querySelectorAll<HTMLElement>("[data-entry-id]"));
+    const line = mounted.find(row => {
+      const bounds = row.getBoundingClientRect();
+      return bounds.top < top + element.clientHeight && bounds.bottom > top + 32;
+    });
+    return {
+      ids: mounted.map(row => row.dataset.entryId),
+      line: line?.dataset.entryId,
+      lineTop: line ? line.getBoundingClientRect().top - top : undefined,
+      scrollTop: element.scrollTop,
+    };
+  });
+  // Measure both sides of the gesture before counting churn, so late row
+  // estimates cannot shift the returning reading position.
+  const parked = await measure();
+  await page.mouse.wheel(0, -92);
+  await expect.poll(scrollTop).toBeLessThan(parked.scrollTop - 50);
+  const upper = await measure();
+  await page.mouse.wheel(0, 92);
+  await expect.poll(scrollTop).toBeGreaterThan(upper.scrollTop + 50);
+  const before = await measure();
+  expect(before.line).toBeDefined();
+  let changedWindows = 0;
+  let previous = before;
+  for (const delta of [-92, 92, -92, 92, -92, 92]) {
+    await page.mouse.wheel(0, delta);
+    await expect.poll(async () => Math.sign((await scrollTop()) - previous.scrollTop)).toBe(Math.sign(delta));
+    const after = await measure();
+    expect(after.line).toBeDefined();
+    if (after.ids.join() !== previous.ids.join()) changedWindows += 1;
+    previous = after;
+  }
+  expect(previous.line).toBe(before.line);
+  expect(previous.lineTop).toBeCloseTo(before.lineTop!, 0);
+  expect(changedWindows).toBeLessThanOrEqual(1);
 });
 
 test("keeps the middle of a native selection across virtual windows", async ({ page }) => {

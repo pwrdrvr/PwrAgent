@@ -57,6 +57,7 @@ export function FactoryProjectBrief({
   initialBrief,
   initialBriefNonce,
   onOpenDecisions,
+  onOpenBoard,
 }: {
   project: FactoryProjectOption;
   /** Every project a brief can start in. Without it the project is fixed. */
@@ -70,6 +71,8 @@ export function FactoryProjectBrief({
   initialBrief?: string;
   initialBriefNonce?: number;
   onOpenDecisions?: () => void;
+  /** Shows the Board, where a delivered brief's specification lands. */
+  onOpenBoard?: () => void;
 }) {
   const [prevProjectKey, setPrevProjectKey] = useState(project.key);
   const [prevInitialNonce, setPrevInitialNonce] = useState(initialBriefNonce);
@@ -361,14 +364,20 @@ export function FactoryProjectBrief({
             Open planning thread
           </button>
         ) : null}
+        {/* After delivery the planning thread is the one next step; the rest are links. */}
+        {sent && onOpenBoard ? (
+          <button type="button" className="factory-link-btn" onClick={onOpenBoard}>
+            View on Board
+          </button>
+        ) : null}
         {sent && onOpenDecisions ? (
-          <button type="button" className="button button--secondary" onClick={onOpenDecisions}>
+          <button type="button" className="factory-link-btn" onClick={onOpenDecisions}>
             View Project to-dos
           </button>
         ) : null}
         {thread && !busy ? (
           <button
-            className="button button--secondary"
+            className={sent ? "factory-link-btn" : "button button--secondary"}
             type="button"
             onClick={() => {
               setComposerKey((key) => key + 1);

@@ -1,0 +1,1225 @@
+diff --git a/src/cache/cache.mjs b/src/cache/cache.mjs
+index 502d18a797c96874e9c6e53926c0b6b634226a5e..eceaaf9730b7110e7eeb94787e7971f6dbf9becf 100644
+--- a/src/cache/cache.mjs
++++ b/src/cache/cache.mjs
+@@ -1,6 +1,7 @@
+ // @ts-check
++import { createHash } from "node:crypto";
+ import { readFile, mkdir, writeFile } from "node:fs/promises";
+-import { join } from "node:path";
++import { join, resolve } from "node:path";
+ import {
+ 	brotliCompressSync,
+ 	brotliDecompressSync,
+@@ -9,11 +10,23 @@ import {
+ import { optionsAreCompatible } from "./options-compatible.mjs";
+ import MetadataStrategy from "./metadata-strategy.mjs";
+ import ContentStrategy from "./content-strategy.mjs";
+-import { scannableExtensions } from "#extract/transpile/meta.mjs";
++import {
++	clearHashesCache,
++	getFileHashSync,
++	moduleIsInterestingForDiff,
++} from "./helpers.mjs";
++import {
++	computeResolutionDigest,
++	createIncrementalExtractionContext,
++} from "./incremental-extraction.mjs";
++import {
++	EXTENSION2AVAILABLE,
++	scannableExtensions,
++} from "#extract/transpile/meta.mjs";
+ import { bus } from "#utl/bus.mjs";
+ 
+ /**
+- * @import { IRevisionData, ICruiseResult } from "../../types/dependency-cruiser.mjs";
++ * @import { ICruiseResult, IResolveOptions, IRevisionChange, IRevisionData, ITranspileOptions } from "../../types/dependency-cruiser.mjs";
+  * @import { IStrictCruiseOptions } from "../../types/strict-options.mjs";
+  * @import { cacheStrategyType } from "../../types/cache-options.mjs";
+  */
+@@ -35,6 +48,80 @@ const EMPTY_CACHE = {
+ // see ./cache-rationales.md#cache-format-versioning for rationale & bump instructions
+ const CACHE_FORMAT_VERSION = 18.5;
+ 
++/**
++ * @param {IStrictCruiseOptions} pCruiseOptions
++ * @returns {string}
++ */
++function computeRuleSetDigest(pCruiseOptions) {
++	const lHash = createHash("sha256");
++	if (pCruiseOptions.rulesFile) {
++		lHash.update(pCruiseOptions.rulesFile);
++		lHash.update("\0");
++		lHash.update(
++			getFileHashSync(
++				resolve(pCruiseOptions.baseDir || ".", pCruiseOptions.rulesFile),
++			),
++		);
++	}
++	if (pCruiseOptions.ruleSet) {
++		lHash.update("\n");
++		lHash.update(JSON.stringify(pCruiseOptions.ruleSet));
++	}
++	return lHash.digest("base64");
++}
++
++/**
++ * @param {IStrictCruiseOptions} pCruiseOptions
++ * @param {IStrictCruiseOptions=} pCachedOptions
++ * @returns {boolean}
++ */
++function hasScrubbedDependencies(pCruiseOptions, pCachedOptions) {
++	return Boolean(
++		pCruiseOptions.focus ||
++		pCachedOptions?.focus ||
++		Object.hasOwn(pCruiseOptions.exclude ?? {}, "dynamic") ||
++		Object.hasOwn(pCachedOptions?.exclude ?? {}, "dynamic"),
++	);
++}
++
++/**
++ * @param {IStrictCruiseOptions} pCruiseOptions
++ * @param {IResolveOptions=} pResolveOptions
++ * @returns {string[]}
++ */
++function collectStemExtensions(pCruiseOptions, pResolveOptions) {
++	return [
++		...EXTENSION2AVAILABLE.keys(),
++		".json",
++		...(pCruiseOptions.extraExtensionsToScan ?? []),
++		...(pCruiseOptions.enhancedResolveOptions?.extensions ?? []),
++		...(pResolveOptions?.extensions ?? []),
++	];
++}
++
++/**
++ * Filters out pre-existing out-of-scope files already recorded as `added` in
++ * the previous cache's `revisionData.changes`, keeping only files truly added
++ * since the cached run.
++ *
++ * @param {IRevisionChange[]=} pCurrentChanges
++ * @param {IRevisionChange[]=} pCachedChanges
++ * @returns {IRevisionChange[]}
++ */
++function getNewlyAddedRevisionChanges(
++	pCurrentChanges = [],
++	pCachedChanges = [],
++) {
++	const lPriorAdded = new Set(
++		pCachedChanges
++			.filter((pChange) => pChange.type === "added")
++			.map((pChange) => pChange.name),
++	);
++	return pCurrentChanges.filter(
++		(pChange) => pChange.type === "added" && !lPriorAdded.has(pChange.name),
++	);
++}
++
+ export default class Cache {
+ 	/** @type {(IRevisionData | null)=} */
+ 	#revisionData;
+@@ -68,9 +155,19 @@ export default class Cache {
+ 	 * @param {IStrictCruiseOptions} pCruiseOptions
+ 	 * @param {ICruiseResult} pCachedCruiseResult
+ 	 * @param {IRevisionData=} pRevisionData
++	 * @param {ITranspileOptions=} pTranspileOptions
++	 * @param {IResolveOptions=} pResolveOptions
+ 	 * @returns {Promise<boolean>}
+ 	 */
+-	async canServeFromCache(pCruiseOptions, pCachedCruiseResult, pRevisionData) {
++	async canServeFromCache(
++		pCruiseOptions,
++		pCachedCruiseResult,
++		pRevisionData,
++		pTranspileOptions,
++		pResolveOptions,
++	) {
++		clearHashesCache();
++		const lIsContentStrategy = pCruiseOptions.cache?.strategy === "content";
+ 		this.#revisionData =
+ 			pRevisionData ??
+ 			(await this.#cacheStrategy.getRevisionData(
+@@ -79,14 +176,36 @@ export default class Cache {
+ 				pCruiseOptions,
+ 				{
+ 					extensions: new Set(
+-						scannableExtensions.concat(pCruiseOptions.extraExtensionsToScan),
++						scannableExtensions.concat(
++							lIsContentStrategy ? [".json"] : [],
++							pCruiseOptions.extraExtensionsToScan,
++						),
+ 					),
+ 				},
+ 			));
+ 		this.#revisionData.cacheFormatVersion = CACHE_FORMAT_VERSION;
++
++		let lContentDigestsCompatible = true;
++		if (lIsContentStrategy) {
++			this.#revisionData.ruleSetDigest = computeRuleSetDigest(pCruiseOptions);
++			this.#revisionData.resolutionDigest = computeResolutionDigest(
++				pCruiseOptions.baseDir || ".",
++				pCruiseOptions,
++				pTranspileOptions,
++				pResolveOptions,
++			);
++			lContentDigestsCompatible =
++				this.#revisionData.resolutionDigest !== null &&
++				pCachedCruiseResult.revisionData?.resolutionDigest ===
++					this.#revisionData.resolutionDigest &&
++				pCachedCruiseResult.revisionData?.ruleSetDigest ===
++					this.#revisionData.ruleSetDigest;
++		}
++
+ 		bus.debug("cache: compare");
+ 		return (
+ 			this.cacheFormatVersionCompatible(pCachedCruiseResult) &&
++			lContentDigestsCompatible &&
+ 			this.#cacheStrategy.revisionDataEqual(
+ 				pCachedCruiseResult.revisionData,
+ 				this.#revisionData,
+@@ -98,6 +217,79 @@ export default class Cache {
+ 		);
+ 	}
+ 
++	/**
++	 * Builds an incremental extraction context when using the content cache
++	 * strategy and the previous cache is structurally and resolution-compatible.
++	 * Returns `null` when a full extraction is required.
++	 *
++	 * @param {IStrictCruiseOptions} pCruiseOptions
++	 * @param {ICruiseResult} pCachedCruiseResult
++	 * @param {ITranspileOptions=} pTranspileOptions
++	 * @param {IResolveOptions=} pResolveOptions
++	 * @returns {ReturnType<typeof createIncrementalExtractionContext> | null}
++	 */
++	// eslint-disable-next-line complexity
++	getIncrementalExtractionContext(
++		pCruiseOptions,
++		pCachedCruiseResult,
++		pTranspileOptions,
++		pResolveOptions,
++	) {
++		if (
++			pCruiseOptions.cache?.strategy !== "content" ||
++			pCruiseOptions.maxDepth > 0 ||
++			hasScrubbedDependencies(
++				pCruiseOptions,
++				pCachedCruiseResult.summary?.optionsUsed,
++			) ||
++			!this.cacheFormatVersionCompatible(pCachedCruiseResult) ||
++			!optionsAreCompatible(
++				pCachedCruiseResult.summary.optionsUsed,
++				pCruiseOptions,
++			) ||
++			!Array.isArray(pCachedCruiseResult.modules) ||
++			pCachedCruiseResult.modules.length === 0
++		) {
++			return null;
++		}
++		const lBaseDir = pCruiseOptions.baseDir || ".";
++		const lResolutionDigest =
++			this.#revisionData?.resolutionDigest ??
++			computeResolutionDigest(
++				lBaseDir,
++				pCruiseOptions,
++				pTranspileOptions,
++				pResolveOptions,
++			);
++		if (
++			!lResolutionDigest ||
++			pCachedCruiseResult.revisionData?.resolutionDigest !== lResolutionDigest
++		) {
++			return null;
++		}
++		const lCachedModulesBySource = new Map();
++		for (const lModule of pCachedCruiseResult.modules) {
++			if (
++				moduleIsInterestingForDiff(lModule) &&
++				typeof lModule.checksum === "string"
++			) {
++				lCachedModulesBySource.set(lModule.source, lModule);
++			}
++		}
++		if (lCachedModulesBySource.size === 0) {
++			return null;
++		}
++		return createIncrementalExtractionContext(
++			lBaseDir,
++			lCachedModulesBySource,
++			getNewlyAddedRevisionChanges(
++				this.#revisionData?.changes,
++				pCachedCruiseResult.revisionData?.changes,
++			),
++			collectStemExtensions(pCruiseOptions, pResolveOptions),
++		);
++	}
++
+ 	/**
+ 	 * @param {string} pCacheFolder
+ 	 * @returns {Promise<ICruiseResult>}
+diff --git a/src/cache/content-strategy.mjs b/src/cache/content-strategy.mjs
+index 6253f1b75854d5e94d79ee508216c1d1e96816ac..9208a3b2d649b8fb335c2e5b6647b26119fc0a67 100644
+--- a/src/cache/content-strategy.mjs
++++ b/src/cache/content-strategy.mjs
+@@ -74,6 +74,7 @@ export default class ContentStrategy {
+ 					extensions: lOptions.extensions,
+ 					includeOnly: pCruiseOptions.includeOnly,
+ 					exclude: pCruiseOptions.exclude,
++					cacheFolder: pCruiseOptions.cache?.folder,
+ 				})
+ 			).filter(isInterestingChangeType(lOptions.interestingChangeTypes)),
+ 		};
+diff --git a/src/cache/find-content-changes.mjs b/src/cache/find-content-changes.mjs
+index 73e8209a6e0318cc641669c5a2e2359788bc38b9..4c8a449de742aed964a5a316837e7070435b86a6 100644
+--- a/src/cache/find-content-changes.mjs
++++ b/src/cache/find-content-changes.mjs
+@@ -1,5 +1,6 @@
+ /* eslint-disable no-inline-comments */
+ // @ts-check
++import { relative, resolve } from "node:path";
+ import { join } from "node:path/posix";
+ import {
+ 	getFileHashSync,
+@@ -10,6 +11,27 @@ import {
+ } from "./helpers.mjs";
+ import { bus } from "#utl/bus.mjs";
+ import findAllFiles from "#utl/find-all-files.mjs";
++import pathToPosix from "#utl/path-to-posix.mjs";
++
++/**
++ * @param {string} pBaseDirectory
++ * @param {string=} pCacheFolder
++ * @returns {((pFilePath: string) => boolean) | null}
++ */
++function createCacheFolderFilter(pBaseDirectory, pCacheFolder) {
++	if (!pCacheFolder) {
++		return null;
++	}
++	const lRelCache = pathToPosix(
++		relative(resolve(pBaseDirectory), resolve(pBaseDirectory, pCacheFolder)),
++	).replace(/\/+$/, "");
++	if (!lRelCache || lRelCache === "." || lRelCache.startsWith("..")) {
++		return null;
++	}
++	const lPrefix = `${lRelCache}/`;
++	return (pFilePath) =>
++		pFilePath !== lRelCache && !pFilePath.startsWith(lPrefix);
++}
+ 
+ /**
+  * @import { IModule, IRevisionChange } from "../../types/dependency-cruiser.mjs"
+@@ -76,6 +98,7 @@ function diffCachedModuleAgainstFileSet(
+  * @param {string} pOptions.baseDir
+  * @param {IStrictExcludeType} pOptions.exclude
+  * @param {IStrictIncludeOnlyType=} pOptions.includeOnly
++ * @param {string=} pOptions.cacheFolder
+  * @returns {IRevisionChange[]}
+  */
+ export default function findContentChanges(
+@@ -84,10 +107,20 @@ export default function findContentChanges(
+ 	pOptions,
+ ) {
+ 	bus.debug("cache: content: get revision data");
++	const lBaseExcludeFilter = excludeFilter(pOptions.exclude);
++	const lCacheFolderFilter = createCacheFolderFilter(
++		pOptions.baseDir,
++		pOptions.cacheFolder,
++	);
++	const lExcludeFilterFn = lCacheFolderFilter
++		? (pFilePath, pIndex, pArray) =>
++				lCacheFolderFilter(pFilePath) &&
++				lBaseExcludeFilter(pFilePath, pIndex, pArray)
++		: lBaseExcludeFilter;
+ 	const lFileSet = new Set(
+ 		findAllFiles(pDirectory, {
+ 			baseDir: pOptions.baseDir,
+-			excludeFilterFn: excludeFilter(pOptions.exclude),
++			excludeFilterFn: lExcludeFilterFn,
+ 			includeOnlyFilterFn: includeOnlyFilter(pOptions.includeOnly),
+ 		}).filter(hasInterestingExtension(pOptions.extensions)),
+ 	);
+diff --git a/src/cache/helpers.mjs b/src/cache/helpers.mjs
+index 4061bba0c90af2b3cfb2f32b96caae84b31079b3..28c090236589e335df4a4445a12253bc55f73bba 100644
+--- a/src/cache/helpers.mjs
++++ b/src/cache/helpers.mjs
+@@ -25,6 +25,13 @@ function hash(pString) {
+ /** @type {Map<string, string>} */
+ const HASHES_CACHE = new Map();
+ 
++/**
++ * Clears the in-memory file hash cache so subsequent cruises re-read disk state.
++ */
++export function clearHashesCache() {
++	HASHES_CACHE.clear();
++}
++
+ /**
+  * @param {string} pFileName
+  * @returns {string}
+diff --git a/src/cache/incremental-extraction.mjs b/src/cache/incremental-extraction.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a166f4cf865c85aa8891348fa4b89bd02ad92a3d
+--- /dev/null
++++ b/src/cache/incremental-extraction.mjs
+@@ -0,0 +1,666 @@
++// @ts-check
++import { createHash } from "node:crypto";
++import { existsSync, readdirSync, statSync } from "node:fs";
++import { join, resolve } from "node:path";
++import { dirname as posixDirname, join as posixJoin } from "node:path/posix";
++import { getFileHashSync } from "./helpers.mjs";
++import { EXTENSION2AVAILABLE } from "#extract/transpile/meta.mjs";
++import {
++	ruleSetHasDeprecationRule,
++	ruleSetHasLicenseRule,
++} from "#graph-utl/rule-set.mjs";
++
++/**
++ * @import { IDependency, IModule, IResolveOptions, IRevisionChange, ITranspileOptions } from "../../types/dependency-cruiser.mjs";
++ * @import { IFlattenedRuleSet } from "../../types/rule-set.mjs";
++ * @import { IStrictCruiseOptions } from "../../types/strict-options.mjs";
++ */
++
++const IGNORED_CONFIG_DIRS = new Set([".git", "node_modules"]);
++
++const RESOLUTION_CONFIG_FILE =
++	/^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|[jt]sconfig(?:\.[^/]+)?\.json)$/;
++
++const IGNORED_RESOLVE_OPTION_KEYS = new Set([
++	"fileSystem",
++	"bustTheCache",
++	"useSyncFileSystemCalls",
++	"cachedInputFileSystem",
++	"cache",
++	"cacheWithContext",
++	"plugins",
++]);
++
++const CRUISE_OPTION_KEYS = [
++	"parser",
++	"extraExtensionsToScan",
++	"builtInModules",
++	"exclude",
++	"doNotFollow",
++	"includeOnly",
++	"moduleSystems",
++	"tsPreCompilationDeps",
++	"preserveSymlinks",
++	"combinedDependencies",
++	"detectImportsInAmbientModules",
++	"detectJSDocImports",
++	"detectProcessBuiltinModuleCalls",
++	"enhancedResolveOptions",
++	"exoticRequireStrings",
++	"tsConfig",
++	"webpackConfig",
++	"babelConfig",
++];
++
++/**
++ * @param {Iterable<string>} pExtensions
++ * @returns {string[]}
++ */
++function normalizeStemExtensions(pExtensions) {
++	return Array.from(
++		new Set(
++			Array.from(pExtensions).filter(
++				(pExt) => typeof pExt === "string" && pExt.startsWith("."),
++			),
++		),
++	).sort((pLeft, pRight) => pRight.length - pLeft.length);
++}
++
++const DEFAULT_STEM_EXTENSIONS = normalizeStemExtensions([
++	...EXTENSION2AVAILABLE.keys(),
++	".json",
++]);
++
++/**
++ * @param {unknown} pValue
++ * @returns {boolean}
++ */
++function isPlainSerializable(pValue) {
++	if (
++		pValue === null ||
++		pValue === undefined ||
++		typeof pValue === "string" ||
++		typeof pValue === "number" ||
++		typeof pValue === "boolean"
++	) {
++		return true;
++	}
++	if (Array.isArray(pValue)) {
++		return pValue.every(isPlainSerializable);
++	}
++	if (typeof pValue === "object") {
++		const lProto = Object.getPrototypeOf(pValue);
++		return (
++			(lProto === Object.prototype || lProto === null) &&
++			Object.values(pValue).every(isPlainSerializable)
++		);
++	}
++	return false;
++}
++
++const ANALYSIS_FIELDS = new Set([
++	"valid",
++	"rules",
++	"circular",
++	"cycle",
++	"instability",
++]);
++
++/**
++ * @param {Record<string, any> | undefined} pResolveOptions
++ * @returns {{ ok: boolean, value: Record<string, any> | null }}
++ */
++function extractSerializableResolveOptions(pResolveOptions) {
++	if (!pResolveOptions) {
++		return { ok: true, value: null };
++	}
++	/** @type {Record<string, any>} */
++	const lPicked = {};
++	for (const lKey of Object.keys(pResolveOptions).sort((pLeft, pRight) =>
++		pLeft.localeCompare(pRight),
++	)) {
++		if (!IGNORED_RESOLVE_OPTION_KEYS.has(lKey)) {
++			const lValue = pResolveOptions[lKey];
++			if (!isPlainSerializable(lValue)) {
++				return { ok: false, value: null };
++			}
++			if (lValue !== undefined) {
++				lPicked[lKey] = lValue;
++			}
++		}
++	}
++	return { ok: true, value: lPicked };
++}
++
++/**
++ * @param {IStrictCruiseOptions | undefined} pCruiseOptions
++ * @param {IResolveOptions | undefined} pResolveOptions
++ * @returns {string | null}
++ */
++function getExplicitTsConfigFileName(pCruiseOptions, pResolveOptions) {
++	if (typeof pResolveOptions?.tsConfig === "string") {
++		return pResolveOptions.tsConfig;
++	}
++	return (
++		pCruiseOptions?.tsConfig?.fileName ??
++		pCruiseOptions?.ruleSet?.options?.tsConfig?.fileName ??
++		null
++	);
++}
++
++/**
++ * @param {Record<string, any>} pOptions
++ * @param {string[]} pKeys
++ * @returns {Record<string, any>}
++ */
++function pickOptionFields(pOptions, pKeys) {
++	/** @type {Record<string, any>} */
++	const lPicked = {};
++	for (const lKey of pKeys) {
++		lPicked[lKey] = pOptions[lKey] ?? null;
++	}
++	return lPicked;
++}
++
++/**
++ * @param {string} pFilePath
++ * @returns {boolean}
++ */
++function isExistingFileSync(pFilePath) {
++	try {
++		return statSync(pFilePath).isFile();
++	} catch {
++		return false;
++	}
++}
++
++/**
++ * Mirrors rule-set normalization's filtering of ignored rules so metadata
++ * extraction flags match what normalizeResolveOptions sees after
++ * normalizeRuleSet runs.
++ *
++ * @param {IFlattenedRuleSet | undefined} pRuleSet
++ * @returns {IFlattenedRuleSet}
++ */
++function getActiveRuleSet(pRuleSet) {
++	if (!pRuleSet) {
++		return {};
++	}
++	return {
++		...(pRuleSet.forbidden
++			? {
++					forbidden: pRuleSet.forbidden.filter(
++						(pRule) => pRule.severity !== "ignore",
++					),
++				}
++			: {}),
++		...(pRuleSet.allowed && pRuleSet.allowedSeverity !== "ignore"
++			? { allowed: pRuleSet.allowed }
++			: {}),
++	};
++}
++
++/**
++ * @param {string} pBaseDirectory
++ * @param {string | null} pIgnoredCacheDir
++ * @param {string} pRelDir
++ * @param {string[]} pAcc
++ * @returns {string[]}
++ */
++function collectResolutionFiles(
++	pBaseDirectory,
++	pIgnoredCacheDir = null,
++	pRelDir = "",
++	pAcc = [],
++) {
++	const lFullDir = pRelDir ? join(pBaseDirectory, pRelDir) : pBaseDirectory;
++	let lEntries;
++	try {
++		lEntries = readdirSync(lFullDir, { withFileTypes: true });
++	} catch {
++		return pAcc;
++	}
++	for (const lEntry of lEntries) {
++		const lEntryRelPath = pRelDir ? `${pRelDir}/${lEntry.name}` : lEntry.name;
++		if (lEntry.isDirectory()) {
++			if (
++				!IGNORED_CONFIG_DIRS.has(lEntry.name) &&
++				(!pIgnoredCacheDir ||
++					resolve(lFullDir, lEntry.name) !== pIgnoredCacheDir)
++			) {
++				collectResolutionFiles(
++					pBaseDirectory,
++					pIgnoredCacheDir,
++					lEntryRelPath,
++					pAcc,
++				);
++			}
++		} else if (lEntry.isFile() && RESOLUTION_CONFIG_FILE.test(lEntry.name)) {
++			pAcc.push(lEntryRelPath);
++		} else if (
++			lEntry.isSymbolicLink() &&
++			RESOLUTION_CONFIG_FILE.test(lEntry.name) &&
++			isExistingFileSync(join(lFullDir, lEntry.name))
++		) {
++			pAcc.push(lEntryRelPath);
++		}
++	}
++	return pAcc;
++}
++
++/**
++ * Computes a digest over all module-resolution inputs (package.json,
++ * tsconfig/jsconfig, lockfiles, resolve/transpile options, and extraction-
++ * affecting cruise options). Returns `null` when custom resolve plugins or
++ * non-serializable resolve options are present because their behavior cannot
++ * be fingerprinted reliably.
++ *
++ * @param {string} pBaseDirectory
++ * @param {IStrictCruiseOptions=} pCruiseOptions
++ * @param {ITranspileOptions=} pTranspileOptions
++ * @param {IResolveOptions=} pResolveOptions
++ * @returns {string | null}
++ */
++export function computeResolutionDigest(
++	pBaseDirectory,
++	pCruiseOptions,
++	pTranspileOptions,
++	pResolveOptions,
++) {
++	if (
++		Array.isArray(pResolveOptions?.plugins) &&
++		pResolveOptions.plugins.length > 0
++	) {
++		return null;
++	}
++
++	const lSafeResolveOptionsResult =
++		extractSerializableResolveOptions(pResolveOptions);
++	if (!lSafeResolveOptionsResult.ok) {
++		return null;
++	}
++
++	const lSafeTranspileOptions = pTranspileOptions
++		? {
++				tsConfigOptions: pTranspileOptions.tsConfig?.options ?? null,
++				babelConfig: pTranspileOptions.babelConfig ?? null,
++			}
++		: null;
++	if (!isPlainSerializable(lSafeTranspileOptions)) {
++		return null;
++	}
++
++	const lIgnoredCacheDir = pCruiseOptions?.cache?.folder
++		? resolve(pBaseDirectory, pCruiseOptions.cache.folder)
++		: null;
++	const lHash = createHash("sha256");
++	const lFiles = collectResolutionFiles(pBaseDirectory, lIgnoredCacheDir).sort(
++		(pLeft, pRight) => pLeft.localeCompare(pRight),
++	);
++	for (const lFile of lFiles) {
++		lHash.update(lFile);
++		lHash.update("\0");
++		lHash.update(getFileHashSync(join(pBaseDirectory, lFile)));
++		lHash.update("\n");
++	}
++
++	const lTsConfigFileName = getExplicitTsConfigFileName(
++		pCruiseOptions,
++		pResolveOptions,
++	);
++	if (lTsConfigFileName) {
++		lHash.update("tsConfig\0");
++		lHash.update(lTsConfigFileName);
++		lHash.update("\0");
++		lHash.update(getFileHashSync(resolve(pBaseDirectory, lTsConfigFileName)));
++		lHash.update("\n");
++	}
++
++	const lActiveRuleSet = getActiveRuleSet(pCruiseOptions?.ruleSet);
++	const lSafeCruiseOptions = pCruiseOptions
++		? {
++				...pickOptionFields(pCruiseOptions, CRUISE_OPTION_KEYS),
++				resolveLicenses: ruleSetHasLicenseRule(lActiveRuleSet),
++				resolveDeprecations: ruleSetHasDeprecationRule(lActiveRuleSet),
++			}
++		: null;
++
++	lHash.update(
++		JSON.stringify({
++			transpileOptions: lSafeTranspileOptions,
++			resolveOptions: lSafeResolveOptionsResult.value,
++			cruiseOptions: lSafeCruiseOptions,
++		}),
++	);
++	return lHash.digest("base64");
++}
++
++/**
++ * Strips fields added by the analyze step from a cached dependency object so it
++ * can be fed back into analyze() identically to a freshly extracted dependency.
++ *
++ * @param {IDependency} pDependency
++ * @returns {IDependency}
++ */
++export function stripAnalysisFields(pDependency) {
++	/** @type {Record<string, any>} */
++	const lRawDependency = {};
++	for (const [lKey, lValue] of Object.entries(pDependency)) {
++		if (!ANALYSIS_FIELDS.has(lKey)) {
++			lRawDependency[lKey] = lValue;
++		}
++	}
++	return /** @type {IDependency} */ (lRawDependency);
++}
++
++/**
++ * @param {string} pPath
++ * @param {string[]} pExtensions
++ * @returns {string}
++ */
++function stripExtension(pPath, pExtensions) {
++	for (const lExtension of pExtensions) {
++		if (pPath.endsWith(lExtension) && pPath.length > lExtension.length) {
++			return pPath.slice(0, -lExtension.length);
++		}
++	}
++	return pPath;
++}
++
++/**
++ * @param {string} pFilePath
++ * @param {string[]=} pExtensions
++ * @returns {string[]}
++ */
++export function stemKeysForPath(
++	pFilePath,
++	pExtensions = DEFAULT_STEM_EXTENSIONS,
++) {
++	const lNormalized = pFilePath.replaceAll("\\", "/");
++	const lStem = stripExtension(lNormalized, pExtensions);
++	if (lStem.endsWith("/index")) {
++		return [lStem, lStem.slice(0, -"/index".length)];
++	}
++	if (lStem === "index") {
++		return [lStem, "."];
++	}
++	return [lStem];
++}
++
++/**
++ * @param {Set<string>} pAffectedStems
++ * @param {string} pFilePath
++ * @param {string[]} pExtensions
++ */
++function addAffectedStems(pAffectedStems, pFilePath, pExtensions) {
++	for (const lKey of stemKeysForPath(pFilePath, pExtensions)) {
++		pAffectedStems.add(lKey);
++	}
++}
++
++/**
++ * @param {string} pModule
++ * @returns {string}
++ */
++function stripTrailingSlashes(pModule) {
++	let lEnd = pModule.length;
++	while (pModule.endsWith("/", lEnd)) {
++		lEnd -= 1;
++	}
++	return pModule.slice(0, lEnd);
++}
++
++/**
++ * @param {string} pModule
++ * @returns {string}
++ */
++function stripQueryString(pModule) {
++	const lQueryIndex = pModule.indexOf("?");
++	return lQueryIndex === -1 ? pModule : pModule.slice(0, lQueryIndex);
++}
++
++/**
++ * @param {string} pSource
++ * @param {IDependency} pDependency
++ * @param {Set<string>} pStems
++ * @param {string[]} pExtensions
++ * @returns {boolean}
++ */
++function hasMatchingRelativeSpecifierStem(
++	pSource,
++	pDependency,
++	pStems,
++	pExtensions,
++) {
++	if (pStems.size === 0 || !pDependency.module?.startsWith(".")) {
++		return false;
++	}
++	const lTrimmedModule = stripTrailingSlashes(
++		stripQueryString(pDependency.module),
++	);
++	const lCandidate = posixJoin(posixDirname(pSource), lTrimmedModule);
++	return stemKeysForPath(lCandidate, pExtensions).some((pKey) =>
++		pStems.has(pKey),
++	);
++}
++
++/**
++ * @param {string} pSource
++ * @param {IDependency} pDependency
++ * @param {Set<string>} pAddedStems
++ * @param {string[]} pExtensions
++ * @returns {boolean}
++ */
++function hasMatchingAddedStem(pSource, pDependency, pAddedStems, pExtensions) {
++	if (pAddedStems.size === 0 || !pDependency.module) {
++		return false;
++	}
++	if (pDependency.module.startsWith(".")) {
++		return hasMatchingRelativeSpecifierStem(
++			pSource,
++			pDependency,
++			pAddedStems,
++			pExtensions,
++		);
++	}
++	return true;
++}
++
++/**
++ * @param {string} pSource
++ * @param {IModule} pModule
++ * @param {Set<string>} pDeletedFiles
++ * @param {Set<string>} pAddedStems
++ * @param {Set<string>} pAffectedStems
++ * @param {(pRelPath: string) => boolean} pFileExists
++ * @param {string[]} pExtensions
++ * @returns {boolean}
++ */
++// eslint-disable-next-line complexity
++function isDirtyModule(
++	pSource,
++	pModule,
++	pDeletedFiles,
++	pAddedStems,
++	pAffectedStems,
++	pFileExists,
++	pExtensions,
++) {
++	for (const lDependency of pModule.dependencies) {
++		if (lDependency.couldNotResolve) {
++			if (
++				hasMatchingAddedStem(pSource, lDependency, pAddedStems, pExtensions)
++			) {
++				return true;
++			}
++		} else if (!lDependency.coreModule && lDependency.resolved) {
++			if (
++				pDeletedFiles.has(lDependency.resolved) ||
++				!pFileExists(lDependency.resolved) ||
++				(pAffectedStems.size > 0 &&
++					(stemKeysForPath(lDependency.resolved, pExtensions).some((pKey) =>
++						pAffectedStems.has(pKey),
++					) ||
++						hasMatchingRelativeSpecifierStem(
++							pSource,
++							lDependency,
++							pAffectedStems,
++							pExtensions,
++						)))
++			) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++/**
++ * Determines which module source paths must be re-extracted because they are
++ * newly added, import a deleted/missing file, may be shadowed by an added or
++ * deleted file with a matching stem, or had a `couldNotResolve` import that
++ * could now resolve to an added file.
++ *
++ * @param {string[]} pInitialSources
++ * @param {Map<string, IModule>} pCachedModulesBySource
++ * @param {string} pBaseDir
++ * @param {IRevisionChange[]=} pRevisionChanges
++ * @param {Iterable<string>=} pExtensions
++ * @returns {Set<string>}
++ */
++export function computeDirtySources(
++	pInitialSources,
++	pCachedModulesBySource,
++	pBaseDir,
++	pRevisionChanges = [],
++	pExtensions = DEFAULT_STEM_EXTENSIONS,
++) {
++	const lExtensions = normalizeStemExtensions(pExtensions);
++	/** @type {Map<string, boolean>} */
++	const lExistsCache = new Map();
++	const lFileExists = (pRelPath) => {
++		if (!lExistsCache.has(pRelPath)) {
++			lExistsCache.set(pRelPath, existsSync(join(pBaseDir, pRelPath)));
++		}
++		return Boolean(lExistsCache.get(pRelPath));
++	};
++
++	/** @type {Set<string>} */
++	const lDirty = new Set();
++	/** @type {Set<string>} */
++	const lAddedStems = new Set();
++	/** @type {Set<string>} */
++	const lAffectedStems = new Set();
++	/** @type {Set<string>} */
++	const lDeletedFiles = new Set();
++
++	for (const lFile of pInitialSources) {
++		if (!pCachedModulesBySource.has(lFile)) {
++			lDirty.add(lFile);
++			addAffectedStems(lAddedStems, lFile, lExtensions);
++			addAffectedStems(lAffectedStems, lFile, lExtensions);
++		}
++	}
++
++	for (const lChange of pRevisionChanges) {
++		if (lChange.type === "added") {
++			addAffectedStems(lAddedStems, lChange.name, lExtensions);
++			addAffectedStems(lAffectedStems, lChange.name, lExtensions);
++		}
++	}
++
++	for (const lSource of pCachedModulesBySource.keys()) {
++		if (!lFileExists(lSource)) {
++			lDeletedFiles.add(lSource);
++			addAffectedStems(lAffectedStems, lSource, lExtensions);
++		}
++	}
++
++	for (const [lSource, lModule] of pCachedModulesBySource) {
++		if (
++			!lDeletedFiles.has(lSource) &&
++			isDirtyModule(
++				lSource,
++				lModule,
++				lDeletedFiles,
++				lAddedStems,
++				lAffectedStems,
++				lFileExists,
++				lExtensions,
++			)
++		) {
++			lDirty.add(lSource);
++		}
++	}
++
++	return lDirty;
++}
++
++/**
++ * Creates an incremental extraction context passed to extract().
++ *
++ * @param {string} pBaseDir
++ * @param {Map<string, IModule>} pCachedModulesBySource
++ * @param {IRevisionChange[]=} pRevisionChanges
++ * @param {Iterable<string>=} pExtensions
++ * @returns {{
++ *   getDirtySources: (pInitialSources: string[]) => Set<string>,
++ *   getReusableModule: (pFileName: string, pCruiseOptions: IStrictCruiseOptions) => ({ dependencies: IDependency[], experimentalStats?: any } | null)
++ * }}
++ */
++export function createIncrementalExtractionContext(
++	pBaseDir,
++	pCachedModulesBySource,
++	pRevisionChanges = [],
++	pExtensions = DEFAULT_STEM_EXTENSIONS,
++) {
++	const lExtensions = normalizeStemExtensions(pExtensions);
++
++	return {
++		/**
++		 * @param {string[]} pInitialSources
++		 * @returns {Set<string>}
++		 */
++		getDirtySources(pInitialSources) {
++			return computeDirtySources(
++				pInitialSources,
++				pCachedModulesBySource,
++				pBaseDir,
++				pRevisionChanges,
++				lExtensions,
++			);
++		},
++
++		/**
++		 * Returns reusable raw dependencies (and experimentalStats when enabled) if
++		 * the cached module matches the current file checksum on disk; otherwise null.
++		 *
++		 * @param {string} pFileName
++		 * @param {IStrictCruiseOptions} pCruiseOptions
++		 */
++		getReusableModule(pFileName, pCruiseOptions) {
++			const lCachedModule = pCachedModulesBySource.get(pFileName);
++			if (
++				!lCachedModule ||
++				(pCruiseOptions.experimentalStats && !lCachedModule.experimentalStats)
++			) {
++				return null;
++			}
++			if (
++				getFileHashSync(join(pBaseDir, pFileName)) !== lCachedModule.checksum
++			) {
++				return null;
++			}
++			return {
++				dependencies: lCachedModule.dependencies.map(stripAnalysisFields),
++				...(pCruiseOptions.experimentalStats
++					? {
++							experimentalStats: structuredClone(
++								lCachedModule.experimentalStats,
++							),
++						}
++					: {}),
++			};
++		},
++	};
++}
+diff --git a/src/extract/index.mjs b/src/extract/index.mjs
+index a2c4ccd762b6b8ad63a72c584391fe972540a3a2..bbaa1c2f038648dd67a5075e5de1e7001a5400da 100644
+--- a/src/extract/index.mjs
++++ b/src/extract/index.mjs
+@@ -17,27 +17,35 @@ function extractRecursive(
+ 	pDepth,
+ 	pResolveOptions,
+ 	pTranspileOptions,
++	pIncrementalCache,
++	pDirtySources,
+ ) {
+ 	pVisited.add(pFileName);
+-	const lDependencies =
+-		pCruiseOptions.maxDepth <= 0 || pDepth < pCruiseOptions.maxDepth
+-			? extractDependencies(
+-					pFileName,
+-					pCruiseOptions,
+-					pResolveOptions,
+-					pTranspileOptions,
+-				)
+-			: [];
++	const lWithinMaxDepth =
++		pCruiseOptions.maxDepth <= 0 || pDepth < pCruiseOptions.maxDepth;
++	const lReusedModule =
++		lWithinMaxDepth && pIncrementalCache && !pDirtySources.has(pFileName)
++			? pIncrementalCache.getReusableModule(pFileName, pCruiseOptions)
++			: null;
++	let lDependencies = [];
++	if (lReusedModule) {
++		lDependencies = lReusedModule.dependencies;
++	} else if (lWithinMaxDepth) {
++		lDependencies = extractDependencies(
++			pFileName,
++			pCruiseOptions,
++			pResolveOptions,
++			pTranspileOptions,
++		);
++	}
+ 	const lReturnValue = [
+ 		{
+ 			source: pFileName,
+ 			...(pCruiseOptions.experimentalStats
+ 				? {
+-						experimentalStats: extractStats(
+-							pFileName,
+-							pCruiseOptions,
+-							pTranspileOptions,
+-						),
++						experimentalStats:
++							lReusedModule?.experimentalStats ??
++							extractStats(pFileName, pCruiseOptions, pTranspileOptions),
+ 					}
+ 				: {}),
+ 			dependencies: lDependencies,
+@@ -55,6 +63,8 @@ function extractRecursive(
+ 					pDepth + 1,
+ 					pResolveOptions,
+ 					pTranspileOptions,
++					pIncrementalCache,
++					pDirtySources,
+ 				),
+ 			);
+ 		}
+@@ -67,6 +77,7 @@ function extractFileDirectoryArray(
+ 	pCruiseOptions,
+ 	pResolveOptions,
+ 	pTranspileOptions,
++	pIncrementalCache,
+ ) {
+ 	const lVisited = new Set();
+ 
+@@ -75,6 +86,9 @@ function extractFileDirectoryArray(
+ 		pFileDirectoryArray,
+ 		pCruiseOptions,
+ 	);
++	const lDirtySources = pIncrementalCache
++		? pIncrementalCache.getDirtySources(lInitialSources)
++		: null;
+ 
+ 	bus.debug("extract: visit dependencies");
+ 	const lResult = [];
+@@ -88,6 +102,8 @@ function extractFileDirectoryArray(
+ 					0,
+ 					pResolveOptions,
+ 					pTranspileOptions,
++					pIncrementalCache,
++					lDirtySources,
+ 				),
+ 			);
+ 		}
+@@ -147,6 +163,10 @@ function removeExcludedDynamicDependencies(pModule, pExclude) {
+  * @param {IStrictCruiseOptions} pCruiseOptions
+  * @param {IResolveOptions} pResolveOptions
+  * @param {ITranspileOptions} pTranspileOptions
++ * @param {{
++ *   getDirtySources: (pInitialSources: string[]) => Set<string>,
++ *   getReusableModule: (pFileName: string, pCruiseOptions: IStrictCruiseOptions) => ({ dependencies: IDependency[], experimentalStats?: any } | null)
++ * } | null=} pIncrementalCache
+  * @returns {Partial<IModule[]>}
+  */
+ export default function extract(
+@@ -154,6 +174,7 @@ export default function extract(
+ 	pCruiseOptions,
+ 	pResolveOptions,
+ 	pTranspileOptions,
++	pIncrementalCache = null,
+ ) {
+ 	clearCaches();
+ 
+@@ -162,6 +183,7 @@ export default function extract(
+ 		pCruiseOptions,
+ 		pResolveOptions,
+ 		pTranspileOptions,
++		pIncrementalCache,
+ 	);
+ 	const lReturnValue = completeModules(lExtracted).map((pModule) =>
+ 		removeExcludedDynamicDependencies(pModule, pCruiseOptions.exclude),
+diff --git a/src/main/cruise.mjs b/src/main/cruise.mjs
+index 9fff867594271eca8b1d8e49d52d37983f614809..d00881c4a0df982542818f173eccce87a16ee953 100644
+--- a/src/main/cruise.mjs
++++ b/src/main/cruise.mjs
+@@ -27,6 +27,7 @@ export default async function cruise(
+ 		pFileAndDirectoryArray,
+ 	);
+ 	let lCache = null;
++	let lCachedResults = null;
+ 
+ 	if (lCruiseOptions.cache) {
+ 		bus.summary(
+@@ -39,9 +40,17 @@ export default async function cruise(
+ 			lCruiseOptions.cache.strategy,
+ 			lCruiseOptions.cache.compress,
+ 		);
+-		const lCachedResults = await lCache.read(lCruiseOptions.cache.folder);
+-
+-		if (await lCache.canServeFromCache(lCruiseOptions, lCachedResults)) {
++		lCachedResults = await lCache.read(lCruiseOptions.cache.folder);
++
++		if (
++			await lCache.canServeFromCache(
++				lCruiseOptions,
++				lCachedResults,
++				undefined,
++				pTranspileOptions,
++				pResolveOptions,
++			)
++		) {
+ 			bus.summary("report: from cache", c(8));
+ 			return await reportWrap(lCachedResults, lCruiseOptions);
+ 		}
+@@ -83,12 +92,23 @@ export default async function cruise(
+ 		lCruiseOptions,
+ 	);
+ 
++	const lIncrementalCache =
++		lCache && lCachedResults
++			? lCache.getIncrementalExtractionContext(
++					lCruiseOptions,
++					lCachedResults,
++					pTranspileOptions,
++					pResolveOptions,
++				)
++			: null;
++
+ 	bus.summary("extract", c(6));
+ 	const lExtractionResult = extract(
+ 		lNormalizedFileAndDirectoryArray,
+ 		lCruiseOptions,
+ 		lNormalizedResolveOptions,
+ 		pTranspileOptions,
++		lIncrementalCache,
+ 	);
+ 
+ 	bus.summary("analyze", c(7));
+diff --git a/types/cruise-result.d.mts b/types/cruise-result.d.mts
+index d7ddfdd1c64e8c7cecde97476c0bd92381954ea6..a94adb770e4e3ea58a4b23aa6913e7bf6b3ffb72 100644
+--- a/types/cruise-result.d.mts
++++ b/types/cruise-result.d.mts
+@@ -36,6 +36,16 @@ export interface IRevisionData {
+ 	cacheFormatVersion?: number;
+ 	SHA1: string;
+ 	changes: IRevisionChange[];
++	/**
++	 * Digest of the rule set and rules file content used by the content cache
++	 * strategy to detect rule changes.
++	 */
++	ruleSetDigest?: string;
++	/**
++	 * Digest of module-resolution inputs (package.json, tsconfig/jsconfig,
++	 * lockfiles, resolve/transpile options) used by the content cache strategy.
++	 */
++	resolutionDigest?: string | null;
+ }
+ 
+ export interface ICruiseResult {

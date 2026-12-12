@@ -913,6 +913,11 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
             backend: request.backend,
             threadId: request.threadId,
           }),
+        resolveRelativeImageLinkBase: async () =>
+          await this.registry.getThreadTranscriptRelativeLinkBase({
+            backend: request.backend,
+            threadId: request.threadId,
+          }),
       },
     );
     return parts.map((part) => ({

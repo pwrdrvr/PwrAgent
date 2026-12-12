@@ -21,7 +21,7 @@ These rules reconcile PwrAgent's Federation ownership model with multi-worker le
 3. **Structured projections, fail-closed:** Viewers never infer a peer's `HEAD` OID, review status, or workflow progress from cached sidebar summaries. If a peer is offline or lacks the Factory federation capability, the viewer degrades safely without fabricating clearance.
 4. **Single workflow source of truth per thread:** Every thread's pre-PR plan is resolved by its **owning peer** (`.pwragent/factory.toml` on the repo's default branch first, then the owner's profile workflow assignment). Viewers display the owner's resolved plan so viewer and owner never split-brain on step IDs or settlement.
 5. **Bounded `O(peers)` reads, zero read-path SQLite writes:** Peer queries are batched once per connected peer per Factory refresh — never per thread or per PR. Read RPCs perform zero SQLite writes.
-6. **No multi-master autonomous merging:** Thread-scoped execution has a unique owner (`instanceId`) per thread, so manual actions from any viewer (and future per-host pre-PR Semi-auto) cannot race across machines. Repo-level autonomous merging / unowned-PR Autopilot remains strictly single-host until a dedicated singleton Refinery/controller design exists.
+6. **Single-owner dispatch:** Thread-scoped execution has a unique owner (`instanceId`) per thread. The singleton Refinery coordinates repo-level dispatch and unowned PR intake. Operators initiate landing from the exact-head decision surface.
 
 ```mermaid
 flowchart LR
@@ -60,7 +60,7 @@ flowchart LR
 * Including all eligible peer threads for a matched repo using the same rule as local threads (`isFactoryLocalThread`: non-archived, non-settled, no open PR, and either actively running or having uncommitted/unpushed git changes — whether or not mounted in the viewer's Sidebar).
 * Executing all pre-PR step actions remotely on the owning peer (`commit`, `commit_only`, `review`, `prompt`, `rebase`, `abort_rebase`, `open_pr`, `open_pr_now`, `skip`, `continue_gate`, `continue_without_fixing`, `hold`, `release_hold`).
 * **Cross-machine Semi-auto policy management (`factory_federation_v2`):** Inspecting and toggling profile-local Autopilot/Semi-auto mode (`off` | `observe` | `semi_auto`) on connected peers for a canonical repository. Each peer runs Semi-auto strictly for its own locally owned threads.
-* **Singleton per-repo Refinery host authority (`factory_federation_v2`):** Fenced per-repository Refinery assignment (`auto` | `pinned` | `disabled`, with monotonic `epoch`, two-phase demote-first handoff, reconnect catch-up, and fail-closed partition guards) so repo-level autonomous merging and unowned-PR triage never run multi-master across peers.
+* **Singleton per-repo Refinery host authority (`factory_federation_v2`):** Fenced per-repository Refinery assignment (`auto` | `pinned` | `disabled`, with monotonic `epoch`, two-phase demote-first handoff, reconnect catch-up, and fail-closed partition guards) so repo-level dispatch and unowned PR triage never run multi-master across peers.
 * Live refresh on remote thread/git/review/PR events and clear peer host attribution (`M2 Max`) in Queue, Board, and `FactoryLocalDrawer`.
 * Resetting/scoping stale pre-PR workflow run state cleanly across successive PRs on the same long-lived thread so multi-PR audit threads re-enter Pre-PR cleanly after a PR merges.
 
@@ -93,7 +93,7 @@ All methods follow the `FEDERATION_BACKEND_METHODS` / `federation-backend-bridge
 
 ### Singleton Per-Repo Refinery Authority (`packages/owner-core/src/factory-refinery.ts`)
 
-Separates **thread-owned Semi-auto** (safe to run concurrently per host because every thread has a unique `instanceId`) from **repo-level Refinery authority** (autonomous protected merge-queue enqueue, client auto-merge, Delivery Loop `armAutoMerge`/`disarmAutoMerge`, headless inventory/revert sync, and unowned-PR triage/intake):
+Separates **thread-owned Semi-auto** (safe to run concurrently per host because every thread has a unique `instanceId`) from **repo-level Refinery authority** (delivery-loop dispatch, headless inventory and revert sync, and unowned PR triage). The operator owns landing. The delivery loop can still disarm previously authorized auto-merge when the head or its proofs change:
 
 1. **Modes:**
    * `"disabled"`: 0 hosts authorized.

@@ -45,7 +45,10 @@ import type {
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { DecisionModelListing } from "@pwragent/shared/decision-models";
 import { buildProviderPickerEntries } from "@pwragent/shared/provider-picker";
-import { GIT_LFS_UNAVAILABLE_REASON } from "@pwragent/shared/contracts/settings";
+import {
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
+  GIT_LFS_UNAVAILABLE_REASON,
+} from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { ManagedRuntimeProgress } from "../../../../../shared/managed-runtime-progress";
 import { ProviderSetupStep } from "../guided-setup/MessagingSetupSteps";
@@ -292,6 +295,7 @@ describe("SettingsScreen color themes", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -301,6 +305,7 @@ describe("SettingsScreen color themes", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     render(
@@ -350,6 +355,7 @@ describe("SettingsScreen color themes", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -359,6 +365,7 @@ describe("SettingsScreen color themes", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     render(
@@ -1344,6 +1351,7 @@ describe("SettingsScreen", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -1353,6 +1361,7 @@ describe("SettingsScreen", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     const settings = createSettingsState();
@@ -1387,6 +1396,7 @@ describe("SettingsScreen", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -1396,6 +1406,7 @@ describe("SettingsScreen", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     const settings = createSettingsState();
@@ -1429,6 +1440,7 @@ describe("SettingsScreen", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -1438,6 +1450,7 @@ describe("SettingsScreen", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     render(
@@ -1940,7 +1953,7 @@ describe("SettingsScreen", () => {
     ).toBeInTheDocument();
 
     fireEvent.click(within(sections).getByRole("button", { name: "General" }));
-    expect(screen.getByRole("heading", { name: "Pasted images" })).toBeInTheDocument();
+    expect(screen.getByText("Pasted images", { selector: ".settings-group-label" })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "4096 patches" })).toHaveAttribute(
       "aria-checked",
       "true",
@@ -2940,7 +2953,7 @@ describe("SettingsScreen", () => {
       <SettingsScreen initialSection="general" settings={settings} />,
     );
 
-    const section = screen.getByRole("region", { name: "Markdown rendering" });
+    const section = screen.getByRole("region", { name: "Rendering" });
     const incrementalSwitch = within(section).getByRole("switch", {
       name: "Incremental rendering",
     });
@@ -2981,13 +2994,17 @@ describe("SettingsScreen", () => {
     await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
   });
 
-  it("offers Federation resource checkout tools as a default-off experiment and writes only its feature flag", async () => {
+  it("offers default-on resource checkout tools under Federation and saves an explicit opt-out", async () => {
     const settings = createSettingsState();
-    render(<SettingsScreen initialSection="experimental" settings={settings} />);
+    const { unmount } = render(<SettingsScreen initialSection="federation" initialSubsection="resource-checkouts" settings={settings} />);
     const toggle = screen.getByRole("switch", { name: "Enable resource checkout tools" });
-    expect(toggle).not.toBeChecked();
+    expect(toggle).toBeChecked();
     fireEvent.click(toggle);
-    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { resourceCheckoutsEnabled: true } }));
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ federation: { resourceCheckoutsEnabled: false } }));
+
+    unmount();
+    render(<SettingsScreen initialSection="experimental" settings={settings} />);
+    expect(screen.queryByRole("switch", { name: "Enable resource checkout tools" })).not.toBeInTheDocument();
   });
 
   it("offers Research for all local backends without a discovery toggle", async () => {
@@ -6325,10 +6342,10 @@ describe("SettingsScreen", () => {
     const panel = screen.getByRole("heading", { name: "Git" }).closest("section")!;
     expect(within(panel).getByText("Available")).toBeInTheDocument();
     expect(within(panel).getByText("bundled")).toBeInTheDocument();
-    // The LFS line is the same mono fact line as Path and Version, not a
-    // bare span in the body font.
+    // The LFS line is a fact beside Path and Version, not a bare span in the
+    // body font.
     const lfsLine = within(panel).getByText("Git LFS:");
-    expect(lfsLine).toHaveClass("settings-pathrow__path");
+    expect(lfsLine.parentElement).toHaveClass("settings-field__facts");
     expect(within(lfsLine).getByText("3.7.1")).toBeInTheDocument();
     expect(within(panel).getByText("2.53.0 · LFS 3.7.1")).toBeInTheDocument();
     expect(within(panel).getByText("In use")).toBeInTheDocument();
@@ -10445,9 +10462,11 @@ describe("SettingsScreen", () => {
       "Configuration",
       "Tailscale",
       "Capabilities",
+      "Resource checkouts",
       "Encryption",
       "Connection",
       "Instances",
+      "Outpost Proxies",
       "Activity",
       "Cloudflare Access",
     ]);
@@ -12945,7 +12964,7 @@ describe("SettingsScreen search", () => {
     expect(searchField()).toHaveAttribute("aria-expanded", "true");
     const first = options()[0]!;
     expect(first).toHaveTextContent(QUIT);
-    expect(first).toHaveTextContent("General › Quit confirmation");
+    expect(first).toHaveTextContent("General › App");
     expect(first).toHaveAttribute("aria-selected", "true");
     expect(searchField()).toHaveAttribute("aria-activedescendant", first.id);
     expect(screen.getByRole("status")).toHaveTextContent(/^\d+ results?$/);
@@ -12998,7 +13017,7 @@ describe("SettingsScreen search", () => {
     render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
     // Collapse the card first: a revealed field must not stay behind its header.
     fireEvent.click(screen.getByRole("button", { name: "General" }));
-    const header = await screen.findByRole("button", { name: /Quit confirmation/ });
+    const header = await screen.findByRole("button", { name: "App" });
     fireEvent.click(header);
     expect(header).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(screen.getByRole("button", { name: "About" }));
@@ -13009,7 +13028,7 @@ describe("SettingsScreen search", () => {
 
     const control = await screen.findByRole("switch", { name: QUIT });
     await waitFor(() => expect(control).toHaveFocus());
-    expect(screen.getByRole("button", { name: /Quit confirmation/ })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "App" })).toHaveAttribute("aria-expanded", "true");
     expect(control.closest(".settings-field")).toHaveAttribute("data-search-revealed");
     // The results stay, so another one is a keystroke away.
     expect(options()[0]).toHaveClass("is-opened");

@@ -64,12 +64,12 @@ export function CheckoutHibernationSettings(props: {
           control={<SettingsSwitch label="Hibernate idle checkouts" checked={policy.enabled}
             disabled={disabled} pending={pending}
             onChange={(enabled) => { void save({ enabled }); }} />} />
-        <SettingsField label="Days idle"
+        <SettingsField layout="trailing" label="Days idle"
           sub="Viewing or sending to a thread counts as activity."
           control={<input aria-label="Days idle" className="settings-input" disabled={disabled} type="number"
             min={1} max={3650} key={`idle:${policy.idleDays}`} defaultValue={policy.idleDays}
             onBlur={(event) => { void save({ idleDays: Number(event.target.value) }); }} />} />
-        <SettingsField label="Largest snapshot"
+        <SettingsField layout="trailing" label="Largest snapshot"
           sub="Tracked and non-ignored changes are saved; a checkout with more than this is kept. Ignored files are deleted and not restored."
           control={<Select aria-label="Largest snapshot" className="settings-input select-trigger"
             disabled={disabled} options={SNAPSHOT_OPTIONS} value={String(policy.maxSnapshotMb)}

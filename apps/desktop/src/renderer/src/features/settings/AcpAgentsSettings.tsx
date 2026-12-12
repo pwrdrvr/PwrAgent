@@ -296,6 +296,7 @@ function LegacyKimiCompatibilityCard(props: {
     >
       <div className="settings-fields">
         <SettingsField
+          layout="stacked"
           label="Provider collision"
           sub={
             hasCurrentKimiCode
@@ -330,6 +331,7 @@ function LegacyKimiCompatibilityCard(props: {
         />
         {!hasCurrentKimiCode ? (
           <SettingsField
+            layout="stacked"
             label="Install Kimi Code"
             sub="Install the current TypeScript-based CLI, then select Check again in Setup. PwrAgent also checks the official ~/.kimi-code/bin location automatically."
             control={
@@ -517,6 +519,7 @@ function AcpAgentSection(props: {
         {(() => {
           const detectedPathsField = (
             <SettingsField
+              layout="stacked"
           label="Detected paths"
           fieldId={acpPathsFieldId(entry.registryId)}
           sub={
@@ -638,6 +641,7 @@ function AcpAgentSection(props: {
 
         {props.onCliPathChange ? (
           <SettingsField
+            layout="stacked"
             label="Manual path"
             fieldId={acpManualPathFieldId(entry.registryId)}
             sub={

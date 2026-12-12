@@ -1,3 +1,4 @@
+import childProcess from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import fc from "fast-check";
@@ -281,6 +282,7 @@ const getDesktopSettingsServiceMock = vi.fn(() => ({
   refreshStartupDiscovery: refreshStartupDiscoveryMock,
   resolveCodexCommand: resolveCodexCommandMock,
   resolveMcpGatewayEnabled: resolveMcpGatewayEnabledMock,
+  onOutpostModelProxySecretsChanged: vi.fn(() => () => undefined),
 }));
 const profileFocusRequestWatcherStopMock = vi.fn();
 const resolveActiveProfileNameMock = vi.fn(() => "default");
@@ -403,6 +405,7 @@ vi.mock("../shell/window-frame-sync", () => ({
 }));
 
 vi.mock("../shell/window-open-settings", () => ({
+  registerSettingsWindowOpener: vi.fn(),
   requestOpenSettings: requestOpenSettingsMock,
 }));
 
@@ -690,6 +693,9 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     setAgentEventPublisher: vi.fn(),
     setEnvironmentSetupProgressPublisher: vi.fn(),
     setFactoryPeerHandler: vi.fn(),
+    prepareFactoryLocalIdentity: vi.fn().mockResolvedValue(undefined),
+    localFederationInstanceId: () => "pwr_local",
+    factoryLocalIdentity: () => ({ instanceId: "pwr_local", machineId: "mach_local" }),
     setRemoteProjectService: vi.fn(),
     abortRemoteProjectClones: vi.fn(),
     drainRemoteProjectClones: drainRemoteProjectClonesMock,
@@ -769,6 +775,7 @@ vi.mock("../settings/desktop-settings-singleton", () => { const mocked = {
         : { settings: { developerMode: resolveDeveloperModeMock() } },
     ),
     subscribe: vi.fn(() => () => undefined),
+    subscribeCodexModelProviders: vi.fn(() => () => undefined),
   })),
   getDesktopSettingsService: getDesktopSettingsServiceMock,
 }; return { ...mocked, initializeDesktopSettingsService: mocked.getDesktopSettingsService }; });
@@ -994,7 +1001,7 @@ describe("bootstrapApp", async () => {
     const records = [
       ...recordOwnerCalls(getDesktopBackendRegistry, "registry", /^(set|on)/),
       ...recordOwnerCalls(getDesktopFederationRuntime, "federation", /^(set|on)/),
-      ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe$/),
+      ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe(CodexModelProviders)?$/),
       ...recordCall("setBundledGitLfsAdvisory", advisorySpy),
       ...recordCall("setNavigationDetailPendingWakesProjector", projectorSpy),
       ...recordCall("subscribeManagedRuntimeProgress", progressSpy),
@@ -1057,8 +1064,12 @@ describe("bootstrapApp", async () => {
     };
     const originalStarts = legacyOwnerBoot.events.flatMap((name) => starts[name.replace(/\s+/g, "")] ?? []);
     expect(events.filter((name) => name.endsWith(".start"))).toEqual(originalStarts);
-    // Research observes its experiment gate in addition to the existing config owners.
-    expect(events.filter((name) => name.startsWith("config."))).toEqual(["config.subscribe", "config.subscribe", "config.subscribe"]);
+    expect(events.filter((name) => name.startsWith("config."))).toEqual([
+      "config.subscribe",
+      "config.subscribe",
+      "config.subscribeCodexModelProviders",
+      "config.subscribe",
+    ]);
     expect(events.filter((name) => name.startsWith("federation.on"))).toEqual([
       "federation.onRemoteBackendEvent",
       "federation.onRemoteBackendEvent",
@@ -1095,11 +1106,14 @@ describe("bootstrapApp", async () => {
     let finishFederation!: () => void;
     const runningFederation = new Promise<void>((resolve) => { finishFederation = resolve; });
     federationRuntimeRestartMock.mockReturnValueOnce(runningFederation);
-    const snapshot = vi.spyOn(runtimeFederationLeaseCoordinatorMock, "snapshot");
+    const { getRuntimeLeaseManager } = await import("../runtime-lease-manager");
+    let restoreSnapshot: (() => void) | undefined;
     try {
       await import("../index");
       await flushMicrotasks();
       expect(federationRuntimeRestartMock).toHaveBeenCalledOnce();
+      const snapshot = vi.spyOn(getRuntimeLeaseManager(), "snapshot");
+      restoreSnapshot = () => { snapshot.mockRestore(); };
       const { prepareOwnerShutdown } = await import("../owner-services");
       prepareOwnerShutdown();
       snapshot.mockClear();
@@ -1108,7 +1122,7 @@ describe("bootstrapApp", async () => {
       expect(snapshot).not.toHaveBeenCalled();
     } finally {
       finishFederation();
-      snapshot.mockRestore();
+      restoreSnapshot?.();
     }
   });
 
@@ -1528,6 +1542,9 @@ describe("bootstrapApp", async () => {
 
   it("exits for a Linux secret-store relaunch before initializing app state", async () => {
     vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
+    const successor = Object.assign(new childProcess.ChildProcess(), { pid: 1001, unref: vi.fn() });
+    const spawn = vi.spyOn(childProcess, "spawn").mockReturnValue(successor);
+    onTestFinished(() => { spawn.mockRestore(); });
     const pwragentRoot = resolve("another-linux-secret-store");
     vi.stubEnv("PWRAGENT_HOME", pwragentRoot);
     isEncryptionAvailableMock.mockReturnValue(false);
@@ -1547,11 +1564,46 @@ describe("bootstrapApp", async () => {
       encryptionAvailable: false,
       backend: "basic_text",
     }));
-    expect(relaunchMock).toHaveBeenCalledWith({ args: ["--password-store=gnome-libsecret"] });
+    expect(relaunchMock).not.toHaveBeenCalled();
+    expect(spawn).toHaveBeenCalledExactlyOnceWith("/bin/sh",
+      ["-c", expect.any(String), "pwragent-relaunch", process.execPath, "--password-store=gnome-libsecret"],
+      { detached: true, stdio: ["pipe", "ignore", "ignore"] });
     expect(exitMock).toHaveBeenCalledWith(0);
     expect(StartupCpuProfilerMock).not.toHaveBeenCalled();
     expect(initializeAppStateMock).not.toHaveBeenCalled();
     expect(createMainWindowMock).not.toHaveBeenCalled();
+  });
+
+  // Chromium's GTK UI sets NO_AT_BRIDGE=1 in this process after the main
+  // script runs and before ready. Every process PwrAgent starts after ready
+  // (agent CLIs, terminals, the secret-store probe, relaunches) inherits
+  // process.env, so ready must give back the operator's value first.
+  it.each([
+    ["unset", undefined],
+    ["1", "1"],
+    ["0", "0"],
+  ] as const)("gives children the operator's NO_AT_BRIDGE (%s) once ready", async (_label, operatorValue) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
+    vi.stubEnv("PWRAGENT_HOME", resolve("no-at-bridge-startup"));
+    vi.stubEnv("NO_AT_BRIDGE", operatorValue);
+    let markReady!: () => void;
+    whenReadyMock.mockReturnValue(new Promise<void>((resolveReady) => {
+      markReady = resolveReady;
+    }));
+    let seenByFirstSpawner: string | undefined = "not called";
+    relaunchForLinuxSecretStoreMock.mockImplementation((options) => {
+      seenByFirstSpawner = options.env.NO_AT_BRIDGE;
+      return false;
+    });
+
+    await import("../shell/index");
+    // GtkUi::Initialize, between the main script and ready.
+    process.env.NO_AT_BRIDGE = "1";
+    markReady();
+    await flushMicrotasks();
+
+    expect(process.env.NO_AT_BRIDGE).toBe(operatorValue);
+    expect(seenByFirstSpawner).toBe(operatorValue);
   });
 
   it("starts discovery before retention and waits only for Codex readiness", async () => {
@@ -3613,7 +3665,7 @@ describe("bootstrapApp", async () => {
     // Open decision → today's flow. No bootstrap cleanup needed
     // mid-boot (the previous-boot's bootstrap dir, if any, gets
     // wiped only on `open` decisions — see comment in index.ts).
-    expect(initializeAppStateMock).toHaveBeenCalledWith("active-profile");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("active-profile", expect.any(Function));
     expect(cleanupBootstrapProfileMock).toHaveBeenCalledTimes(1);
   });
 
@@ -3637,7 +3689,7 @@ describe("bootstrapApp", async () => {
     // Bootstrap mode runs the wizard against the .bootstrap/ dir.
     // No cleanup at boot — we ARE the bootstrap session that will
     // own that dir; cleanup happens at graduation in Task E.
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
     expect(runStartupStorageMaintenanceMock).not.toHaveBeenCalled();
     expect(cleanupBootstrapProfileMock).not.toHaveBeenCalled();
     if (process.platform === "darwin") {
@@ -3685,7 +3737,7 @@ describe("bootstrapApp", async () => {
     // profile dir: pre-#524 silently materialized one. Now we drop
     // into bootstrap mode so the wizard can ask "set up ghost,
     // or exit?" before committing anything to disk.
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
   });
 
   it("does not register runtime identity IPC in production", async () => {
@@ -4070,7 +4122,7 @@ describe("bootstrapApp", async () => {
 
     // Active-profile state must never have been initialized after quit began.
     expect(initializeAppStateMock).toHaveBeenCalledTimes(1);
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
     expect(rebindAutoUpdaterConfigStoreSubscriptionMock).not.toHaveBeenCalled();
   });
 });
@@ -4085,7 +4137,10 @@ vi.mock("../settings/config-store/desktop-config-store-singleton", async () => {
 });
 
 vi.mock("../runtime-lease-manager", () => {
-  const manager = { markExited: vi.fn(), acquire: vi.fn(() => ({ acquired: true })), release: vi.fn() };
+  const manager = {
+    markExited: vi.fn(), acquire: vi.fn(() => ({ acquired: true })), release: vi.fn(),
+    snapshot: vi.fn(() => ({ instanceId: "fixture-runtime", leaseHeld: true })),
+  };
   return {
     initializeRuntimeLeaseManager: () => { leaseManagerState.constructed = true; return manager; },
     disposeRuntimeLeaseManager: () => { leaseManagerState.constructed = false; },

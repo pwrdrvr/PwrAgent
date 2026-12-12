@@ -41,6 +41,9 @@ describe("thread terminal panel layout", () => {
   it("dims the painted panel when the thread is locked", () => {
     expect(declarations(".thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel").get("opacity"))
       .toBe("0.45");
+    expect(declarations(
+      ".thread-view__layout:has(> .thread-view__primary--locked) > .thread-terminal-side .thread-terminal-panel",
+    ).get("opacity")).toBe("0.45");
   });
 
   it("lays the resize grip over the border instead of above the shell", () => {

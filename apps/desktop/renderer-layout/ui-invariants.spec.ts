@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { runAxeAudit } from "./axe-audit";
+import { runAxeAudit, wcagWithExtraRules } from "./axe-audit";
 import type { FaultInjectionKind, WorkbenchConfig } from "./ui-invariants-workbench-fixture";
 
 const VIEWPORT_MATRIX: ReadonlyArray<{
@@ -49,6 +49,9 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
         // scrollport while staying well above the bottom so both sticky headers
         // and the jump-to-latest floating button are exercised regardless of OS font metrics.
         await page.getByRole("button", { name: "Previous work" }).first().click();
+        // Move the pointer off the transcript before scrolling so an answer row
+        // cannot slide under the resting cursor mid-opacity-transition.
+        await page.mouse.move(0, 0);
         const pinned = await page.evaluate(() => window.uiInvariantsWorkbench!.pinExpandedStickyHeader());
         expect(pinned.ok, "found and pinned expanded work-phase sticky header").toBe(true);
         expect(pinned.distanceFromBottom, "kept jump-to-latest button visible").toBeGreaterThan(120);
@@ -330,26 +333,16 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
           const axeScope = scenario.expectMcp
             ? ".mcp-access-panel, [data-surface=\"composer\"]"
             : "[data-surface=\"composer\"]";
-          const wcag = await new AxeBuilder({ page })
+          const results = await new AxeBuilder({ page })
             .include(axeScope)
-            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+            .withRules(wcagWithExtraRules(["label-content-name-mismatch"]))
             .analyze();
-          const summary = wcag.violations.map((v) => ({
+          const summary = results.violations.map((v) => ({
             id: v.id,
             impact: v.impact,
             targets: v.nodes.map((n) => n.target.join(" ")),
           }));
-          expect(summary, `WCAG 2.2 AA violations in ${scenario.label}`).toEqual([]);
-
-          const extra = await new AxeBuilder({ page })
-            .include(axeScope)
-            .withRules(["label-content-name-mismatch"])
-            .analyze();
-          const extraSummary = extra.violations.map((v) => ({
-            id: v.id,
-            targets: v.nodes.map((n) => n.target.join(" ")),
-          }));
-          expect(extraSummary, `label-content-name-mismatch in ${scenario.label}`).toEqual([]);
+          expect(summary, `WCAG 2.2 AA + label-content-name-mismatch violations in ${scenario.label}`).toEqual([]);
         }
       });
     }
@@ -448,24 +441,15 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
         await expect(page.locator("aside.sidebar")).toBeVisible();
         await expect(page.locator(".transcript-list__items")).toBeVisible();
         await expect(page.locator(".composer__input-wrap")).toBeVisible();
-        const wcag = await new AxeBuilder({ page })
-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+        const results = await new AxeBuilder({ page })
+          .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
           .analyze();
-        const summary = wcag.violations.map((v) => ({
+        const summary = results.violations.map((v) => ({
           id: v.id,
           impact: v.impact,
           targets: v.nodes.map((n) => n.target.join(" ")),
         }));
-        expect(summary, `WCAG 2.2 AA violations in ${theme}`).toEqual([]);
-
-        const extra = await new AxeBuilder({ page })
-          .withRules(A11Y_EXTRA_RULES)
-          .analyze();
-        const extraSummary = extra.violations.map((v) => ({
-          id: v.id,
-          targets: v.nodes.map((n) => n.target.join(" ")),
-        }));
-        expect(extraSummary, `Extra landmark/name-match violations in ${theme}`).toEqual([]);
+        expect(summary, `WCAG 2.2 AA + landmark/name-match violations in ${theme}`).toEqual([]);
       });
     }
   });

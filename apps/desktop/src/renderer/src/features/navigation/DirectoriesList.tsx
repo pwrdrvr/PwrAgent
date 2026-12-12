@@ -7,6 +7,7 @@ import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationW
 import { buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
 import { usePagedDirectoryChildren } from "./usePagedDirectoryChildren";
 import { settledSectionOf, useSettledAutoFold } from "./useSettledAutoFold";
+import { shouldShowUnpinnedDivider } from "./unpinned-divider";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
@@ -744,6 +745,13 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   // real press sets it, so keyboard, assistive-technology, and scripted
   // clicks (whatever their `detail` or target) always toggle.
   const directoryDividerBarPressRef = useRef<EventTarget | undefined>(undefined);
+  // Projects whose Unpinned section this list opened, from its divider or a
+  // reveal. The divider stays while the list lives, even with nothing else
+  // to separate, so focus and scroll stay on it. A ref, not state: the
+  // divider is already drawn while the section is folded, and the owner's
+  // echo of the opened fold is the render that next reads it. State would
+  // add a whole-list commit to every first click.
+  const unpinnedReopenedKeysRef = useRef<Set<string>>(new Set());
   const handledProjectReveal = useRef<ProjectRevealRequest | undefined>(undefined);
   const [flashedProjectKey, setFlashedProjectKey] = useState<string>();
   useEffect(() => {
@@ -1348,6 +1356,9 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         void setDirectorySnoozedCollapsed?.(matchingDirectory, false);
       }
     } else if (matchingDirectory.directoryThreadsCollapsed === true) {
+      // Opened for the reveal, the section keeps its divider as it would
+      // after a click on it: rows must not move while the row scrolls in.
+      unpinnedReopenedKeysRef.current.add(matchingDirectory.key);
       void setDirectoryThreadsCollapsed?.(matchingDirectory, false);
     }
 
@@ -1799,6 +1810,15 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const startingRootSlot = !directoryThreadsCollapsed
       ? "unpinned"
       : (directory.pinnedRootCount ?? 0) > 0 ? "pinned" : "selected";
+    const unpinnedDividerShown = shouldShowUnpinnedDivider({
+      kind: directory.kind,
+      hasUnpinnedRows: directoryUnpinnedThreadCount > 0
+        || (startingRootSlot === "unpinned" && startingRootThreads.length > 0),
+      pinnedRootCount: directory.pinnedRootCount ?? 0,
+      hasLowerSection,
+      collapsed: directory.directoryThreadsCollapsed,
+      reopenedFromDivider: unpinnedReopenedKeysRef.current.has(directory.key),
+    });
     const renderStartingRootThreads = (slot: typeof startingRootSlot): ReactElement[] | null =>
       slot === startingRootSlot
         ? startingRootThreads.map((creation) => (
@@ -1989,6 +2009,9 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               top: stickyDivider.getBoundingClientRect().top,
               at: Date.now(),
             };
+        if (section === "unpinned" && collapsed) {
+          unpinnedReopenedKeysRef.current.add(directory.key);
+        }
         void setCollapsed?.(directory, !collapsed);
       };
       const labelNode = (
@@ -2505,10 +2528,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
 
                     {renderStartingRootThreads("selected")}
                     {selectedUnpinnedThreads.map(renderUnpinnedRow)}
-                    {(directory.pinnedRootCount ?? 0) > 0 &&
-                    (directoryUnpinnedThreadCount > 0
-                      || (startingRootSlot === "unpinned" && startingRootThreads.length > 0))
-                      ? renderSectionDivider("unpinned") : null}
+                    {unpinnedDividerShown ? renderSectionDivider("unpinned") : null}
 
                     {renderStartingRootThreads("unpinned")}
                     {!directoryThreadsCollapsed && rootResource && (rootResource.state.page?.rangeStart ?? 0) > 0 && !rootResource.state.rebaselineRequired ? (

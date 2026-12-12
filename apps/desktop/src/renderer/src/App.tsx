@@ -10,6 +10,7 @@ import { FederationShutdownNotices } from "./features/notifications/FederationSh
 import { AgentThreadRenameNotice } from "./features/notifications/AgentThreadRenameNotice";
 import { CloudflareSignInNotice, CLOUDFLARE_SIGN_IN_NOTICE_ID } from "./features/notifications/CloudflareSignInNotice";
 import { CodexAuthProfileLoginDialog } from "./features/settings/CodexAuthProfileSelect";
+import { FactoryReturnBar } from "./features/settings/FactoryReturnBar";
 import { XrayMode } from "./features/navigation/XrayBadge";
 import { ThreadRowDensityContext } from "./features/navigation/thread-row-density";
 import { navigationIdentityFromThreadKey } from "./lib/navigation-query-state";
@@ -65,6 +66,7 @@ import {
   type DesktopBootInfo,
   type DesktopSettingsSnapshot,
   type PrAutoDispatchBudgetStatus,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
 } from "@pwragent/shared/contracts/settings";
 import { resolveNewThreadBackend } from "@pwragent/shared/backend-selection";
@@ -120,10 +122,10 @@ import { useThreadHandoffTransfers } from "./features/federation/useThreadHandof
 import { flyBetween } from "./lib/fly-between";
 import { ContinueAfterDialog } from "./features/thread-dependencies/ContinueAfterDialog";
 import { ThreadMaintenanceDialog } from "./features/maintenance/ThreadMaintenanceDialog";
-import { ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
+import { ArchiveSettledLauncherContext, ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
 import { ThreadMaintenanceMinimizedNotice } from "./features/maintenance/ThreadMaintenanceMinimizedNotice";
 import { useThreadMaintenanceSession } from "./features/maintenance/thread-maintenance-session";
-import { useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
+import { threadMaintenanceAccess, useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
 import {
   ThreadDependencyIndicatorsContext,
   useThreadDependencyIndicators,
@@ -173,6 +175,7 @@ import {
 } from "./features/settings/useDesktopConfigBootstrap";
 import type { ThreadViewProps } from "./features/thread-detail/ThreadView";
 import { ThreadTerminalPanels, useThreadTerminalHost } from "./features/thread-detail/ThreadTerminalPanels";
+import { useThreadTerminalDockSetting } from "./features/thread-detail/useThreadTerminalDockSetting";
 import { useOpenThreadContextReader } from "./features/thread-detail/useOpenThreadContextReader";
 import {
   DEFAULT_CONTEXT_TAB,
@@ -371,8 +374,8 @@ import {
   DirectorVoicePanel,
   operatorFocusFor,
   useOperatorFocusPublisher,
-  useDirectorVoiceShortcut,
 } from "./features/native-voice/DirectorVoice";
+import { useMainWindowDirectorVoice } from "./features/native-voice/useMainWindowDirectorVoice";
 import { AutomationsScreen } from "./features/automations/AutomationsScreen";
 import { useAutomationSchedulingStatus } from "./features/automations/useAutomationSchedulingStatus";
 import {
@@ -488,6 +491,9 @@ export function App() {
         transcriptTextSize:
           settings.snapshot.general.appearance.transcriptTextSize.value,
         calmMotion: settings.snapshot.general.appearance.calmMotion.value,
+        fonts:
+          settings.snapshot.general.appearance.fonts?.value
+          ?? DESKTOP_APPEARANCE_FONTS_DEFAULT,
       }
       : undefined,
     writeConfig: settings.writeConfig,
@@ -1876,13 +1882,8 @@ function DesktopAppShell(props: {
     threads: navigation.threads,
     retainedRemoteThreads: recentRemoteThreads,
   });
-  // Director voice and the focus it resolves "this thread" against are local
-  // surfaces: a federation window fronts a peer's threads, not this machine.
-  const directorVoiceApi =
-    !readRendererFederationTarget() && isNativeVoiceApi(desktopApi) && desktopApi.respondToNativeVoice
-      ? desktopApi
-      : undefined;
-  useDirectorVoiceShortcut(directorVoiceApi);
+  const { api: directorVoiceApi, openSettings: openDirectorVoiceSettings } =
+    useMainWindowDirectorVoice(desktopApi, openSettingsSection);
   useNativeVoiceNotices(
     isNativeVoiceApi(desktopApi) ? desktopApi : undefined,
     showAppNotice,
@@ -3044,6 +3045,7 @@ function DesktopAppShell(props: {
   // panels and their output subscriptions alive in the window.
   const terminals = useIntegratedTerminals(desktopApi);
   const terminalHost = useThreadTerminalHost();
+  const terminalDock = useThreadTerminalDockSetting(settings);
   // Sidebar rows wear a terminal chip when a shell is alive for that thread —
   // without it, a collapsed terminal is unfindable from the thread list.
   const terminalThreadKeys = useMemo(
@@ -3128,11 +3130,13 @@ function DesktopAppShell(props: {
   // the dialog's Close or the notice's Discard ends it.
   const threadMaintenance = useThreadMaintenanceSession();
   const launchThreadMaintenance = threadMaintenance.launch;
-  const canMaintainThreads = Boolean(desktopApi?.scanThreadMaintenance) && !readRendererFederationTarget();
+  // A remote window runs the sidebar's Archive Settled alone, on the peer.
+  const maintenanceAccess = threadMaintenanceAccess(Boolean(desktopApi?.scanThreadMaintenance));
+  const { canMaintainThreads } = maintenanceAccess;
   // Archive Settled runs as part of Thread Maintenance. Its run lives in
   // App, so closing, minimizing or changing tabs never drops one still archiving.
   const settledRun = useThreadMaintenanceArchiveSettled(
-    threadMaintenance, canMaintainThreads, navigation, windowBackendSummaries.backends, remoteSidebarBackends);
+    threadMaintenance, maintenanceAccess, navigation, windowBackendSummaries.backends, remoteSidebarBackends);
   const { openThreadMaintenance } = settledRun;
   useEffect(() => {
     if (!canMaintainThreads || !desktopApi?.onOpenThreadMaintenanceRequested) return;
@@ -4075,6 +4079,8 @@ function DesktopAppShell(props: {
         activeTurnStartedAt: session.activeTurnStartedAt,
         terminals,
         terminalSlotRef: terminalHost.attach,
+        terminalDock: terminalDock.preference,
+        onTerminalPlacementChange: terminalDock.setPlacement,
         addOptimisticReviewEntry: session.addOptimisticReviewEntry,
         bindOptimisticReviewEntryToTurn: session.bindOptimisticReviewEntryToTurn,
         beginReviewSubmission: session.beginReviewSubmission,
@@ -4444,6 +4450,7 @@ function DesktopAppShell(props: {
       <ThreadProviderCatalogsContext.Provider value={threadProviderCatalogs}>
       <ThreadHandoffBandContext.Provider value={threadHandoffBand}>
       <ThreadMaintenanceLauncherContext.Provider value={canMaintainThreads ? openThreadMaintenance : undefined}>
+      <ArchiveSettledLauncherContext.Provider value={settledRun.openArchiveSettled}>
       <TranscriptLinkProvider
         localInstanceId={liveFederationHealth?.instanceId}
         activeThread={navigation.selectedThread}
@@ -4514,6 +4521,7 @@ function DesktopAppShell(props: {
             hibernationPolicy={settings.snapshot?.worktrees?.hibernate}
             {...(threadMaintenance.session.projectKey ? { projectKey: threadMaintenance.session.projectKey } : {})}
             settled={settledRun.dialogSettled}
+            settledOnly={settledRun.settledOnly}
             minimized={threadMaintenance.session.minimized}
             onMinimize={threadMaintenance.minimize}
             onStatus={threadMaintenance.report}
@@ -5026,6 +5034,7 @@ function DesktopAppShell(props: {
               }
               selectedThread={threadViewProps.selectedThread}
               composerDisabled={threadViewProps.composerDisabled}
+              dock={terminalDock}
               peers={liveFederationHealth?.peers}
               issueComposerInsertRequest={issueComposerInsertRequest}
             />
@@ -5036,6 +5045,7 @@ function DesktopAppShell(props: {
               <Suspense fallback={null}>
                 <LazySettingsScreen
                   appearanceController={props.appearanceController}
+                  banner={<FactoryReturnBar desktopApi={desktopApi} />}
                   skillProfileDirectories={navigation.directories}
                   skillProfileThreads={navigation.threads}
                   cachedBackends={windowBackendSummaries.backends}
@@ -5243,6 +5253,7 @@ function DesktopAppShell(props: {
               desktopApi={desktopApi}
               focus={navigation.selectedThread}
               launchpad={navigation.selectedLaunchpad}
+              onOpenSettings={openDirectorVoiceSettings}
             />
           ) : null}
         </div>
@@ -5250,6 +5261,7 @@ function DesktopAppShell(props: {
 
         {todoFullAccessRiskDialog}
       </TranscriptLinkProvider>
+      </ArchiveSettledLauncherContext.Provider>
       </ThreadMaintenanceLauncherContext.Provider>
       </ThreadHandoffBandContext.Provider>
       </ThreadProviderCatalogsContext.Provider>
@@ -6220,6 +6232,7 @@ function DesktopThreadTerminalDock(props: {
   activeThread?: NavigationThreadSummary;
   selectedThread?: NavigationThreadSummary;
   composerDisabled?: boolean;
+  dock: Pick<ReturnType<typeof useThreadTerminalDockSetting>, "placement" | "change">;
   peers?: Parameters<typeof ThreadTerminalPanels>[0]["peers"];
   issueComposerInsertRequest: (threadKey: string, text: string) => void;
 }) {
@@ -6236,6 +6249,8 @@ function DesktopThreadTerminalDock(props: {
         host={props.host}
         activeThread={props.activeThread}
         peers={props.peers}
+        placement={props.dock.placement}
+        onDockChange={props.dock.change}
         onAttachSnippet={
           props.selectedThread && !props.composerDisabled ? onAttachSnippet : undefined
         }

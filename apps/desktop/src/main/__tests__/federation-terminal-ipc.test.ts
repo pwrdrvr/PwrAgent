@@ -156,6 +156,7 @@ vi.mock("../federation/federation-runtime", () => ({
       };
     },
     connectedPeerTargets: () => mocks.connectedPeers,
+    peerErrorLabel: () => "Studio",
     celestialIconFor: (instanceId: string) =>
       instanceId === "peer-a" ? ("moon" as const) : undefined,
     onRemotePtyEvent: (
@@ -589,7 +590,7 @@ describe("integrated terminal IPC federation branch", () => {
     // otherwise fall through to the gateway relay as an opaque error).
     await expect(create("x")).rejects.toThrow(/invalid remote terminal/i);
     // Well-formed but not a connected peer.
-    await expect(create("peer-unknown")).rejects.toThrow(/not connected/i);
+    await expect(create("peer-unknown")).rejects.toThrow("Studio is not connected.");
     // Connected, but the owner withheld the capability.
     mocks.connectedPeers = [
       {

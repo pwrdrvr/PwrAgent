@@ -6,6 +6,11 @@ packages:
   - packages/messaging/providers/*
 minimumReleaseAge: 10080
 minimumReleaseAgeExclude:
+  # Operator-approved upgrade published 2026-12-07; ships merged upstream PRs
+  # #1135 (O(V+E) reachability) and #1136 (linear completion/dependents).
+  # enhanced-resolve 5.27.2 (published 2026-12-04) is pinned directly by 18.9.1.
+  - 'dependency-cruiser@18.9.1'
+  - 'enhanced-resolve@5.27.2'
   # Security releases published 2026-11-11. Hono completes the form validator
   # and mount fixes in 4.13.16; the Node adapter fixes static path handling.
   - 'hono@4.13.18'
@@ -227,6 +232,7 @@ patchedDependencies:
   "khroma@2.1.0": "patches/khroma@2.1.0.patch"
   "playwright@1.63.0": "patches/playwright@1.63.0.patch"
   "playwright-core@1.63.0": "patches/playwright-core@1.63.0.patch"
-  dependency-cruiser@18.7.0: patches/dependency-cruiser@18.7.0.patch
+  # Incremental content-cache extraction from upstream PR #1137 (f26eb25a).
+  dependency-cruiser@18.9.1: patches/dependency-cruiser@18.9.1.patch
   # Finish hashing downloaded headers before tar 8 extracts them.
   node-gyp@12.4.0: patches/node-gyp@12.4.0.patch

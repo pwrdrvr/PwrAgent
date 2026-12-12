@@ -1,4 +1,5 @@
 import {
+  RESOURCE_USAGE_BUCKET_MS,
   RESOURCE_USAGE_WINDOW_MS,
   type ResourceDomain,
   type ResourceUsageHistory,
@@ -6,7 +7,7 @@ import {
 } from "@pwragent/shared/contracts/resource-checkouts";
 
 /** One bar per 30 seconds, matching the screen's clock tick. */
-export const USAGE_BUCKET_MS = 30_000;
+export const USAGE_BUCKET_MS = RESOURCE_USAGE_BUCKET_MS;
 
 export type UsageBar = {
   startAt: number;
@@ -23,6 +24,8 @@ export type UsageBar = {
    * when its reads stopped being answered.
    */
   observed: boolean;
+  /** The whole machine's average busy CPUs in the bucket, when sampled. */
+  busyCpus?: number;
 };
 
 export type UsageChart = {
@@ -36,6 +39,8 @@ export type UsageChart = {
   /** The most held, and separately the most waiting, at any observed moment. */
   peakHeld: number;
   peakWaiting: number;
+  /** The highest bucket average of busy CPUs, when the resource reports them. */
+  peakBusy?: number;
   /** When the first observed bar begins, if the window starts unobserved. */
   observedSince?: number;
 };
@@ -69,6 +74,9 @@ export function usageChart(
   // answered.
   const observedEnd = Math.min(now + 1, usage.unobservedSince ?? Infinity);
   const bars: UsageBar[] = [];
+  // Busy buckets start where the bars do, at multiples of the bucket width.
+  const busy = new Map((usage.busy ?? []).map((bucket) => [bucket.startAt, bucket.busyCpus]));
+  let peakBusy: number | undefined;
   let next = 0;
   // The value in force at the cursor; undefined before the first point.
   let current: ResourceUsagePoint | undefined;
@@ -96,12 +104,15 @@ export function usageChart(
     const observed = endAt > observedSince && startAt < observedEnd;
     const held = observed && best ? best.held : 0;
     const waiting = observed && best ? best.waiting : 0;
-    bars.push({ startAt, endAt, held, waiting, observed });
+    const busyCpus = busy.get(startAt);
+    if (busyCpus !== undefined) peakBusy = Math.max(peakBusy ?? 0, busyCpus);
+    bars.push({ startAt, endAt, held, waiting, observed, ...(busyCpus === undefined ? {} : { busyCpus }) });
   }
   const capacity = resource.sharing.mode === "counted" ? resource.sharing.capacity : 1;
-  const scaleMax = Math.max(capacity, ...bars.map((bar) => bar.held + bar.waiting), 1);
+  const scaleMax = Math.max(capacity, ...bars.map((bar) => Math.max(bar.held + bar.waiting, bar.busyCpus ?? 0)), 1);
   return {
     now, bars, capacity, scaleMax, peakHeld, peakWaiting,
+    ...(peakBusy === undefined ? {} : { peakBusy }),
     ...(observedSince > start ? { observedSince } : {}),
   };
 }

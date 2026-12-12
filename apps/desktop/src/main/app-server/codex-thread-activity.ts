@@ -3,14 +3,8 @@ import type {
   AppServerThreadStatus,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { CodexRetryableOperation, PendingReviewStartRecord, ReviewSubAgentRecord, ReviewTerminal, StartingTurnOrigin } from "./backend-registry-types";
+import type { CodexRetryableOperation, ReviewSubAgentRecord, ReviewTerminal, StartingTurnOrigin } from "./backend-registry-types";
 
-type ReviewAdmissionFields = Omit<PendingReviewStartRecord, "status" | "reviewThreadId" | "reviewTurnId" | "error">;
-export type ReviewAdmission = ReviewAdmissionFields & (
-  | { readonly status: "scheduled" | "starting" }
-  | { readonly status: "started"; readonly reviewThreadId: string; readonly reviewTurnId: string }
-  | { readonly status: "cancelled" | "failed"; readonly error: string }
-);
 export type ReviewStartAttempt = { readonly owner: object; readonly terminals: readonly ReviewTerminal[] };
 export type ReviewChildLink = {
   readonly key: string;
@@ -57,8 +51,9 @@ type ActivityEvidence = {
   readonly statusWatermark: number;
   /** Advances only on lifecycle events, not read-only thread snapshots. */
   readonly lifecycleStatusWatermark: number;
+  /** List request order is tracked separately so listings cannot suppress lifecycle delivery. */
+  readonly listingStatusWatermark: number;
   readonly origins: readonly { readonly owner: StartingTurnOrigin; readonly value: StartingTurnOrigin; readonly order: number }[];
-  readonly admissions: readonly ReviewAdmission[];
   readonly reviewStarts: readonly ReviewStartAttempt[];
   readonly liveReviews: readonly { readonly order: number; readonly record: ReviewSubAgentRecord }[];
   readonly reviewChildren: readonly ReviewChildLink[];
@@ -99,13 +94,12 @@ export type CodexThreadActivityEvent =
   | { type: "retryUpdated"; owner: object; patch: CodexOperationPatch }
   | { type: "retryReleased"; owner: object }
   | { type: "observe"; observation: CodexStatusObservation; order: number; source?: "lifecycle" | "read" }
-  | { type: "seed"; status?: AppServerThreadStatus; order: number }
-  | { type: "acknowledgeObservation"; observation: CodexStatusObservation }
+  | { type: "seed"; status: AppServerThreadStatus; sequence: number; order: number }
+  | { type: "acknowledgeObservation"; observation: CodexStatusObservation; sequence: number }
   | { type: "restoreObservation"; sequence: number; previous?: CodexStatusObservation; order: number }
   | { type: "originAdded"; origin: StartingTurnOrigin; order: number }
   | { type: "originRemoved"; origin: StartingTurnOrigin }
   | { type: "originBound"; origin: StartingTurnOrigin; turn: { threadId: string; turnId: string } }
-  | { type: "reviewAdmission"; admission: ReviewAdmission }
   | { type: "reviewStartOpened"; owner: object }
   | { type: "reviewStartClosed"; owner: object }
   | { type: "reviewTerminal"; terminal: ReviewTerminal }
@@ -115,7 +109,7 @@ export type CodexThreadActivityEvent =
   | { type: "reviewChildUnlinked"; key: string };
 
 export function idleCodexThreadActivity(): CodexThreadActivity {
-  return { phase: "idle", turns: [], operations: [], deliveries: [], statusWatermark: 0, lifecycleStatusWatermark: 0, origins: [], admissions: [], reviewStarts: [], liveReviews: [], reviewChildren: [] };
+  return { phase: "idle", turns: [], operations: [], deliveries: [], statusWatermark: 0, lifecycleStatusWatermark: 0, listingStatusWatermark: 0, origins: [], reviewStarts: [], liveReviews: [], reviewChildren: [] };
 }
 
 export function activeCodexOperation(state: Pick<CodexThreadActivity, "operations">): CodexOperationReceipt | undefined {
@@ -128,8 +122,8 @@ function classify(evidence: ActivityEvidence): CodexThreadActivity {
     turns: evidence.turns, operations: evidence.operations, deliveries: evidence.deliveries, reservation: evidence.reservation,
     providerStatus: evidence.providerStatus, providerOrder: evidence.providerOrder,
     observation: evidence.observation, statusWatermark: evidence.statusWatermark,
-    lifecycleStatusWatermark: evidence.lifecycleStatusWatermark, origins: evidence.origins,
-    admissions: evidence.admissions, reviewStarts: evidence.reviewStarts, liveReviews: evidence.liveReviews, reviewChildren: evidence.reviewChildren,
+    lifecycleStatusWatermark: evidence.lifecycleStatusWatermark, listingStatusWatermark: evidence.listingStatusWatermark, origins: evidence.origins,
+    reviewStarts: evidence.reviewStarts, liveReviews: evidence.liveReviews, reviewChildren: evidence.reviewChildren,
   };
   if (evidence.liveReviews.length) return { ...evidence, phase: "started", source: "review", review: evidence.liveReviews[0]!.record };
   const executions = evidence.turns.filter(turn => turn.execution).sort((left, right) => left.execution!.order - right.execution!.order);
@@ -266,11 +260,14 @@ export function transition(
       });
     }
     case "seed":
-      return event.status ? classify({ ...state, providerStatus: event.status,
+      if (event.sequence < Math.max(state.statusWatermark, state.listingStatusWatermark)) return state;
+      return classify({ ...state, providerStatus: event.status, listingStatusWatermark: event.sequence,
         providerOrder: event.status === "active" ? state.providerOrder ?? event.order : undefined,
-      }) : state;
+      });
     case "acknowledgeObservation":
-      return state.observation === event.observation ? classify({ ...state, observation: undefined }) : state;
+      if (state.observation !== event.observation
+        || event.sequence < Math.max(state.statusWatermark, state.listingStatusWatermark)) return state;
+      return classify({ ...state, observation: undefined, listingStatusWatermark: event.sequence });
     case "restoreObservation":
       return state.observation?.sequence !== event.sequence ? state : classify({ ...state,
         observation: event.previous, providerStatus: event.previous?.status,
@@ -284,18 +281,6 @@ export function transition(
     case "originBound":
       return classify({ ...state, origins: state.origins.map(origin => origin.owner === event.origin
         ? { ...origin, value: { ...origin.value, threadId: event.turn.threadId, turnId: event.turn.turnId } } : origin) });
-    case "reviewAdmission": {
-      const previous = state.admissions.find(admission => admission.pendingReviewId === event.admission.pendingReviewId);
-      // Claims are synchronous, before effects. Final outcomes and cancelled
-      // requests cannot be claimed again by a repeated invoking terminal.
-      const allowed = !previous ? event.admission.status === "scheduled"
-        : previous.status === "scheduled" ? ["scheduled", "starting", "cancelled"].includes(event.admission.status)
-          : previous.status === "starting" && ["started", "failed"].includes(event.admission.status);
-      if (!allowed) return state;
-      return classify({ ...state, admissions: previous
-        ? state.admissions.map(admission => admission === previous ? event.admission : admission)
-        : [...state.admissions, event.admission] });
-    }
     case "reviewStartOpened":
       return state.reviewStarts.some(start => start.owner === event.owner) ? state
         : classify({ ...state, reviewStarts: [...state.reviewStarts, { owner: event.owner, terminals: [] }] });

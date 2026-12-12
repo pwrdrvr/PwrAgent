@@ -3208,6 +3208,7 @@ export class McpConnectionGatewayService {
     signal: AbortSignal | undefined,
     backend: AppServerBackendKind | undefined,
     pendingSelection?: true,
+    isolated?: true,
   ): Promise<McpConnectionBridgeRegistration> {
     signal?.throwIfAborted();
     const ownership = await this.ensureOwnerBroker();
@@ -3220,6 +3221,7 @@ export class McpConnectionGatewayService {
         signal,
         backend,
         pendingSelection,
+        isolated,
       );
     }
     // Availability is checked before credentials: a connection withheld by
@@ -3236,7 +3238,7 @@ export class McpConnectionGatewayService {
           : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
       );
     }
-    const registrationKey = threadId
+    const registrationKey = threadId && !isolated
       ? `${connectionId}:${threadId}`
       : undefined;
     const existing = registrationKey
@@ -3607,6 +3609,7 @@ export class McpConnectionGatewayService {
     signal?: AbortSignal,
     backend?: AppServerBackendKind,
     pendingSelection?: true,
+    isolated?: true,
   ): Promise<McpConnectionBridgeRegistration> {
     let record: McpConnectionBrokerRecord;
     let result: { token: string };
@@ -3615,7 +3618,13 @@ export class McpConnectionGatewayService {
       result = await this.requestBrokerRecord<{ token: string }>(
         record,
         "broker/register",
-        { connectionId, threadId, ...(pendingSelection ? { pendingSelection } : {}), ...(backend ? { backend } : {}) },
+        {
+          connectionId,
+          threadId,
+          ...(pendingSelection ? { pendingSelection } : {}),
+          ...(backend ? { backend } : {}),
+          ...(isolated ? { isolated } : {}),
+        },
         signal,
       );
     } catch (error) {
@@ -5974,7 +5983,8 @@ export class McpConnectionGatewayService {
       const threadId = typeof values.threadId === "string"
         ? values.threadId
         : undefined;
-      const registrationKey = threadId
+      const isolated = values.isolated === true;
+      const registrationKey = threadId && !isolated
         ? `${connection.id}:${threadId}`
         : undefined;
       const existing = registrationKey
@@ -6691,10 +6701,15 @@ export class McpConnectionGatewayService {
     scopeKey: string;
     signal: AbortSignal;
   }): Promise<SandboxerCleanupTransport> {
-    const registration = await this.registerBridge(
+    // Ephemeral internal sessions close themselves when done, so each one gets
+    // an isolated bridge grant instead of sharing a threadRegistrations entry.
+    const registration = await this.registerBridgeScope(
       params.connectionId,
       params.scopeKey,
       params.signal,
+      undefined,
+      undefined,
+      true,
     );
     const rpc = new ConnectionRpcClient(
       registration.server.env.PWRAGENT_MCP_CONNECTION_SOCKET,

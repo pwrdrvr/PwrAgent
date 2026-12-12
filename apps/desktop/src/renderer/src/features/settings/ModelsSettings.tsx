@@ -1,3 +1,4 @@
+import type { OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { CodexSkillProfilesSettings, type SkillProfileDirectory } from "./CodexSkillProfilesSettings";
@@ -252,7 +253,7 @@ export function ModelsSettings(props: {
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSaveCodexFastAllowed: (allowed: boolean) => Promise<boolean>;
   /** Persist Settings → Codex → Model providers. */
-  onSaveCodexModelProviders?: (providers: CodexModelProviderSettings[]) => Promise<boolean>;
+  onSaveCodexModelProviders?: (providers: CodexModelProviderSettings[], proxies?: OutpostModelProxyConfig[]) => Promise<boolean>;
   /** Persist Defaults → Decisions and the decision provider screens. */
   onSaveDecisionModels?: (settings: DesktopDecisionModelSettings) => Promise<unknown>;
   /** Persist AI Providers → OpenAI Decisions account ids. */
@@ -600,6 +601,7 @@ export function ModelsSettings(props: {
           {(openAiCodexInstall.progress || openAiCodexInstall.error)
             && !checklistShowsOpenAiInstall ? (
             <SettingsField
+              layout="stacked"
               label="OpenAI Codex"
               sub="PwrAgent installs OpenAI's Codex release and keeps it up to date."
               source="openai/codex"
@@ -701,6 +703,7 @@ export function ModelsSettings(props: {
             />
           ) : null}
           <SettingsField
+            layout="stacked"
             label="Codex path"
             fieldId={CODEX_PATH_FIELD_ID}
             sub="Absolute path to the Codex binary. Leave blank to use auto discovery."
@@ -774,6 +777,7 @@ export function ModelsSettings(props: {
           />
 
           <SettingsField
+            layout="stacked"
             label="Available paths"
             sub="Detected on this machine. The newest supported version is used automatically."
             source={codexSource}
@@ -804,6 +808,7 @@ export function ModelsSettings(props: {
             }
           />
           <SettingsField
+            layout="stacked"
             label="Auth profile"
             fieldId={CODEX_AUTH_PROFILE_FIELD_ID}
             sub="Select the Codex home used for auth, config, sessions, skills, and state on the next app launch."
@@ -942,6 +947,7 @@ export function ModelsSettings(props: {
             ) : null}
             {props.onAudioTranscriptionProviderChange ? (
               <SettingsField
+                layout="trailing"
                 label="Transcription engine"
                 sub="Automatic prefers Apple on-device Speech on macOS 26+ when installed, and falls back to OpenAI when an API key is saved."
                 control={
@@ -961,6 +967,7 @@ export function ModelsSettings(props: {
             ) : null}
             {showAppleSpeechStatus ? (
               <SettingsField
+                layout="trailing"
                 label="Apple on-device Speech"
                 sub={appleStatusSub}
                 error={appleSpeechInstallError}
@@ -1871,6 +1878,7 @@ function ProviderModelDefaultsSettings(props: {
         })}
         {providers.length === 0 ? (
           <SettingsField
+            layout="trailing"
             label="Discovered models"
             sub={props.error ?? "No provider has reported a model catalog yet."}
             control={
@@ -1882,6 +1890,7 @@ function ProviderModelDefaultsSettings(props: {
           />
         ) : (
           <SettingsField
+            layout="trailing"
             label="Model catalog"
             sub={
               props.error
@@ -2175,6 +2184,7 @@ function ProviderModelDefaultField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label={props.backend.label}
       sub={
         props.backend.available

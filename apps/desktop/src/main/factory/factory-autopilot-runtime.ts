@@ -24,6 +24,7 @@ import {
 } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryAutopilotCommand,
+  FactoryProjectAutopilotCommand,
   FactoryLocalProjectPolicy,
   FactoryAutopilotProjectSnapshot,
   FactoryAutopilotSyncPrInput,
@@ -363,7 +364,9 @@ export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader 
 async function resolveDefaultBranchTip(projectDir: string, remote?: string): Promise<{ ref: string; oid: string } | undefined> {
   const remotePrefix = `refs/remotes/${remote ?? "origin"}/`;
   const remoteHead = `${remotePrefix}HEAD`;
-  const candidates = remote ? [remoteHead] : DEFAULT_BRANCH_CANDIDATES;
+  // A remote added with `git remote add` before Git 2.48 has no HEAD ref, so
+  // fall back to its main or master tracking branch as for origin.
+  const candidates = remote ? [remoteHead, `${remotePrefix}main`, `${remotePrefix}master`] : DEFAULT_BRANCH_CANDIDATES;
   // Resolve all candidate refs (including `refs/remotes/origin/HEAD` symref target & commit OID)
   // in a single Git subprocess instead of up to 6 sequential spawns.
   const output = await git(projectDir, [
@@ -416,8 +419,14 @@ export interface FactoryAutopilotGuardLookup {
 export interface FactoryAutopilotRuntimeOptions {
   store?: FactoryAutopilotStore;
   leaseHeld(): boolean;
+  profileOwner?: Pick<import("@pwragent/owner-core/factory-profile-owner").FactoryProfileOwner, "status" | "require" | "takeOver">;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
   resolveProjectRepository?: (projectKey: string) => Promise<string | undefined>;
+  /**
+   * Where the project delivers: the local branch Local delivery lands into, a
+   * GitHub remote other than origin, or undefined for origin's default branch.
+   */
+  resolvePolicySelection?: (projectKey: string) => Promise<string | { remote: string } | undefined>;
   policyReader?: DefaultBranchPolicyReader;
   requireExactHeadReview?: () => boolean;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
@@ -562,7 +571,7 @@ function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
   };
 }
 
-function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
+function parseCommand(rawRequest: unknown): FactoryProjectAutopilotCommand {
   const input = asRecord(rawRequest);
   const action = requireText(input.action, "action", 64);
   const projectKey = requireText(input.projectKey, "projectKey", 4096);
@@ -1232,7 +1241,7 @@ function mapMergeState(state: string | undefined): FactoryPrMergeableState | und
 export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOptions): FactoryAutopilotRuntime {
   const store = options.store ?? createFactoryAutopilotStorage();
   const now = options.now ?? Date.now;
-  const engine = new FactoryAutopilotEngine(store, { now });
+  const engine = new FactoryAutopilotEngine(store, { now, operatorLandingOnly: true });
   const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
   const resolveProjectRepository = options.resolveProjectRepository ?? (async (projectKey: string) => {
     const remoteRepo = parseRemoteFactoryProjectKey(projectKey);
@@ -1275,13 +1284,20 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     if (!projectDir) {
       throw new Error("Select a registered first-party Factory project.");
     }
-    const parsed = await policyReader.readDefaultBranchPolicy(projectDir);
+    // Read FACTORY.md from the branch the project delivers into, as the
+    // effective project policies do: Local delivery's local base branch, or
+    // the default branch of the GitHub remote Factory delivers through.
+    const selection = await options.resolvePolicySelection?.(projectKey).catch(() => undefined);
+    const parsed = selection
+      ? await policyReader.readDefaultBranchPolicy(projectDir, selection)
+      : await policyReader.readDefaultBranchPolicy(projectDir);
     const result = effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
     if (!options.requireExactHeadReview?.()) return result;
     return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
   }
 
   function requireLease(): void {
+    if (options.profileOwner) return options.profileOwner.require();
     if (!options.leaseHeld()) {
       throw new Error("Factory Autopilot requires the active owner lease.");
     }
@@ -1509,6 +1525,13 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function command(rawRequest: unknown): Promise<unknown> {
+    const input = asRecord(rawRequest);
+    if (input.action === "owner_status" || input.action === "take_over_owner") {
+      if (!options.profileOwner) throw new Error("Factory requires an active owner profile.");
+      return input.action === "owner_status"
+        ? options.profileOwner.status()
+        : options.profileOwner.takeOver(requireText(input.expectedOwnerInstanceId, "owner", 128));
+    }
     const parsed = parseCommand(rawRequest);
     const existingRun = "runId" in parsed && parsed.runId
       ? engine.readRun(parsed.projectKey, parsed.runId)
@@ -1539,6 +1562,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         ) {
           throw new Error("Registered project required.");
         }
+        requireLease();
         await options.updateLocalPolicy(parsed.projectKey, parsed.patch);
         return await buildSnapshot(parsed.projectKey);
       case "snapshot":

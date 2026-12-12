@@ -8,6 +8,7 @@ const THREAD_SCOPED_MCP_STATUS_MIN_VERSION = [0, 144, 0] as const;
 const THREAD_REVERT_MIN_VERSION = [0, 153, 0] as const;
 
 export type CodexProtocolCompatibility = {
+  supportsPersistentEffort: boolean;
   supportsAnswerModeration: boolean;
   supportsAutoReview: boolean;
   dynamicToolFormat: "flat" | "namespaced";
@@ -76,6 +77,7 @@ export function resolveCodexProtocolCompatibility(
     version !== undefined && compareSemanticVersions(version, minimum) >= 0;
 
   return {
+    supportsPersistentEffort: isAtLeast([0, 151, 0]),
     supportsAnswerModeration: isAtLeast([0, 174, 0]),
     // Conservative floor: the tested protocol supports live reviewer updates.
     supportsAutoReview: isAtLeast([0, 153, 0]),

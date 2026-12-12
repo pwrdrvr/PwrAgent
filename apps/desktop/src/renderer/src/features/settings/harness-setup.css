@@ -111,7 +111,7 @@
   padding: 0;
   list-style: none;
   color: var(--text-muted);
-  font: 500 11.5px/1.4 var(--font-mono);
+  font: var(--font-weight-medium) 11.5px/1.4 var(--font-mono);
   overflow-wrap: anywhere;
 }
 

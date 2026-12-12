@@ -80,6 +80,7 @@ export interface FactoryAutopilotGuardState {
   handsOff?: boolean;
   mergeHeld?: boolean;
   forgeAutomationPaused?: boolean;
+  operatorLandingOnly?: boolean;
 }
 
 export interface FactoryAutopilotTransitionResult {
@@ -2443,6 +2444,15 @@ function evaluateReadyTransitions(
       return;
     }
 
+    if (guards.operatorLandingOnly) {
+      run.status = "needs_you";
+      run.activeRole = undefined;
+      run.blockerKind = undefined;
+      run.blockerReason = undefined;
+      run.activeSummary = "Ready for you to land";
+      return;
+    }
+
     if (guards.forgeAutomationPaused) {
       run.status = "needs_you";
       run.activeRole = undefined;
@@ -2625,12 +2635,14 @@ export function summarizeObserveLedger(
  */
 export class FactoryAutopilotEngine {
   private readonly now: () => number;
+  private readonly operatorLandingOnly: boolean;
 
   constructor(
     private readonly store: FactoryAutopilotStore,
-    options?: { now?: () => number },
+    options?: { now?: () => number; operatorLandingOnly?: boolean },
   ) {
     this.now = options?.now ?? Date.now;
+    this.operatorLandingOnly = options?.operatorLandingOnly ?? false;
   }
 
   readRun(projectKey: string, runId: string): FactoryRun | undefined {
@@ -2879,6 +2891,7 @@ export class FactoryAutopilotEngine {
         handsOff: pr.guards?.handsOff,
         mergeHeld: pr.guards?.mergeHeld,
         forgeAutomationPaused: pr.guards?.forgeAutomationPaused,
+        operatorLandingOnly: this.operatorLandingOnly,
       };
       if (!existing) {
         const created = createManualPrRun({
@@ -3088,6 +3101,7 @@ export class FactoryAutopilotEngine {
       handsOff: extra?.handsOff,
       mergeHeld: extra?.mergeHeld,
       forgeAutomationPaused: extra?.forgeAutomationPaused,
+      operatorLandingOnly: this.operatorLandingOnly,
     };
   }
 }

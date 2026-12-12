@@ -3,13 +3,13 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { recordTranscriptAppend } from "../../../lib/transcript-append";
 import { projectTranscriptAppend, type TranscriptProjection } from "../transcript-projection";
-import { buildTranscriptRenderItems } from "../transcript-render-items";
+import { buildTranscriptRenderItems, selectLivePendingReasoningEntry } from "../transcript-render-items";
 
 const change = fc.record({
   op: fc.constantFrom("append", "append", "append", "append", "revise", "prepend", "reverse", "replace", "active"),
   turn: fc.integer({ min: 0, max: 4 }),
   status: fc.constantFrom(...["completed", "in_progress", "interrupted", undefined] as const),
-  entries: fc.array(fc.constantFrom("user", "final", "commentary", "read", "edit", "browser", "reasoning", "review"), { minLength: 1, maxLength: 3 }),
+  entries: fc.array(fc.constantFrom("user", "final", "commentary", "read", "edit", "browser", "reasoning", "empty-reasoning", "review"), { minLength: 1, maxLength: 3 }),
 });
 
 type Change = typeof change extends fc.Arbitrary<infer T> ? T : never;
@@ -28,7 +28,8 @@ function replay(backend: AppServerBackendKind, changes: Change[]) {
         details: [{ id: base.id, label: kind, kind: kind === "edit" ? "write" : "read", path: "/fixture" }],
       };
       if (kind === "review") return { ...base, type: "review", review: "Findings" };
-      if (kind === "reasoning") return { ...base, type: "reasoning", summary: ["Considering"], content: [] };
+      if (kind === "reasoning") return { ...base, type: "reasoning", status: step.status === "in_progress" ? "in_progress" : "completed", summary: ["Considering"], content: [] };
+      if (kind === "empty-reasoning") return { ...base, type: "reasoning", status: step.status === "in_progress" ? "in_progress" : "completed", summary: [], content: [] };
       return {
         ...base, type: "message", role: kind === "user" ? "user" : "assistant",
         phase: kind === "final" ? "final" : kind === "user" ? undefined : "commentary",
@@ -48,7 +49,12 @@ function replay(backend: AppServerBackendKind, changes: Change[]) {
       }
       default: entries = recordTranscriptAppend(entries, entries.concat(added));
     }
-    const input = { entries, backend, activeTurnId, now: 120_000 };
+    const hiddenReasoningEntryId = selectLivePendingReasoningEntry({
+      entries,
+      activeTurnId,
+      pendingStatusText: activeTurnId ? "Thinking" : undefined,
+    })?.id;
+    const input = { entries, backend, activeTurnId, hiddenReasoningEntryId, now: 120_000 };
     projection = projectTranscriptAppend(input, projection, "thread");
     expect([...projection.items]).toEqual(buildTranscriptRenderItems(input));
   }

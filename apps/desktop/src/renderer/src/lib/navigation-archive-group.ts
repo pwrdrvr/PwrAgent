@@ -1,4 +1,4 @@
-import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { buildFederatedThreadRef, formatFederationPeerShortDisplayLabel } from "@pwragent/shared/contracts/federation";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationIdentity,
@@ -51,6 +51,14 @@ type Member = {
 };
 let nextGroupRead = 0;
 
+/** A normal archive still explains why its group cannot be archived. Bulk
+ * discovery can leave just this group alone and continue with the next. */
+export class ArchiveGroupUnavailableError extends Error {
+  constructor(readonly reason: "missing" | "denied" | "offline", message: string) {
+    super(message);
+  }
+}
+
 /** Snapshot identities from the viewer and owners; owner relationships determine order, not membership. */
 export async function readNavigationArchiveGroup(params: {
   api: Pick<DesktopApi, "getNavigationQueryPage" | "releaseNavigationQuery" | "readFederationHealth">;
@@ -59,8 +67,8 @@ export async function readNavigationArchiveGroup(params: {
 }): Promise<NavigationArchiveMember[]> {
   if (!params.api.getNavigationQueryPage) throw new Error("Upgrade this instance to read the complete thread group before archiving.");
   const deadlineAt = Date.now() + 10_000;
-  const localInstanceId = params.api.readFederationHealth
-    ? (await params.api.readFederationHealth()).health.instanceId : undefined;
+  const health = (await params.api.readFederationHealth?.())?.health;
+  const localInstanceId = health?.instanceId;
   const normalize = (ref: NavigationIdentity): NavigationIdentity => ref.ownerInstanceId === localInstanceId
     ? { backend: ref.backend, threadId: ref.threadId } : ref;
   const key = (ref: NavigationIdentity): string => {
@@ -126,8 +134,14 @@ export async function readNavigationArchiveGroup(params: {
         if (ref.backend !== entry.row.source || ref.threadId !== entry.row.id || (!viewer && ref.ownerInstanceId !== owner)) {
           throw new Error("Thread group response belongs to a different owner.");
         }
+        if (ref.ownerInstanceId && entry.row.federation?.peerStatus === "disconnected") {
+          throw new ArchiveGroupUnavailableError("offline", "A thread owner is offline. No threads were archived.");
+        }
         if (!viewer && owner && !entry.row.federation?.capabilities?.includes("turn_control")) {
-          throw new Error(`The owner ${owner} has not granted thread control. No threads were archived.`);
+          const peer = health?.peers.find((candidate) => candidate.id === owner);
+          const label = peer ? formatFederationPeerShortDisplayLabel(peer) : entry.row.federation?.instanceLabel;
+          const name = label && label !== owner ? label : "The owning machine";
+          throw new ArchiveGroupUnavailableError("denied", `${name} has not granted thread control. No threads were archived.`);
         }
         admit(ref, viewer ? undefined : member(entry, ref, owner));
       }
@@ -180,7 +194,13 @@ export async function readNavigationArchiveGroup(params: {
         await read(viewerRoots, undefined, true);
       }
     }
-    if (!authoritative.has(key(root))) throw new Error("The group root is no longer present on its owner.");
+    // A viewer mount can outlive the owner's row. Never return a partial
+    // group that would allow a parent to be archived without its child.
+    if (authoritative.size !== discovered.size) {
+      throw new ArchiveGroupUnavailableError("missing", authoritative.has(key(root))
+        ? "A sub-thread is no longer present on its owner. Refresh and try again."
+        : "The group root is no longer present on its owner.");
+    }
     const children = new Map<string, Member[]>();
     for (const value of authoritative.values()) if (value.parent) {
       const parent = key(value.parent);

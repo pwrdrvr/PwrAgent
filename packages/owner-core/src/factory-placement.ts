@@ -473,6 +473,10 @@ export function selectFactoryPlacementHost(
       : candidate
   ));
 
+  const pinnedHost = requirement.pinnedInstanceId
+    ? annotated.find((host) => host.instanceId === requirement.pinnedInstanceId)?.instanceLabel : undefined;
+  const pinnedLabel = pinnedHost && pinnedHost !== requirement.pinnedInstanceId
+    ? `Pinned execution host '${pinnedHost}'` : "The pinned execution host";
   const readyMatchingTarget = annotated.filter(
     (candidate) =>
       isHostConnectedAndReady(candidate, normalizedRepoKey, input.requiredBackend)
@@ -497,7 +501,7 @@ export function selectFactoryPlacementHost(
         ok: false,
         blockReason: "pinned_host_unavailable",
         requirement,
-        detail: `Pinned execution host '${requirement.pinnedInstanceId}' is offline, lacks this repository, or cannot dispatch threads.`,
+        detail: `${pinnedLabel} is offline, lacks this repository, or cannot dispatch threads.`,
       };
     }
     return {
@@ -529,7 +533,7 @@ export function selectFactoryPlacementHost(
         ok: false,
         blockReason: "pinned_host_unavailable",
         requirement,
-        detail: `Pinned execution host '${requirement.pinnedInstanceId}' has no available CPU capacity.`,
+        detail: `${pinnedLabel} has no available CPU capacity.`,
       };
     }
     return {

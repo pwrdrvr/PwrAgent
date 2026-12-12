@@ -120,6 +120,7 @@ async function setup(options: { remote?: typeof peer; queued?: boolean; unverifi
     ? { ...owner, platform: state.platform, virtualMachine: state.virtualMachine }
     : state.online && id === target.instanceId ? { ...target, platform: state.platform, virtualMachine: state.virtualMachine } : undefined);
   const federation = {
+    factoryLocalIdentity: () => ({ ...owner, instanceId: state.ownerInstanceId }),
     knownLocalInstanceId: () => state.ownerInstanceId, factoryExecutorHost: lookupHost,
     localBackend: () => backend, remoteBackend: () => backend,
     submitDurableTurnRequest: submit, getDurableTurnRequest: receipt,
@@ -168,7 +169,7 @@ it("admits the local issue through Outpost once and measures admission, checkout
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const h = await setup();
   await expect(h.command("dispatch")).rejects.toThrow("disarmed");
-  await expect(h.run({ ...h.approve(), owner: peer })).rejects.toThrow("selected local Federation owner");
+  await expect(h.run({ ...h.approve(), owner: peer })).rejects.toThrow("selected local Factory owner");
   await expect(h.run({ ...h.approve(), repository: "AnotherOrg/Synthetic" })).rejects.toThrow("project is unavailable");
 
   const measured = await measureSqliteWrites(async () => {
@@ -417,12 +418,12 @@ it("refuses stale, offline, wrong-OS or VM placement before asking for capacity"
   expect(h.load).toHaveBeenCalledTimes(1);
 });
 
-it("requires the active Federation owner lease on every control request", async () => {
+it("requires the active Factory owner lease on every control request", async () => {
   const h = await setup();
   await h.run(h.approve());
   h.state.held = false;
-  await expect(h.command("dispatch")).rejects.toThrow("selected local Federation owner");
-  await expect(h.command("cancel")).rejects.toThrow("selected local Federation owner");
+  await expect(h.command("dispatch")).rejects.toThrow("selected local Factory owner");
+  await expect(h.command("cancel")).rejects.toThrow("selected local Factory owner");
   expect(h.perform).not.toHaveBeenCalled();
 });
 

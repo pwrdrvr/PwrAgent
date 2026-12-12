@@ -33,6 +33,11 @@ import {
 import type { FactoryWorkItemDagStore } from "@pwragent/owner-core/factory-work-item-dag";
 import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
 import {
+  normalizeAtlassianJql,
+  normalizeAtlassianSite,
+  normalizeJiraProjectKey,
+} from "@pwragent/shared/factory-atlassian-scope";
+import {
   computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
@@ -57,6 +62,9 @@ import {
   type FactoryDeliveryLoopIssueAttempts,
   type FactoryDeliveryLoopIssueInput,
   type FactoryLinearIssueCounts,
+  type FactoryAtlassianIssueCounts,
+  type FactoryAtlassianPrdScope,
+  type FactoryAtlassianScopeOptions,
   type FactoryLinearScopeOptions,
   type FactoryDeliveryLoopIssueSource,
   type FactoryDeliveryLoopLiveTask,
@@ -74,6 +82,7 @@ import {
   type FactoryDeliveryLoopSubtaskProposal,
   type FactoryDeliveryLoopTaskRole,
   type FactoryDeliveryLoopTickResult,
+  type FactoryDeliveryLoopBlocker,
   type FactoryDeliveryLoopTrackerAvailability,
   type FactoryExecutionLease,
   type FactoryGitHubAuthorAssociation,
@@ -159,6 +168,16 @@ export interface FactoryDeliveryLoopSyncResult {
   fullLinearSync?: boolean;
   /** True when the GitHub sync returned the complete active issue set (not truncated or failed). */
   githubFullSync?: boolean;
+  atlassianIssueCounts?: FactoryAtlassianIssueCounts;
+  /** True when a configured Jira scope could not be read. */
+  atlassianReadFailed?: boolean;
+  /**
+   * Jira issue IDs this read returned for the current site, project, and JQL.
+   * Retained Jira rows outside it are history, never dispatch or adoption candidates.
+   */
+  fetchedAtlassianIssueIds?: ReadonlySet<string>;
+  /** Fetched Jira issue IDs whose links were not fully read; they hold until a read sees every blocker. */
+  unhydratedAtlassianIssueIds?: ReadonlySet<string>;
   /** Ordered ready-front node IDs hydrated from the work-item DAG. */
   readyFrontIds?: string[];
   /** Task IDs freshly confirmed actively running on their executing host during this sync. */
@@ -174,8 +193,63 @@ export interface FactoryDeliveryLoopSyncResult {
   };
 }
 
+/** Identifies the tracker scope (Linear and Jira) a read or observation belongs to. */
 function linearScopeKey(config: FactoryDeliveryLoopConfig | undefined): string {
-  return JSON.stringify([config?.linearTeamKey, config?.linearProjectId]);
+  return JSON.stringify([
+    config?.linearTeamKey,
+    config?.linearProjectId,
+    config?.atlassianSite,
+    config?.atlassianProjectKey,
+    config?.atlassianJql,
+  ]);
+}
+
+/**
+ * Keeps a Jira row only while its key belongs to the configured Jira project
+ * and its ID to the configured site; a cleared or changed project or site
+ * hides the previous scope's rows.
+ */
+function isInAtlassianScope(config: FactoryDeliveryLoopConfig, issue: FactoryDeliveryLoopIssueInput): boolean {
+  const projectKey = config.atlassianProjectKey;
+  if (typeof projectKey !== "string" || !issue.key.toUpperCase().startsWith(`${projectKey.toUpperCase()}-`)) return false;
+  const site = normalizeAtlassianSite(config.atlassianSite);
+  return site === undefined || issue.id.startsWith(`atlassian:${site}:`);
+}
+
+/**
+ * Narrows synced Jira rows to the issues this read returned, so a JQL filter,
+ * a site change, or a partial read never dispatches retained history. With
+ * `unhydrated`, it also holds issues whose blockers were not fully read.
+ */
+function restrictAtlassianToFetched<T extends { id: string; source?: string }>(
+  issues: T[],
+  fetched: ReadonlySet<string> | undefined,
+  unhydrated?: ReadonlySet<string>,
+): T[] {
+  if (!issues.some((issue) => issue.source === "atlassian")) return issues;
+  return issues.filter((issue) => (
+    issue.source !== "atlassian"
+    || (fetched !== undefined && fetched.has(issue.id) && !unhydrated?.has(issue.id))
+  ));
+}
+
+/**
+ * Drops Jira rows on a machine without an Atlassian Rovo MCP connection.
+ * Rows persisted while a connection existed are neither shown nor
+ * dispatched until it returns.
+ */
+function withoutUnavailableAtlassian<T extends { source?: string }>(
+  issues: T[],
+  availableTrackers: FactoryDeliveryLoopTrackerAvailability | undefined,
+): T[] {
+  if (availableTrackers?.atlassian === true) return issues;
+  return issues.some((issue) => issue.source === "atlassian")
+    ? issues.filter((issue) => issue.source !== "atlassian")
+    : issues;
+}
+
+function isAtlassianIssueId(id: string): boolean {
+  return id.startsWith("atlassian:");
 }
 
 function restrictLinearIntake(
@@ -183,8 +257,11 @@ function restrictLinearIntake(
   issues: FactoryDeliveryLoopIssueInput[],
   fetchedIds?: ReadonlySet<string>,
 ): FactoryDeliveryLoopIssueInput[] {
-  if (!config.linearProjectId && config.linearTeamKey !== null && fetchedIds === undefined) return issues;
-  return issues.filter((issue) => (
+  const scoped = issues.some((issue) => issue.source === "atlassian")
+    ? issues.filter((issue) => issue.source !== "atlassian" || isInAtlassianScope(config, issue))
+    : issues;
+  if (!config.linearProjectId && config.linearTeamKey !== null && fetchedIds === undefined) return scoped;
+  return scoped.filter((issue) => (
     (issue.source !== undefined && issue.source !== "linear")
     || (config.linearTeamKey !== null && fetchedIds?.has(issue.id))
   ));
@@ -262,6 +339,9 @@ export interface FactoryDeliveryLoopLivePorts {
     action: FactoryDeliveryLoopPlannedAction;
     issue: FactoryDeliveryLoopIssueInput;
     policy?: FactoryPolicy;
+    reserveDispatch?: () => void;
+    /** The effective config: stored settings over the repository policy. */
+    config?: FactoryDeliveryLoopConfig;
   }) => Promise<FactoryDeliveryLoopDispatchResult | void>;
   /** Interrupt an actively running turn without deleting its worktree. */
   interruptTask?: (input: FactoryDeliveryLoopCancelTaskInput) => Promise<void>;
@@ -279,7 +359,8 @@ export interface FactoryDeliveryLoopLivePorts {
     previousState?: FactoryDeliveryLoopState;
     nextState: FactoryDeliveryLoopState;
     reason: string;
-  }) => Promise<void>;
+    /** `statusName` is the tracker status the issue now has (Jira), when known. */
+  }) => Promise<{ statusName?: string } | void>;
   postEscalationComment?: (input: {
     projectKey: string;
     issueId: string;
@@ -313,6 +394,9 @@ export interface FactoryDeliveryLoopLivePorts {
     issue: FactoryDeliveryLoopIssueInput;
     existingIssues: readonly FactoryDeliveryLoopIssueInput[];
     specNeededThreshold?: number;
+    /** The tick's effective config and policy, for Confluence PRD context. */
+    config?: FactoryDeliveryLoopConfig;
+    policy?: FactoryPolicy;
   }) => Promise<DeliveryLoopIntakeTriageResult>;
   /** Optional hook to materialize proposed subtasks as tracked child blockers. */
   createSubtasks?: (input: {
@@ -326,9 +410,13 @@ export interface FactoryDeliveryLoopRuntimeOptions {
   store?: FactoryDeliveryLoopStore;
   dagStore?: FactoryWorkItemDagStore;
   leaseHeld(): boolean;
+  requireOwnerLease?(): void;
+  reserveDispatch?(): () => void;
   readRepoThreads?: (projectKey: string) => Promise<readonly FactoryRepoThread[]>;
   readLinearTeamKey?: (projectKey: string) => Promise<string | undefined>;
   readLinearScopeOptions?: (teamKey: string | undefined, signal: AbortSignal) => Promise<FactoryLinearScopeOptions>;
+  /** Sites, Jira projects and Confluence spaces; served from an in-memory cache, never SQLite. */
+  readAtlassianScopeOptions?: (site: string | undefined, signal: AbortSignal) => Promise<FactoryAtlassianScopeOptions>;
   readRepoPolicy?: (projectKey: string) => Promise<ParsedFactoryPolicy | undefined>;
   checkTrackerAvailability?: (input: {
     projectKey: string;
@@ -376,6 +464,7 @@ export interface FactoryDeliveryLoopRuntime {
   enrollDryRun(args: { projectKey: string; linearTeamKey?: string; linearProjectId?: string }): Promise<FactoryDeliveryLoopConfig>;
   command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot>;
   readLinearScopeOptions(rawTeamKey?: unknown): Promise<FactoryLinearScopeOptions>;
+  readAtlassianScopeOptions(rawSite?: unknown): Promise<FactoryAtlassianScopeOptions>;
   adoptCoordinatorThread(input: { projectKey: string; threadRef: string; issueKeys: string[] }): Promise<FactoryDeliveryLoopSnapshot>;
   evaluateTick(input: {
     projectKey: string;
@@ -396,6 +485,9 @@ export interface FactoryDeliveryLoopRuntime {
 const POLICY_DERIVED_DELIVERY_LOOP_KEYS = [
   "linearTeamKey",
   "linearProjectId",
+  "atlassianSite",
+  "atlassianProjectKey",
+  "atlassianJql",
   "enabledTrackers",
   "redMainEnabled",
   "specNeededThreshold",
@@ -459,6 +551,12 @@ function resolveDeliveryLoopConfigSources(
   const redMainStored = stored?.redMainEnabled !== undefined;
   const hasScopeOverride = stored?.linearProjectId !== undefined || stored?.linearTeamKey !== undefined;
   const hasPolicyScope = policy?.intake.linearTeam !== undefined || policy?.intake.linearProject !== undefined;
+  const hasAtlassianOverride = stored?.atlassianSite !== undefined
+    || stored?.atlassianProjectKey !== undefined
+    || stored?.atlassianJql !== undefined;
+  const hasPolicyAtlassian = policy?.intake.atlassianSite !== undefined
+    || policy?.intake.atlassianProject !== undefined
+    || policy?.intake.atlassianJql !== undefined;
   const overridesRepo = {
     trackers: trackersStored && trackersFallback === "repo",
     redMain: redMainStored && redMainFallback === "repo",
@@ -470,6 +568,10 @@ function resolveDeliveryLoopConfigSources(
     ...(hasScopeOverride || hasPolicyScope ? {
       linearScope: hasScopeOverride || policy?.intake.linearScopeFromProfile ? "profile" : "repo",
       ...(hasScopeOverride && hasPolicyScope ? { linearScopeOverridesPolicy: true } : {}),
+    } : {}),
+    ...(hasAtlassianOverride || hasPolicyAtlassian ? {
+      atlassianScope: hasAtlassianOverride ? "profile" : "repo",
+      ...(hasAtlassianOverride && hasPolicyAtlassian ? { atlassianScopeOverridesPolicy: true } : {}),
     } : {}),
     ...(overridesRepo.trackers || overridesRepo.redMain ? { overridesRepo } : {}),
   };
@@ -1100,6 +1202,9 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
         ? { redMain: parseRedMainMetadata(input.redMain, prefix) }
         : {}),
       state: parseState(input.state, `${prefix}.state`),
+      ...(input.jiraStatusName !== undefined
+        ? { jiraStatusName: requireText(input.jiraStatusName, `${prefix}.jiraStatusName`, 256) }
+        : {}),
       labels,
       ...(input.branchName !== undefined ? { branchName: requireText(input.branchName, `${prefix}.branchName`, 256) } : {}),
       ...(input.releasedAt !== undefined ? { releasedAt: parseFiniteNumber(input.releasedAt, `${prefix}.releasedAt`) } : {}),
@@ -1295,6 +1400,7 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
         linearTeamKey: optionalText(input.linearTeamKey, 64),
         ...(typeof input.refresh === "boolean" ? { refresh: input.refresh } : {}),
         ...(input.inspectWorktreePool === true ? { inspectWorktreePool: true } : {}),
+        ...(input.cached === true ? { cached: true } : {}),
       };
     case "set_worktree_pool_size":
       if (!isFactoryWorktreePoolSize(input.worktreePoolSize)) throw new Error("Factory worktree pool size must be an integer between 0 and 8.");
@@ -1315,6 +1421,7 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       return {
         action: "set_trackers",
         projectKey,
+        ...(input.completeWorkflowSetup === true ? { completeWorkflowSetup: true } : {}),
         ...(input.enabledTrackers === null
           ? { enabledTrackers: null }
           : input.enabledTrackers !== undefined
@@ -1349,13 +1456,50 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       }
       return { action, projectKey, linearTeamKey, linearProjectId };
     }
+    case "set_atlassian_scope": {
+      if (input.usePolicyDefaults === true) {
+        if (input.atlassianSite !== undefined || input.atlassianProjectKey !== undefined || input.atlassianJql !== undefined) {
+          throw new Error("Reset the Jira scope without supplying a site, project, or JQL.");
+        }
+        return { action, projectKey, usePolicyDefaults: true };
+      }
+      const parseScopeField = (
+        value: unknown,
+        normalize: (raw: unknown) => string | undefined,
+        label: string,
+      ): string | null | undefined => {
+        if (value === undefined || value === null) return value;
+        const normalized = normalize(value);
+        if (!normalized) throw new Error(`Invalid ${label}.`);
+        return normalized;
+      };
+      const atlassianSite = parseScopeField(input.atlassianSite, normalizeAtlassianSite, "Atlassian site");
+      const atlassianProjectKey = parseScopeField(input.atlassianProjectKey, normalizeJiraProjectKey, "Jira project key");
+      // An empty JQL string clears the filter, like null.
+      const atlassianJql = typeof input.atlassianJql === "string" && input.atlassianJql.trim() === ""
+        ? null
+        : parseScopeField(input.atlassianJql, normalizeAtlassianJql, "Jira JQL filter");
+      if (atlassianSite === undefined && atlassianProjectKey === undefined && atlassianJql === undefined) {
+        throw new Error("Set or clear the Atlassian site, Jira project, or JQL filter.");
+      }
+      return {
+        action,
+        projectKey,
+        ...(atlassianSite !== undefined ? { atlassianSite } : {}),
+        ...(atlassianProjectKey !== undefined ? { atlassianProjectKey } : {}),
+        ...(atlassianJql !== undefined ? { atlassianJql } : {}),
+      };
+    }
     case "set_enrolled":
       if (typeof input.enrolled !== "boolean") {
         throw new Error("set_enrolled requires a boolean 'enrolled' field.");
       }
       return { action: "set_enrolled", projectKey, enrolled: input.enrolled };
     case "set_mode":
-      return { action: "set_mode", projectKey, mode: parseMode(input.mode) };
+      return {
+        action: "set_mode", projectKey, mode: parseMode(input.mode),
+        ...(input.completeAuthoritySetup === true ? { completeAuthoritySetup: true } : {}),
+      };
     case "set_preflight":
       if (typeof input.enabled !== "boolean") {
         throw new Error("set_preflight requires a boolean 'enabled' field.");
@@ -1567,9 +1711,27 @@ function formatTriageCommentBody(
   ].join("\n");
 }
 
+/**
+ * Records the Jira status a successful tracker transition left the issue in,
+ * so a later sync can tell Factory's own coarse move from a person's. Rides
+ * the same issue write as the state change. A transition that reports no
+ * status clears the record, which falls back to keeping the local state.
+ */
+function recordTrackerTransitionStatus(
+  issue: FactoryDeliveryLoopIssueInput,
+  transition: { statusName?: string } | undefined,
+): FactoryDeliveryLoopIssueInput {
+  if (!transition || issue.source !== "atlassian") return issue;
+  const statusName = transition.statusName?.trim() || undefined;
+  if (issue.jiraStatusName === statusName) return issue;
+  const { jiraStatusName: _previous, ...rest } = issue;
+  return statusName ? { ...rest, jiraStatusName: statusName } : rest;
+}
+
 interface PartialPortProgress {
   dispatchSucceeded: boolean;
   dispatchMeta?: FactoryDeliveryLoopDispatchResult;
+  executionLease?: FactoryExecutionLease;
   interruptSucceeded: boolean;
   cleanupWorktreeSucceeded: boolean;
   disarmSucceeded: boolean;
@@ -1664,10 +1826,11 @@ function applyPartialIssueProgressOnPortError(params: {
     recordedDisposition: preserveClassificationAndDisposition ? planned.recordedDisposition : undefined,
     clearBlockedDisposition: progress.transitionSucceeded ? planned.clearBlockedDisposition : undefined,
   };
-  const partialExtras = progress.labelApplied || hasCreatedSubtasks
+  const partialExtras = progress.labelApplied || hasCreatedSubtasks || progress.executionLease
     ? {
       ...(progress.labelApplied ? { labelApplied: progress.labelApplied } : {}),
       ...(hasCreatedSubtasks ? { createdSubtasks: progress.createdSubtasks } : {}),
+      ...(progress.executionLease ? { executionLease: progress.executionLease } : {}),
     }
     : undefined;
   return applyPlannedActionToIssue(
@@ -2016,6 +2179,13 @@ function applyPlannedActionToIssue(
   };
 }
 
+const PAUSED_BLOCKER = {
+  check: "paused", detail: "The delivery loop is paused.", fix: "go_live",
+} as const satisfies FactoryDeliveryLoopBlocker;
+const OWNER_BLOCKER = {
+  check: "owner", detail: "This instance does not hold the Factory owner lease.", fix: "take_over",
+} as const satisfies FactoryDeliveryLoopBlocker;
+
 export function createFactoryDeliveryLoopRuntime(
   options: FactoryDeliveryLoopRuntimeOptions,
 ): FactoryDeliveryLoopRuntime {
@@ -2031,7 +2201,11 @@ export function createFactoryDeliveryLoopRuntime(
     ids?: ReadonlySet<string>;
     counts?: FactoryLinearIssueCounts;
     failed?: boolean;
+    atlassianCounts?: FactoryAtlassianIssueCounts;
+    atlassianFailed?: boolean;
   }>();
+  // In-memory only: the PRD pointers the repo policy declared at the last read.
+  const atlassianPrdScopeByProject = new Map<string, FactoryAtlassianPrdScope>();
   const pendingTrackerReads = new Map<string, Promise<FactoryDeliveryLoopSyncResult>>();
   const linearScopeRevisionByProject = new Map<string, number>();
   const lastOpenPullRequestsByProject = new Map<string, readonly FactoryRepoPullRequest[]>();
@@ -2061,7 +2235,7 @@ export function createFactoryDeliveryLoopRuntime(
     }
   });
 
-  async function resolveConfig(projectKey: string, linearTeamKeyHint?: string): Promise<{
+  interface ResolvedConfig {
     config: FactoryDeliveryLoopConfig;
     stored?: FactoryDeliveryLoopConfig;
     configSources: FactoryDeliveryLoopConfigSources;
@@ -2070,43 +2244,49 @@ export function createFactoryDeliveryLoopRuntime(
     availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
     policy?: FactoryPolicy;
     policyTeamKey?: string;
-  }> {
+  }
+
+  const lastResolvedConfigByProject = new Map<string, ResolvedConfig>();
+
+  async function resolveConfig(projectKey: string, linearTeamKeyHint?: string, cached = false): Promise<ResolvedConfig> {
     const stored = store.readConfig(projectKey);
+    const previous = cached ? lastResolvedConfigByProject.get(projectKey) : undefined;
+    if (previous) {
+      const policyTeamKey = linearTeamKeyHint ?? previous.policyTeamKey;
+      return { ...previous, ...mergeStoredConfig(projectKey, stored, previous.policy, policyTeamKey), stored };
+    }
     const parsedPolicy = await options.readRepoPolicy?.(projectKey);
     const policy = parsedPolicy?.policy;
+    const prdPages = policy?.intake.atlassianPrdPages ?? [];
+    if (policy?.intake.confluenceSpace || prdPages.length > 0) {
+      atlassianPrdScopeByProject.set(projectKey, {
+        ...(policy?.intake.confluenceSpace ? { confluenceSpace: policy.intake.confluenceSpace } : {}),
+        prdPages: [...prdPages],
+      });
+    } else {
+      atlassianPrdScopeByProject.delete(projectKey);
+    }
     const policyTeamKey = linearTeamKeyHint
       ?? policy?.intake.linearTeam
       ?? await options.readLinearTeamKey?.(projectKey);
     const { config, configSources } = mergeStoredConfig(projectKey, stored, policy, policyTeamKey);
     const effectiveTeamKey = config.linearTeamKey;
-    if (options.checkTrackerAvailability) {
-      const availableTrackers = await options.checkTrackerAvailability({
-        projectKey,
-        config,
-        signal: abortController.signal,
-      });
-      return {
-        config,
-        ...(stored ? { stored } : {}),
-        configSources,
-        linearConnected: availableTrackers.linear,
-        githubConnected: availableTrackers.github,
-        availableTrackers,
-        ...(policy ? { policy } : {}),
-        ...(policyTeamKey ? { policyTeamKey } : {}),
-      };
-    }
-    return {
+    const availableTrackers = await options.checkTrackerAvailability?.({
+      projectKey, config, signal: abortController.signal,
+    });
+    const resolved: ResolvedConfig = {
       config,
       ...(stored ? { stored } : {}),
       configSources,
-      linearConnected: Boolean(effectiveTeamKey || stored?.enrolled),
+      linearConnected: availableTrackers?.linear ?? Boolean(effectiveTeamKey || stored?.enrolled),
+      ...(availableTrackers ? { githubConnected: availableTrackers.github, availableTrackers } : {}),
       ...(policy ? { policy } : {}),
       ...(policyTeamKey ? { policyTeamKey } : {}),
     };
+    lastResolvedConfigByProject.set(projectKey, resolved);
+    return resolved;
   }
 
-  /** Merges policy defaults into the stored config. Synchronous, so a caller can merge a fresh read. */
   function mergeStoredConfig(
     projectKey: string,
     stored: FactoryDeliveryLoopConfig | undefined,
@@ -2115,6 +2295,18 @@ export function createFactoryDeliveryLoopRuntime(
   ): { config: FactoryDeliveryLoopConfig; configSources: FactoryDeliveryLoopConfigSources } {
     const effectiveTeamKey = stored?.linearTeamKey !== undefined ? stored.linearTeamKey : policyTeamKey;
     const effectiveProjectId = stored?.linearProjectId !== undefined ? stored.linearProjectId : policy?.intake.linearProject;
+    // A stored null clears the repo's Jira scope; undefined falls back to it.
+    const atlassianScope = {
+      ...(stored?.atlassianSite !== undefined || policy?.intake.atlassianSite !== undefined
+        ? { atlassianSite: stored?.atlassianSite !== undefined ? stored.atlassianSite : policy?.intake.atlassianSite }
+        : {}),
+      ...(stored?.atlassianProjectKey !== undefined || policy?.intake.atlassianProject !== undefined
+        ? { atlassianProjectKey: stored?.atlassianProjectKey !== undefined ? stored.atlassianProjectKey : policy?.intake.atlassianProject }
+        : {}),
+      ...(stored?.atlassianJql !== undefined || policy?.intake.atlassianJql !== undefined
+        ? { atlassianJql: stored?.atlassianJql !== undefined ? stored.atlassianJql : policy?.intake.atlassianJql }
+        : {}),
+    };
     const policyTrackers = policy?.intake.trackers !== undefined
       ? normalizeEnabledTrackers(policy.intake.trackers)
       : undefined;
@@ -2179,6 +2371,7 @@ export function createFactoryDeliveryLoopRuntime(
           : {}),
         ...(effectiveTeamKey !== undefined ? { linearTeamKey: effectiveTeamKey } : {}),
         ...(effectiveProjectId !== undefined ? { linearProjectId: effectiveProjectId } : {}),
+        ...atlassianScope,
         ...(stored.enabledTrackers === undefined && policyTrackers !== undefined
           ? { enabledTrackers: policyTrackers }
           : {}),
@@ -2202,6 +2395,7 @@ export function createFactoryDeliveryLoopRuntime(
             ...(mergedStageWip ? { stageWip: mergedStageWip } : {}),
           },
           ...(mergedPlacement ? { placement: mergedPlacement } : {}),
+          ...atlassianScope,
           ...(policy?.intake.label ? { releaseLabel: policy.intake.label } : {}),
           ...(policyTrackers !== undefined ? { enabledTrackers: policyTrackers } : {}),
           ...(policy?.intake.redMain !== undefined ? { redMainEnabled: policy.intake.redMain } : {}),
@@ -2216,6 +2410,7 @@ export function createFactoryDeliveryLoopRuntime(
   }
 
   function requireLease(): void {
+    if (options.requireOwnerLease) return options.requireOwnerLease();
     if (!options.leaseHeld()) {
       throw new Error("Factory delivery loop mutations require the active owner profile lease.");
     }
@@ -2279,20 +2474,36 @@ export function createFactoryDeliveryLoopRuntime(
       placementHosts?: FactoryPlacementHostSummary[];
       linearIssueCounts?: FactoryLinearIssueCounts;
       linearReadFailed?: boolean;
+      atlassianIssueCounts?: FactoryAtlassianIssueCounts;
+      atlassianReadFailed?: boolean;
       ownership?: ReturnType<typeof projectFactoryDeliveryOwnership>;
     },
   ): FactoryDeliveryLoopSnapshot {
-    let enrichedIssues = issues;
+    // Atlassian fields and rows exist only on machines with an Atlassian Rovo
+    // MCP connection, so an unconfigured machine renders no Jira chrome at all.
+    const atlassianConnected = trackerMeta?.availableTrackers?.atlassian === true;
+    const visibleIssues = withoutUnavailableAtlassian(issues, trackerMeta?.availableTrackers);
+    let enrichedIssues = visibleIssues;
     let readyFrontIds = readyFrontIdsOverride;
     if (dagStore && readyFrontIds === undefined) {
-      const projected = projectIssuesWithDag(projectKey, issues);
+      const projected = projectIssuesWithDag(projectKey, visibleIssues);
       enrichedIssues = projected.issues;
       readyFrontIds = projected.readyFrontIds;
     }
+    if (readyFrontIds && !atlassianConnected) {
+      readyFrontIds = readyFrontIds.filter((id) => !isAtlassianIssueId(id));
+    }
     const effectiveReclaim = trackerMeta?.lastReclaim ?? lastReclaimByProject.get(projectKey);
+    const atlassianPrdScope = atlassianConnected ? atlassianPrdScopeByProject.get(projectKey) : undefined;
     return {
       projectKey,
       linearConnected,
+      ...(atlassianConnected ? { atlassianConnected: true } : {}),
+      ...(atlassianConnected && trackerMeta?.atlassianIssueCounts
+        ? { atlassianIssueCounts: trackerMeta.atlassianIssueCounts }
+        : {}),
+      ...(atlassianConnected && trackerMeta?.atlassianReadFailed ? { atlassianReadFailed: true } : {}),
+      ...(atlassianPrdScope ? { atlassianPrdScope } : {}),
       ...(trackerMeta?.linearIssueCounts ? { linearIssueCounts: trackerMeta.linearIssueCounts } : {}),
       ...(trackerMeta?.linearReadFailed ? { linearReadFailed: true } : {}),
       ...(trackerMeta?.githubConnected !== undefined ? { githubConnected: trackerMeta.githubConnected } : {}),
@@ -2306,7 +2517,11 @@ export function createFactoryDeliveryLoopRuntime(
         externalThreads: trackerMeta.ownership.threads,
         dispatchHoldsByIssueId: Object.fromEntries(trackerMeta.ownership.holds),
       } : {}),
-      ...(tick ? { lastTick: tick } : {}),
+      ...(tick ? {
+        lastTick: config.mode === "dry_run"
+          ? { ...tick, blockedBy: PAUSED_BLOCKER }
+          : !options.leaseHeld() ? { ...tick, blockedBy: OWNER_BLOCKER } : tick,
+      } : {}),
       ...(effectiveReclaim ? { lastReclaim: effectiveReclaim } : {}),
       ...(trackerMeta?.placementHosts ? { placementHosts: trackerMeta.placementHosts } : {}),
       ...(readyFrontIds ? { readyFrontIds: readyFrontIds.filter((id) => !trackerMeta?.ownership?.holds.has(id)) } : {}),
@@ -2346,6 +2561,8 @@ export function createFactoryDeliveryLoopRuntime(
       ids: result.fetchedLinearIssueIds,
       counts: result.linearIssueCounts,
       failed: result.linearReadFailed,
+      atlassianCounts: result.atlassianIssueCounts,
+      atlassianFailed: result.atlassianReadFailed,
     };
     lastLinearObservationByProject.set(projectKey, observation);
     return observation;
@@ -2357,6 +2574,7 @@ export function createFactoryDeliveryLoopRuntime(
     const scopeRevision = linearScopeRevisionByProject.get(input.projectKey);
     const scopeChanged = () => linearScopeRevisionByProject.get(input.projectKey) !== scopeRevision;
     const assertCurrentScope = () => {
+      requireLease();
       if (scopeChanged()) throw new Error("Linear scope changed while the delivery loop was applying its plan.");
     };
     const initialResolved = await resolveConfig(input.projectKey);
@@ -2372,6 +2590,8 @@ export function createFactoryDeliveryLoopRuntime(
     let observedActiveTaskIdSet: Set<string> | undefined;
     let syncResult: FactoryDeliveryLoopSyncResult | undefined;
     let fetchedLinearIssueIds: ReadonlySet<string> | undefined;
+    let fetchedAtlassianIssueIds: ReadonlySet<string> | undefined;
+    let unhydratedAtlassianIssueIds: ReadonlySet<string> | undefined;
     let openPullRequests: readonly FactoryRepoPullRequest[] | undefined;
     if (input.issues) {
       currentIssues = [...input.issues];
@@ -2385,7 +2605,13 @@ export function createFactoryDeliveryLoopRuntime(
         ...(initialResolved.policy ? { policy: initialResolved.policy } : {}),
         signal: runSignal,
         persistToDag: false,
-      }, scopeRevision);
+      }, scopeRevision).catch((error: unknown): FactoryDeliveryLoopSyncResult => {
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        return {
+          issues: persistedIssues ?? [],
+          warnings: [error instanceof Error ? error.message : String(error)],
+        };
+      });
       syncResult = synced;
       currentIssues = [...synced.issues];
       syncWarnings = synced.warnings ? [...synced.warnings] : [];
@@ -2398,6 +2624,8 @@ export function createFactoryDeliveryLoopRuntime(
       if (openPullRequests) lastOpenPullRequestsByProject.set(input.projectKey, openPullRequests);
       observedActiveTaskIdSet = new Set(synced.observedActiveTaskIds ?? []);
       fetchedLinearIssueIds = synced.fetchedLinearIssueIds;
+      fetchedAtlassianIssueIds = synced.fetchedAtlassianIssueIds;
+      unhydratedAtlassianIssueIds = synced.unhydratedAtlassianIssueIds;
     } else {
       const projected = projectIssuesWithDag(input.projectKey, persistedIssues ?? []);
       currentIssues = projected.issues;
@@ -2435,8 +2663,9 @@ export function createFactoryDeliveryLoopRuntime(
       : initialResolved;
     let observation: ReturnType<typeof observeLinearScope> | undefined;
     if (scopeChanged() || (hydratedFromSync && linearScopeKey(initialResolved.config) !== linearScopeKey(config))) {
-      syncWarnings.push("Linear scope changed during sync. The next tick will use the updated scope.");
+      syncWarnings.push("Tracker scope changed during sync. The next tick will use the updated scope.");
       fetchedLinearIssueIds = new Set();
+      fetchedAtlassianIssueIds = new Set();
     } else if (syncResult) {
       observation = observeLinearScope(input.projectKey, config, syncResult);
     }
@@ -2444,13 +2673,11 @@ export function createFactoryDeliveryLoopRuntime(
       githubConnected, availableTrackers, configSources,
       linearIssueCounts: observation?.counts,
       linearReadFailed: observation?.failed,
+      atlassianIssueCounts: observation?.atlassianCounts,
+      atlassianReadFailed: observation?.atlassianFailed,
       ownership,
     };
-    const effectiveDryRunOverride = input.dryRunOverride ?? (
-      hydratedFromSync && (!config.enrolled || config.mode === "dry_run")
-        ? true
-        : undefined
-    );
+    const effectiveDryRunOverride = input.dryRunOverride === true || !config.enrolled || config.mode === "dry_run";
 
     const evaluatedAt = now();
     // Extend execution leases strictly in-memory ONLY for turns freshly observed
@@ -2475,12 +2702,19 @@ export function createFactoryDeliveryLoopRuntime(
       }
     }
 
-    const scopedCandidates = () => hydratedFromSync
-      ? restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds)
-      : currentIssues;
+    const scopedCandidates = () => withoutUnavailableAtlassian(
+      hydratedFromSync
+        ? restrictAtlassianToFetched(
+          restrictLinearIntake(config, currentIssues, fetchedLinearIssueIds),
+          fetchedAtlassianIssueIds,
+          unhydratedAtlassianIssueIds,
+        )
+        : currentIssues,
+      availableTrackers,
+    );
     let eligibleIssues = scopedCandidates();
     const rawTick = evaluateDeliveryLoopTick({
-      config,
+      config: input.dryRunOverride ? { ...config, enrolled: true } : config,
       issues: eligibleIssues,
       wipIssues: currentIssues,
       now: evaluatedAt,
@@ -2500,9 +2734,27 @@ export function createFactoryDeliveryLoopRuntime(
       }
       : rawTick;
 
+    const finishBlocked = (blockedBy: FactoryDeliveryLoopBlocker) => {
+      if (hydratedFromSync && syncWarnings.length === 0 && !scopeChanged()) {
+        lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
+      }
+      const blockedTick: FactoryDeliveryLoopTickResult = {
+        ...tick, blockedBy,
+        controls: { ...tick.controls, ok: false, errors: [...new Set([...tick.controls.errors, blockedBy.detail])] },
+      };
+      lastTickByProject.set(input.projectKey, blockedTick);
+      return {
+        snapshot: buildSnapshot(input.projectKey, config, linearConnected, eligibleIssues, blockedTick, syncedReadyFrontIds, trackerMeta),
+        tick: blockedTick,
+      };
+    };
+
     // Dry run: zero side effects and zero SQLite commits.
     if (tick.dryRun) {
-      lastTickByProject.set(input.projectKey, tick);
+      if (config.mode === "dry_run") {
+        tick = { ...tick, blockedBy: PAUSED_BLOCKER };
+        lastTickByProject.set(input.projectKey, tick);
+      }
       if (hydratedFromSync && syncWarnings.length === 0) {
         lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
       }
@@ -2522,21 +2774,12 @@ export function createFactoryDeliveryLoopRuntime(
       };
     }
 
-    // Live mode: require wired live ports and active owner lease BEFORE caching,
-    // executing side effects, or persisting state.
-    if (!liveExecutionAvailable) {
-      throw new Error("Live delivery loop execution is not yet wired for this host; dry run is available.");
-    }
+    if (!options.leaseHeld()) return finishBlocked(OWNER_BLOCKER);
     requireLease();
 
-    // Fail closed in live mode when Linear/GitHub sync or task-status polling degraded:
-    // never execute live side effects or persist mutations from stale snapshots.
+    // Fail closed if tracker or task-status reads degraded.
     if (syncWarnings.length > 0) {
-      lastTickByProject.set(input.projectKey, tick);
-      return {
-        snapshot: buildSnapshot(input.projectKey, config, linearConnected, eligibleIssues, tick, syncedReadyFrontIds, trackerMeta),
-        tick,
-      };
+      return finishBlocked({ check: "sync", detail: syncWarnings[0]!, fix: "retry_sync" });
     }
 
     // Refinery authority gate: automatic delivery-loop placement runs strictly on
@@ -2549,31 +2792,15 @@ export function createFactoryDeliveryLoopRuntime(
         // Clear reconciled epoch on authority loss so re-acquiring Refinery authority
         // (even at the same epoch) always reconciles active leases before admission.
         lastReconciledRefineryEpochByProject.delete(input.projectKey);
-        const blockedTick: FactoryDeliveryLoopTickResult = {
-          ...tick,
-          controls: {
-            ...tick.controls,
-            ok: false,
-            errors: [
-              ...tick.controls.errors,
-              `Singleton Refinery authority not held (${refineryDecision.reason}): ${refineryDecision.detail}`,
-            ],
-          },
-        };
-        lastTickByProject.set(input.projectKey, blockedTick);
-        return {
-          snapshot: buildSnapshot(
-            input.projectKey,
-            config,
-            linearConnected,
-            currentIssues,
-            blockedTick,
-            syncedReadyFrontIds,
-            trackerMeta,
-          ),
-          tick: blockedTick,
-        };
+        const detail = `Singleton Refinery authority not held (${refineryDecision.reason}): ${refineryDecision.detail}`;
+        tick = { ...tick, controls: { ...tick.controls, ok: false, errors: [...tick.controls.errors, detail] } };
+        return finishBlocked({ check: "refinery", detail, fix: "reconnect" });
       }
+    }
+
+    if (!liveExecutionAvailable || (!options.ports?.dispatchTask && tick.actions.some((action) => action.action.startsWith("dispatch_")))) {
+      const detail = "No Factory delivery harness is available on this host.";
+      return finishBlocked({ check: "harness", detail, fix: "configure_harness" });
     }
 
     // Singleton Refinery handoff reconciliation: on Refinery epoch bump, reconcile
@@ -2620,14 +2847,16 @@ export function createFactoryDeliveryLoopRuntime(
             store.saveIssuesBatch(input.projectKey, [...preTickLeaseMutations.values()]);
             lastSyncedIssuesByProject.delete(input.projectKey);
           }
+          const detail = `Refinery handoff (epoch ${currentRefineryEpoch}) is holding admission fail-closed until ${handoff.heldUncertainCount} active remote lease(s) are reconciled.`;
           const reconcilingTick: FactoryDeliveryLoopTickResult = {
             ...tick,
+            blockedBy: { check: "refinery", detail, fix: "retry_sync" },
             controls: {
               ...tick.controls,
               ok: false,
               errors: [
                 ...tick.controls.errors,
-                `Refinery handoff (epoch ${currentRefineryEpoch}) is holding admission fail-closed until ${handoff.heldUncertainCount} active remote lease(s) are reconciled.`,
+                detail,
               ],
             },
           };
@@ -2758,7 +2987,43 @@ export function createFactoryDeliveryLoopRuntime(
       mutatedIssuesById.set(item.id, item);
     };
     let firstPortError: unknown;
+    let dispatchFailure: FactoryDeliveryLoopBlocker | undefined;
     let portsCompletedCleanly = false;
+    let finishDispatch: (() => void) | undefined;
+    const reserveDispatch = () => {
+      assertCurrentScope();
+      finishDispatch ??= options.reserveDispatch?.();
+    };
+    function acquireDispatchLease(
+      issue: FactoryDeliveryLoopIssueInput,
+      planned: FactoryDeliveryLoopPlannedAction,
+      liveTaskSpec: NonNullable<ReturnType<typeof liveTaskSpecForAction>>,
+      dispatchMeta: FactoryDeliveryLoopDispatchResult | undefined,
+    ): FactoryExecutionLease | undefined {
+      const dispatchedTaskId = dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${evaluatedAt}`;
+      const leaseResult = acquireFactoryExecutionLease({
+        projectKey: input.projectKey,
+        issue,
+        hostInstanceId: dispatchMeta?.hostInstanceId ?? options.localInstanceId ?? "local",
+        ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
+        ...(dispatchMeta?.machineId ? { machineId: dispatchMeta.machineId } : {}),
+        ...(dispatchMeta?.ownerProjectKey ? { ownerProjectKey: dispatchMeta.ownerProjectKey } : {}),
+        ...(dispatchMeta?.isContainedOutpost !== undefined
+          ? { isContainedOutpost: dispatchMeta.isContainedOutpost }
+          : {}),
+        threadRef: dispatchedTaskId,
+        ...(dispatchMeta?.owningWorktreePath ? { worktreePath: dispatchMeta.owningWorktreePath } : {}),
+        role: liveTaskSpec.role,
+        category: planned.dispatchCategory ?? liveTaskSpec.category,
+        refineryEpoch: dispatchMeta?.refineryEpoch ?? currentRefineryEpoch,
+        now: evaluatedAt,
+        ttlMs: leaseTtlMs,
+        ...(dispatchMeta?.cpuCheckoutRequestId ? { cpuCheckoutRequestId: dispatchMeta.cpuCheckoutRequestId } : {}),
+        heartbeatTracker,
+        allowReplaceExisting: true,
+      });
+      return leaseResult.ok ? leaseResult.lease : undefined;
+    }
     try {
       for (const issue of currentIssues) {
         assertCurrentScope();
@@ -2781,6 +3046,8 @@ export function createFactoryDeliveryLoopRuntime(
         let dispatchSucceeded = false;
         let placementBlocked: { reason: FactoryPlacementBlockReason; detail?: string } | undefined;
         let transitionSucceeded = false;
+        // Set only when the tracker port itself moved the issue.
+        let trackerTransition: { statusName?: string } | undefined;
         let labelApplied: string | undefined;
         let createdSubtasks: FactoryDeliveryLoopBlockingIssueRef[] | undefined;
         let triagePartial: PartialPortProgress["triagePartial"];
@@ -2877,6 +3144,8 @@ export function createFactoryDeliveryLoopRuntime(
                 issue,
                 existingIssues: eligibleIssues,
                 specNeededThreshold: config.specNeededThreshold,
+                config,
+                ...(policy ? { policy } : {}),
               });
               assertCurrentScope();
               const { decision, record } = triaged;
@@ -2926,7 +3195,7 @@ export function createFactoryDeliveryLoopRuntime(
 
               if (targetState !== issue.state && ports.transitionIssueState) {
                 assertCurrentScope();
-                await ports.transitionIssueState({
+                trackerTransition = (await ports.transitionIssueState({
                   projectKey: input.projectKey,
                   issueId: issue.id,
                   issueKey: issue.key,
@@ -2936,7 +3205,7 @@ export function createFactoryDeliveryLoopRuntime(
                   previousState: issue.state,
                   nextState: targetState,
                   reason: decision.reason,
-                });
+                })) ?? {};
                 transitionSucceeded = true;
               } else if (targetState !== issue.state && !ports.transitionIssueState) {
                 transitionSucceeded = true;
@@ -2972,12 +3241,24 @@ export function createFactoryDeliveryLoopRuntime(
                 // fail-closed placement block, or provider error never pollutes Linear
                 // state without a running turn.
                 assertCurrentScope();
-                const result = await ports.dispatchTask({
-                  projectKey: input.projectKey,
-                  action: planned,
-                  issue,
-                  ...(policy ? { policy } : {}),
-                });
+                let result: FactoryDeliveryLoopDispatchResult | void;
+                try {
+                  result = await ports.dispatchTask({
+                    projectKey: input.projectKey,
+                    action: planned,
+                    issue,
+                    reserveDispatch,
+                    ...(policy ? { policy } : {}),
+                    config,
+                  });
+                } catch (error) {
+                  dispatchFailure ??= {
+                    check: "harness",
+                    detail: error instanceof Error ? error.message : String(error),
+                    fix: "configure_harness",
+                  };
+                  throw error;
+                }
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
                   if (result.placed === false) {
@@ -3027,7 +3308,7 @@ export function createFactoryDeliveryLoopRuntime(
 
                 if (planned.nextState !== planned.state && ports.transitionIssueState) {
                   assertCurrentScope();
-                  await ports.transitionIssueState({
+                  trackerTransition = (await ports.transitionIssueState({
                     projectKey: input.projectKey,
                     issueId: issue.id,
                     issueKey: issue.key,
@@ -3037,7 +3318,7 @@ export function createFactoryDeliveryLoopRuntime(
                     previousState: planned.state,
                     nextState: planned.nextState,
                     reason: planned.reason,
-                  });
+                  })) ?? {};
                   transitionSucceeded = true;
                 } else if (planned.nextState !== planned.state && !ports.transitionIssueState) {
                   transitionSucceeded = true;
@@ -3108,15 +3389,18 @@ export function createFactoryDeliveryLoopRuntime(
         }
 
         if (issuePortError !== undefined) {
+          const accepted = dispatchSucceeded ? liveTaskSpecForAction(planned.action) : undefined;
+          const executionLease = accepted ? acquireDispatchLease(issue, planned, accepted, dispatchMeta) : undefined;
           // Persist crash-safe partial progress for this issue without starving
           // independent issues later in the tick.
-          const applied = applyPartialIssueProgressOnPortError({
+          const applied = recordTrackerTransitionStatus(applyPartialIssueProgressOnPortError({
             issue,
             planned,
             evaluatedAt,
             progress: {
               dispatchSucceeded,
               dispatchMeta,
+              executionLease,
               interruptSucceeded,
               cleanupWorktreeSucceeded,
               disarmSucceeded,
@@ -3126,7 +3410,7 @@ export function createFactoryDeliveryLoopRuntime(
               triagePartial,
             },
             allocateDispatchSeq: () => ++dispatchRunSeq,
-          });
+          }), trackerTransition);
           if (applied !== issue || preTickLeaseMutations.has(issue.id)) {
             recordMutatedIssue(applied);
           }
@@ -3155,34 +3439,7 @@ export function createFactoryDeliveryLoopRuntime(
         const liveTaskSpec = !planned.deferredByTickCap && !placementBlocked
           ? liveTaskSpecForAction(planned.action)
           : undefined;
-        let acquiredLease: FactoryExecutionLease | undefined;
-        if (liveTaskSpec) {
-          const dispatchedTaskId = dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${evaluatedAt}`;
-          const leaseResult = acquireFactoryExecutionLease({
-            projectKey: input.projectKey,
-            issue,
-            hostInstanceId: dispatchMeta?.hostInstanceId ?? options.localInstanceId ?? "local",
-            ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
-            ...(dispatchMeta?.machineId ? { machineId: dispatchMeta.machineId } : {}),
-            ...(dispatchMeta?.ownerProjectKey ? { ownerProjectKey: dispatchMeta.ownerProjectKey } : {}),
-            ...(dispatchMeta?.isContainedOutpost !== undefined
-              ? { isContainedOutpost: dispatchMeta.isContainedOutpost }
-              : {}),
-            threadRef: dispatchedTaskId,
-            ...(dispatchMeta?.owningWorktreePath ? { worktreePath: dispatchMeta.owningWorktreePath } : {}),
-            role: liveTaskSpec.role,
-            category: planned.dispatchCategory ?? liveTaskSpec.category,
-            refineryEpoch: dispatchMeta?.refineryEpoch ?? currentRefineryEpoch,
-            now: evaluatedAt,
-            ttlMs: leaseTtlMs,
-            ...(dispatchMeta?.cpuCheckoutRequestId ? { cpuCheckoutRequestId: dispatchMeta.cpuCheckoutRequestId } : {}),
-            heartbeatTracker,
-            allowReplaceExisting: true,
-          });
-          if (leaseResult.ok) {
-            acquiredLease = leaseResult.lease;
-          }
-        }
+        const acquiredLease = liveTaskSpec ? acquireDispatchLease(issue, planned, liveTaskSpec, dispatchMeta) : undefined;
 
         const nextDispatchSeq = liveTaskSpec ? ++dispatchRunSeq : 0;
         const mergedExtras: Parameters<typeof applyPlannedActionToIssue>[5] = (
@@ -3195,7 +3452,10 @@ export function createFactoryDeliveryLoopRuntime(
             ...(placementBlocked ? { placementBlocked } : {}),
           }
           : undefined;
-        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq, mergedExtras);
+        const applied = recordTrackerTransitionStatus(
+          applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq, mergedExtras),
+          trackerTransition,
+        );
         const changed = applied !== issue
           || preTickLeaseMutations.has(applied.id)
           || changedAfterHydration(applied);
@@ -3204,27 +3464,42 @@ export function createFactoryDeliveryLoopRuntime(
       }
       portsCompletedCleanly = firstPortError === undefined && !scopeChanged();
     } finally {
-      if (mutatedIssuesById.size > 0) {
-        const mutatedIssues = [...mutatedIssuesById.values()];
-        // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
-        store.saveIssuesBatch(input.projectKey, mutatedIssues);
-        if (dagStore) {
-          syncMutatedDeliveryLoopIssuesToDag({
-            projectKey: input.projectKey,
-            dagStore,
-            issues: mutatedIssues,
-            now: evaluatedAt,
-          });
+      try {
+        const held = options.leaseHeld();
+        // The dispatch reservation still excludes a replacement during a
+        // graceful shutdown, even though the runtime stops admitting new work.
+        if ((held || finishDispatch) && mutatedIssuesById.size > 0) {
+          const mutatedIssues = [...mutatedIssuesById.values()];
+          // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
+          store.saveIssuesBatch(input.projectKey, mutatedIssues);
+          if (dagStore) {
+            syncMutatedDeliveryLoopIssuesToDag({
+              projectKey: input.projectKey,
+              dagStore,
+              issues: mutatedIssues,
+              now: evaluatedAt,
+            });
+          }
         }
-      }
-      if (portsCompletedCleanly && hydratedFromSync && (fullLinearSync || githubFullSync) && syncWarnings.length === 0) {
-        store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
+        if (held && portsCompletedCleanly && hydratedFromSync && (fullLinearSync || githubFullSync) && syncWarnings.length === 0) {
+          store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
+        }
+      } finally {
+        finishDispatch?.();
       }
     }
 
     if (firstPortError !== undefined) {
+      if (dispatchFailure && dispatchedIssueIds.length === 0) {
+        lastTickByProject.set(input.projectKey, {
+          ...tick,
+          blockedBy: dispatchFailure,
+          controls: { ...tick.controls, ok: false, errors: [...tick.controls.errors, dispatchFailure.detail] },
+        });
+      }
       throw firstPortError;
     }
+    requireLease();
 
     // For targeted manual ticks (`input.issues`), merge updated issues over all
     // persisted project issues so sibling pipeline/backlog rows never vanish
@@ -3254,6 +3529,28 @@ export function createFactoryDeliveryLoopRuntime(
       };
     }
     tick = { ...tick, dispatchedIssueIds };
+    if (dispatchedIssueIds.length === 0) {
+      const deferred = tick.actions.find((action) => action.deferredByTickCap);
+      const placement = tick.actions.find((action) => action.placementBlockedReason);
+      const placementItem = placement ? appliedByIssueId.get(placement.issueId) : undefined;
+      const waitingItem = tick.actions.find((action) => action.state === "todo" && action.action === "hold");
+      const hadDispatchPlan = tick.actions.some((action) => action.action.startsWith("dispatch_"));
+      const blockedBy: FactoryDeliveryLoopBlocker | undefined = placement
+        ? {
+          check: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "capacity" : "harness",
+          detail: placementItem?.placementBlockedDetail ?? "No eligible Factory host can start this item.",
+          fix: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "retry_sync" : "reconnect",
+        }
+        : deferred ? {
+          check: "capacity",
+          detail: deferred.reason,
+          fix: !config.caps.stageWip && deferred.deferredByWipCap && deferred.wipStage === "implement"
+            ? "raise_cap" : "review_capacity",
+        }
+        : !hadDispatchPlan ? { check: "ready", detail: waitingItem?.reason ?? "No items are ready to start.", fix: "add_work" }
+        : undefined;
+      if (blockedBy) tick = { ...tick, blockedBy };
+    }
 
     lastTickByProject.set(input.projectKey, tick);
     lastSyncedIssuesByProject.delete(input.projectKey);
@@ -3426,8 +3723,11 @@ export function createFactoryDeliveryLoopRuntime(
       const adoptable = new Set(row?.adoptableIssueKeys);
       const selectedKeys = new Set(issueKeys.map((key) => key.trim().toUpperCase()));
       const fetchedIds = synced?.fetchedLinearIssueIds;
-      const selected = restrictLinearIntake(config, issues, fetchedIds)
-        .filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
+      const inScope = restrictLinearIntake(config, issues, fetchedIds);
+      const selected = withoutUnavailableAtlassian(
+        synced ? restrictAtlassianToFetched(inScope, synced.fetchedAtlassianIssueIds) : inScope,
+        availableTrackers,
+      ).filter((issue) => selectedKeys.has(issue.key.toUpperCase()));
       if (selected.length !== selectedKeys.size
         || new Set(selected.map((issue) => issue.key.toUpperCase())).size !== selectedKeys.size) {
         throw new Error("Each selected issue must identify a unique work item in this Factory project.");
@@ -3466,6 +3766,7 @@ export function createFactoryDeliveryLoopRuntime(
         {
           githubConnected, availableTrackers, configSources: current.configSources, ownership: updatedOwnership,
           linearIssueCounts: observation?.counts, linearReadFailed: observation?.failed,
+          atlassianIssueCounts: observation?.atlassianCounts, atlassianReadFailed: observation?.atlassianFailed,
         },
       );
     } finally {
@@ -3493,16 +3794,16 @@ export function createFactoryDeliveryLoopRuntime(
         configSources,
         policy,
         policyTeamKey,
-      } = await resolveConfig(cmd.projectKey, cmd.linearTeamKey);
+      } = await resolveConfig(cmd.projectKey, cmd.linearTeamKey, cmd.cached);
       const storedIssues = store.listIssues(cmd.projectKey);
       const scope = linearScopeKey(config);
       let observed = lastLinearObservationByProject.get(cmd.projectKey);
       if (observed?.scope !== scope) observed = undefined;
-      let baseIssues = config.mode === "dry_run"
+      let baseIssues = cmd.cached || config.mode === "dry_run"
         ? (lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues)
         : storedIssues;
       let readyFrontIdsOverride: string[] | undefined;
-      if (cmd.refresh && options.syncProjectIssues && (!inFlightByProject.has(cmd.projectKey) || !observed)) {
+      if (!cmd.cached && cmd.refresh && options.syncProjectIssues && (!inFlightByProject.has(cmd.projectKey) || !observed)) {
         try {
           // Share an overlapping tick's read for the same scope. Refresh stays read-only.
           const synced = await readProjectTrackers({
@@ -3523,19 +3824,23 @@ export function createFactoryDeliveryLoopRuntime(
           }
         } catch (error) {
           if (error instanceof Error && error.name === "AbortError") throw error;
-          observed = { scope, failed: Boolean(config.linearTeamKey) };
+          observed = {
+            scope,
+            failed: Boolean(config.linearTeamKey),
+            atlassianFailed: Boolean(config.atlassianProjectKey),
+          };
         }
       }
       const scoped = restrictLinearIntake(config, baseIssues, observed?.ids);
       const projected = readyFrontIdsOverride !== undefined
         ? { issues: scoped, readyFrontIds: readyFrontIdsOverride }
         : projectIssuesWithDag(cmd.projectKey, scoped);
-      const threads = await observeRepoThreads(cmd.projectKey);
+      const threads = cmd.cached ? lastRepoThreadsByProject.get(cmd.projectKey) ?? [] : await observeRepoThreads(cmd.projectKey);
       const ownership = projectOwnership(cmd.projectKey, projected.issues, threads);
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
-        config.enrolled && projected.issues.length > 0
+        projected.issues.length > 0
           ? evaluateDeliveryLoopTick({
-            config,
+            config: { ...config, enrolled: true },
             issues: projected.issues,
             wipIssues: baseIssues,
             now: now(),
@@ -3545,7 +3850,7 @@ export function createFactoryDeliveryLoopRuntime(
           })
           : undefined
       );
-      const placementHosts = options.listPlacementHosts
+      const placementHosts = !cmd.cached && options.listPlacementHosts
         ? await options.listPlacementHosts(cmd.projectKey).catch(() => undefined)
         : undefined;
       const snapshot = buildSnapshot(
@@ -3561,6 +3866,8 @@ export function createFactoryDeliveryLoopRuntime(
           configSources,
           linearIssueCounts: linearConnected ? observed?.counts : undefined,
           linearReadFailed: observed?.failed,
+          atlassianIssueCounts: observed?.atlassianCounts,
+          atlassianReadFailed: observed?.atlassianFailed,
           ownership,
           ...(placementHosts ? { placementHosts } : {}),
         },
@@ -3671,6 +3978,7 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     if (cmd.action === "evaluate_tick") {
+      requireLease();
       // The renderer may hold a stale Todo row. Resolve selections from fresh
       // owner data instead of letting caller-supplied states override the tracker.
       const selection = cmd.issueIds ?? cmd.issues?.map((issue) => issue.id);
@@ -3723,6 +4031,9 @@ export function createFactoryDeliveryLoopRuntime(
         break;
       case "set_trackers": {
         nextConfig = { ...current, updatedAt };
+        if (cmd.completeWorkflowSetup) {
+          nextConfig.workflowSavedAt = Math.max(updatedAt, (current.workflowSavedAt ?? 0) + 1);
+        }
         if (cmd.enabledTrackers === null) {
           // Clear the profile choice: the effective value falls back to the
           // repo `.pwragent/FACTORY.md` (or config.toml) policy, else default.
@@ -3767,6 +4078,31 @@ export function createFactoryDeliveryLoopRuntime(
           nextConfig.linearProjectId = cmd.linearProjectId;
         }
         break;
+      case "set_atlassian_scope":
+        // Scope only: enrollment and mode are carried over unchanged.
+        nextConfig = { ...current, updatedAt };
+        if (cmd.usePolicyDefaults) {
+          for (const key of ["atlassianSite", "atlassianProjectKey", "atlassianJql"] as const) {
+            clearedPolicyKeys.add(key);
+            delete nextConfig[key];
+          }
+          if (currentPolicy?.intake.atlassianSite !== undefined) nextConfig.atlassianSite = currentPolicy.intake.atlassianSite;
+          if (currentPolicy?.intake.atlassianProject !== undefined) nextConfig.atlassianProjectKey = currentPolicy.intake.atlassianProject;
+          if (currentPolicy?.intake.atlassianJql !== undefined) nextConfig.atlassianJql = currentPolicy.intake.atlassianJql;
+        }
+        if (cmd.atlassianSite !== undefined) {
+          explicitPolicyKeys.add("atlassianSite");
+          nextConfig.atlassianSite = cmd.atlassianSite;
+        }
+        if (cmd.atlassianProjectKey !== undefined) {
+          explicitPolicyKeys.add("atlassianProjectKey");
+          nextConfig.atlassianProjectKey = cmd.atlassianProjectKey;
+        }
+        if (cmd.atlassianJql !== undefined) {
+          explicitPolicyKeys.add("atlassianJql");
+          nextConfig.atlassianJql = cmd.atlassianJql;
+        }
+        break;
       case "set_enrolled":
         nextConfig = {
           ...current,
@@ -3782,7 +4118,10 @@ export function createFactoryDeliveryLoopRuntime(
         if (!current.enrolled && cmd.mode === "live") {
           throw new Error("Enroll the project in dry run before switching to live mode.");
         }
-        nextConfig = { ...current, mode: cmd.mode, updatedAt };
+        nextConfig = {
+          ...current, mode: cmd.mode, updatedAt,
+          ...(cmd.completeAuthoritySetup ? { authoritySaved: true } : {}),
+        };
         break;
       case "set_preflight":
         nextConfig = { ...current, preflightEnabled: cmd.enabled, updatedAt };
@@ -4104,9 +4443,9 @@ export function createFactoryDeliveryLoopRuntime(
       nextConfig, baseIssues, observed?.scope === linearScopeKey(nextConfig) ? observed.ids : undefined,
     ));
     const ownership = projectOwnership(cmd.projectKey, projected.issues, lastRepoThreadsByProject.get(cmd.projectKey) ?? []);
-    const tick = nextConfig.enrolled && projected.issues.length > 0
+    const tick = projected.issues.length > 0
       ? evaluateDeliveryLoopTick({
-        config: nextConfig,
+        config: { ...nextConfig, enrolled: true },
         issues: projected.issues,
         now: updatedAt,
         dryRunOverride: true,
@@ -4137,6 +4476,11 @@ export function createFactoryDeliveryLoopRuntime(
     readLinearScopeOptions: async (rawTeamKey) => {
       const teamKey = rawTeamKey === undefined ? undefined : requireText(rawTeamKey, "Linear team", 64);
       return await options.readLinearScopeOptions?.(teamKey, abortController.signal) ?? {};
+    },
+    readAtlassianScopeOptions: async (rawSite) => {
+      const site = rawSite === undefined || rawSite === null ? undefined : normalizeAtlassianSite(rawSite);
+      if (rawSite !== undefined && rawSite !== null && !site) throw new Error("Invalid Atlassian site.");
+      return await options.readAtlassianScopeOptions?.(site, abortController.signal) ?? {};
     },
     adoptCoordinatorThread: (input) => adoptThread(input, true),
     enrollDryRun,

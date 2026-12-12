@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { wcagWithExtraRules } from "./axe-audit";
 
 async function settle(page: Page): Promise<void> {
   await page.evaluate(async () => {
@@ -23,7 +24,6 @@ async function openWorkbench(page: Page): Promise<void> {
   await settle(page);
 }
 
-const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const AXE_EXTRA_RULE_IDS = [
   "label-content-name-mismatch",
   "aria-allowed-role",
@@ -33,33 +33,24 @@ const AXE_EXTRA_RULE_IDS = [
 ];
 
 async function runAxeAudit(page: Page, include?: string) {
-  const wcagBuilder = new AxeBuilder({ page }).withTags(AXE_TAGS);
-  const extraBuilder = new AxeBuilder({ page }).withRules(AXE_EXTRA_RULE_IDS);
+  const builder = new AxeBuilder({ page }).withRules(wcagWithExtraRules(AXE_EXTRA_RULE_IDS));
   if (include) {
-    wcagBuilder.include(include);
-    extraBuilder.include(include);
+    builder.include(include);
   }
-  const wcag = await wcagBuilder.analyze();
-  const extra = await extraBuilder.analyze();
-  const executedWcagRules = new Set([
-    ...wcag.passes,
-    ...wcag.violations,
-    ...wcag.incomplete,
-    ...wcag.inapplicable,
+  const results = await builder.analyze();
+  const executedRules = new Set([
+    ...results.passes,
+    ...results.violations,
+    ...results.incomplete,
+    ...results.inapplicable,
   ].map((entry) => entry.id));
-  const executedExtraRules = new Set([
-    ...extra.passes,
-    ...extra.violations,
-    ...extra.incomplete,
-    ...extra.inapplicable,
-  ].map((entry) => entry.id));
-  expect(executedWcagRules.has("target-size"), "WCAG 2.2 AA target-size rule must execute").toBe(true);
-  expect(executedExtraRules.has("aria-allowed-role"), "aria-allowed-role rule must execute").toBe(true);
+  expect(executedRules.has("target-size"), "WCAG 2.2 AA target-size rule must execute").toBe(true);
+  expect(executedRules.has("aria-allowed-role"), "aria-allowed-role rule must execute").toBe(true);
   expect(
-    executedExtraRules.has("label-content-name-mismatch"),
+    executedRules.has("label-content-name-mismatch"),
     "label-content-name-mismatch rule must execute",
   ).toBe(true);
-  return [...wcag.violations, ...extra.violations];
+  return results.violations;
 }
 
 test.describe("App shell responsive breakpoints, context rail, and overlay stacking invariants", () => {

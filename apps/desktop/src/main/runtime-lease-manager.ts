@@ -35,6 +35,7 @@ export class RuntimeLeaseManager extends OwnerRuntimeLeaseManager {
       startedAt: options.startedAt ?? (options.instanceId ? now() : processIdentity.startedAt),
       cwd: options.cwd ?? options.env?.[PWRAGENT_INSTANCE_ROOT_ENV]
         ?? process.env[PWRAGENT_INSTANCE_ROOT_ENV] ?? process.cwd(),
+      deviceName: options.deviceName ?? os.hostname(),
       now,
       store: options.store ?? getDesktopRuntimeLeaseStorage(),
       systemBootedAt: options.systemBootedAt ?? systemBootedAt(now),

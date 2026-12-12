@@ -28,6 +28,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
+        supportsPersistentEffort: false,
       },
     },
     {
@@ -45,6 +46,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
+        supportsPersistentEffort: false,
       },
     },
     {
@@ -62,6 +64,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
+        supportsPersistentEffort: false,
       },
     },
     {
@@ -79,6 +82,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
+        supportsPersistentEffort: false,
       },
     },
     {
@@ -97,6 +101,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
+        supportsPersistentEffort: false,
       },
     },
     {
@@ -115,8 +120,11 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
+        supportsPersistentEffort: false,
       },
     },
+    { version: "0.150.1", features: { supportsPersistentEffort: false } },
+    { version: "0.151.0", features: { supportsPersistentEffort: true } },
     { version: "0.164.0", features: { supportsThreadSkillExclusions: true } },
     { version: "0.173.0", features: { supportsDeferredCommandOutput: false } },
     { version: "0.174.0", features: { supportsDeferredCommandOutput: true } },

@@ -315,7 +315,7 @@ export function StageCapsTable(props: {
   const clamped = STAGE_ROWS.filter((stage) => (repoRequestedCaps?.[stage.key] ?? 0) > ceilings[stage.key]);
 
   return (
-    <div className="factory-ap-field" data-testid="factory-stage-caps-section">
+    <div id="factory-ap-sec-capacity" className="factory-ap-field" data-testid="factory-stage-caps-section">
       <div className="factory-ap-field__head">
         <span className="factory-ap-field__label" id={headingId}>Stage capacity</span>
         <span className="factory-ap-source-pill">Profile ceiling {ceilings.total}</span>

@@ -119,8 +119,8 @@ export interface OwnerHostServices {
     subscribeToNotices?: (listener: (notice: AppUpdateNotice) => void) => () => void;
     stateToken?(): string;
     reserveQuit?(): () => void;
-    install(options: { expectedVersion?: string; requestQuit: (performQuit: () => void, beforeQuit?: () => boolean) => Promise<boolean> }): Promise<AppUpdateInstallResult>;
-    requestQuit(options: { performQuit: () => void; source: "agent-tool" | "update-install"; quietRestart?: boolean; beforeQuit?: () => boolean; authorizeAgent?: () => Promise<boolean>; holdIdleUpdateAdmission?: () => (() => void) | undefined }): Promise<boolean>;
+    install(options: { expectedVersion?: string; requestQuit: (performQuit: () => void, beforeQuit?: () => boolean | Promise<boolean>) => Promise<boolean> }): Promise<AppUpdateInstallResult>;
+    requestQuit(options: { performQuit: () => void; source: "agent-tool" | "update-install"; quietRestart?: boolean; beforeQuit?: () => boolean | Promise<boolean>; authorizeAgent?: () => Promise<boolean>; holdIdleUpdateAdmission?: () => (() => void) | undefined }): Promise<boolean>;
   };
   workers: { forkClaudeSessionReader(path: string, env: NodeJS.ProcessEnv): Promise<ClaudeSessionReaderChild> };
   storageMaintenance: StorageMaintenanceHost;

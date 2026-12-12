@@ -1,16 +1,18 @@
-# A contained research Outpost: the Outpost, its egress relay and its model key proxy.
-# Docker restarts every service after a crash or a reboot, on any host that runs Docker.
+# A contained research Outpost: the Outpost and its egress relay.
+# Host PwrAgent owns the upstream model API key in Secure Storage and serves the
+# model key proxy directly on the host (Settings -> Federation -> Outpost Proxies).
+# Docker restarts both containers after a crash or a reboot, on any host that runs Docker.
 #
-#   cp compose.env.example .env && chmod 600 .env      # then fill it in
-#   MODEL_PROXY_API_KEY="$(op read 'op://<vault>/<item>/<field>')" docker compose up -d
+#   cp compose.env.example .env && chmod 600 .env      # then fill in GATEWAY_PORT
+#   docker compose up -d
 #
-# The key reaches only the key-proxy container, as a Compose secret: Compose copies it
-# to /run/secrets inside that container. It is not in .env, on the host disk, or in
-# `docker inspect`. Compose needs it again whenever it recreates key-proxy.
+# Neither the provider API key nor the proxy placeholder belongs in .env or in
+# Compose secrets: host PwrAgent keeps both encrypted in host Secure Storage and
+# survives worktree deletion, host restarts, and Outpost restarts.
 #
 # The Outpost is on the internal network only. It reaches two ports on the egress
-# container and nothing else: :47833 goes to the federation gateway, :8787 to key-proxy.
-# key-proxy is not on the internal network.
+# container and nothing else: :47833 goes to the federation gateway, :8787 goes to
+# host PwrAgent's Outpost model proxy listener.
 name: pwragent-outpost
 
 x-logging: &logging
@@ -70,32 +72,15 @@ services:
     environment:
       GATEWAY_HOST: ${GATEWAY_HOST:-host.docker.internal}
       GATEWAY_PORT: ${GATEWAY_PORT:?set GATEWAY_PORT in .env}
+      MODEL_PROXY_HOST: ${MODEL_PROXY_HOST:-host.docker.internal}
+      MODEL_PROXY_PORT: ${MODEL_PROXY_PORT:-8787}
     # If either relay exits, the container exits and Docker restarts both.
     entrypoint:
       - bash
       - -c
-      - node /opt/outpost-relay/tcp-relay.mjs 0.0.0.0 47833 "$$GATEWAY_HOST" "$$GATEWAY_PORT" & node /opt/outpost-relay/tcp-relay.mjs 0.0.0.0 8787 key-proxy 8787 & wait -n; exit 1
+      - node /opt/outpost-relay/tcp-relay.mjs 0.0.0.0 47833 "$$GATEWAY_HOST" "$$GATEWAY_PORT" & node /opt/outpost-relay/tcp-relay.mjs 0.0.0.0 8787 "$$MODEL_PROXY_HOST" "$$MODEL_PROXY_PORT" & wait -n; exit 1
     volumes:
       - ./scripts/tcp-relay.mjs:/opt/outpost-relay/tcp-relay.mjs:ro
-    depends_on: [key-proxy]
-
-  # Not read_only: Compose copies the secret into the container's file system.
-  key-proxy:
-    <<: *relay
-    networks: [egress]
-    environment:
-      MODEL_PROXY_UPSTREAM: ${MODEL_PROXY_UPSTREAM:?set MODEL_PROXY_UPSTREAM in .env}
-      MODEL_PROXY_PLACEHOLDER: ${MODEL_PROXY_PLACEHOLDER:?set MODEL_PROXY_PLACEHOLDER in .env}
-      MODEL_PROXY_LISTEN: 0.0.0.0:8787
-      MODEL_PROXY_API_KEY_FILE: /run/secrets/model_api_key
-    secrets:
-      - source: model_api_key
-        target: model_api_key
-        mode: 0400
-        uid: "1000"
-    entrypoint: ["node", "/opt/outpost-relay/model-key-proxy.mjs"]
-    volumes:
-      - ./scripts/model-key-proxy.mjs:/opt/outpost-relay/model-key-proxy.mjs:ro
 
 networks:
   internal:
@@ -106,7 +91,3 @@ volumes:
   home:
     external: true
     name: ${OUTPOST_VOLUME:-pwragent-outpost-home}
-
-secrets:
-  model_api_key:
-    environment: MODEL_PROXY_API_KEY

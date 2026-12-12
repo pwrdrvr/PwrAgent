@@ -32,7 +32,7 @@ describe("a field that renders after its card was revealed", () => {
       <SettingsRevealProvider claim={claim} request={request}>
         <SettingsSectionStack aria-label="Pane" paneId="pane">
           <SettingsSection sectionId="late-card" title="Late card">
-            {withField ? <SettingsField label="Late field" control={<input aria-label="Late input" />} /> : null}
+            {withField ? <SettingsField layout="trailing" label="Late field" control={<input aria-label="Late input" />} /> : null}
           </SettingsSection>
         </SettingsSectionStack>
       </SettingsRevealProvider>

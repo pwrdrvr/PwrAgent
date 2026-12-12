@@ -638,6 +638,7 @@ export function FederationTailscaleSection(
 
   const renderThisComputerField = () => (
     <SettingsField
+      layout="stacked"
       label="This computer"
       sub="What Tailscale reports here."
       control={
@@ -754,6 +755,7 @@ export function FederationTailscaleSection(
     return (
       <div className="settings-fields">
         <SettingsField
+          layout="stacked"
           label="Details"
           sub="For a bug report. No peer names, keys, or raw output."
           control={
@@ -820,8 +822,7 @@ export function FederationTailscaleSection(
       {isDisabled ? (
         <div className="settings-fields">
           {renderThisComputerField()}
-          <div className="settings-field">
-            <div className="settings-field__label" />
+          <div className="settings-field settings-field--stacked">
             <div className="settings-field__control">
               <p className="tailscale-route__meta">
                 Federation is off. Show a code to let another computer connect,
@@ -856,6 +857,7 @@ export function FederationTailscaleSection(
           <div className="settings-fields">
             {renderThisComputerField()}
             <SettingsField
+              layout="stacked"
               label="Gateway endpoints"
               sub="Tried in order. Edit them in Configuration."
               control={
@@ -938,6 +940,7 @@ export function FederationTailscaleSection(
               }
             />
             <SettingsField
+              layout="stacked"
               label="Accept peers here"
               sub="Let other computers connect to this one too."
               control={
@@ -975,6 +978,7 @@ export function FederationTailscaleSection(
 
             {hasConfiguredRoute ? (
               <SettingsField
+                layout="stacked"
                 label="Pair a computer"
                 sub="Show a code to type on the other computer."
                 control={
@@ -1005,6 +1009,7 @@ export function FederationTailscaleSection(
             ) : null}
 
             <SettingsField
+              layout="stacked"
               label="Direct over tailnet"
               source={serveConfigured ? "Optional" : "Recommended"}
               sub="Peers on your tailnet connect straight to this gateway’s port. Nothing to set up in Tailscale."
@@ -1119,6 +1124,7 @@ export function FederationTailscaleSection(
             />
 
             <SettingsField
+              layout="stacked"
               label="Tailscale Serve"
               source="Optional"
               sub="A private https address on your tailnet. Lets the gateway stay on 127.0.0.1."
@@ -1360,6 +1366,7 @@ export function FederationTailscaleSection(
           {isFunnelExpanded ? (
             <div id={funnelPanelId} className="settings-fields">
               <SettingsField
+                layout="stacked"
                 label="Tailscale Funnel"
                 source="Public"
                 sub="Anyone on the internet can reach this address. Use it only for devices off your tailnet."

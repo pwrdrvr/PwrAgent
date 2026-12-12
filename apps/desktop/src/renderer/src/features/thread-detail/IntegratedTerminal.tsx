@@ -10,6 +10,7 @@ import type {
   TerminalSnapshot,
 } from "../../../../shared/integrated-terminal";
 import { copyText } from "../../lib/copy-text";
+import { matchTerminalChord } from "../../lib/keyboard-accel";
 import { routeIntegratedTerminalOutput } from "../../lib/integrated-terminal-output-router";
 import {
   ensureBundledNerdFontLoaded,
@@ -380,6 +381,9 @@ export function IntegratedTerminal({
             }
             return false;
           }
+          // Toggle Terminal and Maximize Terminal act on the panel, not the
+          // shell: let them bubble to the window's listener.
+          if (matchTerminalChord(event)) return false;
           // Let terminal tab cycling and creation shortcuts bubble up to ThreadTerminalPanel.
           if (
             event.ctrlKey

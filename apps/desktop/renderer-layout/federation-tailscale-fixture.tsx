@@ -19,7 +19,9 @@ import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import {
   checkFocusRingContainment,
   checkInteractiveHitTests,
+  checkNoBrowserDefaultSelectChrome,
   checkNoHorizontalOverflow,
+  checkPaneContentInsets,
   type InvariantViolation,
 } from "./ui-invariants";
 import "../src/renderer/src/styles/app.css";
@@ -32,13 +34,19 @@ export type TailscaleFixtureScenario =
   | "macos-tcc"
   | "linux-operator"
   | "client"
+  // A client whose every gateway endpoint fails: the Connection card shows
+  // per-endpoint errors and the unreachable summary, and no peers are listed.
+  | "client-unreachable"
   | "pairing-host-route"
   | "pairing-host-code"
   | "pairing-join"
   | "pairing-join-prefill"
   | "outpost-policy"
   | "peer-capabilities"
-  | "sticky-jump";
+  | "sticky-jump"
+  // One host-owned model proxy for a contained Outpost, in a pane that scrolls
+  // like Settings: saving it collapses a tall form above the Activity card.
+  | "outpost-proxies";
 
 export type TailscaleFixtureConfig = {
   theme: "dark" | "light";
@@ -65,7 +73,24 @@ declare global {
   }
 }
 
+/**
+ * The least room a Settings card leaves between its edges and any text or
+ * bordered box in it. Card rows pad 18px; nested surfaces inset at least 12.
+ */
+const SETTINGS_CARD_MIN_INSET = 12;
+const SETTINGS_CARD_FULL_BLEED = [
+  ".settings-panel__header",
+  ".settings-section__body-clip",
+  ".settings-section__body",
+  // The card's own rows, divided by a top border that spans it; their text is
+  // still measured. A field nested in a control is not exempt.
+  ".settings-section__body > .settings-fields > .settings-field",
+  ".federation-security-note",
+  ".tailscale-setup__disclosure",
+].join(", ");
+
 const LONG_DNS = "engineering-workstation-01.tail9c1f8a2b.ts.net";
+const OUTPOST_PROXY_PEER_ID = "pwr_33333333-3333-4333-8333-333333333333";
 const LONG_SERVE_URL = `wss://${LONG_DNS}/pwragent-federation`;
 
 function buildScenarioData(scenario: TailscaleFixtureScenario): {
@@ -100,6 +125,7 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
       listenHost: { value: listenHost, source: "config" },
       listenPort: { value: listenPort, source: "config" },
       compressionEnabled: { value: true, source: "default" },
+      resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },
@@ -126,6 +152,25 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
       cloudflareClientPrivateKey: { configured: false, source: "unset", writable: true },
       cloudflareAccessClientId: { configured: false, source: "unset", writable: true },
       cloudflareAccessClientSecret: { configured: false, source: "unset", writable: true },
+      ...(scenario === "outpost-proxies"
+        ? {
+            outpostModelProxies: [
+              {
+                id: "refuseless",
+                name: "Refuseless",
+                enabled: true,
+                authorizedPeerId: OUTPOST_PROXY_PEER_ID,
+                upstreamUrl: "https://api.refuseless.com/v1",
+                listenHost: "127.0.0.1",
+                listenPort: 8787,
+                apiKeyId: "refuseless-key",
+                placeholderFingerprint: "ph_0f1e…e1f0",
+                hasPlaceholder: true,
+                hasApiKey: true,
+              },
+            ],
+          }
+        : {}),
     },
   } as unknown as DesktopSettingsSnapshot;
 
@@ -397,22 +442,27 @@ window.tailscaleAuditFixture = {
       guidedRequest,
       initialPairingSession,
       candidates,
-    } = buildScenarioData(config.scenario);
+    } = buildScenarioData(
+      config.scenario === "client-unreachable" ? "client" : config.scenario,
+    );
+    const unreachable = config.scenario === "client-unreachable";
 
     const peerId =
       "pwr_22222222-2222-4222-8222-222222222222" as FederationHealthStatus["peers"][number]["id"];
     const health: FederationHealthStatus = {
       enabled: config.scenario !== "pairing-host-route",
       role:
-        config.scenario === "client" || config.scenario === "pairing-join"
+        config.scenario === "client" || config.scenario === "pairing-join" || unreachable
           ? "client"
           : "gateway",
       status:
-        config.scenario === "client" || config.scenario === "pairing-join"
-          ? "connected"
-          : config.scenario === "pairing-host-route"
-            ? "disabled"
-            : "listening",
+        unreachable
+          ? "connecting"
+          : config.scenario === "client" || config.scenario === "pairing-join"
+            ? "connected"
+            : config.scenario === "pairing-host-route"
+              ? "disabled"
+              : "listening",
       listenUrl:
         config.scenario === "stale-port" || config.scenario === "pairing-host-route"
           ? "ws://127.0.0.1:47830"
@@ -436,6 +486,11 @@ window.tailscaleAuditFixture = {
               } } },
             { id: "pwr_example_legacy", label: "Cedar archive runner", role: "client", status: "connected",
               capabilities: ["remote_window"], permissionRole: "full", host: { outpost: {
+                kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+              } } },
+          ] : config.scenario === "outpost-proxies" ? [
+            { id: OUTPOST_PROXY_PEER_ID, label: "Docker smoke outpost", canRevoke: true, role: "client", status: "connected",
+              capabilities: ["remote_window"], permissionRole: "contained", host: { outpost: {
                 kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
               } } },
           ] : config.scenario === "peer-capabilities" ? [
@@ -473,13 +528,50 @@ window.tailscaleAuditFixture = {
               },
             ]
           : [],
+      ...(unreachable
+        ? {
+            unavailableReason:
+              `Federation gateway is unreachable on every configured endpoint. ws://192.168.1.42:47830: Opening handshake has timed out; ws://${LONG_DNS}:47830: WebSocket was closed before the connection was established`,
+          }
+        : {}),
       gatewayEndpoints:
-        config.scenario === "client"
+        unreachable
           ? [
-              { url: `ws://${LONG_DNS}:47830`, state: "active" },
-              { url: "ws://192.168.1.42:47830", state: "idle" },
+              { url: "ws://192.168.1.42:47830", state: "failed", lastError: "Opening handshake has timed out" },
+              {
+                url: `ws://${LONG_DNS}:47830`,
+                state: "failed",
+                lastError: "WebSocket was closed before the connection was established",
+              },
             ]
-          : [],
+          : config.scenario === "client"
+            ? [
+                { url: `ws://${LONG_DNS}:47830`, state: "active" },
+                { url: "ws://192.168.1.42:47830", state: "idle" },
+              ]
+            : [],
+    };
+
+    const proxyRuntime = {
+      proxies: [
+        {
+          id: "refuseless",
+          name: "Refuseless",
+          authorizedPeerId: OUTPOST_PROXY_PEER_ID,
+          authorizedPeerLabel: "Docker smoke outpost",
+          authorizedPeerRole: "contained" as const,
+          authorizedPeerConnected: true,
+          upstreamOrigin: "https://api.refuseless.com",
+          listenHost: "127.0.0.1",
+          listenPort: 8787,
+          boundPort: 8787,
+          state: "listening" as const,
+          code: "listening" as const,
+          actionableMessage: "Listening on 127.0.0.1:8787 for Docker smoke outpost.",
+          requestCount: 0,
+          rejectedCount: 0,
+        },
+      ],
     };
 
     let failPolicyRead = config.failFirstPolicyRead;
@@ -560,6 +652,13 @@ window.tailscaleAuditFixture = {
         checkedAt: new Date().toISOString(),
         results: routeResults ?? [],
       }),
+      readOutpostModelProxies: async () => proxyRuntime,
+      reconcileOutpostModelProxies: async () => proxyRuntime,
+      setOutpostModelProxyPlaceholder: async () => ({
+        runtime: proxyRuntime,
+        generatedPlaceholder: "ph_0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        fingerprint: "ph_0f1e…e1f0",
+      }),
       onFederationPairingEvent: () => () => undefined,
       onFederationPairingClaimProgress: () => () => undefined,
     } as unknown as DesktopApi;
@@ -579,7 +678,8 @@ window.tailscaleAuditFixture = {
       root.unmount();
     }
     root = createRoot(container);
-    const isSticky = config.scenario === "sticky-jump";
+    // Both scenarios scroll inside `.settings-content`, as Settings does.
+    const isSticky = config.scenario === "sticky-jump" || config.scenario === "outpost-proxies";
     root.render(
       <GuidedSetupLaunchProvider launch={() => undefined}>
         <div
@@ -612,7 +712,7 @@ window.tailscaleAuditFixture = {
             >
               <FederationSettings
                 desktopApi={desktopApi}
-                focusSectionId={isSticky ? "tailscale" : undefined}
+                focusSectionId={config.scenario === "sticky-jump" ? "tailscale" : undefined}
                 saving={false}
                 snapshot={snapshot}
                 onClearSecret={async () => true}
@@ -655,8 +755,27 @@ window.tailscaleAuditFixture = {
           : document.querySelector(".settings-content"),
       probeCorners: true,
     });
+    // Every Settings card keeps its text and bordered boxes off its own left
+    // and right edges. Only the bands the card draws edge to edge (its
+    // header, the body and its clip, and divider rows) may touch them.
+    const insetViolations: InvariantViolation[] = [];
+    for (const card of target.querySelectorAll(".settings-panel")) {
+      insetViolations.push(...checkPaneContentInsets(card, {
+        surface: "federation-settings-card",
+        minInset: SETTINGS_CARD_MIN_INSET,
+        fullBleedSelector: SETTINGS_CARD_FULL_BLEED,
+      }).violations);
+    }
+    const selectChrome = checkNoBrowserDefaultSelectChrome(target, {
+      surface: "federation-settings",
+    });
     return {
-      violations: [...overflow.violations, ...hitTests.violations],
+      violations: [
+        ...overflow.violations,
+        ...hitTests.violations,
+        ...insetViolations,
+        ...selectChrome.violations,
+      ],
       checkedControls: overflow.checkedControls,
       hitTestedControls: hitTests.checked,
     };

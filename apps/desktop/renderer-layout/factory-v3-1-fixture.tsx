@@ -19,8 +19,11 @@ import {
   checkInteractiveHitTests,
   checkLayoutBoxPreserved,
   checkNoHorizontalOverflow,
+  checkNoTextOverlap,
+  checkNoUnmarkedTextClipping,
   checkPaneContentInsets,
   checkPopoverViewportBounds,
+  checkPrimaryActionInViewport,
   checkStackedSectionGaps,
   describeElement,
   rectSnapshot,
@@ -47,9 +50,18 @@ const LINEAR_PROJECT_NAMES = [
   "Vesper", "Willow", "Xenon", "Yarrow", "Zephyr", "Alder", "Basalt", "Cobalt", "Delta", "Ember",
 ];
 const selectedLinearProject = new Map<string, string | null>();
+// A machine with Atlassian Rovo MCP configured; without it the fixture shows no Jira at all.
+const atlassianFixture = params.get("atlassian") === "1";
+const selectedAtlassianScope = new Map<string, { site: string | null; project: string | null }>();
 const errorBanner = params.get("errorBanner") === "1";
 const withLocalItem = params.get("local") === "1";
 const withSpecRun = params.get("spec") === "1";
+// The local item's agent is running but has not reported for a long time: a Stuck problem.
+const stalledLocalItem = params.get("stall") === "1";
+// A failed action receipt from earlier in this window's session.
+const failedReceipt = params.get("receipt") === "failed";
+// Director voice is available, but the call never connects.
+const voiceConnecting = params.get("voice") === "connecting";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 window.localStorage.clear();
@@ -548,7 +560,7 @@ const localItems: FactoryLocalItem[] = [
     detached: true,
     baseBranch: "main",
     headOid: HEAD_OID(77),
-    agentRunning: false,
+    agentRunning: stalledLocalItem,
     lastActivityAt: NOW - 42 * MIN,
     git: {
       dirtyFiles: 0,
@@ -604,6 +616,17 @@ const api: Partial<DesktopApi> = {
     return makeProjection(req.projectKey);
   },
   openFactoryThread: async () => undefined,
+  ...(voiceConnecting
+    ? {
+      nativeVoiceCapability: async () => ({ available: true }),
+      // The call never answers, so the panel stays on "Connecting".
+      startNativeVoice: () => new Promise<never>(() => undefined),
+      stopNativeVoice: async () => undefined,
+      sendNativeVoiceText: async () => undefined,
+      respondToNativeVoice: async () => undefined,
+      onNativeVoiceEvent: () => () => undefined,
+    } as unknown as Partial<DesktopApi>
+    : {}),
   ...(withLocalItem
     ? {
       readFactoryLocalItems: async (req) => localItems.filter((item) => req.projectKeys.includes(item.projectKey)),
@@ -616,6 +639,7 @@ const api: Partial<DesktopApi> = {
     mergeCommitSha: req.expectedHeadOid,
   }),
   factoryAutopilot: (async (req) => {
+    if (!("projectKey" in req)) return { held: true };
     if (req.action === "set_project_tracking") {
       projectsList = projectsList.map((p) => (p.key === req.projectKey ? { ...p, tracked: req.tracked } : p));
       return { ok: true, projectKey: req.projectKey, tracked: req.tracked };
@@ -658,7 +682,51 @@ const api: Partial<DesktopApi> = {
     }
     : { teams: [{ key: "AST", name: "Aster Engineering" }] }
     : undefined,
+  readFactoryAtlassianScopeOptions: atlassianFixture ? async (site) => site
+    ? {
+      projects: site === "acme-ops.atlassian.net"
+        ? [{ key: "OPS", name: "Operations" }]
+        : [{ key: "ACME", name: "Acme Web" }, { key: "MOB", name: "Acme Mobile" }],
+    }
+    : {
+      sites: [
+        { id: "c-acme", site: "acme.atlassian.net", name: "Acme" },
+        { id: "c-ops", site: "acme-ops.atlassian.net", name: "Acme Operations" },
+      ],
+    }
+    : undefined,
   factoryDeliveryLoop: async (req) => {
+    if (atlassianFixture) {
+      const scope = selectedAtlassianScope.get(req.projectKey) ?? { site: "acme.atlassian.net", project: "ACME" };
+      if (req.action === "set_atlassian_scope") {
+        if (req.atlassianSite !== undefined) scope.site = req.atlassianSite;
+        if (req.atlassianProjectKey !== undefined) scope.project = req.atlassianProjectKey;
+      }
+      selectedAtlassianScope.set(req.projectKey, scope);
+      return {
+        projectKey: req.projectKey,
+        linearConnected: false,
+        githubConnected: true,
+        atlassianConnected: true,
+        availableTrackers: { local: true, github: true, linear: false, atlassian: true },
+        liveExecutionAvailable: true,
+        config: {
+          ...defaultFactoryDeliveryLoopConfig(req.projectKey),
+          atlassianSite: scope.site,
+          atlassianProjectKey: scope.project,
+          enrolled: true,
+          mode: "live",
+          enabledTrackers: ["local", "atlassian"],
+        },
+        atlassianIssueCounts: {
+          todo: 0,
+          otherStatuses: [{ name: "Backlog", count: 4 }, { name: "In Progress", count: 2 }],
+          truncated: false,
+        },
+        atlassianPrdScope: { confluenceSpace: "PRD", prdPages: ["327681", "327702"] },
+        issues: [],
+      };
+    }
     if (linearScopeFixture) {
       if (req.action === "set_linear_scope" && req.linearProjectId !== undefined) {
         selectedLinearProject.set(req.projectKey, req.linearProjectId);
@@ -698,6 +766,7 @@ const api: Partial<DesktopApi> = {
         enrolled: true,
         mode: "live",
         caps: { ...baseCfg.caps, perTick: { ...baseCfg.caps.perTick, implement: 2 } },
+        ownerLogins: ["rivera-ops"],
       },
       issues: [
         {
@@ -709,7 +778,25 @@ const api: Partial<DesktopApi> = {
           labels: ["factory"],
           updatedAt: NOW - 15 * MIN,
           preflightStatus: "none",
-          attempts: { implement: 1, ciFix: 0, reviewFix: 0, mergeQueueFix: 0, noCiTicks: 0, reviewerBootRetries: 0, total: 1, infra: 0, refundedTotal: 0, refundedBy: {}, failureLog: [], resetCount: 0 },
+          attempts: {
+            implement: 1, ciFix: 2, reviewFix: 0, mergeQueueFix: 0, noCiTicks: 0, reviewerBootRetries: 0, total: 3,
+            infra: 1, refundedTotal: 1, refundedBy: { ci_fix: 1 }, resetCount: 0,
+            failureLog: [
+              {
+                at: NOW - 40 * MIN,
+                category: "ci_fix",
+                classification: "infra",
+                reason: "Provider rate limit (HTTP 429) after 52s",
+                refundedCategory: "ci_fix",
+              },
+              {
+                at: NOW - 20 * MIN,
+                category: "ci_fix",
+                classification: "functional",
+                reason: "desktop-renderer suite failed after 12m",
+              },
+            ],
+          },
           blockedBy: [],
           pr: {
             number: 5083,
@@ -802,9 +889,12 @@ export type FactoryFaultInjectionKind =
 export interface FactoryInvariantsHandle {
   waitSettled: () => Promise<void>;
   setTheme: (nextTheme: "dark" | "light") => Promise<void>;
+  reset: (nextTheme?: "dark" | "light") => Promise<void>;
   injectFault: (fault: FactoryFaultInjectionKind) => Promise<void>;
   checkSurface: (options?: {
     surface?: string;
+    /** Check only this subtree, such as a modal slideover that covers the window. */
+    rootSelector?: string;
     allowHorizontalScrollSelector?: string;
     ignoreControlSelector?: string;
     ignoreHitTestSelector?: string;
@@ -830,6 +920,16 @@ export interface FactoryInvariantsHandle {
     violations: InvariantViolation[];
   };
   checkBodyLayoutPreserved: () => InvariantViolation[];
+  checkDecisionSheet: (options: {
+    surface: string;
+    root: string;
+    primary: string;
+    scroller?: string;
+    ignoreTextSelector?: string;
+  }) => {
+    violations: InvariantViolation[];
+    stats: { textRuns: number; scrolled: boolean };
+  };
   checkDetailPanes: () => {
     panes: Array<{
       label: string;
@@ -845,7 +945,8 @@ export interface FactoryInvariantsHandle {
 }
 
 /** Pane edges may only be touched by the bands that own the pane's padding. */
-const DETAIL_PANE_FULL_BLEED = ".factory-drawer-v3__head, .factory-drawer-v3__scroll";
+// The pinned action bar is a band of the pane like its head; its controls are still measured.
+const DETAIL_PANE_FULL_BLEED = ".factory-drawer-v3__head, .factory-drawer-v3__scroll, .factory-drawer__actionbar";
 const DETAIL_PANE_MIN_INSET = 16;
 const DETAIL_PANE_MAX_INSET = 32;
 const DETAIL_PANE_MIN_TOP_INSET = 10;
@@ -872,10 +973,56 @@ const FAULT_CSS: Record<Exclude<FactoryFaultInjectionKind, "none">, string> = {
   "rail-mark-gap-collapsed": ".factory-rail-row__branch-mark, .factory-rail-row__num, .factory-rail-row__title-wrap .factory-spec-chip { margin-right: 0 !important; }",
 };
 
+if (failedReceipt) {
+  const at = Date.now() - 4 * MIN;
+  window.sessionStorage.setItem("pwragent.factory.actionReceipts.v1", JSON.stringify([{
+    id: "receipt-fixture-2",
+    actionKey: "start:thr-local-checksum",
+    attempt: 2,
+    verb: "Start next step",
+    itemTitle: "Stream checksum validation for snapshot uploads",
+    itemId: "thread:codex:thr-local-checksum",
+    state: "failed",
+    failedAt: 1,
+    failure: {
+      code: "timeout",
+      reason: "The owner did not acknowledge the request within 30 seconds.",
+      createdNothing: true,
+    },
+    diagnostics: {
+      code: "timeout",
+      lines: [
+        "09:41:02 request sent to this Mac",
+        "09:41:32 no acknowledgement after 30 s",
+      ],
+    },
+    replaces: { attempt: 1, summary: "timed out before the owner answered" },
+    requestedAt: at,
+    updatedAt: at + 30_000,
+  }]));
+} else {
+  window.sessionStorage.removeItem("pwragent.factory.actionReceipts.v1");
+}
+
+const reactRoot = createRoot(document.getElementById("root")!);
+let mountGeneration = 0;
+function renderFactory() {
+  window.localStorage.clear();
+  mountGeneration += 1;
+  reactRoot.render(<FactoryWindow key={mountGeneration} />);
+}
+
 host.factoryInvariants = {
   waitSettled,
   async setTheme(nextTheme) {
     document.documentElement.setAttribute("data-theme", nextTheme);
+    await waitSettled();
+  },
+  async reset(nextTheme) {
+    if (nextTheme) {
+      document.documentElement.setAttribute("data-theme", nextTheme);
+    }
+    renderFactory();
     await waitSettled();
   },
   async injectFault(fault) {
@@ -890,7 +1037,9 @@ host.factoryInvariants = {
   },
   checkSurface(options = {}) {
     const surface = options.surface ?? "factory-window";
-    const root = document.querySelector<HTMLElement>("[data-testid='factory-window']") ?? document.body;
+    const root = (options.rootSelector ? document.querySelector<HTMLElement>(options.rootSelector) : null)
+      ?? document.querySelector<HTMLElement>("[data-testid='factory-window']")
+      ?? document.body;
     const overflow = checkNoHorizontalOverflow(root, {
       surface,
       allowHorizontalScrollSelector: options.allowHorizontalScrollSelector,
@@ -975,6 +1124,47 @@ host.factoryInvariants = {
       { surface: "factory-window", selector: ".factory-v3-body", minWidth: 280, minHeight: 160 },
     ]);
   },
+  checkDecisionSheet(options) {
+    const { surface } = options;
+    const root = document.querySelector<HTMLElement>(options.root);
+    if (!root) {
+      return {
+        violations: [{
+          invariant: "layout-box-preserved",
+          surface,
+          target: options.root,
+          detail: `Expected ${options.root} to be mounted`,
+        }],
+        stats: { textRuns: 0, scrolled: false },
+      };
+    }
+    const overflow = checkNoHorizontalOverflow(root, { surface });
+    const overlap = checkNoTextOverlap(root, { surface, ignoreSelector: options.ignoreTextSelector });
+    const clipping = checkNoUnmarkedTextClipping(root, { surface, ignoreSelector: options.ignoreTextSelector });
+    const violations = [
+      ...overflow.violations,
+      ...overlap.violations,
+      ...clipping.violations,
+      ...checkPrimaryActionInViewport(root.ownerDocument.querySelector(options.primary), {
+        surface: `${surface} (top)`,
+        target: options.primary,
+      }),
+    ];
+    // The decision stays in reach after reading the details below it.
+    const scroller = options.scroller ? root.ownerDocument.querySelector<HTMLElement>(options.scroller) : null;
+    let scrolled = false;
+    if (scroller && scroller.scrollHeight > scroller.clientHeight + 1) {
+      const before = scroller.scrollTop;
+      scroller.scrollTop = scroller.scrollHeight;
+      scrolled = true;
+      violations.push(...checkPrimaryActionInViewport(root.ownerDocument.querySelector(options.primary), {
+        surface: `${surface} (scrolled to end)`,
+        target: options.primary,
+      }));
+      scroller.scrollTop = before;
+    }
+    return { violations, stats: { textRuns: overlap.checkedRuns, scrolled } };
+  },
   checkDetailPanes() {
     const violations: InvariantViolation[] = [];
     const panes = [...document.querySelectorAll<HTMLElement>("[data-testid='factory-window'] .factory-drawer")]
@@ -1025,4 +1215,4 @@ declare global {
   }
 }
 
-createRoot(document.getElementById("root")!).render(<FactoryWindow />);
+renderFactory();

@@ -17,12 +17,14 @@ import {
   PlusIcon,
   SearchIcon,
 } from "../../icons";
+import { nextRovingIndex } from "../../lib/roving-index";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
-import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
+import type { FactoryHomeView } from "./factory-view-preferences";
 import { FactoryFleetHealthStrip } from "./FactoryFleetHealthStrip";
 import type { FactoryDeliveryLoopExternalThread } from "@pwragent/shared/factory-delivery-loop";
 import { FactoryReadHealthStatus } from "./FactoryStallRecovery";
+import { useFactoryViewBarLayout } from "./factory-viewbar-layout";
 import { factoryCheckoutPathHints, partitionFactoryScopeProjects } from "./factory-scope-projects";
 import {
   factoryScopeFilterState,
@@ -92,6 +94,9 @@ export function sortAndFilterFactoryScopeProjects(params: {
   return filtered;
 }
 
+/** The views in tab order. */
+const FACTORY_HOME_VIEWS: readonly FactoryHomeView[] = ["queue", "board", "backlog"];
+
 export interface FactoryViewBarProps {
   scope: "all" | string;
   /** The projects in view; absent when every project is. */
@@ -113,6 +118,7 @@ export interface FactoryViewBarProps {
   /** One click on a tracked project: neutral → only these → hidden → neutral. */
   onCycleScopeProject?: (projectKey: string) => void;
   onTrackProject?: (project: FactoryProjectOption) => void;
+  trackingBlocked?: boolean;
   onUntrackProject?: (project: FactoryProjectOption) => void;
   trackingProjectKey?: string;
   onAddProject?: () => void;
@@ -121,8 +127,6 @@ export interface FactoryViewBarProps {
   onSelectHomeView: (next: FactoryHomeView) => void;
   queueCount: number;
   backlogCount: number;
-  boardViewMode: FactoryViewMode;
-  onSelectBoardViewMode: (next: FactoryViewMode) => void;
   onOpenBrief?: () => void;
   observedAt?: number;
   readHealth?: FactoryReadHealth;
@@ -131,6 +135,10 @@ export interface FactoryViewBarProps {
   outsideThreads?: readonly FactoryDeliveryLoopExternalThread[];
   onOpenOutsideThread?: (threadRef: string) => void;
   onShowInStuck?: () => void;
+  /** Issues whose dispatch is held; a secondary Fleet row, never the headline. */
+  fleetHeldCount?: number;
+  /** Opens the Backlog's External filter; defaults to opening the Backlog. */
+  onReviewOutside?: () => void;
   hasRefreshFailure?: boolean;
   refreshFailureText?: string;
   busy: boolean;
@@ -156,6 +164,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectScope,
     onCycleScopeProject,
     onTrackProject,
+    trackingBlocked,
     onUntrackProject,
     trackingProjectKey,
     onAddProject,
@@ -164,8 +173,6 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectHomeView,
     queueCount,
     backlogCount,
-    boardViewMode,
-    onSelectBoardViewMode,
     onOpenBrief,
     observedAt,
     readHealth,
@@ -174,6 +181,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     outsideThreads,
     onOpenOutsideThread,
     onShowInStuck,
+    fleetHeldCount,
+    onReviewOutside,
     hasRefreshFailure = false,
     refreshFailureText,
     busy,
@@ -182,9 +191,12 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onOpenShortcuts,
   } = props;
 
+  const barRef = useRef<HTMLElement>(null);
+  useFactoryViewBarLayout(barRef);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
+  const viewTabRefs = useRef<Partial<Record<FactoryHomeView, HTMLButtonElement | null>>>({});
   const [filterQuery, setFilterQuery] = useState("");
 
   const closeScopeMenu = useCallback(() => onToggleScopeMenu(false), [onToggleScopeMenu]);
@@ -343,7 +355,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
       if (trimmedQuery.length > 0 && sortedFilteredTracked.length > 0) {
         onSelectScope(sortedFilteredTracked[0]!.key);
         onToggleScopeMenu(false);
-      } else if (trimmedQuery.length > 0 && sortedFilteredUntracked.length > 0) {
+      } else if (!trackingBlocked && trimmedQuery.length > 0 && sortedFilteredUntracked.length > 0) {
         const repository = sortedFilteredUntracked[0]!.project;
         if (onTrackProject) onTrackProject(repository);
         else onSelectScope(repository.key);
@@ -380,7 +392,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
   }, [hasRefreshFailure, observedAt, readHealth, refreshFailureText]);
 
   return (
-    <nav className="factory-viewbar" aria-label="Factory">
+    <nav ref={barRef} className="factory-viewbar" aria-label="Factory">
       <div className="factory-viewbar__left">
         <button
           ref={triggerRef}
@@ -477,18 +489,21 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       ? `${project.origin.owner}/${project.origin.repository} (${peerHostHint})`
                       : peerHostHint)
                     : project.path;
-                  const metaText = count !== undefined
+                  const localOnlyLabel = project.isGitRepository && !project.origin ? "Local only" : undefined;
+                  const projectStatus = localOnlyLabel && !readError && count === 0
+                    ? "No local work yet"
+                    : count !== undefined
                     ? `${count} ${count === 1 ? "PR" : "PRs"}`
                     : readError !== undefined
                       ? "Couldn't load"
                       : busy && visible
                         ? "Loading…"
                         : "Not loaded";
+                  const metaText = `Tracked · ${projectStatus}`;
                   // Tri-state, so `aria-pressed` cannot describe it: the name
                   // carries the state and what the next click does. It opens
                   // with the row's visible text, word for word, so speech
                   // input can name it (WCAG 2.5.3, axe label-content-name-mismatch).
-                  const localOnlyLabel = project.isGitRepository && !project.origin ? "Local only" : undefined;
                   const visibleText = [project.label, pathHint, localOnlyLabel, metaText].filter(Boolean).join(" ");
                   const stateText = state === "include"
                     ? "selected"
@@ -574,7 +589,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       : "";
                     const metaText = isTracking
                       ? "Tracking…"
-                      : peerHint || (checkoutCount > 1 ? `${checkoutCount} checkouts` : "");
+                      : ["Untracked", peerHint || (checkoutCount > 1 ? `${checkoutCount} checkouts` : "")].filter(Boolean).join(" · ");
                     const tooltipText = project.remoteOnly
                       ? (slug ? `${slug} · ${peerHint}` : peerHint)
                       : project.path;
@@ -590,12 +605,12 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         className="factory-scope-row factory-scope-row--filter factory-scope-row--track tooltip-target"
                         data-tooltip={tooltipText}
                         data-busy={isTracking ? "true" : undefined}
-                        aria-disabled={isTracking ? "true" : undefined}
+                        aria-disabled={isTracking || trackingBlocked ? "true" : undefined}
                         aria-label={isTracking
                           ? `${visibleText}, not tracked yet.`
                           : `${visibleText}, not tracked. Click to track it.`}
                         onClick={() => {
-                          if (isTracking) return;
+                          if (isTracking || trackingBlocked) return;
                           if (onTrackProject) onTrackProject(project);
                           else onSelectScope(project.key);
                         }}
@@ -664,11 +679,22 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
         role="tablist"
         aria-label="View"
         data-testid="factory-views"
+        onKeyDown={(event) => {
+          // Roving tabs: the arrows, Home and End move to a view and open it.
+          const next = nextRovingIndex(FACTORY_HOME_VIEWS.indexOf(homeView), FACTORY_HOME_VIEWS.length, event.key);
+          const view = next === undefined ? undefined : FACTORY_HOME_VIEWS[next];
+          if (!view) return;
+          event.preventDefault();
+          onSelectHomeView(view);
+          viewTabRefs.current[view]?.focus();
+        }}
       >
         <button
+          ref={(element) => { viewTabRefs.current.queue = element; }}
           type="button"
           role="tab"
           aria-selected={homeView === "queue"}
+          tabIndex={homeView === "queue" ? 0 : -1}
           onClick={() => onSelectHomeView("queue")}
         >
           Queue{" "}
@@ -680,17 +706,21 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           </span>
         </button>
         <button
+          ref={(element) => { viewTabRefs.current.board = element; }}
           type="button"
           role="tab"
           aria-selected={homeView === "board"}
+          tabIndex={homeView === "board" ? 0 : -1}
           onClick={() => onSelectHomeView("board")}
         >
           Board
         </button>
         <button
+          ref={(element) => { viewTabRefs.current.backlog = element; }}
           type="button"
           role="tab"
           aria-selected={homeView === "backlog"}
+          tabIndex={homeView === "backlog" ? 0 : -1}
           onClick={() => onSelectHomeView("backlog")}
         >
           Backlog{" "}
@@ -699,33 +729,13 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
       </div>
 
       <div className="factory-viewbar__right">
-        {homeView === "board" ? (
-          <div className="factory-segmented factory-segmented--sm" role="tablist" aria-label="Board layout" data-testid="factory-board-mode">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={boardViewMode === "kanban"}
-              onClick={() => onSelectBoardViewMode("kanban")}
-            >
-              Kanban
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={boardViewMode === "timeline"}
-              onClick={() => onSelectBoardViewMode("timeline")}
-            >
-              Timeline
-            </button>
-          </div>
-        ) : null}
-
         {fleetHealth ? (
           <FactoryFleetHealthStrip
             fleet={fleetHealth}
             outsideThreads={outsideThreads}
             onOpenThread={onOpenOutsideThread}
-            onReviewOutside={() => onSelectHomeView("backlog")}
+            heldCount={fleetHeldCount}
+            onReviewOutside={onReviewOutside ?? (() => onSelectHomeView("backlog"))}
             onShowInStuck={onShowInStuck}
           />
         ) : null}

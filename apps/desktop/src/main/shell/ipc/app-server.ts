@@ -72,8 +72,9 @@ import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/con
 
 import type { MarkNavigationDirectorySeenRequest } from "@pwragent/shared/contracts/navigation";
 import type { RemoveNavigationDirectoryRequest } from "@pwragent/shared/contracts/navigation";
-import { BrowserWindow, ipcMain, shell } from "electron";
+import { BrowserWindow, ipcMain } from "electron";
 import type { IpcMainInvokeEvent } from "electron";
+import { openPath } from "../open-external";
 import {
   type ArchiveWorktreeRequest,
   type ArchiveWorktreeResponse,
@@ -395,6 +396,7 @@ export function registerAppServerIpcHandlers(
   factoryAutopilot?: Parameters<typeof registerFactoryIpcHandlers>[3],
   factoryDeliveryLoop?: Parameters<typeof registerFactoryIpcHandlers>[4],
   readFactoryLinearScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[5],
+  readFactoryAtlassianScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[6],
 ): void {
   registerFactoryIpcHandlers(
     appServerService,
@@ -403,6 +405,7 @@ export function registerAppServerIpcHandlers(
     factoryAutopilot,
     factoryDeliveryLoop,
     readFactoryLinearScopeOptions,
+    readFactoryAtlassianScopeOptions,
   );
   ipcMain.removeHandler(AGENT_PRESETS_CHANNEL);
   ipcMain.handle(AGENT_PRESETS_CHANNEL, (event, request: ManageAgentPresetsRequest) => {
@@ -1741,7 +1744,7 @@ export function registerAppServerIpcHandlers(
       // chip can never launch an app or run a script through the default
       // handler.
       const resolved = await resolveRetainedTranscriptPdf(request);
-      const error = await shell.openPath(resolved);
+      const error = await openPath(resolved);
       return error ? { opened: false, error } : { opened: true };
     },
   );

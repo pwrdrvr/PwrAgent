@@ -190,16 +190,20 @@ describe("bundled skill root", () => {
     expect(entrypoint.join("\n")).toMatch(/\{ node \S+\/tcp-relay\.mjs [^;&\n]+; kill -TERM 1; \} &/u);
   });
 
-  // Step 2 appends the placeholder to the copied example, and step 5 reads it
-  // back with sed. A second, empty line in the example puts a newline in the
-  // value, which breaks the TOML string the provider entry writes.
-  it("leaves exactly one placeholder line in .env after step 2", () => {
-    const env = `${bundledText("compose.env.example")}MODEL_PROXY_PLACEHOLDER=ph_0123\n`;
-    const read = env.split("\n")
-      .filter((line) => line.startsWith("MODEL_PROXY_PLACEHOLDER="))
-      .map((line) => line.slice("MODEL_PROXY_PLACEHOLDER=".length));
-    expect(read).toEqual(["ph_0123"]);
-    expect(bundledText("SKILL.md")).toContain(">> .env");
+  // Host PwrAgent owns model proxy keys and placeholders in Secure Storage, so
+  // the Compose stack and .env template must remain secret-free and relay :8787
+  // directly to host PwrAgent.
+  it("keeps Compose secret-free and relays model proxy traffic to host PwrAgent", () => {
+    const compose = bundledText("compose.yaml");
+    const envExample = bundledText("compose.env.example");
+    const skillBody = bundledText("SKILL.md");
+    expect(compose).toContain("MODEL_PROXY_HOST");
+    expect(compose).toContain("MODEL_PROXY_PORT");
+    expect(compose).not.toContain("MODEL_PROXY_API_KEY");
+    expect(envExample).not.toMatch(/^MODEL_PROXY_API_KEY=/mu);
+    expect(envExample).not.toMatch(/^MODEL_PROXY_PLACEHOLDER=/mu);
+    expect(skillBody).toContain("Outpost Proxies");
+    expect(skillBody).toContain("Migrate existing proxy");
   });
 
   it("names every script the skill ships, and ships every script it names", () => {

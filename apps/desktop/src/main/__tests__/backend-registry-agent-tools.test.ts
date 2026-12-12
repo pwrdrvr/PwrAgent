@@ -54,6 +54,7 @@ import type {
 import type { PwrAgentMessagingResponse } from "@pwragent/shared/contracts/messaging-tools";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
+import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
 import { GitWorkingStateService } from "../app-server/git-working-state-service";
 import { type MockOverlayState } from "./helpers/mock-sub-agent-store";
 import { TestTokenMiserStore as TokenMiserStore } from "./token-miser-test-store";
@@ -4883,6 +4884,52 @@ describe("agent tool access ceiling", () => {
   });
 
   describe("send_message_to_thread per-turn override", () => {
+    it("uses the picker's refreshed model options for discovery and a send to an existing thread", async () => {
+      const { registry, codexClient, call } = await startCaller({ callerMode: "default" });
+      onTestFinished(() => registry.close());
+      const sol = { id: "gpt-6.2-sol", current: true };
+      const astra = {
+        id: "gpt-6.3-astra", label: "GPT-6.3-Astra", reasoningEfforts: ["medium", "high"],
+        supportsFast: true, serviceTiers: ["priority"],
+      };
+      const listModels = vi.spyOn(codexClient, "listModels").mockResolvedValueOnce([sol]).mockResolvedValue([sol, astra]);
+      registry.setPwrAgentFederationHandler(createFederationAgentToolsHandler({
+        runtime: () => ({
+          health: async () => ({ instanceId: "pwr_local", peers: [] }),
+          localBackend: () => ({
+            listBackends: registry.listBackends.bind(registry),
+            getNavigationQueryPage: async () => ({ protocol: 2, complete: true, directories: [] }),
+          }),
+        }) as never,
+        collectHostInfo: async () => { throw new Error("No host info"); },
+      }));
+      const settingsService = vi.spyOn(await import("../settings/desktop-settings-singleton"), "getDesktopSettingsService")
+        .mockReturnValue({ readFederationConfig: () => ({ instanceLabel: "Local" }) } as never);
+      onTestFinished(() => { settingsService.mockRestore(); });
+      const list = () => call("list_instance_projects", { instanceId: "pwr_local" });
+      await discoverCodexBackendForTest(registry);
+      expect((await list()).payload).toMatchObject({
+        backends: expect.arrayContaining([expect.objectContaining({ backend: "codex", models: [sol.id] })]),
+      });
+      const refreshed = await registry.listBackends(
+        { refreshModels: true, includeUnavailable: true },
+        issueProviderDiscoveryPermit("settings-user-action"),
+      );
+      const picker = refreshed.backends.find((entry) => entry.kind === "codex")!.launchpadOptions!.models;
+      expect(picker).toMatchObject([sol, astra]);
+      expect((await list()).payload).toMatchObject({
+        backends: expect.arrayContaining([expect.objectContaining({
+          backend: "codex", models: [sol.id, astra.id], modelOptions: picker,
+        })]),
+      });
+      const settings = { model: astra.id, reasoningEffort: "high", fastMode: true };
+      expect(await call("send_message_to_thread", {
+        backend: "codex", threadId: "target-thread", prompt: "Continue the task.", ...settings,
+      })).toMatchObject({ success: true, payload: { settings } });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ threadId: "target-thread", ...settings });
+      expect(listModels).toHaveBeenCalledTimes(2);
+    });
+
     const MODES = THREAD_EXECUTION_MODES_BY_ACCESS;
     const rank = threadExecutionModeRank;
     // The access a started turn actually got from the provider call.

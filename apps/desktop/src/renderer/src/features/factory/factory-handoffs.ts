@@ -221,33 +221,6 @@ export async function rememberFactoryBriefHandoff(
   );
 }
 
-export async function rememberFactoryPolicyHandoff(
-  projectKey: string | undefined,
-  title: string,
-  threadRef: string,
-  delivery: FactoryHandoffDelivery = "new_worktree",
-): Promise<void> {
-  if (!projectKey) return;
-  const normalizedProjectKey = normalizeFactoryProjectKey(projectKey) ?? projectKey;
-  const trimmed = title.trim().replace(/\s+/g, " ").slice(0, 120);
-  const receipt: FactoryHandoff = {
-    kind: "policy",
-    projectKey: normalizedProjectKey,
-    prUrl: "",
-    number: 0,
-    title: trimmed || "Enable Factory semi-auto policy",
-    threadRef,
-    acceptedAt: Date.now(),
-    delivery,
-  };
-  await writeHandoffs(
-    [receipt],
-    (item) => item.kind !== "policy"
-      || !sameFactoryProjectKey(item.projectKey, normalizedProjectKey)
-      || item.threadRef !== threadRef,
-  );
-}
-
 async function writeHandoffs(receipts: readonly FactoryHandoff[], keep: (item: FactoryHandoff) => boolean): Promise<void> {
   function write() {
     const previous = readFactoryHandoffs().filter(keep);

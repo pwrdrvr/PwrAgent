@@ -1,6 +1,7 @@
 import { flushRendererAgentEvents } from "../renderer-agent-event-delivery";
 import { disposeFederationServicesIpc, registerFederationServicesIpc } from "./federation-services";
-import { BrowserWindow, ipcMain, shell } from "electron";
+import { BrowserWindow, ipcMain } from "electron";
+import { openExternal } from "../open-external";
 import { hostname } from "node:os";
 import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
 import { REMOTE_PROJECT_METHODS } from "../../federation/federation-backend-bridge";
@@ -39,6 +40,9 @@ import type {
   ReadFederationHealthResponse,
   ReadOutpostHostPolicyRequest,
   ReadOutpostHostPolicyResponse,
+  ReadOutpostModelProxiesResponse,
+  SetOutpostModelProxyPlaceholderRequest,
+  SetOutpostModelProxyPlaceholderResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -77,6 +81,9 @@ import {
   FEDERATION_ACTIVITY_TOPMOST_CHANNEL,
   FEDERATION_GET_HEALTH_CHANNEL,
   FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
+  FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL,
+  FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
+  FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
   FEDERATION_REMOTE_PROJECT_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
@@ -200,6 +207,9 @@ export function registerFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_DIAGNOSTICS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);
@@ -348,7 +358,7 @@ export function registerFederationIpcHandlers(): void {
         throw new Error("Invalid Tailscale link target.");
       }
       const url = FEDERATION_TAILSCALE_LINK_URLS[request.target];
-      await shell.openExternal(url);
+      await openExternal(url);
       return { opened: true };
     },
   );
@@ -425,6 +435,51 @@ export function registerFederationIpcHandlers(): void {
     async (_event, request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> => {
       if (!isFederationInstanceId(request?.instanceId)) throw new Error("Invalid federation instance id");
       return await getDesktopFederationRuntime().readRemoteOutpostHostPolicy(request.instanceId);
+    },
+  );
+  ipcMain.handle(
+    FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL,
+    async (): Promise<ReadOutpostModelProxiesResponse> =>
+      getDesktopFederationRuntime().readOutpostModelProxies(),
+  );
+  ipcMain.handle(
+    FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
+    async (_event, options?: { retry: boolean }): Promise<ReadOutpostModelProxiesResponse> =>
+      await getDesktopFederationRuntime().reconcileOutpostModelProxies(options?.retry === true),
+  );
+  ipcMain.handle(
+    FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
+    async (
+      _event,
+      request: SetOutpostModelProxyPlaceholderRequest,
+    ): Promise<SetOutpostModelProxyPlaceholderResponse> => {
+      if (!request || typeof request.proxyId !== "string") {
+        throw new Error("Invalid Outpost model proxy placeholder request.");
+      }
+      const settings = getDesktopSettingsService();
+      let generatedPlaceholder: string | undefined;
+      let fingerprint: string | undefined;
+      if (request.mode === "generate") {
+        const generated = await settings.generateOutpostModelProxyPlaceholder(request.proxyId, request.peerId);
+        generatedPlaceholder = generated.placeholder;
+        fingerprint = generated.fingerprint;
+      } else if (request.mode === "set") {
+        if (typeof request.placeholder !== "string" || !request.placeholder.trim()) {
+          throw new Error("Enter a placeholder token to store in Secure Storage.");
+        }
+        const saved = await settings.setOutpostModelProxyPlaceholder(request.proxyId, request.placeholder, request.peerId);
+        fingerprint = saved.fingerprint;
+      } else if (request.mode === "clear") {
+        await settings.setOutpostModelProxyPlaceholder(request.proxyId, undefined, request.peerId);
+      } else {
+        throw new Error("Invalid Outpost model proxy placeholder action.");
+      }
+      const runtime = await getDesktopFederationRuntime().reconcileOutpostModelProxies();
+      return {
+        runtime,
+        ...(generatedPlaceholder ? { generatedPlaceholder } : {}),
+        ...(fingerprint ? { fingerprint } : {}),
+      };
     },
   );
   ipcMain.handle(
@@ -619,6 +674,9 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_DIAGNOSTICS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);

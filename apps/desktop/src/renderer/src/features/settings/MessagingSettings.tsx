@@ -82,6 +82,7 @@ import {
   SegmentedField,
   SettingsContextStrip,
   SettingsField,
+  SettingsGroupLabel,
   SettingsIndexRow,
   SettingsPanelHead,
   SettingsSection,
@@ -836,6 +837,7 @@ export function MessagingSettings(props: {
             onReplaceSecret={props.onReplaceSecret}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Pings getMe on the Telegram Bot API."
             control={
@@ -986,6 +988,7 @@ export function MessagingSettings(props: {
             onReplaceSecret={props.onReplaceSecret}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Validates the bot token and discovers its application identity via the Discord API."
             control={
@@ -1184,6 +1187,7 @@ export function MessagingSettings(props: {
             }}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Validates the bot token via /api/v4/users/me on your Mattermost server."
             control={
@@ -1868,6 +1872,7 @@ export function MessagingSettings(props: {
             onReplaceSecret={props.onReplaceSecret}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Validates App ID and App Secret with the tenant token and app self-info APIs."
             control={
@@ -2141,6 +2146,7 @@ export function MessagingSettings(props: {
             onReplaceSecret={props.onReplaceSecret}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Validates the channel access token with LINE getBotInfo."
             control={
@@ -2469,6 +2475,7 @@ function DiscordThreadPermissionsField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label="Thread replies"
       sub="Create a public Discord thread from a selected message, then attach the PwrAgent thread to it."
       help="Checks PwrAgent’s suggested permissions, including category and channel overrides. The authorization request does not request Administrator or Manage Threads."
@@ -2798,11 +2805,6 @@ function chipKindForBotToken(
   return "default";
 }
 
-/** Uppercase labeled divider that groups related fields within a section. */
-function SettingsGroupLabel(props: { children: ReactNode }) {
-  return <div className="settings-group-label">{props.children}</div>;
-}
-
 function ToolUpdateBindingResetActions(props: {
   applying: boolean;
   disabled: boolean;
@@ -2894,6 +2896,7 @@ function TextField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}
@@ -2929,6 +2932,7 @@ function NumberField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}
@@ -2962,7 +2966,7 @@ function NumberField(props: {
             onChange={(event) => setValue(event.currentTarget.value)}
           />
           {props.suffix ? (
-            <span className="settings-source">{props.suffix}</span>
+            <span className="settings-number__unit">{props.suffix}</span>
           ) : null}
         </span>
       }
@@ -3106,6 +3110,7 @@ function TelegramConnections(props: {
   return (
     <>
       <SettingsField
+        layout="stacked"
         label="Telegram connections"
         sub="Use a separate bot for a different audience."
         error={error}
@@ -3139,11 +3144,12 @@ function TelegramConnections(props: {
           event.preventDefault();
           void saveDraft();
         }}>
-          <SettingsField label="Connection name" control={
+          <SettingsField layout="trailing" label="Connection name" control={
             <input aria-label="Connection name" className="settings-input" maxLength={100} required value={displayName}
               onChange={(event) => setDisplayName(event.currentTarget.value)} />
           } />
           <SettingsField
+            layout="trailing"
             label={current ? "Replacement bot token" : "Bot token"}
             sub={current ? "Optional. Use a new token for the same bot."
               : "Create a bot with BotFather. Give it a unique username ending in bot, then paste its token."}
@@ -3153,7 +3159,7 @@ function TelegramConnections(props: {
             }
           />
           {current && <ToggleField label="Enabled" checked={enabled} onChange={async (value) => setEnabled(value)} disabled={busy} />}
-          <SettingsField label="Connection settings" control={(
+          <SettingsField layout="stacked" label="Connection settings" control={(
             <div className="settings-pairing__controls">
               <button className="button button--primary" type="submit" disabled={busy || props.disabled || !displayName.trim() || (!current && !token.trim())}>
                 {busy ? "Saving…" : !current || token.trim() ? "Verify and save" : "Save"}
@@ -3389,6 +3395,7 @@ function PairingTokenField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label="Pairing"
       sub={props.hideDescription ? undefined : props.connectionId
         ? "Approve people as Power Users on this connection. Pair a group to allow its conversation."
@@ -3598,6 +3605,7 @@ function TelegramPairingGrantField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label="Paired access"
       sub="Users and groups approved through pairing for this Telegram bot."
       error={error ?? current?.error}
@@ -4030,6 +4038,7 @@ function AuthorizedListField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label={props.label}
       sub={props.sub}
       help={props.help}

@@ -6,6 +6,7 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { landingRisk } from "@pwragent/shared/factory-landing-risk";
 import { readyDecisionProviders } from "@pwragent/shared/decision-models";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { isAtlassianMcpConnection } from "@pwragent/shared/atlassian-mcp";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
@@ -23,6 +24,7 @@ import { readFactoryRepoSkills } from "./factory-local-threads";
 import type { FactoryDeliveryLoopRuntime } from "./factory-delivery-loop-runtime";
 import type { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { findLinearIssueListingTool, isEnabledLinearConnection } from "./factory-delivery-loop-linear";
+import { findJiraSearchTool } from "./factory-tracker-atlassian";
 import type { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { createThreadReviewStorage } from "../storage/desktop-runtime-storage";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
@@ -30,6 +32,7 @@ import {
   createFactoryAgentToolsHandler,
   resolveFactoryPrReviewCoverage,
   type FactoryDispatchThreadResult,
+  type FactoryOwningThreadReviewResult,
 } from "./factory-agent-tools-service";
 import type { FactoryAutopilotLanding } from "./factory-autopilot-landing";
 import { evaluateProjectAutopilotGuards } from "./factory-autopilot-landing";
@@ -253,6 +256,31 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       }
     }
     return false;
+  };
+
+  // A Factory review runs as a managed review in the PR's owning thread, here
+  // or on its peer, so the ThreadReview it records feeds Factory coverage.
+  const startManagedPrReview = async (target: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    instanceId?: string;
+    prUrl: string;
+  }): Promise<FactoryOwningThreadReviewResult> => {
+    const request = {
+      backend: target.backend,
+      threadId: target.threadId,
+      target: { type: "pullRequest" as const, url: target.prUrl },
+    };
+    if (target.instanceId) {
+      const response = await federationRuntime
+        .remoteBackend({ scope: "remote", instanceId: target.instanceId })
+        .startReview(request);
+      return { status: "started", reviewThreadId: response.reviewThreadId, turnId: response.turnId };
+    }
+    const submitted = await registry.submitReview(request);
+    return submitted.status === "started"
+      ? { status: "started", reviewThreadId: submitted.response.reviewThreadId, turnId: submitted.response.turnId }
+      : { status: "scheduled", pendingReviewId: submitted.pendingReviewId };
   };
 
   const resolveDecisionAuthority = async () => {
@@ -567,20 +595,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           if (hasLiveReviewForPr(gate.repository, gate.prNumber)) {
             return false;
           }
-          if (gate.threadInstanceId) {
-            await federationRuntime
-              .remoteBackend({ scope: "remote", instanceId: gate.threadInstanceId })
-              .startReview({
-                backend: gate.threadBackend,
-                threadId: gate.threadId,
-                target: { type: "pullRequest", url: gate.prUrl },
-              });
-            return true;
-          }
-          await registry.submitReview({
+          await startManagedPrReview({
             backend: gate.threadBackend,
             threadId: gate.threadId,
-            target: { type: "pullRequest", url: gate.prUrl },
+            ...(gate.threadInstanceId ? { instanceId: gate.threadInstanceId } : {}),
+            prUrl: gate.prUrl,
           });
           return true;
         },
@@ -663,6 +682,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
         return (await deliveryLoop.command(args)).config;
       },
+      setAtlassianScope: async (args) => {
+        const deliveryLoop = getDeliveryLoop();
+        if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
+        return (await deliveryLoop.command(args)).config;
+      },
       adoptCurrentThread: async (input) => {
         const deliveryLoop = getDeliveryLoop();
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
@@ -685,6 +709,10 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         });
       },
       linearDiscovery: () => mcpGateway.peekConnectionDiscovery(isEnabledLinearConnection, (names) => Boolean(findLinearIssueListingTool(names))),
+      atlassianDiscovery: () => mcpGateway.peekConnectionDiscovery(
+        isAtlassianMcpConnection,
+        (names) => Boolean(findJiraSearchTool(names)),
+      ),
       githubStatus: async (projectKey) => {
         const enabled = settings.isForgeEnabled("github");
         const projects = await service.listFactoryProjects().catch(() => []);
@@ -775,7 +803,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (parsed?.backend && parsed.threadId) {
           if (target.instanceId) {
             if (target.peerStatus && target.peerStatus !== "connected") {
-              throw new Error(`Owning peer ${target.instanceLabel ?? target.instanceId} is ${target.peerStatus}.`);
+              throw new Error(`${target.instanceLabel ?? "The owning peer"} is ${target.peerStatus}.`);
             }
             const response = await federationRuntime
               .remoteBackend({ scope: "remote", instanceId: target.instanceId })
@@ -835,6 +863,12 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     },
     mergePullRequest,
     conditionalMerge,
+    startOwningThreadReview: ({ target, prUrl }) => startManagedPrReview({
+      backend: target.backend,
+      threadId: target.threadId,
+      ...(target.instanceId ? { instanceId: target.instanceId } : {}),
+      prUrl,
+    }),
   });
 
   registry.setPwrAgentFactoryHandler(factoryHandler);

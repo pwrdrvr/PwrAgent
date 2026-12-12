@@ -817,7 +817,8 @@ describe("DesktopBackendRegistry", () => {
       registerPendingThreadMessageContext: () => Promise<string | undefined>;
       threadHasActiveTurn: (threadId: string, backend: AppServerBackendKind) => boolean;
       emit: (event: AgentEvent) => Promise<void>;
-      reconcileCodexThreadListStatus: (thread: AppServerThreadSummary) => AppServerThreadSummary;
+      reconcileCodexThreadListStatus: (thread: AppServerThreadSummary, sequence: number) => AppServerThreadSummary;
+      reserveCodexThreadStatusObservationSequence: () => number;
     };
     // Inject a host-port rejection during context preparation. Ordinary
     // attachment helpers retain their existing best-effort I/O handling.
@@ -827,7 +828,8 @@ describe("DesktopBackendRegistry", () => {
           method: "thread/status/changed", params: { threadId, status: { type: "idle" } },
         } });
         // A navigation read can project the still-reserved start as active.
-        internal.reconcileCodexThreadListStatus({ id: threadId, source: "codex", title: "Fixture", titleSource: "explicit", linkedDirectories: [], updatedAt: 1, threadStatus: "idle" });
+        internal.reconcileCodexThreadListStatus({ id: threadId, source: "codex", title: "Fixture", titleSource: "explicit",
+          linkedDirectories: [], updatedAt: 1, threadStatus: "idle" }, internal.reserveCodexThreadStatusObservationSequence());
         if (discovery === "provider-active") await internal.emit({ backend: "codex", notification: {
           method: "thread/status/changed", params: { threadId, status: { type: "active", activeFlags: [] } },
         } });
@@ -881,13 +883,15 @@ describe("DesktopBackendRegistry", () => {
     const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null });
     const internal = registry as unknown as {
       emit: (event: AgentEvent, sequence?: number) => Promise<void>;
-      reconcileCodexThreadListStatus: (thread: AppServerThreadSummary) => AppServerThreadSummary;
+      reconcileCodexThreadListStatus: (thread: AppServerThreadSummary, sequence: number) => AppServerThreadSummary;
+      reserveCodexThreadStatusObservationSequence: () => number;
       threadHasActiveTurn: (threadId: string, backend: AppServerBackendKind) => boolean;
       registerPendingThreadMessageContext: () => Promise<string | undefined>;
       forgetPendingThreadMessageContext: (id: string | undefined) => void;
     };
     const emit = internal.emit.bind(registry);
-    const project = () => internal.reconcileCodexThreadListStatus({ id: threadId, source: "codex", title: "Fixture", titleSource: "explicit", linkedDirectories: [], updatedAt: 1, threadStatus: "idle" });
+    const project = () => internal.reconcileCodexThreadListStatus({ id: threadId, source: "codex", title: "Fixture", titleSource: "explicit",
+      linkedDirectories: [], updatedAt: 1, threadStatus: "idle" }, internal.reserveCodexThreadStatusObservationSequence());
     const forgotten = vi.spyOn(internal, "forgetPendingThreadMessageContext");
     vi.spyOn(internal, "registerPendingThreadMessageContext").mockResolvedValueOnce("submission-context");
     vi.spyOn(internal, "emit").mockImplementation(async (event, sequence) => {

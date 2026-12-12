@@ -165,7 +165,7 @@ import {
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
-  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
+  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_LIST_SNOOZES_CHANNEL,
@@ -174,6 +174,8 @@ import {
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
@@ -181,7 +183,7 @@ import {
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
-import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryAtlassianScopeOptions, FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
 import type {
   FactoryProjectOption,
   FactoryProjectProjection,
@@ -303,11 +305,13 @@ import {
   DESKTOP_UI_LAYOUT_DEFAULTS,
   DESKTOP_DARK_THEME_DEFAULT,
   DESKTOP_LIGHT_THEME_DEFAULT,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_TEXT_SIZE_DEFAULT,
   isDesktopAppearanceDensity,
   isDesktopDarkTheme,
   isDesktopLightTheme,
   isDesktopTextSize,
+  normalizeDesktopAppearanceFonts,
 } from "@pwragent/shared/contracts/settings";
 import { normalizeNavigationResumeState } from "@pwragent/shared/navigation-resume-state";
 import type {
@@ -585,6 +589,7 @@ import type {
 } from "@pwragent/shared/github-mcp";
 import type {
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -950,6 +955,9 @@ import type {
   ReadFederationHealthResponse,
   ReadOutpostHostPolicyRequest,
   ReadOutpostHostPolicyResponse,
+  ReadOutpostModelProxiesResponse,
+  SetOutpostModelProxyPlaceholderRequest,
+  SetOutpostModelProxyPlaceholderResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -1209,9 +1217,12 @@ import {
   APP_METADATA_READ_CHANNEL,
   APP_THIRD_PARTY_NOTICES_WINDOW_OPEN_CHANNEL,
   APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL,
+  APP_UPDATE_CANCEL_INSTALL_CHANNEL,
   APP_UPDATE_CHECK_CHANNEL,
   APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
   APP_UPDATE_INSTALL_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL,
   APP_UPDATE_NOTICE_AGENTS_CHANNEL,
   APP_UPDATE_NOTICE_AGENT_SET_CHANNEL,
   APP_UPDATE_RELEASES_READ_CHANNEL,
@@ -1319,6 +1330,9 @@ import {
   FEDERATION_GET_HEALTH_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
   FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
+  FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL,
+  FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
+  FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_GENERATE_INVITE_CHANNEL,
   FEDERATION_IMPORT_INVITE_CHANNEL,
@@ -1660,6 +1674,7 @@ import type {
   AppMetadata,
   AppUpdateCancelResult,
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateInstallResult,
   AppUpdateNoticeAgent,
   AppUpdateNoticeAgentIdentity,
@@ -2132,6 +2147,22 @@ const desktopApi = Object.freeze({
   },
   installAppUpdate: async (): Promise<AppUpdateInstallResult> =>
     await ipcRenderer.invoke(APP_UPDATE_INSTALL_CHANNEL),
+  cancelAppUpdateInstall: async (): Promise<boolean> =>
+    await ipcRenderer.invoke(APP_UPDATE_CANCEL_INSTALL_CHANNEL),
+  readAppUpdateInstallProgress: async (): Promise<AppUpdateInstallProgress | null> =>
+    await ipcRenderer.invoke(APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL),
+  onAppUpdateInstallProgress: (
+    callback: (progress: AppUpdateInstallProgress | null) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: AppUpdateInstallProgress | null,
+    ) => callback(payload);
+    ipcRenderer.on(APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL, listener);
+    };
+  },
   listAutomations: async (
     request?: ListAutomationsRequest,
   ): Promise<ListAutomationsResponse> =>
@@ -2288,6 +2319,14 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FEDERATION_GET_HEALTH_CHANNEL, request),
   readOutpostHostPolicy: async (request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> =>
     await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL, request),
+  readOutpostModelProxies: async (): Promise<ReadOutpostModelProxiesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL),
+  reconcileOutpostModelProxies: async (options?: { retry: boolean }): Promise<ReadOutpostModelProxiesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL, options),
+  setOutpostModelProxyPlaceholder: async (
+    request: SetOutpostModelProxyPlaceholderRequest,
+  ): Promise<SetOutpostModelProxyPlaceholderResponse> =>
+    await ipcRenderer.invoke(FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL, request),
   remoteProject: ((instanceId, request) =>
     ipcRenderer.invoke(FEDERATION_REMOTE_PROJECT_CHANNEL, instanceId, request)) satisfies InvokeRemoteProject,
   readFederationInstanceLoad: async (
@@ -3205,6 +3244,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
   readFactoryLinearScopeOptions: async (teamKey?: string): Promise<FactoryLinearScopeOptions> =>
     await ipcRenderer.invoke(FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, teamKey),
+  readFactoryAtlassianScopeOptions: async (site?: string): Promise<FactoryAtlassianScopeOptions> =>
+    await ipcRenderer.invoke(FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL, site),
   mergeFactoryPullRequest: (request: FactoryMergeRequest): Promise<FactoryMergeResult> => ipcRenderer.invoke(FACTORY_MERGE_PR_CHANNEL, request),
   listFactoryQueueSnoozes: (): Promise<FactoryQueueSnoozeRecord[]> => ipcRenderer.invoke(FACTORY_LIST_SNOOZES_CHANNEL),
   snoozeFactoryPullRequest: (request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord> => ipcRenderer.invoke(FACTORY_SNOOZE_PR_CHANNEL, request),
@@ -3243,6 +3284,26 @@ const desktopApi = Object.freeze({
   ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
     ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
+  openFactorySettings: (
+    request: import("@pwragent/shared/factory-settings-return").FactoryOpenSettingsRequest,
+  ): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_SETTINGS_CHANNEL, request),
+  readFactorySettingsReturn: (): Promise<
+    import("@pwragent/shared/factory-settings-return").FactoryReturnState | null
+  > => ipcRenderer.invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL),
+  completeFactorySettingsReturn: (returnToFactory: boolean): Promise<void> =>
+    ipcRenderer.invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, returnToFactory),
+  takeFactorySettingsRestore: (): Promise<
+    import("@pwragent/shared/factory-settings-return").FactoryReturnState | null
+  > => ipcRenderer.invoke(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL),
+  onFactorySettingsRestoreReady: (callback: () => void): (() => void) => {
+    const listener = (): void => {
+      callback();
+    };
+    ipcRenderer.on(FACTORY_SETTINGS_RESTORE_READY_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FACTORY_SETTINGS_RESTORE_READY_CHANNEL, listener);
+    };
+  },
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
   onFactoryUiCommand: (
@@ -4612,6 +4673,7 @@ const desktopApi = Object.freeze({
       sidebarTextSize: DesktopTextSize;
       transcriptTextSize: DesktopTextSize;
       calmMotion: boolean;
+      fonts: DesktopAppearanceFonts;
     }) => void,
   ): (() => void) => {
     const listener = (
@@ -4624,8 +4686,14 @@ const desktopApi = Object.freeze({
         sidebarTextSize: DesktopTextSize;
         transcriptTextSize: DesktopTextSize;
         calmMotion: boolean;
+        fonts?: unknown;
       },
-    ) => callback(payload);
+    ) => callback({
+      ...payload,
+      // The family reaches a CSS custom property, so it passes the shared
+      // gate here too, not only where main read it.
+      fonts: normalizeDesktopAppearanceFonts(payload.fonts),
+    });
     ipcRenderer.on(APPEARANCE_CHANGED_EVENT_CHANNEL, listener);
     return () => {
       ipcRenderer.off(APPEARANCE_CHANGED_EVENT_CHANNEL, listener);
@@ -4851,6 +4919,7 @@ function readBootstrapAppearance(): {
   sidebarTextSize: DesktopTextSize;
   transcriptTextSize: DesktopTextSize;
   calmMotion: boolean;
+  fonts: DesktopAppearanceFonts;
 } {
   for (const arg of process.argv) {
     if (!arg.startsWith(APPEARANCE_ARG_PREFIX)) continue;
@@ -4897,6 +4966,9 @@ function readBootstrapAppearance(): {
         sidebarTextSize,
         transcriptTextSize,
         calmMotion,
+        // The inline script quotes each family straight into CSS; the
+        // shared gate is what makes that safe.
+        fonts: normalizeDesktopAppearanceFonts(raw?.fonts),
       };
     } catch {
       break;
@@ -4910,6 +4982,7 @@ function readBootstrapAppearance(): {
     sidebarTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
     transcriptTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
     calmMotion: false,
+    fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
   };
 }
 const bootstrapAppearance = readBootstrapAppearance();

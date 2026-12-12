@@ -186,8 +186,11 @@ export function createPwrAgentAppManagementHandler(
                     authorizeAgent,
                     beforeQuit: () => {
                       const authorized = beforeQuit?.() ?? true;
-                      if (authorized) current.status = "preparing";
-                      return authorized;
+                      const markPreparing = (ok: boolean): boolean => {
+                        if (ok) current.status = "preparing";
+                        return ok;
+                      };
+                      return typeof authorized === "boolean" ? markPreparing(authorized) : authorized.then(markPreparing);
                     },
                     quietRestart: true, source: "update-install",
                   }),

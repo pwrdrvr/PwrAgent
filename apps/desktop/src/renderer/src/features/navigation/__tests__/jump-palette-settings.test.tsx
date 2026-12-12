@@ -176,7 +176,7 @@ describe("the jump palette's Settings results", () => {
     arrowTo(QUIT);
     const title = document.getElementById(paletteField().getAttribute("aria-activedescendant")!)!;
     expect(title).toHaveAttribute("role", "gridcell");
-    expect(title).toHaveAccessibleDescription("General Quit confirmation Settings");
+    expect(title).toHaveAccessibleDescription("General App Settings");
 
     fireEvent.keyDown(paletteField(), { key: "Enter" });
     expect(jumped).not.toHaveBeenCalled();

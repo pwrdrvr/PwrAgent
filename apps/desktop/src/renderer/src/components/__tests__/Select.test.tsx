@@ -190,6 +190,35 @@ describe("Select", () => {
     expect(trigger).toHaveTextContent("Months");
   });
 
+  it("re-renders only the rows a cursor move changes, however long the list", () => {
+    // A font picker lists every installed family: thousands on a designer's
+    // machine. Each arrow press used to re-render every row, so walking k
+    // rows cost rows × k (72ms of script a press at 4,000 rows). A row reads
+    // its option's label when it renders, so label reads count row renders.
+    let labelReads = 0;
+    const options: SelectOption[] = Array.from({ length: 300 }, (_, index) => {
+      const label = `Face ${String(index).padStart(3, "0")}`;
+      return {
+        value: label,
+        get label() {
+          labelReads += 1;
+          return label;
+        },
+      };
+    });
+    render(<Field initial="Face 000" options={options} />);
+    const trigger = screen.getByRole("combobox", { name: "Unit" });
+    key(trigger, "ArrowDown");
+    expect(activeOption(trigger)).toHaveTextContent("Face 000");
+
+    labelReads = 0;
+    const moves = 20;
+    for (let move = 0; move < moves; move += 1) key(trigger, "ArrowDown");
+    expect(activeOption(trigger)).toHaveTextContent("Face 020");
+    // The row leaving the cursor, the row taking it, and the trigger.
+    expect(labelReads / moves).toBeLessThanOrEqual(4);
+  });
+
   it("walks the options with the arrows, Home and End, stepping over disabled ones", () => {
     const { onChange, trigger } = setup();
 

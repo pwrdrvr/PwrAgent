@@ -53,6 +53,7 @@ const MODE_RANK: Record<FactoryAutopilotMode, number> = {
 
 const SOURCE_TO_KIND: Record<FactoryDeliveryLoopIssueSource, FactoryTrackerKind> = {
   linear: "linear",
+  atlassian: "atlassian",
   github: "github",
   local_todo: "local",
   local_brief: "local",
@@ -69,7 +70,13 @@ function makeItem(
     : kind;
   return {
     id: `${kind}:${index}`,
-    key: kind === "github" ? `#${index}` : kind === "linear" ? `PWR-${index}` : `LOCAL-${index}`,
+    key: kind === "github"
+      ? `#${index}`
+      : kind === "linear"
+        ? `PWR-${index}`
+        : kind === "atlassian"
+          ? `ACME-${index}`
+          : `LOCAL-${index}`,
     source,
     title: `Work item ${kind} ${index}`,
     state,
@@ -81,8 +88,14 @@ function makeItem(
 
 describe("Factory unified Tracker & policy boundary properties (PWR-242)", () => {
   it("isolates composite tracker reads and writes strictly by enabled tracker and owning source", async () => {
-    const trackerKindArb = fc.constantFrom<FactoryTrackerKind>("local", "github", "linear");
-    const sourceArb = fc.constantFrom<FactoryDeliveryLoopIssueSource>("linear", "github", "local_todo", "local_brief");
+    const trackerKindArb = fc.constantFrom<FactoryTrackerKind>("local", "github", "linear", "atlassian");
+    const sourceArb = fc.constantFrom<FactoryDeliveryLoopIssueSource>(
+      "linear",
+      "atlassian",
+      "github",
+      "local_todo",
+      "local_brief",
+    );
     const mutationArb = fc.record({
       op: fc.constantFrom<"transition" | "comment" | "label">("transition", "comment", "label"),
       source: sourceArb,
@@ -91,11 +104,12 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
 
     await fc.assert(
       fc.asyncProperty(
-        fc.uniqueArray(trackerKindArb, { minLength: 1, maxLength: 3 }),
+        fc.uniqueArray(trackerKindArb, { minLength: 1, maxLength: 4 }),
         fc.record({
           localFail: fc.boolean(),
           githubFail: fc.boolean(),
           linearFail: fc.boolean(),
+          atlassianFail: fc.boolean(),
         }),
         fc.array(mutationArb, { minLength: 1, maxLength: 12 }),
         async (enabledTrackers, failures, mutations) => {
@@ -103,6 +117,7 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
             local: { fetch: 0, writes: [] },
             github: { fetch: 0, writes: [] },
             linear: { fetch: 0, writes: [] },
+            atlassian: { fetch: 0, writes: [] },
           };
 
           const buildAdapter = (kind: FactoryTrackerKind, shouldFail: boolean): FactoryTracker => ({
@@ -132,6 +147,7 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
             local: buildAdapter("local", failures.localFail),
             github: buildAdapter("github", failures.githubFail),
             linear: buildAdapter("linear", failures.linearFail),
+            atlassian: buildAdapter("atlassian", failures.atlassianFail),
           });
 
           const config = {
@@ -146,13 +162,9 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
           });
 
           const enabledSet = new Set(enabledTrackers);
-          for (const kind of ["local", "github", "linear"] as const) {
+          for (const kind of ["local", "github", "linear", "atlassian"] as const) {
             expect(calls[kind].fetch).toBe(enabledSet.has(kind) ? 1 : 0);
-            const failed = kind === "local"
-              ? failures.localFail
-              : kind === "github"
-                ? failures.githubFail
-                : failures.linearFail;
+            const failed = failures[`${kind}Fail`];
             if (enabledSet.has(kind)) {
               expect(fetched.succeededByKind[kind]).toBe(!failed);
               expect(fetched.itemsByKind[kind]).toHaveLength(failed ? 0 : 2);
@@ -169,6 +181,7 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
             local: [],
             github: [],
             linear: [],
+            atlassian: [],
           };
           for (const m of mutations) {
             const owner = SOURCE_TO_KIND[m.source];
@@ -206,6 +219,7 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
           expect(calls.local.writes).toEqual(expectedWrites.local);
           expect(calls.github.writes).toEqual(expectedWrites.github);
           expect(calls.linear.writes).toEqual(expectedWrites.linear);
+          expect(calls.atlassian.writes).toEqual(expectedWrites.atlassian);
         },
       ),
       { numRuns: 50 },

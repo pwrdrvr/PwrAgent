@@ -109,6 +109,7 @@ export function UpdatesSettings(props: {
     status: "idle",
   });
   const [updateRestarting, setUpdateRestarting] = useState(false);
+  const [updateRestartNote, setUpdateRestartNote] = useState<string | undefined>();
   const [updateRestartError, setUpdateRestartError] = useState<
     string | undefined
   >();
@@ -181,6 +182,7 @@ export function UpdatesSettings(props: {
       }
       if (status.status === "downloaded") {
         setUpdateRestartError(undefined);
+        setUpdateRestartNote(undefined);
         setUpdateRestarting(false);
       }
     });
@@ -254,10 +256,15 @@ export function UpdatesSettings(props: {
     }
     setUpdateRestarting(true);
     setUpdateRestartError(undefined);
+    setUpdateRestartNote(undefined);
     const result = await props.desktopApi.installAppUpdate();
     if (result.status === "error") {
-      setUpdateRestartError(result.message);
       setUpdateRestarting(false);
+      // A cancel is not an error: the operator got what they asked for.
+      // An installed package still needs the restart, so say so.
+      if (result.installed) setUpdateRestartNote(result.message);
+      if (result.canceled) return;
+      setUpdateRestartError(result.message);
       if (result.manualUpdate) setUpdateResult(result);
     }
   };
@@ -281,6 +288,7 @@ export function UpdatesSettings(props: {
       >
         <div className="settings-fields">
           <SettingsField
+            layout="stacked"
             label="Follow this build"
             sub="Two trains, two tracks. Stable is the smoke-checked feed; Beta follows main. Latest is smoke-checked within its train; Prerelease is newer and may not install."
             help={
@@ -323,6 +331,7 @@ export function UpdatesSettings(props: {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Check now"
             sub="PwrAgent also checks on its own. A build older than the one you are running only installs when you ask for it here."
             help={
@@ -412,6 +421,11 @@ export function UpdatesSettings(props: {
                         url={releaseNotesUrl(downloadedVersion)}
                       />
                     </span>
+                    {updateRestartNote ? (
+                      <span className="settings-update-channel__result" role="status">
+                        {updateRestartNote}
+                      </span>
+                    ) : null}
                     {updateRestartError ? (
                       <span
                         className="settings-update-channel__result settings-update-channel__result--error"

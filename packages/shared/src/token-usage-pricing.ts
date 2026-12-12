@@ -390,6 +390,9 @@ const OPENAI_GPT61_TERRA_PRICING_EFFECTIVE_FROM = Date.UTC(2026, 9, 26);
 // https://developers.openai.com/api/docs/changelog
 const OPENAI_GPT62_PRICING_CATALOG_VERSION = "2026-11-17";
 const OPENAI_GPT62_PRICING_EFFECTIVE_FROM = Date.UTC(2026, 10, 17);
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+const OPENAI_GPT63_ASTRA_PRICING_CATALOG_VERSION = "2026-12-11";
+const OPENAI_GPT63_ASTRA_PRICING_EFFECTIVE_FROM = Date.UTC(2026, 11, 11);
 
 // These Ultrafast intervals apply to API token rates and Codex purchased credits / PAYG.
 // Included Codex allowance uses its own multipliers (6x for 6.2, 8x for 6/6.1).
@@ -521,6 +524,19 @@ function buildOpenAiBandedPricingEntries(params: {
 const OPENAI_PRICING_CATALOG: readonly PricingCatalogEntry[] = [
   // The App Server reports cache writes as a subset of uncached input.
   // These rates represent the published 30-minute cache-write column.
+  ...buildOpenAiBandedPricingEntries({
+    catalogVersion: OPENAI_GPT63_ASTRA_PRICING_CATALOG_VERSION,
+    effectiveFrom: OPENAI_GPT63_ASTRA_PRICING_EFFECTIVE_FROM,
+    fastRateMultiplier: 2,
+    model: "gpt-6.3-astra",
+    displayModel: "GPT-6.3 Astra",
+    shortRates: {
+      inputUsdPerMillion: 8,
+      cachedInputUsdPerMillion: 0.4,
+      cacheWriteInputUsdPerMillion: 10,
+      outputUsdPerMillion: 40,
+    },
+  }),
   ...buildOpenAiBandedPricingEntries({
     catalogVersion: OPENAI_GPT62_PRICING_CATALOG_VERSION,
     effectiveFrom: OPENAI_GPT62_PRICING_EFFECTIVE_FROM,
@@ -1432,6 +1448,14 @@ function scaleCodexCreditRate(entry: CodexCreditsCatalogEntry, multiplier: numbe
 // cannot be estimated from the paid token rate card.
 // https://learn.chatgpt.com/docs/pricing#token-rates
 const OPENAI_CODEX_CREDITS_CATALOG: readonly CodexCreditsCatalogEntry[] = [
+  ...buildCodexCreditsCatalogEntries({
+    catalogVersion: OPENAI_GPT63_ASTRA_PRICING_CATALOG_VERSION,
+    effectiveFrom: OPENAI_GPT63_ASTRA_PRICING_EFFECTIVE_FROM,
+    model: "gpt-6.3-astra",
+    displayModel: "GPT-6.3 Astra",
+    fastRateMultiplier: 2,
+    standardRates: { inputCreditsPerMillion: 200, cachedInputCreditsPerMillion: 10, outputCreditsPerMillion: 1000 },
+  }),
   ...buildCodexCreditsCatalogEntries({
     catalogVersion: OPENAI_GPT62_PRICING_CATALOG_VERSION,
     effectiveFrom: OPENAI_GPT62_PRICING_EFFECTIVE_FROM,

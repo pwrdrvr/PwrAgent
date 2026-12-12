@@ -973,14 +973,18 @@ describe("FederationSettings", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(screen.getByText("ws://192.168.1.20:47830")).toBeInTheDocument();
-    expect(screen.getByText(/^Failed/)).toBeInTheDocument();
-    expect(screen.getByText("connect_failed")).toBeInTheDocument();
-    expect(screen.getByText(/^Active · Connected/)).toBeInTheDocument();
+    const endpoints = within(
+      screen.getByRole("list", { name: "Gateway endpoint status" }),
+    );
+    expect(endpoints.getByText("ws://192.168.1.20:47830")).toBeInTheDocument();
+    expect(endpoints.getByText("Failed")).toBeInTheDocument();
+    expect(endpoints.getByText("connect_failed")).toBeInTheDocument();
+    expect(endpoints.getByText("Active")).toBeInTheDocument();
+    expect(endpoints.getByText(/^Connected /)).toBeInTheDocument();
     expect(
-      screen.getByText("wss://federation.example.com"),
+      endpoints.getByText("wss://federation.example.com"),
     ).toBeInTheDocument();
-    expect(screen.getByText("Idle")).toBeInTheDocument();
+    expect(endpoints.getByText("Idle")).toBeInTheDocument();
   });
 
   it("falls back to the settings snapshot when diagnostics are unavailable", () => {
@@ -3065,6 +3069,98 @@ describe("FederationSettings peer capability disclosure across refreshes", () =>
     await refreshWith([cedar, birch], { [birch.label]: false, [cedar.label]: false });
     await refreshWith([alder, cedar, birch], { [alder.label]: false, [birch.label]: false, [cedar.label]: false });
   });
+
+  it("preserves fresh Outpost model proxy runtime status across unrelated FederationSettings re-renders", async () => {
+    const baseSnapshot = settingsSnapshot();
+    const snapshotWithProxy = {
+      ...baseSnapshot,
+      federation: {
+        ...baseSnapshot.federation,
+        outpostModelProxies: [
+          {
+            id: "refuseless",
+            name: "Refuseless",
+            enabled: true,
+            authorizedPeerId: "4f9b407d-2bb9-4893-9b98-28b88952a3de",
+            upstreamUrl: "https://api.refuseless.invalid/v1",
+            listenHost: "127.0.0.1",
+            listenPort: 8787,
+            hasApiKey: true,
+            hasPlaceholder: true,
+          },
+        ],
+      },
+    } as unknown as DesktopSettingsSnapshot;
+
+    const degradedProxy = {
+      id: "refuseless",
+      name: "Refuseless",
+      authorizedPeerId: "4f9b407d-2bb9-4893-9b98-28b88952a3de",
+      authorizedPeerLabel: "Docker Research Outpost",
+      authorizedPeerRole: "contained" as const,
+      upstreamOrigin: "https://api.refuseless.invalid",
+      listenHost: "127.0.0.1",
+      listenPort: 8787,
+      state: "degraded" as const,
+      code: "bind_failed" as const,
+      actionableMessage: "Port 127.0.0.1:8787 is already in use (EADDRINUSE).",
+      requestCount: 0,
+      rejectedCount: 0,
+    };
+    const listeningProxy = {
+      ...degradedProxy,
+      boundPort: 8787,
+      state: "listening" as const,
+      code: "listening" as const,
+      actionableMessage: "Listening on 127.0.0.1:8787 for Docker Research Outpost.",
+    };
+
+    const reconcile = vi.fn(async () => ({ proxies: [listeningProxy] }));
+    const desktopApi = {
+      readFederationHealth: vi.fn(async () => ({
+        health: {
+          enabled: true,
+          role: "gateway" as const,
+          status: "listening" as const,
+          peers: [],
+          outpostModelProxies: [degradedProxy],
+        },
+      })),
+      reconcileOutpostModelProxies: reconcile,
+    };
+    const { rerender } = render(
+      <FederationSettings
+        desktopApi={desktopApi}
+        snapshot={snapshotWithProxy}
+        saving={false}
+        onWriteConfig={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        onClearSecret={vi.fn(async () => true)}
+        onSettingsChanged={vi.fn(async () => undefined)}
+      />,
+    );
+
+    await screen.findByText(/EADDRINUSE/);
+    fireEvent.click(screen.getByRole("button", { name: "Retry listeners" }));
+    await screen.findByText(/Listening on 127\.0\.0\.1:8787/);
+
+    // Trigger an unrelated parent re-render (e.g. saving toggles) while effectiveHealth
+    // still holds the older outpostModelProxies array reference: fresh runtime must stay.
+    rerender(
+      <FederationSettings
+        desktopApi={desktopApi}
+        snapshot={snapshotWithProxy}
+        saving={true}
+        onWriteConfig={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        onClearSecret={vi.fn(async () => true)}
+        onSettingsChanged={vi.fn(async () => undefined)}
+      />,
+    );
+
+    expect(screen.getByText(/Listening on 127\.0\.0\.1:8787/)).toBeInTheDocument();
+    expect(screen.queryByText(/EADDRINUSE/)).not.toBeInTheDocument();
+  });
 });
 
 function settingsSnapshot(): DesktopSettingsSnapshot {
@@ -3077,6 +3173,7 @@ function settingsSnapshot(): DesktopSettingsSnapshot {
       listenHost: { value: "127.0.0.1", source: "config" },
       listenPort: { value: 8765, source: "config" },
       compressionEnabled: { value: true, source: "default" },
+      resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },

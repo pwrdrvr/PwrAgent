@@ -104,8 +104,6 @@ describe("transcript render and scrollport bounds", () => {
       fireEvent.scroll(scroller);
     };
     try {
-      // With an 88px stride, both overscan edges stay in the same rows
-      // throughout these 32 separately dispatched one-pixel scrolls.
       const start = 20 * 88;
       scroll(start);
       const before = [...scroller.querySelectorAll("[id]")];
@@ -113,17 +111,19 @@ describe("transcript render and scrollport bounds", () => {
       observe.mockClear();
       unobserve.mockClear();
       for (let pixel = 1; pixel <= 32; pixel++) scroll(start + pixel);
+      // This crosses a row boundary while overscan still covers the viewport.
+      scroll(start + 88);
       expect(commits).toHaveBeenCalledTimes(0);
       expect(observe).not.toHaveBeenCalled();
       expect(unobserve).not.toHaveBeenCalled();
 
-      scroll(start + 88);
+      scroll(start + 352);
       const after = [...scroller.querySelectorAll("[id]")];
-      expect(after.slice(0, -1)).toEqual(before.slice(1));
+      expect(after.slice(0, -4)).toEqual(before.slice(4));
       expect(SharedTestResizeObserver.instances).toHaveLength(1);
       expect(commits).toHaveBeenCalledTimes(1);
-      expect(observe.mock.calls).toEqual([[after.at(-1)]]);
-      expect(unobserve.mock.calls).toEqual([[before[0]]]);
+      expect(observe.mock.calls).toEqual(after.slice(-4).map(row => [row]));
+      expect(unobserve.mock.calls).toEqual(before.slice(0, 4).map(row => [row]));
     } finally {
       view.unmount();
     }

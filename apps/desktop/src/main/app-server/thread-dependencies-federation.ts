@@ -1,3 +1,5 @@
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import type { AppServerThreadTurnMetadata } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import type {
   FederationCapability,
@@ -5,12 +7,16 @@ import type {
   FederationTarget,
 } from "@pwragent/shared/contracts/federation";
 import type {
+  DependencyTurnSnapshot,
+  ThreadDependencyCondition,
   ManageThreadDependenciesRequest,
   ManageThreadDependenciesResponse,
   ThreadDependency,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import type { DependencyPrerequisiteNoticeWait } from "@pwragent/shared/contracts/thread-system-messages";
 import {
   THREAD_DEPENDENCIES_FEDERATION_CAPABILITY,
+  THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY,
 } from "@pwragent/shared/contracts/thread-dependencies";
 
@@ -31,10 +37,14 @@ export type ThreadDependenciesFederationRuntime = {
   };
 };
 
-const FIELDS = [
-  "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
-  "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "repeat", "wakeOn",
-] as const;
+// The viewer selects the owner. The owner never forwards that selection.
+const REQUEST_FIELDS = {
+  action: true, backend: true, threadId: true, turnId: true, compareTurnIds: true, conditions: true, mode: true,
+  onFailure: true, continuation: true, deliver: true, handoff: true, steps: true, holdMerge: true,
+  dependencyId: true, dependencyIds: true, conditionIndex: true, note: true, pullRequest: true,
+  repeat: true, wakeOn: true, includeActivity: true, brief: true, federationTarget: false,
+} satisfies Record<keyof ManageThreadDependenciesRequest, boolean>;
+const FIELDS = Object.entries(REQUEST_FIELDS).filter(([, forward]) => forward).map(([field]) => field);
 
 /**
  * The messaging contact a peer's create carries. It can only narrow the
@@ -68,7 +78,7 @@ export function readFederationThreadDependencyProvenance(value: unknown): Causal
 export function readFederationThreadDependenciesRequest(value: unknown): ManageThreadDependenciesRequest | undefined {
   if (!value || typeof value !== "object") return undefined;
   const request = value as Record<string, unknown>;
-  if (!["create", "list", "cancel", "dismiss", "active", "mark_done"].includes(request.action as string)) return undefined;
+  if (!["create", "list", "cancel", "dismiss", "active", "mark_done", "record_notice", "check_notices", "read_turn"].includes(request.action as string)) return undefined;
   const owned: Record<string, unknown> = {};
   for (const field of FIELDS) if (request[field] !== undefined) owned[field] = request[field];
   return owned as ManageThreadDependenciesRequest;
@@ -137,6 +147,60 @@ function withinPeerTimeout<T>(request: Promise<T>, message = "The peer did not l
     timer = setTimeout(() => reject(new Error(message)), PEER_ACTIVE_TIMEOUT_MS);
   });
   return Promise.race([request, timeout]).finally(() => clearTimeout(timer));
+}
+
+const TURN_FIELDS = {
+  id: true, status: true, rootTurnId: false, startedAt: false, completedAt: false, durationMs: false,
+} satisfies Record<keyof AppServerThreadTurnMetadata, boolean>;
+const turnKeys = Object.entries(TURN_FIELDS).filter(([, forward]) => forward).map(([field]) => field);
+const turnStatuses = {
+  completed: true, failed: true, interrupted: true, cancelled: true, in_progress: true,
+} satisfies Record<NonNullable<AppServerThreadTurnMetadata["status"]>, true>;
+
+function validId(value: unknown): value is string {
+  return typeof value === "string" && Boolean(value.trim()) && value.length <= 2000;
+}
+
+/** Same projection on both sides of the wire. Never pass through a replay entry. */
+export function dependencyTurnSnapshot(value: DependencyTurnSnapshot | undefined): DependencyTurnSnapshot {
+  const invalid = "Invalid Continue After turn snapshot from the owning instance.";
+  if (!value || !Array.isArray(value.turns)
+    || (value.activeTurnId !== undefined && !validId(value.activeTurnId))
+    || (value.ended !== undefined && value.ended !== "settled" && value.ended !== "archived")) throw new Error(invalid);
+  const turns = value.turns.map((turn) => {
+    if (!validId(turn?.id) || (turn.status !== undefined
+      && (typeof turn.status !== "string" || !Object.hasOwn(turnStatuses, turn.status)))) throw new Error(invalid);
+    return Object.fromEntries(turnKeys.filter((field) => Object.hasOwn(turn, field))
+      .map((field) => [field, turn[field as keyof typeof turn]])) as DependencyTurnSnapshot["turns"][number];
+  });
+  if (value.ancestors !== undefined && (!Array.isArray(value.ancestors) || value.ancestors.length > 32)) throw new Error(invalid);
+  const ancestors = value.ancestors?.map((ancestor) => {
+    if (typeof ancestor?.backend !== "string" || !isAppServerBackendKind(ancestor.backend) || !validId(ancestor.threadId)) {
+      throw new Error(invalid);
+    }
+    return { backend: ancestor.backend, threadId: ancestor.threadId };
+  });
+  return { turns, activeTurnId: value.activeTurnId, ended: value.ended, ancestors } satisfies { [K in keyof Required<DependencyTurnSnapshot>]: DependencyTurnSnapshot[K] };
+}
+
+export async function readRemoteDependencyTurn(
+  runtime: ThreadDependenciesFederationRuntime & { connectedOwnerGrants(instanceId: string): readonly FederationCapability[] | undefined },
+  condition: ThreadDependencyCondition,
+  brief = false,
+  compareTurnIds?: string[],
+): Promise<DependencyTurnSnapshot> {
+  const { target, backend, threadId, turnId } = condition;
+  const grants = target && runtime.connectedOwnerGrants(target.instanceId);
+  if (!target || !grants) throw new Error(`Continue After peer ${target?.instanceId} is unknown or disconnected.`);
+  if (!grants.includes("thread_dependency_turns_v1")) throw new Error("Update PwrAgent on the prerequisite's owner to wait on its turns.");
+  if (!grants.includes("event_subscriptions") || !grants.includes("thread_navigation") || !grants.includes("turn_control")) {
+    throw new Error("Remote turn waits require event subscriptions, thread navigation and turn control on the prerequisite's owner.");
+  }
+  const response = await withinPeerTimeout(manageRemoteThreadDependencies({
+    action: "read_turn", backend, threadId, ...(turnId ? { turnId } : {}), ...(brief ? { brief: true } : {}),
+    ...(compareTurnIds?.length ? { compareTurnIds } : {}),
+  }, target, undefined, runtime), "The peer did not answer the Continue After turn read in time.");
+  return dependencyTurnSnapshot(response.turnSnapshot);
 }
 
 /** One runtime's peer snapshots, including requests still within their timeout. */
@@ -227,9 +291,10 @@ export async function appendPeerDependents(
 }
 
 /**
- * Settle on this owner ends the `marked_done` waits other machines keep on
- * its settled threads, through the Mark Done each peer already takes from
- * this owner (recorded there as `peer:<this instance>`). One fresh active
+ * Settle or Archive on this owner ends the `marked_done` waits other machines
+ * keep on those threads, through the Mark Done each peer already takes from
+ * this owner (recorded there as `peer:<this instance>`). `isSettled` names
+ * the ended threads, and `note` may differ per thread to say which ended it. One fresh active
  * listing per connected peer, then one Mark Done per open prerequisite: the
  * work grows with the matching waits, never with the threads settled.
  * `onlyInstanceId` catches up one peer that was offline. Peers are reached
@@ -240,7 +305,8 @@ export async function markPeerWaitsOnSettledThreadsDone(params: {
   runtime: ThreadDependenciesFederationRuntime;
   localInstanceId: string | undefined;
   isSettled: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>;
-  note: string;
+  /** The Mark Done note, or one per thread: Settle and Archive say which ended it. */
+  note: string | ((thread: { backend: string; threadId: string }) => string | Promise<string>);
   onlyInstanceId?: string;
 }): Promise<{ marked: number; failed: number }> {
   const { runtime, localInstanceId, isSettled, note, onlyInstanceId } = params;
@@ -278,7 +344,8 @@ export async function markPeerWaitsOnSettledThreadsDone(params: {
         try {
           await withinPeerTimeout(manageRemoteThreadDependencies({
             action: "mark_done", backend: dependency.backend, threadId: dependency.threadId,
-            dependencyId: dependency.id, conditionIndex, note,
+            dependencyId: dependency.id, conditionIndex,
+            note: typeof note === "string" ? note : await note({ backend: condition.backend, threadId: condition.threadId }),
           }, owner, localInstanceId, runtime), "The peer did not take Mark Done in time.");
           marked += 1;
         } catch {
@@ -290,3 +357,220 @@ export async function markPeerWaitsOnSettledThreadsDone(params: {
   if (marked > 0) invalidatePeerActiveDependencies(runtime, onlyInstanceId);
   return { marked, failed };
 }
+
+/** Whether a connected peer could keep a wait this owner's threads should hear about. */
+export function hasPeerNoticeOwners(runtime: ThreadDependenciesFederationRuntime): boolean {
+  return runtime.connectedPeerTargets().some((peer) => supportsNotices(runtime, peer.target));
+}
+
+function supportsNotices(runtime: ThreadDependenciesFederationRuntime, target: FederationRemoteTarget): boolean {
+  return supports(runtime, target) && runtime.remoteTargetSupportsCapability(target, THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY);
+}
+
+/**
+ * The waits peers keep on this owner's `thread` that it has not been told
+ * about: a waiting `marked_done` condition naming the thread on this
+ * instance, not marked done and with no notice recorded.
+ */
+export function untoldPeerNoticeWaits(
+  peerActive: ReadonlyArray<{ dependency: ThreadDependency; owner: FederationRemoteTarget }>,
+  thread: { backend: string; threadId: string },
+  localInstanceId: string,
+): DependencyPrerequisiteNoticeWait[] {
+  return peerActive.flatMap(({ dependency, owner }) => {
+    if (dependency.status !== "waiting") return [];
+    const conditionIndexes = dependency.conditions.flatMap((condition, index) => {
+      if (condition.when !== "marked_done" || condition.target?.instanceId !== localInstanceId
+        || condition.backend !== thread.backend || condition.threadId !== thread.threadId) return [];
+      const key = JSON.stringify(condition);
+      const entry = dependency.evidence.find((evidence) => JSON.stringify(evidence.condition) === key);
+      return entry?.state === "satisfied" || entry?.notifiedAt !== undefined ? [] : [index];
+    });
+    return conditionIndexes.length ? [{
+      backend: dependency.backend, threadId: dependency.threadId, dependencyId: dependency.id,
+      conditionIndexes, instanceId: owner.instanceId,
+    }] : [];
+  });
+}
+
+/**
+ * The untold waits connected peers that keep notice records hold on this
+ * owner's `thread`, from one fresh listing per such peer.
+ */
+export async function collectUntoldPeerNoticeWaits(
+  runtime: ThreadDependenciesFederationRuntime,
+  thread: { backend: string; threadId: string },
+  localInstanceId: string | undefined,
+): Promise<DependencyPrerequisiteNoticeWait[]> {
+  if (!localInstanceId || !hasPeerNoticeOwners(runtime)) return [];
+  const peerActive = (await collectPeerActiveDependencies(runtime)).filter(({ owner }) => supportsNotices(runtime, owner));
+  return untoldPeerNoticeWaits(peerActive, thread, localInstanceId);
+}
+
+/**
+ * This owner's threads that one connected peer's waits name and have not
+ * told, from a fresh listing of that peer alone: what a reconnect checks.
+ */
+export async function untoldThreadsNamedByPeer(
+  runtime: ThreadDependenciesFederationRuntime,
+  instanceId: string,
+  localInstanceId: string | undefined,
+): Promise<Array<{ backend: string; threadId: string }>> {
+  const peer = runtime.connectedPeerTargets().find((entry) => entry.target.instanceId === instanceId);
+  if (!localInstanceId || !peer || !supportsNotices(runtime, peer.target)) return [];
+  invalidatePeerActiveDependencies(runtime, instanceId);
+  const threads = new Map<string, { backend: string; threadId: string }>();
+  for (const { dependency } of await collectPeerActiveDependencies(runtime, instanceId)) {
+    for (const condition of dependency.conditions) {
+      if (condition.when !== "marked_done" || condition.target?.instanceId !== localInstanceId) continue;
+      const thread = { backend: condition.backend, threadId: condition.threadId };
+      if (untoldPeerNoticeWaits([{ dependency, owner: peer.target }], thread, localInstanceId).length) {
+        threads.set(JSON.stringify([thread.backend, thread.threadId]), thread);
+      }
+    }
+  }
+  return [...threads.values()];
+}
+
+/**
+ * A wait this owner registered names threads on connected peers with
+ * `marked_done`: ask each owner that keeps notice records to check those
+ * threads now. One request per thread, bounded like the listing; a peer that
+ * does not answer catches up when the thread's next turn ends.
+ */
+export async function hintPeerPrerequisiteOwners(
+  runtime: ThreadDependenciesFederationRuntime,
+  dependency: ThreadDependency,
+  localInstanceId: string | undefined,
+): Promise<void> {
+  const threads = new Map<string, { owner: FederationRemoteTarget; backend: string; threadId: string }>();
+  for (const [index, condition] of dependency.conditions.entries()) {
+    const instanceId = condition.target?.instanceId;
+    if (condition.when !== "marked_done" || !instanceId || instanceId === localInstanceId) continue;
+    const entry = dependency.evidence.find((evidence) => JSON.stringify(evidence.condition) === JSON.stringify(dependency.conditions[index]));
+    if (entry?.state === "satisfied" || entry?.notifiedAt !== undefined) continue;
+    const owner: FederationRemoteTarget = { scope: "remote", instanceId };
+    if (!supportsNotices(runtime, owner)) continue;
+    threads.set(JSON.stringify([instanceId, condition.backend, condition.threadId]), { owner, backend: condition.backend, threadId: condition.threadId });
+  }
+  await Promise.all([...threads.values()].map(async ({ owner, backend, threadId }) => {
+    await withinPeerTimeout(manageRemoteThreadDependencies({
+      action: "check_notices", backend: backend as ManageThreadDependenciesRequest["backend"], threadId,
+    }, owner, localInstanceId, runtime), "The peer did not take the notice check in time.").catch(() => undefined);
+  }));
+}
+
+/**
+ * Records on each wait's owner that this owner told its thread. A peer that
+ * refuses or does not answer keeps no record, and its wait is offered again
+ * after the thread's next turn.
+ */
+export async function recordPeerNotices(
+  runtime: ThreadDependenciesFederationRuntime,
+  waits: readonly DependencyPrerequisiteNoticeWait[],
+  localInstanceId: string,
+): Promise<void> {
+  await Promise.all(waits.map(async (wait) => {
+    if (!wait.instanceId) return;
+    const owner: FederationRemoteTarget = { scope: "remote", instanceId: wait.instanceId };
+    for (const conditionIndex of wait.conditionIndexes) {
+      await withinPeerTimeout(manageRemoteThreadDependencies({
+        action: "record_notice", backend: wait.backend as ManageThreadDependenciesRequest["backend"], threadId: wait.threadId,
+        dependencyId: wait.dependencyId, conditionIndex,
+      }, owner, localInstanceId, runtime), "The peer did not record the notice in time.").catch(() => undefined);
+    }
+    invalidatePeerActiveDependencies(runtime, wait.instanceId);
+  }));
+}
+
+/**
+ * The peer notices this owner has sent, by the wait's owner, wait and
+ * condition. A notice whose `record_notice` the peer refused or never
+ * received would otherwise be offered again after the thread's next turn,
+ * and each offer is a turn on that thread. Memory only: after a restart the
+ * peer's own record decides.
+ */
+export class SentPeerNotices {
+  private readonly keys = new Set<string>();
+
+  constructor(private readonly limit = 4096) {}
+
+  /** The waits, keeping only conditions this owner has not told yet. */
+  unsent(waits: readonly DependencyPrerequisiteNoticeWait[]): DependencyPrerequisiteNoticeWait[] {
+    return waits.flatMap((wait) => {
+      const conditionIndexes = wait.conditionIndexes.filter((index) => !this.keys.has(sentPeerNoticeKey(wait, index)));
+      return conditionIndexes.length ? [{ ...wait, conditionIndexes }] : [];
+    });
+  }
+
+  add(waits: readonly DependencyPrerequisiteNoticeWait[]): void {
+    for (const wait of waits) {
+      for (const index of wait.conditionIndexes) {
+        this.keys.add(sentPeerNoticeKey(wait, index));
+        // Oldest first: a wait that old has long been recorded or ended.
+        if (this.keys.size > this.limit) this.keys.delete(this.keys.values().next().value!);
+      }
+    }
+  }
+}
+
+function sentPeerNoticeKey(wait: DependencyPrerequisiteNoticeWait, conditionIndex: number): string {
+  return JSON.stringify([wait.instanceId, wait.backend, wait.threadId, wait.dependencyId, conditionIndex]);
+}
+
+/** The peer waits to put in a notice for this owner's `thread`: untold on their owners, and not sent this run. */
+export async function peerNoticeWaitsToTell(
+  runtime: ThreadDependenciesFederationRuntime,
+  sent: SentPeerNotices,
+  thread: { backend: string; threadId: string },
+  localInstanceId: string | undefined,
+): Promise<DependencyPrerequisiteNoticeWait[]> {
+  return sent.unsent(await collectUntoldPeerNoticeWaits(runtime, thread, localInstanceId).catch(() => []));
+}
+
+/**
+ * After the notice: remember the waits as sent, and record the notice on
+ * each owner without waiting for it, so a slow peer holds up nothing.
+ */
+export function notePeerNoticesSent(
+  runtime: ThreadDependenciesFederationRuntime,
+  sent: SentPeerNotices,
+  waits: readonly DependencyPrerequisiteNoticeWait[],
+  localInstanceId: string,
+): Promise<void> {
+  sent.add(waits);
+  return recordPeerNotices(runtime, waits, localInstanceId).catch(() => undefined);
+}
+
+/**
+ * This owner's threads that a connected peer's untold `marked_done` wait may
+ * name: from that peer's registration hint, or from a reconnect's listing. A
+ * turn end looks up peers only for these, so unrelated turns cost no peer
+ * listing. A thread leaves once a lookup finds nothing left to tell it.
+ * Memory only: every peer reconnects after a restart, and its catch-up
+ * fills this again.
+ */
+export class PeerNamedThreads {
+  private readonly keys = new Set<string>();
+
+  constructor(private readonly limit = 4096) {}
+
+  note(thread: { backend: string; threadId: string }): void {
+    this.keys.delete(namedThreadKey(thread));
+    this.keys.add(namedThreadKey(thread));
+    if (this.keys.size > this.limit) this.keys.delete(this.keys.values().next().value!);
+  }
+
+  has(thread: { backend: string; threadId: string }): boolean {
+    return this.keys.has(namedThreadKey(thread));
+  }
+
+  forget(thread: { backend: string; threadId: string }): void {
+    this.keys.delete(namedThreadKey(thread));
+  }
+}
+
+function namedThreadKey(thread: { backend: string; threadId: string }): string {
+  return JSON.stringify([thread.backend, thread.threadId]);
+}
+

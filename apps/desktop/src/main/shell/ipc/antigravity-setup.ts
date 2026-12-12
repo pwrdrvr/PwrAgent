@@ -1,5 +1,6 @@
 import type { AntigravityBillingDetectionStatus } from "@pwragent/shared/antigravity-billing";
-import { BrowserWindow, clipboard, ipcMain, shell, type WebContents } from "electron";
+import { BrowserWindow, clipboard, ipcMain, type WebContents } from "electron";
+import { openExternal } from "../open-external";
 import { ANTIGRAVITY_SETUP_CHANNEL } from "../../../shared/ipc";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../../shared/antigravity-setup";
 import type { AcpLaunchDescriptor } from "../../acp/acp-launch-descriptor";
@@ -51,7 +52,7 @@ export function registerAntigravitySetupIpc(options: {
     await options.onSignInCompleted?.(verifiedCommand);
   };
   const signIn = new AntigravitySignIn({
-    openExternal: (url) => shell.openExternal(url),
+    openExternal: (url) => openExternal(url),
     onSignInCompleted: async (verifiedCommand) => {
       await notifySignInCompleted(login?.id, verifiedCommand);
     },
@@ -170,7 +171,7 @@ export function registerAntigravitySetupIpc(options: {
     if (request?.action === "check-update") return await checkUpdate(request.force === true);
     if (request?.action === "install") return await install();
     if (request?.action === "install-guide") {
-      await shell.openExternal("https://antigravity.google/docs/cli/tutorial");
+      await openExternal("https://antigravity.google/docs/cli/tutorial");
       return accepted;
     }
     if (!request || !("attemptId" in request) || typeof request.attemptId !== "string"

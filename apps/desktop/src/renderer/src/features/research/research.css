@@ -8,7 +8,7 @@
 .research-notice { color: var(--text-secondary); font-size: 11px; line-height: 1.55; padding: 6px 8px; border-left: 2px solid var(--accent-border); background: var(--bg-panel-hover); border-radius: 4px; }
 .research-error { color: var(--danger-text); font-size: 12px; line-height: 1.5; }
 .research-objective { color: var(--text-primary); font-size: 13px; font-weight: 600; line-height: 1.4; }
-.research-group { margin: 4px 0 0; color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; }
+.research-group { margin: 4px 0 0; color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: var(--font-weight-medium); letter-spacing: 0.08em; text-transform: uppercase; }
 
 /* Buttons and links */
 /* The neutral tone is under `:where` so a modifier always outranks it, including the shared
@@ -54,7 +54,7 @@
 .research-stats > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .research-stats dt { order: 2; color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; }
 .research-stats dd { order: 1; display: flex; flex-direction: column; gap: 3px; color: var(--text-primary); font-size: 13px; font-weight: 600; }
-.research-stats dd .research-muted { font-weight: 400; }
+.research-stats dd .research-muted { font-weight: var(--font-weight-regular); }
 .research-meter { display: flex; gap: 3px; margin-top: 2px; }
 .research-meter i { flex: 1; height: 4px; border-radius: 2px; background: var(--border-strong); }
 .research-meter i.is-on { background: var(--accent); }
@@ -158,7 +158,7 @@ button.research-activity__text:hover { color: var(--accent); }
 /* Harness: discovery snapshot */
 .research-discovery { display: flex; flex-direction: column; gap: 10px; }
 .research-table { width: 100%; border-collapse: collapse; font-size: 11px; }
-.research-table th { padding: 4px 6px; border-bottom: 1px solid var(--border-subtle); color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: 500; text-align: left; }
+.research-table th { padding: 4px 6px; border-bottom: 1px solid var(--border-subtle); color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: var(--font-weight-medium); text-align: left; }
 .research-table td { padding: 6px; border-bottom: 1px solid var(--border-subtle); color: var(--text-primary); vertical-align: top; }
 .research-table .is-number { font-family: var(--font-mono); font-variant-numeric: tabular-nums; text-align: right; }
 .research-table tr.is-selected td { background: var(--bg-row-active); }

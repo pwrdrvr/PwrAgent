@@ -42,7 +42,11 @@ import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardSta
 import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
 import { AccessPicker } from "./AccessPicker";
 import { useNewThreadRecents } from "./useNewThreadRecents";
-import { newThreadRecents, type NewThreadRecent } from "../../lib/model-settings-recents";
+import {
+  newThreadRecentMatchesLaunchpad,
+  newThreadRecents,
+  type NewThreadRecent,
+} from "../../lib/model-settings-recents";
 import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
 import { ThreadHandoffComposerBand } from "../federation/ThreadHandoffProgress";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
@@ -453,6 +457,7 @@ import {
 } from "./composer-command-chip";
 import type { ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
 import { ComposerTiptapInput } from "./ComposerTiptapInput";
+import { ComposerPeekBar } from "./ComposerPeekBar";
 import { ProjectDestinationCombobox } from "./ProjectDestinationCombobox";
 import {
   LaunchpadMachineChip,
@@ -525,7 +530,7 @@ import { useOwnedComposerDraftStore } from "./useOwnedComposerDraftStore";
 import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
-import { useComposerDictation } from "./useComposerDictation";
+import { NO_SPEECH_NOTICE, useComposerDictation } from "./useComposerDictation";
 import {
   composerSavePromptProject,
   slashCommandMatchesText,
@@ -12192,9 +12197,10 @@ function useComposerController(props: ComposerProps) {
             option: pendingOption,
             currentAcpRuntime: props.launchpad.acpRuntime,
           }),
+          { keepFocus: true },
         );
       } else if (props.launchpad.executionMode !== executionMode) {
-        handleLaunchpadPatch({ executionMode });
+        handleLaunchpadPatch({ executionMode }, { keepFocus: true });
       }
       return;
     }
@@ -12647,27 +12653,55 @@ function useComposerController(props: ComposerProps) {
     // A remembered combination is only offered while it still resolves against
     // the owner's current catalog. Recents are disposable, so a dead row is
     // noise rather than a preference worth preserving.
-    const resolvableReviewerRecents = reviewerRecents.filter((recent) => {
-      const summary = reviewerBackendOptions.find(
-        (candidate) => candidate.kind === recent.backend,
-      );
-      if (!summary) {
-        return false;
+    const resolvableReviewerRecents = (() => {
+      const seen = new Set<string>();
+      const rows: ModelSettingsRecent[] = [];
+      for (const recent of reviewerRecents) {
+        const summary = reviewerBackendOptions.find(
+          (candidate) => candidate.kind === recent.backend,
+        );
+        if (!summary) {
+          continue;
+        }
+        const resolvedModel = recent.model
+          ? findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model)
+          : undefined;
+        if (recent.model && !resolvedModel) {
+          continue;
+        }
+        const key = JSON.stringify([
+          recent.backend,
+          resolvedModel?.id ?? recent.model ?? "",
+          recent.reasoningEffort ?? "",
+        ]);
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        rows.push(recent);
       }
-      return (
-        !recent.model
-        || findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model) !== undefined
-      );
-    });
-    // Identity is the list position, not the rendered label: the store dedupes
-    // on a wider tuple than the label shows, so two distinct entries can format
-    // identically.
-    const activeReviewerRecentIndex = resolvableReviewerRecents.findIndex(
-      (recent) =>
-        recent.backend === reviewConfig?.reviewer?.backend
-        && recent.model === reviewConfig?.reviewer?.model
-        && recent.reasoningEffort === reviewConfig?.reviewer?.reasoningEffort,
-    );
+      return rows;
+    })();
+    // Match by resolved model id so a bare Claude id and its Default-window
+    // variant stay highlighted after deduplication.
+    const activeReviewer = reviewConfig?.reviewer;
+    const activeReviewerBackend = activeReviewer
+      ? reviewerBackendOptions.find((candidate) => candidate.kind === activeReviewer.backend)
+      : undefined;
+    const activeReviewerModels = activeReviewerBackend?.launchpadOptions?.models ?? [];
+    const activeReviewerModelId = activeReviewer?.model
+      ? (findOfferedModelOption(activeReviewerModels, activeReviewer.model)?.id ?? activeReviewer.model)
+      : "";
+    const activeReviewerRecentIndex = activeReviewer
+      ? resolvableReviewerRecents.findIndex((recent) => {
+          if (recent.backend !== activeReviewer.backend) return false;
+          const recentModelId = recent.model
+            ? (findOfferedModelOption(activeReviewerModels, recent.model)?.id ?? recent.model)
+            : "";
+          return recentModelId === activeReviewerModelId
+            && (recent.reasoningEffort ?? "") === (activeReviewer.reasoningEffort ?? "");
+        })
+      : -1;
 
     const patchReviewer = (
       build: (current: ModelSettingsRecent | undefined) => ModelSettingsRecent | undefined,
@@ -13837,6 +13871,14 @@ function useComposerController(props: ComposerProps) {
         onDismiss: clearSendError,
       },
       {
+        // The no-speech notice is not a failure; the dictation feedback
+        // row shows it and it leaves on its own.
+        id: "dictation",
+        label: "Dictation failed",
+        message: dictation.error === NO_SPEECH_NOTICE ? undefined : dictation.error,
+        onDismiss: dictation.dismissError,
+      },
+      {
         id: "environment",
         label: "Environment error",
         message: environmentError?.message,
@@ -14684,6 +14726,15 @@ function useComposerController(props: ComposerProps) {
         text={dictation.text}
         error={dictation.error}
         onLevel={dictation.onLevel}
+        held={dictation.held === undefined ? undefined : {
+          text: dictation.held,
+          // The input is read-only for the same states, and the review form
+          // replaces it.
+          canAddToDraft: !preparingSend && !forking && !isReviewComposerOpen,
+          onAddToDraft: dictation.addToDraft,
+          onDiscard: dictation.discardTranscript,
+          desktopApi: props.desktopApi,
+        }}
       />
 
       {tokenMiserConsentCard}
@@ -16169,6 +16220,9 @@ function useComposerController(props: ComposerProps) {
           composer: newThreadRecentLists.composer,
           todoDispatch: newThreadRecentLists.todoDispatch,
           backends: props.backends ?? [],
+          ...(filesystemFederationTarget?.scope === "remote"
+            ? {}
+            : { codexFastAllowed: props.codexFastAllowed }),
         })
       : [];
     const pickRecent = (row: NewThreadRecent): void => {
@@ -16190,10 +16244,14 @@ function useComposerController(props: ComposerProps) {
     };
     // A row is the launchpad's own values, unset ones included.
     const recentSelected = (row: NewThreadRecent): boolean =>
-      providerPickerValue(row.recent.backend, row.recent.model) === providerValue
-      && (row.recent.model ?? "") === (props.launchpad?.model ?? "")
-      && (row.recent.reasoningEffort ?? "") === (props.launchpad?.reasoningEffort ?? "")
-      && row.speed === (backend.kind === "codex" ? selectedSpeed : "standard");
+      newThreadRecentMatchesLaunchpad({
+        row,
+        launchpad: props.launchpad,
+        providerValue,
+        backendKind: backend.kind,
+        modelOptions,
+        speedOptions,
+      });
     return {
       provider: {
         label: providerLabel,
@@ -16246,8 +16304,18 @@ function useComposerController(props: ComposerProps) {
       } : fastOnly ? {
         speed: {
           options: ["standard", "fast"] as CodexSpeed[],
-          value: currentSettings?.fastMode ? "fast" as const : "standard" as const,
-          onChange: (speed: CodexSpeed) => applySettings({ fastMode: speed === "fast" }),
+          value: selectedSpeed === "fast" ? "fast" as const : "standard" as const,
+          onChange: (speed: CodexSpeed) => applySettings(
+            speed === "fast"
+              ? { fastMode: true }
+              : {
+                  fastMode: false,
+                  ...(currentSettings?.serviceTier === "fast"
+                    || currentSettings?.serviceTier === "priority"
+                    ? { serviceTier: undefined }
+                    : {}),
+                },
+          ),
         },
       } : {}),
       // The row stays while the draft matches the default, stating so, so the
@@ -16954,6 +17022,7 @@ function useComposerController(props: ComposerProps) {
                       option,
                       currentAcpRuntime: props.launchpad.acpRuntime,
                     }),
+                    { keepFocus: true },
                   );
                   return;
                 }
@@ -18081,6 +18150,15 @@ function useComposerController(props: ComposerProps) {
             Preparing image attachments…
           </p>
         ) : null}
+        {/* The draft stays on screen and selectable, so this line and the
+            `is-readonly` fill are what tell a sighted operator why a click
+            gets no caret. It sits with the other pre-send status lines,
+            above the box, not inside it. */}
+        {preparingSend ? (
+          <p className="composer__meta" role="status">
+            Preparing to send…
+          </p>
+        ) : null}
         {renderComposerAttachments()}
 
         {uploadingRemoteFileCount > 0 ? (
@@ -18114,6 +18192,15 @@ function useComposerController(props: ComposerProps) {
             {props.pdfAnalysisEnabled !== false
               ? "PDF analysis is on. PwrAgent uses local PDF tools for supported Codex threads and renders bounded page images when needed, preserving visual layout with less input overhead. Turn it off in Settings > General to leave PDFs as normal local-file references."
               : "PDF analysis is off. This PDF will be sent as a normal local-file reference for the model to inspect with code or its own tools."}
+          </p>
+        ) : null}
+
+        {draftHiddenSkills.length ? (
+          <p className="composer__meta" role="status">
+            {draftHiddenSkills.length === 1
+              ? `$${draftHiddenSkills[0]} is hidden`
+              : `$${draftHiddenSkills[0]} and ${draftHiddenSkills.length - 1} more are hidden`}
+            {" "}on this thread by the {profileName} profile. Codex won't load {draftHiddenSkills.length === 1 ? "it" : "them"}. The text is sent as written.
           </p>
         ) : null}
 
@@ -18176,25 +18263,6 @@ function useComposerController(props: ComposerProps) {
             chips. It portals to the body, so where it sits here only decides
             that it outlives the picker. */}
           {skillOriginCard.cardNode}
-          {draftHiddenSkills.length ? (
-            <p className="composer__meta" role="status">
-              {draftHiddenSkills.length === 1
-                ? `$${draftHiddenSkills[0]} is hidden`
-                : `$${draftHiddenSkills[0]} and ${draftHiddenSkills.length - 1} more are hidden`}
-              {" "}on this thread by the {profileName} profile. Codex won't load {draftHiddenSkills.length === 1 ? "it" : "them"}. The text is sent as written.
-            </p>
-          ) : null}
-
-          {/* The draft is deliberately still on screen and still selectable, so
-            the only thing distinguishing it from a live input is this line and
-            the `is-readonly` fill behind it. `aria-readonly` covers assistive
-            tech; nothing else covered a sighted operator, who would otherwise
-            click in, get no caret, and lose the keystrokes silently. */}
-          {preparingSend ? (
-            <p className="composer__meta composer__held-notice" role="status">
-              Message held while checks run. Select and copy still work.
-            </p>
-          ) : null}
 
           {renderComposerAutocomplete()}
         </div>
@@ -18203,6 +18271,18 @@ function useComposerController(props: ComposerProps) {
             child: in Chromium, the row arriving there in the same frame as
             an `@` pick left the input with no box. See `.composer__input-wrap`
             in app.css. The row holds no controls to disable. */}
+        {isReviewComposerOpen ? null : (
+          <ComposerPeekBar
+            inputWrapRef={inputWrapRef}
+            attachmentCount={
+              imageAttachments.length
+              + visibleFileAttachments.length
+              + pdfPreviewReferences.length
+              + remoteFileUploads.uploads.length
+            }
+            onExpand={() => inputRef.current?.focus()}
+          />
+        )}
         {renderComposerDirectoryReferences()}
         {renderComposerFooter()}
         </div>

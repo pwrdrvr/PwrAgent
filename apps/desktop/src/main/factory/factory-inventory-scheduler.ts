@@ -4,6 +4,7 @@ import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 /** Serial across projects and ticks. Recheck ownership across asynchronous reads. */
 export function startFactoryInventoryScheduler(ports: {
   leaseHeld(): boolean;
+  recoverOwner?(): void;
   list(): Promise<FactoryProjectOption[]>;
   mode(key: string): Promise<FactoryAutopilotMode>;
   sync(project: FactoryProjectOption, active: () => boolean): Promise<void>;
@@ -13,9 +14,11 @@ export function startFactoryInventoryScheduler(ports: {
   let stopped = false;
   const active = () => !stopped && ports.leaseHeld();
   async function tick() {
-    if (busy || !active()) return;
+    if (stopped || busy) return;
     busy = true;
     try {
+      ports.recoverOwner?.();
+      if (!active()) return;
       for (const project of await ports.list()) {
         if (!active()) break;
         if (!project.tracked) continue;

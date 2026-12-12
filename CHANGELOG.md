@@ -1,5 +1,35 @@
 # Changelog
 
+## v1.6.19 - 2026-12-12
+
+- Thread Terminal - Dock the terminal on the right and keep the transcript readable alongside it. Empty reasoning rows stay hidden, and live thinking appears in the pending bar.
+- Factory - Get guided setup for your first Local work item and run Factory on a profile with Federation turned off.
+- Continue After - Resolve waits when a prerequisite thread is archived or settled, notify threads that someone is waiting for them to mark work done, and identify PRs whose status cannot be read.
+- Resources - See busy CPUs on the machine chart and how a CPU checkout ended. Let short jobs use spare capacity with a bounded delay for the next queued checkout.
+- Reliability - Prevent scheduled reviews from blocking turn completion, report inline Antigravity API errors, and name affected peers when Archive Settled encounters offline trays.
+
+## v1.6.18 - 2026-12-10
+
+- Appearance and Shortcuts - Choose installed fonts and adjust text size by surface. Configure shortcuts for thread actions.
+- Factory - Connect Atlassian Rovo MCP v2 for Jira tracking and Confluence PRDs. Respect manual Jira moves and show repository policy warnings in Autopilot.
+- Linux - Keep the app responsive while updates wait for the package manager lock. Preserve Debian update authorization across restarts and report when a link or path fails to open.
+- Threads and Dictation - Resume Continue After waits when several PRs pass their checks and explain delays after a wait is satisfied. Keep refused dictation text available to add or discard, and report bulk archive cleanup once.
+- Outpost and Transcripts - Keep model proxies available for contained Outposts. Reduce transcript work while scrolling and better reconcile Antigravity commands after reopening a thread.
+
+## v1.6.17 - 2026-12-09
+
+- Threads - Keep Unpinned reachable after settling the last pinned thread, and let Codex follow-ups proceed when thread listings are stale.
+- Factory and Forge - Preserve focus after purging a Factory item and keep generated branch names valid. Isolate merge preflight checks, report forge cooldowns, and reduce REST requests during watches.
+- Federation and Linear - Avoid duplicate Federation launch notifications and keep simultaneous Linear paste sessions from revoking each other.
+- Settings and Transcript - Keep Settings selects styled consistently, improve card spacing, and align transcript chip labels with surrounding text.
+
+## v1.6.16 - 2026-12-09
+
+- Factory - Adopt work managed outside Factory, scope intake to Linear projects, and search beyond the first 30 projects. Reuse build caches through a bounded worktree pool and support opening pull requests through local delivery.
+- Federation and Outpost - Add projects on remote instances, configure Outpost host policy, and see file-pull permissions in peer settings.
+- Threads - Manage messaging bindings in the sidebar thread card and clean up archived threads in the background. Claude Bash commands start in the thread directory.
+- Settings - See MCP Gateway status at a glance and expand connections as needed. Keep switches aligned at the end of settings rows.
+
 ## v1.6.15 - 2026-12-08
 
 - Factory Setup - Follow guided setup, review dry-run results, check fleet health, and recover stalled work. Go-live confirmation targets the selected project, and receipts link to the corresponding work.

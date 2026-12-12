@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildLiveToolDetails } from "../../renderer/src/features/thread-detail/live-transcript-activity";
 import {
   acpContextWindowFill,
   acpContextWindowNotification,
@@ -9,6 +10,7 @@ import {
   acpTurnCompletedUsageNotification,
   readAcpContextTokens,
 } from "../acp/acp-live-notifications";
+import { AcpSessionReplayNormalizer, acpSessionReplayNormalizerOptions } from "../acp/acp-session-normalizer";
 
 describe("acpToolUpdateNotifications", () => {
   it("exposes the invoked Grok MCP tool and arguments rather than its UseTool wrapper", () => {
@@ -1389,6 +1391,33 @@ describe("acpLiveUpdateNotifications", () => {
         },
       },
     ]);
+  });
+
+  it("projects Antigravity terminal updates under the same live and replay detail ID", () => {
+    const threadId = "session-1";
+    const terminalId = "term-1";
+    const activityId = `acp-terminal:${threadId}:${terminalId}`;
+    const normalizer = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions("acp:antigravity"));
+    const start = { sessionUpdate: "terminal_update", terminalId, command: "pnpm test", cwd: "/repo" };
+    const complete = {
+      ...start,
+      output: { data: Buffer.from("all green", "utf8").toString("base64") },
+      exitStatus: { exitCode: 0 },
+    };
+
+    for (const [index, update] of [start, complete].entries()) {
+      normalizer.apply({ sessionId: threadId, update, receivedAt: index + 1 });
+      const [replay] = normalizer.replay().entries;
+      const [live] = acpLiveUpdateNotifications({ threadId, turnId: "turn-1", update });
+      if (replay?.type !== "activity" || (live?.method !== "item/started" && live?.method !== "item/completed")) {
+        throw new Error("Expected both ACP terminal projections");
+      }
+      const projected = buildLiveToolDetails(live.params.item as Record<string, unknown>, undefined, live.method);
+      expect(replay.id).toBe(activityId);
+      expect(projected.map((detail) => detail.id)).toEqual([activityId]);
+      expect(replay.details.map(({ id, status, command }) => ({ id, status, command })))
+        .toEqual(projected.map(({ id, status, command }) => ({ id, status, command })));
+    }
   });
 
   it("propagates usage_update.cost through readAcpContextTokens and acpContextWindowNotification", () => {

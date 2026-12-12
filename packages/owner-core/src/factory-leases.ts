@@ -158,7 +158,7 @@ export function acquireFactoryExecutionLease(input: {
     if (effectiveExpiry > input.now) {
       return {
         ok: false,
-        reason: `Work item already holds active lease generation ${existing.generation} on ${existing.hostLabel ?? existing.hostInstanceId} until ${effectiveExpiry}.`,
+        reason: `Work item already holds active lease generation ${existing.generation} on ${existing.hostLabel ?? "another host"} until ${effectiveExpiry}.`,
       };
     }
   }
@@ -489,7 +489,7 @@ function applyAbandonedLeaseReclaim(
       ...prevLiveTask,
       status: "cancelled" as const,
       lastUpdatedAt: now,
-      failureReason: `Lease reclaimed (gen ${lease.generation} on ${lease.hostLabel ?? lease.hostInstanceId}): ${reason}`,
+      failureReason: `Lease reclaimed (gen ${lease.generation} on ${lease.hostLabel ?? "the assigned host"}): ${reason}`,
       madeProgress: false,
     }
     : {
@@ -507,7 +507,7 @@ function applyAbandonedLeaseReclaim(
       ...(lease.isContainedOutpost !== undefined ? { isContainedOutpost: lease.isContainedOutpost } : {}),
       leaseGeneration: lease.generation,
       leaseExpiresAt: lease.leaseExpiresAt,
-      failureReason: `Lease reclaimed (gen ${lease.generation} on ${lease.hostLabel ?? lease.hostInstanceId}): ${reason}`,
+      failureReason: `Lease reclaimed (gen ${lease.generation} on ${lease.hostLabel ?? "the assigned host"}): ${reason}`,
       madeProgress: false,
     };
 

@@ -62,6 +62,10 @@ import {
   validateCodexModelProviders,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import {
+  validateOutpostModelProxies,
+  type OutpostModelProxyConfig,
+} from "@pwragent/shared/outpost-model-proxy";
 import { validateLocalModelIds } from "@pwragent/shared/local-model-pricing";
 import {
   MATHOS_PLATFORM_DEFAULT_ORIGIN,
@@ -89,6 +93,7 @@ import {
   parseApiKeyConfigRecords,
   unbindCodexProviderKeysOnOriginChange,
   unbindDecisionLocalKeyOnOriginChange,
+  unbindOutpostModelProxyKeysOnOriginChange,
 } from "./api-keys-config";
 import { parseTelegramConnections, telegramConnectionConfigRows } from "./telegram-connections-config";
 import { normalizeOpenAIDecisionsAccountId } from "@pwragent/shared/openai-decisions";
@@ -104,6 +109,7 @@ import type {
   DesktopTelegramConnection,
   DesktopCodexProfileModel,
   DesktopContextMoonStyle,
+  DesktopTerminalDock,
   DesktopOpenAIDecisionsSettings,
   DesktopFederationMode,
   DesktopGithubEnterpriseHostsSetting,
@@ -130,6 +136,7 @@ import type {
   DesktopSettingsConfigPatch,
   DesktopAgentNotificationPolicy,
   DesktopSpendAlertPolicy,
+  DesktopAppearanceFonts,
   DesktopTextSize,
   DesktopToolOutputAlertPolicy,
   DesktopUpdateChannel,
@@ -147,6 +154,7 @@ import {
   DESKTOP_APPEARANCE_THEME_DEFAULT,
   DESKTOP_TEXT_SIZE_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_TERMINAL_DOCK_DEFAULT,
   DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
   DESKTOP_FEDERATION_MODE_DEFAULT,
   DESKTOP_INTEGRATED_TERMINAL_WINDOWS_SHELL_DEFAULT,
@@ -156,6 +164,10 @@ import {
   isDesktopAppearanceTheme,
   isDesktopTextSize,
   isDesktopContextMoonStyle,
+  isDesktopTerminalDock,
+  isDesktopFontWeight,
+  normalizeDesktopFontFamily,
+  DESKTOP_FONT_WEIGHT_DEFAULT,
   isDesktopCodexProfileModel,
   isDesktopFederationMode,
   isDesktopHotCpuProfileStartDelayMs,
@@ -249,6 +261,7 @@ export type DesktopSettingsConfig = {
     hotCpuProfilingCaptureChromiumTrace?: boolean;
     hotCpuProfilingCaptureHeapSnapshot?: boolean;
     hotCpuProfilingHeapSnapshotLimit?: number;
+    diagnosticCaptureRetentionHours?: number;
     notificationsEnabled?: boolean;
     /** Legacy location used by Token Miser development builds. */
     tokenMiserEnabled?: boolean;
@@ -266,6 +279,9 @@ export type DesktopSettingsConfig = {
       sidebarTextSize?: DesktopTextSize;
       transcriptTextSize?: DesktopTextSize;
       contextMoon?: DesktopContextMoonStyle;
+      terminalDock?: DesktopTerminalDock;
+      /** Only the font keys present and valid in the file. */
+      fonts?: Partial<DesktopAppearanceFonts>;
     };
     markdown?: {
       incrementalRendering?: boolean;
@@ -294,7 +310,6 @@ export type DesktopSettingsConfig = {
     codexAgentToolsNativeIpc?: boolean;
     researchEnabled?: boolean;
     fileOutlineEnabled?: boolean;
-    resourceCheckoutsEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
     tokenMiserPollingReviewsEnabled?: boolean;
     tokenMiserDiagnosticsEnabled?: boolean;
@@ -349,6 +364,7 @@ export type DesktopSettingsConfig = {
     listenHost?: string;
     listenPort?: number;
     compressionEnabled?: boolean;
+    resourceCheckoutsEnabled?: boolean;
     allowRemoteShells?: boolean;
     allowPortForwarding?: boolean;
     allowFilePush?: boolean;
@@ -366,6 +382,7 @@ export type DesktopSettingsConfig = {
     cloudflareAccessServiceAuthEnabled?: boolean;
     cloudflareAccessOAuthEnabled?: boolean;
     cloudflareGatewayEnabled?: boolean;
+    outpostModelProxies?: OutpostModelProxyConfig[];
   };
   messaging?: {
     enabled?: boolean;
@@ -793,6 +810,10 @@ export type LegacySettingRetirement = Readonly<{
 
 const LEGACY_CODEX_TOOL_DISCOVERY = ["experimental", "codex_tool_discovery"] as const;
 const LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION = "1.5.2";
+const LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS = ["experimental", "resource_checkouts_enabled"] as const;
+const LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS_LAST_VERSION = "1.6.19";
+const LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS_SHAPE = "boolean";
+const FEDERATION_RESOURCE_CHECKOUTS = ["federation", "resource_checkouts_enabled"] as const;
 const LEGACY_CAPTURE_HELPER = ["experimental", "token_miser_bounded_helper"] as const;
 const LEGACY_CAPTURE_HELPER_LAST_VERSION = "1.5.2";
 const LEGACY_CAPTURE_HELPER_SHAPE = "excerpt-selector";
@@ -802,6 +823,15 @@ export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
   // The retired selector never authorized either broader inference policy. Both default off.
   { legacy: LEGACY_CAPTURE_HELPER, keptThroughSeries: "1.6" },
   { legacy: LEGACY_CODEX_TOOL_DISCOVERY, keptThroughSeries: "1.6" },
+  {
+    legacy: LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS,
+    keptThroughSeries: "1.7",
+    migrate: (tables) => {
+      if (readBoolean(tables.federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]]) !== undefined) return [];
+      const enabled = readBoolean(tables.experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]);
+      return enabled === undefined ? [] : [{ op: "set", path: FEDERATION_RESOURCE_CHECKOUTS, value: enabled }];
+    },
+  },
   // PwrAgent retired its custom Grok Build fork in favor of SpaceXAI's official release.
   { legacy: LEGACY_GROK_MANAGED_BUILDS, keptThroughSeries: "1.6" },
   { legacy: LEGACY_GROK_MANAGED_BUILD_CHANNEL, keptThroughSeries: "1.6" },
@@ -1335,12 +1365,6 @@ export function desktopSettingsPatchToEdits(
   if (patch.experimental?.fileOutlineEnabled !== undefined) {
     set(["experimental", "file_outline_enabled"], patch.experimental.fileOutlineEnabled);
   }
-  if (patch.experimental?.resourceCheckoutsEnabled !== undefined) {
-    set(
-      ["experimental", "resource_checkouts_enabled"],
-      patch.experimental.resourceCheckoutsEnabled,
-    );
-  }
   if (patch.apiKeys?.keys !== undefined) {
     edits.push(...apiKeyConfigTableEdits(patch.apiKeys.keys));
   }
@@ -1509,6 +1533,60 @@ export function desktopSettingsPatchToEdits(
     }
   }
 
+  const fontsPatch = patch.general?.appearance?.fonts;
+  if (fontsPatch) {
+    // Each key is written only when it differs from its default, so a
+    // profile that never picked a font carries no font keys. A family that
+    // fails the shared gate is written as the default (deleted), never
+    // stored as typed.
+    const writeFontKey = (
+      key: string,
+      value: string | undefined,
+      defaultValue: string,
+    ): void => {
+      if (value === undefined) return;
+      if (value === defaultValue) {
+        edits.push({ op: "delete", path: ["general", "appearance", key] });
+      } else {
+        set(["general", "appearance", key], value);
+      }
+    };
+    writeFontKey(
+      "interface_font",
+      fontsPatch.interfaceFamily === undefined
+        ? undefined
+        : normalizeDesktopFontFamily(fontsPatch.interfaceFamily),
+      "",
+    );
+    writeFontKey(
+      "interface_font_weight",
+      fontsPatch.interfaceWeight,
+      DESKTOP_FONT_WEIGHT_DEFAULT,
+    );
+    writeFontKey(
+      "interface_text_size",
+      fontsPatch.interfaceTextSize,
+      DESKTOP_TEXT_SIZE_DEFAULT,
+    );
+    writeFontKey(
+      "editor_font",
+      fontsPatch.editorFamily === undefined
+        ? undefined
+        : normalizeDesktopFontFamily(fontsPatch.editorFamily),
+      "",
+    );
+    writeFontKey(
+      "editor_font_weight",
+      fontsPatch.editorWeight,
+      DESKTOP_FONT_WEIGHT_DEFAULT,
+    );
+    writeFontKey(
+      "editor_text_size",
+      fontsPatch.editorTextSize,
+      DESKTOP_TEXT_SIZE_DEFAULT,
+    );
+  }
+
   if (patch.general?.appearance?.contextMoon !== undefined) {
     if (
       patch.general.appearance.contextMoon
@@ -1522,6 +1600,21 @@ export function desktopSettingsPatchToEdits(
       set(
         ["general", "appearance", "context_moon"],
         patch.general.appearance.contextMoon,
+      );
+    }
+  }
+
+  if (patch.general?.appearance?.terminalDock !== undefined) {
+    // The default is not written, so a later default change reaches it.
+    if (patch.general.appearance.terminalDock === DESKTOP_TERMINAL_DOCK_DEFAULT) {
+      edits.push({
+        op: "delete",
+        path: ["general", "appearance", "terminal_dock"],
+      });
+    } else {
+      set(
+        ["general", "appearance", "terminal_dock"],
+        patch.general.appearance.terminalDock,
       );
     }
   }
@@ -1790,6 +1883,19 @@ export function desktopSettingsPatchToEdits(
   if (patch.federation?.compressionEnabled !== undefined) {
     set(["federation", "compression_enabled"], patch.federation.compressionEnabled);
   }
+  if (patch.federation?.resourceCheckoutsEnabled !== undefined) {
+    const enabled = patch.federation.resourceCheckoutsEnabled;
+    set(FEDERATION_RESOURCE_CHECKOUTS, enabled);
+    if (readBoolean(currentTables.experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]) !== undefined) {
+      set(LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS, enabled);
+      edits.push({
+        op: "ensureCommentBefore",
+        path: LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS,
+        marker: `${LEGACY_SETTINGS_MARKER} key=${LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]} `,
+        comment: `# ${LEGACY_SETTINGS_MARKER} key=${LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]} shape=${LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS_SHAPE} used_through=${LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS_LAST_VERSION} kept_for_older_clients`,
+      });
+    }
+  }
   if (patch.federation?.listenPort !== undefined) {
     if (patch.federation.listenPort === 0) {
       edits.push({ op: "delete", path: ["federation", "listen_port"] });
@@ -1894,6 +2000,13 @@ export function desktopSettingsPatchToEdits(
         path: ["federation", "cloudflare_access_oauth_enabled"],
       });
     }
+  }
+  if (patch.federation?.outpostModelProxies !== undefined) {
+    const validated = unbindOutpostModelProxyKeysOnOriginChange(
+      validateOutpostModelProxies(patch.federation.outpostModelProxies),
+      currentTables?.["federation"]?.outpost_model_proxies,
+    );
+    edits.push(...outpostModelProxyTableEdits(validated));
   }
 
   if (patch.messaging?.inputDebounceMs !== undefined) {
@@ -2873,6 +2986,7 @@ function normalizeDesktopConfig(
       hotCpuProfilingHeapSnapshotLimit: readNumber(
         general?.hot_cpu_profiling_heap_snapshot_limit,
       ),
+      diagnosticCaptureRetentionHours: readNumber(general?.diagnostic_capture_retention_hours),
       notificationsEnabled: readBoolean(general?.notifications_enabled),
       toolOutputAlerts: {
         outputCapHitsEnabled: readBoolean(
@@ -2936,6 +3050,8 @@ function normalizeDesktopConfig(
           generalAppearance?.transcript_text_size,
         ),
         contextMoon: readContextMoonStyle(generalAppearance?.context_moon),
+        terminalDock: readTerminalDock(generalAppearance?.terminal_dock),
+        fonts: readAppearanceFonts(generalAppearance),
       },
       // The current key wins; a profile last saved by an older build still
       // holds its choice under [experimental].
@@ -2991,9 +3107,6 @@ function normalizeDesktopConfig(
       codexAgentToolsNativeIpc: readBoolean(experimental?.codex_agent_tools_native_ipc),
       researchEnabled: readBoolean(experimental?.research_enabled),
       fileOutlineEnabled: readBoolean(experimental?.file_outline_enabled),
-      resourceCheckoutsEnabled: readBoolean(
-        experimental?.resource_checkouts_enabled,
-      ),
       codexDefaultModeRequestUserInput: readBoolean(
         experimental?.codex_default_mode_request_user_input,
       ),
@@ -3052,6 +3165,8 @@ function normalizeDesktopConfig(
       listenHost: readString(federation?.listen_host),
       listenPort: readNumber(federation?.listen_port),
       compressionEnabled: readBoolean(federation?.compression_enabled),
+      resourceCheckoutsEnabled: readBoolean(federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]])
+        ?? readBoolean(experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]),
       allowRemoteShells: readBoolean(federation?.allow_remote_shells),
       allowPortForwarding: readBoolean(federation?.allow_port_forwarding),
       allowFilePush: readBoolean(federation?.allow_file_push),
@@ -3075,6 +3190,9 @@ function normalizeDesktopConfig(
       ),
       cloudflareAccessOAuthEnabled: readBoolean(
         federation?.cloudflare_access_oauth_enabled,
+      ),
+      outpostModelProxies: readOutpostModelProxies(
+        federation?.outpost_model_proxies,
       ),
     },
     messaging: {
@@ -3593,6 +3711,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     config.general?.hotCpuProfilingCaptureHeapSnapshot;
   const hotCpuProfilingHeapSnapshotLimit =
     config.general?.hotCpuProfilingHeapSnapshotLimit;
+  const diagnosticCaptureRetentionHours = config.general?.diagnosticCaptureRetentionHours;
   const confirmQuitWithInProgressThreads =
     config.general?.confirmQuitWithInProgressThreads;
   const attentionPromoteOnTurnEnd = config.general?.attentionPromoteOnTurnEnd;
@@ -3629,6 +3748,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     hotCpuProfilingCaptureChromiumTrace !== undefined ||
     hotCpuProfilingCaptureHeapSnapshot !== undefined ||
     hotCpuProfilingHeapSnapshotLimit !== undefined ||
+    diagnosticCaptureRetentionHours !== undefined ||
     confirmQuitWithInProgressThreads !== undefined ||
     attentionPromoteOnTurnEnd !== undefined ||
     pinnedThreadsOnTop !== undefined ||
@@ -3678,6 +3798,9 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     if (hotCpuProfilingHeapSnapshotLimit !== undefined) {
       pruned.general.hotCpuProfilingHeapSnapshotLimit =
         hotCpuProfilingHeapSnapshotLimit;
+    }
+    if (diagnosticCaptureRetentionHours !== undefined) {
+      pruned.general.diagnosticCaptureRetentionHours = diagnosticCaptureRetentionHours;
     }
     if (confirmQuitWithInProgressThreads !== undefined) {
       pruned.general.confirmQuitWithInProgressThreads =
@@ -4115,10 +4238,44 @@ function readTextSize(
     : undefined;
 }
 
+/** Each font key on its own: one malformed key keeps its default and
+ *  leaves the others as written. */
+function readAppearanceFonts(
+  table: Record<string, TomlScalar> | undefined,
+): Partial<DesktopAppearanceFonts> | undefined {
+  if (!table) return undefined;
+  const fonts: Partial<DesktopAppearanceFonts> = {};
+  const interfaceFamily = normalizeDesktopFontFamily(table.interface_font);
+  if (interfaceFamily) fonts.interfaceFamily = interfaceFamily;
+  const editorFamily = normalizeDesktopFontFamily(table.editor_font);
+  if (editorFamily) fonts.editorFamily = editorFamily;
+  const interfaceWeight = table.interface_font_weight;
+  if (typeof interfaceWeight === "string" && isDesktopFontWeight(interfaceWeight)) {
+    fonts.interfaceWeight = interfaceWeight;
+  }
+  const interfaceTextSize = readTextSize(table.interface_text_size);
+  if (interfaceTextSize) fonts.interfaceTextSize = interfaceTextSize;
+  const editorWeight = table.editor_font_weight;
+  if (typeof editorWeight === "string" && isDesktopFontWeight(editorWeight)) {
+    fonts.editorWeight = editorWeight;
+  }
+  const editorTextSize = readTextSize(table.editor_text_size);
+  if (editorTextSize) fonts.editorTextSize = editorTextSize;
+  return Object.keys(fonts).length > 0 ? fonts : undefined;
+}
+
 function readContextMoonStyle(
   value: TomlScalar | undefined,
 ): DesktopContextMoonStyle | undefined {
   return typeof value === "string" && isDesktopContextMoonStyle(value)
+    ? value
+    : undefined;
+}
+
+function readTerminalDock(
+  value: TomlScalar | undefined,
+): DesktopTerminalDock | undefined {
+  return typeof value === "string" && isDesktopTerminalDock(value)
     ? value
     : undefined;
 }
@@ -5191,6 +5348,7 @@ function readCodexModelProviders(
       id,
       name: entry.name,
       baseUrl: entry.base_url,
+      managedByGateway: entry.managed_by_gateway,
       ...(entry.models === undefined ? {} : { models: entry.models }),
       ...(entry.discover_models === undefined ? {} : { discoverModels: entry.discover_models }),
       ...(entry.local === undefined ? {} : { local: entry.local }),
@@ -5304,6 +5462,7 @@ function codexModelProviderTableEdits(
     id: provider.id,
     name: provider.name,
     base_url: provider.baseUrl,
+    ...(provider.managedByGateway ? { managed_by_gateway: provider.managedByGateway } : {}),
     ...(provider.models?.length ? { models: provider.models } : {}),
     ...(provider.discoverModels === undefined ? {} : { discover_models: provider.discoverModels }),
     ...(provider.local ? { local: true } : {}),
@@ -5341,6 +5500,59 @@ function codexModelProviderTableEdits(
     metadataRows.length
       ? { op: "setTableArray", path: ["models", "codex", "provider_model_metadata"], value: metadataRows }
       : { op: "deleteTableArray", path: ["models", "codex", "provider_model_metadata"] },
+  ];
+}
+
+function readOutpostModelProxies(
+  value: unknown,
+): OutpostModelProxyConfig[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error("federation.outpost_model_proxies must be a table array.");
+  }
+  const rows = validateOutpostModelProxies(value.map((row) => {
+    const entry = row && typeof row === "object" && !Array.isArray(row)
+      ? row as Record<string, unknown>
+      : {};
+    return {
+      id: entry.id,
+      name: entry.name,
+      ...(entry.enabled === undefined ? {} : { enabled: entry.enabled }),
+      authorizedPeerId: entry.authorized_peer_id,
+      additionalPeerIds: entry.additional_peer_ids,
+      allOutposts: entry.all_outposts,
+      codexProviderId: entry.codex_provider_id,
+      upstreamUrl: entry.upstream_url,
+      ...(entry.listen_host === undefined ? {} : { listenHost: entry.listen_host }),
+      ...(entry.listen_port === undefined ? {} : { listenPort: entry.listen_port }),
+      ...(entry.api_key_id === undefined ? {} : { apiKeyId: entry.api_key_id }),
+      ...(entry.placeholder_fingerprint === undefined
+        ? {}
+        : { placeholderFingerprint: entry.placeholder_fingerprint }),
+    };
+  }));
+  return rows.length > 0 ? rows : undefined;
+}
+
+function outpostModelProxyTableEdits(
+  proxies: readonly OutpostModelProxyConfig[],
+): TomlEdit[] {
+  const rows = proxies.map((proxy) => ({
+    id: proxy.id,
+    name: proxy.name,
+    ...(proxy.enabled === false ? { enabled: false } : {}),
+    ...(proxy.allOutposts ? { all_outposts: true } : { authorized_peer_id: proxy.authorizedPeerId }),
+    ...(proxy.additionalPeerIds?.length ? { additional_peer_ids: proxy.additionalPeerIds } : {}),
+    ...(proxy.codexProviderId ? { codex_provider_id: proxy.codexProviderId } : { upstream_url: proxy.upstreamUrl }),
+    ...(proxy.listenHost ? { listen_host: proxy.listenHost } : {}),
+    ...(proxy.listenPort !== undefined ? { listen_port: proxy.listenPort } : {}),
+    ...(proxy.apiKeyId ? { api_key_id: proxy.apiKeyId } : {}),
+    ...(proxy.placeholderFingerprint ? { placeholder_fingerprint: proxy.placeholderFingerprint } : {}),
+  }));
+  return [
+    rows.length
+      ? { op: "setTableArray", path: ["federation", "outpost_model_proxies"], value: rows }
+      : { op: "deleteTableArray", path: ["federation", "outpost_model_proxies"] },
   ];
 }
 

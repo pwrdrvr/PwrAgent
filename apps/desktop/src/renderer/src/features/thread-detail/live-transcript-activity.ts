@@ -1,4 +1,5 @@
 import { canHaveCommandActions, firstReplayDetailId } from "../../lib/activity-detail-match";
+import { liveSleepOutcomeWork } from "../../lib/live-sleep-outcome-work";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
 import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
@@ -40,6 +41,7 @@ import {
   type AppServerThreadActivityDetail,
   type AppServerThreadActivityEntry,
   type AppServerThreadCommandDetail,
+  type AppServerThreadEntry,
   type AppServerThreadImagePart,
   type AppServerThreadSubAgentCallDetail,
   type AppServerThreadTurnMetadata,
@@ -48,6 +50,7 @@ import {
   codexItemTimes,
   buildCodexImageGenerationDetail,
   buildCodexSleepDetail,
+  cancelCodexSleepDetail,
 } from "@pwragent/shared/codex-protocol-items";
 import {
   extractCodexBrowserUseDetail,
@@ -995,6 +998,19 @@ export function isTerminalActivityStatus(
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
+/**
+ * Settle an unfinished detail as cancelled at the end of its turn. A Codex
+ * sleep that ends with its turn was cut short, so it no longer names the
+ * duration it asked for.
+ */
+export function cancelUnfinishedActivityDetail(
+  detail: AppServerThreadActivityDetail,
+): AppServerThreadActivityDetail {
+  return detail.sleep
+    ? cancelCodexSleepDetail(detail)
+    : { ...detail, status: "cancelled" };
+}
+
 export function summarizeActivityStatus(
   details: AppServerThreadActivityDetail[]
 ): AppServerThreadActivityEntry["status"] {
@@ -1357,6 +1373,74 @@ function isGenericCommandLabel(value: string): boolean {
   );
 }
 
+function withLiveSleepOutcome(
+  replayed: AppServerThreadActivityDetail,
+  live: AppServerThreadActivityDetail,
+): AppServerThreadActivityDetail {
+  return {
+    ...replayed,
+    label: live.label,
+    ...(live.status ? { status: live.status } : {}),
+    sleep: live.sleep ?? {},
+  };
+}
+
+function sleepOutcomeKey(entry: AppServerThreadActivityEntry, detail: AppServerThreadActivityDetail): string {
+  return `${entry.turn?.id ?? ""}\u0000${detail.id}`;
+}
+
+/**
+ * A history read cannot say how a sleep ended: its detail is marked
+ * `replayed` and says only what was requested. Carries the end the renderer
+ * saw live (Codex's item/completed, or the turn ending first) onto it, keyed
+ * by turn and item so a reused item id in another turn never borrows it. A
+ * history without a replayed sleep costs one pass; otherwise each row is read
+ * at most three times.
+ */
+export function preserveLiveSleepOutcomes(
+  replayEntries: AppServerThreadEntry[],
+  liveEntries: readonly AppServerThreadEntry[],
+): AppServerThreadEntry[] {
+  let replayedKeys: Set<string> | undefined;
+  for (const entry of replayEntries) {
+    liveSleepOutcomeWork.rowReads += 1;
+    if (entry.type !== "activity") continue;
+    for (const detail of entry.details) {
+      if (detail.sleep?.replayed) (replayedKeys ??= new Set()).add(sleepOutcomeKey(entry, detail));
+    }
+  }
+  if (!replayedKeys) return replayEntries;
+  const outcomes = new Map<string, AppServerThreadActivityDetail>();
+  for (const entry of liveEntries) {
+    liveSleepOutcomeWork.rowReads += 1;
+    if (entry.type !== "activity") continue;
+    for (const detail of entry.details) {
+      if (!detail.sleep || detail.sleep.replayed || !isTerminalActivityStatus(detail.status)) continue;
+      const key = sleepOutcomeKey(entry, detail);
+      if (replayedKeys.has(key)) outcomes.set(key, detail);
+    }
+  }
+  if (outcomes.size === 0) return replayEntries;
+  return replayEntries.map((entry) => {
+    liveSleepOutcomeWork.rowReads += 1;
+    if (entry.type !== "activity") return entry;
+    let changed = false;
+    const details = entry.details.map((detail) => {
+      const live = detail.sleep?.replayed ? outcomes.get(sleepOutcomeKey(entry, detail)) : undefined;
+      if (!live) return detail;
+      changed = true;
+      return withLiveSleepOutcome(detail, live);
+    });
+    if (!changed) return entry;
+    return {
+      ...entry,
+      ...summarizeActivityLifecycle(details),
+      summary: details.length === 1 ? details[0]!.label : entry.summary,
+      details,
+    };
+  });
+}
+
 export function mergeActivityDetails(
   current: AppServerThreadActivityDetail[],
   next: AppServerThreadActivityDetail[],
@@ -1387,6 +1471,26 @@ export function mergeActivityDetails(
       if (detail.artifact && !detail.command) {
         merged[existingIndex] = detail;
         continue;
+      }
+      if (detail.sleep && existing?.sleep) {
+        // A replayed sleep says only what was requested; how the sleep ended,
+        // as seen live, outranks it in either direction.
+        if (detail.sleep.replayed && !existing.sleep.replayed && isTerminalActivityStatus(existing.status)) {
+          continue;
+        }
+        if (!detail.sleep.replayed && existing.sleep.replayed) {
+          // A start says nothing about how a replayed sleep ended.
+          if (isTerminalActivityStatus(detail.status)) {
+            merged[existingIndex] = withLiveSleepOutcome(existing, detail);
+          }
+          continue;
+        }
+        // A cancelled sleep is the renderer's own inference from a start seen
+        // after its turn ended, which a forgotten key can repeat. It never
+        // outranks the end Codex already reported.
+        if (detail.status === "cancelled" && existing.status === "completed" && !existing.sleep.replayed) {
+          continue;
+        }
       }
       const existingTerminal = isTerminalActivityStatus(existing?.status);
       const incomingRegressesStatus =

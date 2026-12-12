@@ -2132,6 +2132,9 @@ function labelForOrigin(origin: AppServerThreadMessageOrigin): string {
   if (origin.kind === "pwragent" && origin.systemReason === "thread-handoff") {
     return "PwrAgent System - Handoff";
   }
+  if (origin.kind === "pwragent" && origin.systemReason === "dependency-notice") {
+    return "PwrAgent System - Continue After";
+  }
   if (origin.kind === "pwragent" && origin.systemReason === "monitor-job-suggestion") {
     return "PwrAgent System - Monitor Job Suggestion";
   }

@@ -49,6 +49,7 @@ it("agrees with owner items after generated local/remote changes, seen marks and
       const dependencies = new Map(states.flatMap((state, i) => state.dependency
         ? [[threadDependencyIndicatorKey("codex", "same", i ? "peer" : undefined), {
           count: 1, label: "Merge held", alert: false, tooltip: "Contrived merge wait", mergeHeld: true,
+          card: { after: true, lead: "Contrived merge wait", more: 0 },
         }] as const] : []));
       return <ThreadTodoCountsContext.Provider value={todos}>
         <OperatorWaitsContext.Provider value={ready ? { waitsByThreadKey: waits, seenKeys, openWait } : undefined}>

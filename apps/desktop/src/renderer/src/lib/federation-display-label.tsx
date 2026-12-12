@@ -79,3 +79,16 @@ export function useFederationInstanceNameLookup(): (
     [labels],
   );
 }
+
+/** Older peers and nested failures can still send routing IDs in plain
+ * text. Resolve them at display time, preserving the original for Copy. */
+export function useFederationErrorText() {
+  const lookup = useFederationInstanceNameLookup();
+  return useCallback((message: string) => message.replace(
+    /\bpwr_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/gi,
+    (id) => {
+      const name = lookup(id, "Unknown peer").label;
+      return name === id ? "Unknown peer" : name;
+    },
+  ), [lookup]);
+}

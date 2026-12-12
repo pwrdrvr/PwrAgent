@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { wcagWithExtraRules } from "./axe-audit";
 
 // The real Files window (files-window-fixture.tsx) with a retained thread
 // attachment selected: its folder is far longer than its name.
@@ -29,16 +30,14 @@ for (const theme of ["dark", "light"] as const) {
       id: violation.id,
       targets: violation.nodes.map((node) => node.target.join(" ")),
     }));
-    const wcag = await new AxeBuilder({ page })
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+    const results = await new AxeBuilder({ page })
+      .withRules(wcagWithExtraRules(WINDOW_RULES))
       .analyze();
-    expect(summarize(wcag.violations)).toEqual([]);
-    const landmarks = await new AxeBuilder({ page }).withRules(WINDOW_RULES).analyze();
-    expect(landmarks.passes.map((rule) => rule.id)).toEqual(expect.arrayContaining([
+    expect(results.passes.map((rule) => rule.id)).toEqual(expect.arrayContaining([
       "label-content-name-mismatch",
       "landmark-main-is-top-level",
     ]));
-    expect(summarize(landmarks.violations)).toEqual([]);
+    expect(summarize(results.violations)).toEqual([]);
   });
 }
 

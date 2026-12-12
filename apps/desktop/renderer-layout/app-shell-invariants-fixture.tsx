@@ -515,6 +515,7 @@ function AppShellInvariantsApp() {
                   <SettingsSectionStack aria-label="General settings" paneId="general">
                     <SettingsSection eyebrow="App" sectionId="appearance" title="Appearance">
                       <SettingsField
+                        layout="trailing"
                         control={(
                           <SettingsSwitch
                             checked={darkModeEnabled}
@@ -526,6 +527,7 @@ function AppShellInvariantsApp() {
                         sub="Match the dark workbench theme across every window."
                       />
                       <SettingsField
+                        layout="trailing"
                         control={(
                           <Select
                             aria-label="Default provider"

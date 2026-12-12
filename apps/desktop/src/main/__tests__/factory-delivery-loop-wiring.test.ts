@@ -166,6 +166,51 @@ describe("factory-delivery-loop-linear adapter", () => {
     expect(projects).toEqual({ projects: [{ id: "p-1", name: "Aster" }, { id: "p-2", name: "Billing" }] });
   });
 
+  it("keeps concurrent Linear sessions alive across separate clients sharing a broker", async () => {
+    const grants = new Map<string, { revoked: boolean }>();
+    let openedCount = 0;
+    let announceBothOpened!: () => void;
+    const bothOpened = new Promise<void>((resolve) => { announceBothOpened = resolve; });
+    let announceClose!: () => void;
+    const firstClose = new Promise<void>((resolve) => { announceClose = resolve; });
+    const sharedProvider = {
+      listConnections: async () => [makeLinearConnection({ id: "linear" })],
+      openSession: async ({ connectionId, scopeKey }: { connectionId: string; scopeKey: string }) => {
+        const key = `${connectionId}:${scopeKey}`;
+        const grant = grants.get(key) ?? { revoked: false };
+        grants.set(key, grant);
+        openedCount += 1;
+        if (openedCount === 2) announceBothOpened();
+        return {
+          listToolNames: async () => ["list_teams", "list_projects"],
+          callTool: async (name: string) => {
+            await (name === "list_projects" ? firstClose : bothOpened);
+            if (grant.revoked) throw new Error("MCP bridge grant was revoked.");
+            return name === "list_teams"
+              ? mcpJson({ teams: [{ key: "AST", name: "Aster" }] })
+              : mcpJson({ projects: [{ id: "p-1", name: "Aster" }] });
+          },
+          close: () => {
+            grant.revoked = true;
+            grants.delete(key);
+            announceClose();
+          },
+        };
+      },
+    };
+    const firstClient = createFactoryDeliveryLoopLinearClient(sharedProvider);
+    const secondClient = createFactoryDeliveryLoopLinearClient(sharedProvider);
+    const signal = new AbortController().signal;
+
+    const [teams, projects] = await Promise.all([
+      firstClient.readScopeOptions!(undefined, signal),
+      secondClient.readScopeOptions!("AST", signal),
+    ]);
+
+    expect(teams).toEqual({ teams: [{ key: "AST", name: "Aster" }] });
+    expect(projects).toEqual({ projects: [{ id: "p-1", name: "Aster" }] });
+  });
+
   it("maps Linear states, parses blockedBy relations, selects ready connections, and closes MCP sessions", async () => {
     expect(mapLinearStateToDeliveryLoopState("In Progress")).toBe("in_progress");
     expect(mapLinearStateToDeliveryLoopState("Ready for Owner Review")).toBe("ready_for_owner_review");
@@ -700,6 +745,7 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
         disarmAutoMerge: async () => undefined,
         armAutoMerge: async () => undefined,
       },
+      resolveOpenPrAuthority: async () => "ask",
       dispatchThread: async ({ workMode, prompt }) => {
         dispatchedThreads.push({ workMode, prompt });
         return { threadId: "codex-thread-1", hostLabel: "mac-studio" };
@@ -754,6 +800,8 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(await runtime.runScheduledSweep()).toBe(1);
     expect(dispatchedThreads).toHaveLength(1);
     expect(dispatchedThreads[0]?.workMode).toBe("worktree");
+    expect(dispatchedThreads[0]?.prompt).toContain("The operator opens new pull requests");
+    expect(dispatchedThreads[0]?.prompt).not.toContain("open or update a pull request");
     expect(linearTransitions).toEqual([{ issueId: "iss-1", nextState: "in_progress" }]);
     const storedAfterLive = store.listIssues(projectKey);
     expect(storedAfterLive[0]?.liveTask?.taskId).toBe("codex-thread-1");
@@ -2515,6 +2563,33 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     });
     expect(readCount).toBe(2);
   });
+});
+
+it("checks Factory ownership after GitHub node lookup and transport admission before arming auto-merge", async () => {
+  const repo: ForgeRepository = { provider: "github", host: "github.com", owner: "example", repo: "aster" };
+  const sendMutation = vi.fn();
+  let held = true;
+  const client = createFactoryDeliveryLoopGithubClient({
+    resolveRepository: async () => repo,
+    requireAutoMergeOwner: () => {
+      if (!held) throw new Error("Factory owner changed");
+    },
+    requestGithub: async (_repo, request) => {
+      const query = (request.body as { query: string }).query;
+      if (!query.includes("enablePullRequestAutoMerge")) {
+        return { data: { repository: { pullRequest: { id: "PR_1" } } } };
+      }
+      await Promise.resolve(); // The production transport waits for admission and credentials here.
+      held = false;
+      request.beforeDispatch?.();
+      sendMutation();
+      return { data: { enablePullRequestAutoMerge: { pullRequest: { number: 1 } } } };
+    },
+  });
+  await expect(client.armAutoMerge({
+    projectKey: "directory:/example/aster", prNumber: 1, headOid: "a".repeat(40),
+  })).rejects.toThrow("Factory owner changed");
+  expect(sendMutation).not.toHaveBeenCalled();
 });
 
 it("reads every open PR page and retains only linked tracker identifiers from PR bodies", async () => {

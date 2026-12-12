@@ -69,6 +69,7 @@ import { FederationRouter } from "../federation/federation-router";
 import type { FederationGatewayConnection } from "../federation/federation-transport";
 import { replacementPages } from "../federation/federation-replacement-pages";
 import { FEDERATION_EVENT_STREAM_METHOD } from "../federation/federation-event-stream";
+import { RemoteTurnWatches, remoteTurnHint } from "../app-server/thread-dependency-remote-turns";
 import { appendPeerDependents, collectPeerActiveDependencies } from "../app-server/thread-dependencies-federation";
 import * as containment from "../member-containment";
 import * as appState from "../state/app-state";
@@ -532,23 +533,19 @@ describe("DesktopFederationRuntime", () => {
     }));
   });
 
-  it("identifies local and disconnected navigation owners and falls back to the exact peer ID", () => {
-    const settings = vi.spyOn(desktopSettingsSingleton, "getDesktopSettingsService").mockReturnValue({
-      readFederationConfig: () => ({ instanceLabel: "Fixture Desktop" }),
-    } as unknown as ReturnType<typeof desktopSettingsSingleton.getDesktopSettingsService>);
+  it("names local, disconnected and unknown navigation owners without exposing IDs", () => {
     const runtime = new DesktopFederationRuntime();
     const harness = runtime as unknown as RuntimeHarness;
     harness.localInstanceId = "pwr_local";
     const initialized = vi.spyOn(appState, "isAppStateInitialized").mockReturnValue(false);
     harness.remotePeerDirectory.set("pwr_remote", { id: "pwr_remote", label: "Fixture Laptop", status: "disconnected" });
     try {
-      expect(runtime.navigationActionOwnerLabel()).toBe("Fixture Desktop (pwr_local, local)");
+      expect(runtime.navigationActionOwnerLabel()).toBe("this machine");
       expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_remote" }))
-        .toBe("Fixture Laptop (pwr_remote)");
-      expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_missing" })).toBe("pwr_missing");
+        .toBe("Fixture Laptop");
+      expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_missing" })).toBe("Unknown peer");
     } finally {
       initialized.mockRestore();
-      settings.mockRestore();
     }
   });
 
@@ -1832,6 +1829,23 @@ describe("DesktopFederationRuntime", () => {
     expect(listConnections).not.toHaveBeenCalled();
   });
 
+  it("names the peer in offline and upgrade errors while retaining its routing identity", () => {
+    const runtime = new DesktopFederationRuntime();
+    const harness = runtime as unknown as RuntimeHarness & { shortNames: { shortLabelFor: () => string | undefined } };
+    harness.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
+    vi.spyOn(harness.shortNames, "shortLabelFor").mockReturnValue("Mini");
+    const target = { scope: "remote" as const, instanceId: "pwr_00000000-0000-4000-8000-000000000001" };
+    for (const status of ["disconnected", "connected"]) {
+      harness.remotePeerDirectory.set(target.instanceId, { id: target.instanceId, status, label: "Studio Computer", capabilities: [] });
+      const read = () => runtime.assertRemoteNavigationQueryProtocol(target);
+      expect(read).toThrow(/Mini/);
+      expect(read).not.toThrow(target.instanceId);
+      if (status === "disconnected") expect(read).toThrow(expect.objectContaining({
+        instanceId: target.instanceId, code: "FEDERATION_PEER_UNAVAILABLE",
+      }));
+    }
+  });
+
   it("distinguishes unavailable peers from a connected peer's negotiated navigation protocol", () => {
     const runtime = new DesktopFederationRuntime();
     const harness = runtime as unknown as RuntimeHarness;
@@ -2065,10 +2079,10 @@ describe("DesktopFederationRuntime", () => {
     expect(manage).toHaveBeenCalledTimes(2);
   });
 
-  it.each([false, true])("keeps peer waits equal to their owner after navigation-only dependency events (gateway=%s)", async (viaGateway) => {
+  function dependencyPeers(viaGateway: boolean) {
     const capabilities: FederationCapability[] = [
       "gateway_relay", "thread_navigation", "navigation_snapshot_deltas", "event_subscriptions",
-      "thread_dependencies_v1", "turn_control",
+      "thread_dependencies_v1", "turn_control", "thread_detail",
     ];
     const viewer = new DesktopFederationRuntime();
     const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
@@ -2099,6 +2113,57 @@ describe("DesktopFederationRuntime", () => {
       peerId: "viewer_one", capabilities,
       sendEnvelope: (envelope) => harness.publishRemoteBackendEvent(envelope, "gateway_one"),
     }));
+    return { viewer, owner, harness, capabilities };
+  }
+
+  it.each(["direct-unsequenced", "direct-sequenced", "gateway-sequenced"])(
+    "routes only peer turn hints for Continue After over %s", (route) => {
+      const { viewer, owner } = dependencyPeers(route === "gateway-sequenced");
+      const target = { scope: "remote" as const, instanceId: "owner_one" };
+      const thread = { backend: "codex" as const, threadId: "worker" };
+      const watches = new RemoteTurnWatches((subscriptions) => viewer.setEventSubscriptions("continue-after-turns", subscriptions));
+      if (route !== "direct-unsequenced") {
+        viewer.setEventSubscriptions("other-window", [{ sourceInstanceId: target.instanceId,
+          eventClasses: ["transcript"], threadSelection: { kind: "threads", threads: [{ ...thread, threadId: "another" }] } }]);
+      }
+      const wait: ThreadDependency = {
+        id: "wait", backend: "codex", threadId: "consumer", status: "waiting", mode: "all", onFailure: "notify",
+        createdAt: 1, updatedAt: 1, evidence: [],
+        conditions: [{ ...thread, when: "turn_completed", target, turnId: "pinned" }],
+      };
+      watches.restore([wait]);
+      const hints: unknown[] = [];
+      viewer.onRemoteBackendEvent((event) => {
+        const hint = remoteTurnHint(event);
+        if (hint && watches.collect(hint.instanceId, hint.selection)) hints.push(hint);
+      });
+      for (const method of ["turn/completed", "turn/failed", "turn/cancelled"] as const) {
+        for (const threadId of ["another", thread.threadId]) {
+          const common = { threadId, turnId: "pinned" };
+          const notification: AgentEvent["notification"] = method === "turn/completed"
+            ? { method, params: { ...common, turn: { id: "pinned", status: "completed", output: [] } } }
+            : method === "turn/failed"
+              ? { method, params: { ...common, turn: { id: "pinned", status: "failed", error: { message: "Stopped" } } } }
+              : { method, params: { ...common, turn: { id: "pinned", status: "cancelled" } } };
+          owner.forwardLocalBackendEvent({ backend: thread.backend, notification });
+        }
+      }
+      expect(hints).toEqual(Array(3).fill({ instanceId: target.instanceId, selection: thread }));
+      const parent = { ...thread, threadId: "tray" };
+      watches.setAncestors(wait.conditions[0]!, [parent]);
+      watches.flush();
+      hints.length = 0;
+      for (const threadId of ["unrelated", parent.threadId]) {
+        owner.forwardLocalBackendEvent({ backend: parent.backend, notification: {
+          method: "thread/settled/updated", params: { threadId, settledAt: 42 },
+        } });
+      }
+      expect(hints).toEqual([{ instanceId: target.instanceId, selection: { roots: [parent] } }]);
+    },
+  );
+
+  it.each([false, true])("keeps peer waits equal to their owner after navigation-only dependency events (gateway=%s)", async (viaGateway) => {
+    const { viewer, owner, harness, capabilities } = dependencyPeers(viaGateway);
     harness.setEventSubscriptions("sidebar", [{
       sourceInstanceId: "owner_one", eventClasses: ["navigation"], threadSelection: { kind: "all" },
     }]);

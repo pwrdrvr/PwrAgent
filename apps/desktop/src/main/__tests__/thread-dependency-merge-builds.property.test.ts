@@ -301,7 +301,7 @@ describe("Continue After a merge build", () => {
     await agent.handleMergeBuildObservation(PR_URL, build({}));
     // The list shows the latest check, which is never stored. The windows'
     // active list carries it too, for PR chips and the rail.
-    expect(agent.withCiRunObservations(store.active())[0]!.evidence[0]!.mergeBuild).toMatchObject({ status: "running" });
+    expect(agent.withLiveObservations(store.active())[0]!.evidence[0]!.mergeBuild).toMatchObject({ status: "running" });
     expect(agent.active()[0]!.evidence[0]!.mergeBuild).toMatchObject({ status: "running" });
     expect(store.active()[0]!.evidence[0]!.mergeBuild).toBeUndefined();
     expect(submit).not.toHaveBeenCalled();
@@ -585,7 +585,7 @@ describe("Continue After a merge build", () => {
               return await agent.manage({ ...owned!, backend: "codex", threadId: "feature" });
             },
           };
-          const listWaits = () => ownMergeBuildWaits(agent.withCiRunObservations(store.list("codex", "feature")), target);
+          const listWaits = () => ownMergeBuildWaits(agent.withLiveObservations(store.list("codex", "feature")), target);
 
           for (const op of ops) {
             if (op.kind === "openPr") {

@@ -150,6 +150,7 @@ function secretSnapshotPath(
     case "mcpStdioConnectionSecrets":
     case "mcpRemoteConnectionSecrets":
     case "codexModelProviderKeys":
+    case "outpostModelProxyPlaceholders":
       return undefined;
   }
 }

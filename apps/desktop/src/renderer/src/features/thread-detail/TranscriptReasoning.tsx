@@ -11,6 +11,7 @@ import { formatElapsedMs } from "../../lib/format-duration";
 import { useTranscriptIntent } from "../../lib/transcript-prefetch";
 import { useTranscriptReasoningBody } from "../../lib/useTranscriptReasoningBody";
 import { ThreadMarkdown } from "./ThreadMarkdown";
+import { ThinkingScanner } from "./ThinkingScanner";
 import {
   REASONING_LIVE_TAIL_MAX_CHARS,
   createReasoningFenceScan,
@@ -22,6 +23,12 @@ export { summarizeReasoningPreview };
 
 type ThreadMarkdownProps = ComponentProps<typeof ThreadMarkdown>;
 
+export type TranscriptReasoningPendingBar = {
+  statusText: string;
+  usageText?: string;
+  remoteWork?: boolean;
+};
+
 type TranscriptReasoningProps = {
   applications?: ThreadMarkdownProps["applications"];
   desktopApi?: Pick<DesktopApi, "readThread"> & ThreadMarkdownProps["desktopApi"];
@@ -32,6 +39,8 @@ type TranscriptReasoningProps = {
   fileViewerContext?: ThreadMarkdownProps["fileViewerContext"];
   instanceId?: string;
   onExpandedChange?: (entryId: string, expanded: boolean) => void;
+  /** When set, unifies the live thought header with the transcript's pending status bar. */
+  pendingBar?: TranscriptReasoningPendingBar;
   skills?: ThreadMarkdownProps["skills"];
   threadLinkSource?: ThreadMarkdownProps["threadLinkSource"];
 };
@@ -97,6 +106,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
   fileViewerContext,
   instanceId,
   onExpandedChange,
+  pendingBar,
   skills,
   threadLinkSource,
 }: TranscriptReasoningProps) {
@@ -131,7 +141,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
     shownTailRef.current = liveTail;
   });
 
-  if (!hasText && !isInProgress) {
+  if (!hasText) {
     return null;
   }
 
@@ -159,12 +169,37 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
 
   return (
     <aside
-      className="transcript-reasoning"
+      className={`transcript-reasoning${pendingBar ? " transcript-reasoning--pending" : ""}`}
       data-expanded={expanded && hasText ? "true" : undefined}
       data-status={entry.status ?? "completed"}
     >
-      <header className="transcript-reasoning__header">
-        {hasText ? (
+      {pendingBar ? (
+        <div
+          className={`transcript-list__pending${
+            pendingBar.remoteWork ? " transcript-list__pending--remote" : ""
+          }`}
+          role="status"
+        >
+          <ThinkingScanner />
+          <button
+            type="button"
+            className="transcript-reasoning__toggle transcript-reasoning__toggle--pending"
+            aria-controls={bodyId}
+            {...intent}
+            aria-expanded={expanded}
+            onClick={toggle}
+          >
+            <span className="transcript-activity__chevron" aria-hidden="true" />
+            <span className="transcript-reasoning__label">{pendingBar.statusText}</span>
+          </button>
+          {pendingBar.usageText ? (
+            <span className="transcript-list__pending-usage">
+              {pendingBar.usageText}
+            </span>
+          ) : null}
+        </div>
+      ) : (
+        <header className="transcript-reasoning__header">
           <button
             type="button"
             className="transcript-reasoning__toggle"
@@ -179,12 +214,8 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
               <span className="transcript-reasoning__preview">{preview}</span>
             ) : null}
           </button>
-        ) : (
-          <span className="transcript-reasoning__static">
-            <span className="transcript-reasoning__label">{heading}</span>
-          </span>
-        )}
-      </header>
+        </header>
+      )}
 
       {liveTail ? (
         <div

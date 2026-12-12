@@ -393,6 +393,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
             state: "in_progress" as const,
             url: "https://linear.app/pwr/issue/PWR-101",
             blockedBy: [],
+            attempts: createEmptyDeliveryLoopAttempts(),
             pr: { number: 5083, state: "open" as const },
           },
           {
@@ -402,6 +403,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
             state: "in_progress" as const,
             url: "https://linear.app/pwr/issue/PWR-102",
             blockedBy: [],
+            attempts: createEmptyDeliveryLoopAttempts(),
           },
           {
             id: "iss-3",
@@ -410,6 +412,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
             state: "todo" as const,
             url: "https://linear.app/pwr/issue/PWR-103",
             blockedBy: [],
+            attempts: createEmptyDeliveryLoopAttempts(),
           },
         ],
       };
@@ -461,12 +464,12 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     });
     expect(await screen.findByText(/Saved to profile/)).toBeVisible();
 
-    // Open Backlog -> unified Delivery loop card is at the top with 2 of 2 in pipeline, and WIP-full Linear item shows Dispatch now.
+    // Open Backlog -> unified Delivery loop card is at the top with the running count, and WIP-full Linear item shows Dispatch now.
     await act(async () => {
       fireEvent.click(within(drawer).getByRole("button", { name: "Backlog" }));
     });
     const loopCard = await screen.findByTestId("factory-delivery-loop");
-    expect(within(loopCard).getByText("2 of 2 in pipeline")).toBeVisible();
+    expect(within(loopCard).getByText(/0 of 2 running/)).toBeVisible();
     expect(screen.getByText("Loop picks this up when a WIP slot opens")).toBeVisible();
     expect(screen.getByRole("button", { name: "Dispatch now" })).toBeVisible();
   });
@@ -562,6 +565,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
             state: "in_progress" as const,
             url: "https://linear.app/eng/issue/ENG-99",
             blockedBy: [],
+            attempts: createEmptyDeliveryLoopAttempts(),
             pr: { number: 777, state: "open" as const },
           },
         ],
@@ -724,7 +728,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       />,
     );
 
-    const rows = screen.getAllByRole("listitem");
+    const rows = within(screen.getByRole("list", { name: "Intake" })).getAllByRole("listitem");
     expect(rows).toHaveLength(2);
     // Unblocked item sorts ahead of blocked item and shows Ready (not Waiting on PWR-281).
     expect(within(rows[0]!).getByText("Unblocked after prerequisite completed")).toBeVisible();
@@ -808,7 +812,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       />,
     );
 
-    const rows = screen.getAllByRole("listitem");
+    const rows = within(screen.getByRole("list", { name: "Intake" })).getAllByRole("listitem");
     // Only brief-child renders as an active row; stale-todo-1 is NOT duplicated as a Local TODO row.
     expect(rows).toHaveLength(1);
     expect(within(rows[0]!).getByText("Unblocked via sibling done state")).toBeVisible();
@@ -823,7 +827,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
         projectKey: pwrAgntProject.key,
         linearConnected: false,
         githubConnected: true,
-        availableTrackers: { local: true, github: true, linear: false },
+        availableTrackers: { local: true, github: true, linear: false, atlassian: false },
         liveExecutionAvailable: true,
         config: {
           ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
@@ -854,7 +858,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: false,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: false },
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
       liveExecutionAvailable: true,
       config: {
         ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
@@ -953,14 +957,15 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     const loopCard = screen.getByTestId("factory-delivery-loop");
     // Non-Linear project can enroll cleanly without Linear team selector.
     expect(within(loopCard).queryByLabelText("Linear team")).not.toBeInTheDocument();
-    // Watching lists only connected sources; red main sits with GitHub Issues.
-    const sources = within(loopCard).getByRole("group", { name: "Watching" });
-    expect(within(sources).getByRole("button", { name: "To-dos" })).toHaveAttribute("aria-pressed", "true");
-    expect(within(sources).getByRole("button", { name: "GitHub Issues" })).toHaveAttribute("aria-pressed", "true");
-    expect(within(sources).getByRole("button", { name: "Red main CI" })).toHaveAttribute("aria-pressed", "true");
-    expect(within(sources).queryByRole("button", { name: "Linear" })).toBeNull();
-    // Not enrolled: no mode control, and tracker rows say how to dispatch instead of offering a button.
-    expect(within(loopCard).queryByRole("group", { name: "Loop mode" })).toBeNull();
+    // Trackers switches only connected sources; red main sits with GitHub Issues.
+    const sources = screen.getByTestId("factory-trackers");
+    expect(within(sources).getByRole("switch", { name: "Watch To-dos" })).toHaveAttribute("aria-checked", "true");
+    expect(within(sources).getByRole("switch", { name: "Watch GitHub Issues" })).toHaveAttribute("aria-checked", "true");
+    expect(within(sources).getByRole("switch", { name: "Red main CI" })).toHaveAttribute("aria-checked", "true");
+    expect(within(sources).queryByRole("switch", { name: "Watch Linear" })).toBeNull();
+    // Tracking exposes the Paused control before enrollment.
+    const mode = within(loopCard).getByRole("group", { name: "Loop mode" });
+    expect(within(mode).getByRole("button", { name: "Paused" })).toHaveAttribute("aria-pressed", "true");
     const notEnrolledRow = screen.getByText("Fix GitHub webhook timeout").closest('[role="listitem"]') as HTMLElement;
     expect(within(notEnrolledRow).getByText("Enroll the loop to dispatch")).toBeVisible();
     expect(within(notEnrolledRow).queryByRole("button", { name: "Dispatch" })).toBeNull();
@@ -972,14 +977,14 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     });
 
     // Turning red main off writes only redMainEnabled, so the tracker selection keeps its source.
-    await act(async () => { fireEvent.click(within(sources).getByRole("button", { name: "Red main CI" })); });
+    await act(async () => { fireEvent.click(within(sources).getByRole("switch", { name: "Red main CI" })); });
     expect(onCommand).toHaveBeenCalledWith({
       action: "set_trackers",
       projectKey: pwrAgntProject.key,
       redMainEnabled: false,
     });
     // Turning GitHub Issues off keeps the other sources in canonical order.
-    await act(async () => { fireEvent.click(within(sources).getByRole("button", { name: "GitHub Issues" })); });
+    await act(async () => { fireEvent.click(within(sources).getByRole("switch", { name: "Watch GitHub Issues" })); });
     expect(onCommand).toHaveBeenCalledWith({
       action: "set_trackers",
       projectKey: pwrAgntProject.key,
@@ -993,11 +998,11 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(within(loopCard).getByRole("button", { name: "Live" })).toHaveAttribute("aria-pressed", "true");
 
     // All tab shows 4 rows (1 local to-do + 3 GitHub items).
-    expect(screen.getAllByRole("listitem")).toHaveLength(4);
+    expect(within(screen.getByRole("list", { name: "Intake" })).getAllByRole("listitem")).toHaveLength(4);
 
     // Filter to GitHub tab -> shows 3 GitHub rows (2 ready + 1 input_required).
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "GitHub" })); });
-    const ghRows = screen.getAllByRole("listitem");
+    const ghRows = within(screen.getByRole("list", { name: "Intake" })).getAllByRole("listitem");
     expect(ghRows).toHaveLength(3);
     expect(within(ghRows[0]!).getByText("Issue #42")).toBeVisible();
     expect(within(ghRows[0]!).getByText("Ready")).toBeVisible();
@@ -1018,7 +1023,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
 
     // Filter to To-dos tab -> shows only local to-do.
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "To-dos" })); });
-    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(within(screen.getByRole("list", { name: "Intake" })).getAllByRole("listitem")).toHaveLength(1);
     expect(screen.getByText("Local to-do refactor")).toBeVisible();
   });
 
@@ -1027,7 +1032,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: false,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: false },
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
       configSources: { trackers: "repo", redMain: "repo" },
       liveExecutionAvailable: false,
       config: {
@@ -1052,16 +1057,16 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     );
 
     const loopCard = screen.getByTestId("factory-delivery-loop");
-    const provenance = within(loopCard).getByText("From .pwragent/FACTORY.md");
+    const sources = screen.getByTestId("factory-trackers");
+    const provenance = within(sources).getByText("From .pwragent/FACTORY.md");
     expect(provenance).toHaveAttribute("title", expect.stringContaining("Sources: .pwragent/FACTORY.md"));
     // The only watched source can't be turned off; red main hides while GitHub Issues is off.
-    const sources = within(loopCard).getByRole("group", { name: "Watching" });
-    expect(within(sources).getByRole("button", { name: "To-dos" })).toBeDisabled();
-    expect(within(sources).getByRole("button", { name: "GitHub Issues" })).toHaveAttribute("aria-pressed", "false");
-    expect(within(sources).queryByRole("button", { name: "Red main CI" })).toBeNull();
+    expect(within(sources).getByRole("switch", { name: "Watch To-dos" })).toBeDisabled();
+    expect(within(sources).getByRole("switch", { name: "Watch GitHub Issues" })).toHaveAttribute("aria-checked", "false");
+    expect(within(sources).queryByRole("switch", { name: "Red main CI" })).toBeNull();
     // A host without live dispatch shows a plain Dry run badge instead of a Live control.
     expect(within(loopCard).queryByRole("group", { name: "Loop mode" })).toBeNull();
-    expect(within(loopCard).getByText("Dry run")).toBeVisible();
+    expect(within(loopCard).getByText("Paused")).toBeVisible();
     expect(within(loopCard).getByText(/plans each tick from these sources and dispatches nothing/)).toBeVisible();
 
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "Linear" })); });
@@ -1084,7 +1089,74 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
         onOpenThread={() => undefined}
       />,
     );
-    expect(within(loopCard).getByText("Saved to this profile")).toBeVisible();
+    expect(within(sources).getByText("Saved to this profile")).toBeVisible();
+  });
+
+  it("summarizes the enrolled loop's safeguards in one line and edits them in a slideover", async () => {
+    const onCommand = vi.fn(async () => true);
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
+        enrolled: true,
+        enabledTrackers: ["local"],
+        ownerLogins: [],
+      },
+      issues: [],
+    };
+    const view = render(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={snapshot}
+        onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    // One line in the aside; the full controls never render inline.
+    const summary = screen.getByTestId("factory-safeguards-summary");
+    expect(within(summary).getByText(/^Pre-flight (on|off) · WIP \d+ · \d+ attempts? per issue$/)).toBeVisible();
+    expect(screen.queryByTestId("factory-delivery-loop-safeguards")).toBeNull();
+
+    fireEvent.click(within(summary).getByRole("button", { name: "Edit safeguards" }));
+    const slideover = screen.getByTestId("factory-safeguards-slideover");
+    const safeguards = within(slideover).getByTestId("factory-delivery-loop-safeguards");
+    expect(within(safeguards).getByText(/Default reviewer trust/)).toBeVisible();
+    expect(within(safeguards).getByRole("region", { name: "Budgets" })).toBeVisible();
+    fireEvent.click(within(safeguards).getByRole("button", { name: "Add login" }));
+    fireEvent.change(within(safeguards).getByLabelText("GitHub login"), { target: { value: "ops-lead" } });
+    await act(async () => {
+      fireEvent.click(within(safeguards).getByRole("button", { name: "Add" }));
+    });
+    expect(onCommand).toHaveBeenCalledWith({
+      action: "add_owner_login",
+      projectKey: pwrAgntProject.key,
+      login: "ops-lead",
+    });
+
+    // A project that is not enrolled has no safeguards to show.
+    view.rerender(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={{ ...snapshot, config: { ...snapshot.config, enrolled: false } }}
+        onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined}
+      />,
+    );
+    expect(screen.queryByTestId("factory-safeguards-summary")).toBeNull();
+    expect(screen.queryByTestId("factory-delivery-loop-safeguards")).toBeNull();
   });
 
   it("enrolling does not re-send an unchanged repo linearTeamKey as a profile override", async () => {
@@ -1093,7 +1165,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: true,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: true },
+      availableTrackers: { local: true, github: true, linear: true, atlassian: false },
       configSources: { trackers: "repo", redMain: "repo" },
       liveExecutionAvailable: true,
       config: {
@@ -1131,7 +1203,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: false,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: false },
+      availableTrackers: { local: true, github: true, linear: false, atlassian: false },
       configSources: {
         trackers: "profile",
         redMain: "repo",
@@ -1160,7 +1232,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     );
     const view = render(renderWith(snapshot));
 
-    const loopCard = screen.getByTestId("factory-delivery-loop");
+    const loopCard = screen.getByTestId("factory-trackers");
     expect(within(loopCard).getByText("Saved to this profile")).toBeVisible();
     await act(async () => {
       fireEvent.click(within(loopCard).getByRole("button", { name: "Reset to repo defaults" }));
@@ -1279,7 +1351,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
       linearConnected: true,
       githubConnected: true,
-      availableTrackers: { local: true, github: true, linear: true },
+      availableTrackers: { local: true, github: true, linear: true, atlassian: false },
       configSources: { trackers: "default", redMain: "default" },
       liveExecutionAvailable: true,
       config: {
@@ -1302,7 +1374,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       />,
     );
 
-    const loopCard = screen.getByTestId("factory-delivery-loop");
+    const loopCard = screen.getByTestId("factory-trackers");
     const teamInput = within(loopCard).getByRole("textbox", { name: "Linear team" });
     await act(async () => {
       fireEvent.change(teamInput, { target: { value: "LAB" } });
@@ -1329,13 +1401,13 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
         deliveryLoopProject={pwrAgntProject} onDeliveryLoopCommand={onCommand} onOpenThread={() => undefined}
         deliveryLoopSnapshot={{
           projectKey, linearConnected: false, liveExecutionAvailable: true, issues: [],
-          availableTrackers: { local: true, github: false, linear: false },
+          availableTrackers: { local: true, github: false, linear: false, atlassian: false },
           config: { ...defaultFactoryDeliveryLoopConfig(projectKey), enabledTrackers: ["local", "linear"] },
         }} />,
     );
-    const sources = screen.getByRole("group", { name: "Watching" });
-    expect(within(sources).getByRole("button", { name: "To-dos" })).toBeDisabled();
-    const linear = within(sources).getByRole("button", { name: /^Linear$/ });
+    const sources = screen.getByTestId("factory-trackers");
+    expect(within(sources).getByRole("switch", { name: "Watch To-dos" })).toBeDisabled();
+    const linear = within(sources).getByRole("switch", { name: "Watch Linear" });
     expect(linear).toBeEnabled();
     fireEvent.click(linear);
     expect(onCommand).toHaveBeenCalledWith({ action: "set_trackers", projectKey, enabledTrackers: ["local"] });
@@ -1420,12 +1492,12 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     render(<FactoryWindow />);
 
     // 1. An untracked sidebar repository is offered, never read.
-    expect(await screen.findByText("Choose a project for Factory to track")).toBeVisible();
+    expect(await screen.findByText("Track a repository to start")).toBeVisible();
     expect(read).not.toHaveBeenCalled();
 
     // 2. Track reads it; only the thread-linked PR is a Factory item.
     await act(async () => {
-      fireEvent.click(within(screen.getByTestId("factory-track-list")).getByRole("button", { name: "Track PwrAgnt" }));
+      fireEvent.click(within(screen.getByTestId("factory-track-list")).getByRole("button", { name: "Track this project, PwrAgnt" }));
     });
     const rail = await screen.findByTestId("factory-queue-rail");
     await waitFor(() => expect(within(rail).getByText(/teammate PR owned by federated thread/)).toBeVisible());

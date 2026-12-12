@@ -167,8 +167,6 @@ async function replay(commands: readonly Command[]) {
       onSelectHomeView: () => {},
       queueCount: tracked.length,
       backlogCount: 0,
-      boardViewMode: "kanban" as const,
-      onSelectBoardViewMode: () => {},
       busy: model.busy,
       online: true,
       onRefresh: () => {},
@@ -209,7 +207,7 @@ async function replay(commands: readonly Command[]) {
       label,
       untracked: offered.map(({ repository, count }) => {
         const { owner, name } = REPOSITORIES[repository]!;
-        return `${name} ${owner}/${name}${count > 1 ? ` ${count} checkouts` : ""}`;
+        return `${name} ${owner}/${name} Untracked${count > 1 ? ` · ${count} checkouts` : ""}`;
       }).sort(),
     });
     const trigger = view.container.querySelector("[data-testid=factory-scope]")!;
@@ -317,8 +315,6 @@ it("does no per-project sorting while the menu is closed", () => {
     onSelectHomeView: () => {},
     queueCount: 0,
     backlogCount: 0,
-    boardViewMode: "kanban" as const,
-    onSelectBoardViewMode: () => {},
     busy: true,
     online: true,
     onRefresh: () => {},

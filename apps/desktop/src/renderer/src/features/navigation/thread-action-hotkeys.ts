@@ -18,6 +18,12 @@ import { keydownMatchesAction } from "../../lib/keybindings-store";
 export const THREAD_HOTKEY_ACTIONS = [
   "threads.rename",
   "threads.archive",
+  "threads.settle",
+  "threads.subthread_same_worktree",
+  "threads.subthread_new_worktree",
+  "threads.fork_same_worktree",
+  "threads.fork_new_worktree",
+  "threads.unlink_from_parent",
   "threads.toggle_pin",
   "threads.toggle_keep_at_top",
   "threads.toggle_unread",

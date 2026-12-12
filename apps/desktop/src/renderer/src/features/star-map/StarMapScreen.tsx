@@ -36,6 +36,7 @@ import {
 import {
   formatFederationPeerDisplayLabel,
   formatFederationPeerDisplayLabelParts,
+  formatFederationPeerShortDisplayLabel,
   isRemoteFederationTarget,
   type FederationPeerSummary,
 } from "@pwragent/shared/contracts/federation";
@@ -1467,8 +1468,9 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const starMapProviderCatalogs = useThreadProviderCatalogs(starMapWindowBackends.backends, starMapOwnerBackends, undefined);
   const draftThreadKeys = props.draftThreadKeys ?? localDraftThreadKeys;
   const remoteGeometryError = remote.geometryErrorsByInstance.entries().next().value;
+  const failedPeer = remoteGeometryError && peers.find((peer) => peer.id === remoteGeometryError[0]);
   const remoteGeometryErrorText = remoteGeometryError
-    ? `${peers.find((peer) => peer.id === remoteGeometryError[0])?.label ?? remoteGeometryError[0]}: ${remoteGeometryError[1]}`
+    ? `${failedPeer ? formatFederationPeerShortDisplayLabel(failedPeer) : "Unknown peer"}: ${remoteGeometryError[1]}`
     : undefined;
   const federationLayoutReady =
     (!localRowsAreOwnerMatched || (localFeed.geometryReady && Boolean(localFeed.counts)) || Boolean(localFeed.error))
@@ -4678,7 +4680,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
             "not_found",
             projectsMode
               ? "The projects lens draws no instance bodies. Fly to one of that instance's threads or clouds instead."
-              : `Instance ${target.instanceId} is not on the map. It may be offline and hidden.`,
+              : "That instance is not on the map. It may be offline and hidden.",
           );
         }
         flyToRect(pointAt(body.x, body.y), viewRef.current.scale);

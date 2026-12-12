@@ -14,7 +14,7 @@
   border-radius: 6px;
   background: var(--bg-panel-elevated);
   color: var(--text-primary);
-  font: 500 12px/1 var(--font-sans);
+  font: var(--font-weight-medium) 12px/1 var(--font-sans);
   cursor: pointer;
   transition: background 120ms ease, border-color 120ms ease;
 }
@@ -22,7 +22,7 @@
 .transcript-resource-chip[aria-expanded="true"] { border-color: var(--accent-border); background: var(--bg-panel-hover); }
 .transcript-resource-chip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .transcript-resource-chip__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.transcript-resource-chip__label--id { font: 500 11px/1 var(--font-mono); color: var(--text-secondary); }
+.transcript-resource-chip__label--id { font: var(--font-weight-medium) 11px/1 var(--font-mono); color: var(--text-secondary); }
 .transcript-resource-chip__caret {
   flex: none; width: 6px; height: 6px; margin: -3px 1px 0 1px;
   border-right: 1.5px solid var(--text-muted); border-bottom: 1.5px solid var(--text-muted);
@@ -67,9 +67,9 @@
   display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px;
   color: var(--text-muted); font-size: 10.5px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase;
 }
-.transcript-resource-popover__aside { letter-spacing: 0; text-transform: none; font-weight: 500; }
+.transcript-resource-popover__aside { letter-spacing: 0; text-transform: none; font-weight: var(--font-weight-medium); }
 .transcript-resource-popover__state { display: flex; align-items: center; gap: 7px; font-weight: 600; }
-.transcript-resource-popover__state small { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.transcript-resource-popover__state small { color: var(--text-secondary); font-size: 12px; font-weight: var(--font-weight-medium); }
 .transcript-resource-popover__sub { margin: 3px 0 0 15px; color: var(--text-secondary); }
 .transcript-resource-popover__note { margin: 0; color: var(--text-secondary); }
 .transcript-resource-popover__note--error { color: var(--danger-text); }

@@ -396,6 +396,7 @@ function TokenMiserHookApprovalSettings(props: { api: DesktopApi; openOnLoad: bo
   return (
     <>
       <SettingsField
+        layout="value"
         label="Codex hook approval"
         sub="Applies to future PwrAgent Codex runs on this computer."
         source="PwrAgent · Codex session configuration"
@@ -478,6 +479,7 @@ export function TokenMiserV2Settings(props: {
           <TokenMiserHookApprovalSettings api={props.desktopApi} openOnLoad={openHookReviewOnEnable} />
         ) : null}
         <SettingsField
+          layout="stacked"
           label="What the agent gets"
           sub="After the command finishes, a digest of about 1.4 KB plus a handle. The agent reads exact lines with the handle for up to five minutes."
           control={
@@ -507,6 +509,7 @@ export function TokenMiserV2Settings(props: {
           }
         />
         <SettingsField
+          layout="trailing"
           label="Check each result with a decision model"
           labelId="token-miser-gate-label"
           sub="Scores every finished capture once: does it need a summary, did it miss what the agent asked for, is it too noisy. The model sees the command, its exit status and line counts, up to 384 bytes of what the agent said just before, and up to 512 bytes of the output, never the full output."
@@ -540,6 +543,7 @@ export function TokenMiserV2Settings(props: {
           }
         />
         <SettingsField
+          layout="trailing"
           label="Summarize with a helper model"
           labelId="token-miser-summarizer-label"
           sub={gate.value === "none"
@@ -801,6 +805,7 @@ export function TokenMiserLegacySettings(props: {
         />
         {inert ? (
           <SettingsField
+            layout="value"
             label="Codex could not load the gate"
             sub={managedCodex?.reason
               ?? activation?.reason
@@ -815,6 +820,7 @@ export function TokenMiserLegacySettings(props: {
         ) : null}
         {props.usage && props.usage.interceptionCount > 0 ? (
           <SettingsField
+            layout="value"
             label="Estimated parent-context savings"
             sub={`${props.usage.interceptionCount.toLocaleString()} intercepted results · ${props.usage.baselineParentTokens.toLocaleString()} baseline tokens − ${props.usage.replacementTokens.toLocaleString()} summary tokens − ${props.usage.retrievedTokens.toLocaleString()} retrieved tokens.`}
             help="This estimate measures tokens kept out of the parent thread after Codex's model-visible output cap. It is separate from the helper model's own token cost. Repeated retrievals count each time, so reading everything can make the savings negative."

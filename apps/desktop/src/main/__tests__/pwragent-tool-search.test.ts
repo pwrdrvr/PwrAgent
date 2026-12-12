@@ -78,11 +78,13 @@ describe("PwrAgent tool discovery", () => {
         .toEqual(["tool_search", ...eager].sort());
       expect(tools).toHaveLength(names.length + 1);
       // Each eager schema is sent on every turn. Character budget, not tokens.
-      // Raised from 20,000 for open_thread's warning, and from 20,500 to
-      // 24,500 when the seven Factory co-pilot tools joined Director Voice.
+      // Raised from 20,000 for open_thread's warning, from 20,500 to 24,500
+      // when the seven Factory co-pilot tools joined Director Voice, and to
+      // 25,000 for review_factory_pr: without an eager review route the
+      // Director sent "review this" through prepare_factory_pr.
       const eagerCharacters = tools.filter((tool) => eager.has(tool.name))
         .reduce((total, tool) => total + JSON.stringify(tool).length, 0);
-      expect(eagerCharacters).toBeLessThan(24_500);
+      expect(eagerCharacters).toBeLessThan(25_000);
     }
   });
 
@@ -131,6 +133,7 @@ describe("PwrAgent tool discovery", () => {
     expect(names("factory pr review staleness logic diff")).toContain("read_factory_pr_evidence");
     expect(names("factory risk assessment factory_pr_review_v1")).toContain("assess_factory_pr");
     expect(names("focus factory pr drawer next item")).toContain("focus_factory_item");
+    expect(names("can you do a review of this pr")).toContain("review_factory_pr");
     expect(names("conditional merge after ci green skills")).toContain("schedule_factory_merge_after_ready");
   });
 

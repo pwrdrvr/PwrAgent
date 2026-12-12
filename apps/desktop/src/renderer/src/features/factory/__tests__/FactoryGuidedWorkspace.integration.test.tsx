@@ -219,7 +219,7 @@ function makeDryRunSnapshot(projectKey = LOCAL_PROJECT.key): FactoryDeliveryLoop
     projectKey,
     linearConnected: false,
     githubConnected: true,
-    availableTrackers: { local: true, github: true, linear: false },
+    availableTrackers: { local: true, github: true, linear: false, atlassian: false },
     liveExecutionAvailable: true,
     config,
     issues,
@@ -428,8 +428,12 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     });
 
     // Without ever opening the Policy overlay, Fleet Health strip and Stuck show the offline Refinery.
+    // The offline Refinery counts as needs you and is named in the Fleet popover.
     const fleetStrip = await screen.findByTestId("factory-fleet-health");
-    expect(fleetStrip).toHaveTextContent("Refinery offline");
+    expect(Number(within(fleetStrip).getByText(/^\d+$/, { selector: '[data-count="needs-you"]' }).textContent)).toBeGreaterThan(0);
+    fireEvent.click(fleetStrip);
+    expect(screen.getByTestId("factory-fleet-popover")).toHaveTextContent("Refinery · offline");
+    fireEvent.click(fleetStrip);
     expect(screen.getByRole("region", { name: "Stuck" })).toHaveTextContent("Mac Mini");
   });
 
@@ -543,7 +547,7 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       });
     }
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Enable Semi-auto/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^Save:.*Autopilot Semi-auto/i }));
       await Promise.resolve();
     });
 
@@ -559,6 +563,123 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       mode: "dry_run",
     }));
     expect(factoryAutopilot).not.toHaveBeenCalledWith(expect.objectContaining({ action: "update_local_policy" }));
+  });
+
+  it("never saves an intake receipt when the workflow write fails", async () => {
+    const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
+    const saveFactoryWorkflowLibrary = vi.fn(async () => { throw new Error("Disk unavailable"); });
+    const factoryDeliveryLoop = vi.fn(async (_cmd: FactoryDeliveryLoopCommand) => ({
+      ...makeDryRunSnapshot(project.key),
+      config: { ...makeDryRunSnapshot(project.key).config, enrolled: false, enabledTrackers: ["local"] },
+      configSources: { trackers: "profile", redMain: "default" },
+    }));
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [project],
+      readFactoryProject: async () => makeEmptyProjection(project.key),
+      readFactoryLocalItems: async () => [],
+      saveFactoryWorkflowLibrary,
+      factoryDeliveryLoop,
+      openFactoryThread: async () => {},
+    });
+    render(<FactoryWindow />);
+    const workflow = await screen.findByTestId("factory-setup-step-workflow");
+    await act(async () => {
+      fireEvent.click(within(workflow).getByRole("button", { name: "Save and preview a dry run" }));
+    });
+    expect(saveFactoryWorkflowLibrary).toHaveBeenCalledOnce();
+    expect(factoryDeliveryLoop).not.toHaveBeenCalledWith(expect.objectContaining({ action: "set_trackers" }));
+    expect(workflow).toBeVisible();
+    expect(screen.getByRole("button", { name: /Setup 1\/5/ })).toBeVisible();
+  });
+
+  it("I5: coming back from Settings reopens the held project's guided setup step after Factory moved elsewhere", async () => {
+    const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
+    const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+    const ready: Array<() => void> = [];
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [project],
+      readFactoryProject: async () => makeEmptyProjection(project.key),
+      readFactoryLocalItems: async () => [],
+      factoryDeliveryLoop: vi.fn(async (_cmd: FactoryDeliveryLoopCommand) => ({
+        ...makeDryRunSnapshot(project.key),
+        config: { ...makeDryRunSnapshot(project.key).config, enrolled: false, enabledTrackers: ["local"] },
+        configSources: { trackers: "profile", redMain: "default" },
+      })),
+      openFactoryThread: async () => {},
+      takeFactorySettingsRestore,
+      onFactorySettingsRestoreReady: (callback: () => void) => {
+        ready.push(callback);
+        return () => {
+          ready.splice(ready.indexOf(callback), 1);
+        };
+      },
+    });
+    render(<FactoryWindow />);
+    // The first unfinished step opens by default; Connect was pressed on a later one.
+    await screen.findByTestId("factory-setup-step-workflow");
+    expect(screen.queryByTestId("factory-setup-step-authority")).toBeNull();
+
+    // During the Settings detour the operator moved Factory to the Board.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /^Board/ }));
+    });
+    expect(screen.queryByTestId("factory-setup-step-workflow")).toBeNull();
+
+    takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: project.key, view: "queue", step: "authority" });
+    await act(async () => { ready[0]!(); });
+    await waitFor(() => {
+      expect(screen.getByTestId("factory-setup-step-authority")).toBeVisible();
+    });
+    expect(screen.getByRole("tab", { name: /^Queue/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByTestId("factory-setup-step-workflow")).toBeNull();
+  });
+
+  it("requires a new dry-run approval after a saved workflow or intake scope changes", () => {
+    const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
+    const snapshot = makeDryRunSnapshot(project.key);
+    const { result, rerender } = renderHook((props: { workflowRevision: string; team: string }) => useFactoryGuidedWorkspace({
+      primaryProject: project,
+      deliveryLoopSnapshot: {
+        ...snapshot,
+        config: {
+          ...snapshot.config, workflowSavedAt: NOW, linearTeamKey: props.team, enabledTrackers: ["local"],
+        },
+      },
+      workflowRevision: props.workflowRevision,
+      localItems: [],
+      queueItems: [],
+      readHealth: { sources: [] },
+      readHealthBySource: {},
+      attemptsByItem: {},
+    }), { initialProps: { workflowRevision: "early", team: "AST" } });
+    const dryRun = () => result.current.setupProgress?.steps.find((step) => step.id === "dry-run")?.state;
+    act(() => result.current.markPlanReviewed(project.key, NOW));
+    expect(dryRun()).toBe("done");
+    rerender({ workflowRevision: "late", team: "AST" });
+    expect(dryRun()).not.toBe("done");
+    act(() => result.current.markPlanReviewed(project.key, NOW));
+    expect(dryRun()).toBe("done");
+    rerender({ workflowRevision: "late", team: "OPS" });
+    expect(dryRun()).not.toBe("done");
+  });
+
+  it("reports no local work only after this checkout's items are read", async () => {
+    const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
+    const items = Promise.withResolvers<FactoryLocalItem[]>();
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [project],
+      readFactoryProject: async () => makeEmptyProjection(project.key),
+      readFactoryLocalItems: () => items.promise,
+      openFactoryThread: async () => {},
+    });
+    render(<FactoryWindow />);
+    const trigger = await screen.findByTestId("factory-scope");
+    await act(async () => { fireEvent.click(trigger); });
+    const scope = screen.getByTestId("factory-scope-menu");
+    expect(within(scope).getByText(/Tracked · (Loading|Not loaded)/)).toBeVisible();
+    expect(within(scope).queryByText("Tracked · No local work yet")).toBeNull();
+    await act(async () => { items.resolve([]); });
+    expect(within(scope).getByText("Tracked · No local work yet")).toBeVisible();
   });
 
   it("keeps Step 1 in reading while inventory is pending, crosses 5m/15m thresholds on clock tick while idle, and prunes untracked read health", () => {
@@ -645,6 +766,30 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     });
     expect(readHook.result.current.health.sources).toHaveLength(1);
     expect(readHook.result.current.health.sources[0]!.ok).toBe(true);
+  });
+
+  it("names a local-only receipt's branch as the local branch Local delivery lands into", () => {
+    const localOnlyProject: FactoryProjectOption = {
+      key: "directory:/Users/dev/scratch",
+      label: "scratch",
+      path: "/Users/dev/scratch",
+      isGitRepository: true,
+      tracked: true,
+    };
+    const { result } = renderHook(() => useFactoryGuidedWorkspace({
+      primaryProject: localOnlyProject,
+      localMachineLabel: "This Mac",
+      // A policy that fell back to the remote default ref still lands into local main.
+      autopilotSnapshot: makeAutopilotSnapshot(localOnlyProject.key),
+      localItems: [],
+      queueItems: [],
+      readHealth: { sources: [] },
+      readHealthBySource: {},
+      attemptsByItem: {},
+    }));
+
+    expect(result.current.setupReceipt?.localOnly).toBe(true);
+    expect(result.current.setupReceipt?.checkout.branch).toBe("main");
   });
 
   it("handles Stuck problem recovery actions on background PRs via itemById and opens pre-filled fix Brief", async () => {
@@ -916,9 +1061,9 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       attemptsByItem: {},
     }));
 
-    // Parity: Authority summary land row, Merge gate, and Fleet health refinery MUST ALL agree online remote Refinery is active!
+    // An active Refinery coordinates the work. The authority summary and merge gate leave landing with the operator.
     expect(result.current.setupAuthority?.rows.find((r) => r.id === "land")?.health).toBe("ok");
-    expect(result.current.setupGates.find((g) => g.id === "merge")?.autonomousMerge).toBe("on");
+    expect(result.current.setupGates.find((g) => g.id === "merge")?.autonomousMerge).toBe("none");
     expect(result.current.fleetHealth.refinery.state).toBe("active");
 
     // Project isolation: PR #88 in /other-repo MUST NOT match Project A's run #88!

@@ -117,8 +117,7 @@ it("clears the header above pins and the header plus Unpinned past it", () => {
   expectControlsClearTheStack(renderProject({ pinned: 2, settledCollapsed: false }));
 });
 
-it("clears the header plus Settled in a project with no pins", () => {
-  // No pins, no Unpinned divider: only the settled rows sit under one.
+it("clears the header plus the current section divider in a project with no pins", () => {
   expectControlsClearTheStack(renderProject({ pinned: 0, settledCollapsed: false }));
 });
 

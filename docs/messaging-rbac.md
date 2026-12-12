@@ -206,6 +206,50 @@ retains the public dynamic-tool authorization facade:
   (`checkDynamicToolPermission`), with `mutate_thread` gated per mutated field
   and `send_messaging_file` gated on `message.reply`.
 
+A delegated turn keeps the messaging request that authorized the delegation.
+A steer can join input from another conversation, even when both conversations
+belong to the same person. When those sources differ, start a fresh turn from
+one authorized conversation to restore tool access. The tool error distinguishes
+an unverifiable or mixed source from a missing tool grant. The agent's
+`start_review` tool checks `tools.thread_orchestration`, including when the
+request includes `afterReview: "auto-fix"`.
+
+### PR watches and review repairs
+
+With messaging RBAC enabled, the gateway checks the following grants for
+local calls. Remote scope checks still apply.
+
+| Operation | At the tool call | When work runs later |
+| --- | --- | --- |
+| `watch_thread_pull_request` | `tools.thread_inspection` covers list, watch (the default), and cancel. Watch and cancel change a durable wake even without `thread.control.schedule`. | The wake carries the registering source. Revocation can deny its tool calls. It does not remove the watch. |
+| `start_review` with a separate Auto-fix turn | `tools.thread_orchestration` covers the review and arming the repair. Every retry passes through the gateway again. | The owner dispatches a repair for open findings as automation. It carries review metadata without the initiating actor. Revoking orchestration after admission does not cancel that repair. |
+| Claude Code review with Auto-fix | The same orchestration grant covers the agent request. | Claude receives `/code-review --fix` in the attributed review turn. There is no second repair turn. |
+
+For ordinary retained tool calls the messaging owner checks the saved request,
+provider connection, configured admission rules, current route and grants.
+Telegram and Slack skip the extra live membership lookup on this path.
+A missing owner, a rejected route or an ambiguous source prevents dispatch.
+
+The agent tool checks the reviewer's automation policy at scheduling. A
+provider requiring human dispatch can redirect the initial request to a
+to-do card. The native and PwrAgent-managed review paths check that policy
+again at review start. Claude Code uses the parent thread's own turn.
+
+PwrAgent declines managed child requests for command, file or permission
+escalation. A child can still use the access its sandbox already permits.
+A managed Codex child normally uses the parent's execution settings, while
+a pinned branch review uses a read-only sandbox. An agent-requested
+Antigravity reviewer can inherit Full Access only if the requesting session
+had confirmed Full Access and the parent still has it at review start.
+
+The parent provider's automation policy applies separately to a watch wake
+or repair. Neither supplies operator approval or selects a higher execution
+mode. The parent runs with its applicable thread settings and owner limits,
+which can differ from the reviewer's sandbox. A messaging grant alone does
+not set an execution ceiling for the later turn.
+
+### Source retention across wakes
+
 A turn PwrAgent starts later on the agent's behalf (a follow-up, a Continue
 After wait, a PR watch, a Claude Code review, or a Job Monitor) keeps the contact whose turn
 registered it, so its tool calls are checked against that contact's role.

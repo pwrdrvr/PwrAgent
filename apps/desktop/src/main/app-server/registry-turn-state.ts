@@ -17,11 +17,11 @@ import {
   type CodexStatusObservation,
   type CodexThreadActivity,
   type CodexThreadActivityEvent,
-  type ReviewAdmission,
   type ReviewChildLink,
   type CodexOperationPatch,
   type CodexOperationReceipt,
 } from "./codex-thread-activity";
+import { ReviewAdmissionQueue, type ReviewAdmission } from "./review-admission-queue";
 import { buildActiveTurnKey, buildActiveTurnModeKey, parseActiveTurnKey, parseThreadTurnKeyBody } from "./thread-turn-keys";
 
 type TurnIdentity = { backend: AppServerBackendKind; threadId: string; turnId: string };
@@ -38,6 +38,7 @@ export type CodexStartDeliveryReceipt = Readonly<{ threadId: string; turnId: str
 
 /** In-memory activity owner, constructed by the owner composition root. */
 export class RegistryTurnState {
+  readonly reviewQueue = new ReviewAdmissionQueue();
   private readonly activities = new Map<string, CodexThreadActivity>();
   private readonly otherProviderReviewActivities = new Map<string, {
     backend: Exclude<AppServerBackendKind, "codex">; threadId: string; state: CodexThreadActivity;
@@ -45,7 +46,9 @@ export class RegistryTurnState {
   // These entries genuinely belong to other providers, not to Codex's model.
   private readonly otherProviderRegistrations = new Map<string, { turn: TurnIdentity; order: number }>();
   private readonly otherProviderTurnsByThread = new Map<string, Set<TurnIdentity>>();
-  private readonly otherProviderOrigins = new Set<StartingTurnOrigin>();
+  // The provider may bind a start to a different thread. Index the current
+  // value by its destination, keeping the original receipt as its handle.
+  private readonly originsByThread = new Map<string, Map<StartingTurnOrigin, StartingTurnOrigin>>();
   private readonly turnInputSources = new Map<string, TurnInputSourceRecord>();
   private readonly registrationListeners = new Set<(turn: TurnIdentity) => void>();
   private readonly deletionListeners = new Set<(key: string) => void>();
@@ -65,10 +68,10 @@ export class RegistryTurnState {
     return this.activities.get(threadId) ?? this.emptyActivity;
   }
 
-  private transition(threadId: string, event: CodexThreadActivityEvent): void {
+  private transition(threadId: string, event: CodexThreadActivityEvent): CodexThreadActivity {
     const previous = this.codex(threadId);
     const next = transition(previous, event);
-    if (previous === next) return;
+    if (previous === next) return next;
     this.commitCodexActivity(threadId, next);
     // Commit before invoking synchronous quit/restart listeners. No side map
     // of Codex registration keys is maintained.
@@ -82,14 +85,16 @@ export class RegistryTurnState {
     if (previous.reservation && !next.reservation) {
       for (const listener of this.reservationReleaseListeners) listener(threadId);
     }
+    return next;
   }
 
   private commitCodexActivity(threadId: string, next: CodexThreadActivity): void {
     // Like the old collections, an unobserved idle listing row owns no memory.
     // Keep high-water marks and request/history evidence when they do exist.
-    const forget = next.phase === "idle" && next.statusWatermark === 0 && next.lifecycleStatusWatermark === 0 && !next.observation
+    const forget = next.phase === "idle" && next.statusWatermark === 0 && next.lifecycleStatusWatermark === 0
+      && next.listingStatusWatermark === 0 && !next.observation
       && next.turns.length === 0 && next.operations.length === 0 && next.deliveries.length === 0
-      && next.origins.length === 0 && next.admissions.length === 0 && next.reviewStarts.length === 0
+      && next.origins.length === 0 && next.reviewStarts.length === 0
       && next.liveReviews.length === 0 && next.reviewChildren.length === 0;
     if (forget) this.activities.delete(threadId);
     else this.activities.set(threadId, next);
@@ -403,12 +408,12 @@ export class RegistryTurnState {
   ): void {
     this.transition(threadId, { type: "observe", observation: { status, sequence }, order: ++this.order, source });
   }
-  seedStatus(threadId: string, status?: AppServerThreadStatus): void {
-    if (!status || (status !== "active" && !this.activities.has(threadId))) return;
-    this.transition(threadId, { type: "seed", status, order: ++this.order });
+  seedStatus(threadId: string, status?: AppServerThreadStatus, sequence = this.reserveStatusSequence()): AppServerThreadStatus | undefined {
+    if (!status || (status !== "active" && !this.activities.has(threadId))) return status;
+    return this.transition(threadId, { type: "seed", status, sequence, order: ++this.order }).providerStatus;
   }
-  acknowledgeObservation(threadId: string, observation: CodexStatusObservation): void {
-    this.transition(threadId, { type: "acknowledgeObservation", observation });
+  acknowledgeObservation(threadId: string, observation: CodexStatusObservation, sequence: number): void {
+    this.transition(threadId, { type: "acknowledgeObservation", observation, sequence });
   }
   restoreObservation(threadId: string, sequence: number, previous?: CodexStatusObservation): void {
     this.transition(threadId, { type: "restoreObservation", sequence, previous, order: ++this.order });
@@ -422,7 +427,24 @@ export class RegistryTurnState {
 
   addStartingOrigin(origin: StartingTurnOrigin): void {
     if (origin.backend === "codex") this.transition(origin.threadId, { type: "originAdded", origin, order: ++this.order });
-    else this.otherProviderOrigins.add(origin);
+    this.indexStartingOrigin(origin);
+  }
+
+  private indexStartingOrigin(owner: StartingTurnOrigin): void {
+    const value = this.startingOrigin(owner);
+    const key = buildThreadIdentityKey(value.backend, value.threadId);
+    const entries = this.originsByThread.get(key) ?? new Map<StartingTurnOrigin, StartingTurnOrigin>();
+    entries.set(owner, value);
+    this.originsByThread.set(key, entries);
+  }
+
+  private unindexStartingOrigin(owner: StartingTurnOrigin): boolean {
+    const value = this.startingOrigin(owner);
+    const key = buildThreadIdentityKey(value.backend, value.threadId);
+    const entries = this.originsByThread.get(key);
+    if (!entries?.delete(owner)) return false;
+    if (!entries.size) this.originsByThread.delete(key);
+    return true;
   }
 
   rememberTurnInputSource(
@@ -489,34 +511,31 @@ export class RegistryTurnState {
     return true;
   }
   removeStartingOrigin(origin: StartingTurnOrigin): void {
+    if (!this.unindexStartingOrigin(origin)) return;
     if (origin.backend === "codex") {
-      // Binding can change the thread ID while the request is in flight.
-      for (const [threadId, state] of this.activities) {
-        if (state.origins.some(receipt => receipt.owner === origin)) this.transition(threadId, { type: "originRemoved", origin });
-      }
-    } else this.otherProviderOrigins.delete(origin);
+      this.transition(origin.threadId, { type: "originRemoved", origin });
+    }
+  }
+  startingOriginsForThread(thread: Pick<TurnIdentity, "backend" | "threadId">): Iterable<StartingTurnOrigin> {
+    return this.originsByThread.get(buildThreadIdentityKey(thread.backend, thread.threadId))?.values() ?? [];
   }
   startingOrigins(): StartingTurnOrigin[] {
-    return [...this.activities.values()].flatMap(state => state.origins)
-      .sort((left, right) => left.order - right.order).map(origin => origin.value).concat([...this.otherProviderOrigins]);
+    return [...this.originsByThread.values()].flatMap(entries => [...entries.values()]);
   }
   startingOrigin(owner: StartingTurnOrigin): StartingTurnOrigin {
-    return [...this.activities.values()].flatMap(state => state.origins).find(origin => origin.owner === owner)?.value ?? owner;
+    // The Codex reducer updates only the receipt value, never its owner.
+    if (owner.backend !== "codex") return owner;
+    return this.codex(owner.threadId).origins.find(origin => origin.owner === owner)?.value ?? owner;
   }
   bindStartingOrigin(origin: StartingTurnOrigin, turn: { threadId: string; turnId: string }): void {
+    if (!this.unindexStartingOrigin(origin)) return;
     if (origin.backend === "codex") {
-      for (const [threadId, state] of this.activities) {
-        if (state.origins.some(receipt => receipt.owner === origin)) this.transition(threadId, { type: "originBound", origin, turn });
-      }
+      this.transition(origin.threadId, { type: "originBound", origin, turn });
     } else {
       origin.threadId = turn.threadId;
       origin.turnId = turn.turnId;
     }
-  }
-
-  private reviewActivities() {
-    return [...this.activities].map(([threadId, state]) => ({ backend: "codex" as AppServerBackendKind, threadId, state }))
-      .concat([...this.otherProviderReviewActivities.values()]);
+    this.indexStartingOrigin(origin);
   }
 
   private reviewTransition(identity: { backend: AppServerBackendKind; threadId: string }, event: CodexThreadActivityEvent): void {
@@ -533,11 +552,12 @@ export class RegistryTurnState {
     return backend === "codex" ? this.codex(threadId)
       : this.otherProviderReviewActivities.get(buildThreadIdentityKey(backend, threadId))?.state ?? this.emptyActivity;
   }
+
   reviewAdmissionsForThread(thread: ReviewStartOwner): readonly ReviewAdmission[] {
-    return this.reviewActivity(thread).admissions;
+    return this.reviewQueue.list(thread);
   }
-  reviewAdmissions(): PendingReviewStartRecord[] { return this.reviewActivities().flatMap(({ state }) => state.admissions); }
-  reviewAdmission(id: string): PendingReviewStartRecord | undefined { return this.reviewAdmissions().find(admission => admission.pendingReviewId === id); }
+  reviewAdmissions(): PendingReviewStartRecord[] { return this.reviewQueue.list(); }
+  reviewAdmission(id: string): PendingReviewStartRecord | undefined { return this.reviewQueue.get(id); }
   setReviewAdmission(record: PendingReviewStartRecord): void {
     let admission: ReviewAdmission;
     if (record.status === "started") {
@@ -547,7 +567,7 @@ export class RegistryTurnState {
       if (record.error === undefined) throw new Error("A refused review admission requires its reason");
       admission = { ...record, status: record.status, error: record.error };
     } else admission = { ...record, status: record.status };
-    this.reviewTransition(record, { type: "reviewAdmission", admission });
+    this.reviewQueue.set(admission);
   }
 
   beginReviewStart({ backend, threadId }: ReviewStartOwner): ReviewStartOwner {

@@ -1660,6 +1660,32 @@ describe("AcpAgentClient", () => {
     expect(transport.requests[2]?.timeoutMs).toBe(2_147_483_647);
   });
 
+  it("keeps an Antigravity diagnostic in the rollout and out of SQLite session metadata", async () => {
+    const backendId = "acp:antigravity";
+    const warning = "⚠ INVALID_ARGUMENT (code 400): private diagnostic from the assistant stream";
+    const transport = new FakeAcpAgentTransport({ "session/prompt": { stopReason: "end_turn" } });
+    const rolloutStore = new AcpRolloutStore(tempDir);
+    const client = new AcpAgentClient({ backendId, store, transport, rolloutStore });
+    try {
+      await client.initialize();
+      const session = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const { sessionId } = session;
+      const reply = client.prompt({ sessionId, prompt: "Inspect changes" });
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning },
+      });
+      await expect(reply).rejects.toThrow(warning);
+      expect(rolloutStore.readUpdates(session).at(-1)?.update).toMatchObject({
+        kind: "pwragent_turn_failed", error: warning,
+      });
+      const metadata = store.getSession(backendId, sessionId);
+      expect(JSON.stringify(metadata)).not.toContain("private diagnostic");
+      expect(metadata?.lastError).toBe("Antigravity reported an API error.");
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("sends control prompts without recording transcript updates", async () => {
     const promptResponse = createDeferred<unknown>();
     const transport = new FakeAcpAgentTransport({

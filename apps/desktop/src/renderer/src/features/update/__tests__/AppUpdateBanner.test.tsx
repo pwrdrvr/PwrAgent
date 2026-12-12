@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateStatus,
 } from "../../../../../shared/app-metadata";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -128,6 +129,133 @@ describe("AppUpdateBanner", () => {
     await waitFor(() => {
       expect(desktopApi.installAppUpdate).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("says who holds the package lock while a Linux install waits, and cancels without an error", async () => {
+    let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
+    let finishInstall!: (result: { status: "error"; message: string; canceled: true }) => void;
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateCheckResult: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn((callback: (progress: AppUpdateInstallProgress | null) => void) => {
+        progressListener = callback;
+        return vi.fn();
+      }),
+      cancelAppUpdateInstall: vi.fn(async () => {
+        finishInstall({ status: "error", message: "Update installation canceled.", canceled: true });
+        return true;
+      }),
+      installAppUpdate: vi.fn(() => new Promise<{ status: "error"; message: string; canceled: true }>((resolve) => { finishInstall = resolve; })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    await waitFor(() => expect(desktopApi.installAppUpdate).toHaveBeenCalledOnce());
+    act(() => {
+      progressListener?.({
+        version: "1.6.17",
+        phase: "waiting-for-package-manager",
+        lockHolder: "Ubuntu's automatic updates (unattended-upgrades, process 1243062)",
+        cancelable: true,
+      });
+    });
+    expect(screen.getByText(
+      "Waiting for Ubuntu's automatic updates (unattended-upgrades, process 1243062) to finish before installing v1.6.17.",
+    )).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Waiting..." })).toBeDisabled();
+    // The way out holds the last slot while nothing has been authorized.
+    const buttons = screen.getAllByRole("button");
+    expect(buttons.at(-1)).toHaveTextContent("Cancel");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled());
+    expect(screen.queryByText("Update installation canceled.")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Waiting for Ubuntu/)).not.toBeInTheDocument();
+  });
+
+  it("says an installed update needs a restart when the operator kept running work", async () => {
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateCheckResult: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn(() => vi.fn()),
+      installAppUpdate: vi.fn(async () => ({
+        status: "error" as const,
+        message: "v1.6.17 is installed. Restart PwrAgent to finish updating.",
+        canceled: true as const,
+        installed: true as const,
+      })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    const note = await screen.findByText("v1.6.17 is installed. Restart PwrAgent to finish updating.");
+    // A note beside the Restart that finishes the job, not an error.
+    expect(note).toHaveClass("app-update-banner__detail");
+    expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
+  });
+
+  // Rule: a window that mounts mid-install shows the install's current
+  // phase, and an install event newer than that read wins over it.
+  it.each([
+    { eventBeforeRead: false, expected: "waiting" },
+    { eventBeforeRead: true, expected: "restart" },
+  ])("picks up an install already running when it mounts: %o", async ({ eventBeforeRead, expected }) => {
+    let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
+    let resolveRead!: (progress: AppUpdateInstallProgress | null) => void;
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn((callback: (progress: AppUpdateInstallProgress | null) => void) => {
+        progressListener = callback;
+        return vi.fn();
+      }),
+      readAppUpdateInstallProgress: vi.fn(async () => await new Promise<AppUpdateInstallProgress | null>((resolve) => {
+        resolveRead = resolve;
+      })),
+      installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+    await screen.findByRole("button", { name: "Restart" });
+    if (eventBeforeRead) act(() => progressListener?.(null));
+    await act(async () => {
+      resolveRead({ version: "1.6.17", phase: "waiting-for-package-manager", lockHolder: "Ubuntu's automatic updates", cancelable: true });
+    });
+    if (expected === "waiting") {
+      expect(screen.getByText("Waiting for Ubuntu's automatic updates to finish before installing v1.6.17.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Waiting..." })).toBeDisabled();
+    } else {
+      expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
+    }
+  });
+
+  it("explains an install another surface started", async () => {
+    let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn((callback: (progress: AppUpdateInstallProgress | null) => void) => {
+        progressListener = callback;
+        return vi.fn();
+      }),
+      installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+    await screen.findByRole("button", { name: "Restart" });
+
+    act(() => {
+      progressListener?.({ version: "1.6.17", phase: "authorizing", cancelable: false });
+    });
+    expect(screen.getByText("Approve the administrator prompt to install v1.6.17.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Authorizing..." })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Dismiss update notification" })).toBeDisabled();
+
+    act(() => {
+      progressListener?.(null);
+    });
+    expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
+    expect(desktopApi.installAppUpdate).not.toHaveBeenCalled();
   });
 
   it("can be dismissed for the current downloaded version", async () => {

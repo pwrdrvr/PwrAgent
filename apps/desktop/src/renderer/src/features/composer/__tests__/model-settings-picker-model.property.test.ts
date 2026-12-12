@@ -2,6 +2,8 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   MODEL_DEFAULT_EFFORT,
+  PERSISTENT_EFFORT,
+  effortBar,
   effortMeterHeights,
   effortStopAtPointer,
   effortStopForKey,
@@ -45,6 +47,26 @@ describe("model settings picker rules", () => {
     ));
     // Grok lists its levels most-first.
     expect(splitEffortChoices(["xhigh", "high", "medium", "low"]).stops).toEqual(["low", "medium", "high", "xhigh"]);
+  });
+
+  it("keeps Persistent off the bar: the levels still rise, and it is offered only when listed", () => {
+    const levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    fc.assert(fc.property(
+      fc.shuffledSubarray(levels),
+      fc.boolean(),
+      fc.boolean(),
+      fc.nat(),
+      (listedLevels, listsPersistent, listsDefault, at) => {
+        const efforts = [...listedLevels];
+        if (listsPersistent) efforts.splice(at % (efforts.length + 1), 0, PERSISTENT_EFFORT);
+        if (listsDefault) efforts.splice(at % (efforts.length + 1), 0, MODEL_DEFAULT_EFFORT);
+        const { stops, hasModelDefault } = splitEffortChoices(efforts);
+        const bar = effortBar(stops);
+        expect(hasModelDefault).toBe(listsDefault);
+        expect(bar.levels).toEqual(levels.filter((level) => listedLevels.includes(level)));
+        expect(bar.persistent).toBe(listsPersistent);
+      },
+    ));
   });
 
   it("maps a pointer to the segment under it, holding the end stop past either end", () => {

@@ -63,9 +63,11 @@ afterEach(() => {
 describe("composer menu density", () => {
   it("gives the ⋮ menu 28px rows with an inset ring", () => {
     expect(threadOptionsRowMetrics()).toMatchObject({
-      "min-height": "28px",
-      "font-size": "13px",
-      "line-height": "16px",
+      // The operator's menu text size moves these by its offsets; at the
+      // default size the offsets are 0px and the rows are 28px, 13px, 16px.
+      "min-height": "calc(28px + var(--menu-row-offset))",
+      "font-size": "calc(13px + var(--menu-text-offset))",
+      "line-height": "calc(16px + var(--menu-text-offset))",
       "outline-offset": "-2px",
     });
   });

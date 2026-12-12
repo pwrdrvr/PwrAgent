@@ -35,6 +35,17 @@ describe("transcript file resolution", () => {
     expect(await resolveTranscriptFiles({ references: ["code.ts"] }, [])).toEqual({ files: [] });
   });
 
+  it("resolves the `./name` form the renderer sends for a relative link", async () => {
+    // A bare non-ASCII name fails the guess applied to quoted words, so a
+    // link's relative destination always carries a directory.
+    for (const name of ["aéa.rs", "B.rs"]) await writeFile(path.join(root, name), "fixture");
+    const result = await resolveTranscriptFiles({ references: ["./aéa.rs", "./B.rs:12", "aéa.rs"] }, [root]);
+    expect(result.files).toEqual([
+      { reference: "./aéa.rs", path: path.join(root, "aéa.rs"), previewable: true },
+      { reference: "./B.rs:12", path: path.join(root, "B.rs"), line: 12, previewable: true },
+    ]);
+  });
+
   it("keeps preview gates on symlink destinations and scopes stat to authorized real directories", async () => {
     const project = path.join(root, "project");
     await mkdir(project);

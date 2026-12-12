@@ -81,6 +81,7 @@ async function fixture(target = owner) {
   type Runtime = Parameters<typeof createOwnerFactoryAdmission>[0];
   const options = {
     federation: {
+      factoryLocalIdentity: () => local.identity,
       knownLocalInstanceId: () => local.identity.instanceId,
       factoryExecutorHost: () => local.identity,
     } as unknown as Runtime["federation"],
@@ -183,12 +184,12 @@ it("invalidates a clean attestation on dirty files, moved refs and a different o
   await h.git(h.project, ["remote", "set-url", "origin", "https://github.com/other/synthetic.git"]);
   expect(await h.run()).toMatchObject({ status: "stale", candidate: { state: "unverified" } });
   h.local.identity = { ...owner, machineId: other.machineId };
-  await expect(h.run()).rejects.toThrow("selected local Federation owner");
+  await expect(h.run()).rejects.toThrow("selected local Factory owner");
   h.local.identity = other;
-  await expect(h.run()).rejects.toThrow("selected local Federation owner");
+  await expect(h.run()).rejects.toThrow("selected local Factory owner");
   h.local.identity = owner;
   h.local.lease = false;
-  await expect(h.run()).rejects.toThrow("selected local Federation owner");
+  await expect(h.run()).rejects.toThrow("selected local Factory owner");
 });
 
 it("will not reinterpret a remote executor path as the owner's checkout", async () => {

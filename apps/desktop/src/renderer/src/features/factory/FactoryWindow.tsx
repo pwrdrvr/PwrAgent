@@ -82,7 +82,6 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import type { NativeVoiceApi } from "../../../../shared/native-voice";
-import { LightningIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
@@ -94,6 +93,7 @@ import {
   useDirectorVoiceShortcut,
   useOperatorFocusPublisher,
 } from "../native-voice/DirectorVoice";
+import { factoryDirectorVoiceSettingsOpener } from "../native-voice/director-voice-settings";
 import { isNativeVoiceApi } from "../native-voice/NativeVoice";
 import { useUnsavedSettingsGuard } from "../settings/UnsavedSettingsChanges";
 import {
@@ -105,11 +105,20 @@ import {
   type FactorySetupProgress,
   type FactorySetupStepId,
 } from "@pwragent/shared/factory-guided-setup";
+import type { FactoryConnectTracker, FactoryReturnState } from "@pwragent/shared/factory-settings-return";
+import {
+  FactoryLayoutProvider,
+  FactoryNarrowDetailBar,
+  useFactoryActionBarInset,
+  useFactoryNarrow,
+  useFactoryNarrowWidth,
+} from "./FactoryActionBar";
 import { FactoryActionReceipt, useFactoryActionReceipts } from "./FactoryActionReceipt";
 import { FactoryAttemptHistory } from "./FactoryAuthoritySummary";
+import { FactoryFirstWork } from "./FactoryFirstWork";
 import { FactoryBacklogView } from "./FactoryBacklogView";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
-import { useFactoryDeliveryLoops } from "./FactoryDeliveryLoopPanel";
+import { useFactoryDeliveryLoops } from "./useFactoryDeliveryLoops";
 import {
   countOpenDeliveryLoopIssues,
   resolveConfirmedGoLiveTarget,
@@ -132,8 +141,15 @@ import {
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactorySetupPill, FactorySetupStepPane, FactoryWatchingSummary } from "./FactorySetupGuide";
+import {
+  atlassianScopeChanges,
+  atlassianScopeFromSnapshot,
+  isAtlassianConfigured,
+  trackersToSave,
+} from "./FactoryAtlassianScope";
 import { FactoryProblemDetail, useFactoryReadHealth } from "./FactoryStallRecovery";
 import { useFactoryGuidedWorkspace } from "./useFactoryGuidedWorkspace";
+import { useFactoryOwnership } from "./useFactoryOwnership";
 import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
 import { FactoryLocalAutopilotPanel, formatFactoryProjectMarkdownExport } from "./FactoryPolicyPanel";
@@ -148,6 +164,7 @@ import { FactoryRevertPrModal } from "./FactoryRevertPrModal";
 import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./FactorySlideover";
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
+import { FactoryBoardBar } from "./FactoryBoardBar";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
   factoryRows,
@@ -293,6 +310,8 @@ export function FactoryWindow() {
   const directorVoiceApi = isNativeVoiceApi(nonNullApi) && nonNullApi.respondToNativeVoice
     ? nonNullApi
     : undefined;
+  // Settings live in the main window; main opens Director voice's section there.
+  const openDirectorVoiceSettings = useMemo(() => factoryDirectorVoiceSettingsOpener(api), [api]);
   const focusPublisherApi = nonNullApi?.publishOperatorFocus
     ? (nonNullApi as unknown as NativeVoiceApi)
     : undefined;
@@ -429,6 +448,9 @@ export function FactoryWindow() {
   const mode = titlebarSnapshot?.policy.autopilot.mode ?? "off";
   const unsaved = useUnsavedSettingsGuard();
 
+  const windowRef = useRef<HTMLElement>(null);
+  const narrow = useFactoryNarrowWidth(windowRef);
+
   const closeOverlay = useCallback(() => {
     if (overlay === "policy") {
       unsaved.confirmLeave(() => setOverlay(null));
@@ -463,93 +485,112 @@ export function FactoryWindow() {
   }, []);
 
   return unsaved.provide(
-    <main className="document-window factory-window" aria-label="Factory" data-testid="factory-window">
-      <header className="activity-titlebar">
-        <BrandLockup variant="activity-titlebar" />
-        <div className="activity-titlebar__breadcrumb">
-          <span className="activity-titlebar__eyebrow">Factory</span>
-        </div>
-        <div className="activity-titlebar__spacer" />
-        {registeredProjects.length > 0 ? (
-          <div className="factory-titlebar-status">
-            {anyAutopilotActive && titlebarSnapshot ? (
-              <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
-                Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
-              </span>
-            ) : null}
-            {titlebarSetup ? (
-              <FactorySetupPill
-                progress={titlebarSetup.progress}
-                projectName={titlebarSetup.projectName}
-                onOpen={titlebarSetup.onOpen}
-              />
-            ) : null}
-            <button
-              type="button"
-              className="factory-mode-pill"
-              data-mode={mode}
-              aria-haspopup="dialog"
-              aria-expanded={overlay === "policy"}
-              data-testid="factory-autopilot-pill"
-              onClick={() => openPolicyOverlay()}
-            >
-              <span className="factory-mode-dot" aria-hidden="true" />
-              Autopilot · {MODE_LABELS[mode]}
-            </button>
+    <main
+      ref={windowRef}
+      className="document-window factory-window"
+      aria-label="Factory"
+      data-testid="factory-window"
+      data-narrow={narrow ? "true" : undefined}
+    >
+      <FactoryLayoutProvider narrow={narrow}>
+        <header className="activity-titlebar">
+          <BrandLockup variant="activity-titlebar" />
+          <div className="activity-titlebar__breadcrumb">
+            <span className="activity-titlebar__eyebrow">Factory</span>
           </div>
+          <div className="activity-titlebar__spacer" />
+          {registeredProjects.length > 0 ? (
+            <div className="factory-titlebar-status">
+              {anyAutopilotActive && titlebarSnapshot ? (
+                <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
+                  Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
+                </span>
+              ) : null}
+              {titlebarSetup ? (
+                <FactorySetupPill
+                  progress={titlebarSetup.progress}
+                  projectName={titlebarSetup.projectName}
+                  onOpen={titlebarSetup.onOpen}
+                />
+              ) : null}
+              <button
+                type="button"
+                className="factory-mode-pill"
+                data-mode={mode}
+                aria-haspopup="dialog"
+                aria-expanded={overlay === "policy"}
+                data-testid="factory-autopilot-pill"
+                onClick={() => openPolicyOverlay()}
+              >
+                <span className="factory-mode-dot" aria-hidden="true" />
+                Autopilot · {MODE_LABELS[mode]}
+              </button>
+            </div>
+          ) : null}
+          {directorVoiceApi ? <DirectorVoiceButton api={directorVoiceApi} /> : null}
+        </header>
+
+        {!list || !api?.readFactoryProject || !api.openFactoryThread ? (
+          <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
+        ) : projects?.length ? (
+          <FactoryWorkspace
+            projects={registeredProjects}
+            pickerProjects={projects}
+            read={api.readFactoryProject}
+            readBatch={api.readFactoryProjectsBatch}
+            mergePr={api.mergeFactoryPullRequest}
+            markReadyPr={api.markFactoryPullRequestReady}
+            submit={api.submitThreadReply}
+            autopilot={api.factoryAutopilot}
+            deliveryLoop={api.factoryDeliveryLoop}
+            openThread={api.openFactoryThread}
+            listError={listError}
+            adding={adding}
+            added={added}
+            overlay={overlay}
+            autopilotTargetProjectKey={autopilotTargetProjectKey}
+            setOverlay={setOverlay}
+            closeOverlay={closeOverlay}
+            openPolicyOverlay={openPolicyOverlay}
+            onRefreshProjects={refreshProjects}
+            onMarkProjectTracked={markProjectTracked}
+            onMarkProjectUntracked={markProjectUntracked}
+            onAutopilotSnapshot={(snapshot, anyOn) => {
+              setTitlebarSnapshot(snapshot);
+              setAnyAutopilotActive(anyOn);
+            }}
+            onTitlebarSetupChange={setTitlebarSetup}
+            onFactoryFocusChange={setFactoryFocus}
+            onRegisterCommandRunner={registerBoardCommandRunner}
+          />
+        ) : projects || listError ? (
+          <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects} />
+        ) : (
+          <p className="factory-initial" role="status">Loading registered projects…</p>
+        )}
+
+        {unsaved.dialog}
+        {directorVoiceApi ? (
+          <FactoryDirectorVoicePanel
+            api={directorVoiceApi}
+            desktopApi={api ?? undefined}
+            factoryFocus={factoryFocus.factory}
+            onOpenSettings={openDirectorVoiceSettings}
+          />
         ) : null}
-        {directorVoiceApi ? <DirectorVoiceButton api={directorVoiceApi} /> : null}
-      </header>
-
-      {!list || !api?.readFactoryProject || !api.openFactoryThread ? (
-        <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
-      ) : projects?.length ? (
-        <FactoryWorkspace
-          projects={registeredProjects}
-          pickerProjects={projects}
-          read={api.readFactoryProject}
-          readBatch={api.readFactoryProjectsBatch}
-          mergePr={api.mergeFactoryPullRequest}
-          markReadyPr={api.markFactoryPullRequestReady}
-          submit={api.submitThreadReply}
-          autopilot={api.factoryAutopilot}
-          deliveryLoop={api.factoryDeliveryLoop}
-          openThread={api.openFactoryThread}
-          listError={listError}
-          adding={adding}
-          added={added}
-          overlay={overlay}
-          autopilotTargetProjectKey={autopilotTargetProjectKey}
-          setOverlay={setOverlay}
-          closeOverlay={closeOverlay}
-          openPolicyOverlay={openPolicyOverlay}
-          onRefreshProjects={refreshProjects}
-          onMarkProjectTracked={markProjectTracked}
-          onMarkProjectUntracked={markProjectUntracked}
-          onAutopilotSnapshot={(snapshot, anyOn) => {
-            setTitlebarSnapshot(snapshot);
-            setAnyAutopilotActive(anyOn);
-          }}
-          onTitlebarSetupChange={setTitlebarSetup}
-          onFactoryFocusChange={setFactoryFocus}
-          onRegisterCommandRunner={registerBoardCommandRunner}
-        />
-      ) : projects || listError ? (
-        <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects} />
-      ) : (
-        <p className="factory-initial" role="status">Loading registered projects…</p>
-      )}
-
-      {unsaved.dialog}
-      {directorVoiceApi ? (
-        <DirectorVoicePanel
-          api={directorVoiceApi}
-          desktopApi={api ?? undefined}
-          factoryFocus={factoryFocus.factory}
-        />
-      ) : null}
+      </FactoryLayoutProvider>
     </main>,
   );
+}
+
+/**
+ * Director voice in the Factory window. Narrow, it docks across the bottom,
+ * above the open sheet's pinned action bar, so it never covers the action.
+ */
+function FactoryDirectorVoicePanel(props: Omit<Parameters<typeof DirectorVoicePanel>[0], "dock">) {
+  const narrow = useFactoryNarrow();
+  const actionBarInset = useFactoryActionBarInset();
+  return <DirectorVoicePanel {...props} dock={narrow ? { bottomInset: actionBarInset ?? 0 } : undefined} />;
 }
 
 function useAddProject(onAdded: (key: string) => void): AddProjectState | undefined {
@@ -600,13 +641,9 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
 function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
   return (
     <div className="factory-initial factory-first-run">
-      <h1>Watch every change on its way to main</h1>
+      <h1>Track a repository to start</h1>
       {props.listError ? <p role="alert">Could not load registered projects.</p> : null}
-      <ol className="factory-steps">
-        <li><span><strong>Add a project.</strong> Choose a local Git checkout.</span></li>
-        <li><span><strong>Factory builds your morning queue.</strong> Ready pull requests, blockers, and reviews sort themselves cleanly.</span></li>
-        <li><span><strong>Decide in 30 seconds.</strong> Inspect the proof strip and merge, review, or fix in one click.</span></li>
-      </ol>
+      <p>Add a local Git checkout to use with Factory.</p>
       <div className="factory-actions">
         {props.adding ? (
           <button className="button button--primary" type="button" onClick={props.adding.add} disabled={props.adding.busy}>
@@ -701,6 +738,11 @@ function FactoryWorkspace(props: {
   const [selectedProblemKey, setSelectedProblemKey] = useState<string | undefined>(undefined);
   const [lastViewedProblem, setLastViewedProblem] = useState<FactoryProblem | undefined>(undefined);
   const [selectedSetupStep, setSelectedSetupStep] = useState<FactorySetupStepId | undefined>(undefined);
+  // At 760px or less the Queue and the selected item take turns in one
+  // column. Until the operator picks a side it opens on the Queue, or on the
+  // setup step Factory surfaces while the Queue is empty.
+  const narrow = useFactoryNarrow();
+  const [narrowPane, setNarrowPane] = useState<"list" | "detail" | undefined>(undefined);
   const receiptMetaByIdRef = useRef<Map<string, {
     projectKey: string;
     threadRef?: string;
@@ -732,6 +774,7 @@ function FactoryWorkspace(props: {
   }, []);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
+  const ownership = useFactoryOwnership(props.autopilot);
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
   const [workflowLibraryRefreshNonce, setWorkflowLibraryRefreshNonce] = useState(0);
   const [prePrReadState, setPrePrReadState] = useState(INITIAL_PREPR_READ_STATE);
@@ -1087,6 +1130,7 @@ function FactoryWorkspace(props: {
             seq,
             items,
             now: observedAt,
+            projectKeys: activeProjectKeySet,
           }));
           readHealth.recordSuccess({
             id: "local-items",
@@ -1424,12 +1468,18 @@ function FactoryWorkspace(props: {
     return record;
   }, [autopilotSnapshots, props.projects]);
 
+  const [activeBacklogProjectKey, setActiveBacklogProjectKey] = useState<string>();
+  // Bumped by the Fleet popover's "Review in Backlog" to open the External filter;
+  // pending until the Backlog view, which may mount with the switch, applies it.
+  const [backlogExternalRequest, setBacklogExternalRequest] = useState(0);
+  const [backlogExternalHandled, setBacklogExternalHandled] = useState(0);
   const deliveryLoopState = useFactoryDeliveryLoops({
     command: props.deliveryLoop,
     projectKeys: deliveryLoopProjectKeys,
     linearTeamByProject,
     refreshNonce: autopilotRefreshNonce,
     refreshOnSync: homeView === "backlog",
+    watchProjectKey: homeView === "backlog" ? activeBacklogProjectKey ?? primaryProjectKey : primaryProjectKey,
     onReadSuccess: (projectKey, observedAt) => {
       const label = projectByKey.get(projectKey)?.label ?? "Delivery loop";
       readHealth.recordSuccess({
@@ -1504,11 +1554,13 @@ function FactoryWorkspace(props: {
       activeKeys.add(project.key);
       const entry = fleet.entriesByProject.get(project.key);
       const projectLocals = localItemsByProject.get(project.key);
+      const reportEmpty = !project.isGitRepository || Boolean(project.origin)
+        || (!prePrReadState.error && prePrReadState.readProjectKeys?.has(project.key));
       if (entry?.error) {
         failed.push({ projectKey: project.key, label: project.label, error: entry.error });
       }
       if (!entry?.inventory && !entry?.branch && (!projectLocals || projectLocals.length === 0)) {
-        // No count: the picker must not show an unread or failed project as empty.
+        if (reportEmpty && project.isGitRepository && !project.origin) counts.set(project.key, 0);
         reviewCounts.set(project.key, 0);
         cache.delete(project.key);
         continue;
@@ -1524,7 +1576,7 @@ function FactoryWorkspace(props: {
         && cached.hasAutopilot === hasAutopilot
       ) {
         for (const item of cached.items) items.push(item);
-        counts.set(project.key, cached.rowCount);
+        if (cached.rowCount || reportEmpty) counts.set(project.key, cached.rowCount);
         total += cached.rowCount;
         reviewCounts.set(project.key, cached.reviewCount);
         if (cached.latestUpdatedAt > 0) lastActivity.set(project.key, cached.latestUpdatedAt);
@@ -1548,7 +1600,7 @@ function FactoryWorkspace(props: {
         : [];
       const localRows = (projectLocals ?? []).map(localItemToFactoryRow);
       const projectRows = [...prRows, ...localRows];
-      counts.set(project.key, projectRows.length);
+      if (projectRows.length || reportEmpty) counts.set(project.key, projectRows.length);
       total += projectRows.length;
       const repoSlug = entry?.repository
         ? `${entry.repository.owner}/${entry.repository.name}`
@@ -1611,7 +1663,7 @@ function FactoryWorkspace(props: {
       totalProjectItemCount: total,
       failedProjects: failed,
     };
-  }, [autopilotSnapshots, fleet.entriesByProject, localItemsByProject, props.autopilot, props.projects]);
+  }, [autopilotSnapshots, fleet.entriesByProject, localItemsByProject, prePrReadState.error, prePrReadState.readProjectKeys, props.autopilot, props.projects]);
 
   const allQueueItemsRef = useRef(allQueueItems);
   allQueueItemsRef.current = allQueueItems;
@@ -1969,16 +2021,25 @@ function FactoryWorkspace(props: {
   }, [primaryProject, workflowLibrary]);
   const primaryLocalOnly = Boolean(primaryProject?.isGitRepository && !primaryProject.origin);
   const primaryRepoWorkflow = primaryProjectKey ? autopilotSnapshots[primaryProjectKey]?.policy.workflow : undefined;
-  const projectWorkflowLibrary: FactoryWorkflowLibrarySnapshot = workflowLibrary?.assignments && Array.isArray(workflowLibrary.workflows)
-    ? workflowLibrary : { assignments: {}, workflows: [], snippets: [] };
+  const projectWorkflowLibrary = useMemo<FactoryWorkflowLibrarySnapshot>(() =>
+    workflowLibrary?.assignments && Array.isArray(workflowLibrary.workflows)
+      ? workflowLibrary : { assignments: {}, workflows: [], snippets: [] }, [workflowLibrary]);
   const resolvePrimaryOpenPr = (ceiling?: FactoryOpenPrAuthority) => {
     if (!primaryProjectKey) return "ask";
     const scoped = ceiling ? withProjectOpenPrAuthority(projectWorkflowLibrary, primaryProjectKey, ceiling) : projectWorkflowLibrary;
     return factoryOpenPrAuthority(resolveEffectiveProjectWorkflow(primaryProjectKey, scoped, primaryRepoWorkflow).steps.find((step) => step.kind === "open_pr"));
   };
   const primaryOpenPr = primaryProject?.origin && !primaryProject.remoteOnly ? resolvePrimaryOpenPr() : undefined;
+  const primaryWorkflowRevision = useMemo(() => {
+    if (!primaryProjectKey) return undefined;
+    const { workflowId, baseWorkflow, steps } = resolveEffectiveProjectWorkflow(
+      primaryProjectKey, projectWorkflowLibrary, primaryRepoWorkflow, primaryLocalOnly,
+    );
+    return JSON.stringify([workflowId, baseWorkflow?.revision, steps]);
+  }, [primaryLocalOnly, primaryProjectKey, primaryRepoWorkflow, projectWorkflowLibrary]);
 
   const [setupSaving, setSetupSaving] = useState(false);
+  const [initialPolicySection, setInitialPolicySection] = useState<"capacity" | "backend">();
   const primaryProjectKeyRef = useRef(primaryProjectKey);
   primaryProjectKeyRef.current = primaryProjectKey;
 
@@ -2000,15 +2061,16 @@ function FactoryWorkspace(props: {
     readHealthBySource: readHealth.sourcesById,
     attemptsByItem: actionReceipts.attemptsByItem,
     prTiming: primaryPrTiming,
+    workflowRevision: primaryWorkflowRevision,
     openPrAuthority: primaryOpenPr,
     trackingError: props.adding?.error,
   });
 
-  // Keep titlebar Setup X/4 pill in sync with primary project's setup progress (§3.1).
+  // Keep titlebar Setup pill in sync with primary project's setup progress (§3.1).
   const onTitlebarSetupChange = props.onTitlebarSetupChange;
   useEffect(() => {
     if (!onTitlebarSetupChange) return;
-    if (!primaryProject || !guided.setupProgress || guided.setupProgress.doneCount >= 4) {
+    if (!primaryProject || !guided.setupProgress || guided.setupProgress.doneCount >= guided.setupProgress.steps.length) {
       onTitlebarSetupChange(undefined);
       return;
     }
@@ -2032,9 +2094,31 @@ function FactoryWorkspace(props: {
     && needsGroups.quietNeeds.length === 0
     && needsGroups.botNeedsCount === 0
     && partition.prePr.length === 0;
-  const autoSetupStep = queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount < 4
-    ? (selectedSetupStep ?? guided.setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track")
-    : selectedSetupStep;
+  const setupIncomplete = guided.setupProgress && guided.setupProgress.doneCount < guided.setupProgress.steps.length;
+  const visibleSetupStep = selectedSetupStep === "first-work" && !setupIncomplete ? undefined : selectedSetupStep;
+  const autoSetupStep = queueIsEmpty && setupIncomplete
+    ? (visibleSetupStep ?? guided.setupProgress?.steps.find((step) => step.state !== "done")?.id ?? "track")
+    : visibleSetupStep;
+  useEffect(() => {
+    if (autoSetupStep !== "workflow") return;
+    const refreshSetup = () => setAutopilotRefreshNonce((n) => n + 1);
+    window.addEventListener("focus", refreshSetup);
+    return () => window.removeEventListener("focus", refreshSetup);
+  }, [autoSetupStep]);
+  const connectedTrackerRef = useRef<{ projectKey: string; ids: Set<string> } | undefined>(undefined);
+  const [trackerReturnReceipt, setTrackerReturnReceipt] = useState<{ projectKey: string; text: string }>();
+  useEffect(() => {
+    if (!primaryProjectKey || !primaryDeliveryLoopSnapshot || autoSetupStep !== "workflow") return;
+    const trackers = guided.setupIntakeSources.filter((source) =>
+      source.connected && (source.kind === "linear" || source.kind === "atlassian"));
+    const previous = connectedTrackerRef.current;
+    connectedTrackerRef.current = { projectKey: primaryProjectKey, ids: new Set(trackers.map((source) => source.id)) };
+    if (previous?.projectKey !== primaryProjectKey) return;
+    const connected = trackers.filter((source) => !previous.ids.has(source.id));
+    if (connected.length > 0) {
+      setTrackerReturnReceipt({ projectKey: primaryProjectKey, text: `${connected.map((source) => source.label).join(" and ")} connected · back to step 2` });
+    }
+  }, [autoSetupStep, guided.setupIntakeSources, primaryDeliveryLoopSnapshot, primaryProjectKey]);
 
   const availableItemIds = useMemo(() => new Set(railItemById.keys()), [railItemById]);
   const availableProblemKeys = useMemo(() => new Set(guided.problems.map((p) => p.key)), [guided.problems]);
@@ -2206,6 +2290,7 @@ function FactoryWorkspace(props: {
       setAutopilotSavedLabel(undefined);
       setAutopilotError(undefined);
     } else if (props.overlay !== "policy" && prevOverlayRef.current === "policy") {
+      setInitialPolicySection(undefined);
       setAutopilotError(undefined);
     }
     prevOverlayRef.current = props.overlay;
@@ -2764,6 +2849,7 @@ function FactoryWorkspace(props: {
     setSelectedProblemKey(undefined);
     setSelectedSetupStep(undefined);
     setSelectedQueueId(id);
+    setNarrowPane("detail");
     setFeedbackOpen(false);
     // Lock rail ordering on first interaction so refreshes never shift items above selection.
     setPinnedRailOrder((prev) => prev ?? partition.railOrder.map((item) => item.id));
@@ -2771,6 +2857,26 @@ function FactoryWorkspace(props: {
       requestAnimationFrame(() => titleRef.current?.focus({ preventScroll: true }));
     }
   }, [activeQueueItem, clearArmed, partition.railOrder]);
+
+  // Choosing a receipt, problem, or setup step in the Queue opens it.
+  const lastRailSelectionRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const selection = selectedReceiptId !== undefined
+      ? `receipt:${selectedReceiptId}`
+      : selectedProblemKey !== undefined
+        ? `problem:${selectedProblemKey}`
+        : selectedSetupStep !== undefined ? `setup:${selectedSetupStep}` : undefined;
+    if (selection !== undefined && selection !== lastRailSelectionRef.current) setNarrowPane("detail");
+    lastRailSelectionRef.current = selection;
+  }, [selectedProblemKey, selectedReceiptId, selectedSetupStep]);
+
+  const showNarrowQueue = useCallback(() => {
+    // Leaving a receipt, problem, or setup step lets choosing it again reopen it.
+    setSelectedReceiptId(undefined);
+    setSelectedProblemKey(undefined);
+    setSelectedSetupStep(undefined);
+    setNarrowPane("list");
+  }, []);
 
   const stepQueue = useCallback((delta: 1 | -1) => {
     const order = visibleRailOrder;
@@ -2793,6 +2899,62 @@ function FactoryWorkspace(props: {
       rowEl.scrollIntoView?.({ block: "nearest" });
     }
   }, [activeQueueItem, clearArmed, visibleRailOrder]);
+
+  // The narrow detail steps through the Queue without the hidden rail taking focus.
+  const stepNarrowDetail = useCallback((delta: 1 | -1) => {
+    const order = visibleRailOrder;
+    const currentIndex = activeQueueItem ? order.findIndex((item) => item.id === activeQueueItem.id) : -1;
+    const nextItem = order[Math.max(0, Math.min(order.length - 1, currentIndex + delta))];
+    if (nextItem && nextItem.id !== activeQueueItem?.id) handleSelectQueueItem(nextItem.id, true);
+  }, [activeQueueItem, handleSelectQueueItem, visibleRailOrder]);
+
+  // With nothing selected the detail is only a placeholder, so the Queue
+  // (and its first-use and setup rows) keeps the narrow column.
+  const narrowHasDetail = Boolean(
+    activeSelectedReceipt
+    || activeSelectedProblem
+    || activeSetupStepPane
+    || activeQueueItem
+    || (receiptHoldsQueueDrawer && acceptedActionReceipt),
+  );
+  const effectiveNarrowPane = !narrowHasDetail
+    ? "list"
+    : narrowPane ?? (queueIsEmpty && activeSetupStepPane !== undefined ? "detail" : "list");
+
+  // At ≤760px the Queue and the detail take turns in one column, and the
+  // hidden side is display:none, so it cannot keep focus. Opening a detail
+  // from the Queue focuses the detail; going back returns focus to the Queue
+  // control that opened it, or to the selected row.
+  const splitRef = useRef<HTMLDivElement>(null);
+  const detailPaneRef = useRef<HTMLElement>(null);
+  const railFocusRef = useRef<HTMLElement | null>(null);
+  const shownNarrowPane = narrow && homeView === "queue" ? effectiveNarrowPane : undefined;
+  const prevShownNarrowPaneRef = useRef(shownNarrowPane);
+  useLayoutEffect(() => {
+    const previous = prevShownNarrowPaneRef.current;
+    prevShownNarrowPaneRef.current = shownNarrowPane;
+    const split = splitRef.current;
+    if (!split || shownNarrowPane === undefined || previous === shownNarrowPane) return;
+    const rail = split.querySelector<HTMLElement>("[data-testid='factory-queue-rail']");
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body;
+    if (shownNarrowPane === "detail") {
+      if (!focusLost && !(rail && rail.contains(active))) return;
+      (detailPaneRef.current ?? titleRef.current)?.focus({ preventScroll: true });
+      return;
+    }
+    if (!focusLost && !(split.contains(active) && !(rail && rail.contains(active)))) return;
+    const origin = railFocusRef.current;
+    const selectedRow = activeQueueItem ? rowRefs.current[activeQueueItem.id] : undefined;
+    // A Queue row that opened the detail is only the way back while it is
+    // still the selection; after stepping in the detail, focus the row the
+    // operator stepped to.
+    const originIsOtherRow = Boolean(origin?.closest("[data-testid='factory-queue-row']")) && origin !== selectedRow;
+    const target = origin?.isConnected && rail?.contains(origin) && !(originIsOtherRow && selectedRow)
+      ? origin
+      : selectedRow;
+    target?.focus({ preventScroll: true });
+  }, [activeQueueItem, shownNarrowPane]);
 
   const handleSelectScope = useCallback((nextScope: "all" | string) => {
     const picked = props.pickerProjects.find((p) => p.key === nextScope);
@@ -2841,7 +3003,7 @@ function FactoryWorkspace(props: {
   }, [applyScopeFilter, scopeFilter]);
 
   const handleTrackSidebarProject = useCallback((project: FactoryProjectOption) => {
-    if (trackingProjectKey) return;
+    if (trackingProjectKey || ownership.holder) return;
     if (!project.remoteOnly && ((project.requiresRegistration && project.tracked !== false) || !props.autopilot)) {
       props.adding?.addPath(project.path);
       return;
@@ -2866,11 +3028,12 @@ function FactoryWorkspace(props: {
       },
       (cause) => {
         setAutopilotError(cause instanceof Error ? cause.message : `Could not track ${project.label}.`);
+        void ownership.refresh();
       },
     ).finally(() => {
       setTrackingProjectKey(undefined);
     });
-  }, [fleet, online, projectKeys, props, showToast, trackingProjectKey]);
+  }, [fleet, online, ownership.holder, ownership.refresh, projectKeys, props, showToast, trackingProjectKey]);
 
   const handleUntrackSidebarProject = useCallback((project: FactoryProjectOption) => {
     if (trackingProjectKey || !props.autopilot) return;
@@ -3054,6 +3217,8 @@ function FactoryWorkspace(props: {
 
   const handleSelectHomeView = useCallback((nextView: FactoryHomeView) => {
     if (nextView !== "queue") setShowQuiet(false);
+    // Choosing Queue, even from inside a narrow decision, shows the Queue.
+    else setNarrowPane("list");
     homeViewRef.current = nextView;
     setHomeView(nextView);
     writeFactoryViewPreferences({ homeView: nextView });
@@ -3067,6 +3232,72 @@ function FactoryWorkspace(props: {
       return cleaned;
     });
   }, []);
+
+  // I5: coming back from a Connect → Settings detour restores the project,
+  // view and setup step Factory held when Connect was pressed. Main hands the
+  // place over once, after the Settings bar's Back to Factory: a reopened
+  // window takes it on mount, a raised one when main says it is ready.
+  const takeSettingsRestore = api?.takeFactorySettingsRestore;
+  const onSettingsRestoreReady = api?.onFactorySettingsRestoreReady;
+  const reopenSetup = guided.reopenSetup;
+  const projectsRef = useRef(props.projects);
+  projectsRef.current = props.projects;
+  // An overlay opened during the Settings detour would cover the restored
+  // place, so the restore closes it through the guarded close path.
+  const restoreOverlayRef = useRef({ overlay: props.overlay, closeOverlay: props.closeOverlay });
+  restoreOverlayRef.current = { overlay: props.overlay, closeOverlay: props.closeOverlay };
+  const applySettingsRestoreRef = useRef((_place: FactoryReturnState) => {});
+  applySettingsRestoreRef.current = (place) => {
+    if (restoreOverlayRef.current.overlay !== null) restoreOverlayRef.current.closeOverlay();
+    if (projectsRef.current.some((project) => project.key === place.projectKey)) {
+      const scope = { include: [place.projectKey], exclude: [] };
+      setScopeFilter(scope);
+      writeFactoryViewPreferences({ scope: place.projectKey, scopeFilter: scope });
+    }
+    handleSelectHomeView(place.view);
+    if (place.step) {
+      reopenSetup(place.projectKey);
+      setSelectedSetupStep(place.step);
+    }
+  };
+  // Main hands a place over only once, so a taken place is applied whenever
+  // the window is still mounted when it arrives, even if the effect that sent
+  // the take has since re-run (a StrictMode remount, a new handler identity).
+  const settingsRestoreMountedRef = useRef(false);
+  useEffect(() => {
+    if (!takeSettingsRestore) return;
+    settingsRestoreMountedRef.current = true;
+    const restore = () => {
+      void takeSettingsRestore().then((place) => {
+        if (place && settingsRestoreMountedRef.current) applySettingsRestoreRef.current(place);
+      }).catch(() => undefined);
+    };
+    restore();
+    const unsubscribe = onSettingsRestoreReady?.(restore);
+    window.addEventListener("focus", restore);
+    return () => {
+      settingsRestoreMountedRef.current = false;
+      unsubscribe?.();
+      window.removeEventListener("focus", restore);
+    };
+  }, [onSettingsRestoreReady, takeSettingsRestore]);
+
+  // I5: Connect opens the tracker's Settings section in the main window and
+  // hands main the place to come back to.
+  const openTrackerSettings = api?.openFactorySettings;
+  const handleConnectTracker = useCallback((
+    tracker: FactoryConnectTracker,
+    place: { projectKey: string; projectLabel?: string; step?: FactorySetupStepId },
+  ) => {
+    if (!openTrackerSettings) {
+      showToast("Settings are unavailable in this window.");
+      return;
+    }
+    const returnState: FactoryReturnState = { projectKey: place.projectKey, view: homeViewRef.current };
+    if (place.step) returnState.step = place.step;
+    if (place.projectLabel) returnState.projectLabel = place.projectLabel;
+    void openTrackerSettings({ tracker, returnState }).catch(() => showToast("Couldn't open Settings."));
+  }, [openTrackerSettings, showToast]);
 
   const handleSelectBoardViewMode = useCallback((nextMode: FactoryViewMode) => {
     setBoardViewMode(nextMode);
@@ -3952,16 +4183,15 @@ function FactoryWorkspace(props: {
           onSelectScope={handleSelectScope}
           onCycleScopeProject={handleCycleScopeProject}
           onTrackProject={handleTrackSidebarProject}
-          onUntrackProject={props.autopilot ? handleUntrackSidebarProject : undefined}
+          onUntrackProject={props.autopilot && !ownership.holder ? handleUntrackSidebarProject : undefined}
           trackingProjectKey={trackingProjectKey}
+          trackingBlocked={Boolean(ownership.holder)}
           onAddProject={props.adding?.add}
           addingProject={props.adding?.busy}
           homeView={homeView}
           onSelectHomeView={handleSelectHomeView}
           queueCount={openQueueCount}
           backlogCount={backlogCount}
-          boardViewMode={boardViewMode}
-          onSelectBoardViewMode={handleSelectBoardViewMode}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
           readHealth={readHealth.health}
@@ -3982,6 +4212,14 @@ function FactoryWorkspace(props: {
           outsideThreads={[...new Map(scopedDeliveryLoopSnapshots.flatMap((snapshot) =>
             (snapshot.externalThreads ?? []).map((thread) => [thread.threadRef, thread] as const))).values()]}
           onOpenOutsideThread={(threadRef) => void props.openThread(threadRef)}
+          fleetHeldCount={scopedDeliveryLoopSnapshots.reduce(
+            (count, snapshot) => count + Object.keys(snapshot.dispatchHoldsByIssueId ?? {}).length,
+            0,
+          )}
+          onReviewOutside={() => {
+            handleSelectHomeView("backlog");
+            setBacklogExternalRequest((request) => request + 1);
+          }}
           onShowInStuck={() => {
             handleSelectHomeView("queue");
             const firstProblem = guided.problems[0];
@@ -4006,11 +4244,46 @@ function FactoryWorkspace(props: {
             {scopedRows.length > 0 ? `${fleet.error} Showing last confirmed evidence.` : fleet.error}
           </p>
         ) : null}
-        {autopilotError && props.overlay !== "policy" ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
+        {autopilotError && !ownership.holder && props.overlay !== "policy" ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
+        {ownership.holder ? (
+          <div className="factory-banner factory-owner-banner" data-testid="factory-owner-conflict">
+            <div role="status">
+              <strong>Owned by {ownership.holder.deviceName}</strong>
+              <p>One PwrAgent process tracks projects and dispatches work for this profile.</p>
+            </div>
+            <button
+              type="button"
+              className="button button--primary"
+              disabled={ownership.takingOver}
+              onClick={() => {
+                void ownership.takeOver().then((held) => {
+                  if (!held) return;
+                  setAutopilotError(undefined);
+                  props.onRefreshProjects();
+                  handleRefresh();
+                  showToast("This Mac now owns Factory");
+                }, (cause: unknown) => {
+                  showToast(cause instanceof Error ? cause.message : "Could not take over Factory.");
+                });
+              }}
+            >
+              Make this Mac the owner
+            </button>
+          </div>
+        ) : null}
 
         <div className="factory-v3-body">
           {homeView === "queue" ? (
-            <div className="factory-split">
+            <div
+              ref={splitRef}
+              className="factory-split"
+              data-narrow-pane={narrow ? effectiveNarrowPane : undefined}
+              onFocus={(event) => {
+                // The Queue control the operator last stood on, to return to.
+                const target = event.target as HTMLElement;
+                if (target.closest("[data-testid='factory-queue-rail']")) railFocusRef.current = target;
+              }}
+            >
               <FactoryQueueRail
                 partition={partition}
                 showRepo={hasMultipleVisibleRepos}
@@ -4022,6 +4295,9 @@ function FactoryWorkspace(props: {
                 onBrowseRemotePrs={remotePrProjects.length > 0 ? () => props.setOverlay("remotePrs") : undefined}
                 untrackedProjects={untrackedSidebarProjects}
                 trackingProjectKey={trackingProjectKey}
+                trackingBlocked={Boolean(ownership.holder)}
+                emptyLocalProjectName={primaryLocalOnly && primaryProject && scopedProjects.length === 1
+                  && projectItemCounts.get(primaryProject.key) === 0 ? primaryProject.label : undefined}
                 onTrackUntrackedProject={(key) => {
                   const target = props.pickerProjects.find((p) => p.key === key);
                   if (target) handleTrackSidebarProject(target);
@@ -4057,6 +4333,7 @@ function FactoryWorkspace(props: {
                 setupProjectName={primaryProject?.label}
                 setupSelectedStep={activeSetupStepPane}
                 setupRemoteOwnerLabel={primaryProject?.remoteOnly ? guided.setupReceipt?.owner.label : undefined}
+                setupLocalOnly={primaryLocalOnly}
                 onSelectSetupStep={(stepId) => {
                   setSelectedReceiptId(undefined);
                   setSelectedProblemKey(undefined);
@@ -4115,8 +4392,18 @@ function FactoryWorkspace(props: {
                   : undefined}
                 onRetryLocalItems={() => setLocalRefreshNonce((n) => n + 1)}
               />
+              {narrow && effectiveNarrowPane === "detail" ? (
+                <FactoryNarrowDetailBar
+                  queueCount={visibleRailOrder.length}
+                  position={activeQueueItem && !activeSelectedReceipt && !activeSelectedProblem && !activeSetupStepPane
+                    ? visibleRailOrder.findIndex((item) => item.id === activeQueueItem.id)
+                    : -1}
+                  onBack={showNarrowQueue}
+                  onStep={stepNarrowDetail}
+                />
+              ) : null}
               {activeSelectedReceipt ? (
-                <section className="factory-drawer" aria-label="Action progress">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Action progress" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <div className="factory-setup-step">
                       <header className="factory-setup-step__head">
@@ -4161,7 +4448,7 @@ function FactoryWorkspace(props: {
                   </div>
                 </section>
               ) : activeSelectedProblem ? (
-                <section className="factory-drawer" aria-label="Problem details">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Problem details" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <FactoryProblemDetail
                       problem={activeSelectedProblem}
@@ -4237,25 +4524,25 @@ function FactoryWorkspace(props: {
                   </div>
                 </section>
               ) : activeSetupStepPane && primaryProject && guided.setupReceipt && guided.setupPlan ? (
-                <section className="factory-drawer" aria-label="Factory setup">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Factory setup" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <FactorySetupStepPane
                       key={primaryProject.key}
                       stepId={activeSetupStepPane}
                       projectName={primaryProject.label}
-                      repoSlug={guided.setupReceipt.repo}
                       ownerLabel={guided.setupReceipt.owner.label}
                       receipt={guided.setupReceipt}
                       prTiming={primaryPrTiming}
                       localOnly={primaryLocalOnly}
                       openPrAuthority={primaryOpenPr}
                       openPrRequest={primaryRepoWorkflow ? factoryOpenPrAuthority(primaryRepoWorkflow.steps.find((step) => step.kind === "open_pr")) : undefined}
-                      localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref.replace(/^refs\/heads\//, "")}
+                      localBaseBranch={autopilotSnapshots[primaryProject.key]?.policy.source.ref}
                       verifyCommands={autopilotSnapshots[primaryProject.key]?.policy.verify.commands}
                       openPrCeiling={projectWorkflowLibrary.assignments[primaryProject.key]?.openPrAuthority ?? primaryOpenPr}
                       resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
                         ? resolvePrimaryOpenPr : undefined}
                       intakeSources={guided.setupIntakeSources}
+                      connectionReceipt={trackerReturnReceipt?.projectKey === primaryProject.key ? trackerReturnReceipt.text : undefined}
                       worktreePoolSize={props.deliveryLoop && !guided.setupReceipt.remote
                         ? primaryDeliveryLoopSnapshot?.config.worktreePoolSize ?? autopilotSnapshots[primaryProject.key]?.policy.worktreePoolSize ?? 0
                         : undefined}
@@ -4264,101 +4551,139 @@ function FactoryWorkspace(props: {
                         linearProjectId: primaryDeliveryLoopSnapshot.config.linearProjectId ?? null,
                       } : undefined}
                       linearScopeFromRepo={primaryDeliveryLoopSnapshot?.configSources?.linearScope === "repo"}
+                      atlassianScope={props.deliveryLoop && primaryDeliveryLoopSnapshot && isAtlassianConfigured(primaryDeliveryLoopSnapshot)
+                        ? atlassianScopeFromSnapshot(primaryDeliveryLoopSnapshot)
+                        : undefined}
+                      atlassianScopeFromRepo={primaryDeliveryLoopSnapshot?.configSources?.atlassianScope === "repo"}
+                      atlassianPrdScope={primaryDeliveryLoopSnapshot?.atlassianPrdScope}
                       plan={guided.setupPlan}
                       gates={guided.setupGates}
+                      authority={guided.setupAuthority}
+                      firstWork={!primaryProject.remoteOnly && props.deliveryLoop ? (
+                        <FactoryFirstWork
+                          key={primaryProject.key}
+                          snapshot={primaryDeliveryLoopSnapshot}
+                          projectKey={primaryProject.key}
+                          projectLabel={primaryProject.label}
+                          busy={deliveryLoopState.busy}
+                          runCommand={deliveryLoopState.runCommandResult}
+                          localOnly={primaryLocalOnly}
+                          showBlocker
+                          onReviewDispatch={() => handleSelectHomeView("backlog")}
+                          onOpenThread={(ref) => void props.openThread(ref)}
+                        />
+                      ) : undefined}
                       planBusy={deliveryLoopState.busy}
                       saving={setupSaving}
                       autopilotMode={autopilotSnapshots[primaryProject.key]?.policy.autopilot.mode ?? "off"}
                       loopLive={Boolean(primaryDeliveryLoopSnapshot?.config.enrolled && primaryDeliveryLoopSnapshot.config.mode === "live")}
                       wipCap={guided.setupPlan.wip.cap}
-                      inFlightCount={guided.setupPlan.wip.inFlight}
+                      stageWipCap={primaryDeliveryLoopSnapshot?.config.caps.stageWip?.implement}
                       onAdvanceStep={(nextStep) => setSelectedSetupStep(nextStep)}
+                      onConnectTracker={(tracker) => handleConnectTracker(tracker, {
+                        projectKey: primaryProject.key,
+                        projectLabel: primaryProject.label,
+                        step: activeSetupStepPane,
+                      })}
                       onUseAnotherCheckout={props.adding?.add}
                       onRetryFirstRead={handleRefresh}
-                      onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds, worktreePoolSize, linearScope }) => {
+                      onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds, worktreePoolSize, linearScope, atlassianScope }) => {
                         if (setupSaving) return;
                         setSetupSaving(true);
                         void (async () => {
                           try {
-                            let allOk = true;
-                            if (api?.saveFactoryWorkflowLibrary) {
-                              const targetWorkflowId = primaryLocalOnly ? BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID : prTiming === "late"
-                                ? BUILTIN_PR_LATE_WORKFLOW_ID
-                                : BUILTIN_PR_EARLY_WORKFLOW_ID;
-                              const baseLib: FactoryWorkflowLibrarySnapshot = {
-                                workflows: Array.isArray(workflowLibrary?.workflows) ? workflowLibrary.workflows : [],
-                                snippets: Array.isArray(workflowLibrary?.snippets) ? workflowLibrary.snippets : [],
-                                assignments: workflowLibrary?.assignments ?? {},
-                              };
-                              const wfOk = await handleSaveWorkflowLibrary({
-                                ...baseLib,
-                                assignments: {
-                                  ...baseLib.assignments,
-                                  [primaryProject.key]: { workflowId: targetWorkflowId,
-                                    openPrAuthority: baseLib.assignments[primaryProject.key]?.openPrAuthority },
-                                },
-                              });
-                              if (!wfOk) allOk = false;
+                            if (!api?.saveFactoryWorkflowLibrary || !props.deliveryLoop) {
+                              showToast("Workflow and intake settings are unavailable.");
+                              return;
                             }
-                            if (props.deliveryLoop) {
-                              const savedConfig = primaryDeliveryLoopSnapshot?.config;
-                              if (linearScope && savedConfig) {
-                                const teamChanged = linearScope.linearTeamKey !== (savedConfig.linearTeamKey ?? null);
-                                const projectChanged = linearScope.linearProjectId !== (savedConfig.linearProjectId ?? null);
-                                if (teamChanged || projectChanged) {
-                                  const result = await deliveryLoopState.runCommandResult({
-                                    action: "set_linear_scope",
-                                    projectKey: primaryProject.key,
-                                    ...(teamChanged ? { linearTeamKey: linearScope.linearTeamKey } : {}),
-                                    ...(teamChanged || projectChanged ? { linearProjectId: linearScope.linearProjectId } : {}),
-                                  });
-                                  if (!result.ok) {
-                                    showToast(result.error || "Could not save Linear scope.");
-                                    return;
-                                  }
-                                }
-                              }
-                              const trackers = enabledSourceIds.filter(
-                                (id): id is "local" | "github" | "linear" => id === "local" || id === "github" || id === "linear",
-                              );
-                              const trackerRes = await deliveryLoopState.runCommandResult({
-                                action: "set_trackers",
-                                projectKey: primaryProject.key,
-                                enabledTrackers: trackers,
-                                redMainEnabled: enabledSourceIds.includes("github-ci"),
-                              });
-                              if (!trackerRes.ok) {
-                                allOk = false;
-                                showToast(trackerRes.error || "Could not save intake sources.");
-                              }
-                              if (worktreePoolSize !== undefined && allOk) {
-                                const poolResult = await deliveryLoopState.runCommandResult({
-                                  action: "set_worktree_pool_size", projectKey: primaryProject.key, worktreePoolSize,
+                            const targetWorkflowId = primaryLocalOnly ? BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID : prTiming === "late"
+                              ? BUILTIN_PR_LATE_WORKFLOW_ID
+                              : BUILTIN_PR_EARLY_WORKFLOW_ID;
+                            const baseLib: FactoryWorkflowLibrarySnapshot = {
+                              workflows: Array.isArray(workflowLibrary?.workflows) ? workflowLibrary.workflows : [],
+                              snippets: Array.isArray(workflowLibrary?.snippets) ? workflowLibrary.snippets : [],
+                              assignments: workflowLibrary?.assignments ?? {},
+                            };
+                            const wfOk = await handleSaveWorkflowLibrary({
+                              ...baseLib,
+                              assignments: {
+                                ...baseLib.assignments,
+                                [primaryProject.key]: { workflowId: targetWorkflowId,
+                                  openPrAuthority: baseLib.assignments[primaryProject.key]?.openPrAuthority },
+                              },
+                            });
+                            if (!wfOk) return;
+                            const savedConfig = primaryDeliveryLoopSnapshot?.config;
+                            if (linearScope && savedConfig) {
+                              const teamChanged = linearScope.linearTeamKey !== (savedConfig.linearTeamKey ?? null);
+                              const projectChanged = linearScope.linearProjectId !== (savedConfig.linearProjectId ?? null);
+                              if (teamChanged || projectChanged) {
+                                const result = await deliveryLoopState.runCommandResult({
+                                  action: "set_linear_scope",
+                                  projectKey: primaryProject.key,
+                                  ...(teamChanged ? { linearTeamKey: linearScope.linearTeamKey } : {}),
+                                  ...(teamChanged || projectChanged ? { linearProjectId: linearScope.linearProjectId } : {}),
                                 });
-                                if (!poolResult.ok) {
-                                  allOk = false;
-                                  showToast(poolResult.error || "Could not save the worktree pool size.");
-                                } else if (poolResult.snapshot.worktreePool?.cleanupWarning) {
-                                  showToast(`Pool size saved. ${poolResult.snapshot.worktreePool.cleanupWarning}`);
+                                if (!result.ok) {
+                                  showToast(result.error || "Could not save Linear scope.");
+                                  return;
                                 }
                               }
                             }
-                            if (allOk) {
-                              guided.markWorkflowSaved(primaryProject.key);
-                              if (primaryProjectKeyRef.current === primaryProject.key) {
-                                setSelectedSetupStep("dry-run");
+                            const atlassianChanges = atlassianScope && primaryDeliveryLoopSnapshot
+                              ? atlassianScopeChanges(atlassianScopeFromSnapshot(primaryDeliveryLoopSnapshot), atlassianScope)
+                              : undefined;
+                            if (atlassianChanges) {
+                              const result = await deliveryLoopState.runCommandResult({
+                                action: "set_atlassian_scope",
+                                projectKey: primaryProject.key,
+                                ...atlassianChanges,
+                              });
+                              if (!result.ok) {
+                                showToast(result.error || "Could not save Jira scope.");
+                                return;
                               }
+                            }
+                            if (worktreePoolSize !== undefined) {
+                              const poolResult = await deliveryLoopState.runCommandResult({
+                                action: "set_worktree_pool_size", projectKey: primaryProject.key, worktreePoolSize,
+                              });
+                              if (!poolResult.ok) {
+                                showToast(poolResult.error || "Could not save the worktree pool size.");
+                                return;
+                              } else if (poolResult.snapshot.worktreePool?.cleanupWarning) {
+                                showToast(`Pool size saved. ${poolResult.snapshot.worktreePool.cleanupWarning}`);
+                              }
+                            }
+                            const result = await deliveryLoopState.runCommandResult({
+                              action: "set_trackers",
+                              projectKey: primaryProject.key,
+                              enabledTrackers: trackersToSave(
+                                enabledSourceIds,
+                                guided.setupIntakeSources.some((source) => source.kind === "atlassian"),
+                                savedConfig?.enabledTrackers,
+                              ),
+                              redMainEnabled: enabledSourceIds.includes("github-ci"),
+                              completeWorkflowSetup: true,
+                            });
+                            if (!result.ok) {
+                              showToast(result.error || "Could not save intake sources.");
+                              return;
+                            }
+                            if (primaryProjectKeyRef.current === primaryProject.key) {
+                              setSelectedSetupStep("dry-run");
                             }
                           } finally {
                             setSetupSaving(false);
                           }
                         })();
                       }}
-                      onConnectIntake={() => props.openPolicyOverlay(primaryProject.key)}
+                      onEditWorkflow={() => props.openPolicyOverlay(primaryProject.key)}
                       onRerunPlan={props.deliveryLoop
                         ? () => {
                           void deliveryLoopState.runCommand({
                             action: "evaluate_tick",
+                            dryRunOverride: true,
                             projectKey: primaryProject.key,
                           });
                         }
@@ -4368,7 +4693,7 @@ function FactoryWorkspace(props: {
                           guided.markPlanReviewed(primaryProject.key, guided.setupPlan.computedAt);
                         }
                       }}
-                      onSaveAuthority={({ mode, loopLive, openPrAuthority }) => {
+                      onSaveAuthority={({ mode, loopLive, wipCap, openPrAuthority }) => {
                         if (setupSaving) return;
                         setSetupSaving(true);
                         void (async () => {
@@ -4404,48 +4729,39 @@ function FactoryWorkspace(props: {
                               return;
                             }
                             if (props.deliveryLoop) {
-                              const currentlyEnrolled = Boolean(primaryDeliveryLoopSnapshot?.config.enrolled);
-                              const currentlyLive = Boolean(currentlyEnrolled && primaryDeliveryLoopSnapshot?.config.mode === "live");
-                              if (loopLive) {
-                                if (!currentlyEnrolled) {
-                                  const enrollRes = await deliveryLoopState.runCommandResult({
-                                    action: "enroll",
-                                    projectKey: primaryProject.key,
-                                  });
-                                  if (!enrollRes.ok) {
-                                    showToast(enrollRes.error || "Could not enroll the delivery loop.");
-                                    return;
-                                  }
-                                }
-                                const liveRes = await deliveryLoopState.runCommandResult({
-                                  action: "set_mode",
-                                  projectKey: primaryProject.key,
-                                  mode: "live",
+                              if (wipCap !== guided.setupPlan?.wip.cap) {
+                                const savedCap = await deliveryLoopState.runCommandResult({
+                                  action: "update_caps", projectKey: primaryProject.key, caps: { perTick: { implement: wipCap } },
                                 });
-                                if (!liveRes.ok) {
-                                  showToast(liveRes.error || "Could not switch delivery loop to Live.");
-                                  return;
-                                }
-                              } else if (currentlyLive) {
-                                const dryRes = await deliveryLoopState.runCommandResult({
-                                  action: "set_mode",
-                                  projectKey: primaryProject.key,
-                                  mode: "dry_run",
-                                });
-                                if (!dryRes.ok) {
-                                  showToast(dryRes.error || "Could not switch delivery loop to Dry run.");
+                                if (!savedCap.ok) {
+                                  showToast(savedCap.error);
                                   return;
                                 }
                               }
+                              if (loopLive && !primaryDeliveryLoopSnapshot?.config.enrolled) {
+                                const enroll = await deliveryLoopState.runCommandResult({
+                                  action: "enroll", projectKey: primaryProject.key,
+                                });
+                                if (!enroll.ok) {
+                                  showToast(enroll.error);
+                                  return;
+                                }
+                              }
+                              const saved = await deliveryLoopState.runCommandResult({
+                                action: "set_mode",
+                                projectKey: primaryProject.key,
+                                mode: loopLive ? "live" : "dry_run",
+                                completeAuthoritySetup: true,
+                              });
+                              if (!saved.ok) {
+                                showToast(saved.error);
+                                return;
+                              }
                             }
                             if (primaryProjectKeyRef.current === primaryProject.key) {
-                              setSelectedSetupStep(undefined);
+                              setSelectedSetupStep(primaryProject.remoteOnly ? undefined : "first-work");
                             }
-                            if (mode !== "off") {
-                              const modeText = mode === "semi_auto" ? "Semi-auto" : "Observe";
-                              const targetLabel = guided.setupReceipt?.owner.label ?? primaryProject.label;
-                              showToast(`Setup complete · ${modeText} on ${targetLabel}`);
-                            }
+                            showToast("Factory authority saved");
                           } finally {
                             setSetupSaving(false);
                           }
@@ -4474,7 +4790,7 @@ function FactoryWorkspace(props: {
                   onRefresh={handleRefresh}
                   onDismiss={() => setAcceptedActionReceipt(undefined)}
                 />
-              ) : queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount >= 4 && guided.setupAuthority ? (
+              ) : queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount >= guided.setupProgress.steps.length && guided.setupAuthority ? (
                 <section className="factory-drawer" aria-label="Watching">
                   <div className="factory-drawer-v3__scroll">
                     <FactoryWatchingSummary
@@ -4498,43 +4814,39 @@ function FactoryWorkspace(props: {
             </div>
           ) : homeView === "board" ? (
             <div className="factory-board-v3">
-              <div className="factory-board-v3__bar">
-                {(() => {
-                  const localRows = scopedRows.filter((row) => Boolean(row.localItem));
-                  const localRowCount = localRows.length;
-                  const prRowCount = scopedRows.length - localRowCount;
-                  const boardPrePrLabels = resolveFactoryPrePrHostLabels(
-                    localRows.map((row) => row.localItem!),
-                    scopeRemoteOnlyInfo,
-                  );
-                  return (
-                    <span className="factory-num">
-                      {prRowCount} {prRowCount === 1 ? "pull request" : "pull requests"}
-                      {localRowCount > 0 ? ` · ${localRowCount} ${boardPrePrLabels.boardCountSuffix}` : ""}
-                    </span>
-                  );
-                })()}
-                {singleProject ? (() => {
-                  const singleRepo = fleet.entriesByProject.get(singleProject.key)?.repository;
-                  const slug = singleRepo
-                    ? `${singleRepo.owner}/${singleRepo.name}`
-                    : singleProject.origin ? `${singleProject.origin.owner}/${singleProject.origin.repository}` : undefined;
-                  return slug ? <span className="factory-mono">{slug}</span> : null;
-                })() : null}
-                {unstartedPrepareItems.length > 0 ? (
-                  <button
-                    type="button"
-                    className="button button--secondary factory-btn--sm factory-board-v3__batch"
-                    data-testid="factory-board-batch"
-                    onClick={() => props.setOverlay("prepare")}
-                  >
-                    <LightningIcon size={13} />
-                    {actionablePrepareCount > 0
-                      ? `Fix & review ${actionablePrepareCount} unstarted…`
-                      : "Fix & review…"}
-                  </button>
-                ) : null}
-              </div>
+              {(() => {
+                const localRows = scopedRows.filter((row) => Boolean(row.localItem));
+                const localRowCount = localRows.length;
+                const prRowCount = scopedRows.length - localRowCount;
+                const boardPrePrLabels = resolveFactoryPrePrHostLabels(
+                  localRows.map((row) => row.localItem!),
+                  scopeRemoteOnlyInfo,
+                );
+                const singleRepo = singleProject
+                  ? fleet.entriesByProject.get(singleProject.key)?.repository
+                  : undefined;
+                const repositorySlug = singleRepo
+                  ? `${singleRepo.owner}/${singleRepo.name}`
+                  : singleProject?.origin
+                    ? `${singleProject.origin.owner}/${singleProject.origin.repository}`
+                    : undefined;
+                return (
+                  <FactoryBoardBar
+                    viewMode={boardViewMode}
+                    onSelectViewMode={handleSelectBoardViewMode}
+                    summary={`${prRowCount} ${prRowCount === 1 ? "pull request" : "pull requests"}${
+                      localRowCount > 0 ? ` · ${localRowCount} ${boardPrePrLabels.boardCountSuffix}` : ""
+                    }`}
+                    repositorySlug={repositorySlug}
+                    batchLabel={unstartedPrepareItems.length === 0
+                      ? undefined
+                      : actionablePrepareCount > 0
+                        ? `Fix & review ${actionablePrepareCount} unstarted…`
+                        : "Fix & review…"}
+                    onOpenBatch={() => props.setOverlay("prepare")}
+                  />
+                );
+              })()}
 
               {prePrReadState.error ? (
                 <div
@@ -4710,6 +5022,34 @@ function FactoryWorkspace(props: {
               attemptsByItem={actionReceipts.attemptsByItem}
               readHealthBySource={readHealth.sourcesById}
               onGoLive={handleGoLive}
+              authority={guided.setupAuthority}
+              onActiveProjectChange={setActiveBacklogProjectKey}
+              externalFilterRequest={backlogExternalRequest > backlogExternalHandled ? backlogExternalRequest : undefined}
+              onExternalFilterRequestHandled={setBacklogExternalHandled}
+              onConnectTracker={(tracker) => {
+                const projectKey = activeBacklogProjectKey ?? primaryProjectKey;
+                if (!projectKey) return;
+                handleConnectTracker(tracker, {
+                  projectKey,
+                  projectLabel: projectByKey.get(projectKey)?.label,
+                });
+              }}
+              openPrAuthorityForProject={(key) => {
+                const project = projectByKey.get(key);
+                if (!project?.origin || project.remoteOnly) return undefined;
+                return factoryOpenPrAuthority(resolveEffectiveProjectWorkflow(
+                  key, projectWorkflowLibrary, autopilotSnapshots[key]?.policy.workflow,
+                ).steps.find((step) => step.kind === "open_pr"));
+              }}
+              onTakeOverOwner={() => {
+                void ownership.takeOver().then((held) => {
+                  if (held) handleRefresh();
+                }, (cause: unknown) => showToast(cause instanceof Error ? cause.message : String(cause)));
+              }}
+              onOpenProjectPolicy={(key, section) => {
+                setInitialPolicySection(section);
+                props.openPolicyOverlay(key);
+              }}
             />
           )}
         </div>
@@ -4753,7 +5093,21 @@ function FactoryWorkspace(props: {
             titleId="factory-brief-title"
             testId="factory-brief"
             onClose={props.closeOverlay}
-            footer={<span>Lands in Board → Draft / Building</span>}
+            footer={(
+              <span>
+                Lands in{" "}
+                <button
+                  type="button"
+                  className="factory-link-btn"
+                  onClick={() => {
+                    props.closeOverlay();
+                    handleSelectHomeView("board");
+                  }}
+                >
+                  Board → Draft / Building
+                </button>
+              </span>
+            )}
           >
             <FactoryProjectBrief
               project={briefProject}
@@ -4767,6 +5121,10 @@ function FactoryWorkspace(props: {
               onOpenDecisions={() => {
                 props.closeOverlay();
                 handleSelectHomeView("backlog");
+              }}
+              onOpenBoard={() => {
+                props.closeOverlay();
+                handleSelectHomeView("board");
               }}
             />
           </FactorySlideover>
@@ -4811,6 +5169,7 @@ function FactoryWorkspace(props: {
             <FactoryLocalAutopilotPanel
               projects={props.projects}
               selectedProject={effectiveAutopilotProject}
+              initialSection={initialPolicySection}
               selectedPrNumber={activeDrawerItem?.projectKey === effectiveAutopilotProject.key
                 ? activeDrawerItem.row.pr?.number
                 : undefined}

@@ -8,6 +8,7 @@ export interface FactoryPrePrReadState {
   items: FactoryLocalItem[];
   loading: boolean;
   lastSuccessAt?: number;
+  readProjectKeys?: ReadonlySet<string>;
   error?: string;
   failedAt?: number;
   requestSeq: number;
@@ -21,7 +22,7 @@ export const INITIAL_PREPR_READ_STATE: FactoryPrePrReadState = {
 
 export type FactoryPrePrReadAction =
   | { type: "start"; seq: number }
-  | { type: "succeed"; seq: number; items: FactoryLocalItem[]; now: number }
+  | { type: "succeed"; seq: number; items: FactoryLocalItem[]; now: number; projectKeys?: ReadonlySet<string> }
   | { type: "fail"; seq: number; error: string; now: number }
   | { type: "prune"; activeProjectKeys: ReadonlySet<string> }
   | { type: "reset" };
@@ -35,10 +36,14 @@ export function reduceFactoryPrePrReadState(
       return INITIAL_PREPR_READ_STATE;
     case "prune": {
       const kept = state.items.filter((item) => action.activeProjectKeys.has(item.projectKey));
-      if (kept.length === state.items.length) return state;
+      const readProjectKeys = state.readProjectKeys && new Set(
+        [...state.readProjectKeys].filter((key) => action.activeProjectKeys.has(key)),
+      );
+      if (kept.length === state.items.length && readProjectKeys?.size === state.readProjectKeys?.size) return state;
       return {
         ...state,
         items: kept,
+        readProjectKeys,
       };
     }
     case "start":
@@ -52,6 +57,7 @@ export function reduceFactoryPrePrReadState(
       if (action.seq < state.requestSeq) return state;
       return {
         items: action.items,
+        ...(action.projectKeys ? { readProjectKeys: action.projectKeys } : {}),
         loading: false,
         lastSuccessAt: action.now,
         error: undefined,

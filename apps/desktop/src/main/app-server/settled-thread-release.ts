@@ -7,9 +7,8 @@ type SettledThreadsReleaser = (threads: readonly ThreadRef[]) => Promise<void>;
 let settledThreadsReleaser: SettledThreadsReleaser | undefined;
 
 /**
- * Main's app-server service stops a settled tray's wakes and ends the waits
- * that named one of its threads as a `marked_done` prerequisite; tests leave
- * it unset.
+ * Main's app-server service stops a settled tray's wakes and decides every
+ * wait condition that names one of its threads; tests leave it unset.
  */
 export function setSettledThreadsReleaser(releaser: SettledThreadsReleaser | undefined): void {
   settledThreadsReleaser = releaser;

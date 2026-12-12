@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -306,6 +307,15 @@ export function Select<T extends string>(props: {
     close();
     if (option.value !== value) onChange(option.value);
   };
+  // Rows are memoized, so they get one callback for the life of the field;
+  // it calls the latest `commit`, which closes over the current options.
+  const commitRef = useRef(commit);
+  useLayoutEffect(() => {
+    commitRef.current = commit;
+  });
+  const commitAt = useCallback((index: number) => {
+    commitRef.current(index);
+  }, []);
 
   /** Folds `key` into the running search and returns the option it finds. */
   const typeahead = (key: string, from: number, now: number): number => {
@@ -580,51 +590,17 @@ export function Select<T extends string>(props: {
 
   function renderOption(index: number): ReactNode {
     const option = options[index];
-    const isSelected = index === selectedIndex;
-    const descriptionId = option.description
-      ? `${optionId(index)}-description`
-      : undefined;
     return (
-      <div
+      <SelectOptionRow
         key={option.value}
+        option={option}
+        index={index}
         id={optionId(index)}
-        role="option"
-        aria-selected={isSelected}
-        aria-disabled={option.disabled ? true : undefined}
-        aria-describedby={descriptionId}
-        className={index === cursor ? "select-option is-active" : "select-option"}
-        // The pointer moves the keyboard cursor, so a hovered row and
-        // the row Enter picks are never two rows in the same paint.
-        // `pointermove`, not `pointerenter`: a list scrolled under a
-        // resting pointer must not steal the cursor from the arrows.
-        onPointerMove={() => {
-          if (!option.disabled && index !== cursor) setActive(index);
-        }}
-        onClick={() => commit(index)}
-      >
-        <span aria-hidden="true" className="select-option__check">
-          {isSelected ? <CheckIcon size={12} /> : null}
-        </span>
-        {option.leading ? (
-          <span aria-hidden="true" className="select-option__leading">
-            {option.leading}
-          </span>
-        ) : null}
-        <span className="select-option__body">
-          <span className="select-option__label">{option.label}</span>
-          {option.description ? (
-            // Hidden from the option's name, which is its label alone;
-            // `aria-describedby` still reaches it.
-            <span
-              aria-hidden="true"
-              className="select-option__description"
-              id={descriptionId}
-            >
-              {option.description}
-            </span>
-          ) : null}
-        </span>
-      </div>
+        isActive={index === cursor}
+        isSelected={index === selectedIndex}
+        onActivate={setActive}
+        onCommit={commitAt}
+      />
     );
   }
 
@@ -679,3 +655,65 @@ export function Select<T extends string>(props: {
     </>
   );
 }
+
+/**
+ * One option row. Memoized so a cursor move re-renders the two rows whose
+ * active state changed, not the whole list: a font picker lists every
+ * installed family, and re-rendering thousands of rows per arrow press cost
+ * rows × presses.
+ */
+const SelectOptionRow = memo(function SelectOptionRow(props: {
+  option: SelectOption;
+  index: number;
+  id: string;
+  isActive: boolean;
+  isSelected: boolean;
+  onActivate: (index: number) => void;
+  onCommit: (index: number) => void;
+}) {
+  const { option, index, isActive, isSelected } = props;
+  const descriptionId = option.description
+    ? `${props.id}-description`
+    : undefined;
+  return (
+    <div
+      id={props.id}
+      role="option"
+      aria-selected={isSelected}
+      aria-disabled={option.disabled ? true : undefined}
+      aria-describedby={descriptionId}
+      className={isActive ? "select-option is-active" : "select-option"}
+      // The pointer moves the keyboard cursor, so a hovered row and
+      // the row Enter picks are never two rows in the same paint.
+      // `pointermove`, not `pointerenter`: a list scrolled under a
+      // resting pointer must not steal the cursor from the arrows.
+      onPointerMove={() => {
+        if (!option.disabled && !isActive) props.onActivate(index);
+      }}
+      onClick={() => props.onCommit(index)}
+    >
+      <span aria-hidden="true" className="select-option__check">
+        {isSelected ? <CheckIcon size={12} /> : null}
+      </span>
+      {option.leading ? (
+        <span aria-hidden="true" className="select-option__leading">
+          {option.leading}
+        </span>
+      ) : null}
+      <span className="select-option__body">
+        <span className="select-option__label">{option.label}</span>
+        {option.description ? (
+          // Hidden from the option's name, which is its label alone;
+          // `aria-describedby` still reaches it.
+          <span
+            aria-hidden="true"
+            className="select-option__description"
+            id={descriptionId}
+          >
+            {option.description}
+          </span>
+        ) : null}
+      </span>
+    </div>
+  );
+});

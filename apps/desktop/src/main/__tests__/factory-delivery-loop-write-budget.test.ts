@@ -6,12 +6,18 @@ import {
   createEmptyDeliveryLoopAttempts,
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
+import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-work-item-dag-store";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
+import { AppRuntimeInstanceStore } from "@pwragent/sqlite-storage/app-runtime-instance-store";
+import { RuntimeLeaseManager } from "@pwragent/owner-core/runtime-lease-manager";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { createFactoryDeliveryLoopLinearClient } from "../factory/factory-delivery-loop-linear";
+import { createFactoryDeliveryLoopOwnerWiring } from "../factory/factory-delivery-loop-wiring";
+import { createFactoryAtlassianClient } from "../factory/factory-tracker-atlassian";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { ACME_SITE, createFakeRovo, jiraIssue } from "./factory-tracker-atlassian-fixture";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -33,6 +39,77 @@ function makeIssue(overrides: Partial<FactoryDeliveryLoopIssueInput> & { id: str
     ...overrides,
   };
 }
+
+it.each([false, true])("blocks takeover until an accepted dispatch and its execution lease are recorded (tracker fails: %s)", async (trackerFails) => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-factory-dispatch-handoff-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const leases = new AppRuntimeInstanceStore(db);
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const manager = (instanceId: string, processId: number) => new RuntimeLeaseManager({
+    instanceId, processId, store: leases, profileName: "default", cwd: "/example",
+    now: () => clock, startedAt: clock, systemBootedAt: 0, runtimeIdentityIsAlive: () => true,
+  });
+  const original = manager("old-owner", 123);
+  const replacement = manager("replacement", 456);
+  expect(original.acquire("factory").acquired).toBe(true);
+  replacement.ensureInstanceRecorded();
+  const started = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<void>();
+  const threadRef = "pwragent://thread/accepted?backend=codex";
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => original.snapshot("factory").leaseHeld,
+    reserveDispatch: () => original.reserveFactoryDispatch(),
+    now: () => ++clock,
+    ports: {
+      dispatchTask: async ({ reserveDispatch }) => {
+        reserveDispatch?.();
+        started.resolve();
+        await response.promise;
+        return { taskId: threadRef };
+      },
+      transitionIssueState: async () => {
+        if (trackerFails) throw new Error("Tracker unavailable");
+      },
+    },
+  });
+  const projectKey = "directory:/example/handoff";
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  store.saveIssuesBatch(projectKey, [makeIssue({ id: "iss-1", key: "AST-1" })]);
+  const { writes } = await measureSqliteWrites(async () => {
+    const tick = runtime.evaluateTick({ projectKey });
+    try {
+      await Promise.race([started.promise, tick]);
+      expect(replacement.takeOverFactoryLease("old-owner")).toMatchObject({
+        acquired: false, blocker: "dispatch_pending",
+      });
+    } finally {
+      response.resolve();
+      if (trackerFails) await expect(tick).rejects.toThrow("Tracker unavailable");
+      else await tick;
+    }
+  });
+  expect(replacement.takeOverFactoryLease("old-owner").acquired).toBe(true);
+  expect(store.listIssues(projectKey)[0]).toMatchObject({
+    liveTask: { taskId: threadRef },
+    executionLease: { threadRef },
+  });
+  expectSqliteWriteBudget({
+    scenario: "factory-dispatch-handoff-receipt",
+    note: "One dispatch reservation, one accepted issue and execution lease batch, and one reservation release",
+    writes,
+  });
+});
 
 it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks", async () => {
   const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
@@ -353,7 +430,7 @@ it("makes zero SQLite commits across scheduled synced dry-run and idle live time
   });
 });
 
-it("commits once per changed local item command without writing unchanged default config", async () => {
+it("writes Add work to intake and the DAG once each, and previews it without writes", async () => {
   const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
   process.env[SQLITE_WRITE_METRICS_ENV] = "1";
   const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-local-item-budget-"));
@@ -369,6 +446,7 @@ it("commits once per changed local item command without writing unchanged defaul
   let clock = 1_790_000_000_000;
   const runtime = createFactoryDeliveryLoopRuntime({
     store,
+    dagStore: new SqliteFactoryWorkItemDagStore(db, () => ++clock),
     leaseHeld: () => true,
     ports: {
       dispatchTask: async () => undefined,
@@ -378,52 +456,47 @@ it("commits once per changed local item command without writing unchanged defaul
   });
 
   const projectKey = "directory:/example/local-item-budget";
+  const addWork = {
+    action: "upsert_local_item",
+    projectKey,
+    item: { id: "local-brief-1", title: "Add Local work", source: "local_brief", state: "todo" },
+  } as const;
+  const { writes: addWrites } = await measureSqliteWrites(async () => {
+    await runtime.command(addWork);
+    await runtime.command(addWork);
+    const preview = await runtime.evaluateTick({ projectKey, dryRunOverride: true });
+    expect(preview.snapshot.readyFrontIds).toEqual(["local-brief-1"]);
+    expect(preview.tick.actions).toContainEqual(expect.objectContaining({
+      issueId: "local-brief-1", action: "dispatch_implement",
+    }));
+  });
+  expect(addWrites.commits).toBe(2);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-add-work",
+    note: "One commit for the Local intake row and one for its DAG node. Retrying Add work and previewing it cost zero.",
+    writes: addWrites,
+  });
+
   const { writes } = await measureSqliteWrites(async () => {
-    // 1. First upsert on a project with no stored config writes ONLY the issue (1 commit, 0 config writes).
-    await runtime.command({
-      action: "upsert_local_item",
-      projectKey,
-      item: {
-        id: "local-brief-1",
-        key: "LOCAL-1",
-        title: "Track local brief",
-        source: "local_brief",
-        state: "backlog",
-      },
-    });
-    // 2. Identical repeat upsert writes nothing (0 commits).
-    await runtime.command({
-      action: "upsert_local_item",
-      projectKey,
-      item: {
-        id: "local-brief-1",
-        key: "LOCAL-1",
-        title: "Track local brief",
-        source: "local_brief",
-        state: "backlog",
-      },
-    });
-    // 3. State transition writes once (1 commit).
+    // Move the item back to Backlog and replay the same transition.
     await runtime.command({
       action: "transition_local_item",
       projectKey,
       issueId: "local-brief-1",
-      nextState: "todo",
+      nextState: "backlog",
     });
-    // 4. Identical repeat transition writes nothing (0 commits).
     await runtime.command({
       action: "transition_local_item",
       projectKey,
       issueId: "local-brief-1",
-      nextState: "todo",
+      nextState: "backlog",
     });
   });
 
   expect(store.readConfig(projectKey)).toBeUndefined();
-  expect(writes.commits).toBe(2);
   expectSqliteWriteBudget({
-    scenario: "factory-delivery-loop-local-item-commands",
-    note: "One commit each for local-item upsert and state transition; zero commits for unchanged repeats and zero unintended default config writes.",
+    scenario: "factory-delivery-loop-local-item-transition",
+    note: "One Local item state transition and an unchanged retry. The default profile config is never written.",
     writes,
   });
 });
@@ -709,5 +782,123 @@ it("writes the adoption batch once and makes zero commits during idle external o
     scenario: "factory-delivery-loop-adoption-idle",
     note: "Zero commits on repeated adoption, idle live ticks, and refreshed snapshots.",
     writes: idle.writes,
+  });
+});
+
+it("reads Atlassian scope metadata with zero SQLite commits and stores a Jira scope edit in one", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-atlassian-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const rovo = createFakeRovo();
+  const atlassian = createFactoryAtlassianClient(rovo.provider);
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    now: () => ++clock,
+    readAtlassianScopeOptions: (site, signal) => atlassian.readScopeOptions({ ...(site ? { site } : {}), signal }),
+  });
+  const projectKey = "directory:/example/atlassian-budget";
+  await runtime.command({ action: "enroll", projectKey });
+
+  const metadata = await measureSqliteWrites(async () => {
+    for (let i = 0; i < 5; i += 1) {
+      const options = await runtime.readAtlassianScopeOptions(ACME_SITE);
+      expect(options.projects).toEqual([{ key: "ACME", name: "Acme Web" }]);
+    }
+  });
+  expect(metadata.writes.commits).toBe(0);
+  expect(rovo.opened).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-atlassian-scope-metadata",
+    note: "Cold Atlassian site, Jira project and Confluence space reads and repeated cache hits make zero SQLite commits.",
+    writes: metadata.writes,
+  });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // A Jira scope edit stores once (1 commit); the same edit again writes nothing (0 commits).
+    await runtime.command({ action: "set_atlassian_scope", projectKey, atlassianSite: ACME_SITE, atlassianProjectKey: "ACME" });
+    await runtime.command({ action: "set_atlassian_scope", projectKey, atlassianSite: ACME_SITE, atlassianProjectKey: "ACME" });
+  });
+  expect(writes.commits).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-atlassian-scope-edit",
+    note: "One commit for a Jira scope edit; zero when the same scope is set again.",
+    writes,
+  });
+});
+
+it("records the Jira status a live tick moved an issue to in that tick's single commit", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-jira-status-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const rovo = createFakeRovo({ issues: [jiraIssue({ key: "ACME-12", status: "To Do", category: "new" })] });
+  const wiring = createFactoryDeliveryLoopOwnerWiring({
+    atlassianClient: createFactoryAtlassianClient(rovo.provider),
+    githubClient: {
+      fetchPullRequests: async () => [],
+      armAutoMerge: async () => {},
+      disarmAutoMerge: async () => {},
+    },
+    dispatchThread: async () => ({ threadId: "t-1" }),
+  });
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    now: () => ++clock,
+    ports: {
+      dispatchTask: async () => undefined,
+      transitionIssueState: wiring.ports.transitionIssueState!,
+    },
+    syncProjectIssues: wiring.syncProjectIssues,
+    checkTrackerAvailability: async () => ({ local: true, github: true, linear: false, atlassian: true }),
+  });
+  const projectKey = "directory:/example/acme";
+  await runtime.command({ action: "enroll", projectKey });
+  await runtime.command({ action: "set_atlassian_scope", projectKey, atlassianSite: ACME_SITE, atlassianProjectKey: "ACME" });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // A live tick that moves the issue stores its new state with the Jira status it moved to (1 commit).
+    const moved = await runtime.evaluateTick({ projectKey });
+    expect(moved.tick.actions.map((a) => `${a.issueKey}:${a.action}:${a.nextState}`)).toEqual(["ACME-12:dispatch_implement:in_progress"]);
+    // The next sync replaces the tick's timestamp with Jira's own (1 commit, as before the status was recorded).
+    await runtime.evaluateTick({ projectKey });
+  });
+  expect(writes.commits).toBe(2);
+  expect(rovo.issues.get("ACME-12")?.status).toBe("In Progress");
+  const row = store.listIssues(projectKey).find((entry) => entry.key === "ACME-12");
+  expect(row?.state).toBe("in_progress");
+  expect(row?.jiraStatusName).toBe("In Progress");
+
+  // Later ticks that read the same Jira status write nothing (0 commits).
+  const idle = await measureSqliteWrites(async () => {
+    await runtime.evaluateTick({ projectKey });
+    await runtime.evaluateTick({ projectKey });
+  });
+  expect(idle.writes.commits).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-jira-transition-status",
+    note: "One commit for a live tick that moves a Jira issue, carrying the Jira status it moved to, and one when the next sync stores Jira's timestamp; idle ticks after write nothing.",
+    writes,
   });
 });

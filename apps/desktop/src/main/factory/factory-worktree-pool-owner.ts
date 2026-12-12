@@ -22,12 +22,14 @@ export function factoryPoolPathLookup(store: Pick<ReturnType<typeof createFactor
   };
 }
 
-export function wireFactoryWorktreePool({ registry, deliveryLoopStore, readRepoPolicy, leaseHeld }: {
+export function wireFactoryWorktreePool({ registry, deliveryLoopStore, readRepoPolicy, readDeliveryRemote, leaseHeld }: {
   registry: Pick<DesktopBackendRegistry, "allocateFactoryPoolPath" | "archiveThread" | "onEvent" | "readThread"
     | "discardUnownedFactoryCheckout" | "prepareUnownedFactoryCheckout" | "recycleFactoryCheckout" | "setFactoryPoolPathLookup" | "threadArchiveBusy">;
   deliveryLoopStore: FactoryDeliveryLoopStore;
   leaseHeld: () => boolean;
   readRepoPolicy?: (projectKey: string) => Promise<ParsedFactoryPolicy>;
+  /** `origin` or another GitHub remote; null for Local delivery. */
+  readDeliveryRemote: (projectKey: string) => Promise<string | null>;
 }) {
   const poolStore = createFactoryWorktreePoolStorage();
   const assertAuthority = () => {
@@ -69,6 +71,7 @@ export function wireFactoryWorktreePool({ registry, deliveryLoopStore, readRepoP
         baseRef: parsed?.policy.source.ref,
       };
     },
+    readDeliveryRemote,
     allocatePath: async (repository, backend) => await registry.allocateFactoryPoolPath(repository, backend),
     shouldRecover: async (slot) => {
       if (!slot.threadId || slot.state === "resetting") return true;

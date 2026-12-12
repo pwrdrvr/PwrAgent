@@ -22,6 +22,7 @@ says when to read this document. Relative links were updated for this location.
   `webPreferences.additionalArguments` → preload
   `contextBridge.exposeInMainWorld("__pwragentAppearance", …)` → inline
   `<script>` in `src/renderer/index.html` sets `<html data-theme/data-density>`
+  (and the operator font markers and properties)
   before any React code runs. The renderer's `useAppearance` hook adopts
   the snapshot value when it arrives over IPC and writes changes back via
   `writeSettingsConfig({ general: { appearance: { theme, density } } })`.

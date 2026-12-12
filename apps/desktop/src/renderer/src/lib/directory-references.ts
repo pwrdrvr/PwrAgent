@@ -124,15 +124,44 @@ function encodeMarkdownDestination(path: string): string {
 
 /**
  * Inverse of encodeMarkdownDestination for hydration. Tolerates paths
- * that were never encoded (hand-authored links, older drafts): a decode
- * failure returns the input unchanged.
+ * that were never encoded (hand-authored links, older drafts). An escape
+ * that starts no UTF-8 character, such as the literal `%aa` in a file
+ * named `a%aa.rs`, stays as written; the escapes around it still decode.
  */
 export function decodeMarkdownDestination(path: string): string {
   try {
     return decodeURIComponent(path);
   } catch {
-    return path;
+    return path.replace(/(?:%[0-9a-f]{2})+/gi, decodeEscapeRun);
   }
+}
+
+function decodeEscapeRun(run: string): string {
+  const escapes = run.match(/%[0-9a-f]{2}/gi) ?? [];
+  let decoded = "";
+  let index = 0;
+  while (index < escapes.length) {
+    // A UTF-8 character is one to four bytes; take the first length that
+    // decodes, or keep this escape literal.
+    let length = 1;
+    let character: string | undefined;
+    for (; length <= 4 && index + length <= escapes.length; length += 1) {
+      try {
+        character = decodeURIComponent(escapes.slice(index, index + length).join(""));
+        break;
+      } catch {
+        // Not a complete character yet.
+      }
+    }
+    if (character === undefined) {
+      decoded += escapes[index];
+      index += 1;
+    } else {
+      decoded += character;
+      index += length;
+    }
+  }
+  return decoded;
 }
 
 /**

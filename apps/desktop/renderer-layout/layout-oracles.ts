@@ -138,7 +138,9 @@ function measureSurfaceEscapes(findings: string[]): void {
 
 // Draft is the PR's state, so its bar centers under the PR's dot and number:
 // not under the queue badge, CI eye, ✕ or rollup count beside them, and never
-// across a stacked chip's stack tag, whose left edge is the divider.
+// across a stacked chip's stack tag, whose left edge is the divider. Behind an
+// `org/repo` prefix the label's middle is the repository name, so a chip that
+// draws its number as its own run (`.pr-chip__number`) centers it there.
 function measureDraftBars(findings: string[]) {
   let measured = 0;
   let stacked = 0;
@@ -150,12 +152,22 @@ function measureDraftBars(findings: string[]) {
     measured++;
     const surface = bar.closest<HTMLElement>("[data-surface]")?.dataset.surface ?? "sidebar";
     const barBox = bar.getBoundingClientRect();
+    const number = label.querySelector(".pr-chip__number");
     const dot = chip.querySelector(".pr-chip__dot");
-    const left = (dot && isVisible(dot) ? dot : label).getBoundingClientRect().left;
-    const center = (left + label.getBoundingClientRect().right) / 2;
+    let center: number;
+    let target: string;
+    if (number && isVisible(number)) {
+      const numberBox = number.getBoundingClientRect();
+      center = (numberBox.left + numberBox.right) / 2;
+      target = "number's";
+    } else {
+      const left = (dot && isVisible(dot) ? dot : label).getBoundingClientRect().left;
+      center = (left + label.getBoundingClientRect().right) / 2;
+      target = "dot and number's";
+    }
     const offset = barBox.left + barBox.width / 2 - center;
     if (Math.abs(offset) > tolerance) {
-      findings.push(`Draft bar off its PR in ${surface}: ${label.textContent} bar center ${offset.toFixed(1)}px from the dot and number's center`);
+      findings.push(`Draft bar off its PR in ${surface}: ${label.textContent} bar center ${offset.toFixed(1)}px from the ${target} center`);
     }
     const stack = chip.querySelector(".pr-chip__stack");
     if (!stack || !isVisible(stack)) continue;

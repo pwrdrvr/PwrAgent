@@ -164,12 +164,12 @@ describe("federated To-do ownership", () => {
   it("keeps local cards available when a mounted owner is offline", async () => {
     const local = operations();
     const onUnavailable = vi.fn();
-    const service = new FederatedThreadTodoService({ local, onUnavailable,
+    const service = new FederatedThreadTodoService({ local, onUnavailable, peerLabel: () => "Mini",
       remote: async () => { throw new Error("Peer offline"); },
       mountedThreads: async () => [{ target, backend: card.backend, threadId: card.threadId }] });
     const response = await service.request("listTodos", {});
     expect(response.todos).toEqual([card]);
-    expect(response.errors).toEqual(["peer: Peer offline"]);
+    expect(response.errors).toEqual(["Mini: Peer offline"]);
     expect(onUnavailable).toHaveBeenCalledOnce();
   });
 
@@ -194,7 +194,7 @@ describe("federated To-do ownership", () => {
     });
     const response = await service.request("listTodos", { status: "open" });
     expect(response.todos).toEqual([card]);
-    expect(response.errors).toEqual(["peer: Owner store failed"]);
+    expect(response.errors).toEqual(["Unknown peer: Owner store failed"]);
     expect(response.busyThreads).toEqual([{ federationTarget: busyTarget, backend: "codex", threadId: "busy-thread" }]);
     expect(onUnavailable).toHaveBeenCalledOnce();
   });

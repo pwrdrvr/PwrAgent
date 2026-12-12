@@ -67,6 +67,7 @@ import type { ThreadStartParams as CodexThreadStartParams } from "@pwrdrvr/codex
 import { collectConcurrent } from "../../shared/concurrent-work";
 import type { AcpMcpServerRegistration } from "../acp/acp-client";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
+import { messagingSourceDenialMessage } from "../agent-tools/app-management-authorization";
 import { automationMcpToolAllowed, buildAutomationMcpPolicy, type AutomationMcpServer } from "../automations/automation-mcp-policy";
 import { claudePlanTurnRefusal } from "../claude/claude-permissions";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
@@ -899,7 +900,8 @@ export class ThreadMcpConnections {
       const denied = await this.host().dynamicToolPermissionDenied(monitor.parentBackend, "mcp_connections", {
         threadId: monitor.parentThreadId, turnId: monitor.parentTurnId, tool: "call_mcp_tool",
       });
-      if (denied) throw new Error(`The delegating messaging actor lacks permission for MCP gateway tools (${denied}).`);
+      if (denied) throw new Error(messagingSourceDenialMessage(denied)
+        ?? `The delegating messaging actor lacks permission for MCP gateway tools (${denied}).`);
       const access = monitor.mcpAccess;
       if (!access || monitor.cancellation || monitor.finalizationStarted) return [];
       const selected = await this.readThreadMcpConnections(access.selectionOwner);

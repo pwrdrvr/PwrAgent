@@ -7,7 +7,8 @@ import {
 } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
-import { deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
+import { BUILTIN_PR_EARLY_WORKFLOW_ID, deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import {
   deriveFactoryDryRunPlan,
   deriveFactoryFleetHealthAndProblems,
@@ -26,6 +27,7 @@ import { FactoryBacklogView } from "../src/renderer/src/features/factory/Factory
 import { FactoryFleetHealthStrip } from "../src/renderer/src/features/factory/FactoryFleetHealthStrip";
 import { FactoryLocalAutopilotPanel } from "../src/renderer/src/features/factory/FactoryPolicyPanel";
 import { FactoryLocalDrawer } from "../src/renderer/src/features/factory/FactoryLocalDrawer";
+import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
 import { useModalDialog } from "../src/renderer/src/lib/useModalDialog";
 import {
   FactorySetupChecklist,
@@ -33,6 +35,7 @@ import {
   FactorySetupPill,
   FactorySetupStepPane,
 } from "../src/renderer/src/features/factory/FactorySetupGuide";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import {
   FactoryProblemDetail,
   FactoryProblemRow,
@@ -42,6 +45,7 @@ import {
 import {
   checkFocusRingContainment,
   checkInteractiveHitTests,
+  checkNoControlOverlap,
   checkNoHorizontalOverflow,
   checkPopoverViewportBounds,
   type InvariantViolation,
@@ -54,6 +58,16 @@ const NOW = 1_790_000_000_000;
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const scene = params.get("scene") ?? "setup-track";
+const atlassianFixture = params.get("atlassian") === "1";
+if (atlassianFixture) {
+  (window as Window & { pwragent?: Partial<DesktopApi> }).pwragent = {
+    readFactoryAtlassianScopeOptions: async (site?: string) => site
+      ? { projects: [{ key: "ATL", name: "Atlas" }, { key: "OPS", name: "Operations" }] }
+      : { sites: [{ id: "c-acme", site: "acme.atlassian.net", name: "Acme" }] },
+  };
+}
+/** The ref Local delivery lands into; a long one checks the delivery strip wraps. */
+const localBaseRef = params.get("localBase") ?? "refs/remotes/origin/main";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 
@@ -196,7 +210,7 @@ function makeDryRunSnapshot(): FactoryDeliveryLoopSnapshot {
     projectKey: sampleProject.key,
     linearConnected: true,
     githubConnected: true,
-    availableTrackers: { local: true, github: true, linear: true },
+    availableTrackers: { local: true, github: true, linear: true, atlassian: atlassianFixture },
     liveExecutionAvailable: true,
     config,
     issues,
@@ -262,6 +276,16 @@ const intakeOptions = [
   { id: "github", kind: "github" as const, label: "GitHub Issues", detail: "acme/atlas", connected: true, enabled: true },
   { id: "github-ci", kind: "github-ci" as const, label: "Red main CI", detail: "Failed runs on main", connected: true, enabled: true },
   { id: "linear", kind: "linear" as const, label: "Linear", detail: "Team ATL", connected: true, enabled: true },
+  // Offered only on a machine with an Atlassian Rovo MCP connection.
+  ...(atlassianFixture
+    ? [{ id: "atlassian", kind: "atlassian" as const, label: "Jira", detail: "ATL", connected: true, enabled: true }]
+    : []),
+];
+
+// The operator's local-only checkout: no GitHub remote and Linear not connected.
+const localIntakeOptions = [
+  { id: "local", kind: "todo" as const, label: "To-dos", detail: "Deferred to-dos from threads", connected: true, enabled: true },
+  { id: "linear", kind: "linear" as const, label: "Linear", detail: "Not connected", connected: false, enabled: false },
 ];
 
 const gates = deriveFactoryLandingGates({
@@ -398,11 +422,22 @@ function GuidedSetupSceneApp() {
   const isRemote = scene === "setup-remote";
   const localDelivery = scene === "setup-local-delivery";
   const authority = scene === "setup-open-pr";
+  const localPreview = scene === "setup-local-preview";
+  const workflowStep = scene === "setup-workflow";
   const landingDrawer = useRef<HTMLElement>(null);
   const landingTitle = useRef<HTMLHeadingElement>(null);
   const snap = makeDryRunSnapshot();
+  const authorityMode = params.get("parity") === "1";
+  if (authorityMode && params.get("live") === "1") snap.config.mode = "live";
+  if (scene === "backlog-plan" && params.get("blocked") === "1" && snap.lastTick) {
+    snap.config.mode = "live";
+    snap.lastTick = {
+      ...snap.lastTick, dryRun: false, blockedBy: { check: "sync", detail: "Linear read was unauthorized.", fix: "retry_sync" },
+    };
+  }
   const plan = deriveFactoryDryRunPlan({
     projectKey: sampleProject.key,
+    localOnly: localPreview,
     snapshot: snap,
     ownerLabel: isRemote ? REMOTE_HOST.label : LOCAL_HOST.label,
     wipCap: 2,
@@ -442,6 +477,7 @@ function GuidedSetupSceneApp() {
       { id: "github", label: "GitHub Issues", state: "ready", count: 6 },
       { id: "local", label: "To-dos", state: "ready", count: 3 },
       { id: "linear", label: "Linear", state: "missing", reason: "not connected" },
+      ...(atlassianFixture ? [{ id: "atlassian", label: "Jira", state: "ready" as const, count: 0 }] : []),
     ],
     openPrs: 0,
     prePrThreads: 0,
@@ -554,6 +590,7 @@ function GuidedSetupSceneApp() {
               startHostOptions={[]}
               deliveryLoopProject={sampleProject}
               deliveryLoopSnapshot={snap}
+              openPrAuthorityForProject={authorityMode ? () => "ask" : undefined}
               attemptsByItem={{
                 "iss-2": [{
                   actionKey: "dispatch:iss-2",
@@ -566,7 +603,7 @@ function GuidedSetupSceneApp() {
               onOpenThread={() => undefined}
               onDeliveryLoopCommand={async () => ({ ok: true as const, snapshot: snap })}
             />
-          ) : scene === "policy-warm-worktrees" || scene === "policy-before-worktrees" ? (
+          ) : scene === "policy-warm-worktrees" || scene === "policy-before-worktrees" || scene === "policy-authority" ? (
             <div style={{ padding: "16px 24px", overflow: "auto", minHeight: 0, maxWidth: 568, width: "100%" }}>
               <FactoryLocalAutopilotPanel
                 projects={[sampleProject]}
@@ -574,6 +611,10 @@ function GuidedSetupSceneApp() {
                 onSelectProject={() => undefined}
                 onUpdateLocalPolicy={() => undefined}
                 onOpenBacklog={() => undefined}
+                workflowLibrary={authorityMode ? {
+                  workflows: [], snippets: [],
+                  assignments: { [sampleProject.key]: { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID, openPrAuthority: "ask" } },
+                } : undefined}
                 deliveryLoopSnapshot={{
                   ...snap,
                   ...(scene === "policy-warm-worktrees" ? {
@@ -592,6 +633,9 @@ function GuidedSetupSceneApp() {
                 onDeliveryLoopCommand={async (command) => {
                   if (command.action === "set_worktree_pool_size") setProfilePoolSize(command.worktreePoolSize);
                   if (params.get("failPool") === "1" && command.action === "purge_worktree_pool") {
+                    await new Promise<void>((resolve) => {
+                      window.addEventListener("fixture:finish-factory-purge", () => resolve(), { once: true });
+                    });
                     return { ok: false as const, error: "Factory owner is unavailable." };
                   }
                   return { ok: true as const };
@@ -676,8 +720,9 @@ function GuidedSetupSceneApp() {
                   ) : (
                     <FactorySetupChecklist
                       progress={progress}
-                      projectName={isRemote ? "atlas-core" : "atlas"}
-                      selectedStep="track"
+                      projectName={localDelivery ? "Dormer" : isRemote ? "atlas-core" : "atlas"}
+                      selectedStep={localDelivery ? "workflow" : "track"}
+                      localOnly={localDelivery}
                       remoteOwnerLabel={isRemote ? REMOTE_HOST.label : undefined}
                       onSelectStep={() => undefined}
                     />
@@ -706,29 +751,36 @@ function GuidedSetupSceneApp() {
                     </div>
                   ) : (
                     <FactorySetupStepPane
-                      stepId={authority ? "authority" : localDelivery ? "workflow" : "track"}
+                      stepId={authority ? "authority" : localPreview ? "dry-run" : localDelivery || workflowStep ? "workflow" : "track"}
                       projectName={localDelivery ? "Dormer" : isRemote ? "atlas-core" : "atlas"}
-                      repoSlug={localDelivery ? "Dormer" : isRemote ? "acme/atlas-core" : "acme/atlas"}
                       ownerLabel={isRemote ? REMOTE_HOST.label : LOCAL_HOST.label}
                       receipt={receipt}
                       plan={plan}
                       prTiming="early"
-                      intakeSources={intakeOptions}
+                      intakeSources={localDelivery ? localIntakeOptions : intakeOptions}
+                      {...(atlassianFixture
+                        ? {
+                          atlassianScope: { atlassianSite: "acme.atlassian.net", atlassianProjectKey: "ATL" },
+                          atlassianScopeFromRepo: true,
+                          atlassianPrdScope: { confluenceSpace: "PRD", prdPages: ["327681", "327702"] },
+                        }
+                        : {})}
                       gates={gates}
-                      autopilotMode={authority ? "semi_auto" : "off"}
+                      autopilotMode={authority && !authorityMode ? "semi_auto" : "off"}
                       localOnly={localDelivery}
-                      localBaseBranch="main"
+                      localBaseBranch={localDelivery ? localBaseRef : "main"}
+                      worktreePoolSize={localDelivery ? 0 : undefined}
                       verifyCommands={["pnpm lint", "pnpm test"]}
                       openPrAuthority="ask"
                       openPrCeiling="ask"
                       openPrRequest="auto_ready"
                       resolveOpenPrAuthority={(value) => value}
-                      loopLive={false}
+                      loopLive={authority && params.get("live") === "1"}
                       wipCap={2}
-                      inFlightCount={0}
                       now={NOW}
                       onAdvanceStep={() => undefined}
                       onSaveWorkflowAndIntake={() => undefined}
+                      onEditWorkflow={localDelivery ? () => undefined : undefined}
                       onApprovePlan={() => undefined}
                       onSaveAuthority={() => undefined}
                     />
@@ -745,6 +797,7 @@ function GuidedSetupSceneApp() {
 
 declare global {
   interface Window {
+    returnFromTrackerSettings?: () => void;
     guidedSetupInvariants?: {
       checkGeometry: (surface: string) => InvariantViolation[];
       checkPopover: (selector: string, surface: string) => InvariantViolation[];
@@ -758,7 +811,11 @@ window.guidedSetupInvariants = {
     const root = document.querySelector<HTMLElement>('[data-testid="factory-window"]') ?? document.body;
     const overflow = checkNoHorizontalOverflow(root, { surface });
     const hit = checkInteractiveHitTests(root, { surface, clipElement: root });
-    return [...overflow.violations, ...hit.violations];
+    const profileOverlap = scene.startsWith("s1-") ? checkNoControlOverlap(root, {
+      surface,
+      selector: ".factory-rail-track-row > *, .factory-owner-banner > *, .factory-setup-receipt--compact > *",
+    }).violations : [];
+    return [...overflow.violations, ...hit.violations, ...profileOverlap];
   },
   checkPopover(selector: string, surface: string) {
     const el = document.querySelector<HTMLElement>(selector);
@@ -782,4 +839,50 @@ window.guidedSetupInvariants = {
   },
 };
 
-createRoot(document.getElementById("root")!).render(<GuidedSetupSceneApp />);
+function setupProfileOwnerScene() {
+  const dormer: FactoryProjectOption = {
+    key: "directory:/Projects/Dormer", path: "/Projects/Dormer", label: "Dormer", isGitRepository: true,
+  };
+  let tracked = scene === "s1-settings-return";
+  let held = scene !== "s1-owner-conflict";
+  let linearConnected = false;
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "queue", scope: "all" }),
+  );
+  window.returnFromTrackerSettings = () => {
+    linearConnected = true;
+    window.dispatchEvent(new Event("focus"));
+  };
+  Reflect.set(window, "pwragent", {
+    listFactoryProjects: async () => [{ ...dormer, tracked }],
+    openFactoryThread: async () => undefined,
+    readFactoryProject: async () => ({
+      projectKey: dormer.key,
+      authority: { source: "local_owner_git", observedAt: NOW },
+      inventory: "observed", truncated: false, pullRequests: [],
+    }),
+    factoryAutopilot: async (request: FactoryAutopilotCommand) => {
+      if (request.action === "take_over_owner" && request.expectedOwnerInstanceId === "studio") held = true;
+      if (request.action === "owner_status" || request.action === "take_over_owner") {
+        return held ? { held } : { held, holder: { runtimeInstanceId: "studio", deviceName: "Studio Mac" } };
+      }
+      if (request.action === "set_project_tracking") {
+        if (!held) throw new Error("Factory requires the active owner lease.");
+        tracked = request.tracked;
+        return { tracked };
+      }
+    },
+    factoryDeliveryLoop: async () => ({
+      projectKey: dormer.key,
+      config: defaultFactoryDeliveryLoopConfig(dormer.key),
+      linearConnected,
+      availableTrackers: { local: true, linear: linearConnected },
+      issues: [], warnings: [],
+    }),
+  });
+}
+
+const profileOwnerScene = scene.startsWith("s1-");
+if (profileOwnerScene) setupProfileOwnerScene();
+createRoot(document.getElementById("root")!).render(profileOwnerScene ? <FactoryWindow /> : <GuidedSetupSceneApp />);

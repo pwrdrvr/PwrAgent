@@ -689,8 +689,10 @@ and PR watch wakes enter the same way, through `submitTurnIfIdle` with
 `joinRunningTurn`: a running turn no longer reads as busy, while a lock, an
 archive, a handoff, a workspace move or a checkout restore still does. A
 queued Continue After claim stays `dispatching` until its own `started` queue
-event delivers it, including after a quiet restart restores the queue; one the
-operator cancels ends as `cancelled` without waking the thread. A receipt for
+event delivers it. Cancelling a queued wake ends it as `cancelled`. CI waits
+revalidate each member after input preparation. The queue reports a withdrawal
+with `recheck` when evidence changes or a quiet restart loses the in-memory
+guard. The owner reevaluates that wait while valid siblings go through. A receipt for
 crash recovery is any persisted message origin naming the dependency, alone or
 inside a combined delivery's `deliveredMessages`. A
 review's Auto-fix and a PR Auto-fix repair keep their own turns. A mutable batch
@@ -942,6 +944,16 @@ recovery. The shared shutdown path drains services and releases their leases
 before the host closes profile state. Both hosts use the profile file heartbeat,
 and the portable Outpost bundle loads its pinned native SQLite dependency at
 runtime. Configured enablement and effective runtime ownership remain separate.
+
+Host-owned Outpost model proxies (`OutpostModelProxyManager` /
+`OutpostModelProxyListener`) run directly in-process inside
+`DesktopFederationRuntime` under that same federation lease: host PwrAgent
+reads the upstream API key (`outpost_model_proxy` feature in the API Key Vault)
+and placeholder token from host Secure Storage, binds only explicit non-wildcard
+host addresses, reconciles in-place on key/placeholder/peer updates without
+restarting peer WebSocket sessions, enforces live Outpost peer enrollment and
+revocation on every HTTP request and WebSocket upgrade, and stops listeners
+before releasing the federation lease.
 
 The earlier Outpost runtime's v81 migration added owner-job acceptance and
 outcome metadata. It validated host identity, backed up legacy jobs and threads,

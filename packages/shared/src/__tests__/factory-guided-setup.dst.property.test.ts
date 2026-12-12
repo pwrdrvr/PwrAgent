@@ -339,7 +339,7 @@ describe("Factory Guided Setup DST, Parity & Scaling Audit", () => {
     );
   });
 
-  it("Parity: Authority Summary, Landing Gates, and Fleet Health agree 100% across all Refinery policy configurations", () => {
+  it("Parity: landing remains operator-owned while Authority and Fleet Health reflect Refinery status", () => {
     const localHost: FactoryHostRef = { hostId: "local", label: "This Mac", local: true, online: true };
 
     fc.assert(
@@ -444,21 +444,19 @@ describe("Factory Guided Setup DST, Parity & Scaling Audit", () => {
           const refRow = authoritySummary.rows.find((r) => r.id === "refinery")!;
           const mergeGate = gates.find((g) => g.id === "merge")!;
 
+          expect(landRow).toMatchObject({ value: "Always you", health: "ok" });
+          expect(authoritySummary.grants.find((grant) => grant.id === "land")?.answer).toBe("Always you");
+          expect(mergeGate).toMatchObject({ state: "human", autonomousMerge: "none" });
+
           if (!descriptor.enabled) {
             expect(refRow.value).toBe("Off");
-            expect(landRow.value).toBe("Always you");
-            expect(mergeGate.autonomousMerge).toBe("none");
             expect(fleetHealth.refinery.state).toBe("none");
           } else if (descriptor.healthy) {
             expect(refRow.health).toBe("ok");
-            expect(landRow.health).toBe("ok");
-            expect(mergeGate.autonomousMerge).toBe("on");
             expect(fleetHealth.refinery.state).toBe("active");
             expect(problems.some((p) => p.kind === "offline")).toBe(false);
           } else {
             expect(refRow.health).toBe("paused");
-            expect(landRow.health).toBe("paused");
-            expect(mergeGate.autonomousMerge).toBe("paused");
             expect(fleetHealth.refinery.state === "offline" || fleetHealth.refinery.state === "paused").toBe(true);
             if (!descriptor.online) {
               expect(fleetHealth.refinery.state).toBe("offline");

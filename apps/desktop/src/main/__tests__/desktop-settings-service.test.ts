@@ -14,6 +14,10 @@ import {
   type DesktopSecretStore,
 } from "../settings/desktop-secret-store";
 import { readBootstrapAppearance } from "../settings/appearance-bootstrap";
+import {
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
+  DESKTOP_TEXT_SIZES,
+} from "@pwragent/shared/contracts/settings";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { CodexDiscoveryCoordinator } from "../codex-discovery-coordinator";
@@ -3797,6 +3801,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Write non-default values. The byte-preserving patch path should
@@ -3813,6 +3818,7 @@ describe("DesktopSettingsService", () => {
           density: "compact",
           sidebarTextSize: "lg",
           contextMoon: "lunar-cycle",
+          terminalDock: "right",
         },
       },
     });
@@ -3828,6 +3834,7 @@ describe("DesktopSettingsService", () => {
     expect(writtenFile).toContain('density = "compact"');
     expect(writtenFile).toContain('sidebar_text_size = "lg"');
     expect(writtenFile).toContain('context_moon = "lunar-cycle"');
+    expect(writtenFile).toContain('terminal_dock = "right"');
 
     const afterWrite = await service.readSettingsProjection();
     expect(afterWrite.general.appearance.theme).toEqual({
@@ -3866,6 +3873,10 @@ describe("DesktopSettingsService", () => {
       value: "lunar-cycle",
       source: "config",
     });
+    expect(afterWrite.general.appearance.terminalDock).toEqual({
+      value: "right",
+      source: "config",
+    });
     expect(readBootstrapAppearance(configPath)).toEqual({
       theme: "light",
       darkTheme: "solarized-dark",
@@ -3874,6 +3885,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "lg",
       transcriptTextSize: "md",
       calmMotion: true,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Restore to defaults: the patch path should DELETE the keys
@@ -3890,6 +3902,7 @@ describe("DesktopSettingsService", () => {
           density: "mission-control",
           sidebarTextSize: "md",
           contextMoon: "wax",
+          terminalDock: "bottom",
         },
       },
     });
@@ -3904,6 +3917,7 @@ describe("DesktopSettingsService", () => {
     expect(restoredFile).not.toContain('density = "');
     expect(restoredFile).not.toContain('sidebar_text_size = "');
     expect(restoredFile).not.toContain("context_moon");
+    expect(restoredFile).not.toContain("terminal_dock");
 
     const afterRestore = await service.readSettingsProjection();
     expect(afterRestore.general.appearance.theme.source).toBe("default");
@@ -3919,6 +3933,10 @@ describe("DesktopSettingsService", () => {
     });
     expect(afterRestore.general.appearance.contextMoon).toEqual({
       value: "wax",
+      source: "default",
+    });
+    expect(afterRestore.general.appearance.terminalDock).toEqual({
+      value: "bottom",
       source: "default",
     });
     expect(afterRestore.general.appearance.calmMotion).toEqual({
@@ -3937,7 +3955,146 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
+  });
+
+  it("round-trips the font settings as flat keys and deletes each default", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    const service = new DesktopSettingsService({
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+
+    const initial = await service.readSettingsProjection();
+    expect(initial.general.appearance.fonts).toEqual({
+      value: DESKTOP_APPEARANCE_FONTS_DEFAULT,
+      source: "default",
+    });
+
+    const chosen = {
+      interfaceFamily: "Fira Sans",
+      interfaceWeight: "bold",
+      interfaceTextSize: "xl",
+      editorFamily: "JetBrains Mono",
+      editorWeight: "bold",
+      editorTextSize: "lg",
+    } as const;
+    await service.writeConfigPatchTargeted({
+      general: { appearance: { fonts: chosen } },
+    });
+    const written = fs.readFileSync(configPath, "utf8");
+    expect(written).toContain("[general.appearance]");
+    expect(written).toContain('interface_font = "Fira Sans"');
+    expect(written).toContain('interface_font_weight = "bold"');
+    expect(written).toContain('interface_text_size = "xl"');
+    expect(written).toContain('editor_font = "JetBrains Mono"');
+    expect(written).toContain('editor_font_weight = "bold"');
+    expect(written).toContain('editor_text_size = "lg"');
+    expect((await service.readSettingsProjection()).general.appearance.fonts).toEqual({
+      value: chosen,
+      source: "config",
+    });
+    expect(readBootstrapAppearance(configPath).fonts).toEqual(chosen);
+
+    // A family CSS cannot quote safely is never written; the field falls
+    // back to its default, which is no key at all.
+    await service.writeConfigPatchTargeted({
+      general: { appearance: { fonts: { interfaceFamily: 'Evil"; }' } } },
+    });
+    expect(fs.readFileSync(configPath, "utf8")).not.toContain("interface_font =");
+
+    await service.writeConfigPatchTargeted({
+      general: { appearance: { fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT } },
+    });
+    const restored = fs.readFileSync(configPath, "utf8");
+    for (const key of [
+      "interface_font",
+      "interface_font_weight",
+      "interface_text_size",
+      "editor_font",
+      "editor_font_weight",
+      "editor_text_size",
+    ]) {
+      expect(restored, key).not.toContain(`${key} =`);
+    }
+    expect((await service.readSettingsProjection()).general.appearance.fonts).toEqual({
+      value: DESKTOP_APPEARANCE_FONTS_DEFAULT,
+      source: "default",
+    });
+  });
+
+  it("round-trips every interface text-size notch, writing only a non-default one", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(
+      configPath,
+      '[general.appearance]\n# keep me\ntheme = "dark"\n',
+    );
+    const service = new DesktopSettingsService({
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+
+    // Every notch, in an order that also steps back to "md" from each side.
+    for (const notch of [...DESKTOP_TEXT_SIZES, "md", "xs", "md"] as const) {
+      await service.writeConfigPatchTargeted({
+        general: { appearance: { fonts: { interfaceTextSize: notch } } },
+      });
+      const written = fs.readFileSync(configPath, "utf8");
+      if (notch === "md") {
+        expect(written, notch).not.toContain("interface_text_size");
+      } else {
+        expect(written, notch).toContain(`interface_text_size = "${notch}"`);
+      }
+      // The write touches only its own key.
+      expect(written, notch).toContain("# keep me");
+      expect(written, notch).toContain('theme = "dark"');
+
+      const expected = { ...DESKTOP_APPEARANCE_FONTS_DEFAULT, interfaceTextSize: notch };
+      expect(
+        (await service.readSettingsProjection()).general.appearance.fonts?.value,
+        notch,
+      ).toEqual(expected);
+      // The pre-paint bootstrap reads the same value from the same file.
+      expect(readBootstrapAppearance(configPath).fonts, notch).toEqual(expected);
+    }
+  });
+
+  it("reads a hand-edited font key it can use and ignores one it cannot", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(
+      configPath,
+      [
+        "[general.appearance]",
+        'editor_font = "Iosevka"',
+        'editor_font_weight = "heavy"',
+        'interface_font = ".SF NS"',
+        'interface_text_size = "lg"',
+        'editor_text_size = "xxl"',
+        "",
+      ].join("\n"),
+    );
+    const service = new DesktopSettingsService({
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+
+    const expected = {
+      ...DESKTOP_APPEARANCE_FONTS_DEFAULT,
+      interfaceTextSize: "lg",
+      editorFamily: "Iosevka",
+    };
+    expect((await service.readSettingsProjection()).general.appearance.fonts).toEqual({
+      value: expected,
+      source: "config",
+    });
+    expect(readBootstrapAppearance(configPath).fonts).toEqual(expected);
   });
 
   it("drops the development-only palette key once a color theme is saved", async () => {
@@ -4009,6 +4166,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Patch that restores defaults still fires (the renderer needs to
@@ -4033,6 +4191,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Patch with `general` but only developerMode (not appearance) must
@@ -4060,6 +4219,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // A theme-only patch is an appearance change too: every window has to
@@ -4078,6 +4238,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Calm motion is an appearance axis: every window re-applies
@@ -4096,6 +4257,29 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: true,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
+    });
+
+    // Fonts are an appearance axis too, and the payload carries all five
+    // font fields resolved, not just the one the patch named.
+    await service.writeConfigPatchTargeted({
+      general: {
+        appearance: { fonts: { editorFamily: "JetBrains Mono" } },
+      },
+    });
+    expect(onAppearanceChange).toHaveBeenCalledTimes(6);
+    expect(onAppearanceChange).toHaveBeenLastCalledWith({
+      theme: "dark",
+      darkTheme: "tangerine-dark",
+      lightTheme: "blue-light",
+      density: "mission-control",
+      sidebarTextSize: "md",
+      transcriptTextSize: "md",
+      calmMotion: true,
+      fonts: {
+        ...DESKTOP_APPEARANCE_FONTS_DEFAULT,
+        editorFamily: "JetBrains Mono",
+      },
     });
   });
 
@@ -6253,28 +6437,87 @@ describe("DesktopSettingsService", () => {
     }
   });
 
-  it("defaults Federation resource checkout tools to off and persists the additive flag", async () => {
+  it.each([
+    { canonical: undefined, legacy: undefined, value: true, source: "default" },
+    { canonical: undefined, legacy: false, value: false, source: "config" },
+    { canonical: undefined, legacy: true, value: true, source: "config" },
+    { canonical: "invalid", legacy: false, value: false, source: "config" },
+    { canonical: "invalid", legacy: "invalid", value: true, source: "default" },
+    { canonical: true, legacy: false, value: true, source: "config" },
+    { canonical: false, legacy: true, value: false, source: "config" },
+  ])("resolves and retains checkout preference with canonical=$canonical and legacy=$legacy", async ({ canonical, legacy, value, source }) => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    const config = [
+      "# existing profile",
+      ...(legacy === undefined ? [] : ["[experimental]", `resource_checkouts_enabled = ${JSON.stringify(legacy)}`]),
+      ...(canonical === undefined ? [] : ["[federation]", `resource_checkouts_enabled = ${JSON.stringify(canonical)}`]),
+      "",
+    ].join("\n");
+    fs.writeFileSync(configPath, config);
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const check = async () => {
+      const service = open();
+      expect(service.resolveResourceCheckoutsEnabled()).toBe(value);
+      expect((await service.readSettingsProjection()).federation.resourceCheckoutsEnabled).toEqual({ value, source });
+    };
+    await check();
+    expect(fs.readFileSync(configPath, "utf8")).toBe(config);
+    expect(retireLegacyDesktopSettings(configPath, "1.7.9").changed).toBe(false);
+    expect(retireLegacyDesktopSettings(configPath, "1.8.0").retired).toEqual(
+      legacy === undefined ? [] : ["experimental.resource_checkouts_enabled"],
+    );
+    const retiredConfig = fs.readFileSync(configPath, "utf8");
+    expect(retiredConfig).toContain("# existing profile");
+    expect(retiredConfig).not.toMatch(/\[experimental\]\nresource_checkouts_enabled/);
+    await check();
+  });
+
+  it("persists the Federation resource checkout preference", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
     fs.writeFileSync(configPath, "# keep this comment\n[experimental]\nmanaged_review = true\n");
-    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-    expect((await service.readSettingsProjection()).experimental.resourceCheckoutsEnabled).toEqual({
-      value: false,
-      source: "default",
-    });
-    expect(service.resolveResourceCheckoutsEnabled()).toBe(false);
-    for (const enabled of [true, false, true]) {
-      await service.writeConfigPatchTargeted({ experimental: { resourceCheckoutsEnabled: enabled } });
-      const reopened = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-      expect((await reopened.readSettingsProjection()).experimental.resourceCheckoutsEnabled).toEqual({
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const service = open();
+    for (const enabled of [false, true, false]) {
+      await service.writeConfigPatchTargeted({ federation: { resourceCheckoutsEnabled: enabled } });
+      expect(service.resolveResourceCheckoutsEnabled()).toBe(enabled);
+      const reopened = open();
+      expect((await reopened.readSettingsProjection()).federation.resourceCheckoutsEnabled).toEqual({
         value: enabled,
         source: "config",
       });
       expect(reopened.resolveResourceCheckoutsEnabled()).toBe(enabled);
-      expect(fs.readFileSync(configPath, "utf8")).toContain(`resource_checkouts_enabled = ${enabled}`);
-      expect(fs.readFileSync(configPath, "utf8")).toContain("# keep this comment");
-      expect(fs.readFileSync(configPath, "utf8")).toContain("managed_review = true");
+      expect(fs.readFileSync(configPath, "utf8")).toBe(
+        `# keep this comment\n[experimental]\nmanaged_review = true\n\n[federation]\nresource_checkouts_enabled = ${enabled}\n`,
+      );
     }
+  });
+
+  it("updates an existing experimental key for downgrades when the Federation setting is saved", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(configPath, [
+      "[experimental]",
+      "# keep this operator comment",
+      "resource_checkouts_enabled = false",
+      "[federation]",
+      'resource_checkouts_enabled = "invalid"',
+      "",
+    ].join("\n"));
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    expect(service.resolveResourceCheckoutsEnabled()).toBe(false);
+    for (const enabled of [false, true]) {
+      await service.writeConfigPatchTargeted({ federation: { resourceCheckoutsEnabled: enabled } });
+      const text = fs.readFileSync(configPath, "utf8");
+      expect(text).toContain(`\nresource_checkouts_enabled = ${enabled}\n[federation]\nresource_checkouts_enabled = ${enabled}\n`);
+      expect(text).toContain("# keep this operator comment");
+      expect(text.match(/pwragent-legacy-settings key=resource_checkouts_enabled /g)).toHaveLength(1);
+    }
+    expect(retireLegacyDesktopSettings(configPath, "1.8.0").retired).toEqual(["experimental.resource_checkouts_enabled"]);
+    expect(fs.readFileSync(configPath, "utf8")).toBe(
+      "[experimental]\n# keep this operator comment\n[federation]\nresource_checkouts_enabled = true\n",
+    );
   });
 
   it("defaults managed review to false and persists the additive flag", async () => {

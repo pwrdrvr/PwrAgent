@@ -140,6 +140,30 @@ export type CreatedThread = {
   parent?: { backend: AppServerBackendKind; threadId: string; instanceId: FederationInstanceId };
 };
 
+/** Tracks the source's work for one accepted launch, including in-flight mounts. */
+export class CreatedThreadPublication {
+  readonly occurredAt = Date.now();
+  private readonly completedOrPending = new Map<string, Promise<boolean>>();
+
+  mountOnce(viewer: FederationInstanceId, mount: () => Promise<boolean>): Promise<boolean> {
+    return this.publishOnce(`mount:${viewer}`, mount);
+  }
+
+  publishOnce(key: "target" | "transcript" | "transcript-notification" | `mount:${string}`, publish: () => Promise<boolean>): Promise<boolean> {
+    const existing = this.completedOrPending.get(key);
+    if (existing) return existing;
+    const attempt = Promise.resolve().then(publish).then((done) => {
+      if (!done) this.completedOrPending.delete(key);
+      return done;
+    }, (error: unknown) => {
+      this.completedOrPending.delete(key);
+      throw error;
+    });
+    this.completedOrPending.set(key, attempt);
+    return attempt;
+  }
+}
+
 /**
  * Mounts a thread an agent created on each viewer whose input the calling
  * turn carried. Best effort: the thread exists, so a viewer that is offline
@@ -151,6 +175,7 @@ export async function mountCreatedThreadOnTurnViewers(params: {
   created: CreatedThread;
   localInstanceId: FederationInstanceId;
   alreadyMountedOn?: FederationInstanceId;
+  publication?: CreatedThreadPublication;
   mount: (viewer: FederationInstanceId, request: {
     ref: FederatedThreadRef;
     instanceLabel: string;
@@ -184,7 +209,11 @@ export async function mountCreatedThreadOnTurnViewers(params: {
   const mounted: FederationInstanceId[] = [];
   await Promise.all(targets.map(async (viewer) => {
     try {
-      await params.mount(viewer, { ref, instanceLabel: created.instanceLabel, summary });
+      const mount = async () => {
+        await params.mount(viewer, { ref, instanceLabel: created.instanceLabel, summary });
+        return true;
+      };
+      await (params.publication ? params.publication.mountOnce(viewer, mount) : mount());
       mounted.push(viewer);
     } catch (error) {
       params.onError?.(viewer, error);

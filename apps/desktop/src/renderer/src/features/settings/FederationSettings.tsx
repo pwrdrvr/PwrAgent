@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Select, type SelectOption } from "../../components/Select";
 import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationPeerCapabilities } from "./FederationPeerCapabilities";
+import { OutpostModelProxiesSettings } from "./OutpostModelProxiesSettings";
 import { usePendingIds } from "./usePendingIds";
 import { useActionErrors } from "./useActionErrors";
 import { FederationTailscaleSection } from "./FederationTailscaleSection";
@@ -56,11 +57,15 @@ import {
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
+  ToggleField,
+  settingsChipClassName,
+  type SettingsChipTone,
 } from "./SettingsLayout";
 import { FederationShortNameField } from "./FederationShortNameField";
 import { FormSecretInput } from "./FormSecretInput";
 import { SecretStatusLine, useSecretRemoveConfirm } from "./SecretStatusLine";
 import { SettingsSwitch } from "./SettingsSwitch";
+import { sourceBadge } from "./settings-fields";
 import { describeFormSecret } from "./secret-field-state";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 import { useSettingsDraft } from "./useSettingsDraft";
@@ -354,6 +359,13 @@ export function FederationSettings(props: FederationSettingsProps) {
       peers: [],
     } satisfies FederationHealthStatus);
   const gatewayEndpointStatuses = effectiveHealth.gatewayEndpoints ?? [];
+  const outpostProxyInitialRuntime = useMemo(
+    () =>
+      effectiveHealth.outpostModelProxies
+        ? { proxies: effectiveHealth.outpostModelProxies }
+        : undefined,
+    [effectiveHealth.outpostModelProxies],
+  );
   const now = Date.now();
   // The switch holds this instance's own setting. Its gateway can contain
   // it as well (member-containment.ts), and only the gateway's operator can
@@ -753,6 +765,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       >
         <div className="settings-fields">
           <SettingsField
+            layout="stacked"
             label="Let another computer connect"
             sub="Shows a code to type on the other computer."
             control={
@@ -808,6 +821,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="stacked"
             label="Connect to another computer"
             sub="Type the code shown on the other computer."
             control={
@@ -855,6 +869,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         {fullInvitesOpen ? (
           <div id={fullInvitesPanelId} className="settings-fields">
             <SettingsField
+              layout="trailing"
               label="Invite access"
               help="Choose the peer's access before it connects. Contained peers can communicate with their users but cannot reach other instances."
               control={
@@ -875,6 +890,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Generate invite"
               sub={
                 listensForPeers
@@ -933,6 +949,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Import invite"
               sub="Paste the one-time invite from the computer you want to connect to."
               control={
@@ -999,11 +1016,13 @@ export function FederationSettings(props: FederationSettingsProps) {
       >
         <div className="settings-fields">
           <SettingsField
+            layout="trailing"
             fieldId="federation-mode-field"
             label="Mode"
             sub="Gateway accepts peers. Client connects to one gateway. Dual does both."
             control={
               <Select
+                className="settings-select"
                 aria-label="Mode"
                 value={mode}
                 disabled={props.saving}
@@ -1027,6 +1046,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Instance ID"
             sub="Identifies this PwrAgent profile in Federation and thread links."
             control={
@@ -1040,6 +1060,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Instance name"
             sub="Shown to peers instead of the raw instance id. Defaults to this machine's hostname."
             control={
@@ -1054,6 +1075,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Instance icon"
             error={
               effectiveHealth.instanceId
@@ -1081,6 +1103,7 @@ export function FederationSettings(props: FederationSettingsProps) {
           />
           {effectiveHealth.instanceId ? (
             <SettingsField
+              layout="trailing"
               label="Short name"
               sub="Drawn in place of the instance name where space is tight: the Star Map, the Federation popover, Federation Activity. Chosen by the gateway unless you rename it, and synced across the federation."
               control={
@@ -1099,6 +1122,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             />
           ) : null}
           <SettingsField
+            layout="stacked"
             label="Purpose notes"
             sub="What this machine is for, e.g. 'Studio Mac — PwrSnap dev + screen recording'. Shown to peers and read by agents when routing work to an instance."
             control={
@@ -1113,6 +1137,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Listen host"
             sub={
               listensForPeers
@@ -1130,6 +1155,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Listen port"
             sub={
               listensForPeers
@@ -1148,6 +1174,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="stacked"
             label="Public URL"
             sub={
               listensForPeers
@@ -1166,6 +1193,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="stacked"
             label="Gateway endpoints"
             sub={
               dialsGateway
@@ -1199,6 +1227,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="stacked"
             label="Advertised endpoints"
             sub="Addresses written into new invites, one per line. Leave empty to use this gateway’s current addresses. Enrolled clients keep their own list."
             help={
@@ -1364,6 +1393,26 @@ export function FederationSettings(props: FederationSettingsProps) {
       />
 
       <SettingsSection
+        sectionId="resource-checkouts"
+        title="Resource checkouts"
+        description="Let agents discover and reserve local CPU capacity and resources shared over Federation."
+        chip={federation.resourceCheckoutsEnabled.value ? "On" : "Off"}
+        chipKind={federation.resourceCheckoutsEnabled.value ? "ok" : "default"}
+      >
+        <div className="settings-fields">
+          <ToggleField
+            checked={federation.resourceCheckoutsEnabled.value}
+            disabled={props.saving}
+            label="Enable resource checkout tools"
+            sub="Applies to Codex, Claude and ACP threads."
+            help="Turning this off blocks new agent reservations. Threads can still check status, release their holds, and cancel queued requests. The Resources window stays available. New threads and runtimes with tool refresh pick up changes on their next turn."
+            source={sourceBadge(federation.resourceCheckoutsEnabled)}
+            onChange={(resourceCheckoutsEnabled) => props.onWriteConfig({ federation: { resourceCheckoutsEnabled } })}
+          />
+        </div>
+      </SettingsSection>
+
+      <SettingsSection
         sectionId="encryption"
         eyebrow="End-to-end security"
         title="PwrAgent Encrypted Transport"
@@ -1372,11 +1421,13 @@ export function FederationSettings(props: FederationSettingsProps) {
       >
         <div className="settings-fields">
           <SettingsField
+            layout="value"
             label="Protocol"
             sub="Every federation frame is encrypted before it enters the WebSocket transport."
             control={<code>Noise IK · X25519 · AES-256-GCM · SHA-256</code>}
           />
           <SettingsField
+            layout="value"
             label="Channel key"
             sub="Created automatically and stored in the system credential store."
             control={
@@ -1388,6 +1439,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
           />
           <SettingsField
+            layout="value"
             label="Gateway pinning"
             sub="Enrollment invites pin both the gateway signing key and Noise channel key."
             control={<span>Required</span>}
@@ -1424,6 +1476,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             {effectiveHealth.clientEnrollment ? (
               <>
                 <SettingsField
+                  layout="value"
                   label="Gateway"
                   sub="Identity pinned by the imported invite."
                   control={
@@ -1436,6 +1489,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                   }
                 />
                 <SettingsField
+                  layout="value"
                   label="Gateway endpoint"
                   sub={
                     gatewayEndpointStatuses.length > 1
@@ -1451,6 +1505,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                 />
                 {effectiveHealth.clientEnrollment.enrolledAt ? (
                   <SettingsField
+                    layout="value"
                     label="Invite imported"
                     sub="When the current pairing was created."
                     control={
@@ -1544,58 +1599,71 @@ export function FederationSettings(props: FederationSettingsProps) {
         <FederationConnections health={effectiveHealth} />
         <div className="settings-fields">
           <SettingsField
+            layout="value"
             label="Mode"
             sub="Configured role for this profile."
             control={<code>{props.snapshot.federation.mode.value}</code>}
           />
           <SettingsField
+            layout="value"
             label="Runtime role"
             sub="Role advertised by the federation health surface."
-            control={<span>{roleLabel(effectiveHealth.role)}</span>}
+            control={<span className="settings-field__value">{roleLabel(effectiveHealth.role)}</span>}
           />
           {effectiveHealth.memberContainment ? (
             <SettingsField
+              layout="value"
               label="Containment"
               sub="A contained instance cannot operate other instances, and its models get only the contained agent tools."
-              control={<span>{containmentLabel(effectiveHealth.memberContainment)}</span>}
+              control={
+                <span className="settings-field__value">
+                  {containmentLabel(effectiveHealth.memberContainment)}
+                </span>
+              }
             />
           ) : null}
           <SettingsField
+            layout="value"
             label="Local listener"
             sub="Loopback or local bind target used by gateway modes."
             control={<code>{effectiveHealth.listenUrl ?? "Not listening"}</code>}
           />
           <SettingsField
+            layout="value"
             label="Public URL"
             sub="Cloudflare Tunnel or other remote endpoint."
             control={<code>{effectiveHealth.publicUrl ?? "Not configured"}</code>}
           />
           <SettingsField
+            layout="value"
             label="Gateway endpoints"
             sub="Outbound candidates used by client mode. Startup and reconnects always try endpoints in configured order. The active endpoint carries the current session."
             control={
               gatewayEndpointStatuses.length === 0 ? (
-                <span>Not configured</span>
+                <span className="settings-field__value">Not configured</span>
               ) : (
-                <div className="federation-peer-summary">
+                <ul className="federation-endpoints" aria-label="Gateway endpoint status">
                   {gatewayEndpointStatuses.map((endpoint) => (
-                    <span
-                      key={endpoint.url}
-                      className="federation-peer-summary"
-                    >
-                      <code>{endpoint.url}</code>
-                      <span>
-                        {endpointStateLabel(endpoint.state)}
-                        {endpoint.lastConnectedAt
-                          ? ` · Connected ${formatTimestamp(endpoint.lastConnectedAt)}`
-                          : ""}
+                    <li key={endpoint.url} className="federation-endpoints__item">
+                      <span className="federation-endpoints__head">
+                        <code>{endpoint.url}</code>
+                        <span className={settingsChipClassName(endpointChipTone(endpoint.state))}>
+                          {endpointStateLabel(endpoint.state)}
+                        </span>
                       </span>
-                      {endpoint.lastError ? (
-                        <span>{endpoint.lastError}</span>
+                      {endpoint.lastConnectedAt ? (
+                        <span className="federation-endpoints__meta">
+                          {`Connected ${formatTimestamp(endpoint.lastConnectedAt)}`}
+                        </span>
                       ) : null}
-                    </span>
+                      {endpoint.lastError ? (
+                        <span className="federation-endpoints__error">
+                          {endpoint.lastError}
+                        </span>
+                      ) : null}
+                    </li>
                   ))}
-                </div>
+                </ul>
               )
             }
           />
@@ -1675,10 +1743,10 @@ export function FederationSettings(props: FederationSettingsProps) {
                     <code>{peer.id}</code>
                   </span>
                   {peer.canRevoke && props.desktopApi?.setFederationPeerRole ? (
-                    <SettingsField label="Peer access" pending={settingRole.has(peer.id)}
+                    <SettingsField layout="trailing" label="Peer access" pending={settingRole.has(peer.id)}
                       error={instanceErrors.get("role", peer.id)}
                       help="Contained peers can reply to their users. Requests to operate other instances are blocked."
-                      control={<Select value={peer.permissionRole ?? "full"}
+                      control={<Select className="settings-select" value={peer.permissionRole ?? "full"}
                         aria-label={`Peer access for ${peer.label}`}
                         disabled={settingRole.has(peer.id)}
                         options={[{ value: "full", label: "Full" }, { value: "contained", label: "Contained" }]}
@@ -1877,6 +1945,17 @@ export function FederationSettings(props: FederationSettingsProps) {
         {transferTooltip.tooltipNode}
       </SettingsSection>
 
+      <OutpostModelProxiesSettings
+        desktopApi={props.desktopApi}
+        snapshot={props.snapshot}
+        peers={effectiveHealth.peers}
+        gatewayId={effectiveHealth.clientEnrollment?.gatewayInstanceId}
+        initialRuntime={outpostProxyInitialRuntime}
+        saving={props.saving}
+        onWriteConfig={props.onWriteConfig}
+        onSettingsChanged={props.onSettingsChanged}
+      />
+
       <SettingsSection
         sectionId="activity"
         eyebrow="Diagnostics"
@@ -1939,6 +2018,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         manual={
           <div className="settings-fields">
             <SettingsField
+              layout="stacked"
               label="Cloudflare endpoint"
               sub="The one endpoint fronted by Cloudflare. Access tokens and client certificates are sent only to this host, because they travel in the WebSocket upgrade before the gateway's pinned keys are verified."
               control={
@@ -1965,6 +2045,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Client certificate"
               sub="PEM certificate."
               control={
@@ -1978,6 +2059,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Client private key"
               sub="PEM private key."
               control={
@@ -2003,6 +2085,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Access client ID"
               sub="From a Cloudflare Access service token."
               control={
@@ -2015,6 +2098,7 @@ export function FederationSettings(props: FederationSettingsProps) {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Access client secret"
               sub="From the same service token."
               control={
@@ -2337,6 +2421,19 @@ function parseGatewayEndpoints(text: string): string[] {
     endpoints.push(trimmed);
   }
   return endpoints;
+}
+
+function endpointChipTone(state: FederationEndpointStatus["state"]): SettingsChipTone {
+  switch (state) {
+    case "active":
+      return "ok";
+    case "connecting":
+      return "warn";
+    case "failed":
+      return "err";
+    case "idle":
+      return "default";
+  }
 }
 
 function endpointStateLabel(state: FederationEndpointStatus["state"]): string {

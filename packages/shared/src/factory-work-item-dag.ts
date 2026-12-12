@@ -57,7 +57,7 @@ export const FACTORY_WORK_ITEM_DAG_FAILURE_POLICIES = [
 
 export type FactoryWorkItemDagFailurePolicy = (typeof FACTORY_WORK_ITEM_DAG_FAILURE_POLICIES)[number];
 
-export type FactoryWorkItemDagEdgeSource = "local" | "linear" | "github" | "plan";
+export type FactoryWorkItemDagEdgeSource = "local" | "linear" | "github" | "atlassian" | "plan";
 
 export type FactoryWorkItemDagErrorCode =
   | "cycle_detected"

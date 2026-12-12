@@ -12,6 +12,9 @@ export const THREAD_SEARCH_CANCEL_CHANNEL = "thread-search:cancel";
 export const FEDERATION_OPEN_WINDOW_CHANNEL = "federation:open-window";
 export const FEDERATION_GET_HEALTH_CHANNEL = "federation:get-health";
 export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outpost-host-policy";
+export const FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:read-outpost-model-proxies";
+export const FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:reconcile-outpost-model-proxies";
+export const FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL = "federation:set-outpost-model-proxy-placeholder";
 export const FEDERATION_REMOTE_PROJECT_CHANNEL = "federation:remote-project";
 export const FEDERATION_READ_INSTANCE_LOAD_CHANNEL =
   "federation:read-instance-load";
@@ -1148,6 +1151,17 @@ export const APP_UPDATE_INSTALL_CHANNEL = "app:install-update";
 export const APP_UPDATE_RELEASES_READ_CHANNEL = "app:read-update-releases";
 export const APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL =
   "app:cancel-update-download";
+/** Renderer → main: stop waiting for the system package manager before a
+ *  Linux update install asks for a password. */
+export const APP_UPDATE_CANCEL_INSTALL_CHANNEL = "app:cancel-update-install";
+/** Main → renderer push: `AppUpdateInstallProgress | null` while a Linux
+ *  package install runs after Restart. */
+export const APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL =
+  "app:update-install-progress-event";
+/** Renderer → main: the install progress now, for a window that mounts
+ *  after the install started. */
+export const APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL =
+  "app:read-update-install-progress";
 export const PROFILES_LIST_CHANNEL = "profiles:list";
 export const PROFILES_OPEN_CHANNEL = "profiles:open";
 export const PROFILES_CREATE_CHANNEL = "profiles:create";
@@ -1195,6 +1209,20 @@ export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch"
 export const FACTORY_REMOTE_PR_SEARCH_CHANNEL = "factory:searchRemotePullRequests";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
+/**
+ * Factory window → main: open a Settings section in the main window. A tracker
+ * request connects that tracker and holds Factory's place; a destination
+ * request (Director voice) opens its section with no way back.
+ */
+export const FACTORY_OPEN_SETTINGS_CHANNEL = "factory:openSettings";
+/** Main window → main: the Factory place the Settings "Back to Factory" bar returns to, if any. */
+export const FACTORY_READ_SETTINGS_RETURN_CHANNEL = "factory:readSettingsReturn";
+/** Main window → main: return to Factory (`true`) or forget the way back (`false`). */
+export const FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL = "factory:completeSettingsReturn";
+/** Factory window → main: the place to restore after a Settings detour, exactly once. */
+export const FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL = "factory:takeSettingsRestore";
+/** Main → an already-open Factory window: a Settings place is ready to take (raising a window fires no focus event). */
+export const FACTORY_SETTINGS_RESTORE_READY_CHANNEL = "factory:settingsRestoreReady";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
 export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
 export const FACTORY_UI_COMMAND_CHANNEL = "factory:uiCommand";
@@ -1240,6 +1268,7 @@ export const FACTORY_ADMISSION_CHANNEL = "factory:admission";
 export const FACTORY_AUTOPILOT_CHANNEL = "factory:autopilot";
 export const FACTORY_DELIVERY_LOOP_CHANNEL = "factory:delivery-loop";
 export const FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL = "factory:linear-scope-options";
+export const FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL = "factory:atlassian-scope-options";
 export const FACTORY_READ_LOCAL_ITEMS_CHANNEL = "factory:readLocalItems";
 export const FACTORY_ADVANCE_LOCAL_STEP_CHANNEL = "factory:advanceLocalStep";
 export const FACTORY_OPEN_LOCAL_PR_CHANNEL = "factory:openLocalPullRequest";

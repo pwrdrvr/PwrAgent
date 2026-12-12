@@ -359,7 +359,7 @@ export class FactoryAdmission {
   }
 
   private assertOwner(expected: FactoryOwner): void {
-    if (!sameOwner(this.ports.owner(), expected)) throw new Error("Factory requires the selected local Federation owner.");
+    if (!sameOwner(this.ports.owner(), expected)) throw new Error("Factory requires the selected local Factory owner.");
   }
 
   private save(row: FactoryAdmissionRow, change: Partial<AdmissionState>): FactoryAdmissionRow {

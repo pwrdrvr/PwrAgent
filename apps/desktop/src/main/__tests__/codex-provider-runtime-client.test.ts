@@ -192,6 +192,9 @@ describe("provider-specific Codex runtimes", () => {
     expect(create).not.toHaveBeenCalled();
     await client.startThread({ model: "gpt-5.5" });
     await client.startThread({ model: "@bonsai/Bonsai.gguf" });
+    Object.assign(primary.raw, { hasPendingFirstTurn: () => false });
+    Object.assign(local.raw, { hasPendingFirstTurn: (id: string) => id === "new-thread" });
+    expect(client.hasPendingFirstTurn("new-thread")).toBe(true);
     await client.startTurn({ threadId: "new-thread", input: [{ type: "text", text: "hello" }] });
     await client.interruptTurn({ threadId: "new-thread", turnId: "turn" });
     expect(primary.raw.startThread).toHaveBeenCalledWith({ model: "gpt-5.5" });

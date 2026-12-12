@@ -906,7 +906,10 @@ describe("PWR-301 exhaustive combinatorial placement & isolation matrix (mutatio
       candidates: [peerA],
     });
     expect(offlinePin.ok).toBe(false);
-    if (!offlinePin.ok) expect(offlinePin.blockReason).toBe("pinned_host_unavailable");
+    if (!offlinePin.ok) {
+      expect(offlinePin.blockReason).toBe("pinned_host_unavailable");
+      expect(offlinePin.detail).not.toContain("missing-peer");
+    }
 
     // Pinned host online but busy -> pinned_host_unavailable
     const busyPin = selectFactoryPlacementHost({
@@ -920,7 +923,10 @@ describe("PWR-301 exhaustive combinatorial placement & isolation matrix (mutatio
       candidates: [makeCandidate({ instanceId: "peer-busy", cpuCapacity: { status: "busy", freeSlots: 0 } })],
     });
     expect(busyPin.ok).toBe(false);
-    if (!busyPin.ok) expect(busyPin.blockReason).toBe("pinned_host_unavailable");
+    if (!busyPin.ok) {
+      expect(busyPin.blockReason).toBe("pinned_host_unavailable");
+      expect(busyPin.detail).toContain("Host 1");
+    }
 
     // Contained Outpost online but busy -> fail-closed no_contained_outpost_available / external_pr_requires_contained_outpost
     const busyOutpost = selectFactoryPlacementHost({

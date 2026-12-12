@@ -138,6 +138,7 @@ export function GithubEnterpriseHostsSettings(props: {
       description="Choose which servers Continue After can read CI runs from using your GitHub CLI sign-in."
     >
       <SettingsField
+        layout="trailing"
         label="Server sign-ins"
         sub={<span role="status">{checking || !discovery ? "Checking GitHub CLI sign-ins…" : status}</span>}
         control={
@@ -156,6 +157,7 @@ export function GithubEnterpriseHostsSettings(props: {
       />
       {props.hosts?.error ? (
         <SettingsField
+          layout="trailing"
           label="Saved hosts"
           sub={
             <span className="settings-row__error" role="alert">
@@ -200,6 +202,7 @@ export function GithubEnterpriseHostsSettings(props: {
           return (
             <div role="listitem" key={`unused:${index}:${entry}`}>
               <SettingsField
+                layout="trailing"
                 label={display}
                 sub={<><span className="settings-pill settings-pill--neutral">Not used</span> {reason}</>}
                 control={
@@ -224,6 +227,7 @@ export function GithubEnterpriseHostsSettings(props: {
         })}
       </div>
       <SettingsField
+        layout="trailing"
         label="Add a server"
         sub="Sign in to another server in Terminal, then click Re-check."
         control={<SettingsCopyValue desktopApi={props.desktopApi} label="Sign in to another server" value="gh auth login --hostname your-server" />}

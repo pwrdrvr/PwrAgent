@@ -20,6 +20,7 @@ function transportFixture(options: {
   relayUnavailable?: boolean;
   savedOverlay?: ThreadOverlayState;
   overlayStore?: ReturnType<typeof createOverlayStoreMock>;
+  listedCheckoutTools?: readonly string[];
 }) {
   let enabled = options.mcp ?? false;
   const codexClient = new MockBackendClient({
@@ -31,6 +32,7 @@ function transportFixture(options: {
   });
   const bindHttp = vi.fn();
   const bindStdio = vi.fn();
+  const readListedCheckoutTools = () => options.listedCheckoutTools;
   const http = {
     url: "http://127.0.0.1:8765/mcp",
     http_headers: { Authorization: "Bearer owner-grant" },
@@ -45,11 +47,11 @@ function transportFixture(options: {
       name: "pwragent_apps", type: "http" as const, url: http.url,
       headers: [{ name: "Authorization", value: http.http_headers.Authorization }],
     },
-    bindThread: bindHttp,
+    bindThread: bindHttp, readListedCheckoutTools,
   }));
   const registerCodexClient = vi.fn(async (context: { threadId?: string }) => {
     if (options.relayUnavailable) throw new Error("Native relay unavailable");
-    return { server: stdio(context.threadId ? "bound" : "new"), bindThread: bindStdio };
+    return { server: stdio(context.threadId ? "bound" : "new"), bindThread: bindStdio, readListedCheckoutTools };
   });
   const registry = createDesktopBackendRegistry({
     codexClient,
@@ -154,6 +156,25 @@ it("fails before submitting a native start or resumed turn when its relay is una
     expect(fixture.codexClient.lastStartThreadParams).toBeUndefined();
     expect(fixture.codexClient.lastStartTurnParams).toBeUndefined();
     expect(fixture.registerClient).not.toHaveBeenCalled();
+  } finally {
+    await fixture.registry.close();
+  }
+});
+
+it.each([undefined, "stdio"] as const)("uses the saved transport during a checkout catalog refresh (%s)", async (savedTransport) => {
+  const fixture = transportFixture({
+    nativeIpc: true,
+    relayUnavailable: savedTransport === undefined,
+    savedOverlay: { ...thread, extraLinkedDirectories: [], codexAgentToolsMcp: true,
+      ...(savedTransport ? { codexAgentToolsMcpTransport: savedTransport } : {}) },
+    listedCheckoutTools: [],
+  });
+  try {
+    fixture.registry.setResourceCheckoutHandler(async () => [], undefined, () => true);
+    await fixture.registry.startTurn({ ...thread, input });
+    expect(fixture.codexClient.lastStartTurnParams).toMatchObject({ reloadThreadForMcpConfig: "if_supported" });
+    expect(fixture.codexClient.lastStartTurnParams?.config?.mcp_servers)
+      .toEqual(savedTransport === "stdio" ? fixture.stdioServers("bound") : fixture.httpServers);
   } finally {
     await fixture.registry.close();
   }

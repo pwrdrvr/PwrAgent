@@ -60,8 +60,6 @@ describe("Federated Factory v2 UI", () => {
         onSelectHomeView={() => {}}
         queueCount={4}
         backlogCount={0}
-        boardViewMode="kanban"
-        onSelectBoardViewMode={() => {}}
         busy={false}
         online
         onRefresh={() => {}}
@@ -75,7 +73,7 @@ describe("Federated Factory v2 UI", () => {
 
     expect(scoped.getByText("Remote · M2 Max")).toBeInTheDocument();
     expect(scoped.getByText("Remote · offline")).toBeInTheDocument();
-    expect(scoped.getByText("On Linux Outpost")).toBeInTheDocument();
+    expect(scoped.getByText("Untracked · On Linux Outpost")).toBeInTheDocument();
 
     // WCAG 2.5.3: every scope row checkbox/button aria-label must start with its visible text.
     for (const row of menu!.querySelectorAll<HTMLElement>(".factory-scope-row")) {
@@ -196,7 +194,7 @@ describe("Federated Factory v2 UI", () => {
     // Change Singleton Refinery host to Disabled via the custom Select component.
     const selectTrigger = getByRole("combobox", { name: "Singleton Refinery host" });
     fireEvent.click(selectTrigger);
-    const disabledOption = getByRole("option", { name: /Disabled \(no autonomous merges\)/i });
+    const disabledOption = getByRole("option", { name: "Disabled" });
     fireEvent.click(disabledOption);
     expect(onSetRefineryHost).toHaveBeenCalledWith({
       repositoryKey: "github.com/pwrdrvr/outpost-app",

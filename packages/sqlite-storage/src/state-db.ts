@@ -246,6 +246,7 @@ CREATE TABLE IF NOT EXISTS app_runtime_instances (
   process_id                  INTEGER NOT NULL,
   cwd_hint                    TEXT,
   cwd_hash                    TEXT,
+  device_name                 TEXT,
   started_at                  INTEGER NOT NULL,
   heartbeat_at                INTEGER NOT NULL,
   exited_at                   INTEGER,
@@ -2617,14 +2618,17 @@ export class StateDb {
   }
 
   /** Ordinary expiry is independent of optional compaction admission. */
-  startDeferredGc(intervalMs = 60 * 60 * 1000): void {
+  startDeferredGc(intervalMs = 60 * 60 * 1000, onPeriodicCleanup?: () => void): void {
     this.stopGc();
     this.initialGcTimer = setTimeout(() => {
       this.initialGcTimer = null;
       this.cleanupExpired(Date.now(), 256);
     }, 0);
     this.initialGcTimer.unref?.();
-    this.gcTimer = setInterval(() => this.cleanupExpired(Date.now(), 256), intervalMs);
+    this.gcTimer = setInterval(() => {
+      this.cleanupExpired(Date.now(), 256);
+      onPeriodicCleanup?.();
+    }, intervalMs);
     this.gcTimer.unref?.();
   }
 
@@ -3356,6 +3360,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
 
     if (!tableColumnExists(db, "app_runtime_instances", "cwd_hash")) {
       db.exec("ALTER TABLE app_runtime_instances ADD COLUMN cwd_hash TEXT");
+    }
+    if (!tableColumnExists(db, "app_runtime_instances", "device_name")) {
+      db.exec("ALTER TABLE app_runtime_instances ADD COLUMN device_name TEXT");
     }
     db.exec(`
 CREATE INDEX IF NOT EXISTS idx_app_runtime_instances_profile_cwd_hash

@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page } from "@playwright/test";
-import type { AxeResults } from "axe-core";
+import axe, { type AxeResults } from "axe-core";
 
 const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const EXTRA_RULES = [
@@ -12,7 +12,18 @@ const EXTRA_RULES = [
   "landmark-unique",
 ];
 
-function expectRulesExecuted(results: AxeResults, rules: string[]) {
+// Match axe's default tag resolution (excluding experimental/deprecated rules
+// that are disabled by default) so WCAG tags and extra rules run in one pass.
+const WCAG_RULE_IDS = axe
+  .getRules(WCAG_TAGS)
+  .filter((rule) => !rule.tags.includes("experimental") && !rule.tags.includes("deprecated"))
+  .map((rule) => rule.ruleId);
+
+export function wcagWithExtraRules(extraRules: readonly string[] = EXTRA_RULES): string[] {
+  return [...new Set([...WCAG_RULE_IDS, ...extraRules])];
+}
+
+function expectRulesExecuted(results: AxeResults, rules: readonly string[]) {
   // Inapplicable rules ran but found no matching elements in this scope.
   const reportedRules = new Set([
     ...results.passes,
@@ -23,21 +34,19 @@ function expectRulesExecuted(results: AxeResults, rules: string[]) {
   expect(rules.filter((rule) => !reportedRules.has(rule)), "axe rules missing from scan results").toEqual([]);
 }
 
-export async function runAxeAudit(page: Page, include?: string) {
-  // options() replaces runOnly, and withTags() and withRules() each set it.
-  // Separate builders let both rule sets run on the same scope.
-  const wcagBuilder = new AxeBuilder({ page }).withTags(WCAG_TAGS);
-  const extraBuilder = new AxeBuilder({ page }).withRules(EXTRA_RULES);
+export async function runAxeAudit(
+  page: Page,
+  include?: string,
+  extraRules: readonly string[] = EXTRA_RULES,
+) {
+  const builder = new AxeBuilder({ page }).withRules(wcagWithExtraRules(extraRules));
   if (include) {
-    wcagBuilder.include(include);
-    extraBuilder.include(include);
+    builder.include(include);
   }
-  const wcag = await wcagBuilder.analyze();
-  const extra = await extraBuilder.analyze();
-  expectRulesExecuted(wcag, ["target-size"]);
-  expectRulesExecuted(extra, EXTRA_RULES);
+  const results = await builder.analyze();
+  expectRulesExecuted(results, ["target-size", ...extraRules]);
   return {
-    violations: [...wcag.violations, ...extra.violations],
-    incomplete: [...wcag.incomplete, ...extra.incomplete],
+    violations: results.violations,
+    incomplete: results.incomplete,
   };
 }

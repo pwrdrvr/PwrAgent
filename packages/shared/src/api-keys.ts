@@ -34,6 +34,7 @@ export const API_KEY_FEATURES = [
   "decision_local",
   "research_mathos",
   "research_harness_model",
+  "outpost_model_proxy",
 ] as const;
 
 export type ApiKeyFeatureId = (typeof API_KEY_FEATURES)[number];
@@ -215,6 +216,14 @@ export const API_KEY_FEATURE_META: Readonly<Record<ApiKeyFeatureId, ApiKeyFeatur
     defaultProvider: "custom",
     singleton: true,
   },
+  outpost_model_proxy: {
+    id: "outpost_model_proxy",
+    label: "Outpost model proxy",
+    shortLabel: "Outpost proxy",
+    description: "Upstream API key held by host PwrAgent for a contained Outpost",
+    defaultProvider: "custom",
+    singleton: false,
+  },
 };
 
 const PROVIDER_COMPATIBLE_FEATURES: Readonly<Record<ApiKeyProvider, readonly ApiKeyFeatureId[]>> = {
@@ -223,21 +232,24 @@ const PROVIDER_COMPATIBLE_FEATURES: Readonly<Record<ApiKeyProvider, readonly Api
     "openai_decisions",
     "codex_model_provider",
     "research_harness_model",
+    "outpost_model_proxy",
   ],
   typesafe: ["decision_jev"],
   mathos: [
     "research_mathos",
     "codex_model_provider",
     "research_harness_model",
+    "outpost_model_proxy",
   ],
-  openrouter: ["codex_model_provider", "research_harness_model"],
-  anthropic: ["codex_model_provider", "research_harness_model"],
-  xai: ["codex_model_provider", "research_harness_model"],
-  google: ["codex_model_provider", "research_harness_model"],
+  openrouter: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
+  anthropic: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
+  xai: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
+  google: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
   custom: [
     "codex_model_provider",
     "decision_local",
     "research_harness_model",
+    "outpost_model_proxy",
   ],
 };
 

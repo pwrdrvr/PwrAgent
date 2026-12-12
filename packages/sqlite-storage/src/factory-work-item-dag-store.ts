@@ -1584,7 +1584,9 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
         id,
         key,
         title,
-        source: node.source ?? (edgeSource === "github" ? "github" : edgeSource === "linear" ? "linear" : "local_brief"),
+        source: node.source ?? (
+          edgeSource === "github" || edgeSource === "linear" || edgeSource === "atlassian" ? edgeSource : "local_brief"
+        ),
         status: node.status !== undefined ? validateDagStatus(node.status) : "open",
         priority: typeof node.priority === "number" && Number.isInteger(node.priority) ? node.priority : 2,
         failurePolicy: node.failurePolicy !== undefined ? validateFailurePolicy(node.failurePolicy) : "hold",

@@ -113,6 +113,7 @@ export class FederatedThreadTodoService {
   constructor(private readonly options: {
     local: Operations;
     remote: ThreadTodoRemoteRequest;
+    peerLabel?: (instanceId: string) => string;
     mountedThreads: () => Promise<Array<{ target: FederationRemoteTarget; backend: ThreadTodo["backend"]; threadId: string }>>;
     federationPeers?: () => readonly FederatedThreadTodoPeer[];
     onUnavailable?: (error: unknown) => void;
@@ -261,7 +262,7 @@ export class FederatedThreadTodoService {
           return [];
         }
         this.options.onUnavailable?.(error);
-        errors.push(`${mount.target.instanceId}: ${error instanceof Error ? error.message : String(error)}`);
+        errors.push(`${this.options.peerLabel?.(mount.target.instanceId) ?? "Unknown peer"}: ${error instanceof Error ? error.message : String(error)}`);
         return [];
       }
     }));

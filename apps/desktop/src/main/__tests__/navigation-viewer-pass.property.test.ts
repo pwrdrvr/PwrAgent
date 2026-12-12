@@ -17,6 +17,7 @@ import { type ProjectForgeAutomation } from "@pwragent/shared/project-forge-auto
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import type { StackSummary } from "@pwragent/shared/stacks/stack-status";
 import * as gitExecutable from "../app-server/git-executable";
+import { getPrStatusKey } from "../app-server/thread-pull-request-summaries";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -721,9 +722,10 @@ it.each(["changed catalog", "failed checkout lookup", "failed preflight lookup",
       ...(inferred && { baseRefName: "lower" }),
     };
     if (inferred) {
-      vi.spyOn(service as unknown as { knownStackPullRequests: () => PrSummary[] }, "knownStackPullRequests").mockReturnValue([{
+      const lower: PrSummary = {
         ...pr, number: 1, url: "https://github.com/fixture/stack/pull/1", headRefName: "lower", baseRefName: "main",
-      }]);
+      };
+      service["prStatusRegistry"].set(getPrStatusKey(lower), { pr: lower, fetchedAt: Date.now() });
     }
     const failCheckout = () => {
       const runGitCommand = gitExecutable.runGitCommand;
@@ -745,7 +747,9 @@ it.each(["changed catalog", "failed checkout lookup", "failed preflight lookup",
     const gate = change === "changed catalog"
       ? service["readPrStacks"](pr).then((stacks) => stacks[0]?.layers[1])
       : service["prStackHoldEvidence"](pr);
-    await entered.promise;
+    // If stack discovery skips the listing, fail at the missing call instead of timing out.
+    await Promise.race([entered.promise, gate]);
+    expect(list).toHaveBeenCalledOnce();
     if (change === "changed catalog") await write(layer("lower", 1), layer("upper", 2));
     else failCheckout();
     finish();

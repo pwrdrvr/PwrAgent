@@ -115,6 +115,7 @@ import { AcpClientRequestHandler } from "./acp-client-request-handler.js";
 import { AcpClientTerminalHost } from "./acp-client-terminals.js";
 import type { AcpMcpBridge } from "./acp-mcp-bridge.js";
 import { isAntigravitySteerableVersion } from "./acp-agent-capabilities.js";
+import { AcpAssistantReply, AcpAssistantTextError, acpAssistantTextError } from "./acp-assistant-text-error.js";
 import type { AcpPromptQuotaObserver } from "./acp-quota-holds.js";
 import {
   normalizeGrokBillingStatus,
@@ -473,8 +474,7 @@ type AcpActiveTurn = {
   pendingGrokSteers?: number;
   grokTerminalDeferred?: { reason: unknown };
   deferredGrokUpdates?: Array<Record<string, unknown>>;
-  assistantText: string;
-  lastAssistantMessageItemId?: string;
+  reply: AcpAssistantReply;
   hasAssistantImage?: boolean;
   /** The agent compacted its history while this prompt ran. */
   compacted?: boolean;
@@ -516,7 +516,7 @@ type AcpSessionMetadataUpdateOptions = {
 
 type AcpSuppressedControlPrompt = {
   fallbackOutputText?: string;
-  finalTextChunks: string[];
+  reply: AcpAssistantReply;
   model?: string;
   tokenUsage?: AcpTokenUsage;
 };
@@ -2654,7 +2654,7 @@ export class AcpAgentClient {
         onDispatch: () => { observeQuota = this.options.observePromptQuota?.(params.sessionId); },
       });
       result = await promptRequest;
-      const responseError = this.missingPromptResponseError(params.sessionId, result);
+      const responseError = this.promptResponseError(params.sessionId, result);
       if (responseError) {
         throw responseError;
       }
@@ -3248,7 +3248,7 @@ export class AcpAgentClient {
           activeTurn.accumulatedPromptUsage,
           readAcpPromptResultUsage(result, this.options.backendId),
         );
-        const responseError = this.missingPromptResponseError(sessionId, result);
+        const responseError = this.promptResponseError(sessionId, result);
         if (responseError) {
           failedPromptUsage = promptUsage
             ? readAcpPromptResultUsageEnvelope({ usage: promptUsage }, this.options.backendId)
@@ -3451,7 +3451,7 @@ export class AcpAgentClient {
         ?.acpRuntime,
     );
     const suppression: AcpSuppressedControlPrompt = {
-      finalTextChunks: [],
+      reply: new AcpAssistantReply(),
       ...(selectedModel ? { model: selectedModel } : {}),
     };
     this.suppressedControlPromptSessions.set(protocolSessionId, suppression);
@@ -3475,8 +3475,12 @@ export class AcpAgentClient {
         );
         suppression.model = promptUsage.model ?? suppression.model;
       }
-      const text = suppression.finalTextChunks.join("").trim() || suppression.fallbackOutputText?.trim() || "";
-      if (!promptWasCancelled(result)) observeQuota?.({ text });
+      const text = suppression.reply.text.trim() || suppression.fallbackOutputText?.trim() || "";
+      if (!promptWasCancelled(result)) {
+        const error = acpAssistantTextError(this.options.backendId, suppression.reply.finalMessage || text);
+        if (error) throw error;
+        observeQuota?.({ text });
+      }
       return {
         text,
         ...(suppression.model ? { model: suppression.model } : {}),
@@ -3943,11 +3947,11 @@ export class AcpAgentClient {
       if (updateKind === "agent_message_chunk") {
         const text = readUpdateText(update);
         if (text) {
-          suppressedControlPrompt.finalTextChunks.push(text);
+          suppressedControlPrompt.reply.appendHelperChunk(update, text);
         }
       } else if (
         updateKind === "turn_finished" &&
-        suppressedControlPrompt.finalTextChunks.length === 0
+        !suppressedControlPrompt.reply.text
       ) {
         const text = readUpdateText(update);
         if (text) {
@@ -4183,17 +4187,7 @@ export class AcpAgentClient {
         : undefined;
     if (activeTurn && updateKind === "agent_message_chunk") {
       if (assistantMessageItemId && text) {
-        if (
-          activeTurn.lastAssistantMessageItemId
-          && activeTurn.lastAssistantMessageItemId !== assistantMessageItemId
-          && activeTurn.assistantText.trim().length > 0
-          && !/\s$/.test(activeTurn.assistantText)
-          && !/^\s/.test(text)
-        ) {
-          activeTurn.assistantText += "\n\n";
-        }
-        activeTurn.assistantText += text;
-        activeTurn.lastAssistantMessageItemId = assistantMessageItemId;
+        activeTurn.reply.appendTrackedChunk(assistantMessageItemId, text);
       }
       if (!activeTurn.hasAssistantImage && extractAcpContentImageParts(update.content).length > 0) {
         activeTurn.hasAssistantImage = true;
@@ -4201,13 +4195,12 @@ export class AcpAgentClient {
     } else if (
       activeTurn
       && text
-      && !activeTurn.assistantText.trim()
       && (updateKind === "turn_finished" || updateKind === "turn_completed")
     ) {
       // Some ACP agents send the final answer only on the terminal update
       // instead of streaming agent_message_chunk events. Preserve that valid
       // response before the session/prompt result is checked for silence.
-      activeTurn.assistantText = text;
+      activeTurn.reply.useFallback(text);
     }
     const event: AcpSessionUpdateEvent = {
       vendorTaskActivity: normalizer.consumeVendorTaskActivity(),
@@ -6295,7 +6288,7 @@ export class AcpAgentClient {
       throw new Error("A turn is already active for this ACP session.");
     }
     const activeTurn: AcpActiveTurn = {
-      assistantText: "",
+      reply: new AcpAssistantReply(),
       turnId,
       promptGeneration: 1,
     };
@@ -6529,7 +6522,7 @@ export class AcpAgentClient {
         ? activeTurn?.pendingAgentInstructionsReceipt : undefined,
     });
     return {
-      assistantText: activeTurn?.assistantText ?? "",
+      assistantText: activeTurn?.reply.text ?? "",
       ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
       ...(completedReasoning ? { completedReasoning } : {}),
       replay,
@@ -6537,7 +6530,7 @@ export class AcpAgentClient {
     };
   }
 
-  private missingPromptResponseError(
+  private promptResponseError(
     sessionId: string,
     result: unknown,
   ): Error | undefined {
@@ -6545,9 +6538,11 @@ export class AcpAgentClient {
       return;
     }
     const activeTurn = this.activeTurns.get(sessionId);
+    if (activeTurn?.reply.hasText) {
+      return acpAssistantTextError(this.options.backendId, activeTurn.reply.finalMessage);
+    }
     if (
-      activeTurn?.assistantText.trim()
-      || activeTurn?.hasAssistantImage
+      activeTurn?.hasAssistantImage
       || activeTurn?.isCompactCommand
       || activeTurn?.compacted
     ) {
@@ -6616,7 +6611,7 @@ export class AcpAgentClient {
     if (metadata) {
       this.options.store.upsertSession({
         ...metadata,
-        lastError: message,
+        lastError: error instanceof AcpAssistantTextError ? error.sessionMessage : message,
         status: "idle",
         updatedAt: Math.max(metadata.updatedAt, receivedAt),
       });

@@ -774,4 +774,115 @@ describe("PWR-275 whole-turn active work group properties", () => {
       ),
     );
   });
+
+  it("never emits empty reasoning entries and never lets them split adjacent live tool tails", () => {
+    const stepArb = fc.constantFrom<"user" | "tool" | "liveTool" | "emptyReasoning" | "textReasoning" | "reply">(
+      "user",
+      "tool",
+      "liveTool",
+      "emptyReasoning",
+      "textReasoning",
+      "reply",
+    );
+    fc.assert(
+      fc.property(
+        fc.array(stepArb, { minLength: 1, maxLength: 16 }),
+        fc.boolean(),
+        fc.constantFrom<AppServerBackendKind>("codex", "claude", "acp:antigravity"),
+        (steps, active, backend) => {
+          const turn: AppServerThreadTurnMetadata = {
+            id: "turn-empty-reasoning",
+            status: active ? "in_progress" : "completed",
+            startedAt: 1_000,
+            ...(active ? {} : { completedAt: 5_000, durationMs: 4_000 }),
+          };
+          const entries = steps.map((step, index): AppServerThreadEntry => {
+            switch (step) {
+              case "user":
+                return {
+                  type: "message",
+                  id: `u-${index}`,
+                  role: "user",
+                  text: `Prompt ${index}`,
+                  turn,
+                };
+              case "tool":
+                return {
+                  type: "activity",
+                  id: `tool-${index}`,
+                  summary: `Read file-${index}.ts`,
+                  details: [{ id: `d-${index}`, kind: "read", label: `Read file-${index}.ts` }],
+                  turn,
+                };
+              case "liveTool":
+                return {
+                  type: "activity",
+                  id: `live-tools-${index}`,
+                  summary: `Ran cmd-${index}`,
+                  details: [{ id: `ld-${index}`, kind: "command", label: `Ran cmd-${index}` }],
+                  turn,
+                };
+              case "emptyReasoning":
+                return {
+                  type: "reasoning",
+                  id: `empty-r-${index}`,
+                  status: active ? "in_progress" : "completed",
+                  summary: ["   "],
+                  content: ["\n\t"],
+                  turn,
+                } satisfies AppServerThreadReasoningEntry;
+              case "textReasoning":
+                return {
+                  type: "reasoning",
+                  id: `text-r-${index}`,
+                  status: active ? "in_progress" : "completed",
+                  summary: [`Thinking step ${index}`],
+                  content: [],
+                  turn,
+                } satisfies AppServerThreadReasoningEntry;
+              case "reply":
+                return {
+                  type: "message",
+                  id: `a-${index}`,
+                  role: "assistant",
+                  phase: "final",
+                  text: `Answer ${index}`,
+                  turn,
+                };
+            }
+          });
+
+          const items = buildTranscriptRenderItems({
+            entries,
+            backend,
+            ...(active ? { activeTurnId: turn.id } : {}),
+            now: 10_000,
+          });
+          const flattened = items.flatMap((item) =>
+            item.type === "workPhaseGroup"
+              ? item.entries
+              : item.type === "entry"
+                ? [item.entry]
+                : [],
+          );
+          for (const entry of flattened) {
+            expect(entry.id.startsWith("empty-r-")).toBe(false);
+          }
+
+          // Removing empty reasoning entries before calling buildTranscriptRenderItems
+          // must yield the exact same render items (no split tool runs or empty rows).
+          const withoutEmpty = entries.filter((entry) => !entry.id.startsWith("empty-r-"));
+          expect(items).toEqual(
+            buildTranscriptRenderItems({
+              entries: withoutEmpty,
+              backend,
+              ...(active ? { activeTurnId: turn.id } : {}),
+              now: 10_000,
+            }),
+          );
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
 });

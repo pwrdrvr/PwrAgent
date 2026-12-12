@@ -7,7 +7,7 @@ import { serve } from "./daemon.js";
 import { formatVersion, packageVersion } from "./version.js";
 
 const commands = new Set(["status", "list", "show", "factory-board", "factory-admission", "factory-review", "factory-scaling", "factory-publication", "factory-landing", "factory-standing", "start-thread", "register-directory", "submit", "receipt", "pause", "resume", "move", "cancel", "release", "interrupt",
-  "federation-status", "federation-join", "federation-invite", "federation-leave", "federation-revoke"]);
+  "federation-status", "federation-join", "federation-invite", "federation-leave", "federation-revoke", "outpost-model-proxy-status"]);
 const help = `PwrAgent Outpost (Linux/macOS, Node 24+)
 
   pwragent serve --workspace /projects --codex-home /codex-home --codex-bin /path/to/codex

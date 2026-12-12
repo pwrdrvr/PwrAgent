@@ -1,4 +1,7 @@
 import { z } from "zod";
+import {
+  normalizeAtlassianJql, normalizeAtlassianSite, normalizeJiraProjectKey,
+} from "@pwragent/shared/factory-atlassian-scope";
 import { FACTORY_EXECUTION_TARGETS } from "@pwragent/shared/factory-placement";
 import {
   FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES, FACTORY_OPEN_PR_AUTHORITIES,
@@ -63,6 +66,26 @@ const setLinearScope = setupRead.extend({
   (args) => args.linearTeamKey !== undefined || args.linearProjectId !== undefined,
   "Set or clear the Linear team or project.",
 );
+const setAtlassianScope = setupRead.extend({
+  action: z.literal("set_atlassian_scope"),
+  atlassianSite: z.string()
+    .refine((value) => normalizeAtlassianSite(value) !== undefined, "Use an Atlassian site host or cloud ID.")
+    .nullable().optional(),
+  atlassianProjectKey: z.string()
+    .refine((value) => normalizeJiraProjectKey(value) !== undefined, "Use a Jira project key such as ACME.")
+    .nullable().optional(),
+  // The runtime parser measures trimmed values, so no raw length cap here; an
+  // empty string clears the filter, like null.
+  atlassianJql: z.string()
+    .refine(
+      (value) => value.trim() === "" || normalizeAtlassianJql(value) !== undefined,
+      "Use a JQL filter without ORDER BY, control characters, or unbalanced quotes or parentheses.",
+    )
+    .nullable().optional(),
+}).refine(
+  (args) => args.atlassianSite !== undefined || args.atlassianProjectKey !== undefined || args.atlassianJql !== undefined,
+  "Set or clear the Atlassian site, Jira project, or JQL filter.",
+);
 const setItemPlacement = setupRead.extend({
   action: z.literal("set_item_placement"),
   issueId: z.string().trim().min(1).max(256),
@@ -78,6 +101,7 @@ export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("actio
   assignWorkflow,
   enrollDryRun,
   setLinearScope,
+  setAtlassianScope,
   setItemPlacement,
   adoptCurrentThread,
   setupRead.extend({ action: z.literal("set_worktree_pool_size"), worktreePoolSize: z.number().int().min(0).max(8) }),

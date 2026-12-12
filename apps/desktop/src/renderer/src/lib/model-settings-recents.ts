@@ -3,6 +3,7 @@ import type { ModelSettingsRecent } from "@pwragent/shared/contracts/agent";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
 import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
+import { providerPickerValue } from "@pwragent/shared/provider-picker";
 
 /** How many Recent rows a new-thread panel offers. */
 export const NEW_THREAD_RECENTS_LIMIT = 6;
@@ -10,29 +11,21 @@ export const NEW_THREAD_RECENTS_LIMIT = 6;
 /**
  * The combination a new thread started with, as the "composer" recents
  * scope stores it. Speed belongs to Codex alone, and only a tier that is on
- * is worth replaying.
+ * is worth replaying, stored in one canonical form per speed so equivalent
+ * representations (`serviceTier: "priority"` vs `fastMode: true`) cannot
+ * duplicate or flip a Standard start into Fast.
  */
 export function newThreadModelSettingsRecent(
   launchpad: Pick<NavigationLaunchpadDraft, "backend" | "model" | "reasoningEffort" | "fastMode" | "serviceTier">,
 ): ModelSettingsRecent {
-  const codex = launchpad.backend === "codex";
+  const speed = launchpad.backend === "codex" ? selectedCodexSpeed(launchpad) : "standard";
   return {
     backend: launchpad.backend,
     ...(launchpad.model ? { model: launchpad.model } : {}),
     ...(launchpad.reasoningEffort ? { reasoningEffort: launchpad.reasoningEffort } : {}),
-    ...(codex && launchpad.serviceTier ? { serviceTier: launchpad.serviceTier } : {}),
-    ...(codex && launchpad.fastMode ? { fastMode: true } : {}),
+    ...(speed === "fast" ? { fastMode: true } : {}),
+    ...(speed === "ultrafast" ? { serviceTier: "ultrafast" } : {}),
   };
-}
-
-function recentKey(recent: ModelSettingsRecent): string {
-  return JSON.stringify([
-    recent.backend,
-    recent.model ?? "",
-    recent.reasoningEffort ?? "",
-    recent.serviceTier ?? "",
-    recent.fastMode ?? false,
-  ]);
 }
 
 /** One Recent row, resolved against the catalog that would run it. */
@@ -44,11 +37,24 @@ export type NewThreadRecent = {
   speed: CodexSpeed;
 };
 
+function resolvedRecentKey(row: NewThreadRecent): string {
+  return JSON.stringify([
+    row.backend.kind,
+    row.model?.id ?? row.recent.model ?? "",
+    row.recent.reasoningEffort ?? "",
+    row.speed,
+  ]);
+}
+
 /**
  * A recent that this catalog can still start: its provider can start
  * threads, its model is listed, and its effort is one the model offers.
  */
-function resolve(recent: ModelSettingsRecent, backends: readonly BackendSummary[]): NewThreadRecent | undefined {
+function resolve(
+  recent: ModelSettingsRecent,
+  backends: readonly BackendSummary[],
+  codexFastAllowed?: boolean,
+): NewThreadRecent | undefined {
   const backend = backends.find((entry) => entry.kind === recent.backend && entry.available && entry.capabilities.createThread);
   if (!backend) return undefined;
   const models = backend.launchpadOptions?.models ?? [];
@@ -62,21 +68,52 @@ function resolve(recent: ModelSettingsRecent, backends: readonly BackendSummary[
   // A tier the model no longer offers would not run, so the row does not
   // claim it.
   const wanted = backend.kind === "codex" ? selectedCodexSpeed(recent) : "standard";
+  const fastAllowed = codexFastAllowed ?? (backend.codexFastAllowed !== false);
   const offered = backend.kind === "codex"
-    ? codexSpeedOptions(model, backend.codexFastAllowed !== false, backend.launchpadOptions?.supportsFastMode ?? false)
+    ? codexSpeedOptions(model, fastAllowed, backend.launchpadOptions?.supportsFastMode ?? false)
     : ["standard"];
   return { recent, backend, model, speed: offered.includes(wanted) ? wanted : "standard" };
 }
 
 /**
+ * Whether a resolved Recent row matches the launchpad's current settings,
+ * comparing the resolved model id and effective speed so a bare Claude id
+ * matches its Default-window variant and an unavailable speed compares as
+ * Standard.
+ */
+export function newThreadRecentMatchesLaunchpad(params: {
+  row: NewThreadRecent;
+  launchpad: Pick<NavigationLaunchpadDraft, "backend" | "model" | "reasoningEffort" | "fastMode" | "serviceTier"> | undefined;
+  providerValue: string | undefined;
+  backendKind: BackendSummary["kind"];
+  modelOptions: readonly BackendModelOption[];
+  speedOptions: readonly CodexSpeed[];
+}): boolean {
+  const { row, launchpad, providerValue, backendKind, modelOptions, speedOptions } = params;
+  const rowModelId = row.model?.id ?? row.recent.model ?? "";
+  const launchpadModelId = launchpad?.model
+    ? (findOfferedModelOption(modelOptions, launchpad.model)?.id ?? launchpad.model)
+    : "";
+  const wantedSpeed = backendKind === "codex" ? selectedCodexSpeed(launchpad ?? {}) : "standard";
+  const launchpadSpeed = backendKind === "codex" && speedOptions.includes(wantedSpeed)
+    ? wantedSpeed
+    : "standard";
+  return providerPickerValue(row.recent.backend, row.recent.model) === providerValue
+    && rowModelId === launchpadModelId
+    && (row.recent.reasoningEffort ?? "") === (launchpad?.reasoningEffort ?? "")
+    && row.speed === launchpadSpeed;
+}
+
+/**
  * The Recent rows of a new-thread panel: the settings new threads started
  * with, then a to-do card's custom starts, newest first within each, without
- * repeats, keeping only those this catalog can still start.
+ * effective repeats, keeping only those this catalog can still start.
  */
 export function newThreadRecents(params: {
   composer: readonly ModelSettingsRecent[];
   todoDispatch: readonly ModelSettingsRecent[];
   backends: readonly BackendSummary[];
+  codexFastAllowed?: boolean;
   limit?: number;
 }): NewThreadRecent[] {
   const limit = params.limit ?? NEW_THREAD_RECENTS_LIMIT;
@@ -84,11 +121,12 @@ export function newThreadRecents(params: {
   const rows: NewThreadRecent[] = [];
   for (const recent of [...params.composer, ...params.todoDispatch]) {
     if (rows.length >= limit) break;
-    const key = recentKey(recent);
+    const row = resolve(recent, params.backends, params.codexFastAllowed);
+    if (!row) continue;
+    const key = resolvedRecentKey(row);
     if (seen.has(key)) continue;
     seen.add(key);
-    const row = resolve(recent, params.backends);
-    if (row) rows.push(row);
+    rows.push(row);
   }
   return rows;
 }

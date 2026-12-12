@@ -745,7 +745,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     context: PwrAgentMessagingContext,
     check: DynamicToolPermissionCheck,
   ): Promise<DynamicToolPermissionResult> {
-    if (context.causalMessagingAmbiguous) return { allowed: false, permission: "message.reply" };
+    if (context.causalMessagingAmbiguous) return { allowed: false, denialReason: "ambiguous_messaging_source" };
     const sourceOwner = context.causalMessagingSource?.instanceId;
     if (permissionForDynamicTool(check.category, check.tool) === "tools.messaging_profile_settings"
       && (context.requestingInstanceId || !sourceOwner
@@ -772,7 +772,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
     // Messaging attribution survives controller shutdown/restart. Missing
     // owners and unsupported providers never become desktop authority.
-    return { allowed: false, permission: "message.reply" };
+    return { allowed: false, denialReason: "unverified_messaging_source" };
   }
 
   checkDynamicToolPermission(

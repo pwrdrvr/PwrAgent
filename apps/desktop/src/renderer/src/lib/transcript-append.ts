@@ -72,3 +72,34 @@ export function appendTranscriptSnapshot<T>(base: readonly T[], suffix: readonly
   storage.set(view, values);
   return recordTranscriptAppend(base, view);
 }
+
+// Keep repeated tail replacements one proxy hop deep regardless of delta count.
+const tailOrigins = new WeakMap<readonly unknown[], readonly unknown[]>();
+export function replaceTranscriptTail<T>(base: readonly T[], tail: T): T[] {
+  if (base.length === 0) return [tail];
+  const lastIndex = base.length - 1;
+  const recorded = tailOrigins.get(base);
+  const origin = recorded?.length === base.length ? (recorded as readonly T[]) : base;
+  const view = transcriptArrayView(base.length, index => (index === lastIndex ? tail : origin[index]));
+  tailOrigins.set(view, origin);
+  return recordTranscriptPrefix(base, view, lastIndex);
+}
+
+const turnEntryScanners = new WeakMap<
+  readonly unknown[],
+  (turnId: string) => Iterable<unknown>
+>();
+
+export function registerTranscriptTurnScanner<T>(
+  entries: readonly T[],
+  entriesForTurn: (turnId: string) => Iterable<T>,
+): void {
+  turnEntryScanners.set(entries, entriesForTurn);
+}
+
+export function entriesForTranscriptTurn<T>(
+  entries: readonly T[],
+  turnId: string,
+): Iterable<T> | undefined {
+  return turnEntryScanners.get(entries)?.(turnId) as Iterable<T> | undefined;
+}

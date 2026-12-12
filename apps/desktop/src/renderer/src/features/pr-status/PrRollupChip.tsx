@@ -211,6 +211,11 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   const leadLabel = lead && !overflow
     ? prNumberLabel(lead, repoPrefixed.has(lead.url) || props.needsRepoPrefix?.(lead, listPrs) === true)
     : undefined;
+  // A prefixed lead (`org/repo#n`) draws its number as its own run, which
+  // is what the draft bar centers under.
+  const leadPrefix = leadLabel?.includes("/")
+    ? leadLabel.slice(0, leadLabel.lastIndexOf("#"))
+    : "";
   const triggerRef = useRef<HTMLSpanElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const focusedRow = useRef<{ url: string; element: HTMLButtonElement } | undefined>(undefined);
@@ -876,7 +881,16 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
                 dot and number rather than the whole pill. */}
             <span className="pr-chip__lead">
               <span className="pr-chip__dot" aria-hidden="true" ref={dotRef} />
-              <span className="pr-chip__label">{leadLabel}</span>
+              <span className="pr-chip__label">
+                {leadPrefix
+                  ? (
+                    <>
+                      {leadPrefix}
+                      <span className="pr-chip__number">{leadLabel.slice(leadPrefix.length)}</span>
+                    </>
+                  )
+                  : leadLabel}
+              </span>
               {presentation?.isDraft
                 ? <span className="pr-chip__draft-bar" aria-hidden="true" />
                 : null}

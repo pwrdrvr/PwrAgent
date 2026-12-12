@@ -11,7 +11,7 @@ import {
   resolveThreadTodoModelSettings,
   sameThreadTodoModelSettings,
 } from "@pwragent/shared/contracts/thread-todos";
-import { findModelOption } from "@pwragent/shared/model-context-variant";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import {
   ModelSettingsPicker,
@@ -90,7 +90,31 @@ export function TodoModelPicker(props: MachinePickerProps) {
   const model = findModelOption(models, selection.settings.model);
   const efforts = model?.supportsReasoning === false ? [] : model?.reasoningEfforts ?? backend?.launchpadOptions?.reasoningEfforts ?? [];
   const { stops, hasModelDefault } = splitEffortChoices(efforts);
-  const recentRows = recents.filter((recent) => todoDispatchRecentResolves(recent, backends)).slice(0, 5);
+  const todoSettingsIdentity = (settings: ThreadTodoModelSettings): string => {
+    const summary = backends.find((entry) => entry.kind === settings.backend);
+    const resolvedModel = settings.model
+      ? findOfferedModelOption(summary?.launchpadOptions?.models ?? [], settings.model)
+      : undefined;
+    return JSON.stringify([
+      settings.backend,
+      resolvedModel?.id ?? settings.model ?? "",
+      (settings.reasoningEffort ?? "").toLowerCase(),
+    ]);
+  };
+  const selectedIdentity = todoSettingsIdentity(selection.settings);
+  const recentRows = (() => {
+    const seen = new Set<string>();
+    const rows: ModelSettingsRecent[] = [];
+    for (const recent of recents) {
+      if (rows.length >= 5) break;
+      if (!todoDispatchRecentResolves(recent, backends)) continue;
+      const key = todoSettingsIdentity(recent);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(recent);
+    }
+    return rows;
+  })();
   const providerChoices = providerPickerDropdownOptions(providerEntries, backends);
   const providerLabel = formatOwnerProviderLabel(selection.settings.backend, selection.settings.model, backends);
   const stopsFor = (settings: ThreadTodoModelSettings): string[] => {
@@ -114,7 +138,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
       model: entry?.label ?? settings.model ?? "Default model",
       ...(settings.reasoningEffort ? { effort: settings.reasoningEffort, effortStops: stopsFor(settings) } : {}),
       ...(detail ? { detail } : {}),
-      selected: sameThreadTodoModelSettings(selection.settings, settings),
+      selected: todoSettingsIdentity(settings) === selectedIdentity,
       onPick: () => {
         props.onPick(settings);
         close();

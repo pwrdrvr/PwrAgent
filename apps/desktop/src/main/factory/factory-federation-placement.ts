@@ -575,6 +575,7 @@ export function createFactoryFederationPlacementService(
     issue: FactoryDeliveryLoopIssueInput;
     action: FactoryDeliveryLoopPlannedAction;
     policy?: FactoryPolicy;
+    reserveDispatch?: () => void;
     existingThreadId?: string;
     existingWorktreePath?: string;
   }) {
@@ -659,6 +660,7 @@ export function createFactoryFederationPlacementService(
     };
 
     try {
+      input.reserveDispatch?.();
       if (chosen.isLocal) {
         const result = await deps.dispatchLocal({
           projectKey: input.projectKey,
@@ -815,7 +817,7 @@ export function createFactoryFederationPlacementService(
         // reconnects or the lease expires past TTL + grace.
         return {
           kind: "abandoned",
-          reason: `Executing peer '${lease.hostLabel ?? lease.hostInstanceId}' is ${peer?.status ?? "not enrolled"}.`,
+          reason: `Executing peer '${lease.hostLabel ?? peer?.label ?? "Unknown peer"}' is ${peer?.status ?? "not enrolled"}.`,
           clearOwningThread: false,
         };
       }

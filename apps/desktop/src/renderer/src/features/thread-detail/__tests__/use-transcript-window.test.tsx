@@ -5,12 +5,13 @@ import {
   DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
   THREAD_HISTORY_PAGE_LIMIT,
 } from "../../../lib/thread-history-limits";
-import { recordTranscriptAppend } from "../../../lib/transcript-append";
+import { recordTranscriptAppend, recordTranscriptPrefix } from "../../../lib/transcript-append";
 import {
   appendTranscriptHistoryPage,
   combineTranscriptEntries,
   createTranscriptHistoryIndex,
   isTranscriptAppend,
+  isTranscriptTailRevision,
 } from "../../../lib/segmented-transcript";
 import { useTranscriptWindow } from "../useTranscriptWindow";
 
@@ -462,5 +463,69 @@ describe("useTranscriptWindow", () => {
     });
     rerender({ entries: updatedCombined });
     expect(oldestPageReads).toBe(0);
+  });
+
+  it("preserves tail-revision metadata, pinned prompt, and sole-contiguous anchor across streaming tail revisions", () => {
+    const prompt: MessageEntry = {
+      id: "pinned-prompt",
+      role: "user",
+      text: "Run audit",
+      type: "message",
+    };
+    const baseTail: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "rs-sole",
+      status: "in_progress",
+      summary: ["Chunk 0"],
+      content: [],
+      turn: { id: "turn-1", status: "in_progress" },
+    };
+    const initial: AppServerThreadEntry[] = [prompt, baseTail];
+    const { result, rerender } = renderHook(
+      (props: { entries: readonly AppServerThreadEntry[]; limit?: number }) =>
+        useTranscriptWindow({
+          entries: props.entries,
+          limit: props.limit,
+          onLoadOlder: vi.fn(),
+          threadKey: "t-tail-rev",
+        }),
+      { initialProps: { entries: initial, limit: 1 } },
+    );
+
+    const visibleBefore = result.current.visibleEntries;
+    expect(visibleBefore.map((entry) => entry.id)).toEqual(["pinned-prompt", "rs-sole"]);
+    expect(result.current.contiguousStartEntry).toBe(baseTail);
+
+    const revisedTail: AppServerThreadEntry = {
+      ...baseTail,
+      summary: ["Chunk 0 delta-1"],
+    };
+    const revised = recordTranscriptPrefix(initial, [prompt, revisedTail], 1);
+    rerender({ entries: revised, limit: 1 });
+
+    const visibleAfter = result.current.visibleEntries;
+    expect(isTranscriptTailRevision(visibleBefore, visibleAfter)).toBe(true);
+    expect(visibleAfter[0]).toBe(prompt);
+    expect(visibleAfter[1]).toBe(revisedTail);
+    expect(result.current.contiguousStartEntry).toBe(revisedTail);
+
+    // Subsequent append after tail revisions still produces a recorded append.
+    const nextEntry: AppServerThreadEntry = {
+      type: "message",
+      id: "reply-1",
+      role: "assistant",
+      phase: "final",
+      text: "Done",
+      turn: { id: "turn-1", status: "completed" },
+    };
+    const appended = recordTranscriptAppend(revised, [...revised, nextEntry]);
+    rerender({ entries: appended, limit: 1 });
+
+    expect(isTranscriptAppend(visibleAfter, result.current.visibleEntries)).toBe(true);
+    expect(result.current.visibleEntries.map((entry) => entry.id)).toEqual([
+      "pinned-prompt",
+      "rs-sole",
+      "reply-1",
+    ]);
   });
 });

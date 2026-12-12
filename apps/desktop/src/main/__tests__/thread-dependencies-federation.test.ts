@@ -1,11 +1,14 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { FederationCapability, FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
-import { THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, type ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
+import {
+  THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY, type ThreadDependency,
+} from "@pwragent/shared/contracts/thread-dependencies";
 import {
   PEER_ACTIVE_TIMEOUT_MS, THREAD_DEPENDENCIES_UNSUPPORTED_MESSAGE, appendPeerDependents, collectPeerActiveDependencies,
   manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, qualifyPeerDependentOwners, readFederationThreadDependenciesRequest,
   readFederationThreadDependencyProvenance, THREAD_DEPENDENCY_PROVENANCE_UNSUPPORTED_MESSAGE,
+  collectUntoldPeerNoticeWaits, recordPeerNotices, untoldPeerNoticeWaits,
   type ThreadDependenciesFederationRuntime,
 } from "../app-server/thread-dependencies-federation";
 
@@ -308,6 +311,46 @@ describe("Settle across machines", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("telling a prerequisite thread about a peer's wait", () => {
+  const thread = { backend: "codex", threadId: "prereq" };
+
+  it("offers only waiting, unmarked, untold conditions naming this machine's thread", () => {
+    const told = wait("told", "here");
+    told.evidence = [{ condition: told.conditions[0]!, state: "waiting", reason: "Waiting to be marked done", observedAt: 1, notifiedAt: 2 }];
+    const marked = wait("marked", "here");
+    marked.evidence = [{ condition: marked.conditions[0]!, state: "satisfied", reason: "Done", observedAt: 1 }];
+    const delivered = { ...wait("delivered", "here"), status: "delivered" as const };
+    const offered = untoldPeerNoticeWaits([
+      { dependency: wait("open", "here"), owner: lab },
+      { dependency: told, owner: lab },
+      { dependency: marked, owner: lab },
+      { dependency: delivered, owner: lab },
+      { dependency: wait("elsewhere", "another-machine"), owner: lab },
+      { dependency: wait("other-thread", "here", "another-thread"), owner: win },
+    ], thread, "here");
+    expect(offered).toEqual([{ backend: "codex", threadId: "waiting", dependencyId: "open", conditionIndexes: [0], instanceId: "lab" }]);
+  });
+
+  it("asks only peers that keep notice records, and records the notice on the wait's owner", async () => {
+    const notices = [THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY, "turn_control"] as FederationCapability[];
+    const older = [THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, "turn_control"] as FederationCapability[];
+    const { value, calls } = runtime([
+      { target: lab, capabilities: notices, answer: async () => ({ dependencies: [wait("lab-wait", "here")] }) },
+      { target: win, capabilities: older, answer: async () => ({ dependencies: [wait("win-wait", "here")] }) },
+    ]);
+    const waits = await collectUntoldPeerNoticeWaits(value, thread, "here");
+    // An older owner could not keep the record, so its wait is never offered.
+    expect(waits.map((entry) => entry.dependencyId)).toEqual(["lab-wait"]);
+    calls.length = 0;
+    await recordPeerNotices(value, waits, "here");
+    expect(calls).toEqual([{ instanceId: "lab", request: {
+      action: "record_notice", backend: "codex", threadId: "waiting", dependencyId: "lab-wait", conditionIndex: 0,
+    } }]);
+    expect(readFederationThreadDependenciesRequest({ action: "record_notice", dependencyId: "x", conditionIndex: 0, brief: true }))
+      .toEqual({ action: "record_notice", dependencyId: "x", conditionIndex: 0, brief: true });
   });
 });
 

@@ -31,6 +31,122 @@ const A11Y_EXTRA_RULES = [
 const PR_SHOT_DIR = resolve(import.meta.dirname, "../../../.local/pr-screenshots");
 const CAPTURE_SHOTS = process.env.CAPTURE_GUIDED_SETUP_SHOTS === "1";
 const CAPTURE_PW377 = process.env.CAPTURE_PW377;
+const CAPTURE_STEP2 = process.env.CAPTURE_FACTORY_STEP2;
+
+for (const theme of ["light", "dark"]) {
+  test(`Factory profile ownership and Settings return fit the 650px viewport in ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width: 650, height: 900 });
+    const open = async (scene: string) => {
+      await page.goto(`/factory-guided-setup.html?scene=${scene}&theme=${theme}`);
+    };
+    const fits = async (surface: string) => {
+      const issues = await page.evaluate(async (name) => {
+        await document.fonts.ready;
+        await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+        return window.guidedSetupInvariants!.checkGeometry(name);
+      }, surface);
+      expect(issues).toEqual([]);
+    };
+
+    await open("s1-first-use");
+    await expect(page.getByRole("heading", { name: "Track a repository to start" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Track this project, Dormer" })).toBeInViewport({ ratio: 1 });
+    await fits("first project");
+    await page.getByTestId("factory-scope").click();
+    await expect(page.getByRole("button", { name: /Dormer.*Untracked/ })).toBeVisible();
+
+    await open("s1-owner-conflict");
+    const conflict = page.getByTestId("factory-owner-conflict");
+    await expect(conflict).toContainText("Owned by Studio Mac");
+    const takeOver = conflict.getByRole("button", { name: "Make this Mac the owner" });
+    await expect(takeOver).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole("button", { name: "Track this project, Dormer" })).toBeDisabled();
+    await fits("owner conflict");
+    await takeOver.click();
+    await expect(conflict).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Track this project, Dormer" })).toBeEnabled();
+
+    await open("s1-settings-return");
+    const workflow = page.getByTestId("factory-setup-step-workflow");
+    await expect(workflow.getByTestId("factory-workflow-tracking-receipt")).toContainText("Tracking Dormer");
+    const todos = workflow.getByRole("switch", { name: "Watch To-dos" });
+    await expect(todos).toBeChecked();
+    await todos.click();
+    await page.evaluate(() => window.returnFromTrackerSettings!());
+    await expect(workflow.getByText(/Linear.*connected · back to step 2/)).toBeVisible();
+    await expect(todos).toHaveAttribute("aria-checked", "false");
+    await expect(workflow.getByRole("button", { name: "Save and preview a dry run" })).toBeInViewport({ ratio: 1 });
+    await fits("Settings return");
+  });
+}
+
+for (const theme of ["light", "dark"]) {
+  for (const width of [1440, 650]) {
+    test(`keeps the complete authority Save action in view at ${width}px in ${theme}`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(`/factory-guided-setup.html?scene=setup-open-pr&theme=${theme}&live=1`);
+      const pane = page.getByTestId("factory-setup-step-authority");
+      const save = pane.getByRole("button", { name: /^Save: Live, 2 at a time, asks before PRs/ });
+      await expect(save).toBeInViewport({ ratio: 1 });
+      const off = pane.getByRole("radio", { name: /^Off/ });
+      await off.click();
+      await off.press("ArrowRight");
+      await expect(pane.getByRole("radio", { name: /^Observe/ })).toBeFocused();
+      await expect(pane.getByRole("radio", { name: /^Observe/ })).toBeChecked();
+      await off.click();
+      const grants = pane.getByRole("table", { name: "What Factory may do" });
+      await expect(grants.getByRole("row", { name: /Start ready items/ })).toContainText("Up to 2 at a time");
+      await expect(grants.getByRole("row", { name: /Read PRs/ })).toContainText("Yes");
+      await expect(grants.getByRole("row")).toHaveCount(6);
+      expect(await grants.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+      await pane.locator("..").evaluate((node) => { node.scrollTop = node.scrollHeight; });
+      await expect(save).toBeInViewport({ ratio: 1 });
+    });
+  }
+}
+
+for (const live of [false, true]) {
+  test(`shares grant rows across Setup, Policy and Backlog with the loop ${live ? "Live" : "Paused"}`, async ({ page }) => {
+    const grants = async (scene: string, selector: string) => {
+      await page.goto(`/factory-guided-setup.html?scene=${scene}&parity=1&live=${live ? 1 : 0}`);
+      const table = page.getByTestId(selector).getByRole("table", { name: "What Factory may do" });
+      await expect(table.getByRole("row")).toHaveCount(6);
+      return table.getByRole("row").allTextContents();
+    };
+    const setup = await grants("setup-open-pr", "factory-setup-step-authority");
+    expect(await grants("policy-authority", "factory-authority-summary")).toEqual(setup);
+    expect(await grants("backlog-plan", "factory-authority-compact")).toEqual(setup);
+  });
+}
+
+test("renders just the runtime's first blocker and checks in dispatch order", async ({ page }) => {
+  await page.goto("/factory-guided-setup.html?scene=backlog-plan&blocked=1&theme=light");
+  const checks = page.getByRole("region", { name: "Delivery loop checks" });
+  const blocker = checks.getByTestId("factory-dispatch-blocker");
+  await expect(blocker).toHaveCount(1);
+  await expect(blocker).toContainText("Not starting · Trackers in sync");
+  await expect(blocker).toContainText("Linear read was unauthorized.");
+  await expect(blocker.getByRole("button", { name: "Retry sync" })).toBeVisible();
+  await expect(checks.getByRole("listitem")).toHaveText([
+    "Delivery loopPassed", "Factory ownerPassed", "Trackers in syncFailed",
+    "Refinery authorityNot checked yet", "Harness availableNot checked yet",
+    "Ready workNot checked yet", "CapacityNot checked yet",
+  ]);
+});
+
+test("keeps the Local-only dry-run heading and decisions readable at 650px", async ({ page }) => {
+  await page.setViewportSize({ width: 650, height: 900 });
+  await page.goto("/factory-guided-setup.html?scene=setup-local-preview&theme=dark");
+  const plan = page.getByTestId("factory-dry-run-plan");
+  await expect(plan.getByText(/Local only · no tracker/)).toBeVisible();
+  await expect(plan.getByText("Would start", { exact: true }).first()).toBeVisible();
+  await expect(plan.getByText("Independent /review at the head commit")).toBeVisible();
+  expect(await plan.locator("header").evaluate((header) => {
+    const heading = header.querySelector("h3")!.getBoundingClientRect();
+    const metadata = header.querySelector("span")!.getBoundingClientRect();
+    return heading.bottom <= metadata.top && header.scrollWidth <= header.clientWidth;
+  })).toBe(true);
+});
 
 test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layout", () => {
   test("PWR-377 authority and local delivery fit and remain keyboard accessible", async ({ page }) => {
@@ -54,11 +170,91 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
           await expect(group.getByRole("radio", { name: "Auto (Draft PR)" })).toBeFocused();
           await expect(group.getByRole("radio", { name: "Auto (Draft PR)" })).toHaveAttribute("aria-checked", "true");
         } else {
-          await expect(panel.getByText("Independent local review")).toBeVisible();
+          await expect(panel.getByRole("list", { name: "Local delivery steps" }).getByText("/review")).toBeVisible();
           await expect(panel.getByText("pnpm test")).toBeVisible();
         }
         expect(await page.evaluate(() => window.guidedSetupInvariants!.checkGeometry("pwr377"))).toEqual([]);
       }
+    }
+  });
+
+  test("local delivery Step 2 keeps Intake on screen with a one-row pipeline and no raw Git refs", async ({ page }) => {
+    for (const theme of ["light", "dark"]) {
+      for (const vp of [{ width: 1440, height: 900 }, { width: 1000, height: 700 }]) {
+        await page.setViewportSize(vp);
+        await page.goto(`/factory-guided-setup.html?scene=setup-local-delivery&theme=${theme}`);
+        const panel = page.getByTestId("factory-setup-step-workflow");
+        await expect(panel).toBeVisible();
+        if (CAPTURE_STEP2 && vp.width === 1440) {
+          await mkdir(PR_SHOT_DIR, { recursive: true });
+          await page.getByTestId("factory-window").screenshot({
+            path: resolve(PR_SHOT_DIR, `factory-step2-${CAPTURE_STEP2}-${theme}.png`),
+          });
+        }
+        if (CAPTURE_STEP2 === "before") continue;
+        const factoryWindow = page.getByTestId("factory-window");
+        await expect(factoryWindow).not.toContainText(/refs\/(?:heads|remotes)\//);
+        await expect(panel).toContainText("Rebase onto main");
+        await expect(page.getByRole("button", { name: /Choose workflow and intake/ })).toContainText("Workflow and sources");
+        await expect(panel).not.toContainText("Linear lists unavailable");
+        await expect(panel.getByRole("group", { name: "Linear intake scope" })).toHaveCount(0);
+        await expect(panel.getByTestId("factory-intake-unconnected")).toContainText("Linear isn't connected.");
+        const geometry = await panel.evaluate((root) => {
+          const rect = (el: Element | null) => el?.getBoundingClientRect();
+          const steps = [...root.querySelectorAll(".factory-local-chain > li")].map((li) => li.getBoundingClientRect());
+          const footer = rect(root.querySelector('[data-testid="factory-intake-unconnected"]'));
+          return {
+            rowTops: [...new Set(steps.map((step) => Math.round(step.top)))],
+            intakeRowBottom: rect(root.querySelector(".factory-intake-source"))?.bottom ?? Infinity,
+            footerBottom: footer?.bottom ?? Infinity,
+            viewportHeight: window.innerHeight,
+            pool: rect(root.querySelector(".factory-setup-pool")),
+            intake: rect(root.querySelector(".factory-intake-sources")),
+            chain: rect(root.querySelector(".factory-local-chain")),
+          };
+        });
+        expect(geometry.rowTops, "the delivery pipeline wraps").toHaveLength(1);
+        expect(geometry.intakeRowBottom, "the first intake source is below the fold").toBeLessThanOrEqual(geometry.viewportHeight);
+        if (vp.width === 1440) expect(geometry.footerBottom).toBeLessThanOrEqual(geometry.viewportHeight);
+        for (const box of [geometry.pool, geometry.chain]) {
+          expect(Math.abs(box!.left - geometry.intake!.left)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(box!.right - geometry.intake!.right)).toBeLessThanOrEqual(0.5);
+        }
+        expect(await page.evaluate(() => window.guidedSetupInvariants!.checkGeometry("local-delivery"))).toEqual([]);
+      }
+    }
+  });
+
+  test("a long local base branch wraps inside the delivery strip instead of overflowing it", async ({ page }) => {
+    const branch = "release/2026-q4/factory-delivery-train/very-long-integration-branch-for-local-landing";
+    for (const width of [1000, 650, 440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(
+        `/factory-guided-setup.html?scene=setup-local-delivery&theme=dark&localBase=${encodeURIComponent(`refs/remotes/origin/${branch}`)}`,
+      );
+      const strip = page.getByRole("list", { name: "Local delivery steps" });
+      await expect(strip).toContainText(`Rebase onto ${branch}`);
+      const geometry = await strip.evaluate((list) => {
+        const box = list.getBoundingClientRect();
+        const style = getComputedStyle(list);
+        const contentRight = box.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
+        const contentLeft = box.left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth);
+        const items = [...list.querySelectorAll(":scope > li, :scope > li *")].map((el) => el.getBoundingClientRect())
+          .filter((rect) => rect.width > 0);
+        const pane = list.closest('[data-testid="factory-setup-step-workflow"]')!.getBoundingClientRect();
+        return {
+          overflow: list.scrollWidth - list.clientWidth,
+          outside: items.filter((rect) => rect.right > contentRight + 0.5 || rect.left < contentLeft - 0.5).length,
+          stripRight: box.right,
+          paneRight: pane.right,
+          pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      });
+      expect(geometry.overflow, `strip scrolls horizontally at ${width}px`).toBeLessThanOrEqual(0);
+      expect(geometry.outside, `strip text leaves the strip at ${width}px`).toBe(0);
+      expect(geometry.stripRight, `strip leaves the step pane at ${width}px`).toBeLessThanOrEqual(geometry.paneRight + 0.5);
+      expect(geometry.pageOverflow, `page scrolls horizontally at ${width}px`).toBeLessThanOrEqual(0);
+      expect(await page.evaluate(() => window.guidedSetupInvariants!.checkGeometry("local-delivery-long-branch"))).toEqual([]);
     }
   });
 
@@ -104,6 +300,7 @@ test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layo
       await page.setViewportSize({ width: vp.width, height: vp.height });
       await page.goto("/factory-guided-setup.html?scene=read-failure&theme=dark");
       await expect(page.getByTestId("factory-viewbar")).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
 
       // Measure toolbar vertical & horizontal stability while toggling read-health partial <-> ok <-> partial.
       const measureToolbar = () => page.evaluate(() => {
@@ -231,12 +428,14 @@ test("warm worktree purge is keyboard reachable and restores focus on cancel", a
   await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&theme=dark&poolDialog=1");
   const slideover = page.getByRole("dialog", { name: "Factory" });
   const pool = page.getByTestId("factory-worktree-pool-section");
-  const purge = pool.getByRole("button", { name: "Purge…", exact: true });
-  await purge.click();
+  const menu = pool.getByRole("button", { name: "Worktree pool actions", exact: true });
+  await menu.focus();
+  await page.keyboard.press("Enter");
+  await pool.getByRole("menuitem", { name: "Purge…", exact: true }).click();
   await expect(pool.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(slideover).toBeVisible();
-  await expect(purge).toBeFocused();
+  await expect(menu).toBeFocused();
   await expect(pool.getByRole("list", { name: "Warm worktree slots" }).getByRole("listitem")).toHaveCount(4);
   await page.keyboard.press("Escape");
   await expect(slideover).toHaveCount(0);
@@ -251,14 +450,25 @@ test("Autopilot can override a repository-sourced worktree pool size", async ({ 
   await expect(pool.getByText("Profile", { exact: true })).toBeVisible();
 });
 
-test("a rejected pool purge keeps confirmation visible and reports the owner error", async ({ page }) => {
+test("a rejected pool purge keeps keyboard focus in the confirmation", async ({ page }) => {
   await page.setViewportSize({ width: 520, height: 810 });
-  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&failPool=1");
+  await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&failPool=1&poolDialog=1");
   const pool = page.getByTestId("factory-worktree-pool-section");
-  await pool.getByRole("button", { name: "Purge…", exact: true }).click();
-  await pool.getByRole("button", { name: "Purge worktrees", exact: true }).click();
+  await pool.getByRole("button", { name: "Worktree pool actions", exact: true }).click();
+  await pool.getByRole("menuitem", { name: "Purge…", exact: true }).click();
+  const cancel = pool.getByRole("button", { name: "Cancel", exact: true });
+  const purge = pool.getByRole("button", { name: "Purge worktrees", exact: true });
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(purge).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(purge).toBeDisabled();
+  await expect(cancel).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new Event("fixture:finish-factory-purge")));
   await expect(pool.getByRole("alert")).toHaveText("Factory owner is unavailable.");
-  await expect(pool.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(purge).toBeFocused();
 });
 
 test("capture Factory worktree pool before and after", async ({ page }) => {

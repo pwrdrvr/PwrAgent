@@ -17,6 +17,7 @@ const ATTEMPTS_STORAGE_KEY = "pwragent.factory.itemAttempts.v1";
 
 export interface FactoryProjectSetupLocalState {
   planReviewedAt?: number;
+  planReviewedRevision?: string;
   workflowSavedAt?: number;
   dismissedAt?: number;
   lastDoneCount?: number;

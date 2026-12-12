@@ -4137,6 +4137,7 @@ export class AcpBackendAdapter {
       if (this.closed) throw new Error("ACP backend adapter is closed");
       const result = await runAcpEphemeralPrompt(run.transport, {
         ...request,
+        backend,
         allowPrompt: (model) => {
           this.assertQuotaAvailable(backend, undefined, model);
           if (request.allowPrompt?.() === false) return false;

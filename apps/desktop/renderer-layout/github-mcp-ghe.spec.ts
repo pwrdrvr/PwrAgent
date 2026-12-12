@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import { wcagWithExtraRules } from "./axe-audit";
 
 const A11Y_EXTRA_RULES = [
   "label-content-name-mismatch",
@@ -113,14 +114,10 @@ test.describe("GitHub MCP Enterprise geometric & accessibility invariants", () =
       const runAxe = async (include: string) => {
         const results = await new AxeBuilder({ page })
           .include(include)
-          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-          .analyze();
-        const extra = await new AxeBuilder({ page })
-          .include(include)
-          .withRules(A11Y_EXTRA_RULES)
+          .withRules(wcagWithExtraRules(A11Y_EXTRA_RULES))
           .analyze();
         expect(
-          [...results.violations, ...extra.violations].map((v) => ({
+          results.violations.map((v) => ({
             id: v.id,
             impact: v.impact,
             targets: v.nodes.map((n) => n.target.join(" ")),

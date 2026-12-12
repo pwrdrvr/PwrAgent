@@ -358,6 +358,37 @@
      it the default for the rest, such as dialog actions, instead of the
      browser's 16px. Not user-adjustable. */
   --control-text-size: 12px;
+  /* The editor's type: the markdown editors a prompt is written in (the
+     reply composer, the Star Map's compact composer). Each is a user axis
+     (Settings → General → Appearance), set through `<html data-editor-*>` like
+     the text sizes above; see the FONTS section for the overrides. The
+     family follows the interface stack until the operator picks one, and
+     14px / regular is the composer as it was tuned. */
+  --font-editor: var(--font-sans);
+  --editor-text-size: 14px;
+  --editor-font-weight: 400;
+
+  /* Menu text size — the interface axis (Settings → General → Appearance →
+     Menu text size): menus, select lists, context menus and
+     popovers. Their sizes differ by role (a 10px eyebrow, a 13px item, a
+     14px picker row), so each keeps its tuned size and adds the offset:
+     `calc(12px + var(--menu-text-offset))`. "md" is 0px, which draws every
+     menu exactly as tuned; each notch moves every menu's text 1px. A row
+     height adds `--menu-row-offset` instead, which grows 2px a notch up:
+     a line box at line-height 1–2 grows at most 2px per pixel of text, so
+     a row that fits its text at "md" fits it at L and XL. Rows never
+     shrink: the shortest already sit at the 24px target-size floor
+     (WCAG 2.5.8, audited in a11y.spec.ts). Notches live in the TEXT SIZE
+     section; `menu-text-size-contract.test.ts` lists the families. */
+  --menu-text-offset: 0px;
+  --menu-row-offset: 0px;
+  /* The two body weights a rule names outright. They are tokens, not
+     numbers, because the interface weight (Settings → General → Appearance)
+     has to reach every rule that holds its own regular or medium text —
+     menu items, options, labels — not only text that inherits. Weights
+     above them (600 and up) are hierarchy and stay literal. */
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
   /* Theme picker swatches (GeneralSettings): each color theme's canvas,
      sidebar, accent, and primary text, readable while any other theme
      renders. The contract test holds each to its theme block. */
@@ -1769,7 +1800,7 @@
 .pr-rollup-popover__eyebrow {
   flex: none;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -1778,7 +1809,7 @@
 .pr-rollup-popover__summary {
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1891,9 +1922,9 @@
 .pr-rollup-popover__title {
   overflow: hidden;
   max-width: 100%;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 18px;
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-medium);
+  line-height: calc(18px + var(--menu-text-offset));
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1902,8 +1933,8 @@
   overflow: hidden;
   max-width: 100%;
   color: var(--text-muted);
-  font-size: 11px;
-  line-height: 14px;
+  font-size: calc(11px + var(--menu-text-offset));
+  line-height: calc(14px + var(--menu-text-offset));
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1925,8 +1956,8 @@
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 12px;
-  font-weight: 500;
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -1997,6 +2028,88 @@
 
 :root[data-transcript-text="xl"] {
   --transcript-text-size: 16px;
+}
+
+/* Editor text-size notches — same contract again: "md" (14px) lives on the
+   bare :root. Headings and code inside the editor are sized in em, so they
+   keep their proportion to the text at every notch. */
+:root[data-editor-text="xs"] {
+  --editor-text-size: 12px;
+}
+
+:root[data-editor-text="sm"] {
+  --editor-text-size: 13px;
+}
+
+:root[data-editor-text="lg"] {
+  --editor-text-size: 15px;
+}
+
+:root[data-editor-text="xl"] {
+  --editor-text-size: 16px;
+}
+
+/* Interface (menu) text-size notches — same contract: "md" carries no
+   attribute and both offsets are 0px on the bare :root. The control that
+   opens a menu belongs to its own surface and holds still. */
+:root[data-interface-text="xs"] {
+  --menu-text-offset: -2px;
+}
+
+:root[data-interface-text="sm"] {
+  --menu-text-offset: -1px;
+}
+
+:root[data-interface-text="lg"] {
+  --menu-text-offset: 1px;
+  --menu-row-offset: 2px;
+}
+
+:root[data-interface-text="xl"] {
+  --menu-text-offset: 2px;
+  --menu-row-offset: 4px;
+}
+
+/* =============================================================}
+
+   FONTS — the operator's installed fonts
+
+   Settings → General → Appearance picks a family and a weight for the
+   interface and for the editor from the fonts installed on this machine.
+   PwrAgent ships none for it: the bundled Geist stays as the fallback
+   behind a picked family, for any glyph that family lacks.
+
+   A picked family arrives as a quoted CSS string in an inline custom
+   property on <html> (`--interface-font-family`, `--editor-font-family`),
+   with `data-interface-font` / `data-editor-font` marking that one is
+   set. The family name passes `normalizeDesktopFontFamily` first, which
+   refuses anything that could end the string. With no attribute the bare
+   :root stacks hold, so a profile that never picked a font renders exactly
+   as before. `--font-mono` is never touched: code, paths and the terminal
+   keep their cell metrics.
+
+   Bold lifts regular and medium interface text to 600: the inherited
+   weight, and every rule that names `--font-weight-regular` or
+   `--font-weight-medium`. Titles and labels at 650 and up keep their own
+   weight, so the hierarchy above body text survives, and `strong`
+   (bolder) still reads heavier than its line. The editor has its own
+   weight, so a regular rule inside it follows that instead. */
+:root[data-interface-font] {
+  --font-sans: var(--interface-font-family), "Geist Sans", "Geist", "SF Pro Text", "Inter", system-ui, sans-serif;
+}
+
+:root[data-interface-weight="bold"] {
+  --font-weight-regular: 600;
+  --font-weight-medium: 600;
+  font-weight: 600;
+}
+
+:root[data-editor-font] {
+  --font-editor: var(--editor-font-family), var(--font-sans);
+}
+
+:root[data-editor-weight="bold"] {
+  --editor-font-weight: 600;
 }
 
 /* Thin, themed scrollbars on every scroll container — sidebar,
@@ -2319,14 +2432,14 @@ textarea,
 .new-thread-menu__item {
   width: 100%;
   display: block;
-  min-height: 36px;
+  min-height: calc(36px + var(--menu-row-offset));
   padding: 8px 10px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
   text-align: left;
   cursor: pointer;
   white-space: nowrap;
@@ -2379,7 +2492,7 @@ textarea,
 .new-thread-menu__section-label {
   padding: 6px 10px 4px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -2404,7 +2517,7 @@ textarea,
   display: grid;
   place-items: center;
   width: 28px;
-  min-height: 28px;
+  min-height: calc(28px + var(--menu-row-offset));
   padding: 0;
 }
 
@@ -2448,7 +2561,7 @@ textarea,
   margin-left: auto;
   padding-left: 8px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
 }
 
 /* macOS floats the traffic lights over the cluster's left. Match the sidebar
@@ -2644,8 +2757,8 @@ textarea,
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: calc(12.5px + var(--menu-text-offset));
+  font-weight: var(--font-weight-medium);
   letter-spacing: -0.005em;
   padding: 5px 9px;
   border-radius: 6px;
@@ -2907,7 +3020,7 @@ textarea,
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 15px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   outline: none;
 }
 
@@ -3112,7 +3225,7 @@ textarea,
 /* The row into Settings search reads as a way on, not one more result. */
 .jump-palette__row-title--quiet {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* The sidebar row's time column, in its type. It never shrinks, so the title
@@ -3125,7 +3238,7 @@ textarea,
   color: var(--text-muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: right;
   white-space: nowrap;
 }
@@ -3219,7 +3332,7 @@ textarea,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .jump-palette__foot > * {
@@ -3898,13 +4011,13 @@ textarea,
 
 .messaging-status-popover__title {
   color: var(--text-primary);
-  font: 700 13px/1.2 var(--font-sans, sans-serif);
+  font: 700 calc(13px + var(--menu-text-offset))/1.2 var(--font-sans, sans-serif);
 }
 
 .messaging-status-popover__summary {
   margin-top: 4px;
   color: var(--text-muted);
-  font: 500 11px/1.3 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) calc(11px + var(--menu-text-offset))/1.3 var(--font-sans, sans-serif);
 }
 
 .messaging-status-popover__head-actions {
@@ -3973,13 +4086,13 @@ textarea,
 
 .messaging-status-popover__row-title {
   color: var(--text-primary);
-  font: 650 12px/1.25 var(--font-sans, sans-serif);
+  font: 650 calc(12px + var(--menu-text-offset))/1.25 var(--font-sans, sans-serif);
 }
 
 .messaging-status-popover__row-sub {
   margin-top: 2px;
   color: var(--text-muted);
-  font: 500 11px/1.35 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) calc(11px + var(--menu-text-offset))/1.35 var(--font-sans, sans-serif);
   /* The subline can be an account URL (a Feishu tenant), which has no space
      to wrap at; without this it ran out of the popover. */
   overflow-wrap: anywhere;
@@ -3991,7 +4104,7 @@ textarea,
   gap: 2px;
   margin-top: 6px;
   color: var(--text-secondary);
-  font: 500 11px/1.35 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) calc(11px + var(--menu-text-offset))/1.35 var(--font-sans, sans-serif);
   overflow-wrap: anywhere;
 }
 
@@ -4005,7 +4118,7 @@ textarea,
 
 .messaging-status-popover__state {
   color: var(--text-muted);
-  font: 700 10px/1 var(--font-sans, sans-serif);
+  font: 700 calc(10px + var(--menu-text-offset))/1 var(--font-sans, sans-serif);
   text-transform: uppercase;
 }
 
@@ -4022,9 +4135,9 @@ textarea,
 }
 
 .messaging-status-popover__platform-switch {
-  height: 24px;
+  height: calc(24px + var(--menu-row-offset));
   padding-right: 8px;
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
 }
 
 .messaging-status-popover__activity {
@@ -4034,7 +4147,7 @@ textarea,
   background: transparent;
   color: var(--accent);
   cursor: pointer;
-  font: 700 12px/1.2 var(--font-sans, sans-serif);
+  font: 700 calc(12px + var(--menu-text-offset))/1.2 var(--font-sans, sans-serif);
   text-align: center;
 }
 
@@ -4052,7 +4165,7 @@ textarea,
 .messaging-status-popover__error {
   margin: 8px 8px 0;
   color: var(--status-error);
-  font: 600 11px/1.35 var(--font-sans, sans-serif);
+  font: 600 calc(11px + var(--menu-text-offset))/1.35 var(--font-sans, sans-serif);
 }
 
 /* Binding chip menu — small popover anchored to the chip wrap. The
@@ -4093,7 +4206,7 @@ textarea,
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   font-weight: 600;
   text-align: left;
   cursor: pointer;
@@ -4107,7 +4220,7 @@ textarea,
 .thread-row__chip-menu-hint {
   margin: 4px 6px 2px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   line-height: 1.4;
 }
 
@@ -4233,7 +4346,7 @@ textarea,
   gap: 6px;
   min-width: 0;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   color: var(--text-muted);
 }
 
@@ -4568,7 +4681,7 @@ textarea,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 
@@ -4748,7 +4861,7 @@ textarea,
 .log-window__line--context .log-window__line-text,
 .log-window__line--context .log-window__part {
   color: var(--text-muted);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .log-window__line--active-match {
@@ -5003,7 +5116,7 @@ textarea,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .log-window__selection-divider {
@@ -5674,13 +5787,13 @@ textarea,
 }
 
 .sidebar__menu-item-title {
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
   font-weight: 600;
 }
 
 .sidebar__menu-item-detail {
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   line-height: 1.35;
 }
 
@@ -6273,7 +6386,7 @@ textarea,
   min-height: 16px;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.25;
 }
 
@@ -6524,7 +6637,7 @@ textarea,
   scrollbar-width: thin;
   padding: 2px 0 16px;
   border-right: 1px solid var(--border-subtle);
-  font: 500 calc(var(--sidebar-title-size) - 1px) / 1.25 var(--font-sans);
+  font: var(--font-weight-medium) calc(var(--sidebar-title-size) - 1px) / 1.25 var(--font-sans);
 }
 
 .project-index__list {
@@ -6830,7 +6943,7 @@ textarea,
   box-shadow:
     0 0 0 1px var(--surface-border-faint),
     0 18px 44px var(--shadow-tint-strong);
-  font: 500 calc(var(--sidebar-title-size) - 1px) / 1.25 var(--font-sans);
+  font: var(--font-weight-medium) calc(var(--sidebar-title-size) - 1px) / 1.25 var(--font-sans);
   pointer-events: none;
 }
 
@@ -8069,7 +8182,7 @@ a.button {
 .stack-display__title {
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
 }
 
@@ -9204,7 +9317,7 @@ button.stack-display__thread,
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 36px;
+  height: calc(36px + var(--menu-row-offset));
   padding: 0 8px 0 10px;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -9228,7 +9341,7 @@ button.stack-display__thread,
   border: none;
   background: transparent;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
   line-height: 1;
   font-family: var(--font-sans);
   outline: none;
@@ -9282,7 +9395,7 @@ button.stack-display__thread,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 26px;
+  height: calc(26px + var(--menu-row-offset));
   padding: 0;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -9332,7 +9445,7 @@ button.stack-display__thread,
 .reaction-picker__section-label {
   padding: 0 2px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   font-weight: 600;
   line-height: 1.2;
 }
@@ -9348,13 +9461,13 @@ button.stack-display__thread,
   align-items: center;
   justify-content: center;
   width: 100%;
-  height: 32px;
+  height: calc(32px + var(--menu-row-offset));
   padding: 0;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
-  font-size: 16px;
+  font-size: calc(16px + var(--menu-text-offset));
   line-height: 1;
   /* Pair with .thread-row__chip--reaction so the row chip matches the picker
      option's rendering for ambiguous symbol-block codepoints. */
@@ -9389,14 +9502,14 @@ button.stack-display__thread,
   justify-content: center;
   min-height: 96px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
 }
 
 .reaction-picker__footer {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  height: calc(30px + var(--menu-row-offset));
   padding: 0 10px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-panel);
@@ -9404,7 +9517,7 @@ button.stack-display__thread,
 
 .reaction-picker__preview-emoji {
   flex: 0 0 auto;
-  font-size: 16px;
+  font-size: calc(16px + var(--menu-text-offset));
   line-height: 1;
   font-variant-emoji: emoji;
 }
@@ -9414,8 +9527,8 @@ button.stack-display__thread,
   min-width: 0;
   overflow: hidden;
   color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -9425,7 +9538,7 @@ button.stack-display__thread,
   max-width: 112px;
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   font-family: var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9433,7 +9546,7 @@ button.stack-display__thread,
 
 .reaction-picker__footer-hint {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
 }
 
 /* Title line — a sibling of the open-thread overlay since the
@@ -9599,7 +9712,8 @@ button.stack-display__thread,
 
 /* A locked thread: the padlock follows the title, before the pin, in the
    accent the pin uses. Hoverable through the header's pointer transparency
-   so the viewport tooltip can show the lock note. */
+   so pointing at it marks the lock row of the row's card, which shows the
+   lock note. */
 .thread-row__lock {
   display: inline-flex;
   flex: 0 0 auto;
@@ -9638,10 +9752,10 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 9px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   /* Like the status indicator: hoverable through the header's pointer
-     transparency so its native `title` explains the mark. */
+     transparency. The row's card says "command running" in its header. */
   pointer-events: auto;
   cursor: pointer;
 }
@@ -9733,7 +9847,7 @@ button.stack-display__thread,
 .transcript-message__time {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-message__time {
@@ -9853,7 +9967,7 @@ button.stack-display__thread,
   background: var(--accent-soft);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -10280,7 +10394,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   -webkit-user-select: none;
   user-select: none;
@@ -10463,7 +10577,6 @@ button.stack-display__thread,
    centers it: "the pill's centerline" below assumes that. */
 .pr-chip__draft-bar {
   position: absolute;
-  left: 50%;
   /* Anchored to the pill's CENTERLINE, not its bottom edge, because the thing
      the bar has to clear — the label — is centered too. `bottom: 2px` was
      calibrated against the 22px base pill, so every context that shrinks the
@@ -10486,12 +10599,30 @@ button.stack-display__thread,
      takes the override below. */
   top: 50%;
   margin-top: 6px;
+  /* Centered under the dot and number, unless the label carries an
+     `org/repo` prefix: then the middle of the label is the repository
+     name, where the bar reads as an underline of the name and meets the
+     descenders of its `g`, `p` and `y`. The number then anchors it
+     (`.pr-chip__number`, below); with no number span the fallback is the
+     lead's middle, as before. Only the horizontal position moves, so the
+     vertical arithmetic above holds either way. */
+  left: anchor(--pr-chip-number center, 50%);
   transform: translateX(-50%);
   width: 16px;
   height: 2px;
   border-radius: 999px;
   background: var(--status-suspended);
   pointer-events: none;
+}
+
+/* Each chip resolves the name to its own number, not the last one on the
+   page. */
+.pr-chip {
+  anchor-scope: --pr-chip-number;
+}
+
+.pr-chip__number {
+  anchor-name: --pr-chip-number;
 }
 
 /* The card composer's pill is 1.35em of a 12px line box — 16.19px, which
@@ -10859,7 +10990,7 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -10944,7 +11075,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
 }
@@ -10962,7 +11093,7 @@ button.stack-display__thread,
   grid-column: 2;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* A merge is never one click. The question opens above the merge row, so
@@ -11223,7 +11354,7 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -11240,7 +11371,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-secondary);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -11602,7 +11733,7 @@ button.stack-display__thread,
   white-space: nowrap;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .sidebar-thread-card__settle-note--snoozed {
@@ -11637,7 +11768,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
   cursor: pointer;
@@ -11720,7 +11851,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
 }
@@ -11745,7 +11876,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   white-space: nowrap;
 }
 
@@ -11818,7 +11949,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -13400,7 +13531,7 @@ button.stack-display__thread,
 
 .directory-row__thread-divider-wake {
   color: currentColor;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -13517,33 +13648,6 @@ button.stack-display__thread,
 .directory-row__thread-divider-action-caret {
   font-size: 10px;
   opacity: 0.85;
-}
-
-.archive-settled-dialog__list {
-  list-style: none;
-  padding-left: 0;
-}
-
-.archive-settled-dialog__item {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.archive-settled-dialog__item-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.archive-settled-dialog__item-meta {
-  flex: 0 0 auto;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  white-space: nowrap;
 }
 
 /* The Directories lens draws rows as stacked cards: title line, then chips.
@@ -13703,7 +13807,7 @@ button.stack-display__thread,
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -13869,16 +13973,16 @@ button.stack-display__thread,
 .thread-context-menu button {
   display: flex;
   width: 100%;
-  min-height: 24px;
+  min-height: calc(24px + var(--menu-row-offset));
   align-items: center;
   padding: 4px 8px;
   border: 0;
   border-radius: 4px;
   background: transparent;
   color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 16px;
+  font-size: calc(13px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
+  line-height: calc(16px + var(--menu-text-offset));
   text-align: left;
 }
 
@@ -13905,7 +14009,7 @@ button.stack-display__thread,
 }
 
 .thread-context-menu .thread-context-menu__button--stacked {
-  min-height: 36px;
+  min-height: calc(36px + var(--menu-row-offset));
   flex-direction: column;
   align-items: flex-start;
   justify-content: center;
@@ -13915,9 +14019,9 @@ button.stack-display__thread,
 
 .thread-context-menu__item-detail {
   color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 400;
-  line-height: 14px;
+  font-size: calc(11px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
+  line-height: calc(14px + var(--menu-text-offset));
 }
 
 .thread-context-menu button:hover:not(:disabled) .thread-context-menu__item-detail,
@@ -13953,8 +14057,8 @@ button.stack-display__thread,
   margin-left: auto;
   padding-left: 20px;
   color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 400;
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
@@ -13978,8 +14082,8 @@ button.stack-display__thread,
   margin-left: auto;
   padding-left: 20px;
   color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 400;
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
   font-variant-numeric: tabular-nums;
 }
 
@@ -13991,7 +14095,7 @@ button.stack-display__thread,
 /* A run attempt, set in the PR chip's own face. */
 .thread-context-menu__aside--mono {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
 }
 
 /* Checkable items (Pinned, Keep at Top). The labels never change; the box
@@ -14050,8 +14154,8 @@ button.stack-display__thread,
   margin-left: auto;
   padding-left: 20px;
   color: var(--text-muted);
-  font-size: 14px;
-  font-weight: 400;
+  font-size: calc(14px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
 }
 
 .thread-context-menu button:hover:not(:disabled) .thread-context-menu__cascade-chevron,
@@ -14105,7 +14209,7 @@ button.stack-display__thread,
   min-width: 44px;
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
 }
 
 .thread-context-menu__pr-title {
@@ -14123,14 +14227,14 @@ button.stack-display__thread,
    inside the context menu. Its dot, name and state reuse that list's own
    classes, so the two read as one family. */
 .thread-context-menu .thread-context-menu__machine {
-  min-height: 28px;
+  min-height: calc(28px + var(--menu-row-offset));
   gap: 8px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* A machine row that names the branch a new worktree there starts from. */
 .thread-context-menu .thread-context-menu__machine--detailed {
-  min-height: 36px;
+  min-height: calc(36px + var(--menu-row-offset));
   padding-block: 3px;
 }
 
@@ -14145,7 +14249,7 @@ button.stack-display__thread,
    ellipsizes; the row's tooltip carries the whole name. Regular weight, so
    it never reads heavier than the machine name above it. */
 .thread-context-menu__machine-label .thread-context-menu__item-detail {
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -14331,7 +14435,7 @@ button.stack-display__thread,
   background: var(--bg-panel);
   color: var(--text-primary);
   font: inherit;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
   resize: vertical;
 }
@@ -14400,7 +14504,7 @@ button.stack-display__thread,
   padding: 0 4px 0 10px;
   overflow: hidden;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -14689,7 +14793,7 @@ button.stack-display__thread,
 .project-checkouts-dialog__suggested h3 span {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -15554,7 +15658,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 17px;
   white-space: nowrap;
 }
@@ -15844,6 +15948,7 @@ button.stack-display__thread,
 }
 
 .app-update-banner__message,
+.app-update-banner__detail,
 .app-update-banner__error {
   margin: 0;
   white-space: pre-wrap;
@@ -16246,7 +16351,7 @@ button.stack-display__thread,
   min-height: 24px;
   padding: 0 9px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -16310,7 +16415,7 @@ button.stack-display__thread,
   min-width: 0;
   overflow: hidden;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -16342,6 +16447,11 @@ button.stack-display__thread,
 
 .quit-blocker-queue__empty {
   margin: 0;
+}
+
+.app-update-banner__detail {
+  margin-top: 8px;
+  color: var(--text-secondary);
 }
 
 .app-update-banner__error {
@@ -16397,7 +16507,7 @@ button.stack-display__thread,
   min-height: 24px;
   padding: 0 9px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -16689,10 +16799,17 @@ button.stack-display__thread,
      the rail. `--sidebar-reserve` is the sidebar's real footprint (0px when
      the sidebar is hidden), so a hidden sidebar hands the freed space to the
      rail instead of reserving for a sidebar that isn't there. `max(240px, …)`
-     keeps the panel usable on tiny windows. */
+     keeps the panel usable on tiny windows.
+
+     A right-docked thread terminal (features/thread-detail/terminal-dock.ts)
+     takes layout width beside the chat too. While it shows,
+     `useThreadTerminalDock` writes `--thread-terminal-rail-cap` here: the
+     layout's width less the spine, the chat's 400px and the terminal, floored
+     at the same 240px, so the chat keeps its 400px with both beside it. */
   --context-rail-effective: min(
     var(--context-rail-width, 380px),
-    max(240px, calc(100vw - var(--sidebar-reserve, 408px) - 448px))
+    max(240px, calc(100vw - var(--sidebar-reserve, 408px) - 448px)),
+    var(--thread-terminal-rail-cap, 100vw)
   );
 }
 
@@ -17176,7 +17293,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   cursor: pointer;
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   text-align: left;
 }
 
@@ -17290,9 +17407,48 @@ button.stack-display__thread,
   gap: 6px;
   min-width: 0;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   color: var(--text-muted);
 }
+
+/* Factory's Connect → Settings detour (I5): the way back sits directly under
+   the title bar, full width, on the warm accent tint. */
+.settings-factory-return {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px 10px 4px 6px;
+  border-bottom: 1px solid var(--accent-border-soft);
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+
+.settings-factory-return__back {
+  flex: 0 0 auto;
+  gap: 6px;
+  color: var(--accent);
+  font-weight: var(--font-weight-medium);
+}
+
+.settings-factory-return__place {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-factory-return__dismiss {
+  flex: 0 0 auto;
+  min-width: 24px;
+  padding: 4px;
+  color: var(--text-muted);
+}
+
 
 .settings-titlebar__eyebrow {
   flex: 0 0 auto;
@@ -17323,7 +17479,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-titlebar__crumb:hover,
@@ -17634,7 +17790,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-search__input::placeholder {
@@ -17732,7 +17888,7 @@ button.stack-display__thread,
 
 .settings-search-results__label {
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   overflow-wrap: anywhere;
 }
@@ -17870,7 +18026,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
 }
 
@@ -17969,7 +18125,7 @@ button.stack-display__thread,
   font-size: 12px;
   /* One face with its parent row's: heavier than the row it hangs from,
      a child reads as the more important of the two. */
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
 }
 
@@ -18178,7 +18334,7 @@ button.stack-display__thread,
   max-width: 70ch;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.5;
 }
 
@@ -18436,7 +18592,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   white-space: nowrap;
 }
@@ -18929,7 +19085,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
@@ -19115,7 +19271,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
 }
 
@@ -19180,6 +19336,7 @@ button.stack-display__thread,
 
 .agent-preset-editor .settings-field,
 .agent-preset-dialog .settings-field {
+  display: grid;
   grid-template-columns: minmax(80px, 1fr) minmax(0, 3fr);
   padding: 8px 0;
   gap: 8px;
@@ -19291,7 +19448,7 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
 }
 
@@ -19337,21 +19494,31 @@ button.stack-display__thread,
   margin-inline-start: 4px;
 }
 
-/* Field row — 220px label column, label + sub-line stack on left,
-   control + help stack on right. For controls that fill their column
-   (inputs, selects, paths); compact controls use `--trailing` below. */
+/* Field row. Label and description fill the row; the control ends it
+   (`--trailing`, `--value`) or goes under the text at the row's width
+   (`--stacked`). There is no label column: a 220px one left a select, a
+   number or a value 238px in with the rest of the row empty.
+   Flex rather than grid so a control too wide to sit beside 18rem of label
+   wraps under it with no breakpoint, tracking the card's width rather than
+   the window's; a lone wrapped item starts at the left, under the label.
+   The description keeps a reading measure. Help, actions and errors take
+   their own line underneath. */
 .settings-field {
-  display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
-  align-items: start;
-  gap: 6px 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
   padding: 14px 18px;
   border-top: 1px solid var(--border-subtle);
 }
 
 /* Contradiction state: the setting says on, the runtime says it never loaded.
    Semantic warning, not the accent — this reports health, not emphasis. */
-.settings-field__value--warn {
+/* Paired with `.settings-field__value` too: that rule sets the primary text
+   color later in this file and would otherwise win. */
+.settings-field__value--warn,
+.settings-field__value.settings-field__value--warn {
   color: var(--status-warning-text);
 }
 
@@ -19397,19 +19564,34 @@ button.stack-display__thread,
 
 .settings-field__label {
   display: flex;
+  flex: 1 1 18rem;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 650;
   line-height: 1.3;
 }
 
+/* The label and, when the value was set somewhere, its source chip. */
+.settings-field__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.settings-field__title > .settings-source {
+  align-self: center;
+}
+
 .settings-field__sub {
   display: block;
+  max-width: 70ch;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -19424,11 +19606,36 @@ button.stack-display__thread,
   border-radius: 3px;
 }
 
+/* Short facts under a status row's description: a command's Path and
+   Version. They describe the row's state; the pill and its action end it. */
+.settings-field__facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: var(--font-weight-regular);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  /* `.app-shell` sets `user-select: none`; a path here is one to copy. */
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* The value after each name ("Path:", "Version:") reads a step brighter. */
+.settings-field__facts :is(code, strong) {
+  color: var(--text-secondary);
+  font: inherit;
+}
+
 .settings-field__control {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 /* A lone button keeps its own width. The column's default `stretch` drew
@@ -19437,63 +19644,91 @@ button.stack-display__thread,
   align-self: flex-start;
 }
 
+/* A text input or select at a row's end takes a fixed slot instead of the
+   row: 280px holds a host, a model name or a short path. A number holds a
+   few digits. */
+.settings-field--trailing > .settings-field__control > :is(.settings-input, .select-trigger, .settings-select),
+.settings-field--trailing > .settings-field__control > .settings-control-row > :is(.settings-input, .select-trigger, .settings-select) {
+  width: 280px;
+  max-width: 100%;
+}
+
+.settings-number > .settings-input,
+.settings-field--trailing > .settings-field__control > input.settings-input[type="number"] {
+  width: 96px;
+}
+
+/* A number's unit is plain text, not a chip: it names the value, it does
+   not report where it came from. Its slot keeps the numbers in a group of
+   rows lined up. */
+.settings-number__unit {
+  min-width: 60px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
 .settings-field__help {
   display: block;
   margin-top: 2px;
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
-/* Trailing row: a compact control (switch, segmented group) pinned to the
-   row's end, with the label and description filling the row in front of it.
-   Flex rather than grid so a control too wide to sit beside 18rem of label
-   wraps under it with no breakpoint, tracking the card's width rather than
-   the window's; a lone wrapped item starts at the left, under the label.
-   The description keeps a reading measure instead of the label column's
-   220px strip. Help, actions and errors take their own line underneath. */
-.settings-field.settings-field--trailing {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 24px;
-}
-
-.settings-field--trailing > .settings-field__label {
-  flex: 1 1 18rem;
-  min-width: 0;
-}
-
-.settings-field--trailing .settings-field__sub,
-.settings-field--trailing > .settings-field__details {
-  max-width: 70ch;
-}
-
-.settings-field--trailing > .settings-field__control {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-}
-
 /* The indicator lands before a trailing control, so the control keeps its
-   place at the row's end while a write is out. */
-.settings-field--trailing .settings-control-row {
+   place at the row's end while a write is out. Only the pending wrapper: a
+   row's own control group (a select and its button) keeps its order. */
+.settings-field--trailing .settings-control-row--pending {
   flex-direction: row-reverse;
 }
 
-.settings-field--trailing > .settings-field__details {
+.settings-field > .settings-field__details {
   display: flex;
   flex: 1 0 100%;
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
+  max-width: 70ch;
   min-width: 0;
 }
 
-.settings-field--trailing > .settings-field__details > .settings-field__help {
+.settings-field > .settings-field__details > .settings-field__help {
   margin-top: 0;
+}
+
+/* Value row: a read-only value ends the row, as a property sheet reads. */
+.settings-field--value > .settings-field__control {
+  align-items: flex-end;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.settings-field--value > .settings-field__control :is(code, .settings-field__value) {
+  font: inherit;
+}
+
+/* A warning value (a setting on that never loaded) keeps its warning color. */
+.settings-field--value > .settings-field__control :is(code, .settings-field__value):not(.settings-field__value--warn) {
+  color: inherit;
+}
+
+/* Stacked row: a control wider than the end of a row goes under the text,
+   at the row's width. */
+.settings-field.settings-field--stacked {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.settings-field--stacked > :is(.settings-field__label, .settings-field__control, .settings-field__details) {
+  flex: none;
 }
 
 /* Settings -> Federation -> Capabilities -> Incoming files folder.
@@ -19775,7 +20010,7 @@ button.stack-display__thread,
   margin: 0;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -19927,10 +20162,8 @@ button.stack-display__thread,
 
 /* A field inside a step is already inset by the rail; its row padding and
    divider would indent and box it a second time. The step explains the
-   value, so the row carries only its label and status, and a narrow label
-   column leaves the box and its buttons one line. */
+   value, so the row carries only its label and status. */
 .slack-setup .automation-stage__body > .settings-field {
-  grid-template-columns: 120px minmax(0, 1fr);
   padding: 0;
   border-top: 0;
 }
@@ -20031,13 +20264,6 @@ button.stack-display__thread,
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 760px) {
-  .settings-field:has(> .settings-field__control > .settings-update-notices) {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-  }
-}
-
 .settings-update-channel {
   display: flex;
   flex-direction: column;
@@ -20090,7 +20316,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-update-channel__restart-version {
@@ -20279,13 +20505,13 @@ button.stack-display__thread,
 .settings-release-slot__version.is-empty {
   color: var(--text-muted);
   font-family: inherit;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-release-slot__sub {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.35;
 }
 
@@ -20349,7 +20575,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: inherit;
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   transition: color 120ms ease;
 }
@@ -20370,7 +20596,7 @@ button.stack-display__thread,
   margin: 6px 0 0;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -20508,9 +20734,18 @@ button.stack-display__thread,
    `margin-top`), while later or higher-specificity rules (`.auto-compaction-rule__add`,
    `.codex-provider-editor > .settings-field__help`) still win. Scoping
    `.settings-fields` to `.settings-section__body > .settings-fields` avoids
-   indenting `.settings-fields` nested inside `.settings-field__control`. */
+   indenting `.settings-fields` nested inside `.settings-field__control`.
+   `renderer-layout/federation-tailscale.spec.ts` measures every card for
+   text that reaches its edge; a new loose child class belongs in this list. */
 :where(.settings-section__body, .settings-section__body > .settings-fields)
-  > :is(.settings-empty, .settings-field__help, .settings-field__sub, .settings-error) {
+  > :is(
+    .settings-empty,
+    .settings-field__help,
+    .settings-field__sub,
+    .settings-error,
+    .settings-row__error,
+    .pairing-task
+  ) {
   max-width: none;
   margin: 0;
   padding: 12px 18px;
@@ -20556,7 +20791,7 @@ button.stack-display__thread,
   margin-top: 3px;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   letter-spacing: 0;
   line-height: 1.4;
 }
@@ -20738,7 +20973,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   line-height: 1.35;
   text-overflow: ellipsis;
@@ -20829,7 +21064,7 @@ button.stack-display__thread,
 .messaging-route-editor__surface small {
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.35;
 }
 
@@ -21099,7 +21334,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-select--chip:hover:not(:disabled) {
@@ -21154,6 +21389,17 @@ button.stack-display__thread,
   opacity: 0.55;
 }
 
+/* A trigger no surface rule reaches would otherwise draw the user agent's
+   gray fill and outset border. `:where()` keeps this at zero specificity, so
+   any `className` or surface rule wins wherever it is declared.
+   `renderer-layout/pickers.spec.ts` checks a classless Select against it. */
+:where(.select-trigger) {
+  border: 1px solid var(--border-default, var(--border-subtle));
+  border-radius: 6px;
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+}
+
 .select-trigger__value {
   flex: 1 1 auto;
   min-width: 0;
@@ -21204,8 +21450,8 @@ button.stack-display__thread,
   box-shadow: 0 12px 28px var(--shadow-tint-soft);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 13px;
-  font-weight: 400;
+  font-size: calc(13px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
   line-height: 1.35;
 }
 
@@ -21216,7 +21462,7 @@ button.stack-display__thread,
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  min-height: 28px;
+  min-height: calc(28px + var(--menu-row-offset));
   padding: 5px 10px 5px 6px;
   border-radius: 4px;
   cursor: pointer;
@@ -21268,7 +21514,7 @@ button.stack-display__thread,
 .select-option__description {
   min-width: 0;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: calc(11.5px + var(--menu-text-offset));
   overflow-wrap: anywhere;
 }
 
@@ -21286,7 +21532,7 @@ button.stack-display__thread,
   padding: 8px 10px 3px 6px;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   letter-spacing: 0.12em;
   text-transform: uppercase;
 }
@@ -21317,6 +21563,66 @@ button.stack-display__thread,
   display: block;
   width: 7px;
   height: 12px;
+}
+
+/* Settings → General → Appearance: the editor sample. The editor is not on
+   screen in Settings, so the sample reads the composer's own tokens and
+   draws exactly what the reply box would. It reads as a stacked field row:
+   the caption, then the sample at the row's width. */
+.font-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 14px 18px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.font-preview__caption {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.font-preview__sample {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  --font-weight-regular: var(--editor-font-weight);
+  font-family: var(--font-editor);
+  font-size: var(--editor-text-size);
+  font-weight: var(--editor-font-weight);
+  line-height: 1.6;
+}
+
+/* A font picker row's sample of its face (FontSample in FontSettings.tsx).
+   The name beside it stays in the interface font. Until the row nears the
+   visible part of the list the family is unset, and the sample draws in the
+   interface font like the rest of the row. A fixed width keeps every name
+   on one edge, whatever the face's "Ag" measures. */
+.font-sample {
+  width: 2.2em;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-family: var(--font-sample-family, var(--font-sans)), var(--font-sans);
+  font-weight: var(--font-weight-regular);
+  line-height: 1;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* A saved family that is not installed has no face to show. */
+.font-sample--missing {
+  color: var(--text-muted);
+}
+
+.font-preview__sample code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
 }
 
 .settings-input--invalid {
@@ -21670,7 +21976,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -21878,7 +22184,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   -webkit-app-region: no-drag;
 }
@@ -22014,7 +22320,7 @@ button.stack-display__thread,
   min-height: 18px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -22534,6 +22840,12 @@ button.stack-display__thread,
   padding: 14px 18px;
 }
 
+/* A hub index (AI Providers, Messaging Platforms) as a card's whole body
+   keeps the row inset, so its bordered rows do not touch the card edge. */
+.settings-section__body > .settings-index {
+  padding: 14px 18px;
+}
+
 /* Connection-test affordance — one block per credential
    (Messaging → Telegram / Discord, Models → Grok / Codex). Mirrors
    the v2 design's `.pa-testblock`. The status pill on the right
@@ -22621,7 +22933,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.4;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -22798,7 +23110,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -22810,7 +23122,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -22852,7 +23164,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -22894,6 +23206,79 @@ button.stack-display__thread,
 
 .codex-provider-editor {
   border-top: 1px solid var(--border-subtle);
+}
+
+/* An Outpost model proxy at rest: its row, its live status, and the one-time
+   Outpost snippet after a save generates a placeholder, framed as one
+   `.settings-pathrow` box. The accent `.codex-provider-card` is kept for the
+   proxy being edited. */
+.outpost-proxy-entry {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.outpost-proxy-entry > .settings-pathrow {
+  border: 0;
+  background: transparent;
+}
+
+.outpost-proxy-entry__status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0 12px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.outpost-proxy-entry__result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.outpost-proxy-entry__result > p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* A config excerpt grows to its lines, like `.env-excerpt`; a long base_url
+   scrolls sideways inside the block instead of widening the card. */
+.outpost-proxy-snippet {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+/* Host IP and port share the trailing row: the address in the text slot,
+   the port in the 96px number slot other Settings rows use. */
+.settings-field--trailing > .settings-field__control > .outpost-proxy-listen > .settings-input[type="text"] {
+  width: 168px;
+}
+
+.settings-field--trailing > .settings-field__control > .outpost-proxy-listen > .settings-input[type="number"] {
+  width: 96px;
+}
+
+/* The editor's leading action keeps the field rows' 12px inset. */
+.codex-provider-card .codex-provider-editor > .outpost-proxy-editor__import {
+  padding: 12px 12px 0;
 }
 
 /* Inside the card, the form lines up with the row's 12px inset. */
@@ -22983,7 +23368,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -23069,7 +23454,7 @@ button.stack-display__thread,
 }
 
 .codex-provider-models__table {
-  min-width: 560px;
+  min-width: 540px;
 }
 
 .codex-provider-models__table tbody tr:where(:not(:first-child)) {
@@ -23099,7 +23484,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   text-overflow: ellipsis;
 }
 
@@ -23111,7 +23496,7 @@ button.stack-display__thread,
   color: var(--accent-bright);
   font-family: var(--font-sans);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 17px;
 }
 
@@ -23175,7 +23560,7 @@ button.stack-display__thread,
 
 .codex-provider-imports__skipped strong {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-pathrow__action {
@@ -23403,7 +23788,7 @@ button.stack-display__thread,
   flex: 0 0 auto;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
@@ -23416,7 +23801,7 @@ button.stack-display__thread,
   margin-left: auto;
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
 }
 
@@ -23998,6 +24383,41 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
+/* An Atlassian connection still on the retiring v1 endpoint. A line in the
+   row's detail, not a panel: the warning tone rides on the label alone, and
+   the label states the date, so the notice never rests on color. */
+.settings-mcp-row__notice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.settings-mcp-row__notice-label {
+  color: var(--status-warning-text);
+  font-weight: 600;
+}
+
+.settings-mcp-row__notice-url {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.settings-mcp-row__notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.settings-mcp-row__notice-actions .button {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
 .settings-mcp-create__constraint {
   max-width: 72ch;
   margin: -4px 0 0;
@@ -24077,7 +24497,7 @@ button.stack-display__thread,
 .settings-mcp-local__label small {
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.4;
 }
 
@@ -24473,7 +24893,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-secondary);
   font-size: 15px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
 }
 
@@ -24512,7 +24932,7 @@ button.stack-display__thread,
   margin: 0;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -25272,7 +25692,7 @@ button.stack-display__thread,
   min-height: 18px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-mcp-local__ref > span,
@@ -25315,7 +25735,7 @@ button.stack-display__thread,
   gap: 6px;
   color: var(--status-warning-text);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-mcp-local__flag--err {
@@ -25362,7 +25782,7 @@ button.stack-display__thread,
 .settings-mcp-disclosure__meta {
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .settings-mcp-oauth {
@@ -25477,7 +25897,7 @@ button.stack-display__thread,
   gap: 8px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .settings-mcp-signin__actions {
@@ -26253,7 +26673,7 @@ button.stack-display__thread,
 
 .settings-keyboard__cap.is-muted {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* The × that removes one chord: quiet until its row is hovered or it has
@@ -26707,7 +27127,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .settings-archive-group .settings-card__chip {
@@ -27693,7 +28113,7 @@ button.stack-display__thread,
 .settings-comp-opt__sub {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -27727,7 +28147,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   word-break: break-word;
 }
@@ -27787,6 +28207,63 @@ button.stack-display__thread,
   align-items: flex-start;
   flex-direction: column;
   gap: 6px;
+}
+
+/* A read-only value in a settings field, in the face of the `<code>` values
+   beside it and `.settings-aboutkv dd`. A bare span inherited the body size. */
+.settings-field__value {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+/* Gateway endpoints in configured order: URL and state chip, then the last
+   connection time and the last error under it. */
+.federation-endpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.federation-endpoints__item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.federation-endpoints__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.federation-endpoints__head code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.federation-endpoints__meta,
+.federation-endpoints__error {
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.federation-endpoints__meta {
+  color: var(--text-muted);
+}
+
+.federation-endpoints__error {
+  color: var(--danger-text);
 }
 
 .outpost-badges {
@@ -27860,7 +28337,7 @@ button.stack-display__thread,
   align-items: center;
   gap: 4px;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -27879,7 +28356,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   line-height: 18px;
   text-transform: none;
@@ -27896,7 +28373,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
 }
 
@@ -27905,7 +28382,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-sans);
   font-size: 11.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 16px;
 }
 
@@ -28044,7 +28521,7 @@ button.stack-display__thread,
 
 .federation-peer-capabilities__count {
   color: var(--text-muted);
-  font: 400 11px var(--font-mono);
+  font: var(--font-weight-regular) 11px var(--font-mono);
 }
 
 .federation-peer-capabilities__list {
@@ -28056,7 +28533,7 @@ button.stack-display__thread,
   padding: 0;
   list-style: none;
   color: var(--text-secondary);
-  font: 400 12px/1.4 var(--font-sans);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans);
 }
 
 .federation-peer-capabilities__list[hidden] {
@@ -28505,7 +28982,7 @@ button.stack-display__thread,
   display: block;
   overflow: hidden;
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-size: 11px;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -29305,7 +29782,7 @@ button.stack-display__thread,
   border-radius: 5px;
   background: transparent;
   color: var(--text-primary);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
@@ -29588,7 +30065,7 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font-family: inherit;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
@@ -29825,7 +30302,7 @@ button.stack-display__thread,
 
 .star-map-project__count {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-size: 11px;
 }
 
@@ -31129,7 +31606,9 @@ button.stack-display__thread,
      give way, and the operator has the full thread view for a long draft. */
   max-height: 108px;
   border-radius: 6px;
-  font-size: 12px;
+  /* 12px at the default notch: the card keeps its 2px step below the full
+     composer at every editor text size. */
+  font-size: calc(var(--editor-text-size) - 2px);
   line-height: 1.5;
 }
 
@@ -31303,7 +31782,7 @@ button.stack-display__thread,
   background: var(--bg-input);
   color: var(--text-secondary);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -31439,7 +31918,7 @@ button.stack-display__thread,
   gap: 5px;
   min-width: 0;
   overflow: hidden;
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   font-weight: 600;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -31450,7 +31929,7 @@ button.stack-display__thread,
 .compact-composer__mention-meta {
   overflow: hidden;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -31471,7 +31950,7 @@ button.stack-display__thread,
 
 .compact-composer__mention-emoji {
   flex: none;
-  font-size: 14px;
+  font-size: calc(14px + var(--menu-text-offset));
   line-height: 1;
 }
 
@@ -31526,13 +32005,13 @@ button.stack-display__thread,
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
+  min-height: calc(28px + var(--menu-row-offset));
   padding: 5px 8px;
   border: none;
   border-radius: 5px;
   background: transparent;
   color: var(--text-primary);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   text-align: left;
   cursor: pointer;
 }
@@ -31564,7 +32043,7 @@ button.stack-display__thread,
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -31574,7 +32053,7 @@ button.stack-display__thread,
   min-width: 0;
   overflow: hidden;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -31589,7 +32068,7 @@ button.stack-display__thread,
   flex: 0 0 12px;
   width: 12px;
   color: var(--accent-bright);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   text-align: center;
 }
 
@@ -31597,7 +32076,7 @@ button.stack-display__thread,
   flex: 0 0 auto;
   padding: 5px 8px 3px;
   color: var(--text-muted);
-  font-size: 9px;
+  font-size: calc(9px + var(--menu-text-offset));
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -31613,7 +32092,7 @@ button.stack-display__thread,
 .compact-composer__menu-empty {
   padding: 6px 8px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
 }
 
 /* Same switch anatomy (and motion) as the thread-options menu toggle, at
@@ -32072,7 +32551,7 @@ button.stack-display__thread,
 .tailscale-setup__disclosure-meta {
   margin-left: auto;
   color: var(--text-muted);
-  font: 400 11px var(--font-mono);
+  font: var(--font-weight-regular) 11px var(--font-mono);
 }
 @media (prefers-reduced-motion: reduce) {
   .tailscale-setup__chevron {
@@ -32131,9 +32610,6 @@ button.stack-display__thread,
 }
 
 @media (max-width: 720px) {
-  .tailscale-setup-panel .settings-field {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .tailscale-route__url-kind {
     flex-basis: 48px;
   }
@@ -32240,6 +32716,14 @@ button.stack-display__thread,
   flex-direction: column;
   gap: 6px;
   padding: 0;
+}
+
+/* A status row's control: the state pill and its one action (Re-check).
+   What the check found goes on the row's facts line. */
+.settings-status-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* The status reason is prose, not a path: it carries the remediation
@@ -32724,7 +33208,7 @@ button.stack-display__thread,
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .button--primary:hover:not([disabled]) .pwrsuite-tile__size {
@@ -32918,7 +33402,7 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -33095,7 +33579,7 @@ button.stack-display__thread,
   flex: 1 1 auto;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-header__eyebrow {
@@ -33385,6 +33869,19 @@ button.stack-display__thread,
   transition: none;
 }
 
+/* With Terminal position set to Right, the pinned rail's width follows the
+   right terminal's (its cap is written with the terminal's width, and dropped
+   when the terminal closes or falls back to the bottom). An animated gutter
+   would lag the panel it reserves, so the panel would cover the terminal or
+   the chat for the length of the transition. The attribute follows the
+   setting, not the open terminal, so the cap never comes or goes with the
+   transition on. */
+.thread-view__layout[data-terminal-dock="right"],
+.thread-view__layout.is-resizing-context-rail .context-panel,
+.thread-view__layout[data-terminal-dock="right"] .context-panel {
+  transition: none;
+}
+
 .thread-view__primary {
   /* Positioning context for the absolutely-placed in-thread find bar (⌘F)
      and the lock card. */
@@ -33411,6 +33908,10 @@ button.stack-display__thread,
    descendants. */
 .thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot):not(.thread-todo-stack):not(.thread-find),
 .thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel {
+  opacity: 0.45;
+}
+/* A right terminal sits beside the locked column, not in it. */
+.thread-view__layout:has(> .thread-view__primary--locked) > .thread-terminal-side .thread-terminal-panel {
   opacity: 0.45;
 }
 
@@ -33610,7 +34111,7 @@ button.stack-display__thread,
   margin-left: auto;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .missing-worktree-card__path {
@@ -34593,7 +35094,7 @@ button.stack-display__thread,
 /* "· 3-step plan": what Show more opens on a start-thread card. */
 .thread-todo-card__more-detail {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-todo-card__more:focus-visible {
@@ -34672,7 +35173,7 @@ button.stack-display__thread,
   gap: 5px;
   padding: 0 9px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -34763,7 +35264,7 @@ button.stack-display__thread,
 .thread-todo-card__project--button.is-empty {
   border-style: dashed;
   border-color: var(--border-strong);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-todo-card__project--button:hover:not(:disabled),
@@ -34803,9 +35304,9 @@ button.stack-display__thread,
 }
 
 .thread-todo-project__pop .project-picker__row {
-  min-height: 32px;
+  min-height: calc(32px + var(--menu-row-offset));
   padding: 5px 10px;
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
 }
 
 .thread-todo-project__tag {
@@ -34876,7 +35377,7 @@ button.stack-display__thread,
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
@@ -34958,7 +35459,7 @@ button.stack-display__thread,
 .todo-split__item {
   display: flex;
   width: 100%;
-  min-height: 30px;
+  min-height: calc(30px + var(--menu-row-offset));
   align-items: center;
   gap: 6px;
   padding: 5px 8px 5px 6px;
@@ -34968,7 +35469,7 @@ button.stack-display__thread,
   color: var(--text-primary);
   cursor: pointer;
   font: inherit;
-  font-size: 12.5px;
+  font-size: calc(12.5px + var(--menu-text-offset));
   line-height: 1.3;
   text-align: left;
 }
@@ -35180,7 +35681,7 @@ button.stack-display__thread,
   overflow: hidden;
   color: var(--text-primary);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 17px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -35442,7 +35943,7 @@ button.stack-display__thread,
   background: var(--bg-panel);
   color: var(--text-secondary);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 16px;
 }
 
@@ -35772,7 +36273,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -35966,7 +36467,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -36056,7 +36557,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 .stale-todos-tray__item-title {
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   color: var(--text-primary);
 }
 
@@ -37017,7 +37518,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 /* A thread delivery previews the message it sent: quoted text, not a title. */
 .transcript-monitor-result__toggle--quote {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-monitor-result__toggle--quote:hover {
@@ -37227,7 +37728,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   background: transparent;
   font: inherit;
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   /* The toggle is a <button>, whose UA default centers a summary long
      enough to wrap. Wrapped lines start at the text column instead. */
@@ -37522,14 +38023,14 @@ a.transcript-message__messaging-origin:focus-visible {
 
 .transcript-message--assistant > .transcript-message__header .transcript-message__role {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-transform: none;
   color: var(--text-muted);
 }
 
 .transcript-message--user > .transcript-message__header .transcript-message__role,
 .transcript-message--user-media-only:not(.transcript-message--user-media-only-injected) > .transcript-message__header .transcript-message__role {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-transform: none;
   color: var(--text-muted);
 }
@@ -37653,6 +38154,62 @@ a.transcript-message__messaging-origin:focus-visible {
 .thread-markdown strong,
 .thread-markdown b {
   font-weight: 600;
+}
+
+/* Chips in a transcript sentence (`@machine`, `#thread`, PR, `$skill`,
+   `@directory`) belong on the sentence's baseline. Each is inline-flex, and an
+   inline-flex box takes its baseline from its FIRST flex item: an icon for
+   most of them, and an SVG's baseline is its bottom edge, so a pill with no
+   `vertical-align` rode up until the icon's foot sat on the line (the machine
+   chip's label floated 2.6px high). The others carried `vertical-align:
+   middle`, which only lands near the line, by a distance that changes with
+   the font and the transcript text size (+0.2px to -0.8px measured).
+
+   Same zero-width strut as the composer's mention chips: a text-bearing first
+   item gives each chip its label's baseline, and `baseline` puts that on the
+   sentence's. The `/ ""` keeps it out of the accessible name. The negative
+   margin cancels the one gap the strut opens and must equal the gap each chip
+   actually computes, which is the shared `.chip`/`.pr-chip` 6px for all five
+   (`.chip--instance`'s own 4px loses to `.chip`, declared later at equal
+   specificity). The one exception is a stacked PR chip's 5px, overridden
+   below. renderer-layout/inline-chips.spec.ts measures both: the label on the
+   sentence baseline, and the first item still at the padding.
+
+   The thread chip sits in `.thread-chip-group` beside its pop-out, so the
+   group takes the chip's baseline and is the box that aligns. */
+.thread-markdown :is(
+  .chip--instance,
+  .thread-chip-group,
+  .thread-chip,
+  .pr-chip,
+  .skill-chip,
+  .directory-chip
+) {
+  vertical-align: baseline;
+}
+
+.thread-markdown :is(
+  .chip--instance,
+  .thread-chip,
+  .pr-chip,
+  .skill-chip,
+  .directory-chip
+)::before {
+  content: "\200b" / "";
+  margin-inline-end: -6px;
+}
+
+/* The PR chip squeezes its line-height to 11px but gives `.pr-chip__label` a
+   natural one (see that rule). The strut has to share the label's line box,
+   or the two round their half-leading differently and the label lands 0.5px
+   off the strut's baseline at every text size. */
+.thread-markdown .pr-chip::before {
+  line-height: normal;
+}
+
+/* `.pr-chip--stacked` runs a 5px gap; the strut cancels that instead. */
+.thread-markdown .pr-chip--stacked::before {
+  margin-inline-end: -5px;
 }
 
 .thread-header__summary > :where(:not(:first-child)) {
@@ -38221,7 +38778,7 @@ ul.transcript-message__list > li::marker {
   padding-block: 7px;
   padding-inline: 12px;
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   list-style-position: inside;
   border-radius: 6px;
   user-select: none;
@@ -38471,7 +39028,7 @@ ul.transcript-message__list > li::marker {
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -39627,7 +40184,7 @@ ul.transcript-message__list > li::marker {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.5;
   tab-size: 2;
 }
@@ -40997,7 +41554,7 @@ ul.transcript-message__list > li::marker {
   display: block;
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* How much of the unfiltered cost went away, as one bar. */
@@ -41043,7 +41600,7 @@ ul.transcript-message__list > li::marker {
 
 .incident-explorer__savings-split-caption b {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .incident-explorer__savings-compare {
@@ -41300,7 +41857,7 @@ ul.transcript-message__list > li::marker {
    would read as a measurement this version failed to take. */
 .incident-explorer__savings-facts span[data-zero="true"] b {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .incident-explorer__savings-figures {
@@ -41342,7 +41899,7 @@ ul.transcript-message__list > li::marker {
   display: block;
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .incident-explorer__savings-note {
@@ -42318,7 +42875,7 @@ ul.transcript-message__list > li::marker {
 .incident-explorer__fact b {
   color: var(--text-muted);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -42458,7 +43015,7 @@ ul.transcript-message__list > li::marker {
   margin-bottom: 3px;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .incident-explorer__empty {
@@ -43329,7 +43886,7 @@ ul.transcript-message__list > li::marker {
 }
 
 .mcp-inventory-panel__line-count {
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .mcp-inventory-panel__line-value {
@@ -43822,7 +44379,7 @@ ul.transcript-message__list > li::marker {
    of the commit. */
 .edit-commit-badge__ignored {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-transform: none;
   letter-spacing: 0;
 }
@@ -44230,7 +44787,7 @@ ul.transcript-message__list > li::marker {
 
 .agent-command-run__directory {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* The dot alone carries the warning hue. `--status-warning` is a fill
@@ -44652,7 +45209,7 @@ div.composer-error-row__toggle {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -44827,6 +45384,7 @@ div.composer-error-row__toggle {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  container: launched-todo / inline-size;
   padding: 10px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -44837,24 +45395,80 @@ div.composer-error-row__toggle {
   border-color: var(--danger-border);
 }
 
+/* One row: the verb, the chip, any status chip, then copy and the time.
+   A wrapping row pushed the time onto a line of its own whenever the chip
+   fit beside the verb but not beside the verb and the time. Now the chip
+   gives up width first, eliding its title down to a readable floor; only
+   past that floor (a narrow Star Map card) does the verb elide too. */
 .transcript-launched-todo__header {
   display: flex;
-  flex-wrap: wrap;
   min-width: 0;
   align-items: center;
   gap: 8px;
 }
 
+/* The chip grows from an 80px floor, up to its whole title, into the room
+   the verb and the time leave. `max-width` also caps the floor, so a short
+   title keeps its own width instead of an 80px pill. The verb and the
+   status chip shrink 100 times faster, so they take any shortfall until
+   both are gone; only then (the narrowest Star Map card) does the chip go
+   below its floor. At the floor its title is already elided, so the
+   sliver it gives up before that is invisible. (A lone factor under 1
+   would absorb only that fraction of the shortfall, so the chip keeps 1.) */
+.transcript-launched-todo__header > .thread-chip-group,
+.transcript-launched-todo__header > .thread-chip {
+  flex: 1 1 80px;
+  /* The pill's 8px padding and 1px border each side never compress. */
+  min-width: 18px;
+  max-width: max-content;
+}
+
+/* A remote thread's group also holds the 20px pop-out and its 2px gap;
+   the 80px floor is for the chip's own title. */
+.transcript-launched-todo__header > .thread-chip-group:has(> .thread-chip__popout) {
+  flex-basis: 102px;
+  min-width: 40px;
+}
+
+/* In the narrowest cards (a Star Map card near its 320px minimum) a remote
+   chip, the status chip, and a "Yesterday 12:00 PM" time cannot share one
+   row. The status chip goes: the red border and the failure text in the
+   card body still say setup failed. */
+@container launched-todo (max-width: 280px) {
+  .transcript-launched-todo__header > .rail-chip {
+    display: none;
+  }
+}
+
+/* Past the chip's floor the verb and the status label share the shortfall.
+   The status chip keeps its dot: 8px padding and 1px border each side, the
+   6px dot, and its 6px gap. */
+.transcript-launched-todo__header > .rail-chip {
+  flex-shrink: 100;
+  min-width: 30px;
+}
+
+.transcript-launched-todo__status-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Only the verb gives way: each floor is the icons and padding beside it
+   (toggle: 2px + 8px chevron + 6px gap + 13px icon + 4px), so a fully
+   elided verb never lets the icons spill onto the chip. */
 .transcript-launched-todo__toggle,
 .transcript-launched-todo__label {
   display: inline-flex;
-  flex: 0 0 auto;
+  flex: 0 100 auto;
+  min-width: 13px;
   align-items: center;
   gap: 6px;
   color: var(--text-secondary);
 }
 
 .transcript-launched-todo__toggle {
+  min-width: 33px;
   padding: 2px 4px 2px 2px;
   border: 0;
   border-radius: 4px;
@@ -44877,19 +45491,24 @@ div.composer-error-row__toggle {
 
 .transcript-launched-todo__icon {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   color: var(--text-muted);
 }
 
 .transcript-launched-todo__verb {
+  min-width: 0;
+  overflow: hidden;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .transcript-launched-todo__meta {
   display: inline-flex;
-  min-width: 0;
+  flex: 0 0 auto;
   margin-left: auto;
   align-items: center;
   gap: 8px;
@@ -45027,8 +45646,11 @@ div.composer-error-row__toggle {
   gap: 12px;
 }
 
+/* A path or URL with no break point wraps inside the copy instead of
+   running under the time beside it. */
 .transcript-plan__copy {
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .transcript-plan__summary,
@@ -45213,7 +45835,7 @@ div.composer-error-row__toggle {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   text-decoration: none;
 }
@@ -45547,7 +46169,7 @@ div.composer-error-row__toggle {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-list__agent-commands-link:hover {
@@ -45685,7 +46307,7 @@ div.composer-error-row__toggle {
   margin: 0;
   color: var(--status-warning-text);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.4;
 }
 
@@ -45756,7 +46378,7 @@ div.composer-error-row__toggle {
   cursor: pointer;
   font: inherit;
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.35;
   text-align: left;
 }
@@ -45788,7 +46410,7 @@ div.composer-error-row__toggle {
   min-width: 0;
   color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-request__facts dd {
@@ -45825,7 +46447,7 @@ div.composer-error-row__toggle {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -45975,7 +46597,7 @@ div.composer-error-row__toggle {
   position: fixed;
   z-index: 150;
   overflow-y: auto;
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
   display: flex;
   width: max-content;
   min-width: 220px;
@@ -46084,7 +46706,7 @@ div.composer-error-row__toggle {
   max-width: 100%;
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.25;
   overflow-wrap: anywhere;
   opacity: 0.9;
@@ -46260,7 +46882,7 @@ div.composer-error-row__toggle {
 
 .transcript-mcp--risk .transcript-mcp__subtitle {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* One grid for every row, so labels share the longest label's width and a
@@ -46286,7 +46908,7 @@ div.composer-error-row__toggle {
   overflow-wrap: anywhere;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* No display name: the raw parameter key, verbatim. */
@@ -46361,7 +46983,7 @@ div.composer-error-row__toggle {
   min-width: 0;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-mcp__text-views {
@@ -47036,7 +47658,7 @@ div.composer-error-row__toggle {
 .transcript-activity__label {
   min-width: 0;
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
@@ -47044,7 +47666,7 @@ div.composer-error-row__toggle {
 
 .transcript-activity__verb {
   color: var(--text-muted);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .transcript-activity__path {
@@ -47059,7 +47681,7 @@ div.composer-error-row__toggle {
 
 .transcript-activity__path-name {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-activity__suffix {
@@ -47134,7 +47756,7 @@ div.composer-error-row__toggle {
   gap: 8px;
   color: var(--text-secondary);
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.45;
 }
 
@@ -47404,7 +48026,7 @@ div.composer-error-row__toggle {
 
 .transcript-command__file-path .transcript-path-elide__name {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-command__omitted {
@@ -48008,7 +48630,7 @@ div.composer-error-row__toggle {
   background: transparent;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   cursor: pointer;
   transition:
@@ -48527,7 +49149,7 @@ div.composer-error-row__toggle {
   box-shadow: 0 12px 28px var(--shadow-tint-soft);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
   pointer-events: none;
   text-align: left;
@@ -48621,7 +49243,7 @@ div.composer-error-row__toggle {
   box-shadow: 0 12px 28px var(--shadow-tint-soft);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
   pointer-events: none;
   text-align: left;
@@ -48638,6 +49260,11 @@ div.composer-error-row__toggle {
      gutter — which is what slid it over the chat + MSG cluster. */
   flex: 0 0 var(--context-rail-effective, 380px);
   width: var(--context-rail-effective, 380px);
+  /* The same transition as the gutter `.thread-view__layout` reserves for
+     this width, so the two move together. The width follows the window and
+     the sidebar; a panel that snapped while its gutter animated covered the
+     chat's right edge for 160ms on every such change. */
+  transition: flex-basis 160ms ease, width 160ms ease;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -49395,7 +50022,7 @@ div.composer-error-row__toggle {
   margin: 0;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.4;
 }
 
@@ -49551,7 +50178,7 @@ div.composer-error-row__toggle {
   border-radius: 6px;
   background: var(--bg-panel-elevated);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .automation-preview__item.is-match {
@@ -49578,7 +50205,7 @@ div.composer-error-row__toggle {
   color: var(--text-muted);
   font-family: var(--font-mono, monospace);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -49590,7 +50217,7 @@ div.composer-error-row__toggle {
 .automation-preview__source {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -49601,7 +50228,7 @@ div.composer-error-row__toggle {
 .automation-preview__time {
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   white-space: nowrap;
 }
 
@@ -49839,13 +50466,13 @@ div.composer-error-row__toggle {
 }
 
 .automation-agent-picker__tab {
-  min-height: 28px;
+  min-height: calc(28px + var(--menu-row-offset));
   border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   font-weight: 650;
   cursor: pointer;
 }
@@ -49870,13 +50497,13 @@ div.composer-error-row__toggle {
 
 .automation-agent-picker__search {
   width: 100%;
-  min-height: 30px;
+  min-height: calc(30px + var(--menu-row-offset));
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   background: var(--bg-app);
   color: var(--text-primary);
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   padding: 0 8px;
 }
 
@@ -49889,7 +50516,7 @@ div.composer-error-row__toggle {
 .automation-agent-picker__option {
   display: flex;
   width: 100%;
-  min-height: 30px;
+  min-height: calc(30px + var(--menu-row-offset));
   align-items: center;
   padding: 0 8px;
   border: 0;
@@ -49897,7 +50524,7 @@ div.composer-error-row__toggle {
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   font-weight: 600;
   text-align: left;
   cursor: pointer;
@@ -49924,8 +50551,8 @@ div.composer-error-row__toggle {
 .automation-agent-picker__option-meta {
   overflow: hidden;
   color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 500;
+  font-size: calc(11px + var(--menu-text-offset));
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -49957,7 +50584,7 @@ div.composer-error-row__toggle {
 .automation-agent-picker__empty {
   margin: 4px 6px;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   line-height: 1.35;
 }
 
@@ -49972,8 +50599,8 @@ div.composer-error-row__toggle {
   border-color: var(--accent-border);
   background: var(--bg-panel-elevated);
   color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-medium);
   line-height: 1.45;
 }
 
@@ -50607,7 +51234,7 @@ div.composer-error-row__toggle {
   padding: 8px 10px 4px;
   border-top: 1px solid var(--border-subtle);
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
@@ -50625,7 +51252,7 @@ div.composer-error-row__toggle {
   border: 0;
   background: transparent;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
   text-align: left;
   cursor: pointer;
 }
@@ -50644,7 +51271,7 @@ div.composer-error-row__toggle {
 .automation-sender-picker__username {
   overflow: hidden;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -50655,7 +51282,7 @@ div.composer-error-row__toggle {
   border-radius: 4px;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: calc(9px + var(--menu-text-offset));
   letter-spacing: 0.06em;
 }
 
@@ -50663,14 +51290,14 @@ div.composer-error-row__toggle {
   margin-left: auto;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
 }
 
 .automation-sender-picker__empty {
   margin: 0;
   padding: 10px;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   line-height: 1.5;
 }
 
@@ -51134,7 +51761,7 @@ div.composer-error-row__toggle {
   overflow: hidden;
   color: var(--text-muted);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -51154,7 +51781,7 @@ div.composer-error-row__toggle {
   color: var(--text-muted);
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-family-pricing__fold-label {
@@ -51343,7 +51970,7 @@ div.composer-error-row__toggle {
   overflow-wrap: anywhere;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .provider-status__host-switch {
@@ -51691,7 +52318,7 @@ div.composer-error-row__toggle {
   background: var(--bg-panel-elevated);
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   white-space: nowrap;
 }
@@ -52102,7 +52729,7 @@ div.composer-error-row__toggle {
 /* The PR number beside a group label reads as data, not a label. */
 .waiting-for-panel__eyebrow-aside {
   font-family: var(--font-mono);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -52266,7 +52893,7 @@ div.composer-error-row__toggle {
   margin: 0;
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .waiting-for-panel__error {
@@ -52314,7 +52941,7 @@ div.composer-error-row__toggle {
 .waiting-for-panel__hold-title {
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   overflow-wrap: anywhere;
 }
 
@@ -52667,7 +53294,7 @@ div.composer-error-row__toggle {
 /* The turn's percentage, after the money: it is why a saving can be gray. */
 .pricing-token-miser__verdict-percent {
   color: var(--text-muted);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   white-space: nowrap;
 }
 
@@ -52817,7 +53444,7 @@ button.pricing-token-miser__folded:focus-visible {
 
 .token-miser-summary-card__split-caption b {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* The rail's action is the section action, stretched: the card has a full
@@ -53207,7 +53834,7 @@ button.pricing-token-miser__folded:focus-visible {
 
 .usage-pace-card__foot b {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .context-panel__section-action:hover {
@@ -54488,7 +55115,7 @@ button.details-row {
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   cursor: pointer;
   opacity: 0;
@@ -54689,8 +55316,11 @@ button.details-row {
      The floor MUST NOT exceed that natural one-line height. The text
      inside the editor is top-aligned, so any surplus from a taller
      floor lands entirely below the caret line and reads as lopsided
-     padding (56px produced 12px above the text and ~19.6px below). */
-  min-height: 48px;
+     padding (56px produced 12px above the text and ~19.6px below).
+     So the floor follows the editor text size (Settings → General →
+     Fonts): one line, rounded down, plus the padding and border. 48px at
+     the 14px default. */
+  min-height: calc(round(down, var(--editor-text-size) * 1.6, 1px) + 26px);
   /* 280px is the design cap, but it is 44% of the pane at the app's own
      640px minimum window height — tall enough that a full draft could
      still push the send controls past the clipped bottom edge even with
@@ -54703,7 +55333,10 @@ button.details-row {
   border-radius: 8px;
   background: var(--bg-input);
   color: var(--text-primary);
-  font-size: 14px;
+  --font-weight-regular: var(--editor-font-weight);
+  font-family: var(--font-editor);
+  font-size: var(--editor-text-size);
+  font-weight: var(--editor-font-weight);
   line-height: 1.6;
 }
 
@@ -54727,9 +55360,9 @@ button.details-row {
   /* Tracks the wrapper's floor minus its 1px border on each side, so
      the editor fills the wrapper at the empty state without ever
      exceeding one line's natural height (22.4px + 24px padding
-     ≈ 46.4px) — surplus here would show up as extra space under the
-     text, never above it. */
-  min-height: 46px;
+     ≈ 46.4px at the 14px default) — surplus here would show up as extra
+     space under the text, never above it. */
+  min-height: calc(round(down, var(--editor-text-size) * 1.6, 1px) + 24px);
   padding: 12px;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -54996,10 +55629,25 @@ button.details-row {
    label is centered by `align-items`, so its own size does not.
 
    `.pr-chip.composer-pr-chip` doubles the qualifier to (0,3,0) so these beat
-   the shared mention rule on specificity rather than on source order. */
+   the shared mention rule on specificity rather than on source order.
+
+   The em height follows the editor text size (Settings → General → Appearance),
+   but the label and the draft bar do not, so the smaller notches would
+   shrink the pill out from under them: 1.45em is 17.4px at XS and 18.85px
+   at S, and 19px is the shortest pill that holds the 2px bar (see
+   `.pr-chip__draft-bar`). The floor fits inside the line box at every notch
+   (19.2px at XS), so it never pushes a line apart. */
 .composer-tiptap-input__editor .pr-chip.composer-pr-chip {
+  min-height: 19px;
   gap: 6px;
   padding: 0 8px;
+}
+
+/* The card composer's floor, for the same reason: its 1px bar needs 14px of
+   pill, and 1.35em of its XS text (10px) is 13.5px. 14px still fits its 15px
+   line box. */
+.compact-composer .composer-tiptap-input__editor .pr-chip.composer-pr-chip {
+  min-height: 14px;
 }
 
 /* Restates the strut's cancel against the `gap` above, which is the one this
@@ -55438,7 +56086,7 @@ button.details-row {
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   vertical-align: baseline;
 }
@@ -56309,7 +56957,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -56348,7 +56996,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -57783,7 +58431,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -57878,7 +58526,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -57967,7 +58615,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .launchpad-empty-hero__button--primary {
@@ -58045,7 +58693,7 @@ button.composer__subthread-source-parent:hover {
 .second-thread-worktree-cta__title {
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .second-thread-worktree-cta__detail {
@@ -58072,7 +58720,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -58156,7 +58804,7 @@ button.composer__subthread-source-parent:hover {
   border-right: 1px solid var(--border-subtle);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer-run__run > svg {
@@ -58237,11 +58885,6 @@ button.composer__subthread-source-parent:hover {
   box-shadow: inset 2px 0 0 var(--accent-border);
   color: var(--text-secondary);
   cursor: default;
-}
-
-.composer__held-notice {
-  margin: 6px 0 0;
-  color: var(--text-muted);
 }
 
 .composer__footer {
@@ -58394,7 +59037,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer-dropdown__button:hover,
@@ -58541,7 +59184,7 @@ button.composer__subthread-source-parent:hover {
   padding: 6px 10px 3px;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   font-weight: 600;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -58551,7 +59194,7 @@ button.composer__subthread-source-parent:hover {
   min-width: 0;
   margin-left: auto;
   overflow: hidden;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0.02em;
   text-overflow: ellipsis;
   text-transform: none;
@@ -58564,7 +59207,7 @@ button.composer__subthread-source-parent:hover {
   padding: 6px 10px 2px;
   border-top: 1px solid var(--border-subtle);
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: calc(11.5px + var(--menu-text-offset));
   line-height: 1.4;
 }
 
@@ -58618,7 +59261,7 @@ button.composer__subthread-source-parent:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  line-height: 16px;
+  line-height: calc(16px + var(--menu-text-offset));
 }
 
 /* A section heading lines up with the rows' 8px inset rather than the
@@ -58650,7 +59293,7 @@ button.composer__subthread-source-parent:hover {
 
 .composer-dropdown__option {
   width: 100%;
-  min-height: 30px;
+  min-height: calc(30px + var(--menu-row-offset));
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -58660,8 +59303,8 @@ button.composer__subthread-source-parent:hover {
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
-  line-height: 18px;
+  font-size: calc(13px + var(--menu-text-offset));
+  line-height: calc(18px + var(--menu-text-offset));
   text-align: left;
 }
 
@@ -58685,7 +59328,7 @@ button.composer__subthread-source-parent:hover {
   width: 14px;
   flex: 0 0 14px;
   color: var(--accent-bright);
-  line-height: 18px;
+  line-height: calc(18px + var(--menu-text-offset));
   text-align: center;
 }
 
@@ -58712,7 +59355,7 @@ button.composer__subthread-source-parent:hover {
 .composer-dropdown__option-description {
   min-width: 0;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: calc(11.5px + var(--menu-text-offset));
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
@@ -58766,11 +59409,11 @@ button.composer__subthread-source-parent:hover {
    so every row in it, including "Use default for monitor suggestions",
    matches. */
 .composer-dropdown__menu--dense .composer-dropdown__option {
-  min-height: 28px;
+  min-height: calc(28px + var(--menu-row-offset));
   padding: 6px 8px;
   border-radius: 4px;
-  font-size: 13px;
-  line-height: 16px;
+  font-size: calc(13px + var(--menu-text-offset));
+  line-height: calc(16px + var(--menu-text-offset));
 }
 
 /* Rows stack with no gap in every composer menu, dense or not, so the shared
@@ -58803,15 +59446,15 @@ button.composer__subthread-source-parent:hover {
   /* Shrinks beside the switch, so a long label wraps instead of pushing the
      switch past the row's edge. */
   min-width: 0;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* "· this thread" beside a menu item whose per-thread override is set, so an
    override is visibly different from following the global setting. */
 .composer-thread-options__note {
   color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 400;
+  font-size: calc(11px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
 }
 
 .composer-thread-options__note--dependency {
@@ -58954,7 +59597,7 @@ button.composer__subthread-source-parent:hover {
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
 }
 
 .project-picker__search-input::placeholder,
@@ -58968,7 +59611,7 @@ button.composer__subthread-source-parent:hover {
   flex: 0 0 auto;
   padding: 6px 10px 4px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -58991,15 +59634,15 @@ button.composer__subthread-source-parent:hover {
   gap: 8px;
   /* The composer's picker density, the model picker's 30px rows at 13px
      (see "Composer menu density"). */
-  min-height: 30px;
+  min-height: calc(30px + var(--menu-row-offset));
   padding: 6px 10px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
-  line-height: 18px;
+  font-size: calc(13px + var(--menu-text-offset));
+  line-height: calc(18px + var(--menu-text-offset));
   text-align: left;
   cursor: pointer;
 }
@@ -59099,7 +59742,7 @@ button.composer__subthread-source-parent:hover {
 .branch-picker--dialog .composer-dropdown__button {
   min-height: 34px;
   border-radius: 6px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .branch-picker--dialog .composer-dropdown__label {
@@ -59186,7 +59829,7 @@ button.composer__subthread-source-parent:hover {
 
 .branch-picker__eyebrow span {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
 }
@@ -59207,11 +59850,11 @@ button.composer__subthread-source-parent:hover {
      default badge sets its own border-color. */
   border: 1px solid transparent;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   font-weight: 600;
   /* Its own line, not the row's 18px: 14px + padding + border is 18px, so
      a badge never makes its row taller than a row without one. */
-  line-height: 14px;
+  line-height: calc(14px + var(--menu-text-offset));
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -59241,7 +59884,7 @@ button.composer__subthread-source-parent:hover {
 .branch-picker__option-time {
   flex: 0 0 auto;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   font-variant-numeric: tabular-nums;
 }
 
@@ -59253,7 +59896,7 @@ button.composer__subthread-source-parent:hover {
   margin: 0;
   padding: 12px 10px;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
 }
 
 /* Draft `@`-referenced directory (linked to the thread when the turn is
@@ -59412,7 +60055,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-primary);
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
   max-width: 240px;
 }
@@ -59506,14 +60149,14 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .project-picker__row-path,
 .reference-picker__row-path {
   flex: 1;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -59562,7 +60205,7 @@ button.composer__subthread-source-parent:hover {
 .reference-picker__empty {
   padding: 8px 12px;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
 }
 
 .project-picker__error {
@@ -59575,7 +60218,7 @@ button.composer__subthread-source-parent:hover {
      name (UI-THEME.md). */
   background: var(--danger-soft);
   color: var(--danger-text);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   line-height: 1.35;
 }
 
@@ -59605,7 +60248,7 @@ button.composer__subthread-source-parent:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* Diagonal strike across the folder glyph → "no directory". currentColor
@@ -59666,7 +60309,7 @@ button.composer__subthread-source-parent:hover {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   font-weight: 600;
   cursor: pointer;
 }
@@ -60139,7 +60782,7 @@ button.composer__subthread-source-parent:hover {
   top: calc(100% + 4px);
   right: 0;
   width: auto;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .workspace-handoff-dialog__strategy-list {
@@ -60277,7 +60920,7 @@ button.composer__subthread-source-parent:hover {
   background: transparent;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
 }
@@ -60838,7 +61481,7 @@ button.composer__subthread-source-parent:hover {
 .thread-handoff-dialog__hint {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.4;
 }
 
@@ -60907,7 +61550,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-primary);
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .select-trigger.thread-handoff-dialog__select:focus-visible {
@@ -60932,7 +61575,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-secondary);
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
 }
@@ -60969,7 +61612,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -60989,7 +61632,7 @@ button.composer__subthread-source-parent:hover {
 .thread-handoff-dialog__instructions {
   resize: vertical;
   font-size: 13px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .thread-handoff-dialog__running {
@@ -61122,7 +61765,7 @@ button.composer__subthread-source-parent:hover {
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   white-space: nowrap;
 }
 
@@ -61356,7 +61999,7 @@ button.composer__subthread-source-parent:hover {
   overflow-wrap: anywhere;
   color: inherit;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.25;
 }
 
@@ -61500,7 +62143,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -61544,6 +62187,13 @@ button.composer__subthread-source-parent:hover {
 .model-settings__pill:hover:not(:disabled) .model-settings__pill-effort,
 .model-settings--open .model-settings__pill-effort {
   color: var(--text-primary);
+}
+
+/* Persistent has no meter to light, so its name carries the accent. */
+.model-settings__pill-effort.is-persistent,
+.model-settings__pill:hover:not(:disabled) .model-settings__pill-effort.is-persistent,
+.model-settings--open .model-settings__pill-effort.is-persistent {
+  color: var(--accent-bright);
 }
 
 .model-settings__pill-bolt {
@@ -61892,7 +62542,7 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-secondary);
   font: inherit;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   cursor: pointer;
 }
@@ -62015,7 +62665,7 @@ button.composer__subthread-source-parent:hover {
   cursor: pointer;
   font: inherit;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .model-settings__effort-default.is-on {
@@ -62028,6 +62678,87 @@ button.composer__subthread-source-parent:hover {
 .model-settings__effort-default:disabled {
   cursor: default;
   opacity: 0.55;
+}
+
+/* Persistent is a way of working, not a level: its own row under the bar. */
+.model-settings__persistent {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 10px 8px;
+}
+
+.model-settings__persistent-toggle {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 7px;
+  height: 22px;
+  padding: 0 9px 0 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+}
+
+.model-settings__persistent-toggle:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.model-settings__persistent-toggle.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.model-settings__persistent-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.model-settings__persistent-toggle:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.model-settings__persistent-switch {
+  position: relative;
+  width: 20px;
+  height: 12px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.model-settings__persistent-switch::before {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bg-panel);
+  content: "";
+  transition: transform 120ms ease;
+}
+
+.model-settings__persistent-toggle.is-on .model-settings__persistent-switch {
+  background: var(--accent);
+}
+
+.model-settings__persistent-toggle.is-on .model-settings__persistent-switch::before {
+  transform: translateX(8px);
+}
+
+.model-settings__persistent-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .model-settings__effort-bar {
@@ -62153,7 +62884,7 @@ button.stepped-bar__tick:focus-visible {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .model-settings__speed-option svg {
@@ -62227,12 +62958,12 @@ button.stepped-bar__tick:focus-visible {
 
 .model-settings__reset-detail {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .model-settings__label-value--muted {
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .model-settings__quick-summary {
@@ -62401,7 +63132,7 @@ button.stepped-bar__tick:focus-visible {
   padding: 0 7px 0 8px;
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
   white-space: nowrap;
 }
@@ -62563,7 +63294,7 @@ button.stepped-bar__tick:focus-visible {
   cursor: pointer;
   font: inherit;
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .access-picker__allow {
@@ -62683,11 +63414,11 @@ button.stepped-bar__tick:focus-visible {
   gap: 12px;
   padding: 2px 4px 6px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
 }
 
 .composer__skill-picker-refresh {
-  min-height: 24px;
+  min-height: calc(24px + var(--menu-row-offset));
   padding: 2px 6px;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
@@ -62714,7 +63445,7 @@ button.stepped-bar__tick:focus-visible {
 .composer__skill-picker-empty {
   margin: 6px 4px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
 }
 
 .composer__autocomplete-option--hidden {
@@ -62769,7 +63500,7 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .composer__slash-tab-count {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 
@@ -62887,7 +63618,7 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .composer__hash-picker-label {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer__hash-picker-toggle {
@@ -62908,7 +63639,7 @@ button.stepped-bar__tick:focus-visible {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   cursor: pointer;
 }
@@ -62941,7 +63672,7 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete--emoji .composer__autocomplete-option {
   display: grid;
   grid-template-columns: 22px auto minmax(0, 1fr);
-  min-height: 32px;
+  min-height: calc(32px + var(--menu-row-offset));
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -62953,14 +63684,14 @@ button.stepped-bar__tick:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 16px;
+  font-size: calc(16px + var(--menu-text-offset));
   line-height: 1;
 }
 
 .composer__autocomplete-emoji-shortcode {
   overflow: hidden;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -62969,7 +63700,7 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete-emoji-name {
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   text-align: right;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -62998,7 +63729,7 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete--directories .composer__autocomplete-option:not(.composer__autocomplete-option--action) {
   display: grid;
   grid-template-columns: minmax(0, 160px) minmax(0, 1fr);
-  min-height: 38px;
+  min-height: calc(38px + var(--menu-row-offset));
   align-items: center;
   gap: 8px;
   padding: 7px 10px;
@@ -63016,8 +63747,8 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__autocomplete--directories .composer__autocomplete-title {
   overflow: hidden;
-  font-size: 14px;
-  font-weight: 500;
+  font-size: calc(14px + var(--menu-text-offset));
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -63030,7 +63761,7 @@ button.stepped-bar__tick:focus-visible {
   overflow: hidden;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   text-align: right;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -63046,7 +63777,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__autocomplete--directories
   .composer__autocomplete-option--action {
-  min-height: 38px;
+  min-height: calc(38px + var(--menu-row-offset));
   justify-content: center;
   padding: 7px 10px;
   border: 0;
@@ -63109,7 +63840,7 @@ button.stepped-bar__tick:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
   font-weight: 600;
   min-width: 0;
 }
@@ -63155,7 +63886,7 @@ button.stepped-bar__tick:focus-visible {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 0.9em;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -63171,7 +63902,7 @@ button.stepped-bar__tick:focus-visible {
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   font-weight: 700;
   line-height: 1.2;
   text-overflow: ellipsis;
@@ -63193,7 +63924,7 @@ button.stepped-bar__tick:focus-visible {
   border-color: transparent;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-transform: none;
 }
 
@@ -63306,7 +64037,7 @@ button.stepped-bar__tick:focus-visible {
   margin-left: auto;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -63383,7 +64114,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__autocomplete-meta {
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   line-height: 1.45;
 }
 
@@ -63412,7 +64143,7 @@ button.stepped-bar__tick:focus-visible {
   padding: 6px 8px 2px;
   border-top: 1px solid var(--border-subtle);
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: calc(10px + var(--menu-text-offset));
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -63430,7 +64161,7 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete-remote-loading {
   padding: 6px 12px 8px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   font-style: italic;
 }
 
@@ -63444,7 +64175,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__autocomplete-option--action .composer__autocomplete-title {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* Hovered, an action reads at full strength, like every other option's
@@ -63693,7 +64424,7 @@ button.stepped-bar__tick:focus-visible {
   margin: 0;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -63750,7 +64481,7 @@ select.composer__review-input {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   background: var(--bg-input);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .review-pr-picker__group-label {
@@ -63820,7 +64551,7 @@ select.composer__review-input {
   overflow: hidden;
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -63882,7 +64613,7 @@ select.composer__review-input {
 .review-commit-picker__option {
   display: grid;
   width: 100%;
-  min-height: 38px;
+  min-height: calc(38px + var(--menu-row-offset));
   grid-template-columns: minmax(64px, max-content) minmax(0, 1fr) max-content;
   align-items: center;
   gap: 10px;
@@ -63893,7 +64624,7 @@ select.composer__review-input {
   color: var(--text-primary);
   cursor: pointer;
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
   line-height: 1.35;
   text-align: left;
 }
@@ -63932,7 +64663,7 @@ select.composer__review-input {
 
 .review-commit-picker__time {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: calc(12px + var(--menu-text-offset));
   font-variant-numeric: tabular-nums;
 }
 
@@ -64018,7 +64749,7 @@ select.composer__review-input {
 .composer__review-mode-text small {
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.35;
 }
 
@@ -64035,7 +64766,7 @@ select.composer__review-input {
 .composer__review-effort-label {
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer__review-effort-levels {
@@ -64056,7 +64787,7 @@ select.composer__review-input {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .composer__review-effort-levels button:last-child {
@@ -64083,7 +64814,7 @@ select.composer__review-input {
   margin: 0;
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -64168,7 +64899,7 @@ select.composer__review-input {
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
@@ -64453,8 +65184,19 @@ select.composer__review-input {
   user-select: text;
 }
 
-.composer__meta--error {
-  color: var(--danger-text);
+/* A transcript the draft did not take. Unlike a finished env action, it keeps
+   its chrome at rest: it waits for the operator to add or discard it. */
+.composer__queued--env-action.composer__dictation-held {
+  background: var(--bg-panel-elevated);
+  border-color: var(--border-subtle);
+}
+
+.composer__queued-env-action-actions .composer__dictation-held-add {
+  flex: 0 0 auto;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
 }
 
 .composer__meta--warning {
@@ -64657,7 +65399,7 @@ select.composer__review-input {
   color: var(--accent-bright);
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -64741,7 +65483,7 @@ select.composer__review-input {
 
 .composer__schedule-menu-item {
   width: 100%;
-  min-height: 34px;
+  min-height: calc(34px + var(--menu-row-offset));
   display: flex;
   align-items: center;
   padding: 7px 10px;
@@ -64751,7 +65493,7 @@ select.composer__review-input {
   color: var(--text-primary);
   cursor: pointer;
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
   line-height: 1.3;
   text-align: left;
 }
@@ -64773,7 +65515,7 @@ select.composer__review-input {
 .composer-thread-options__section {
   padding: 6px 10px 4px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -64874,7 +65616,7 @@ select.composer__review-input {
    .composer-dropdown__option-description. */
 .composer__schedule-menu-item-description {
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: calc(11.5px + var(--menu-text-offset));
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
@@ -64889,8 +65631,8 @@ select.composer__review-input {
   margin-left: auto;
   padding-left: 16px;
   color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
@@ -65640,7 +66382,7 @@ select.composer__review-input {
   gap: 6px;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.3;
   white-space: nowrap;
 }
@@ -65927,13 +66669,13 @@ select.composer__review-input {
   max-width: 64ch;
   margin: 0;
   color: var(--text-secondary);
-  font: 400 14px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 14px/1.55 var(--font-sans, sans-serif);
 }
 .get-started__fine {
   max-width: 72ch;
   margin: 0;
   color: var(--text-muted);
-  font: 400 11.5px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 11.5px/1.45 var(--font-sans, sans-serif);
 }
 .get-started code {
   font-family: var(--font-mono);
@@ -65988,7 +66730,7 @@ select.composer__review-input {
 }
 .get-started__agent-detail {
   color: var(--text-secondary);
-  font: 400 12px/1.35 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.35 var(--font-sans, sans-serif);
   overflow-wrap: anywhere;
 }
 .get-started__row-actions {
@@ -66064,7 +66806,7 @@ select.composer__review-input {
 .get-started__agent-note {
   margin: 0;
   color: var(--text-secondary);
-  font: 400 12px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.45 var(--font-sans, sans-serif);
 }
 .get-started__agent-link {
   align-self: flex-start;
@@ -66155,13 +66897,13 @@ select.composer__review-input {
 .get-started__project-path {
   overflow: hidden;
   color: var(--text-muted);
-  font: 400 11.5px/1.35 var(--font-mono);
+  font: var(--font-weight-regular) 11.5px/1.35 var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .get-started__project-meta {
   color: var(--text-secondary);
-  font: 400 12px/1.3 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.3 var(--font-sans, sans-serif);
   text-align: right;
   white-space: nowrap;
 }
@@ -66169,12 +66911,12 @@ select.composer__review-input {
 .get-started__notice {
   margin: 0;
   color: var(--status-warning-text);
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
 }
 .get-started__error {
   margin: 0;
   color: var(--danger-text);
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
 }
 .get-started__choices {
   display: grid;
@@ -66206,7 +66948,7 @@ select.composer__review-input {
   font: 600 13px/1.3 var(--font-sans, sans-serif);
 }
 .get-started__choice-detail {
-  font: 400 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans, sans-serif);
 }
 .get-started__footer {
   display: flex;
@@ -66217,7 +66959,7 @@ select.composer__review-input {
 }
 .get-started__hint {
   color: var(--text-muted);
-  font: 500 12px/1.2 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.2 var(--font-sans, sans-serif);
 }
 .get-started__btn {
   display: inline-flex;
@@ -66298,7 +67040,7 @@ select.composer__review-input {
 .get-started__dismiss-prose {
   margin: 0;
   color: var(--text-secondary);
-  font: 400 13px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.55 var(--font-sans, sans-serif);
 }
 .get-started__dismiss-actions {
   display: flex;
@@ -66400,7 +67142,7 @@ select.composer__review-input {
   margin: 0;
 }
 .onboarding-wizard__dismiss-modal-prose {
-  font: 400 13px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   margin: 0;
 }
@@ -66545,7 +67287,7 @@ select.composer__review-input {
   text-align: center;
 }
 .onboarding-wizard__sub {
-  font: 400 14px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 14px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   margin: 0;
   max-width: 720px;
@@ -66566,7 +67308,7 @@ select.composer__review-input {
   background: var(--bg-panel);
 }
 .onboarding-wizard__hint {
-  font: 500 12px/1 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1 var(--font-sans, sans-serif);
   color: var(--text-muted);
 }
 
@@ -66675,7 +67417,7 @@ select.composer__review-input {
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   padding: 12px 14px;
-  font: 400 13px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__bootstrap-confirm-points li strong {
@@ -66691,7 +67433,7 @@ select.composer__review-input {
   margin-top: 6px;
 }
 .onboarding-wizard__bootstrap-confirm-hint {
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-muted);
   text-align: center;
   margin: 4px 0 0 0;
@@ -66772,7 +67514,7 @@ select.composer__review-input {
   margin-bottom: 4px;
 }
 .onboarding-wizard__welcome-row-sub {
-  font: 400 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 
@@ -66843,12 +67585,12 @@ select.composer__review-input {
   overflow: hidden;
 }
 .onboarding-wizard__choice-desc {
-  font: 400 13px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   margin: 0;
 }
 .onboarding-wizard__choice-hint {
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-muted);
   border-top: 1px dashed var(--border-subtle);
   padding-top: 10px;
@@ -66983,7 +67725,7 @@ select.composer__review-input {
 .density-picker__desc {
   margin: 0;
   color: var(--text-secondary);
-  font: 400 13px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.5 var(--font-sans, sans-serif);
 }
 
 .density-picker__hint {
@@ -66991,7 +67733,7 @@ select.composer__review-input {
   padding-top: 10px;
   border-top: 1px dashed var(--border-subtle);
   color: var(--text-muted);
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
 }
 
 /* Codex profile diagrams */
@@ -67086,7 +67828,7 @@ select.composer__review-input {
   color: var(--text-primary);
 }
 .onboarding-wizard__codex-meta {
-  font: 500 9px/1.2 var(--font-mono);
+  font: var(--font-weight-medium) 9px/1.2 var(--font-mono);
   color: var(--text-muted);
   margin-top: 2px;
 }
@@ -67101,7 +67843,7 @@ select.composer__review-input {
   font-size: 13px;
 }
 .onboarding-wizard__codex-link--dashed {
-  font: 500 11px/1 var(--font-mono);
+  font: var(--font-weight-medium) 11px/1 var(--font-mono);
   color: var(--text-muted);
   letter-spacing: 0.05em;
   opacity: 0.7;
@@ -67213,7 +67955,7 @@ select.composer__review-input {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   border-radius: 8px;
-  font: 400 13px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 13px/1.55 var(--font-sans, sans-serif);
   color: var(--text-primary);
 }
 .onboarding-wizard__safety-multi-notice strong {
@@ -67240,7 +67982,7 @@ select.composer__review-input {
 .onboarding-wizard__safety-list li {
   position: relative;
   padding-left: 22px;
-  font: 400 14px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 14px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__safety-list li::before {
@@ -67340,14 +68082,14 @@ select.composer__review-input {
   transform: rotate(45deg);
 }
 .onboarding-wizard__safety-ack-text {
-  font: 500 13px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 13px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__safety-ack-text strong {
   color: var(--text-primary);
 }
 .onboarding-wizard__safety-fork-hint {
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-muted);
   width: 100%;
   text-align: center;
@@ -67435,11 +68177,11 @@ select.composer__review-input {
   padding: 3px 5px;
 }
 .onboarding-wizard__provider-notes {
-  font: 400 12px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.45 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__provider-meta {
-  font: 500 12px/1 var(--font-mono);
+  font: var(--font-weight-medium) 12px/1 var(--font-mono);
   color: var(--text-muted);
 }
 .onboarding-wizard__provider-risk {
@@ -67565,7 +68307,7 @@ select.composer__review-input {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 9px 12px;
-  font: 500 13px/1 var(--font-mono);
+  font: var(--font-weight-medium) 13px/1 var(--font-mono);
   color: var(--text-primary);
   width: 100%;
 }
@@ -67632,13 +68374,13 @@ select.composer__review-input {
   flex-shrink: 0;
 }
 .onboarding-wizard__profile-row-detail {
-  font: 400 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-muted);
   padding-left: 42px;
 }
 .onboarding-wizard__profile-row-detail--ok {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 .onboarding-wizard__profile-row-detail--error {
   color: var(--status-error);
@@ -67651,7 +68393,7 @@ select.composer__review-input {
   background: transparent;
   border: none;
   color: var(--text-muted);
-  font: 400 11px/1.2 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 11px/1.2 var(--font-sans, sans-serif);
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
@@ -67714,7 +68456,7 @@ select.composer__review-input {
   border-radius: 8px;
   background: var(--warning-surface, var(--bg-panel-elevated));
   color: var(--text-secondary);
-  font: 500 12px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.45 var(--font-sans, sans-serif);
 }
 .onboarding-wizard__advanced {
   background: var(--bg-panel-elevated);
@@ -67773,7 +68515,7 @@ select.composer__review-input {
   border-color: var(--border-strong);
 }
 .onboarding-wizard__field-sub {
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__field-error {
@@ -67791,7 +68533,7 @@ select.composer__review-input {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 9px 11px;
-  font: 500 12px/1.2 var(--font-mono);
+  font: var(--font-weight-medium) 12px/1.2 var(--font-mono);
   color: var(--text-primary);
   min-width: 0;
 }
@@ -67806,7 +68548,7 @@ select.composer__review-input {
   background: var(--bg-panel-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  font: 500 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   display: flex;
   align-items: center;
@@ -67891,7 +68633,7 @@ select.composer__review-input {
   padding: 8px 14px;
 }
 .onboarding-wizard__segmented-meta {
-  font: 500 10px/1 var(--font-mono);
+  font: var(--font-weight-medium) 10px/1 var(--font-mono);
   color: var(--text-muted);
   text-transform: lowercase;
 }
@@ -67955,7 +68697,7 @@ select.composer__review-input {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   color: var(--text-primary);
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
 }
 .onboarding-wizard__pairing-warning strong {
   color: var(--text-primary);
@@ -67968,7 +68710,7 @@ select.composer__review-input {
 .onboarding-wizard__pairing-warning-list {
   margin: 0 0 4px 0;
   padding-left: 20px;
-  font: 400 12px/1.55 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.55 var(--font-sans, sans-serif);
   color: var(--text-secondary);
   display: flex;
   flex-direction: column;
@@ -67997,7 +68739,7 @@ select.composer__review-input {
 }
 .onboarding-wizard__pairing-approve-text {
   flex: 1;
-  font: 500 13px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 13px/1.4 var(--font-sans, sans-serif);
   color: var(--text-primary);
 }
 .onboarding-wizard__pairing-approve-text strong {
@@ -68132,7 +68874,7 @@ select.composer__review-input {
   margin: 0 0 4px;
 }
 .onboarding-wizard__prereq-sub {
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__prereq-status {
@@ -68159,7 +68901,7 @@ select.composer__review-input {
   gap: 8px;
 }
 .onboarding-wizard__prereq-detail code {
-  font: 500 12px/1.4 var(--font-mono);
+  font: var(--font-weight-medium) 12px/1.4 var(--font-mono);
   color: var(--text-secondary);
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
@@ -68168,14 +68910,14 @@ select.composer__review-input {
   word-break: break-all;
 }
 .onboarding-wizard__prereq-paths summary {
-  font: 500 12px/1.3 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 12px/1.3 var(--font-sans, sans-serif);
   color: var(--text-muted);
   cursor: pointer;
   list-style: revert;
 }
 .onboarding-wizard__prereq-paths p {
   margin: 8px 0 0;
-  font: 400 11px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 11px/1.5 var(--font-sans, sans-serif);
   color: var(--text-muted);
 }
 .onboarding-wizard__prereq-paths ul {
@@ -68191,7 +68933,7 @@ select.composer__review-input {
   justify-content: space-between;
   gap: 12px;
   align-items: center;
-  font: 500 11px/1.3 var(--font-mono);
+  font: var(--font-weight-medium) 11px/1.3 var(--font-mono);
 }
 .onboarding-wizard__prereq-paths-reason {
   color: var(--text-muted);
@@ -68202,7 +68944,7 @@ select.composer__review-input {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   padding: 10px 12px;
-  font: 400 12px/1.5 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans, sans-serif);
   color: var(--text-secondary);
 }
 .onboarding-wizard__prereq-install ul {
@@ -68214,7 +68956,7 @@ select.composer__review-input {
   gap: 4px;
 }
 .onboarding-wizard__prereq-install code {
-  font: 500 11px/1.3 var(--font-mono);
+  font: var(--font-weight-medium) 11px/1.3 var(--font-mono);
   color: var(--text-primary);
   background: var(--bg-app);
   border: 1px solid var(--border-strong);
@@ -68229,7 +68971,7 @@ select.composer__review-input {
 /* Non-affiliation line under a surface that shows a vendor's name or mark. */
 .onboarding-wizard__trademark-note {
   margin: 0;
-  font: 400 11px/1.45 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 11px/1.45 var(--font-sans, sans-serif);
   color: var(--text-muted);
 }
 .onboarding-wizard__choices + .onboarding-wizard__trademark-note {
@@ -68259,10 +69001,10 @@ select.composer__review-input {
 }
 .onboarding-wizard__prereq-error {
   color: var(--danger-text);
-  font: 500 11px/1.35 var(--font-sans, sans-serif);
+  font: var(--font-weight-medium) 11px/1.35 var(--font-sans, sans-serif);
 }
 .onboarding-wizard__prereq-link {
-  font: 400 12px/1.4 var(--font-sans, sans-serif);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans, sans-serif);
   color: var(--text-muted);
 }
 .onboarding-wizard__prereq-link code {
@@ -68304,12 +69046,12 @@ select.composer__review-input {
   margin-bottom: 4px;
 }
 .rbac-callout__body {
-  font: 400 12.5px/1.5 var(--font-sans);
+  font: var(--font-weight-regular) 12.5px/1.5 var(--font-sans);
   color: var(--text-secondary);
   text-wrap: pretty;
 }
 .rbac-callout__body code {
-  font: 500 11.5px/1 var(--font-mono);
+  font: var(--font-weight-medium) 11.5px/1 var(--font-mono);
   color: var(--accent-bright);
   background: color-mix(in srgb, var(--text-primary) 4%, transparent);
   padding: 1px 5px;
@@ -68329,7 +69071,7 @@ select.composer__review-input {
   margin-bottom: 3px;
 }
 .rbac-banner__body {
-  font: 400 12px/1.5 var(--font-sans);
+  font: var(--font-weight-regular) 12px/1.5 var(--font-sans);
   color: var(--text-secondary);
 }
 
@@ -68381,7 +69123,7 @@ select.composer__review-input {
   display: inline-flex;
   align-items: center;
   gap: 12px;
-  font: 500 11px/1 var(--font-sans);
+  font: var(--font-weight-medium) 11px/1 var(--font-sans);
   color: var(--text-muted);
 }
 .rbac-legend__sw { display: inline-flex; align-items: center; gap: 5px; }
@@ -68476,7 +69218,7 @@ select.composer__review-input {
   flex: 1;
 }
 .rbac-col__count {
-  font: 500 10px/1 var(--font-mono);
+  font: var(--font-weight-medium) 10px/1 var(--font-mono);
   color: var(--text-muted);
   padding: 3px 7px;
   border-radius: 999px;
@@ -68595,7 +69337,7 @@ select.composer__review-input {
   overflow-wrap: break-word;
 }
 .rbac-node__sub {
-  font: 500 11px/1.3 var(--font-mono);
+  font: var(--font-weight-medium) 11px/1.3 var(--font-mono);
   color: var(--text-muted);
   margin-top: 2px;
   /* Wrap and clamp to three lines, with the full text on the element's
@@ -68720,7 +69462,7 @@ select.composer__review-input {
   text-transform: uppercase;
 }
 .rbac-reject__sub {
-  font: 500 11px/1.4 var(--font-sans);
+  font: var(--font-weight-medium) 11px/1.4 var(--font-sans);
   color: var(--text-secondary);
   margin-top: 2px;
 }
@@ -68752,7 +69494,7 @@ select.composer__review-input {
   margin-bottom: 6px;
 }
 .rbac-tip__lede {
-  font: 500 11px/1.4 var(--font-sans);
+  font: var(--font-weight-medium) 11px/1.4 var(--font-sans);
   color: var(--text-muted);
   margin-bottom: 8px;
 }
@@ -68762,12 +69504,12 @@ select.composer__review-input {
 }
 .rbac-tip__row {
   display: flex; align-items: center; gap: 8px;
-  font: 500 11.5px/1.2 var(--font-mono);
+  font: var(--font-weight-medium) 11.5px/1.2 var(--font-mono);
   color: var(--text-secondary);
 }
 .rbac-tip__row .rbac-tip__via {
   margin-left: auto;
-  font: 500 10px/1 var(--font-sans);
+  font: var(--font-weight-medium) 10px/1 var(--font-sans);
   color: var(--text-muted);
 }
 .rbac-tip__more {
@@ -68780,7 +69522,7 @@ select.composer__review-input {
 
 .rbac-empty {
   padding: 20px 12px;
-  font: 400 11.5px/1.5 var(--font-sans);
+  font: var(--font-weight-regular) 11.5px/1.5 var(--font-sans);
   color: var(--text-muted);
   text-align: center;
 }
@@ -68801,7 +69543,7 @@ select.composer__review-input {
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   color: var(--text-primary);
-  font: 400 12.5px/1.3 var(--font-sans);
+  font: var(--font-weight-regular) 12.5px/1.3 var(--font-sans);
 }
 .rbac-editor__perms {
   display: grid;
@@ -68810,7 +69552,7 @@ select.composer__review-input {
 }
 .rbac-perm-check {
   display: flex; align-items: center; gap: 7px;
-  font: 400 12px/1.4 var(--font-sans);
+  font: var(--font-weight-regular) 12px/1.4 var(--font-sans);
   color: var(--text-secondary);
 }
 .rbac-perm-check.is-danger .rbac-perm-check__label { color: var(--danger-text); }
@@ -68820,7 +69562,7 @@ select.composer__review-input {
   border-radius: 8px;
   border: 1px solid var(--danger-border);
   background: var(--danger-soft);
-  font: 400 11.5px/1.5 var(--font-sans);
+  font: var(--font-weight-regular) 11.5px/1.5 var(--font-sans);
   color: var(--text-secondary);
 }
 .rbac-editor__ack code { font-size: 11px; color: var(--text-primary); }
@@ -69047,6 +69789,8 @@ select.composer__review-input {
 .settings-section__body > .federation-connections {
   margin: 0;
   padding: 14px 18px;
+  font-size: 13px;
+  line-height: 1.45;
 }
 .federation-connections ul { margin: 6px 0; padding-left: 18px; max-height: 240px; overflow-y: auto; }
 .federation-connections li:where(:not(:first-child)) { margin-top: 10px; }
@@ -69067,7 +69811,7 @@ select.composer__review-input {
 .federation-status-control__body .federation-connections { margin: 0; font-size: 12px; }
 .federation-status-control__menu-anchor { position: relative; }
 .federation-status-control__menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 2; display: flex; flex-direction: column; width: 260px; padding: 5px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-panel-elevated); box-shadow: var(--shadow-popover); }
-.federation-status-control__menu-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary); font: 500 12px/1.3 var(--font-sans, sans-serif); text-align: left; cursor: pointer; }
+.federation-status-control__menu-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary); font: var(--font-weight-medium) calc(12px + var(--menu-text-offset))/1.3 var(--font-sans, sans-serif); text-align: left; cursor: pointer; }
 .federation-status-control__menu-item:hover:not(:disabled), .federation-status-control__menu-item:focus-visible { background: var(--surface-overlay-hover); }
 /* The focused item is the one Enter takes; the ring keeps it apart from the hovered one. */
 .federation-status-control__menu-item:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
@@ -69099,7 +69843,7 @@ select.composer__review-input {
 .federation-sky__body:hover, .federation-sky__body:focus-visible { z-index: 1; border-color: var(--border-strong); background: var(--bg-panel-hover); color: var(--text-primary); box-shadow: 0 3px 8px var(--shadow-tint-faint); }
 .federation-sky__body--online:hover, .federation-sky__body--online:focus-visible { border-color: var(--accent); }
 .federation-sky__body:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-.federation-sky__body--more { padding: 0 8px; font-weight: 500; }
+.federation-sky__body--more { padding: 0 8px; font-weight: var(--font-weight-medium); }
 /* Only the host gives way: the profile is the one thing that tells two
    profiles on a machine apart, and the tag and dot are a few px. */
 .federation-sky__host { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -69123,13 +69867,13 @@ select.composer__review-input {
 .federation-traffic:disabled { cursor: default; }
 .federation-traffic__head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .federation-traffic__title { font-size: 12px; font-weight: 600; }
-.federation-traffic__nums { display: flex; gap: 10px; color: var(--text-secondary); font: 500 10.5px/1.2 var(--font-mono); font-variant-numeric: tabular-nums; }
+.federation-traffic__nums { display: flex; gap: 10px; color: var(--text-secondary); font: var(--font-weight-medium) 10.5px/1.2 var(--font-mono); font-variant-numeric: tabular-nums; }
 .federation-traffic__sent { color: var(--accent-bright); }
 .federation-traffic__bars { display: block; width: 100%; height: 44px; }
 .federation-traffic__axis { stroke: var(--border-strong); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .federation-traffic__up { fill: var(--accent); }
 .federation-traffic__down { fill: var(--text-muted); }
-.federation-traffic__axis-labels { display: flex; justify-content: space-between; color: var(--text-muted); font: 500 9.5px/1.2 var(--font-mono); }
+.federation-traffic__axis-labels { display: flex; justify-content: space-between; color: var(--text-muted); font: var(--font-weight-medium) 9.5px/1.2 var(--font-mono); }
 .federation-traffic:hover:not(:disabled) .federation-traffic__axis-labels > span:nth-child(2) { color: var(--accent-bright); }
 /* This report owns its scroll area; the shared Activity chrome stays outside it. */
 .federation-activity-content { display: block; overflow: auto; }
@@ -69145,7 +69889,7 @@ select.composer__review-input {
 .federation-activity__head > [role="status"] { flex-basis: 100%; font-size: 12px; }
 .federation-activity__peers { margin-bottom: 10px; }
 .federation-chip[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-soft); }
-.federation-chip--all { padding: 0 9px; font-weight: 500; }
+.federation-chip--all { padding: 0 9px; font-weight: var(--font-weight-medium); }
 .federation-activity__controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .federation-activity__controls .usage-segmented button { cursor: pointer; }
 .federation-activity__controls .usage-segmented button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
@@ -69165,7 +69909,7 @@ select.composer__review-input {
 .federation-activity__selection { fill: var(--text-secondary); opacity: 0.15; pointer-events: none; }
 .federation-activity__chart-detail { min-height: 20px; margin-top: 6px; font-size: 12px; color: var(--text-secondary); }
 .federation-activity__chart-detail [role="tooltip"] strong { margin-right: 12px; }
-.federation-activity__chart figcaption .federation-activity__muted { font-weight: 400; }
+.federation-activity__chart figcaption .federation-activity__muted { font-weight: var(--font-weight-regular); }
 .federation-activity__axis { stroke: var(--border-strong); }
 .federation-activity__minute { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 14px 0 0; }
 .federation-activity__minute > div { padding: 6px 10px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--bg-panel); }
@@ -69364,8 +70108,8 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
      rows that say `font: inherit` — and slots with no weight of their own,
      like `__row-path` — get list typography wherever the panel is mounted. */
   color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 400;
+  font-size: calc(13px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
 }
 
 /* No fixed cap: `placePanel` measures what the viewport actually allows and
@@ -69385,9 +70129,9 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
    (docs/design/automation-surfaces-v1) was measured against, while the
    composer pickers it shares `.project-picker__row` with use 30px rows. */
 .messaging-surface-picker__panel .project-picker__row {
-  min-height: 38px;
+  min-height: calc(38px + var(--menu-row-offset));
   padding: 7px 10px;
-  font-size: 14px;
+  font-size: calc(14px + var(--menu-text-offset));
   line-height: 1.35;
 }
 
@@ -69400,7 +70144,7 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
   justify-content: center;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: calc(13px + var(--menu-text-offset));
 }
 
 /* `.project-picker__row-name` caps at 160px, which is right inside a ~420px
@@ -69438,8 +70182,8 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
    600, and a heavy context would read as part of the name. */
 .messaging-surface-picker__context {
   color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 400;
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: var(--font-weight-regular);
 }
 
 /* A zero basis lays it out from what the name and ID leave over, so it is
@@ -69464,7 +70208,7 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
 .messaging-surface-picker__seen {
   flex: 0 0 auto;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
   font-variant-numeric: tabular-nums;
 }
 
@@ -69501,7 +70245,7 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
 .usage-workspace :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 .usage-workspace p { line-height: 1.5; }
 .usage-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-.usage-subtle { color: var(--text-muted); font-weight: 400; }
+.usage-subtle { color: var(--text-muted); font-weight: var(--font-weight-regular); }
 .usage-eyebrow { color: var(--text-muted); font-size: 10px; font-weight: 650; letter-spacing: 0.09em; text-transform: uppercase; }
 .usage-link { padding: 0; border: 0; background: transparent; color: var(--accent); font-size: 10px; }
 .usage-link:hover { text-decoration: underline; }
@@ -69671,7 +70415,7 @@ button.usage-overview__table-row:is(.is-dimmed, .is-excluded) :is(.usage-overvie
 .usage-band__accounts { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .usage-account { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .usage-account__name { align-self: flex-start; display: flex; gap: 8px; align-items: baseline; padding: 2px 6px; margin-left: -6px; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); font-size: 11px; font-weight: 600; }
-.usage-account__name span { color: var(--text-muted); font-weight: 400; text-transform: none; }
+.usage-account__name span { color: var(--text-muted); font-weight: var(--font-weight-regular); text-transform: none; }
 .usage-account__name:hover { background: var(--bg-panel-hover); }
 .usage-account.is-focused .usage-account__name { color: var(--text-primary); box-shadow: inset 2px 0 var(--accent); }
 .usage-account__limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 24px; }
@@ -69978,7 +70722,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   min-height: 26px;
   padding: 0 10px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 /* Text-weight action: sits inline beside a button or under a row without
@@ -69992,7 +70736,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .pr-activity__link:hover {
@@ -70132,7 +70876,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .pr-activity__filter b {
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .pr-activity__filter-clear {
@@ -70326,6 +71070,62 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 /* Keep the window-owned panels in the thread column's flex layout. */
 .thread-terminal-slot { display: contents; }
 
+/* The right dock (Settings → General → Appearance → Terminal position): a
+   second flex child of `.thread-view__layout`, after the chat column, so it
+   sits left of the context rail's reserved gutter and never under the rail.
+   `useThreadTerminalDock` writes its width, already fitted to leave the chat
+   400px, as `--thread-terminal-side-width` on `.thread-view`. Closed, or while
+   the terminal docks at the bottom, the slot takes no box at all. */
+.thread-terminal-side { display: contents; }
+.thread-terminal-side.is-open {
+  position: relative;
+  display: flex;
+  /* Shrinkable, though the fitted width never needs it: a window shrinks a
+     frame before the width is fitted again, and a fixed basis would run the
+     terminal under the rail for that frame. */
+  flex: 0 1 var(--thread-terminal-side-width, 480px);
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.thread-terminal-side .thread-terminal-panel {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  border-top: 0;
+  border-left: 1px solid var(--border-subtle);
+}
+/* The right terminal's grip lies over its left border, the way the bottom
+   one lies over the top border, and covers only the shell's left padding. */
+.thread-terminal-panel > .integrated-terminal__resize-handle.is-vertical {
+  top: 0;
+  right: auto;
+  bottom: 0;
+  left: -1px;
+  width: 8px;
+  height: auto;
+  border-top: 0;
+  border-left: 1px solid transparent;
+  cursor: col-resize;
+}
+.thread-terminal-panel > .integrated-terminal__resize-handle.is-vertical:hover {
+  border-left-color: var(--border-strong);
+}
+/* Maximized at the right: the terminal paints over the whole chat column and
+   keeps its own footprint, so the chat never rewraps under it (its basis is
+   the layout's content box, and the negative margin hands back all of that
+   but the terminal's width). The chat column hides so focus and assistive
+   technology skip what the terminal covers; ⌘J and ⇧⌘J still reach it. */
+.thread-view__layout[data-terminal-maximized] > .thread-terminal-side.is-open {
+  z-index: 3;
+  flex-basis: 100%;
+  margin-left: calc(var(--thread-terminal-side-width, 480px) - 100%);
+}
+.thread-view__layout[data-terminal-maximized] > .thread-view__primary {
+  visibility: hidden;
+}
+
 /* Thread terminals: one shell canvas plus a 40px strip of session tiles. The
    strip's rail flies out over the shell with names, so the shell never gives
    up more than the strip and never reflows when the names show. */
@@ -70370,6 +71170,130 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   outline-offset: -2px;
 }
 .thread-terminal-panel svg { display: block; width: 14px; height: 14px; }
+
+/* Thread column fit (features/thread-detail/thread-column-fit.ts). While the
+   terminal is open, the transcript keeps a third of the column and at least
+   eight lines. `useThreadColumnFit` writes the steps the other parts give up
+   to `data-column-fit` on `.thread-view__primary`, in this order: the tray
+   becomes a strip, the draft caps at five lines, the terminal paints below
+   its remembered height (`--thread-terminal-fit-max`), and, while focus is in
+   the terminal, the draft folds to a two-line peek. The part with focus
+   never gives up height. */
+.thread-view__primary[data-column-fit~="tray"] .composer__attachments {
+  /* One row of 32px chips. 10px of top padding keeps the remove cookie's
+     overhang and ring, as in the full tray; the row scrolls past one line. */
+  max-height: 46px;
+  gap: 12px;
+}
+.thread-view__primary[data-column-fit~="tray"] .composer__attachment {
+  gap: 0;
+}
+.thread-view__primary[data-column-fit~="tray"] :is(
+  .composer__attachment-thumb,
+  .composer__attachment-open,
+  .composer__attachment-preview,
+  .composer__pdf-preview-placeholder
+) {
+  width: 32px;
+  height: 32px;
+}
+.thread-view__primary[data-column-fit~="tray"] .composer__pdf-preview-placeholder {
+  padding: 2px;
+}
+.thread-view__primary[data-column-fit~="tray"] :is(
+  .composer__attachment-chips,
+  .composer__pdf-preview-label,
+  .composer__pdf-preview-placeholder-label,
+  .composer__pdf-preview-action
+) {
+  display: none;
+}
+.thread-view__primary[data-column-fit~="tray"] .composer__attachment-remove {
+  top: -5px;
+  right: -5px;
+  width: 16px;
+  height: 16px;
+}
+.thread-view__primary[data-column-fit~="tray"] .composer__attachment-remove svg {
+  width: 10px;
+  height: 10px;
+}
+
+.thread-view__primary[data-column-fit~="draft"] .composer-tiptap-input {
+  max-height: min(280px, 34vh, calc(round(down, var(--editor-text-size) * 1.6, 1px) * 5 + 26px));
+}
+
+.thread-view__primary[data-column-fit~="terminal"] .thread-terminal-panel {
+  max-height: var(--thread-terminal-fit-max, none);
+}
+
+/* The peek: the draft's first two lines, faded, with the tray hidden (the
+   pill counts what it holds). Focus never sits in a peeked draft: the column
+   unfolds the moment the composer takes focus. */
+.thread-view__primary[data-column-fit~="peek"] .composer-tiptap-input {
+  max-height: calc(round(down, var(--editor-text-size) * 1.6, 1px) * 2 + 26px);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, var(--text-primary) 55%, transparent);
+  mask-image: linear-gradient(to bottom, var(--text-primary) 55%, transparent);
+}
+.thread-view__primary[data-column-fit~="peek"] .composer__attachments {
+  display: none;
+}
+/* The peek's one control: what the fold hides, and the way back into it.
+   It stays mounted and shows only while the column folds the draft, so it
+   comes and goes in the same frame as the fold. */
+.composer__peek {
+  display: none;
+  padding: 0 12px 2px;
+}
+.thread-view__primary[data-column-fit~="peek"] .composer__peek {
+  display: flex;
+}
+.composer__peek-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font: inherit;
+  font-size: var(--control-text-size);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.composer__peek-button:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.composer__peek-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Maximized: the terminal takes the column, the transcript keeps its last
+   three lines (still glued to the latest reply), and the draft peeks. */
+.thread-view__primary[data-terminal-maximized] > .transcript-panel {
+  flex: 0 0 calc(var(--transcript-text-size) * 1.6 * 3 + 20px);
+}
+.thread-view__primary[data-terminal-maximized] .thread-terminal-panel {
+  height: auto;
+  max-height: none;
+  flex: 1 1 auto;
+}
+
+/* A transcript under ten lines tall: rows that pin over the text stand down.
+   The answer's copy row stays at the answer's end instead of covering the
+   last visible line, and the jump-to-latest button moves off the reading
+   column to the right edge. */
+.thread-view__primary[data-transcript-short] .transcript-message .transcript-message__answer-actions {
+  position: static;
+}
+.thread-view__primary[data-transcript-short] .transcript-list__scroll-bottom {
+  right: 16px;
+  left: auto;
+  transform: none;
+}
 
 .thread-terminal-panel__sidebar {
   position: relative;
@@ -70429,7 +71353,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0.12em;
   text-transform: uppercase;
 }
@@ -70507,7 +71431,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   color: var(--text-secondary);
-  font: 500 11px var(--font-mono);
+  font: var(--font-weight-medium) 11px var(--font-mono);
 }
 .thread-terminal-panel__row[aria-selected="true"] .thread-terminal-panel__tile {
   border-color: var(--accent-border);
@@ -70569,6 +71493,47 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 .thread-terminal-panel__close.is-shown, .thread-terminal-panel__close:focus-visible { opacity: 1; }
 .thread-terminal-panel__close svg { width: 12px; height: 12px; }
+/* The dock button closes the strip: the glyph shows where a press moves the
+   terminal. A right dock the window is too narrow for marks the Right glyph,
+   so the fallback shows even with the rail folded. */
+.thread-terminal-panel__dock {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 40px;
+  flex-shrink: 0;
+  align-items: center;
+  width: 100%;
+  height: 30px;
+  margin-top: auto;
+  padding: 0;
+  text-align: left;
+}
+/* Outranks `.thread-terminal-panel button`'s `border: 0`. */
+.thread-terminal-panel .thread-terminal-panel__dock {
+  border-top: 1px solid var(--border-subtle);
+}
+.thread-terminal-panel__rail:not(.is-open) .thread-terminal-panel__dock {
+  grid-template-columns: 0 40px;
+}
+.thread-terminal-panel__dock:hover { background: var(--bg-panel-hover); }
+.thread-terminal-panel__dock-text {
+  min-width: 0;
+  padding-left: 12px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thread-terminal-panel__dock.is-fell-back .thread-terminal-panel__dock-text {
+  color: var(--status-warning-text);
+}
+.thread-terminal-panel__dock .thread-terminal-panel__tile { border-color: transparent; }
+.thread-terminal-panel__dock .thread-terminal-panel__tile > svg { width: 14px; height: 14px; }
+.thread-terminal-panel__tile > .thread-terminal-panel__dot.is-fell-back {
+  background: var(--status-warning);
+}
+
 .thread-terminal-panel__rename {
   position: absolute;
   top: calc(var(--row-index, 0) * 30px + 4px);
@@ -70663,7 +71628,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .terminal-menu__item {
   display: flex;
   width: 100%;
-  min-height: 28px;
+  min-height: calc(28px + var(--menu-row-offset));
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -70674,7 +71639,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-primary);
   cursor: pointer;
   font: inherit;
-  font-size: 12.5px;
+  font-size: calc(12.5px + var(--menu-text-offset));
   line-height: 1.3;
   text-align: left;
 }
@@ -70694,7 +71659,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .terminal-menu__item.is-danger { color: var(--danger-text); }
 .terminal-menu__item kbd {
   color: var(--text-subtle);
-  font: 500 10.5px var(--font-mono);
+  font: var(--font-weight-medium) calc(10.5px + var(--menu-text-offset)) var(--font-mono);
 }
 .terminal-menu__separator {
   height: 1px;
@@ -70828,7 +71793,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   background: var(--bg-panel-elevated);
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
@@ -70971,7 +71936,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .review-status__reason {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .review-status__state[data-status="dismissed"],
@@ -71039,7 +72004,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   gap: 5px;
   padding: 0 9px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -71313,7 +72278,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .todo-model-picker__detail {
   flex: none;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: calc(11px + var(--menu-text-offset));
 }
 
 /* Section heads, Custom and the footnote share the rows' text column. */
@@ -71334,8 +72299,8 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   margin: 6px 0 0;
   color: var(--text-muted);
   font-family: var(--font-sans);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: calc(11px + var(--menu-text-offset));
+  line-height: calc(16px + var(--menu-text-offset));
 }
 
 .todo-model-picker__error {
@@ -71502,7 +72467,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -71731,7 +72696,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   margin-right: auto;
   color: var(--accent-bright);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   line-height: 17px;
 }
 
@@ -71874,7 +72839,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   padding: 0 11px;
   font: inherit;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
@@ -71909,7 +72874,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
   font: inherit;
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -72221,7 +73186,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-muted);
   font-family: inherit;
   font-size: 11px;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 .thread-maintenance__summary.is-failed {
@@ -72338,7 +73303,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .thread-maintenance__row-title.is-path {
   font-family: var(--font-mono);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   overflow-wrap: anywhere;
 }
 
@@ -72347,7 +73312,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-maintenance__row-meta {
@@ -72358,7 +73323,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 
 .thread-maintenance__lead-text {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .thread-maintenance__lead-text.is-ok {
@@ -72395,7 +73360,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
   font: inherit;
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
 }
 
@@ -73526,7 +74491,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   font: inherit;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .agent-memory-editor .agent-memory-editor__text {
@@ -73701,7 +74666,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-guardian-review__meta {
   color: var(--status-warning-text);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 
@@ -73754,7 +74719,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-guardian-review__approved {
   color: var(--success-text);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-guardian-review__error {
@@ -73800,7 +74765,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-muted);
   font: inherit;
   font-size: calc(var(--transcript-text-size) - 1px);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   text-align: start;
   cursor: pointer;
@@ -73823,19 +74788,27 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   transform: rotate(45deg);
 }
 
-.transcript-reasoning__static {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 24px;
-  color: var(--text-muted);
-  font-size: calc(var(--transcript-text-size) - 1px);
-  font-variant-numeric: tabular-nums;
+.transcript-reasoning--pending {
+  width: 100%;
+}
+
+.transcript-reasoning__toggle--pending {
+  flex: none;
+  margin-inline: -4px;
+  margin-block: -2px;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: var(--font-weight-regular);
+}
+
+.transcript-reasoning--pending .transcript-reasoning__label {
+  font-weight: inherit;
 }
 
 .transcript-reasoning__label {
   flex: none;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-reasoning__preview {
@@ -73845,7 +74818,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   white-space: nowrap;
   color: var(--text-subtle);
   font-size: calc(var(--transcript-text-size) - 1.5px);
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
 }
 
 /* The live box and the expanded body share one inset panel. The live box
@@ -73973,7 +74946,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   background: var(--bg-panel);
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-image-generation__path {
@@ -74232,7 +75205,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .details-artifacts__list {

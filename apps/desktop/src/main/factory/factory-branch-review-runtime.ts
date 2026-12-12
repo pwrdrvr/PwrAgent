@@ -3,7 +3,7 @@ import type { DesktopFederationRuntime } from "../federation/federation-runtime"
 import { getProcessRuntimeIdentity } from "../profile";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { createFactoryAdmissionStorage, createFactoryBranchReviewStorage } from "../storage/factory-admission-storage";
-import { registeredFactoryProject } from "./factory-local-authority";
+import { localFactoryOwner, registeredFactoryProject } from "./factory-local-authority";
 import { FactoryBranchReview } from "./factory-branch-review";
 import { matchesFactoryOrigin } from "./factory-repository";
 
@@ -13,11 +13,7 @@ export function createOwnerFactoryBranchReview(
   const admission = createFactoryAdmissionStorage();
   return new FactoryBranchReview({
     admission: (subject) => admission.read(subject),
-    owner: () => {
-      const instanceId = federation.knownLocalInstanceId();
-      const machineId = instanceId && federation.factoryExecutorHost(instanceId)?.machineId;
-      return instanceId && machineId && leaseHeld() ? { instanceId, machineId } : undefined;
-    },
+    owner: () => localFactoryOwner(federation, leaseHeld),
     project: registeredFactoryProject,
     originMatches: matchesFactoryOrigin,
     threadReady: async ({ target }) => {

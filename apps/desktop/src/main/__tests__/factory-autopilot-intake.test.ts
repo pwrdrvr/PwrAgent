@@ -259,7 +259,7 @@ describe("Unified multi-tracker intake -> Jev triage -> DAG -> delivery-loop pip
       expect(writes.commits).toBe(0);
       expect(previewSnap.linearConnected).toBe(false);
       expect(previewSnap.githubConnected).toBe(true);
-      expect(previewSnap.availableTrackers).toEqual({ local: true, github: true, linear: false });
+      expect(previewSnap.availableTrackers).toEqual({ local: true, github: true, linear: false, atlassian: false });
       expect(previewSnap.issues.map((i) => i.key)).toEqual(
         expect.arrayContaining(["#50", "#51", "CI-888"]),
       );

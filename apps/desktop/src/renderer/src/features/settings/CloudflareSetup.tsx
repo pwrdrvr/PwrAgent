@@ -488,7 +488,7 @@ export function CloudflareSetup(props: Props) {
     <AutomationFlow caption="The file names the endpoint and carries a one-time enrollment invite" />
     <AutomationStage verb="Open" title="Connect with the file">
       <p>PwrAgent connects to the Cloudflare-protected endpoint configured by your gateway operator. It decrypts the file, installs the credential it carries — or opens your browser to sign in, if the endpoint uses sign-in — and enrolls this profile with the gateway.</p>
-      <SettingsField label="Transfer password" control={field("Cloudflare client import password", password, setPassword, "Password from the gateway", { secret: true })} />
+      <SettingsField layout="trailing" label="Transfer password" control={field("Cloudflare client import password", password, setPassword, "Password from the gateway", { secret: true })} />
       <div className="settings-button-row">
         {action("Open client setup file", { action: "import-client", password }, "Decrypting client setup and connecting…", true, !password)}
       </div>
@@ -615,9 +615,9 @@ export function CloudflareSetup(props: Props) {
                   {mtls ? link("Allowed CA signature algorithms", "signature-algorithms") : link("Service token documentation", "service-token-docs")}
                 </div>
               </details>
-              <SettingsField label="Account ID" control={field("Cloudflare account ID", accountId, setAccountId, "32-character account ID", { locked: created })} />
-              <SettingsField label="Zone ID" control={field("Cloudflare zone ID", zoneId, setZoneId, "32-character zone ID", { locked: created })} />
-              <SettingsField label="API token" sub="Not saved to disk." control={field("Cloudflare setup API token", token, setToken, "Paste scoped API token", { secret: true })} />
+              <SettingsField layout="trailing" label="Account ID" control={field("Cloudflare account ID", accountId, setAccountId, "32-character account ID", { locked: created })} />
+              <SettingsField layout="trailing" label="Zone ID" control={field("Cloudflare zone ID", zoneId, setZoneId, "32-character zone ID", { locked: created })} />
+              <SettingsField layout="trailing" label="API token" sub="Not saved to disk." control={field("Cloudflare setup API token", token, setToken, "Paste scoped API token", { secret: true })} />
               <div className="settings-button-row">
                 {action("Connect Cloudflare", { action: "connect", token, accountId, zoneId, gate: effectiveGate }, "Checking account and permissions…", true, connectMissing.length > 0)}
                 {created ? null : saveDraft("account")}
@@ -663,7 +663,7 @@ export function CloudflareSetup(props: Props) {
               </div> : null}
               {listenerNotice}
               {oauth ? <>
-                <SettingsField label="Who can sign in" sub="One email per line. A removed person&rsquo;s PwrAgent disconnects at its next access refresh, within 15 minutes; revoke their peer in Federation to end the session now."
+                <SettingsField layout="stacked" label="Who can sign in" sub="One email per line. A removed person&rsquo;s PwrAgent disconnects at its next access refresh, within 15 minutes; revoke their peer in Federation to end the session now."
                   control={<textarea className="settings-input settings-input--multiline" aria-label="People who can sign in" value={allowlistText} rows={3}
                     onChange={(event) => setAllowlistText(event.target.value)} spellCheck={false} disabled={disabled} />} />
                 <div className="settings-button-row">
@@ -684,11 +684,11 @@ export function CloudflareSetup(props: Props) {
                 {portMoved ? <p><strong>The gateway listener moved to {livePort}.</strong> The tunnel was set up for 127.0.0.1:{status?.listenPort}; resuming moves it to {livePort}.</p> : null}
                 <p>Resume to finish with these, or start over to delete exactly these and begin again. Nothing else in the account is touched.</p>
               </div> : null}
-              <SettingsField label="Public hostname" sub={status?.zoneName
+              <SettingsField layout="trailing" label="Public hostname" sub={status?.zoneName
                 ? `A new name directly under ${status.zoneName}. Existing DNS records and Access policies are never changed.`
                 : "A new name directly under your domain, such as federation.example.com. Existing DNS records and Access policies are never changed."}
                 control={field("Cloudflare public hostname", hostname, setHostname, status?.zoneName ? `A new name under ${status.zoneName}` : "federation.example.com", { locked: created })} />
-              {oauth ? <SettingsField label="Who can sign in" sub="One email per line. Each must match the email the person’s login method reports."
+              {oauth ? <SettingsField layout="stacked" label="Who can sign in" sub="One email per line. Each must match the email the person’s login method reports."
                 control={<textarea className="settings-input settings-input--multiline" aria-label="People who can sign in" value={emailsText} rows={3}
                   placeholder="you@example.com" onChange={(event) => setEmailsText(event.target.value)} spellCheck={false} disabled={disabled || created} />} /> : null}
               <p>Creating the endpoint uses this profile&rsquo;s saved listener, {listenHost}:{port}; to use another port, change it in Configuration and save it first.{modeChange} PwrAgent then creates {oauth ? "the gateway’s validation token, an Access application with sign-in and an email allowlist," : mtls ? "a private certificate authority, an Access application with a certificate-only policy," : "the gateway’s validation token, an Access application with a token-only policy,"} and a tunnel — and publishes {hostname.trim() || "the hostname"} only after reading the policy back.</p>
@@ -735,10 +735,10 @@ export function CloudflareSetup(props: Props) {
               <p>{oauth
                 ? "The setup file holds this endpoint and a one-time enrollment invite — no credential. The person opens it on their machine and signs in with an allowed email. Saving this file does not need a Cloudflare API token."
                 : `The setup file holds this endpoint, a one-time enrollment invite, and a new 90-day ${mtls ? "client certificate" : "service token"} for that client alone. Move it any way you like; it is encrypted with the transfer password.`}</p>
-              <SettingsField label="Client name" sub="Shown in this list and in Federation." control={field("Cloudflare client name", label, setLabel, "Travel laptop")} />
-              <SettingsField label="Transfer password" sub="At least 12 characters. Send it separately from the file."
+              <SettingsField layout="trailing" label="Client name" sub="Shown in this list and in Federation." control={field("Cloudflare client name", label, setLabel, "Travel laptop")} />
+              <SettingsField layout="trailing" label="Transfer password" sub="At least 12 characters. Send it separately from the file."
                 control={field("Cloudflare client transfer password", password, setPassword, "Password for the encrypted setup file", { secret: true })} />
-              <SettingsField label="Invite expires after" sub="The client must open the file within this window."
+              <SettingsField layout="trailing" label="Invite expires after" sub="The client must open the file within this window."
                 control={<select className="settings-select" aria-label="Invite lifetime" value={inviteHours} disabled={disabled}
                   onChange={(event) => setInviteHours(Number(event.target.value))}>
                   {INVITE_HOURS.map((hours) => <option key={hours} value={hours}>{hours === 1 ? "1 hour" : `${hours} hours`}</option>)}

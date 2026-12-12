@@ -71,7 +71,7 @@ export function resolveNavigationReadErrorNotices(params: {
     const failures = [...errors.values()];
     const local = failures.some(({ instanceId }) => !instanceId);
     const remoteOwners = new Set(failures.flatMap(({ instanceId }) => instanceId ? [instanceId] : []));
-    const remote = [...remoteOwners].map((instanceId) => ({ instanceId, label: labels.get(instanceId) ?? instanceId }));
+    const remote = [...remoteOwners].map((instanceId) => ({ instanceId, label: labels.get(instanceId) ?? "Unknown peer" }));
     const facts = [
       ...(local ? [{ label: "Instance", value: "This instance" }] : []),
       ...(remote.length ? [{ label: remote.length === 1 ? "Federation instance" : "Federation instances",

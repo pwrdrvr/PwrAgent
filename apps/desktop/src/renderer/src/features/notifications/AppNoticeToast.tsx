@@ -20,6 +20,7 @@ import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { copyTextAsCodeBlock } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { useFederationErrorText } from "../../lib/federation-display-label";
 import { useThreadLinks, type ResolvedThreadLink } from "../../lib/thread-links";
 import { statusPulseRef } from "../../lib/status-pulse";
 import { PullRequestLinkChip } from "../pr-status/PullRequestLinkChip";
@@ -203,6 +204,7 @@ export function AppNoticeToast(props: {
   onSuppressCodexWarning?: (id: string) => Promise<boolean>;
 }) {
   const threadLinks = useThreadLinks();
+  const errorText = useFederationErrorText();
   const [hovered, setHovered] = useState(false);
   const [keyboardFocused, setKeyboardFocused] = useState(false);
   const pointerInitiated = useRef(false);
@@ -374,6 +376,10 @@ export function AppNoticeToast(props: {
             : props.notice.tone === "error"
               ? "error"
               : "neutral";
+  const display = props.notice.tone === "error" || props.notice.tone === "warning" || props.notice.status?.state === "error"
+    ? errorText : (value: string) => value;
+  const message = props.notice.messageContent ?? display(props.notice.message);
+  const statusLabel = props.notice.status && display(props.notice.status.label);
   const facts = props.notice.facts ?? [];
   const fixedShape = props.notice.fixedShape;
   const minimized = props.notice.minimize?.minimized === true;
@@ -421,7 +427,7 @@ export function AppNoticeToast(props: {
           aria-hidden="true"
           ref={pulsing ? statusPulseRef : undefined}
         />
-        <p className="app-notice-toast__title">{minimized ? props.notice.minimize?.title : props.notice.title}</p>
+        <p className="app-notice-toast__title">{minimized ? props.notice.minimize?.title : display(props.notice.title)}</p>
         <div className="app-notice-toast__actions">
           {props.notice.minimize ? (
             <button
@@ -469,7 +475,7 @@ export function AppNoticeToast(props: {
             data-state={props.notice.status?.state}
             onPointerOver={nameCutText}
           >
-            {props.notice.status?.label ?? props.notice.messageContent ?? props.notice.message}
+            {statusLabel ?? message}
           </p>
         ) : (
           <>
@@ -478,14 +484,14 @@ export function AppNoticeToast(props: {
                 className="app-notice-toast__status"
                 data-state={props.notice.status.state}
               >
-                {props.notice.status.label}
+                {statusLabel}
               </p>
             ) : null}
-            <p className="app-notice-toast__message">{props.notice.messageContent ?? props.notice.message}</p>
+            <p className="app-notice-toast__message">{message}</p>
           </>
         )}
         {!threadChip && props.notice.detail ? (
-          <p className="app-notice-toast__detail">{props.notice.detail}</p>
+          <p className="app-notice-toast__detail">{display(props.notice.detail)}</p>
         ) : null}
         {threadChip || pullRequest ? (
           <div className="app-notice-toast__thread-link">
@@ -511,8 +517,8 @@ export function AppNoticeToast(props: {
               <div key={fact.label} className="app-notice-toast__fact">
                 <dt>{fact.label}</dt>
                 {fixedShape
-                  ? <dd className="tooltip-target" onPointerOver={nameCutText}>{fact.value}</dd>
-                  : <dd>{fact.value}</dd>}
+                  ? <dd className="tooltip-target" onPointerOver={nameCutText}>{display(fact.value)}</dd>
+                  : <dd>{display(fact.value)}</dd>}
               </div>
             ))}
           </dl>
@@ -532,7 +538,7 @@ export function AppNoticeToast(props: {
               data-state={props.notice.status?.state}
               onPointerOver={nameCutText}
             >
-              {props.notice.status?.label ?? props.notice.messageContent ?? props.notice.message}
+              {statusLabel ?? message}
             </p>
           </div>
         ) : null}

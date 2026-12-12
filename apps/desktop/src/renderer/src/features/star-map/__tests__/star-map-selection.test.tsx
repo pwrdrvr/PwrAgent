@@ -126,23 +126,41 @@ function renderMap(
 }
 
 /**
- * Sweep the whole cloud, so every card lands in the selection.
+ * Wait for the cards to carry their owning instance's DURABLE id.
  *
- * Waits for the cards to carry their owning instance's DURABLE id first.
  * `ready()` only proves the instance body rendered; the local cloud is
- * keyed "local" until `readFederationHealth` resolves, and a sweep in that
- * window builds a selection of keys that name a cloud about to disappear.
- * Nothing retries it, so the assertion that follows measures a race rather
- * than the selection. This is a precondition, not a timeout — a slower
- * machine widens the window, which is why CI hit it and this laptop rarely
- * did.
+ * keyed "local" until `readFederationHealth` resolves, and then remounts
+ * under the durable id. Anything taken from the cloud before that — a
+ * selection's keys, a card's DOM node — names a cloud about to disappear.
+ * Nothing retries it, so the assertion that follows measures a race. This
+ * is a precondition, not a timeout — a slower machine widens the window,
+ * which is why CI hit it and this laptop rarely did.
  */
-async function sweepEverything(modifier: "shiftKey" | "metaKey" = "shiftKey") {
+async function durableCardKeys() {
   await waitFor(() => {
     const keys = shells().map((shell) => shell.dataset.cardKey ?? "");
     expect(keys.length).toBeGreaterThan(0);
     expect(keys.every((key) => key.startsWith("pwr_local::"))).toBe(true);
   });
+}
+
+/**
+ * The first thread card's chip for `ATTACHED_PR`, taken from the durable
+ * cloud. A chip taken earlier is detached when the cloud remounts, and
+ * never shows the watches or opens the card that arrive afterwards.
+ */
+async function attachedPrChip(): Promise<HTMLElement> {
+  await durableCardKeys();
+  return await waitFor(() => {
+    const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+    if (!element) throw new Error("no PR chip");
+    return element;
+  });
+}
+
+/** Sweep the whole cloud, so every card lands in the selection. */
+async function sweepEverything(modifier: "shiftKey" | "metaKey" = "shiftKey") {
+  await durableCardKeys();
   fireEvent.pointerDown(viewport(), {
     button: 0,
     [modifier]: true,
@@ -764,11 +782,7 @@ describe("star map selection in the projects lens", () => {
     await waitFor(() => expect(selectedShells().length).toBeGreaterThan(1));
     const before = selectedShells().length;
 
-    const chip = await waitFor(() => {
-      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
-      if (!element) throw new Error("no PR chip");
-      return element;
-    });
+    const chip = await attachedPrChip();
     fireEvent.focus(chip);
     const card = await waitFor(() => {
       const element = document.querySelector<HTMLElement>(".pr-status-card");
@@ -829,24 +843,31 @@ describe("star map selection in the projects lens", () => {
       }],
       createdAt: 1, updatedAt: 1,
     };
-    const manageThreadPrWatches = vi.fn(async (request: { action: string }) => request.action === "active"
-      ? { ok: true, active: [ciWatch] }
-      : { ok: true });
+    // CI's order: the chip renders in the cloud keyed "local", the durable
+    // id arrives and remounts the cloud, and only then do the watches.
+    let releaseHealth: () => void = () => undefined;
+    const healthRead = new Promise<void>((resolve) => { releaseHealth = resolve; });
+    const manageThreadPrWatches = vi.fn(async (request: { action: string }) => {
+      await healthRead;
+      return request.action === "active" ? { ok: true, active: [ciWatch] } : { ok: true };
+    });
     const manageThreadDependencies = vi.fn(async (request: { action: string }) => request.action === "active"
       ? { dependencies: [mergeBuildWait], mergeHolds: [] }
       : { dependencies: [], mergeHolds: [] });
     const desktopApi = buildMutatingDesktopApi({
+      readFederationHealth: vi.fn(async () => {
+        await healthRead;
+        return { health: LOCAL_HEALTH };
+      }),
       manageThreadPrWatches,
       manageThreadDependencies,
     } as unknown as Partial<DesktopApi>);
     renderMap(1, { desktopApi, prs: [ATTACHED_PR] });
     await ready();
+    await waitFor(() => expect(document.querySelector(`[data-pr-url="${ATTACHED_PR.url}"]`)).not.toBeNull());
+    releaseHealth();
 
-    const chip = await waitFor(() => {
-      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
-      if (!element) throw new Error("no PR chip");
-      return element;
-    });
+    const chip = await attachedPrChip();
     // The card lists both waits, and says the chip's menu stops them.
     await waitFor(() => expect(chip.querySelector(".pr-chip__watch")).not.toBeNull());
     fireEvent.focus(chip);
@@ -885,11 +906,7 @@ describe("star map selection in the projects lens", () => {
         prAutoFixAvailable,
       });
       await ready();
-      const chip = await waitFor(() => {
-        const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
-        if (!element) throw new Error("no PR chip");
-        return element;
-      });
+      const chip = await attachedPrChip();
       fireEvent.focus(chip);
       const card = await waitFor(() => {
         const element = document.querySelector<HTMLElement>(".pr-status-card");
@@ -913,11 +930,7 @@ describe("star map selection in the projects lens", () => {
     await sweepEverything();
     await waitFor(() => expect(selectedShells().length).toBeGreaterThan(1));
     const before = selectedShells().length;
-    const chip = await waitFor(() => {
-      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
-      if (!element) throw new Error("no PR chip");
-      return element;
-    });
+    const chip = await attachedPrChip();
 
     fireEvent.contextMenu(chip, { clientX: 20, clientY: 20 });
     const menu = await screen.findByRole("menu");

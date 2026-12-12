@@ -42,14 +42,17 @@ type CompactRow = {
   columnGap: number;
 };
 
+async function settle(page: Page) {
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
 async function openPane(page: Page, pane: string, width: number) {
   await page.setViewportSize({ width, height: 1000 });
   // `ghe=1` seeds GitHub Enterprise hosts, so Git draws its host rows too.
   await page.goto(`/settings-nav.html?pane=${pane}&ghe=1`);
   // Not every pane is a section stack (Keyboard, About); its head is common.
   await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
-  // Panes that list connections or probes fill in from the stub API.
-  await page.waitForLoadState("networkidle");
+  await settle(page);
 }
 
 // Every visible field whose control is a switch or a segmented group, found by
@@ -81,7 +84,7 @@ async function measureCompactRows(page: Page, pane: string): Promise<CompactRow[
     const style = getComputedStyle(field);
     return [{
       pane: paneId,
-      label: label.firstElementChild?.textContent ?? "",
+      label: label.querySelector(":scope > .settings-field__title > span")?.textContent ?? "",
       kind,
       fieldRight: fieldRect.right - Number.parseFloat(style.paddingRight),
       controlLeft: controlRect.left,
@@ -121,28 +124,42 @@ function misplacedRows(rows: CompactRow[]) {
   });
 }
 
-// One load per pane, measured at every width by resizing it: loading all 22
-// panes once per width made this the slowest file in the renderer-layout job
-// and pushed that job past its 10-minute limit on main.
+// One SettingsScreen load, switching panes in-process instead of reloading the
+// page and waiting for networkidle 22 times.
 test("every switch and segmented row ends at its control at each window width, and the column stops at 880px", async ({ page }) => {
   test.setTimeout(150_000);
   const widestFirst = [...WINDOW_WIDTHS].sort((a, b) => b - a);
   const rows = new Map<number, CompactRow[]>(widestFirst.map((width) => [width, []]));
   const wideColumns: Array<{ pane: string; width: number }> = [];
-  for (const id of PANES) {
-    await openPane(page, id, widestFirst[0]!);
-    // The widest window is the one whose column the cap has to stop.
-    for (const width of await page.locator(".settings-content > *").evaluateAll(
-      (children) => children.map((child) => child.getBoundingClientRect().width),
-    )) wideColumns.push({ pane: id, width });
-    for (const width of widestFirst) {
-      if (width !== widestFirst[0]) {
-        await page.setViewportSize({ width, height: 1000 });
-        // Let the resize lay out before measuring.
-        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  await openPane(page, PANES[0], widestFirst[0]!);
+
+  const selectPane = async (id: (typeof PANES)[number]) => {
+    await page.evaluate((section) => window.settingsNavFixture!.selectSection(section), id);
+    await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
+    if (id === "git") {
+      // Wait for the async stub enterprise discovery to populate its row.
+      await expect(page.getByText("ghe.design.example")).toBeVisible();
+    }
+    await settle(page);
+  };
+
+  for (const width of widestFirst) {
+    if (width !== widestFirst[0]) {
+      await page.setViewportSize({ width, height: 1000 });
+      await settle(page);
+    }
+    // Measured at the width it claims, not the load's.
+    expect(await page.evaluate(() => window.innerWidth), `${width}px viewport`).toBe(width);
+
+    for (const id of PANES) {
+      await selectPane(id);
+      if (width === widestFirst[0]) {
+        // The widest window is the one whose column the cap has to stop.
+        for (const columnWidth of await page.locator(".settings-content > *").evaluateAll(
+          (children) => children.map((child) => child.getBoundingClientRect().width),
+        )) wideColumns.push({ pane: id, width: columnWidth });
       }
-      // Measured at the width it claims, not the load's.
-      expect(await page.evaluate(() => window.innerWidth), `${id} viewport`).toBe(width);
       rows.get(width)!.push(...await measureCompactRows(page, id));
     }
   }
@@ -170,11 +187,183 @@ test("a lone button in a field keeps its own width", async ({ page }) => {
   await openPane(page, "general", 1440);
   const button = page.getByRole("button", { name: "Clear acknowledgment" });
   await expect(button).toBeVisible();
-  const [buttonWidth, columnWidth] = await button.evaluate((element) => [
+  const [buttonWidth, rowWidth] = await button.evaluate((element) => [
     element.getBoundingClientRect().width,
-    element.closest(".settings-field__control")!.getBoundingClientRect().width,
+    element.closest(".settings-field")!.getBoundingClientRect().width,
   ]);
-  expect(buttonWidth).toBeLessThan(columnWidth / 2);
+  expect(buttonWidth).toBeLessThan(rowWidth / 2);
+});
+
+// The row grammar: every field names one of three layouts, and each layout
+// has one place for its control. A trailing or value row ends at what it
+// shows, so the row carries no empty tail; a stacked row starts its control
+// under the label. The chrome above the rows says nothing twice: no chip that
+// only reads "default", no card eyebrow that repeats the pane's or its group's. A hub index's
+// rows keep the card's inset, and a control group keeps its source order.
+type FieldLayout = {
+  pane: string;
+  label: string;
+  layouts: string[];
+  besideLabel: boolean;
+  contentRight: number;
+  contentLeft: number;
+  fieldRight: number;
+  labelLeft: number;
+};
+
+async function measureFieldLayouts(page: Page, pane: string): Promise<FieldLayout[]> {
+  return page.locator(".settings-content .settings-field").evaluateAll((fields, paneId) => fields.flatMap((field) => {
+    const label = field.querySelector(":scope > .settings-field__label");
+    const column = field.querySelector(":scope > .settings-field__control");
+    const fieldRect = field.getBoundingClientRect();
+    if (!label || !column || fieldRect.width === 0) return [];
+    const labelRect = label.getBoundingClientRect();
+    // What the control column holds: its elements' boxes and its text, not
+    // the column itself.
+    let contentLeft = Infinity;
+    let contentRight = -Infinity;
+    const take = (rect: DOMRect) => {
+      if (rect.width === 0 || rect.height === 0) return;
+      contentLeft = Math.min(contentLeft, rect.left);
+      contentRight = Math.max(contentRight, rect.right);
+    };
+    for (const element of column.querySelectorAll("*")) take(element.getBoundingClientRect());
+    const walker = document.createTreeWalker(column, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent?.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) take(rect);
+    }
+    if (contentRight === -Infinity) return [];
+    const columnRect = column.getBoundingClientRect();
+    return [{
+      pane: paneId,
+      label: label.querySelector(":scope > .settings-field__title > span")?.textContent
+        ?? label.textContent?.trim().slice(0, 40) ?? "",
+      layouts: [...field.classList].filter((name) => name.startsWith("settings-field--")),
+      besideLabel: columnRect.top < labelRect.bottom - 0.5,
+      contentRight,
+      contentLeft,
+      fieldRight: fieldRect.right - Number.parseFloat(getComputedStyle(field).paddingRight),
+      labelLeft: labelRect.left,
+    }];
+  }), pane);
+}
+
+function layoutProblems(fields: FieldLayout[]) {
+  return fields.flatMap((field) => {
+    const layouts = field.layouts.filter((name) => ["settings-field--trailing", "settings-field--value", "settings-field--stacked"].includes(name));
+    if (layouts.length !== 1) return [{ pane: field.pane, label: field.label, problem: `layouts: ${field.layouts.join(" ") || "none"}` }];
+    const layout = layouts[0]!.slice("settings-field--".length);
+    if (layout === "stacked" || !field.besideLabel) {
+      if (field.besideLabel) return [{ pane: field.pane, label: field.label, problem: "stacked control beside the label" }];
+      return Math.abs(field.contentLeft - field.labelLeft) <= 1
+        ? []
+        : [{ pane: field.pane, label: field.label, problem: `${layout} control does not start under the label` }];
+    }
+    return Math.abs(field.contentRight - field.fieldRight) <= 1
+      ? []
+      : [{ pane: field.pane, label: field.label, problem: `${layout} row ends ${Math.round(field.fieldRight - field.contentRight)}px short of its edge` }];
+  });
+}
+
+test("every field row follows its layout, and card chrome says nothing twice", async ({ page }) => {
+  test.setTimeout(150_000);
+  const problems = new Map<number, ReturnType<typeof layoutProblems>>();
+  const counts = new Map<number, number>();
+  const repeated: Array<{ pane: string; text: string }> = [];
+  for (const width of [...WINDOW_WIDTHS].sort((a, b) => b - a)) {
+    await openPane(page, PANES[0], width);
+    const found: FieldLayout[] = [];
+    for (const id of PANES) {
+      await page.evaluate((section) => window.settingsNavFixture!.selectSection(section), id);
+      await expect(page.locator(".settings-content .settings-head").first()).toBeVisible();
+      // Cards that start collapsed hold rows too.
+      const expandAll = page.locator(".settings-content").getByRole("button", { name: "Expand all" });
+      if (await expandAll.count() && await expandAll.first().isEnabled()) {
+        await expandAll.first().click();
+        await page.waitForTimeout(250);
+      }
+      // So do groups, which Expand all leaves alone.
+      const collapsedGroups = page.locator(
+        ".settings-content .settings-section-group.settings-panel--is-collapsed > .settings-panel__header",
+      );
+      while (await collapsedGroups.count()) {
+        await collapsedGroups.first().click();
+        await page.waitForTimeout(250);
+      }
+      await settle(page);
+      found.push(...await measureFieldLayouts(page, id));
+      if (width !== WINDOW_WIDTHS[0]) continue;
+      repeated.push(...await page.locator(".settings-content").evaluate((content, paneId) => {
+        const label = (element: Element | null | undefined) => element?.textContent?.trim().toLowerCase();
+        const paneEyebrow = label(content.querySelector(".settings-head__eyebrow"));
+        const chrome = [
+          // Neither the pane head's eyebrow nor, inside a group, the group's.
+          ...[...content.querySelectorAll(".settings-section__header-main > .eyebrow")]
+            .filter((eyebrow) => {
+              const group = eyebrow.closest(".settings-panel")?.parentElement?.closest(".settings-section-group");
+              const groupEyebrow = label(group?.querySelector(":scope > .settings-panel__header .eyebrow"));
+              return [paneEyebrow, groupEyebrow].includes(label(eyebrow));
+            })
+            .map((eyebrow) => `eyebrow ${eyebrow.textContent}`),
+          ...[...content.querySelectorAll(".settings-source, .settings-card__chip")]
+            .filter((chip) => chip.textContent?.trim().toLowerCase() === "default")
+            .map((chip) => `chip ${chip.textContent}`),
+          // A hub index row keeps the card's 18px row inset on both sides.
+          ...[...content.querySelectorAll(".settings-section__body .settings-index__row")].filter((row) => {
+            const box = row.getBoundingClientRect();
+            const card = row.closest(".settings-panel")!.getBoundingClientRect();
+            return box.width > 0 && (box.left - card.left < 17 || card.right - box.right < 17);
+          }).map((row) => `index row at the card edge ${row.querySelector(".settings-index__name")?.textContent ?? ""}`),
+          // A row's own control group (a select and its button, a button and
+          // its status) reads in source order; only the pending wrapper puts
+          // its indicator first.
+          ...[...content.querySelectorAll(".settings-field .settings-control-row:not(.settings-control-row--pending)")]
+            .filter((group) => {
+              const boxes = [...group.children].map((child) => child.getBoundingClientRect())
+                .filter((box) => box.width > 0);
+              // On one line (their boxes overlap vertically), each item
+              // starts after the one before it.
+              return boxes.some((box, index) => index > 0
+                && box.top < boxes[index - 1]!.bottom && box.bottom > boxes[index - 1]!.top
+                && box.left < boxes[index - 1]!.right - 1);
+            })
+            .map((group) => `controls out of order ${group.closest(".settings-field")?.querySelector(".settings-field__title > span")?.textContent ?? ""}`),
+        ];
+        return chrome.map((text) => ({ pane: paneId, text }));
+      }, id));
+    }
+    counts.set(width, found.length);
+    problems.set(width, layoutProblems(found));
+  }
+  for (const [width, count] of counts) {
+    // A handful means the panes did not load and every rule passed on nothing.
+    expect.soft(count, `field rows at ${width}px`).toBeGreaterThan(150);
+    expect.soft(problems.get(width), `field layout problems at ${width}px`).toEqual([]);
+  }
+  expect.soft(repeated, "repeated card chrome").toEqual([]);
+});
+
+// A value row draws its value in the row's secondary color, but a warning
+// value (a setting that is on and never loaded) keeps the warning color.
+test("a warning value in a value row keeps its warning color", async ({ page }) => {
+  await openPane(page, "general", 1440);
+  const [warning, expected] = await page.locator(".settings-content").evaluate((content) => {
+    const row = document.createElement("div");
+    row.className = "settings-field settings-field--value";
+    row.innerHTML = '<div class="settings-field__label"><span class="settings-field__title"><span>Gate</span></span></div>'
+      + '<div class="settings-field__control"><span class="settings-field__value settings-field__value--warn">Enabled, not running</span></div>';
+    const reference = document.createElement("span");
+    reference.style.color = "var(--status-warning-text)";
+    content.append(row, reference);
+    return [
+      getComputedStyle(row.querySelector(".settings-field__value--warn")!).color,
+      getComputedStyle(reference).color,
+    ];
+  });
+  expect(warning).toBe(expected);
 });
 
 test("hover lifts an off switch's edge and leaves an on switch's accent edge alone", async ({ page }) => {

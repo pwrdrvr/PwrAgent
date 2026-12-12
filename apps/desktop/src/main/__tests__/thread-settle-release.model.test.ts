@@ -10,13 +10,14 @@ import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 /**
  * Model test over the real dependency store, coordinator, Waiting for
  * projection and Settle's stop path, in the order the owner releases a
- * settled tray: each thread's own wakes stop, then the waits naming one of
- * them as `marked_done` are marked done.
+ * settled tray: each thread's own wakes stop, then every condition naming
+ * one of them is decided.
  *
  * The promises: a settled thread's plain waits end without a turn; a wait
  * that holds its merge stays (the operator's guard); a wait on a settled
- * thread to be marked done is met; nothing else changes. Mark Done and
- * registration behave as before.
+ * thread to be marked done is met; a CI wait on a settled thread with no PR
+ * known fails, which ends an all-of wait; nothing else changes. Mark Done
+ * and registration behave as before.
  */
 
 const THREADS = ["a", "b", "c"] as const;
@@ -44,7 +45,7 @@ type ModelWait = {
   id: string;
   consumer: ThreadName;
   holdMerge: boolean;
-  conditions: Array<{ thread: ThreadName; when: "marked_done" | "ci_passed"; met: boolean }>;
+  conditions: Array<{ thread: ThreadName; when: "marked_done" | "ci_passed"; met: boolean; failed?: boolean }>;
   status: "waiting" | "cancelled" | "delivered";
 };
 
@@ -89,7 +90,8 @@ async function replay(commands: Command[]): Promise<void> {
   };
   const model: ModelWait[] = [];
   const deliverIfMet = (wait: ModelWait) => {
-    if (wait.status === "waiting" && wait.conditions.every((condition) => condition.met)) wait.status = "delivered";
+    if (wait.status === "waiting" && (wait.conditions.every((condition) => condition.met)
+      || wait.conditions.some((condition) => condition.failed))) wait.status = "delivered";
   };
 
   const check = (label: string) => {
@@ -97,11 +99,15 @@ async function replay(commands: Command[]): Promise<void> {
       const stored = store.get("codex", id(wait.consumer), wait.id)!;
       return { id: wait.id, status: stored.status === "ready" ? "waiting" : stored.status,
         met: wait.conditions.map((condition) => stored.evidence.some((entry) => entry.state === "satisfied"
+          && entry.condition.threadId === id(condition.thread) && entry.condition.when === condition.when)),
+        failed: wait.conditions.map((condition) => stored.evidence.some((entry) => entry.state === "failed"
           && entry.condition.threadId === id(condition.thread) && entry.condition.when === condition.when)) };
     });
     const expected = model.map((wait) => ({ id: wait.id, status: wait.status,
       // A cancelled wait keeps the evidence it had; only live waits are compared.
-      met: wait.status === "cancelled" ? actual.find((entry) => entry.id === wait.id)!.met : wait.conditions.map((condition) => condition.met) }));
+      met: wait.status === "cancelled" ? actual.find((entry) => entry.id === wait.id)!.met : wait.conditions.map((condition) => condition.met),
+      failed: wait.status === "cancelled" ? actual.find((entry) => entry.id === wait.id)!.failed
+        : wait.conditions.map((condition) => condition.failed === true) }));
     expect({ label, waits: actual }).toEqual({ label, waits: expected });
     // The merge guard holds exactly while a hold wait is still waiting.
     const mine = new Set(THREADS.map(id));
@@ -143,7 +149,10 @@ async function replay(commands: Command[]): Promise<void> {
       for (const wait of model) {
         if (wait.status !== "waiting") continue;
         for (const condition of wait.conditions) {
-          if (condition.when === "marked_done" && cmd.threads.includes(condition.thread)) condition.met = true;
+          if (!cmd.threads.includes(condition.thread) || condition.met || condition.failed) continue;
+          // No PR is known in this model, so a settled thread's CI can never pass.
+          if (condition.when === "marked_done") condition.met = true;
+          else condition.failed = true;
         }
         deliverIfMet(wait);
       }

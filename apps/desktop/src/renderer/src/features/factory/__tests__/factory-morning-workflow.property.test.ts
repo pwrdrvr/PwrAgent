@@ -20,7 +20,6 @@ import {
   readFactoryHandoffs,
   rememberFactoryBriefHandoff,
   rememberFactoryHandoffs,
-  rememberFactoryPolicyHandoff,
   sameFactoryProjectKey,
   type FactoryHandoff,
   type FactoryHandoffDelivery,
@@ -394,7 +393,7 @@ describe("Factory morning workflow properties & scaling bounds", () => {
         : `${proj}|${kind}|${item.threadRef}`;
     };
 
-    // Pinned shrunk sequence: pr(aster, t1, #1) -> brief(aster, t1) -> policy(aster, t1)
+    // Pinned shrunk sequence: pr(aster, t1, #1) -> brief(aster, t1)
     await rememberFactoryHandoffs([{
       projectKey: "directory:/aster",
       pr: { url: "https://github.com/northwind/aster/pull/1", number: 1, title: "PR 1" },
@@ -402,17 +401,14 @@ describe("Factory morning workflow properties & scaling bounds", () => {
       meta: { delivery: "started" },
     }]);
     await rememberFactoryBriefHandoff("directory:/aster", "Spec", "pwragent://thread/t1?backend=codex", "attention");
-    await rememberFactoryPolicyHandoff("directory:/aster", "Policy", "pwragent://thread/t1?backend=codex", "new_worktree");
     expect(new Set(readFactoryHandoffs().map(canonicalKey))).toEqual(new Set([
       "directory:/aster|pr|https://github.com/northwind/aster/pull/1",
       "directory:/aster|brief|pwragent://thread/t1?backend=codex",
-      "directory:/aster|policy|pwragent://thread/t1?backend=codex",
     ]));
 
     type Cmd =
       | { kind: "pr"; project: string; thread: string; prNum: number; suffix: string; delivery: FactoryHandoffDelivery }
-      | { kind: "brief"; project: string; thread: string; delivery: FactoryHandoffDelivery }
-      | { kind: "policy"; project: string; thread: string; delivery: FactoryHandoffDelivery };
+      | { kind: "brief"; project: string; thread: string; delivery: FactoryHandoffDelivery };
 
     const cmdArb: fc.Arbitrary<Cmd> = fc.oneof(
       fc.record({
@@ -428,12 +424,6 @@ describe("Factory morning workflow properties & scaling bounds", () => {
         project: fc.constantFrom("directory:/aster", "directory:/birch"),
         thread: fc.constantFrom("t1", "t2", "t3"),
         delivery: fc.constantFrom<FactoryHandoffDelivery>("started", "attention"),
-      }),
-      fc.record({
-        kind: fc.constant("policy" as const),
-        project: fc.constantFrom("directory:/aster", "directory:/birch"),
-        thread: fc.constantFrom("t1", "t2", "t3"),
-        delivery: fc.constantFrom<FactoryHandoffDelivery>("new_worktree", "attention"),
       }),
     );
 
@@ -453,12 +443,9 @@ describe("Factory morning workflow properties & scaling bounds", () => {
               meta: { delivery: cmd.delivery },
             }]);
             model.set(`${normProj}|pr|https://github.com/northwind/aster/pull/${cmd.prNum}`, cmd.delivery);
-          } else if (cmd.kind === "brief") {
+          } else {
             await rememberFactoryBriefHandoff(cmd.project, "Spec", threadRef, cmd.delivery);
             model.set(`${normProj}|brief|${threadRef}`, cmd.delivery);
-          } else {
-            await rememberFactoryPolicyHandoff(cmd.project, "Policy", threadRef, cmd.delivery);
-            model.set(`${normProj}|policy|${threadRef}`, cmd.delivery);
           }
           const stored = readFactoryHandoffs();
           expect(stored.length).toBe(model.size);

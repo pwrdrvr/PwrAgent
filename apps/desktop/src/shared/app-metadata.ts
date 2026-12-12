@@ -158,9 +158,34 @@ export type AppUpdateStatus =
  */
 export type AppUpdateCancelResult = { canceled: boolean };
 
+/**
+ * A native Linux package install after the operator pressed Restart. The
+ * install runs in the background so the app stays responsive while the
+ * system's package manager, or its password prompt, keeps it waiting.
+ */
+export type AppUpdateInstallProgress = {
+  version: string;
+  phase: "waiting-for-package-manager" | "authorizing" | "installing";
+  /** Who holds the system package lock, worded for the operator. */
+  lockHolder?: string;
+  /** Only the wait before the password prompt can be canceled. */
+  cancelable: boolean;
+};
+
 export type AppUpdateInstallResult =
   | { status: "restarting" }
-  | { status: "error"; message: string; manualUpdate?: AppManualUpdateInstructions };
+  | {
+      status: "error";
+      message: string;
+      manualUpdate?: AppManualUpdateInstructions;
+      /** The operator canceled; not a failure to show (see the update banner guide). */
+      canceled?: true;
+      /**
+       * A Linux package installed but the operator kept the app running; the
+       * message says to restart when ready, and is a note rather than an error.
+       */
+      installed?: true;
+    };
 
 export type AppUpdateReleaseInfo = {
   version?: string;

@@ -271,7 +271,7 @@
   border-color: var(--border-subtle);
   background: transparent;
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .forge-rules__cell.is-allow {
@@ -297,7 +297,7 @@
   border-color: var(--border-subtle);
   background: transparent;
   color: var(--text-subtle);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: not-allowed;
 }

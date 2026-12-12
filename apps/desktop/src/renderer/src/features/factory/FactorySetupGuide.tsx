@@ -1,10 +1,16 @@
 import { WorktreePoolSizeStepper } from "./FactoryWarmWorktreePool";
+import { FactoryAtlassianSetupScope, type AtlassianScopeSelection } from "./FactoryAtlassianScope";
+import type { FactoryAtlassianPrdScope } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryConnectTracker } from "@pwragent/shared/factory-settings-return";
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
 import { FACTORY_OPEN_PR_AUTHORITY_LABELS, type FactoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
+import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import { FactoryOpenPrAuthorityField, OPEN_PR_HELP } from "./FactoryOpenPrAuthorityField";
 import {
+  deriveFactoryAuthorityGrants,
+  formatFactoryAuthoritySaveLabel,
   formatFactoryAgeCompact,
   formatFactoryClockTime,
   type FactoryAuthoritySummary as FactoryAuthoritySummaryModel,
@@ -19,18 +25,21 @@ import {
   CloseIcon,
   GitHubIcon,
   LightningIcon,
+  PlanIcon,
   RefreshIcon,
   TodoIcon,
 } from "../../icons";
 import {
   FactoryAuthoritySummary,
   FactoryDiagnostics,
+  FactoryGrantTable,
   FactoryOwnerChip,
   FactoryStatusMark,
 } from "./FactoryAuthoritySummary";
+import type { ReactNode } from "react";
 import { FactoryDryRunPlan } from "./FactoryDryRunPlan";
 
-const STEP_META: Record<FactorySetupStepId, { title: string; currentHint: string; todoHint: string }> = {
+const STEP_META: Record<FactorySetupStepId, { title: string; currentHint: string; todoHint: string; localHint?: string }> = {
   track: {
     title: "Track repo",
     currentHint: "Confirm repo and branch",
@@ -40,18 +49,35 @@ const STEP_META: Record<FactorySetupStepId, { title: string; currentHint: string
     title: "Choose workflow and intake",
     currentHint: "PR timing and sources",
     todoHint: "PR timing and sources",
+    // A local-only checkout has no pull requests to time.
+    localHint: "Workflow and sources",
   },
   "dry-run": {
     title: "Review a dry-run plan",
     currentHint: "Nothing runs",
     todoHint: "Nothing runs",
   },
+  "first-work": { title: "First work", currentHint: "Start the first item", todoHint: "Start the first item" },
   authority: {
     title: "Enable scoped authority",
     currentHint: "Off, Observe or Semi-auto",
     todoHint: "Off, Observe or Semi-auto",
   },
 };
+
+/** Names the local branch Local delivery lands into, never as a raw Git ref. */
+function baseBranchLabel(ref: string | undefined): string {
+  return (ref && formatLocalBranchRef(ref)) || "main";
+}
+
+/** One quiet line for every tracker that is not connected, instead of a card each. */
+function formatUnconnectedIntake(sources: readonly FactorySetupIntakeOption[]): string {
+  const labels = sources.map((source) => source.label);
+  const named = labels.length <= 2 ? labels.join(" and ") : `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
+  return `${named} ${labels.length === 1 ? "isn't" : "aren't"} connected.`;
+}
+
+const LOCAL_DELIVERY_STEPS = ["Commit", "Verify", "/review", "Rebase", "Land locally"] as const;
 
 // ---------------------------------------------------------------------------
 // Titlebar Setup Pill (§3.1)
@@ -99,9 +125,10 @@ export function FactorySetupChecklist(props: {
   projectName: string;
   selectedStep: FactorySetupStepId;
   remoteOwnerLabel?: string;
+  localOnly?: boolean;
   onSelectStep: (stepId: FactorySetupStepId) => void;
 }) {
-  const { progress, projectName, selectedStep, remoteOwnerLabel, onSelectStep } = props;
+  const { progress, projectName, selectedStep, remoteOwnerLabel, localOnly, onSelectStep } = props;
   const titleId = useId();
 
   return (
@@ -136,9 +163,11 @@ export function FactorySetupChecklist(props: {
               ? (step.doneSummary ?? "Done")
               : isRemoteStep
                 ? `Saved to ${remoteOwnerLabel}`
-                : step.state === "current"
-                  ? meta.currentHint
-                  : meta.todoHint;
+                : localOnly && meta.localHint
+                  ? meta.localHint
+                  : step.state === "current"
+                    ? meta.currentHint
+                    : meta.todoHint;
 
           return (
             <li key={step.id}>
@@ -375,7 +404,7 @@ export function FactorySetupReceipt(props: {
 
 export interface FactorySetupIntakeOption {
   id: string;
-  kind: "todo" | "github" | "github-ci" | "linear";
+  kind: "todo" | "github" | "github-ci" | "linear" | "atlassian";
   label: string;
   detail: string;
   connected: boolean;
@@ -385,7 +414,6 @@ export interface FactorySetupIntakeOption {
 export interface FactorySetupStepPaneProps {
   stepId: FactorySetupStepId;
   projectName: string;
-  repoSlug: string;
   ownerLabel: string;
   receipt: FactorySetupReceiptModel;
   prTiming: "early" | "late";
@@ -397,9 +425,14 @@ export interface FactorySetupStepPaneProps {
   verifyCommands?: readonly string[];
   resolveOpenPrAuthority?: (ceiling: FactoryOpenPrAuthority) => FactoryOpenPrAuthority;
   intakeSources: readonly FactorySetupIntakeOption[];
+  connectionReceipt?: string;
   worktreePoolSize?: number;
   linearScope?: LinearScopeSelection;
   linearScopeFromRepo?: boolean;
+  /** Present only on a machine with an Atlassian Rovo MCP connection. */
+  atlassianScope?: AtlassianScopeSelection;
+  atlassianScopeFromRepo?: boolean;
+  atlassianPrdScope?: FactoryAtlassianPrdScope;
   plan: FactoryDryRunPlanModel;
   gates: readonly FactoryLandingGate[];
   planBusy?: boolean;
@@ -407,7 +440,9 @@ export interface FactorySetupStepPaneProps {
   autopilotMode: FactoryAutopilotMode;
   loopLive: boolean;
   wipCap: number;
-  inFlightCount: number;
+  stageWipCap?: number;
+  authority?: FactoryAuthoritySummaryModel;
+  firstWork?: ReactNode;
   now?: number;
   onAdvanceStep: (next: FactorySetupStepId) => void;
   onUseAnotherCheckout?: () => void;
@@ -417,13 +452,23 @@ export interface FactorySetupStepPaneProps {
     enabledSourceIds: string[];
     worktreePoolSize?: number;
     linearScope?: LinearScopeSelection;
+    atlassianScope?: AtlassianScopeSelection;
   }) => void;
-  onConnectIntake?: (sourceId: string) => void;
+  onEditWorkflow?: () => void;
   onRerunPlan?: () => void;
   onApprovePlan: () => void;
-  onSaveAuthority: (params: { mode: "off" | "observe" | "semi_auto"; loopLive: boolean; openPrAuthority?: FactoryOpenPrAuthority }) => void;
+  onSaveAuthority: (params: { wipCap: number; mode: "off" | "observe" | "semi_auto"; loopLive: boolean; openPrAuthority?: FactoryOpenPrAuthority }) => void;
   onCopyDiagnostics?: (text: string) => void;
   onOpenFullLog?: (logRef?: string) => void;
+  /** Opens the Settings section that connects `tracker`, with a way back here. */
+  onConnectTracker?: (tracker: FactoryConnectTracker) => void;
+}
+
+/** The tracker a Connect button sets up for an intake option, if it has one. */
+function connectTrackerFor(kind: FactorySetupIntakeOption["kind"]): FactoryConnectTracker | undefined {
+  if (kind === "linear" || kind === "atlassian") return kind;
+  if (kind === "github") return "github";
+  return undefined;
 }
 
 const LADDER_RUNGS: readonly {
@@ -440,7 +485,6 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const {
     stepId,
     projectName,
-    repoSlug,
     ownerLabel,
     receipt,
     intakeSources,
@@ -449,13 +493,12 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     planBusy,
     saving = false,
     wipCap,
-    inFlightCount,
     now,
     onAdvanceStep,
     onUseAnotherCheckout,
     onRetryFirstRead,
     onSaveWorkflowAndIntake,
-    onConnectIntake,
+    onEditWorkflow,
     onRerunPlan,
     onApprovePlan,
     onSaveAuthority,
@@ -466,26 +509,27 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const [poolSizeDraft, setPoolSizeDraft] = useState<number>();
   const poolSize = poolSizeDraft ?? props.worktreePoolSize;
   const [editedLinearScope, setEditedLinearScope] = useState<LinearScopeSelection>();
+  const [editedAtlassianScope, setEditedAtlassianScope] = useState<AtlassianScopeSelection>();
   const linearScope = editedLinearScope ?? props.linearScope;
   const setupLinearOptions = useLinearScopeOptions(
-    stepId === "workflow" && Boolean(linearScope && intakeSources.some((source) => source.kind === "linear")),
+    // Linear metadata is read only through a connected Linear: an unconnected
+    // tracker has no lists to offer and no failure to report.
+    stepId === "workflow" && Boolean(linearScope && intakeSources.some((source) => source.kind === "linear" && source.connected)),
     linearScope?.linearTeamKey ?? null,
   );
+  const connectedIntake = intakeSources.filter((source) => source.connected);
+  const unconnectedIntake = intakeSources.filter((source) => !source.connected);
   const [timing, setTiming] = useState<"early" | "late">(props.prTiming);
-  const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>(() => {
-    const map: Record<string, boolean> = {};
-    for (const src of intakeSources) map[src.id] = src.enabled;
-    return map;
-  });
+  const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>({});
   const [selectedMode, setSelectedMode] = useState<"off" | "observe" | "semi_auto">(
     props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode,
   );
+  const [wipCapDraft, setWipCapDraft] = useState<number>();
   const [loopLive, setLoopLive] = useState<boolean>(props.loopLive);
   const [openPrDraft, setOpenPrDraft] = useState<FactoryOpenPrAuthority>();
   const openPrCeiling = openPrDraft ?? props.openPrCeiling ?? "ask";
   const effectiveOpenPr = openPrDraft === undefined ? props.openPrAuthority ?? "ask"
     : props.resolveOpenPrAuthority?.(openPrDraft) ?? openPrDraft;
-  const grantsTitleId = useId();
   const openPrHelpId = useId();
 
   // Keep form controls synchronized when async policy/loop snapshots resolve or project changes.
@@ -493,16 +537,9 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     setTiming(props.prTiming);
   }, [props.prTiming]);
 
-  const intakeSignature = intakeSources.map((s) => `${s.id}:${s.connected ? 1 : 0}:${s.enabled ? 1 : 0}`).join("|");
   useEffect(() => {
-    const map: Record<string, boolean> = {};
-    for (const entry of intakeSignature.split("|")) {
-      if (!entry) continue;
-      const [id, , enabled] = entry.split(":");
-      if (id) map[id] = enabled === "1";
-    }
-    setEnabledMap(map);
-  }, [intakeSignature]);
+    if (stepId !== "workflow") setEnabledMap({});
+  }, [stepId]);
 
   useEffect(() => {
     setSelectedMode(props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode);
@@ -513,29 +550,29 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   }, [props.loopLive]);
 
   const handleLadderKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const idx = LADDER_RUNGS.findIndex((r) => r.id === selectedMode);
-    if (idx < 0) return;
-    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
-      event.preventDefault();
-      const next = LADDER_RUNGS[(idx + 1) % LADDER_RUNGS.length]!;
-      setSelectedMode(next.id);
-    } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
-      event.preventDefault();
-      const prev = LADDER_RUNGS[(idx - 1 + LADDER_RUNGS.length) % LADDER_RUNGS.length]!;
-      setSelectedMode(prev.id);
-    }
+    const index = LADDER_RUNGS.findIndex((rung) => rung.id === selectedMode);
+    const last = LADDER_RUNGS.length - 1;
+    const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? last
+      : event.key === "ArrowDown" || event.key === "ArrowRight" ? (index + 1) % LADDER_RUNGS.length
+      : event.key === "ArrowUp" || event.key === "ArrowLeft" ? (index + last) % LADDER_RUNGS.length
+      : undefined;
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    setSelectedMode(LADDER_RUNGS[nextIndex]!.id);
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]?.focus();
   };
+
 
   if (stepId === "track") {
     return (
       <div className="factory-setup-step" data-testid="factory-setup-step-track">
         <header className="factory-setup-step__head">
-          <span className="factory-eyebrow">Step 1 of 4</span>
+          <span className="factory-eyebrow">Step 1 of 5</span>
           <h2>Track repo</h2>
           <p className="factory-setup-step__lede">
             {receipt.remote
-              ? `Factory read this checkout through ${receipt.owner.label}. Nothing runs until step 4.`
-              : "Factory read this checkout. Nothing runs until step 4."}
+              ? `Factory read this checkout through ${receipt.owner.label}. Tracking reads repository status.`
+              : "Factory read this checkout. Tracking reads repository status."}
           </p>
         </header>
         <FactorySetupReceipt
@@ -571,24 +608,52 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     return (
       <div className="factory-setup-step" data-testid="factory-setup-step-workflow">
         <header className="factory-setup-step__head">
-          <span className="factory-eyebrow">Step 2 of 4</span>
+          <span className="factory-eyebrow">Step 2 of 5</span>
           <h2>Choose workflow and intake</h2>
           <p className="factory-setup-step__lede">
             {props.localOnly ? "Choose where Factory finds work for this checkout." : "Pick when a pull request opens, then where Factory finds work."}
           </p>
         </header>
+        {receipt.status === "ok" ? (
+          <div className="factory-setup-receipt factory-setup-receipt--compact" data-testid="factory-workflow-tracking-receipt">
+            <div className="factory-setup-receipt__head">
+              <FactoryStatusMark tone="done" />
+              <strong>Tracking {projectName}</strong>
+            </div>
+            <div className="factory-setup-receipt__line">
+              <span className="factory-mono">{receipt.checkout.path} · {receipt.checkout.branch}</span>
+              <span>{props.localOnly ? "Local delivery" : "GitHub pull requests"} · {ownerLabel}</span>
+            </div>
+            {props.connectionReceipt ? <p role="status">{props.connectionReceipt}</p> : null}
+          </div>
+        ) : null}
         {props.localOnly ? (
-          <div className="factory-field">
-            <span className="factory-field__label">Local delivery</span>
-            <ol className="factory-local-chain">
-              {[["Commit", "In a Factory worktree"], ["Verify", "Runs verify.commands"], ["/review", "Independent local review"],
-                ["Rebase", `Onto local ${props.localBaseBranch ?? "main"}`], ["Land locally", "You choose when"]].map(([label, detail]) => (
-                <li key={label}><b>{label}</b><span>{detail}</span></li>
+          <div className="factory-field factory-field--wide" data-testid="factory-local-delivery">
+            <div className="factory-field__row">
+              <span className="factory-field__label">Local delivery</span>
+              {onEditWorkflow ? (
+                <button type="button" className="button button--ghost factory-btn--sm" onClick={onEditWorkflow}>
+                  Edit workflow
+                </button>
+              ) : null}
+            </div>
+            <ol className="factory-local-chain" aria-label="Local delivery steps">
+              {LOCAL_DELIVERY_STEPS.map((label, index) => (
+                <li key={label}>
+                  {index > 0 ? <ChevronRightIcon size={12} className="factory-local-chain__sep" /> : null}
+                  <span>{label === "Rebase" ? `Rebase onto ${baseBranchLabel(props.localBaseBranch)}` : label}</span>
+                </li>
               ))}
             </ol>
-            {props.verifyCommands?.length ? <ul className="factory-field__help">{props.verifyCommands.map((command, index) => (
-              <li key={`${index}:${command}`}><code>{command}</code></li>
-            ))}</ul> : <p className="factory-field__help">Set verify.commands in .pwragent/FACTORY.md on the local base branch.</p>}
+            <p className="factory-field__help">
+              This checkout has no GitHub remote, so finished work lands into {baseBranchLabel(props.localBaseBranch)} on
+              this Mac, when you choose.{" "}
+              {props.verifyCommands?.length ? (
+                <>Verify runs {props.verifyCommands.map((command, index) => (
+                  <span key={`${index}:${command}`}>{index > 0 ? " then " : null}<code>{command}</code></span>
+                ))}.</>
+              ) : <>Set verify.commands in .pwragent/FACTORY.md to choose what Verify runs.</>}
+            </p>
           </div>
         ) : <div className="factory-field">
           <span className="factory-field__label">Pull request timing</span>
@@ -618,41 +683,41 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         </div>}
 
         {poolSize !== undefined ? (
-          <div className="factory-field">
+          <div className="factory-field factory-field--wide">
             <span className="factory-field__label">Warm worktrees</span>
             <div className="factory-setup-pool">
-              <span>{poolSize === 0 ? "Every item starts in a fresh worktree" : "Finished worktrees wait for the next item"}</span>
+              <span className="factory-setup-pool__text">
+                <b>{poolSize === 0 ? "Every item starts in a fresh worktree" : "Finished worktrees wait for the next item"}</b>
+                <span>Reuse finished worktrees to keep ignored build caches. Each slot is a separate checkout.</span>
+              </span>
               <WorktreePoolSizeStepper size={poolSize} disabled={saving} onChange={setPoolSizeDraft} />
             </div>
-            <p className="factory-field__help">Reuse finished worktrees to keep ignored build caches. Each slot is a separate checkout.</p>
           </div>
         ) : null}
 
-        <div className="factory-field">
+        <div className="factory-field factory-field--wide">
           <span className="factory-field__label">Intake sources</span>
-          <ul className="factory-intake-sources">
-            {intakeSources.map((src) => {
-              const checked = enabledMap[src.id] ?? src.enabled;
-              return (
-                <li
-                  key={src.id}
-                  className="factory-intake-source"
-                  data-state={src.connected ? "ready" : "connect"}
-                >
-                  <span className="factory-intake-source__icon" aria-hidden="true">
-                    {src.kind === "todo" ? (
-                      <TodoIcon size={14} />
-                    ) : src.kind === "linear" ? (
-                      <LightningIcon size={14} />
-                    ) : (
-                      <GitHubIcon size={14} />
-                    )}
-                  </span>
-                  <span className="factory-intake-source__text">
-                    <b>{src.label}</b>
-                    <span>{src.detail}</span>
-                  </span>
-                  {src.connected ? (
+          {connectedIntake.length ? (
+            <ul className="factory-intake-sources">
+              {connectedIntake.map((src) => {
+                const checked = enabledMap[src.id] ?? src.enabled;
+                return (
+                  <li key={src.id} className="factory-intake-source" data-state="ready">
+                    <span className="factory-intake-source__icon" aria-hidden="true">
+                      {src.kind === "todo" ? (
+                        <TodoIcon size={14} />
+                      ) : src.kind === "linear" ? (
+                        <LightningIcon size={14} />
+                      ) : src.kind === "atlassian" ? (
+                        <PlanIcon size={14} />
+                      ) : (
+                        <GitHubIcon size={14} />
+                      )}
+                    </span>
+                    <span className="factory-intake-source__text">
+                      <b>{src.label}</b>
+                      <span>{src.detail}</span>
+                    </span>
                     <button
                       type="button"
                       role="switch"
@@ -661,31 +726,54 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
                       aria-label={`Watch ${src.label}`}
                       onClick={() => setEnabledMap((prev) => ({ ...prev, [src.id]: !checked }))}
                     />
-                  ) : (
-                    <button
-                      type="button"
-                      className="button button--secondary factory-btn--sm"
-                      onClick={() => onConnectIntake?.(src.id)}
-                    >
-                      Connect
-                    </button>
-                  )}
-                  {src.kind === "linear" && (checked || !src.connected) && linearScope ? (
-                    <div className="factory-intake-source__scope">
-                      <FactoryLinearScopeFields selection={linearScope} options={setupLinearOptions}
-                        onChange={setEditedLinearScope} disabled={saving} />
-                      {!editedLinearScope && props.linearScopeFromRepo ? (
-                        <span className="factory-context">From .pwragent/FACTORY.md</span>
-                      ) : null}
-                      {linearScope.linearTeamKey && isWholeTeamScope(linearScope, setupLinearOptions) ? (
-                        <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} />
-                      ) : null}
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
+                    {src.kind === "linear" && checked && linearScope ? (
+                      <div className="factory-intake-source__scope">
+                        <FactoryLinearScopeFields selection={linearScope} options={setupLinearOptions}
+                          onChange={setEditedLinearScope} disabled={saving} />
+                        {!editedLinearScope && props.linearScopeFromRepo ? (
+                          <span className="factory-context">From .pwragent/FACTORY.md</span>
+                        ) : null}
+                        {linearScope.linearTeamKey && isWholeTeamScope(linearScope, setupLinearOptions) ? (
+                          <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} />
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {src.kind === "atlassian" && checked && props.atlassianScope ? (
+                      <FactoryAtlassianSetupScope selection={editedAtlassianScope ?? props.atlassianScope}
+                        prdScope={props.atlassianPrdScope} fromRepo={!editedAtlassianScope && props.atlassianScopeFromRepo}
+                        disabled={saving} onChange={setEditedAtlassianScope} />
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+          {unconnectedIntake.length ? (
+            <div className="factory-intake-unconnected">
+              <p className="factory-field__help" data-testid="factory-intake-unconnected">
+                {formatUnconnectedIntake(unconnectedIntake)} Connect a tracker in Settings to pull its work here.
+              </p>
+              {props.onConnectTracker ? (
+                <div className="factory-intake-unconnected__actions">
+                  {unconnectedIntake.flatMap((source) => {
+                    const tracker = connectTrackerFor(source.kind);
+                    if (!tracker) return [];
+                    return [
+                      <button
+                        key={source.id}
+                        type="button"
+                        className="button button--secondary"
+                        data-testid={`factory-connect-${tracker}`}
+                        onClick={() => props.onConnectTracker?.(tracker)}
+                      >
+                        Connect {source.label}
+                      </button>,
+                    ];
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         <div className="factory-setup-step__actions">
@@ -699,6 +787,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
                 .map((s) => s.id);
               onSaveWorkflowAndIntake({
                 prTiming: timing, enabledSourceIds: enabledIds, linearScope: editedLinearScope,
+                atlassianScope: editedAtlassianScope,
                 ...(poolSizeDraft !== undefined ? { worktreePoolSize: poolSizeDraft } : {}),
               });
             }}
@@ -715,7 +804,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     return (
       <div className="factory-setup-step factory-setup-step--wide" data-testid="factory-setup-step-dry-run">
         <header className="factory-setup-step__head">
-          <span className="factory-eyebrow">Step 3 of 4</span>
+          <span className="factory-eyebrow">Step 3 of 5</span>
           <h2>Review a dry-run plan</h2>
           <p className="factory-setup-step__lede">
             This is what the loop would do right now. Nothing was dispatched.
@@ -724,6 +813,9 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         <FactoryDryRunPlan
           plan={plan}
           gates={gates}
+          authority={props.authority}
+          verifyCommands={props.verifyCommands}
+          localBaseBranch={baseBranchLabel(props.localBaseBranch)}
           variant="setup"
           busy={planBusy}
           now={now}
@@ -752,17 +844,23 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     );
   }
 
-  // Step 4: Enable scoped authority
-  const freeSlots = Math.max(0, wipCap - inFlightCount);
-  const chosenRung = LADDER_RUNGS.find((r) => r.id === selectedMode) ?? LADDER_RUNGS[0]!;
-  const ctaLabel = selectedMode === "off"
-    ? `Keep Autopilot off`
-    : `Enable ${chosenRung.label} for ${projectName}`;
+  if (stepId === "first-work") {
+    return (
+      <div className="factory-setup-step" data-testid="factory-setup-step-first-work">
+        {props.firstWork}
+      </div>
+    );
+  }
+
+  const controls = {
+    live: loopLive, wipCap: props.stageWipCap ?? wipCapDraft ?? wipCap, autopilotMode: selectedMode,
+    openPrAuthority: props.localOnly || receipt.remote ? undefined : effectiveOpenPr,
+  };
 
   return (
-    <div className="factory-setup-step" data-testid="factory-setup-step-authority">
+    <div className="factory-setup-step factory-setup-step--authority" data-testid="factory-setup-step-authority">
       <header className="factory-setup-step__head">
-        <span className="factory-eyebrow">Step 4 of 4</span>
+        <span className="factory-eyebrow">Step 4 of 5</span>
         <h2>Enable scoped authority</h2>
         <p className="factory-setup-step__lede">
           Grant only what this repo needs. You can step down any time.
@@ -790,11 +888,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
             </span>
             <span className="factory-ap-ladder__text">
               <b>{rung.label}</b>
-              <span>{rung.id === "semi_auto" ? props.localOnly
-                ? `Runs the next step on this Mac. Landing into ${props.localBaseBranch ?? "main"} stays with you.`
-                : `Runs the next step on this Mac. ${effectiveOpenPr === "ask" ? "Asks before opening a PR."
-                  : effectiveOpenPr === "auto_draft" ? "Opens draft PRs." : "Opens PRs ready for review."}`
-                : rung.line}</span>
+              <span>{rung.line}</span>
             </span>
             <span className="factory-ap-radio" aria-hidden="true" />
           </button>
@@ -804,7 +898,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
       <div className="factory-toggle-row">
         <span className="factory-toggle-row__text">
           <b>Delivery loop: Live</b>
-          <span>Dispatch from Backlog up to the WIP cap ({wipCap}). Off keeps it a dry run.</span>
+          <span>Start ready items from Backlog.</span>
         </span>
         <button
           type="button"
@@ -816,40 +910,24 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         />
       </div>
 
-      <section className="factory-ap-grants" aria-labelledby={grantsTitleId}>
-        <h3 id={grantsTitleId}>What this authorizes</h3>
-        <ul>
-          <GrantRow
-            on={selectedMode !== "off"}
-            text={props.localOnly ? `Read local branches and intake for ${repoSlug}` : `Read pull requests, CI and intake for ${repoSlug}`}
-          />
-          <GrantRow
-            on={selectedMode === "semi_auto"}
-            text={props.localOnly ? `Verify and run /review in Factory worktrees on ${ownerLabel}`
-              : `Commit, push and run /review in Factory worktrees on ${ownerLabel}`}
-          />
-          <GrantRow
-            on={selectedMode === "semi_auto" && loopLive}
-            text={loopLive
-              ? `Start up to ${freeSlots} new items now (WIP ${wipCap}, ${inFlightCount} in flight)`
-              : "Start new items from Backlog (loop is a dry run)"}
-          />
-          {!props.localOnly && <GrantRow on={selectedMode === "semi_auto" && effectiveOpenPr !== "ask"}
-            ask={effectiveOpenPr === "ask"} text="Open a pull request" note={effectiveOpenPr === "ask" ? "Asks you first"
-              : effectiveOpenPr === "auto_draft" ? "Draft, automatically" : "Ready, automatically"} />}
-          {props.localOnly && <GrantRow on={selectedMode === "semi_auto"} text={`Rebase finished branches onto ${props.localBaseBranch ?? "main"}`} />}
-          <GrantRow on={false} text={props.localOnly ? `Land into ${props.localBaseBranch ?? "main"}` : "Merge or land"} note="Always you" />
-        </ul>
-      </section>
+      {!receipt.remote ? (
+        <label className="factory-setup-wip">
+          <span>{props.stageWipCap === undefined ? "WIP cap" : "Starts per tick"}</span>
+          <input type="number" min={1} max={200} value={wipCapDraft ?? wipCap} disabled={saving}
+            onChange={(event) => {
+              const value = event.currentTarget.valueAsNumber;
+              if (Number.isInteger(value) && value >= 1 && value <= 200) setWipCapDraft(value);
+            }} />
+        </label>
+      ) : null}
 
       {!props.localOnly && props.resolveOpenPrAuthority ? (
         <div className="factory-field">
           <span className="factory-field__label">Open PR</span>
-          <FactoryOpenPrAuthorityField value={openPrCeiling} disabled={saving || selectedMode !== "semi_auto"}
+          <FactoryOpenPrAuthorityField value={openPrCeiling} disabled={saving}
             describedBy={openPrHelpId} onChange={setOpenPrDraft} />
-          <p id={openPrHelpId} className="factory-field__help">{selectedMode === "semi_auto" ? OPEN_PR_HELP[openPrCeiling]
-            : `Applies in Semi-auto. Saved as ${FACTORY_OPEN_PR_AUTHORITY_LABELS[openPrCeiling]}.`}</p>
-          {selectedMode === "semi_auto" && props.openPrRequest && props.openPrRequest !== openPrCeiling && (
+          <p id={openPrHelpId} className="factory-field__help">{OPEN_PR_HELP[openPrCeiling]}</p>
+          {props.openPrRequest && props.openPrRequest !== openPrCeiling && (
             <p className="factory-field__help" role="note"><b>Effective {FACTORY_OPEN_PR_AUTHORITY_LABELS[effectiveOpenPr]}.</b>{" "}
               FACTORY.md asks for {FACTORY_OPEN_PR_AUTHORITY_LABELS[props.openPrRequest]}. This profile allows up to {FACTORY_OPEN_PR_AUTHORITY_LABELS[openPrCeiling]}.
             </p>
@@ -857,31 +935,20 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         </div>
       ) : null}
 
-      <div className="factory-setup-step__actions">
+      <FactoryGrantTable grants={deriveFactoryAuthorityGrants(controls)} />
+
+      <div className="factory-setup-step__actions factory-setup-step__actions--pinned">
         <button
           type="button"
           className="button button--primary"
           disabled={saving}
-          onClick={() => onSaveAuthority({ mode: selectedMode, loopLive, ...(openPrDraft ? { openPrAuthority: openPrDraft } : {}) })}
+          onClick={() => onSaveAuthority({ mode: selectedMode, loopLive, wipCap: wipCapDraft ?? wipCap, ...(openPrDraft ? { openPrAuthority: openPrDraft } : {}) })}
         >
-          {saving ? "Saving…" : ctaLabel}
+          {saving ? "Saving…" : formatFactoryAuthoritySaveLabel(controls)}
         </button>
         <span className="factory-setup-step__hint">Scope: this repo, {ownerLabel}.</span>
       </div>
     </div>
-  );
-}
-
-function GrantRow(props: { on: boolean; ask?: boolean; text: string; note?: string }) {
-  const { on, ask, text, note } = props;
-  return (
-    <li className="factory-ap-grant" data-on={on ? "true" : ask ? "ask" : "false"}>
-      <FactoryStatusMark tone={on ? "done" : ask ? "paused" : "todo"} />
-      <span className="factory-ap-grant__text">{text}</span>
-      <span className="factory-ap-grant__note">
-        {note ?? (on ? "Allowed" : "Not allowed")}
-      </span>
-    </li>
   );
 }
 
@@ -917,6 +984,8 @@ export function FactoryWatchingSummary(props: {
                 <TodoIcon size={14} />
               ) : src.kind === "linear" ? (
                 <LightningIcon size={14} />
+              ) : src.kind === "atlassian" ? (
+                <PlanIcon size={14} />
               ) : (
                 <GitHubIcon size={14} />
               )}

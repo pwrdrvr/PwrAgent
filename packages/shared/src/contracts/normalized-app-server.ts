@@ -905,7 +905,7 @@ export type AppServerThreadMessageOrigin = {
   /** Durable cross-thread prerequisite admission. */
   dependencyId?: string;
   stackNotice?: import("./thread-system-messages").StackNotice;
-  systemReason?: "monitor-job-suggestion" | "thread-correspondence" | "app-restart" | "compaction-recovery" | "stack-notice" | "auto-compaction" | "turn-recovery" | "thread-handoff";
+  systemReason?: "monitor-job-suggestion" | "thread-correspondence" | "app-restart" | "compaction-recovery" | "stack-notice" | "auto-compaction" | "turn-recovery" | "thread-handoff" | "dependency-notice";
   /** Sequence in the sender's durable correspondence log, scoped to this message ID. */
   correspondenceRevision?: number;
   /**
@@ -1292,6 +1292,20 @@ export type AppServerThreadOutputFile =
   | (AppServerResourceOwner & { kind: "resource"; uri: string; name: string; mimeType?: string; title?: string })
   | { kind: "projectDocument"; documentId: string; name: string };
 
+/**
+ * Marks a Codex `sleep` item. The duration is what the agent asked for, not
+ * time measured on a clock: an interrupted sleep ends before it.
+ */
+export type AppServerThreadSleepDetail = {
+  requestedDurationMs?: number;
+  /**
+   * Built from a history read, which has no item lifecycle: it shows the
+   * sleep was requested, not how it ended. A live start, end, or
+   * cancellation outranks it.
+   */
+  replayed?: true;
+};
+
 export type AppServerThreadActivityDetail = AppServerItemTimes & {
   hookRunId?: string;
   id: string;
@@ -1309,6 +1323,7 @@ export type AppServerThreadActivityDetail = AppServerItemTimes & {
   guardianReview?: AppServerThreadGuardianReviewDetail;
   imageGeneration?: AppServerThreadImageGenerationDetail;
   artifact?: AppServerThreadArtifactDetail;
+  sleep?: AppServerThreadSleepDetail;
   /** Origin of Claude output metadata, retained for task notifications after a resume. */
   outputSource?: AppServerResourceOwner | "project_write";
   outputFiles?: AppServerThreadOutputFile[];
@@ -3730,6 +3745,10 @@ export type AppServerNotification =
       params: {
         threadId: string;
         queueEntryId: string;
+        /** The queue withdrew an unsent wake for its owner to re-evaluate. */
+        recheck?: true;
+        /** More terminal receipts for this same delivery follow. */
+        moreMembers?: true;
         /** Owner-clock creation time for ordering against navigation snapshots. */
         queueEntryCreatedAt?: number;
         messageOrigin?: AppServerThreadMessageOrigin;

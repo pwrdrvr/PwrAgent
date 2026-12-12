@@ -460,6 +460,8 @@ type PollerOptions<T = ThreadDependencyCiRunObservation> = {
   observe(url: string, observation: T): Promise<void>;
   /** The observation a failed check reports. Defaults to a CI run's. */
   failed?: (url: string, error: string, code: string | undefined, now: number) => T;
+  /** Interval between polls for one waiting entry. Defaults to `ciRunPollDelay`. */
+  pollDelay?: (firstCheckedAt: number, now: number) => number;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -492,7 +494,7 @@ export class ThreadDependencyCiRunPoller<T = ThreadDependencyCiRunObservation> {
     const now = this.now();
     const entry = this.runs.get(url) ?? { nextAt: now };
     entry.firstCheckedAt ??= now;
-    entry.nextAt = now + ciRunPollDelay(entry.firstCheckedAt, now);
+    entry.nextAt = now + (this.options.pollDelay ?? ciRunPollDelay)(entry.firstCheckedAt, now);
     this.runs.set(url, entry);
   }
 
@@ -538,7 +540,7 @@ export class ThreadDependencyCiRunPoller<T = ThreadDependencyCiRunObservation> {
             : { runId: Number(threadDependencyCiRunId(url) ?? 0), status: "unknown", error: message,
               ...code ? { errorCode: code } : {}, checkedAt: now } as T;
         }
-        entry.nextAt = this.now() + ciRunPollDelay(entry.firstCheckedAt, this.now());
+        entry.nextAt = this.now() + (this.options.pollDelay ?? ciRunPollDelay)(entry.firstCheckedAt, this.now());
         if (this.disposed) return;
         await this.options.observe(url, observation).catch(() => undefined);
       }

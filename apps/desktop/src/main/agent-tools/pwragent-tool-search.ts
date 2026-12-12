@@ -40,6 +40,7 @@ In Code Mode: text(await tools.pwragent__tool_search({query: "read thread"})). E
 // Small domain vocabulary supplies words users use that need not appear in a
 // tool's literal name. Ranking otherwise follows the live catalog, not a copy.
 const SEARCH_ALIASES: Record<string, string> = {
+  resource_checkout_publish: "create register publish apply reload update federation resource checkout definition gpu",
   search_threads: "find list model models filter criteria",
   get_forge_status: "forge cache cached github gitlab pr mr pull merge request status checks freshness",
   list_ci_runs: "github actions gitlab ci pipelines workflow runs branch head",
@@ -126,6 +127,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   prepare_factory_pr: "factory pr prepare follow up instructions skills mbt scaling audit dispatch thread worktree",
   merge_factory_pr: "factory pr merge land squash rebase focused head sha immediate",
   schedule_factory_merge_after_ready: "factory pr conditional merge schedule after ready skills mbt scaling ci green review",
+  review_factory_pr: "factory pr review code review independent managed review this pr owning thread coverage reviewer",
 };
 
 const STOP_WORDS = new Set(["a", "an", "and", "can", "for", "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "please", "the", "to", "use", "want", "with"]);
@@ -342,6 +344,7 @@ export const VOICE_MANAGER_EAGER_TOOLS: ReadonlySet<string> = new Set([
   "prepare_factory_pr",
   "merge_factory_pr",
   "schedule_factory_merge_after_ready",
+  "review_factory_pr",
 ]);
 
 /** Messaging surface tools plus the most-called PwrAgent tools in the default profile's logs. */

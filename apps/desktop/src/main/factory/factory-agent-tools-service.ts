@@ -14,6 +14,7 @@ import type {
   PwrAgentFactoryResponse,
   ReadFactoryPrEvidenceToolArgs,
   ReadFactoryStateToolArgs,
+  ReviewFactoryPrToolArgs,
   ScheduleFactoryMergeAfterReadyToolArgs,
 } from "@pwragent/shared/contracts/factory-tools";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
@@ -73,6 +74,7 @@ import {
   type GithubPrLiveSnapshot,
 } from "./factory-autopilot-live-pr";
 import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
+import { selectFactoryReviewTarget, type FactoryReviewTarget } from "./factory-review-target";
 import {
   selectReviewCoverageAnchor,
   type EvaluateFactoryReviewCoverage,
@@ -100,6 +102,10 @@ export interface FactoryDispatchThreadResult {
   queueEntryId?: string;
 }
 
+export type FactoryOwningThreadReviewResult =
+  | { status: "started"; reviewThreadId?: string; turnId?: string }
+  | { status: "scheduled"; pendingReviewId?: string };
+
 export interface FactoryGithubTrackerStatus {
   enabled: boolean;
   hasGithubOrigin: boolean;
@@ -120,11 +126,16 @@ export interface FactoryProjectSetupPorts {
   setLinearScope?(
     args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_linear_scope" }>,
   ): Promise<FactoryDeliveryLoopConfig>;
+  setAtlassianScope?(
+    args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_atlassian_scope" }>,
+  ): Promise<FactoryDeliveryLoopConfig>;
   adoptCurrentThread?(args: { projectKey: string; threadRef: string; issueKeys: string[] }): Promise<FactoryDeliveryLoopConfig>;
   setItemPlacement?(
     args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_item_placement" }>,
   ): Promise<unknown>;
   linearDiscovery(): "missing" | "untested" | "unsupported" | "ready" | "failed";
+  /** Absent, or "missing", keeps Jira out of the setup read entirely. */
+  atlassianDiscovery?(): "missing" | "untested" | "unsupported" | "ready" | "failed";
   githubStatus?(projectKey: string): Promise<FactoryGithubTrackerStatus> | FactoryGithubTrackerStatus;
 }
 
@@ -140,11 +151,17 @@ export async function handleFactoryProjectSetup(
     const library = ports.readLibrary();
     const projectSkills = await ports.listSkills(projectKey);
     const discovery = ports.linearDiscovery();
+    const atlassianDiscovery = ports.atlassianDiscovery?.() ?? "missing";
+    const atlassianConfigured = atlassianDiscovery !== "missing";
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
     const worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
     const linearTeamKey = config.linearTeamKey === undefined ? policy.intake.linearTeam : config.linearTeamKey;
     const linearProjectId = config.linearProjectId === undefined ? policy.intake.linearProject : config.linearProjectId;
-    const enabledTrackers = resolveEnabledTrackers({ config, policy });
+    const enabledTrackers = resolveEnabledTrackers({
+      config,
+      policy,
+      ...(atlassianConfigured ? {} : { available: { atlassian: false } }),
+    });
     const redMainEnabled = config.redMainEnabled ?? policy.intake.redMain ?? false;
     const githubLabels = policy.intake.githubLabels;
     const githubStatus = ports.githubStatus
@@ -154,20 +171,31 @@ export async function handleFactoryProjectSetup(
     const localEnabled = enabledTrackers.includes("local");
     const githubEnabled = enabledTrackers.includes("github");
     const linearEnabled = enabledTrackers.includes("linear");
+    const atlassianEnabled = enabledTrackers.includes("atlassian");
+    const atlassianSite = config.atlassianSite === undefined ? policy.intake.atlassianSite : config.atlassianSite ?? undefined;
+    const atlassianProjectKey = config.atlassianProjectKey === undefined
+      ? policy.intake.atlassianProject
+      : config.atlassianProjectKey ?? undefined;
+    const atlassianJql = config.atlassianJql === undefined ? policy.intake.atlassianJql : config.atlassianJql ?? undefined;
 
     const localReady = localEnabled;
     const githubReady = githubEnabled && Boolean(githubStatus?.ready);
     const redMainReady = redMainEnabled && githubEnabled && Boolean(githubStatus?.ready);
     const linearReady = linearEnabled && discovery === "ready" && Boolean(linearTeamKey);
+    const atlassianReady = atlassianEnabled
+      && atlassianDiscovery === "ready"
+      && Boolean(atlassianSite)
+      && Boolean(atlassianProjectKey);
 
-    const readySources: Array<"local" | "github" | "red_main" | "linear"> = [];
+    const readySources: Array<"local" | "github" | "red_main" | "linear" | "atlassian"> = [];
     if (localReady) readySources.push("local");
     if (githubReady) readySources.push("github");
     if (redMainReady) readySources.push("red_main");
     if (linearReady) readySources.push("linear");
+    if (atlassianReady) readySources.push("atlassian");
 
     const anyTrackerReady = readySources.length > 0;
-    const readyProviders = new Set<"local" | "github" | "linear">(
+    const readyProviders = new Set<"local" | "github" | "linear" | "atlassian">(
       readySources.map((source) => (source === "red_main" ? "github" : source)),
     );
     const primaryProvider = readyProviders.size > 1
@@ -249,6 +277,18 @@ export async function handleFactoryProjectSetup(
           linearProjectId,
           ready: linearReady,
         },
+        ...(atlassianConfigured
+          ? {
+            atlassian: {
+              enabled: atlassianEnabled,
+              discovery: atlassianDiscovery,
+              ...(atlassianSite ? { site: atlassianSite } : {}),
+              ...(atlassianProjectKey ? { projectKey: atlassianProjectKey } : {}),
+              ...(atlassianJql ? { jql: atlassianJql } : {}),
+              ready: atlassianReady,
+            },
+          }
+          : {}),
       },
     } };
   }
@@ -272,6 +312,13 @@ export async function handleFactoryProjectSetup(
       return { ok: false, error: { code: "provider_unavailable", message: "Linear scope configuration is unavailable." } };
     }
     return { ok: true, data: { projectKey, deliveryLoop: await ports.setLinearScope(args) } };
+  }
+  if (args.action === "set_atlassian_scope") {
+    if (!ports.setAtlassianScope || (ports.atlassianDiscovery?.() ?? "missing") === "missing") {
+      return { ok: false, error: { code: "provider_unavailable", message: "Connect Atlassian Rovo MCP before setting a Jira scope." } };
+    }
+    // Scope only: the runtime keeps enrollment and mode, so a live loop stays live.
+    return { ok: true, data: { projectKey, deliveryLoop: await ports.setAtlassianScope(args) } };
   }
   if (args.action === "adopt_current_thread") {
     const caller = request.context?.caller;
@@ -378,6 +425,13 @@ export interface FactoryAgentToolsDeps {
     headOid: string;
     method: FactoryMergeMethod;
   }) => Promise<{ merged: boolean; queued?: boolean; summary: string }>;
+  /** Starts a managed review of the PR in its owning thread; never starts a thread. */
+  startOwningThreadReview?: (params: {
+    target: FactoryReviewTarget;
+    repository: string;
+    prNumber: number;
+    prUrl: string;
+  }) => Promise<FactoryOwningThreadReviewResult>;
   conditionalMerge?: ConditionalMergeCoordinator;
   now?: () => number;
 }
@@ -1541,6 +1595,81 @@ export function createFactoryAgentToolsHandler(
     };
   }
 
+  async function handleReviewPr(args: ReviewFactoryPrToolArgs): Promise<PwrAgentFactoryResponse> {
+    if (!deps.startOwningThreadReview) {
+      return { ok: false, error: { code: "provider_unavailable", message: "Factory reviews require an active owner profile." } };
+    }
+    const projects = await deps.listProjects();
+    const focus = deps.readFocus()?.focus;
+    const project = resolveProjectFromQuery(projects, args, focus);
+    if (!project || !project.origin) {
+      return { ok: false, error: { code: "not_found", message: "No registered Factory project with a GitHub origin was found." } };
+    }
+    const prNumber = args.prNumber ?? (focus?.view === "factory" ? focus.factory?.focusedPr?.number : undefined);
+    if (!prNumber) {
+      return { ok: false, error: { code: "focus_required", message: "Provide prNumber or focus a pull request in the Factory window." } };
+    }
+
+    const { projection, repository, pr } = await loadPrProjection(project, prNumber, false);
+    const currentHead = (
+      pr?.revision?.headOid
+      ?? (projection.selected?.kind === "observed" ? projection.selected.evidence.revision?.headOid : undefined)
+    )?.toLowerCase();
+    if (args.expectedHeadSha && currentHead && currentHead !== args.expectedHeadSha.toLowerCase()) {
+      return {
+        ok: false,
+        error: {
+          code: "stale_head",
+          message: `Pull request #${prNumber} head moved from ${args.expectedHeadSha.slice(0, 7)} to ${currentHead.slice(0, 7)}. Refresh before starting a review.`,
+        },
+      };
+    }
+    const prUrl = pr?.url ?? `https://github.com/${repository}/pull/${prNumber}`;
+    const receipt = { repository, prNumber, prUrl, ...(currentHead ? { headSha: currentHead } : {}) };
+    if (pr?.localState?.managedReview === "running" || deps.hasLiveReviewForPr?.({ repository, prNumber })) {
+      return {
+        ok: true,
+        data: { ...receipt, reviewStarted: false, alreadyRunning: true, summary: `A managed review of PR #${prNumber} is already running.` },
+      };
+    }
+
+    const selection = selectFactoryReviewTarget(pr?.localState?.threads ?? []);
+    if (selection.kind === "unreachable") {
+      return {
+        ok: false,
+        error: {
+          code: "provider_unavailable",
+          message: `${selection.instanceLabel ?? `The peer that owns PR #${prNumber}`} is ${selection.peerStatus}, so no review was started.`,
+        },
+      };
+    }
+    if (selection.kind === "none") {
+      return {
+        ok: false,
+        error: {
+          code: "not_found",
+          message: `PR #${prNumber} is not attached to a thread on this machine or a connected peer, so no review was started. Attach the PR to the thread that owns it with attach_thread_pull_request, then ask again.`,
+        },
+      };
+    }
+
+    const { target } = selection;
+    const started = await deps.startOwningThreadReview({ target, repository, prNumber, prUrl });
+    return {
+      ok: true,
+      data: {
+        ...receipt,
+        reviewStarted: true,
+        ...started,
+        threadRef: target.threadRef,
+        backend: target.backend,
+        threadId: target.threadId,
+        ...(target.instanceId ? { instanceId: target.instanceId } : {}),
+        ...(target.instanceLabel ? { instanceLabel: target.instanceLabel } : {}),
+      },
+    };
+  }
+
   async function handleMergePr(args: MergeFactoryPrToolArgs): Promise<PwrAgentFactoryResponse> {
     const focus = deps.readFocus()?.focus;
     const projects = await deps.listProjects();
@@ -1815,6 +1944,8 @@ export function createFactoryAgentToolsHandler(
           return await handleMergePr(request.args);
         case "schedule_factory_merge_after_ready":
           return await handleScheduleMergeAfterReady(request.args);
+        case "review_factory_pr":
+          return await handleReviewPr(request.args);
       }
     } catch (error) {
       return {

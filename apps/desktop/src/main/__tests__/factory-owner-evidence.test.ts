@@ -164,15 +164,15 @@ it.each(["github", "local"] as const)("lists a cold %s Git sidebar directory and
     }]);
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const { writes } = await measureSqliteWrites(async () => {
-      await appServerService.setFactoryProjectTracking(projectKey, true);
+      await appServerService.setFactoryProjectTracking(projectKey, true, () => {});
       expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: true }]);
       if (kind === "local") {
         expect(await appServerService.readFactoryProjectsBatch({ projects: [{ projectKey }], refresh: true }))
           .toEqual([{ projectKey, ok: true, localOnly: true }]);
       }
-      await appServerService.setFactoryProjectTracking(projectKey, true);
+      await appServerService.setFactoryProjectTracking(projectKey, true, () => {});
       expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
-      await appServerService.setFactoryProjectTracking(projectKey, false);
+      await appServerService.setFactoryProjectTracking(projectKey, false, () => {});
       expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false }]);
     });
     expectSqliteWriteBudget({ scenario: "factory-profile-tracking", writes,
@@ -184,7 +184,7 @@ it.each(["github", "local"] as const)("lists a cold %s Git sidebar directory and
     });
     expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false }]);
     expect((await appServerService.listFactoryProjects())[0]?.requiresRegistration).toBeUndefined();
-    await expect(appServerService.setFactoryProjectTracking("directory:/unlisted", true)).rejects.toThrow(/local Git checkout/);
+    await expect(appServerService.setFactoryProjectTracking("directory:/unlisted", true, () => {})).rejects.toThrow(/local Git checkout/);
   } finally {
     db.close();
     removeTempStateDbDir(fixture.tempDir);
@@ -235,7 +235,7 @@ it("inspects only the targeted project when toggling tracking across many sideba
 
     const gitSpy = vi.spyOn(gitExecutable, "runGitCommand");
     try {
-      await appServerService.setFactoryProjectTracking(targetKey, true);
+      await appServerService.setFactoryProjectTracking(targetKey, true, () => {});
       expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
       expect(gitSpy).toHaveBeenCalledTimes(1);
       expect(gitSpy.mock.calls[0]?.[0]).toBe(await realpath(root));

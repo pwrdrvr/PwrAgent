@@ -81,7 +81,9 @@ it.skipIf(!supported)("uses the native socket and preserves owner dispatch acros
     // outside the selected Codex runtime, so there is no MCP response.
     const parentRuntime = await launch(parent);
     await expect(unowned.connect(parent.server)).rejects.toThrow();
+    expect(parent.readListedCheckoutTools?.()).toBeUndefined();
     expect((await parentRuntime.client.listTools()).tools.map(({ name }) => name)).toEqual([toolName]);
+    expect(parent.readListedCheckoutTools?.()).toEqual([]);
     const call = (runtime: typeof parentRuntime, threadId: string) =>
       runtime.client.callTool({ name: toolName, _meta: { threadId } });
     await expect(call(parentRuntime, "parent")).resolves.toMatchObject({ isError: true });
