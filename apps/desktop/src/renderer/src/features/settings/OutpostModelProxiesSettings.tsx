@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST,
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT,
@@ -28,8 +28,9 @@ import { Select, type SelectOption } from "../../components/Select";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ApiKeyPicker } from "./ApiKeyPicker";
-import { SettingsField, SettingsSection } from "./SettingsLayout";
+import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
+import { scrollUnderPinnedHeader } from "./settings-reveal";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 
@@ -166,7 +167,36 @@ export function OutpostModelProxiesSettings(props: {
   const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string>();
   const [generatedSnippet, setGeneratedSnippet] = useState<GeneratedSnippet>();
+  // What takes the screen once the form closes. The form runs well past one
+  // screen, so closing it collapses the pane under the pointer; without this
+  // the pane settles wherever the shorter content leaves it (often the
+  // Activity card below) and focus drops to <body> with the Save button.
+  const [revealAfterClose, setRevealAfterClose] = useState<{ proxyId?: string }>();
+  const listRef = useRef<HTMLDivElement>(null);
   const formId = useId();
+
+  useEffect(() => {
+    if (!revealAfterClose) return;
+    setRevealAfterClose(undefined);
+    const list = listRef.current;
+    if (!list) return;
+    const entry = revealAfterClose.proxyId
+      ? list.querySelector<HTMLElement>(`[data-outpost-proxy-id="${revealAfterClose.proxyId}"]`)
+      : null;
+    const target = entry ?? list.querySelector<HTMLElement>("[data-outpost-proxy-actions]");
+    if (!target) return;
+    scrollUnderPinnedHeader(target);
+    // The snippet's Copy button when a save made one, else the entry's Edit.
+    const focusTarget = target.querySelector<HTMLElement>("[data-outpost-proxy-focus]")
+      ?? target.querySelector<HTMLElement>("button.settings-pathrow__action");
+    focusTarget?.focus({ preventScroll: true });
+  }, [revealAfterClose]);
+
+  function closeDraft(revealProxyId: string | undefined): void {
+    setDraft(undefined);
+    setError(undefined);
+    setRevealAfterClose({ proxyId: revealProxyId });
+  }
 
   useEffect(() => {
     if (props.initialRuntime) {
@@ -343,7 +373,7 @@ export function OutpostModelProxiesSettings(props: {
         setRuntime(await props.desktopApi.reconcileOutpostModelProxies());
       }
 
-      setDraft(undefined);
+      closeDraft(id);
       return true;
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : String(saveError));
@@ -373,7 +403,7 @@ export function OutpostModelProxiesSettings(props: {
       if (props.desktopApi?.reconcileOutpostModelProxies) {
         setRuntime(await props.desktopApi.reconcileOutpostModelProxies());
       }
-      setDraft(undefined);
+      closeDraft(undefined);
     } catch (removeError) {
       setError(removeError instanceof Error ? removeError.message : String(removeError));
     } finally {
@@ -467,7 +497,7 @@ export function OutpostModelProxiesSettings(props: {
           )}
         />
       ) : (
-        <div className="settings-inline-actions">
+        <div className="settings-inline-actions outpost-proxy-editor__import">
           <button
             className="button button--ghost"
             type="button"
@@ -525,26 +555,26 @@ export function OutpostModelProxiesSettings(props: {
         layout="trailing"
         label="Authorized Outpost"
         help="Only this enrolled Federation peer is authorized to use this proxy. Revoking the peer immediately blocks requests."
-        control={(
-          <>
-            {peerOptions.length > 0 ? (
-              <Select
-                aria-label="Authorized Outpost"
-                options={peerOptions}
-                value={draft.authorizedPeerId}
-                onChange={(value) => setDraft({ ...draft, authorizedPeerId: value })}
-                placeholder="Select an enrolled Outpost"
-              />
-            ) : null}
-            <input
-              className="settings-input"
-              type="text"
-              placeholder="Outpost Federation instance ID"
-              aria-label="Authorized Outpost instance ID"
-              value={draft.authorizedPeerId}
-              onChange={(event) => setDraft({ ...draft, authorizedPeerId: event.target.value })}
-            />
-          </>
+        control={peerOptions.length > 0 ? (
+          <Select
+            aria-label="Authorized Outpost"
+            className="settings-input"
+            options={peerOptions}
+            value={draft.authorizedPeerId}
+            onChange={(value) => setDraft({ ...draft, authorizedPeerId: value })}
+            placeholder="Select an enrolled Outpost"
+          />
+        ) : (
+          // No enrolled peer to pick from yet: the instance ID is the only way
+          // to name one. One control either way, so the row keeps its slot.
+          <input
+            className="settings-input"
+            type="text"
+            placeholder="Outpost Federation instance ID"
+            aria-label="Authorized Outpost instance ID"
+            value={draft.authorizedPeerId}
+            onChange={(event) => setDraft({ ...draft, authorizedPeerId: event.target.value })}
+          />
         )}
       />
 
@@ -568,7 +598,7 @@ export function OutpostModelProxiesSettings(props: {
         label="Host listen address"
         help="Loopback (127.0.0.1 for Docker Desktop via host.docker.internal) or an explicit Docker bridge IP on Linux. Wildcards (0.0.0.0, ::) are refused."
         control={(
-          <div className="settings-inline-actions">
+          <div className="settings-control-row outpost-proxy-listen">
             <input
               className="settings-input"
               type="text"
@@ -578,7 +608,7 @@ export function OutpostModelProxiesSettings(props: {
               onChange={(event) => setDraft({ ...draft, listenHost: event.target.value })}
             />
             <input
-              className="settings-input settings-input--inline"
+              className="settings-input"
               type="number"
               min={1}
               max={65535}
@@ -612,47 +642,42 @@ export function OutpostModelProxiesSettings(props: {
           ? `Stored in Secure Storage (${draft.storedPlaceholderFingerprint ?? "present"}). Keep it for zero-change Outpost recovery, enter an existing placeholder to migrate, or generate a new one.`
           : "Generate a fresh random placeholder or import the placeholder already configured in your Outpost's config.toml."}
         control={(
-          <>
-            <div className="settings-inline-actions">
-              {draft.hasStoredPlaceholder ? (
-                <button
-                  className={`button ${draft.placeholderMode === "keep" ? "button--primary" : "button--secondary"}`}
-                  type="button"
-                  onClick={() => setDraft({ ...draft, placeholderMode: "keep", placeholderInput: "" })}
-                >
-                  Keep stored
-                </button>
-              ) : null}
-              <button
-                className={`button ${draft.placeholderMode === "generate" ? "button--primary" : "button--secondary"}`}
-                type="button"
-                onClick={() => setDraft({ ...draft, placeholderMode: "generate", placeholderInput: "" })}
-              >
-                Generate new
-              </button>
-              <button
-                className={`button ${draft.placeholderMode === "set" ? "button--primary" : "button--secondary"}`}
-                type="button"
-                onClick={() => setDraft({ ...draft, placeholderMode: "set" })}
-              >
-                Enter existing
-              </button>
-            </div>
-            {draft.placeholderMode === "set" ? (
-              <input
-                className="settings-input"
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="ph_..."
-                aria-label="Existing placeholder token"
-                value={draft.placeholderInput}
-                onChange={(event) => setDraft({ ...draft, placeholderInput: event.target.value })}
-              />
-            ) : null}
-          </>
+          <SegmentedControl
+            label="Outpost placeholder token"
+            options={[
+              ...(draft.hasStoredPlaceholder ? [{ label: "Keep stored", value: "keep" as const }] : []),
+              { label: "Generate new", value: "generate" as const },
+              { label: "Enter existing", value: "set" as const },
+            ]}
+            value={draft.placeholderMode}
+            onChange={(placeholderMode) => setDraft({
+              ...draft,
+              placeholderMode,
+              placeholderInput: placeholderMode === "set" ? draft.placeholderInput : "",
+            })}
+          />
         )}
       />
+
+      {draft.placeholderMode === "set" ? (
+        <SettingsField
+          layout="trailing"
+          label="Existing placeholder"
+          help="The ph_ token already in the Outpost's config.toml. Stored only in host Secure Storage."
+          control={(
+            <input
+              className="settings-input"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="ph_..."
+              aria-label="Existing placeholder token"
+              value={draft.placeholderInput}
+              onChange={(event) => setDraft({ ...draft, placeholderInput: event.target.value })}
+            />
+          )}
+        />
+      ) : null}
 
       <SettingsField
         layout="trailing"
@@ -666,38 +691,38 @@ export function OutpostModelProxiesSettings(props: {
         )}
       />
 
-      {error ? <p className="settings-field__help settings-error" role="alert">{error}</p> : null}
-
-      <div className="settings-inline-actions">
-        <button
-          className="button button--primary"
-          type="button"
-          disabled={disabled}
-          onClick={() => void saveDraft()}
-        >
-          {busy ? "Saving…" : "Save proxy"}
-        </button>
-        <button
-          className="button button--secondary"
-          type="button"
-          disabled={disabled}
-          onClick={() => {
-            setDraft(undefined);
-            setError(undefined);
-          }}
-        >
-          Cancel
-        </button>
-        {draft.existingId ? (
+      {/* Sticky to the pane's bottom edge while the card is on screen, as the
+          Codex provider form's bar is, so Save stays in reach. */}
+      <div className="codex-provider-editor__footer">
+        {error ? <p className="settings-error" role="alert">{error}</p> : null}
+        <div className="settings-inline-actions">
           <button
-            className="button button--ghost"
+            className="button button--primary"
             type="button"
             disabled={disabled}
-            onClick={() => void removeProxy(draft.existingId!)}
+            onClick={() => void saveDraft()}
           >
-            Remove
+            {busy ? "Saving…" : "Save proxy"}
           </button>
-        ) : null}
+          <button
+            className="button button--secondary"
+            type="button"
+            disabled={disabled}
+            onClick={() => closeDraft(draft.existingId)}
+          >
+            Cancel
+          </button>
+          {draft.existingId ? (
+            <button
+              className="button button--ghost"
+              type="button"
+              disabled={disabled}
+              onClick={() => void removeProxy(draft.existingId!)}
+            >
+              Remove
+            </button>
+          ) : null}
+        </div>
       </div>
     </div>
   ) : null;
@@ -718,38 +743,7 @@ export function OutpostModelProxiesSettings(props: {
       }
       description="Host PwrAgent owns upstream model credentials in Secure Storage and serves the key proxy directly for contained Outposts, surviving host and container restarts without worktree files."
     >
-      {generatedSnippet ? (
-        <div className="codex-provider-card" role="status">
-          <p className="settings-field__help">
-            Generated a new placeholder for <strong>{generatedSnippet.proxyName}</strong> and stored it in
-            host Secure Storage. Copy this provider entry into the Outpost&apos;s{" "}
-            <code>config.toml</code> once (never paste it into thread transcripts or logs):
-          </p>
-          <pre className="settings-input">{buildOutpostSnippet(generatedSnippet)}</pre>
-          <div className="settings-inline-actions">
-            <button
-              className="button button--secondary"
-              type="button"
-              onClick={() => {
-                void copyText(buildOutpostSnippet(generatedSnippet)).then(() => {
-                  setGeneratedSnippet((current) => (current ? { ...current, copied: true } : undefined));
-                });
-              }}
-            >
-              {generatedSnippet.copied ? "Copied" : "Copy Outpost config"}
-            </button>
-            <button
-              className="button button--ghost"
-              type="button"
-              onClick={() => setGeneratedSnippet(undefined)}
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      <div className="settings-paths" aria-label="Outpost model proxies" role="group">
+      <div className="settings-paths" aria-label="Outpost model proxies" role="group" ref={listRef}>
         {proxies.length === 0 && !draft ? (
           <p className="settings-empty">
             No host-owned Outpost model proxies configured. Add one or migrate an existing proxy
@@ -760,6 +754,8 @@ export function OutpostModelProxiesSettings(props: {
         {proxies.map((entry) => {
           const status = statusById.get(entry.id);
           const listenAddress = `${entry.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST}:${status?.boundPort ?? entry.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT}`;
+          const editing = draft?.existingId === entry.id;
+          const result = generatedSnippet?.proxyId === entry.id ? generatedSnippet : undefined;
           const row = (
             <SettingsPathRow
               title={entry.name}
@@ -769,36 +765,79 @@ export function OutpostModelProxiesSettings(props: {
               selected={false}
               useLabel="Edit"
               disabled={disabled || Boolean(draft)}
-              onUse={draft?.existingId === entry.id ? undefined : () => {
+              onUse={editing ? undefined : () => {
                 setDraft(draftFromEntry(entry));
                 setError(undefined);
               }}
             />
           );
           const showActionable = status && status.state !== "listening";
-          return (
-            <Fragment key={entry.id}>
-              <div className="codex-provider-card">
+          const statusLine = status ? (
+            <p
+              className={
+                showActionable && status.state === "degraded"
+                  ? "outpost-proxy-entry__status settings-error"
+                  : "outpost-proxy-entry__status"
+              }
+              role={showActionable ? (status.state === "degraded" ? "alert" : "status") : undefined}
+            >
+              {status.actionableMessage}
+              {!showActionable && status.requestCount > 0 ? ` · ${status.requestCount} forwarded` : ""}
+              {!showActionable && status.rejectedCount > 0 ? ` · ${status.rejectedCount} rejected` : ""}
+            </p>
+          ) : null;
+          // The accent-bordered card is the editing drawer, as on Codex model
+          // providers. At rest a proxy is one plain entry: its row, its status,
+          // and the one-time Outpost snippet right after a save made one.
+          if (editing) {
+            return (
+              <div key={entry.id} className="codex-provider-card" data-outpost-proxy-id={entry.id}>
                 {row}
-                {status ? (
-                  <div className="codex-provider-editor">
-                    <p
-                      className={
-                        showActionable && status.state === "degraded"
-                          ? "settings-field__help settings-error"
-                          : "settings-field__help"
-                      }
-                      role={showActionable ? (status.state === "degraded" ? "alert" : "status") : undefined}
-                    >
-                      {status.actionableMessage}
-                      {!showActionable && status.requestCount > 0 ? ` · ${status.requestCount} forwarded` : ""}
-                      {!showActionable && status.rejectedCount > 0 ? ` · ${status.rejectedCount} rejected` : ""}
-                    </p>
-                  </div>
-                ) : null}
-                {draft?.existingId === entry.id ? editor : null}
+                {editor}
               </div>
-            </Fragment>
+            );
+          }
+          return (
+            <div key={entry.id} className="outpost-proxy-entry" data-outpost-proxy-id={entry.id}>
+              {row}
+              {statusLine}
+              {result ? (
+                <div className="outpost-proxy-entry__result" role="status">
+                  <p>
+                    Generated a new placeholder for <strong>{result.proxyName}</strong> and stored it in
+                    host Secure Storage. Copy this provider entry into the Outpost&apos;s{" "}
+                    <code>config.toml</code> once (never paste it into thread transcripts or logs):
+                  </p>
+                  <pre className="outpost-proxy-snippet" aria-label="Outpost provider entry">
+                    {buildOutpostSnippet(result)}
+                  </pre>
+                  <div className="settings-inline-actions">
+                    <button
+                      className="button button--secondary"
+                      data-outpost-proxy-focus=""
+                      type="button"
+                      onClick={() => {
+                        void copyText(buildOutpostSnippet(result)).then(() => {
+                          setGeneratedSnippet((current) => (current ? { ...current, copied: true } : undefined));
+                        });
+                      }}
+                    >
+                      {result.copied ? "Copied" : "Copy Outpost config"}
+                    </button>
+                    <button
+                      className="button button--ghost"
+                      type="button"
+                      onClick={() => {
+                        setGeneratedSnippet(undefined);
+                        setRevealAfterClose({ proxyId: entry.id });
+                      }}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
           );
         })}
 
@@ -813,9 +852,10 @@ export function OutpostModelProxiesSettings(props: {
         ) : null}
 
         {!draft ? (
-          <div className="settings-inline-actions">
+          <div className="settings-inline-actions" data-outpost-proxy-actions="">
             <button
               className="button button--secondary"
+              data-outpost-proxy-focus=""
               disabled={disabled || atLimit}
               type="button"
               onClick={() => {
