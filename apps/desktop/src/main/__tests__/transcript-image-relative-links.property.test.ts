@@ -3,8 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import fc from "fast-check";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import { materializeTranscriptImagesForPeer } from "../federation/federation-owner-thread-reads";
 import { materializeTranscriptImageUrlsForRenderer } from "../transcript-images";
 import { resolveTranscriptFiles } from "../transcript-files";
 
@@ -111,6 +112,29 @@ describe("relative Markdown image links", () => {
     );
 
     expect(imageSourceUrls(result)).toEqual([pathToFileURL(file).toString()]);
+  });
+
+  it("materializes a relative link in a remote viewer's read from the owner's working directory", async () => {
+    // The reported case: a remote viewer reads the thread through its owner.
+    const file = path.join(worktree, "ci", "scheduler", "target", "burst.svg");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, SAMPLE_SVG);
+    const registry = {
+      getThreadTranscriptImageRoots: vi.fn(async () => [worktree]),
+      getThreadTranscriptRelativeLinkBase: vi.fn(async () => worktree),
+      readThread: vi.fn(),
+      readThreadTurnReplay: vi.fn(),
+    };
+    const result = await materializeTranscriptImagesForPeer(
+      registry,
+      { backend: "codex", threadId: "relative-links" },
+      readResponse("- [Burst flame graph](ci/scheduler/target/burst.svg)"),
+    );
+    expect(imageSourceUrls(result)).toEqual([pathToFileURL(file).toString()]);
+    expect(registry.getThreadTranscriptRelativeLinkBase).toHaveBeenCalledWith({
+      backend: "codex",
+      threadId: "relative-links",
+    });
   });
 
   it("leaves relative links alone without a base, outside approved roots, or as URLs", async () => {

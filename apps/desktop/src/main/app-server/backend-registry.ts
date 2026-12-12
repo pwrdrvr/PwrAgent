@@ -11,7 +11,7 @@ import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
 import { GrokTurnTargetChanged, isGrokWakePrompt } from "../acp/grok-native-turn";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
-import { transcriptThreadDirectories } from "../transcript-files";
+import { transcriptRelativeLinkBase } from "../transcript-files";
 import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
   buildSandboxedGitConfigTodo,
@@ -10636,6 +10636,12 @@ export class DesktopBackendRegistry {
         }
       }
     }
+    // A relative image link resolves against this directory, which the
+    // file-link resolver already trusts, so its images must be approved too.
+    const relativeLinkBase = thread ? transcriptRelativeLinkBase(thread) : undefined;
+    if (relativeLinkBase) {
+      roots.add(path.resolve(relativeLinkBase));
+    }
 
     if (params.backend === "acp:antigravity") {
       const session = this.acpBackend.getSession("acp:antigravity", params.threadId);
@@ -10666,7 +10672,7 @@ export class DesktopBackendRegistry {
       freshness: "last-known",
       threadId: params.threadId,
     });
-    return thread ? transcriptThreadDirectories(thread)[0] : undefined;
+    return thread ? transcriptRelativeLinkBase(thread) : undefined;
   }
 
   withLiveTokenMiserNavigationSnapshot(
