@@ -16,7 +16,7 @@ import {
 } from "@pwragent/shared/contracts/resource-checkouts";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
-import { parseCheckoutAction, parseCheckoutToken, object, text } from "./checkout-input";
+import { canonicalKey, parseCheckoutAction, parseCheckoutToken, object, text } from "./checkout-input";
 import { FACTORY_CPU_MACHINE_ID, MAX_EXTERNAL_DOMAINS, type ExternalBinding, type FactoryCpuBinding } from "./checkout-configuration";
 import { labelResourceThreads, projectCheckoutDomain, UNEXPLAINED_OWNERSHIP_CONFLICT } from "./checkout-projection";
 import { misboundAuthorityConflict, OWNERSHIP_CONFLICTS } from "./checkout-ownership";
@@ -578,23 +578,26 @@ export class DesktopResourceCheckoutService {
   async publishDefinition(resourceId: string, revision: number, signal?: AbortSignal): Promise<ResourceCheckoutActionResult> {
     let binding = this.publicationBinding(resourceId, revision);
     if ("outcome" in binding) return binding;
-    if (!this.hosted.has(resourceId)) {
+    let claimed: boolean;
+    if (this.hosted.has(resourceId)) {
+      claimed = this.catalog.hasClaim(resourceId);
+    } else {
       if (this.publishing.has(resourceId)) return rejectCheckout("conflict", "Publication is already in progress. Retry this revision.");
       this.publishing.add(resourceId);
       try {
-        await this.catalog.refresh(undefined, { publicationKey: resourceId });
+        const hasClaim = await this.catalog.probePublication(resourceId);
+        // The operator or the peer roster may have changed during Federation I/O.
+        binding = this.publicationBinding(resourceId, revision);
+        if ("outcome" in binding) return binding;
+        claimed = hasClaim();
       } catch (error) {
         this.options.warn(error);
         return rejectCheckout("authority_unreachable", "Could not verify every connected checkout owner. Check peer connections and retry publication.");
       } finally {
         this.publishing.delete(resourceId);
       }
-      // The operator may have revoked or edited the binding during Federation I/O.
-      binding = this.publicationBinding(resourceId, revision);
-      if ("outcome" in binding) return binding;
     }
     signal?.throwIfAborted();
-    const claimed = this.catalog.hasClaim(resourceId);
     if (this.peerRosterReadFailing) return rejectCheckout("authority_unreachable", "Check the Federation peer roster and retry publication.");
     if (claimed) return rejectCheckout("conflict", "Another Federation owner advertises this key. Resolve ownership first.");
     return this.installPublication(binding);
@@ -989,10 +992,17 @@ export class DesktopResourceCheckoutService {
     if (request.operation === "catalog") {
       // Overlapping publishers must not both observe an empty catalog. An
       // ordinary reader still sees only committed definitions.
-      if (typeof request.publicationKey === "string" && this.publishing.has(request.publicationKey)) {
-        throw new Error("Another owner is publishing this resource. Retry discovery.");
+      let bindings = this.publications;
+      if (request.publicationKey !== undefined) {
+        const key = canonicalKey(request.publicationKey);
+        if (this.publishing.has(key)) throw new Error("Another owner is publishing this resource. Retry discovery.");
+        // Only callers that opt in can keep a partial answer out of their full catalog.
+        if (request.claimOnly === true) {
+          const binding = this.localBindings.get(key);
+          bindings = binding && this.hosted.has(key) ? [binding] : [];
+        }
       }
-      return catalogPage(this.catalogGeneration, this.publications, request.offset, (binding) => this.labelView(this.externalView(binding, actor)));
+      return catalogPage(this.catalogGeneration, bindings, request.offset, (binding) => this.labelView(this.externalView(binding, actor)));
     }
     const id = text(request.resourceId, "resource ID");
     const binding = this.localBindings.get(id);

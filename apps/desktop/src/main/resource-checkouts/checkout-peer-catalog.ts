@@ -34,6 +34,11 @@ type Owner = {
   destinations: Map<string, Destination>;
   views: CheckoutView[];
 };
+
+function destination(id: string, { authority, resource }: CheckoutView): Destination {
+  return { owner: id, epoch: authority.epoch, reachable: authority.status === "reachable", counted: resource.sharing.mode === "counted" };
+}
+
 export type CheckoutRoute = { owner: string; view: CheckoutView };
 
 /** The directory supplies permission and reachability. Only the addressed owner supplies resource rows. */
@@ -98,7 +103,7 @@ export class CheckoutPeerCatalog {
     let generation: string | undefined;
     for (let offset = 0; offset < MAX_EXTERNAL_DOMAINS; offset += PAGE_SIZE) {
       const page = object(await this.request(id, {
-        operation: "catalog", offset, subject, ...(publicationKey ? { publicationKey } : {}),
+        operation: "catalog", offset, subject, ...(publicationKey ? { publicationKey, claimOnly: true } : {}),
       }));
       const received = text(page.generation, "catalog generation");
       if (generation !== undefined && generation !== received) throw new Error("The checkout owner restarted during discovery.");
@@ -123,7 +128,7 @@ export class CheckoutPeerCatalog {
     throw new Error("Invalid checkout catalog page.");
   }
 
-  async refresh(subject?: unknown, scope: "all" | "new_connections" | { publicationKey: string } = "all"): Promise<Map<string, CheckoutRoute>> {
+  private async readPeers(subject: unknown, scope: "all" | "new_connections" | { publicationKey: string }) {
     this.reconcile();
     const observation = ++this.observation;
     const results = new Map<Owner, CheckoutView[]>();
@@ -137,24 +142,58 @@ export class CheckoutPeerCatalog {
     await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
       for (const [id, owner] of entries) {
         if (this.owners.get(id) !== owner) continue;
-        if (!subject) owner.needsOperatorRead = false;
+        if (!subject && !publicationKey) owner.needsOperatorRead = false;
         try {
           results.set(owner, await this.readOwner(id, owner, subject, publicationKey));
           answered.add(owner);
         } catch {
-          results.set(owner, owner.views.map((view) => stale(view, !!subject)));
+          if (!publicationKey) results.set(owner, owner.views.map((view) => stale(view, !!subject)));
         }
       }
     }));
+    return { pending, answered, results, observation };
+  }
+
+  /** Check the exact sessions that answered, synchronously with the caller's final authorization and install. */
+  async probePublication(key: string): Promise<() => boolean> {
+    const { pending, answered, results, observation } = await this.readPeers(undefined, { publicationKey: key });
+    return () => {
+      this.reconcile();
+      if (pending.some(([id, owner]) => this.owners.get(id) !== owner || !answered.has(owner))
+        || [...this.owners.values()].some((owner) => owner.connected && !answered.has(owner))) {
+        throw new Error("Could not verify all connected checkout authorities.");
+      }
+
+      let claimed = false;
+      for (const [id, owner] of pending) {
+        // Older owners return full pages. A real claim blocks this attempt even
+        // if a later background read has already replaced the display cache.
+        const match = results.get(owner)?.find(view => view.resource.resourceId === key);
+        if (match) claimed = true;
+        if (observation < owner.observation) continue;
+        if (match) {
+          owner.destinations.set(key, destination(id, match));
+          owner.emptyUntil = 0;
+        } else if (!owner.destinations.delete(key)) continue;
+        // Fence older full responses without replacing unrelated routes.
+        owner.observation = observation;
+        owner.views = owner.views.filter(view => view.resource.resourceId !== key);
+        if (match) owner.views.push(match);
+        this.index = undefined;
+      }
+      return claimed || this.cachedClaim(key);
+    };
+  }
+
+  async refresh(subject?: unknown, scope: "all" | "new_connections" = "all"): Promise<Map<string, CheckoutRoute>> {
+    const { answered, results, observation } = await this.readPeers(subject, scope);
     this.reconcile();
     for (const [id, owner] of this.owners) {
       const views = results.get(owner);
       if (!views || observation < owner.observation) continue;
       if (answered.has(owner)) {
         // Routing is identical for all viewers. Ownership and action gates belong to the viewer who asked.
-        owner.destinations = new Map(views.map(({ authority, resource }) => [resource.resourceId, {
-          owner: id, epoch: authority.epoch, reachable: authority.status === "reachable", counted: resource.sharing.mode === "counted",
-        }]));
+        owner.destinations = new Map(views.map(view => [view.resource.resourceId, destination(id, view)]));
         owner.emptyUntil = views.length ? 0 : this.now() + EMPTY_CATALOG_TTL_MS;
       } else if (!subject) {
         for (const route of owner.destinations.values()) route.reachable = false;
@@ -163,12 +202,6 @@ export class CheckoutPeerCatalog {
       if (!subject) owner.views = views;
       else owner.views = owner.views.filter(view => owner.destinations.get(view.resource.resourceId)?.epoch === view.authority.epoch);
       this.index = undefined;
-    }
-    // A failed, replaced or newly connected peer cannot attest absence.
-    // Ordinary discovery can serve stale rows, but publication must retry.
-    if (publicationKey && (pending.some(([id, owner]) => this.owners.get(id) !== owner || !answered.has(owner))
-      || [...this.owners.values()].some((owner) => owner.connected && !answered.has(owner)))) {
-      throw new Error("Could not verify all connected checkout authorities.");
     }
     const index = this.routeIndex();
     if (!subject) return index.operator;
@@ -192,6 +225,10 @@ export class CheckoutPeerCatalog {
 
   hasClaim(key: string): boolean {
     this.reconcile();
+    return this.cachedClaim(key);
+  }
+
+  private cachedClaim(key: string): boolean {
     // A conflict between multiple owners has no route but still blocks publication.
     return [...this.owners.values()].some((owner) => owner.destinations.has(key));
   }

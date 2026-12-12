@@ -90,7 +90,24 @@ it("does not authorize publication from a catalog response after the peer discon
     peers.set("owner", "disconnected");
     return catalogPage("session", [], 0, (item) => item) as T;
   }, () => 1);
-  await expect(catalog.refresh(undefined, { publicationKey: "lab:one" })).rejects.toThrow(/connected/);
+  const hasClaim = await catalog.probePublication("lab:one");
+  expect(hasClaim).toThrow(/connected/);
+});
+
+it("keeps the owner route when an earlier empty catalog arrives after a publication conflict", async () => {
+  const peers: CheckoutPeers = new Map([["owner", "connected"]]);
+  const gate = Promise.withResolvers<void>();
+  const catalog = new CheckoutPeerCatalog(() => peers, async <T>(id: string, request: unknown) => {
+    const key = (request as { publicationKey?: string }).publicationKey;
+    if (!key) await gate.promise;
+    return catalogPage("session", key ? [view(id, key)] : [], 0, item => item) as T;
+  }, () => 1);
+  const poll = catalog.refresh();
+  const hasClaim = await catalog.probePublication("lab:one");
+  expect(hasClaim()).toBe(true);
+  gate.resolve();
+  await poll;
+  expect(catalog.destination("lab:one")?.owner).toBe("owner");
 });
 
 it("keeps the previous complete owner page when a peer returns a malformed projection", async () => {
