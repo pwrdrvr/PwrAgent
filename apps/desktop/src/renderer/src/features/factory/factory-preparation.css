@@ -114,7 +114,7 @@
    cannot run stay at full contrast: they are what the operator reads. */
 .factory-preparation-item[data-disabled="true"] .factory-preparation-label {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .factory-preparation-row {
