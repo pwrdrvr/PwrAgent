@@ -1868,6 +1868,28 @@ describe("factory-delivery-loop property and MBT invariants", () => {
     );
   });
 
+  it("leaves landing to the operator even when all exact-head gates pass", () => {
+    const headOid = "a".repeat(40);
+    const now = 1_790_010_000_000;
+    const config = makeConfig({ mode: "live", ownerLogins: ["owner-alice"] });
+    const issue = makeIssue({
+      state: "approved",
+      agentReviewedHeadOid: headOid,
+      agentReviewVerdict: "approve",
+      pr: makePr({
+        headOid,
+        reviews: [{
+          id: "approved-head", authorLogin: "owner-alice", authorAssociation: "OWNER",
+          state: "APPROVED", commitOid: headOid, body: "LGTM", submittedAt: now - 10_000,
+        }],
+      }),
+    });
+    const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+    expect(tick.actions).toContainEqual(expect.objectContaining({
+      action: "wait", nextState: "approved", reason: expect.stringContaining("Ready for you to land"),
+    }));
+  });
+
   it("never arms or retains auto-merge in approved state while open blockers exist", () => {
     const headOid = "a".repeat(40);
     fc.assert(

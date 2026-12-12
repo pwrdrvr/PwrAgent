@@ -6,6 +6,7 @@ import {
   createEmptyDeliveryLoopAttempts,
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
+import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-work-item-dag-store";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import { AppRuntimeInstanceStore } from "@pwragent/sqlite-storage/app-runtime-instance-store";
 import { RuntimeLeaseManager } from "@pwragent/owner-core/runtime-lease-manager";
@@ -429,7 +430,7 @@ it("makes zero SQLite commits across scheduled synced dry-run and idle live time
   });
 });
 
-it("commits once per changed local item command without writing unchanged default config", async () => {
+it("writes Add work to intake and the DAG once each, and previews it without writes", async () => {
   const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
   process.env[SQLITE_WRITE_METRICS_ENV] = "1";
   const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-local-item-budget-"));
@@ -445,6 +446,7 @@ it("commits once per changed local item command without writing unchanged defaul
   let clock = 1_790_000_000_000;
   const runtime = createFactoryDeliveryLoopRuntime({
     store,
+    dagStore: new SqliteFactoryWorkItemDagStore(db, () => ++clock),
     leaseHeld: () => true,
     ports: {
       dispatchTask: async () => undefined,
@@ -454,43 +456,35 @@ it("commits once per changed local item command without writing unchanged defaul
   });
 
   const projectKey = "directory:/example/local-item-budget";
-  const { writes } = await measureSqliteWrites(async () => {
-    // 1. First upsert on a project with no stored config writes ONLY the issue (1 commit, 0 config writes).
-    await runtime.command({
-      action: "upsert_local_item",
-      projectKey,
-      item: {
-        id: "local-brief-1",
-        key: "LOCAL-1",
-        title: "Add Local work",
-        source: "local_brief",
-        state: "todo",
-      },
-    });
+  const addWork = {
+    action: "upsert_local_item",
+    projectKey,
+    item: { id: "local-brief-1", title: "Add Local work", source: "local_brief", state: "todo" },
+  } as const;
+  const { writes: addWrites } = await measureSqliteWrites(async () => {
+    await runtime.command(addWork);
+    await runtime.command(addWork);
     const preview = await runtime.evaluateTick({ projectKey, dryRunOverride: true });
+    expect(preview.snapshot.readyFrontIds).toEqual(["local-brief-1"]);
     expect(preview.tick.actions).toContainEqual(expect.objectContaining({
       issueId: "local-brief-1", action: "dispatch_implement",
     }));
-    // 2. Identical repeat upsert writes nothing (0 commits).
-    await runtime.command({
-      action: "upsert_local_item",
-      projectKey,
-      item: {
-        id: "local-brief-1",
-        key: "LOCAL-1",
-        title: "Add Local work",
-        source: "local_brief",
-        state: "todo",
-      },
-    });
-    // 3. State transition writes once (1 commit).
+  });
+  expect(addWrites.commits).toBe(2);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-add-work",
+    note: "One commit for the Local intake row and one for its DAG node. Retrying Add work and previewing it cost zero.",
+    writes: addWrites,
+  });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // Move the item back to Backlog and replay the same transition.
     await runtime.command({
       action: "transition_local_item",
       projectKey,
       issueId: "local-brief-1",
       nextState: "backlog",
     });
-    // 4. Identical repeat transition writes nothing (0 commits).
     await runtime.command({
       action: "transition_local_item",
       projectKey,
@@ -500,10 +494,9 @@ it("commits once per changed local item command without writing unchanged defaul
   });
 
   expect(store.readConfig(projectKey)).toBeUndefined();
-  expect(writes.commits).toBe(2);
   expectSqliteWriteBudget({
-    scenario: "factory-delivery-loop-local-item-commands",
-    note: "One commit each for local-item upsert and state transition; zero commits for unchanged repeats and zero unintended default config writes.",
+    scenario: "factory-delivery-loop-local-item-transition",
+    note: "One Local item state transition and an unchanged retry. The default profile config is never written.",
     writes,
   });
 });

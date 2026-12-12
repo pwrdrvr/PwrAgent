@@ -269,7 +269,7 @@ for (const theme of ["dark", "light"] as const) {
     // Navigate to Unified Backlog + Delivery loop.
     await page.getByTestId("factory-local-autopilot").getByRole("button", { name: "Backlog" }).click();
     await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
-    await expect(page.getByText("2 of 2 in pipeline")).toBeVisible();
+    await expect(page.getByText("0 of 2 running · 2 ready")).toBeVisible();
     await expect(page.getByText("Loop picks this up when a WIP slot opens").first()).toBeVisible();
     if (process.env.FACTORY_V31_SCREENSHOTS === "1") {
       await page.screenshot({ path: resolve(SCREENSHOT_DIR, `backlog-${theme}.png`) });
