@@ -648,7 +648,7 @@ describe("native Codex Persistent turns", () => {
             .map((reasoningEffort) => ({ reasoningEffort })),
         })),
       };
-      if (method === "thread/resume" || method === "thread/start") {
+      if (method === "thread/resume" || method === "thread/start" || method === "thread/fork") {
         return { thread: { id: threadId }, model, modelProvider, reasoningEffort: resumed };
       }
       if (method === "turn/start") turn++;
@@ -692,6 +692,35 @@ describe("native Codex Persistent turns", () => {
       await f.client.startTurn({ threadId, model, input, reasoningEffort: "persistent" });
       expect(f.lastTurn()).toMatchObject({ model, effort: "persistent" });
       expect(f.requests.some((r) => r.method === "thread/resume")).toBe(false);
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it("applies Persistent on the first turn after fork and exits it on the next resume", async () => {
+    const f = fixture();
+    try {
+      await f.client.forkThread({ threadId: "parent", model });
+      expect(f.requests.find((r) => r.method === "thread/fork")?.params).not.toHaveProperty("effort");
+      await f.client.startTurn({ threadId, input, reasoningEffort: "persistent" });
+      expect(f.lastTurn()).toMatchObject({ model, effort: "persistent" });
+      f.emitServerMessage({ method: "turn/completed", params: { threadId, turn: { id: "1", status: "completed" } } });
+      f.resumeWith("persistent");
+      await f.client.startTurn({ threadId, input, reasoningEffort: "high", collaborationMode: { mode: "default" } });
+      expect(f.lastTurn()).toMatchObject({
+        model, effort: "high", collaborationMode: { settings: { model, reasoning_effort: "high" } },
+      });
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it("sends the supported default on an ordinary turn when the catalog dropped Persistent", async () => {
+    const f = fixture();
+    try {
+      await f.refresh(false);
+      await f.client.startTurn({ threadId, model, input, reasoningEffort: "persistent" });
+      expect(f.lastTurn()).toMatchObject({ model, effort: "high" });
     } finally {
       await f.client.close();
     }
