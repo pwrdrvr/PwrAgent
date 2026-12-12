@@ -1309,7 +1309,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setFederationActivityTopmost?: (enabled: boolean) => Promise<boolean>;
   readOutpostHostPolicy?: (request: ReadOutpostHostPolicyRequest) => Promise<ReadOutpostHostPolicyResponse>;
   readOutpostModelProxies?: () => Promise<ReadOutpostModelProxiesResponse>;
-  reconcileOutpostModelProxies?: () => Promise<ReadOutpostModelProxiesResponse>;
+  reconcileOutpostModelProxies?: (options?: { retry: boolean }) => Promise<ReadOutpostModelProxiesResponse>;
   setOutpostModelProxyPlaceholder?: (
     request: SetOutpostModelProxyPlaceholderRequest,
   ) => Promise<SetOutpostModelProxyPlaceholderResponse>;

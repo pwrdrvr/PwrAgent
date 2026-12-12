@@ -52,6 +52,7 @@ export type CodexModelProviderSettings = {
   name: string;
   /** Responses API base URL, such as `https://api.example.com/v1`. */
   baseUrl: string;
+  managedByGateway?: string;
   /** Model ids served by the endpoint. Merged with discovered ones. */
   models?: string[];
   /** Read `GET {baseUrl}/models` for more model ids. Defaults to true. */
@@ -396,6 +397,7 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
       id,
       name,
       baseUrl,
+      ...(typeof entry.managedByGateway === "string" ? { managedByGateway: entry.managedByGateway } : {}),
       ...(models ? { models } : {}),
       ...(typeof entry.discoverModels === "boolean" ? { discoverModels: entry.discoverModels } : {}),
       ...(entry.local === true ? { local: true } : {}),

@@ -774,6 +774,7 @@ vi.mock("../settings/desktop-settings-singleton", () => { const mocked = {
         : { settings: { developerMode: resolveDeveloperModeMock() } },
     ),
     subscribe: vi.fn(() => () => undefined),
+    subscribeCodexModelProviders: vi.fn(() => () => undefined),
   })),
   getDesktopSettingsService: getDesktopSettingsServiceMock,
 }; return { ...mocked, initializeDesktopSettingsService: mocked.getDesktopSettingsService }; });
@@ -999,7 +1000,7 @@ describe("bootstrapApp", async () => {
     const records = [
       ...recordOwnerCalls(getDesktopBackendRegistry, "registry", /^(set|on)/),
       ...recordOwnerCalls(getDesktopFederationRuntime, "federation", /^(set|on)/),
-      ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe$/),
+      ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe(CodexModelProviders)?$/),
       ...recordCall("setBundledGitLfsAdvisory", advisorySpy),
       ...recordCall("setNavigationDetailPendingWakesProjector", projectorSpy),
       ...recordCall("subscribeManagedRuntimeProgress", progressSpy),
@@ -1062,8 +1063,12 @@ describe("bootstrapApp", async () => {
     };
     const originalStarts = legacyOwnerBoot.events.flatMap((name) => starts[name.replace(/\s+/g, "")] ?? []);
     expect(events.filter((name) => name.endsWith(".start"))).toEqual(originalStarts);
-    // Research observes its experiment gate in addition to the existing config owners.
-    expect(events.filter((name) => name.startsWith("config."))).toEqual(["config.subscribe", "config.subscribe", "config.subscribe"]);
+    expect(events.filter((name) => name.startsWith("config."))).toEqual([
+      "config.subscribe",
+      "config.subscribe",
+      "config.subscribeCodexModelProviders",
+      "config.subscribe",
+    ]);
     expect(events.filter((name) => name.startsWith("federation.on"))).toEqual([
       "federation.onRemoteBackendEvent",
       "federation.onRemoteBackendEvent",

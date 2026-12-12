@@ -1999,7 +1999,10 @@ describe("PluginsSettings", () => {
       const api = managedApi([
         managed({ enabled: false, selectForNewThreads: true }),
       ]);
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      // A signed-in parked row still loads its tool list after the row appears.
+      await act(async () => {
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      });
 
       const row = within(openDrawer(await findRow("Datadog")));
       const newThreads = row.getByRole("switch", {

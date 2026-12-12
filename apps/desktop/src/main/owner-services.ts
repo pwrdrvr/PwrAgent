@@ -2099,6 +2099,12 @@ wireOwnerRendererEvents();
       });
     },
   ));
+  ownerSubscriptions.add(getDesktopConfigStore().subscribeCodexModelProviders(() => {
+    if (settings.resolveOutpostModelProxies().some((proxy) => proxy.codexProviderId)) {
+      void getExistingDesktopFederationRuntime()?.reconcileOutpostModelProxies()
+        .catch(() => mainLog.warn("Could not refresh linked Outpost proxies"));
+    }
+  }));
   if (typeof settings.onOutpostModelProxySecretsChanged === "function") {
     ownerSubscriptions.add(settings.onOutpostModelProxySecretsChanged(() => {
       void getExistingDesktopFederationRuntime()

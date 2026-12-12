@@ -4,6 +4,7 @@ import {
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT,
   OUTPOST_MODEL_PROXY_LIMIT,
   isValidOutpostModelProxyId,
+  outpostProxyPeers,
   parseLegacyOutpostModelProxyInput,
   suggestOutpostModelProxyId,
   validateOutpostModelProxyListenHost,
@@ -24,7 +25,9 @@ import type {
   DesktopSettingsConfigPatch,
   DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
-import { Select, type SelectOption } from "../../components/Select";
+import { isValidCodexModelProviderId } from "@pwragent/shared/codex-model-providers";
+import { selectableOutposts } from "./codex-outpost-sharing";
+import { Select } from "../../components/Select";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ApiKeyPicker } from "./ApiKeyPicker";
@@ -34,13 +37,24 @@ import { scrollUnderPinnedHeader } from "./settings-reveal";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 
+const syncLabels = {
+  offline: "Offline · pending until reconnect",
+  manual: "Automatic sync unavailable · use manual setup",
+  pending: "Configuring Outpost…",
+  synced: "Configured",
+  failed: "Sync failed · retry listeners",
+  conflict: "Provider ID in use on Outpost · choose another ID",
+};
+
 type ProxyDraft = {
   existingId?: string;
   name: string;
   id: string;
   idEdited: boolean;
   enabled: boolean;
-  authorizedPeerId: string;
+  peerIds: string[];
+  allOutposts?: boolean;
+  codexProviderId?: string;
   upstreamUrl: string;
   listenHost: string;
   listenPort: string;
@@ -56,6 +70,7 @@ type ProxyDraft = {
 };
 
 type GeneratedSnippet = {
+  peerId: string;
   proxyId: string;
   proxyName: string;
   listenPort: number;
@@ -64,20 +79,18 @@ type GeneratedSnippet = {
 };
 
 function emptyDraft(peers: readonly FederationPeerSummary[], openMigration = false): ProxyDraft {
-  const defaultOutpost = peers.find((peer) =>
-    peer.status !== "revoked" && peer.host?.outpost?.kind === "outpost")
-    ?? peers.find((peer) => peer.status !== "revoked");
+  const defaultOutpost = peers[0];
   return {
     name: "",
     id: "",
     idEdited: false,
     enabled: true,
-    authorizedPeerId: defaultOutpost?.id ?? "",
+    peerIds: defaultOutpost ? [defaultOutpost.id] : [],
     upstreamUrl: "",
     listenHost: DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST,
     listenPort: String(DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT),
     placeholderInput: "",
-    placeholderMode: openMigration ? "set" : "generate",
+    placeholderMode: openMigration ? "set" : "keep",
     hasStoredPlaceholder: false,
     migrationInput: "",
     migrationWarnings: [],
@@ -92,13 +105,15 @@ function draftFromEntry(entry: DesktopOutpostModelProxySnapshotEntry): ProxyDraf
     id: entry.id,
     idEdited: true,
     enabled: entry.enabled !== false,
-    authorizedPeerId: entry.authorizedPeerId,
+    peerIds: outpostProxyPeers(entry),
+    allOutposts: entry.allOutposts,
+    codexProviderId: entry.codexProviderId,
     upstreamUrl: entry.upstreamUrl,
     listenHost: entry.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST,
     listenPort: String(entry.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT),
     apiKeyId: entry.apiKeyId,
     placeholderInput: "",
-    placeholderMode: entry.hasPlaceholder ? "keep" : "generate",
+    placeholderMode: "keep",
     hasStoredPlaceholder: entry.hasPlaceholder,
     storedPlaceholderFingerprint: entry.placeholderFingerprint,
     migrationInput: "",
@@ -137,11 +152,10 @@ function proxyChips(
 
 function buildOutpostSnippet(snippet: GeneratedSnippet): string {
   const safeId = snippet.proxyId;
-  const safeName = snippet.proxyName.replace(/"/gu, "\\\"");
   return [
     `[[models.codex.providers]]`,
     `id = "${safeId}"`,
-    `name = "${safeName} (host proxy)"`,
+    `name = ${JSON.stringify(snippet.proxyName.slice(0, 60))}`,
     `base_url = "http://pwragent-outpost-egress:${snippet.listenPort}/${snippet.placeholder}/v1"`,
   ].join("\n");
 }
@@ -150,6 +164,7 @@ export function OutpostModelProxiesSettings(props: {
   desktopApi?: DesktopApi;
   snapshot: DesktopSettingsSnapshot;
   peers: readonly FederationPeerSummary[];
+  gatewayId?: string;
   initialRuntime?: OutpostModelProxyRuntimeSnapshot;
   saving: boolean;
   onWriteConfig: (patch: DesktopSettingsConfigPatch) => Promise<boolean>;
@@ -236,36 +251,13 @@ export function OutpostModelProxiesSettings(props: {
       : undefined,
   );
 
-  const statusById = useMemo(
-    () => new Map((runtime?.proxies ?? []).map((entry) => [entry.id, entry])),
-    [runtime?.proxies],
-  );
-
-  const activePeers = useMemo(
-    () => props.peers.filter((peer) => peer.status !== "revoked"),
-    [props.peers],
-  );
-
-  const peerOptions = useMemo<SelectOption<string>[]>(() => {
-    const options: SelectOption<string>[] = activePeers.map((peer) => {
-      const label = formatFederationPeerDisplayLabel(peer);
-      const roleNote = peer.permissionRole === "contained" ? "Contained" : "Full";
-      const kindNote = peer.host?.outpost?.kind === "outpost" ? "Outpost" : "Peer";
-      return {
-        value: peer.id,
-        label,
-        description: `${kindNote} · ${roleNote} · ${peer.id}`,
-      };
-    });
-    if (draft?.authorizedPeerId && !options.some((opt) => opt.value === draft.authorizedPeerId)) {
-      options.unshift({
-        value: draft.authorizedPeerId,
-        label: draft.authorizedPeerId,
-        description: "Configured peer ID (not currently listed)",
-      });
-    }
-    return options;
-  }, [activePeers, draft?.authorizedPeerId]);
+  const providers = (props.snapshot.models?.codex?.providers ?? []).filter((provider) => !provider.managedByGateway);
+  const sharedListener = proxies.find((entry) => entry.codexProviderId);
+  const match = !draft?.codexProviderId && draft?.apiKeyId
+    ? providers.find((provider) => provider.baseUrl === draft.upstreamUrl && provider.apiKeyId === draft.apiKeyId)
+    : undefined;
+  const peers = selectableOutposts(props.peers, props.gatewayId);
+  const peerIds = [...new Set([...peers.map((peer) => peer.id), ...draft?.peerIds ?? []])];
 
   const disabled = busy || props.saving;
   const atLimit = proxies.length >= OUTPOST_MODEL_PROXY_LIMIT;
@@ -282,24 +274,31 @@ export function OutpostModelProxiesSettings(props: {
       setError("Proxy ID must start with a lowercase letter and use only lowercase letters, digits, _ or -.");
       return false;
     }
+    if (!draft.existingId && !isValidCodexModelProviderId(id)) {
+      setError("This ID is reserved by Codex. Choose another proxy ID.");
+      return false;
+    }
     if (taken.has(id)) {
       setError(`Proxy ID "${id}" is already used.`);
       return false;
     }
-    const peerId = draft.authorizedPeerId.trim();
-    if (!isFederationInstanceId(peerId)) {
-      setError(peerOptions.length > 0
-        ? "Select an enrolled Outpost."
-        : "Enter the Outpost's Federation instance ID.");
+    if (draft.codexProviderId && !providers.some((provider) => provider.id === draft.codexProviderId)) {
+      setError("Choose an available Codex provider.");
+      return false;
+    }
+    const peerId = draft.allOutposts ? "" : draft.peerIds[0] ?? "";
+    if (!draft.allOutposts && !isFederationInstanceId(peerId)) {
+      setError("Select at least one enrolled Outpost.");
       return false;
     }
     let upstreamUrl: string;
     let listenHost: string;
     let listenPort: number;
     try {
-      upstreamUrl = validateOutpostModelProxyUpstreamUrl(draft.upstreamUrl);
-      listenHost = validateOutpostModelProxyListenHost(draft.listenHost);
-      listenPort = validateOutpostModelProxyListenPort(Number(draft.listenPort.trim()));
+      upstreamUrl = draft.codexProviderId ? "" : validateOutpostModelProxyUpstreamUrl(draft.upstreamUrl);
+      const shared = draft.codexProviderId && sharedListener?.id !== id ? sharedListener : undefined;
+      listenHost = validateOutpostModelProxyListenHost(shared?.listenHost ?? draft.listenHost);
+      listenPort = validateOutpostModelProxyListenPort(shared?.listenPort ?? Number(draft.listenPort.trim()));
     } catch (validationError) {
       setError(validationError instanceof Error ? validationError.message : String(validationError));
       return false;
@@ -320,18 +319,24 @@ export function OutpostModelProxiesSettings(props: {
       name: draft.name.trim() || id,
       enabled: draft.enabled,
       authorizedPeerId: peerId,
+      ...(draft.allOutposts ? { allOutposts: true } : {}),
+      ...(!draft.allOutposts && draft.peerIds.length > 1 ? { additionalPeerIds: draft.peerIds.slice(1) } : {}),
+      ...(draft.codexProviderId ? { codexProviderId: draft.codexProviderId } : {}),
       upstreamUrl,
       listenHost,
       listenPort,
-      ...(draft.apiKeyId ? { apiKeyId: draft.apiKeyId } : {}),
+      ...(!draft.codexProviderId && draft.apiKeyId ? { apiKeyId: draft.apiKeyId } : {}),
       ...(draft.placeholderMode === "keep" && draft.storedPlaceholderFingerprint
         ? { placeholderFingerprint: draft.storedPlaceholderFingerprint }
         : {}),
     };
 
-    const nextList: OutpostModelProxyConfig[] = draft.existingId
-      ? proxies.map((entry) => (entry.id === draft.existingId ? nextEntry : toConfig(entry)))
-      : [...proxies.map(toConfig), nextEntry];
+    const nextList = proxies.map((entry) => {
+      if (entry.id === draft.existingId) return nextEntry;
+      const config = toConfig(entry);
+      return draft.codexProviderId && config.codexProviderId ? { ...config, listenHost, listenPort } : config;
+    });
+    if (!draft.existingId) nextList.push(nextEntry);
 
     setBusy(true);
     try {
@@ -352,12 +357,9 @@ export function OutpostModelProxiesSettings(props: {
         );
       }
 
-      // A snippet from an earlier Generate names the placeholder this save
-      // replaces, so it would hand the Outpost a token the host now rejects.
-      if (draft.placeholderMode === "set") {
-        setGeneratedSnippet((current) => (current?.proxyId === id ? undefined : current));
-      }
-
+      // Only the same grant can keep a generated token across edits.
+      setGeneratedSnippet((current) => current?.proxyId === id && draft.placeholderMode === "keep"
+        && !draft.allOutposts && draft.peerIds.includes(current.peerId) ? current : undefined);
       if (draft.placeholderMode === "set" && placeholderToSave && props.desktopApi?.setOutpostModelProxyPlaceholder) {
         const res = await props.desktopApi.setOutpostModelProxyPlaceholder({
           proxyId: id,
@@ -375,6 +377,7 @@ export function OutpostModelProxiesSettings(props: {
         if (res.generatedPlaceholder) {
           setGeneratedSnippet({
             proxyId: id,
+            peerId,
             proxyName: nextEntry.name,
             listenPort,
             placeholder: res.generatedPlaceholder,
@@ -424,12 +427,33 @@ export function OutpostModelProxiesSettings(props: {
     }
   }
 
+  async function manualSetup(entry: DesktopOutpostModelProxySnapshotEntry, peerId: string) {
+    if (!props.desktopApi?.setOutpostModelProxyPlaceholder) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const res = await props.desktopApi.setOutpostModelProxyPlaceholder({ proxyId: entry.id, peerId, mode: "generate" });
+      setRuntime(res.runtime);
+      if (res.generatedPlaceholder) {
+        setRevealAfterClose({ proxyId: entry.id });
+        setGeneratedSnippet({ proxyId: entry.id, peerId, proxyName: entry.name,
+          listenPort: entry.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT,
+          placeholder: res.generatedPlaceholder, copied: false });
+      }
+      await props.onSettingsChanged();
+    } catch {
+      setError("Could not generate a manual setup token. Check Secure Storage and retry.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function retryProxies(): Promise<void> {
     if (!props.desktopApi?.reconcileOutpostModelProxies) return;
     setRetrying(true);
     setError(undefined);
     try {
-      const next = await props.desktopApi.reconcileOutpostModelProxies();
+      const next = await props.desktopApi.reconcileOutpostModelProxies({ retry: true });
       setRuntime(next);
     } catch (retryError) {
       setError(retryError instanceof Error ? retryError.message : String(retryError));
@@ -461,14 +485,16 @@ export function OutpostModelProxiesSettings(props: {
     });
   }
 
-  const degradedCount = (runtime?.proxies ?? []).filter((entry) => entry.state === "degraded").length;
-  const listeningCount = (runtime?.proxies ?? []).filter((entry) => entry.state === "listening").length;
+  const degradedCount = (runtime?.proxies ?? []).filter((entry) => entry.state === "degraded"
+    || entry.provisioning === "failed" || entry.provisioning === "conflict").length;
+  const listeningCount = new Set(runtime?.proxies.filter((entry) => entry.state === "listening")
+    .map((entry) => entry.id)).size;
 
   const editor = draft ? (
     <div className="settings-fields codex-provider-editor" aria-labelledby={`${formId}-heading`}>
       <p className="settings-field__help" id={`${formId}-heading`}>
-        Host PwrAgent keeps the upstream API key and placeholder token in Secure Storage and serves
-        this proxy directly while Federation is active. The Outpost container never sees the real key.
+        Save to configure connected Outposts. Each gets a separate proxy URL on the same port.
+        Offline Outposts sync when they reconnect.
       </p>
 
       {draft.migrationOpen ? (
@@ -521,6 +547,38 @@ export function OutpostModelProxiesSettings(props: {
         </div>
       )}
 
+      {match ? (
+        <button className="button button--secondary" type="button"
+          onClick={() => setDraft({ ...draft, codexProviderId: match.id })}>
+          Link to provider · {match.name}
+        </button>
+      ) : null}
+      {providers.length || draft.codexProviderId ? (
+        <SettingsField
+          layout="trailing"
+          label="Codex provider"
+          help="Use the host URL and key from AI Providers → Codex. Named keys must allow Outpost model proxies."
+          control={(
+            <Select
+              aria-label="Codex provider"
+              value={draft.codexProviderId ?? ""}
+              options={[
+                { value: "", label: "Custom endpoint" },
+                ...providers.map((provider) => ({ value: provider.id, label: provider.name, description: provider.id })),
+              ]}
+              onChange={(id) => {
+                const provider = providers.find((entry) => entry.id === id);
+                const name = provider?.name ?? draft.name;
+                setDraft({
+                  ...draft, name, codexProviderId: provider?.id, allOutposts: provider && draft.allOutposts,
+                  id: draft.idEdited ? draft.id : suggestOutpostModelProxyId(name, new Set(proxies.map((p) => p.id))),
+                });
+              }}
+            />
+          )}
+        />
+      ) : null}
+
       <SettingsField
         layout="trailing"
         label="Display name"
@@ -564,113 +622,124 @@ export function OutpostModelProxiesSettings(props: {
         />
       ) : null}
 
-      <SettingsField
-        layout="trailing"
-        label="Authorized Outpost"
-        help="Only this enrolled Federation peer is authorized to use this proxy. Revoking the peer immediately blocks requests."
-        control={peerOptions.length > 0 ? (
-          <Select
-            aria-label="Authorized Outpost"
-            className="settings-input"
-            options={peerOptions}
-            value={draft.authorizedPeerId}
-            onChange={(value) => setDraft({ ...draft, authorizedPeerId: value })}
-            placeholder="Select an enrolled Outpost"
+      <p className="settings-field__help">
+        {peerIds.length ? "Authorized Outposts" : "Enroll an Outpost in Federation to grant access."}
+      </p>
+      {draft.codexProviderId ? (
+        <SettingsField label="All enrolled Outposts" layout="trailing" help="Includes future Outposts."
+          control={<SettingsSwitch label="All enrolled Outposts" checked={Boolean(draft.allOutposts)}
+            onChange={(allOutposts) => setDraft({ ...draft, allOutposts, placeholderMode: "keep", placeholderInput: "" })} />}
+        />
+      ) : null}
+      {!draft.allOutposts && peerIds.map((id) => {
+        const peer = peers.find((entry) => entry.id === id);
+        const label = peer ? formatFederationPeerDisplayLabel(peer) : id;
+        return (
+          <SettingsField key={id} layout="trailing" label={label}
+            help={peer ? (peer.status === "connected" ? "Connected" : "Offline") : "Unavailable · remove this grant"}
+            control={(
+              <SettingsSwitch label={label} checked={draft.peerIds.includes(id)}
+                onChange={(checked) => setDraft({
+                  ...draft,
+                  peerIds: checked ? [...draft.peerIds, id] : draft.peerIds.filter((value) => value !== id),
+                  storedPlaceholderFingerprint: undefined,
+                  hasStoredPlaceholder: false,
+                  placeholderMode: "keep", placeholderInput: "",
+                })}
+              />
+            )}
           />
-        ) : (
-          // No enrolled peer to pick from yet: the instance ID is the only way
-          // to name one. One control either way, so the row keeps its slot.
-          <input
-            className="settings-input"
-            type="text"
-            placeholder="Outpost Federation instance ID"
-            aria-label="Authorized Outpost instance ID"
-            value={draft.authorizedPeerId}
-            onChange={(event) => setDraft({ ...draft, authorizedPeerId: event.target.value })}
-          />
-        )}
-      />
+        );
+      })}
 
-      <SettingsField
-        layout="stacked"
-        label="Upstream base URL"
-        help="OpenAI Responses-compatible endpoint (e.g. https://api.example.com/v1). Never include credentials in the URL."
-        control={(
-          <input
-            className="settings-input"
-            type="url"
-            placeholder="https://api.example.com/v1"
-            value={draft.upstreamUrl}
-            onChange={(event) => setDraft({ ...draft, upstreamUrl: event.target.value })}
-          />
-        )}
-      />
-
-      <SettingsField
-        layout="trailing"
-        label="Host listen address"
-        help="Loopback (127.0.0.1 for Docker Desktop via host.docker.internal) or an explicit Docker bridge IP on Linux. Wildcards (0.0.0.0, ::) are refused."
-        control={(
-          <div className="settings-control-row outpost-proxy-listen">
+      {!draft.codexProviderId ? (
+        <SettingsField
+          layout="stacked"
+          label="Upstream base URL"
+          help="OpenAI Responses-compatible endpoint (e.g. https://api.example.com/v1). Never include credentials in the URL."
+          control={(
             <input
               className="settings-input"
-              type="text"
-              aria-label="Host listen IP"
-              placeholder="127.0.0.1"
-              value={draft.listenHost}
-              onChange={(event) => setDraft({ ...draft, listenHost: event.target.value })}
+              type="url"
+              placeholder="https://api.example.com/v1"
+              value={draft.upstreamUrl}
+              onChange={(event) => setDraft({ ...draft, upstreamUrl: event.target.value })}
             />
-            <input
-              className="settings-input"
-              type="number"
-              min={1}
-              max={65535}
-              aria-label="Host listen port"
-              placeholder="8787"
-              value={draft.listenPort}
-              onChange={(event) => setDraft({ ...draft, listenPort: event.target.value })}
+          )}
+        />
+      ) : null}
+
+      {!draft.codexProviderId || !sharedListener || sharedListener.id === draft.existingId ? (
+        <SettingsField
+          layout="trailing"
+          label={draft.codexProviderId ? "Shared listen address" : "Host listen address"}
+          help="Loopback (127.0.0.1 for Docker Desktop via host.docker.internal) or an explicit Docker bridge IP on Linux. Wildcards (0.0.0.0, ::) are refused."
+          control={(
+            <div className="settings-control-row outpost-proxy-listen">
+              <input
+                className="settings-input"
+                type="text"
+                aria-label="Host listen IP"
+                placeholder="127.0.0.1"
+                value={draft.listenHost}
+                onChange={(event) => setDraft({ ...draft, listenHost: event.target.value })}
+              />
+              <input
+                className="settings-input"
+                type="number"
+                min={1}
+                max={65535}
+                aria-label="Host listen port"
+                placeholder="8787"
+                value={draft.listenPort}
+                onChange={(event) => setDraft({ ...draft, listenPort: event.target.value })}
+              />
+            </div>
+          )}
+        />
+      ) : null}
+
+      {!draft.codexProviderId ? (
+        <ApiKeyPicker
+          label="Upstream API key"
+          help="Stored in host Secure Storage and injected only on upstream requests. The Outpost never sees this key."
+          feature="outpost_model_proxy"
+          snapshot={props.snapshot}
+          desktopApi={props.desktopApi}
+          selectedKeyId={draft.apiKeyId}
+          endpointUrl={draft.upstreamUrl || undefined}
+          preferredProvider="custom"
+          deferBind
+          onSelectKeyId={(apiKeyId) => setDraft({ ...draft, apiKeyId })}
+          onApplySnapshot={() => void props.onSettingsChanged()}
+        />
+      ) : null}
+
+      {!draft.allOutposts && draft.peerIds.length === 1 ? (
+        <SettingsField
+          layout="trailing"
+          label="Outpost placeholder token"
+          help={draft.hasStoredPlaceholder
+            ? `Stored in Secure Storage (${draft.storedPlaceholderFingerprint ?? "present"}). Keep it for zero-change Outpost recovery, enter an existing placeholder to migrate, or generate a new one.`
+            : "Created automatically. Import an existing token only for a manual setup."}
+          control={(
+            <SegmentedControl
+              label="Outpost placeholder token"
+              options={[
+                { label: draft.hasStoredPlaceholder ? "Keep stored" : "Automatic", value: "keep" as const },
+                { label: "Generate new", value: "generate" as const },
+                { label: "Enter existing", value: "set" as const },
+              ]}
+              value={draft.placeholderMode}
+              onChange={(placeholderMode) => setDraft({
+                ...draft,
+                placeholderMode,
+                placeholderInput: placeholderMode === "set" ? draft.placeholderInput : "",
+              })}
             />
-          </div>
-        )}
-      />
-
-      <ApiKeyPicker
-        label="Upstream API key"
-        help="Stored in host Secure Storage and injected only on upstream requests. The Outpost never sees this key."
-        feature="outpost_model_proxy"
-        snapshot={props.snapshot}
-        desktopApi={props.desktopApi}
-        selectedKeyId={draft.apiKeyId}
-        endpointUrl={draft.upstreamUrl || undefined}
-        preferredProvider="custom"
-        deferBind
-        onSelectKeyId={(apiKeyId) => setDraft({ ...draft, apiKeyId })}
-        onApplySnapshot={() => void props.onSettingsChanged()}
-      />
-
-      <SettingsField
-        layout="trailing"
-        label="Outpost placeholder token"
-        help={draft.hasStoredPlaceholder
-          ? `Stored in Secure Storage (${draft.storedPlaceholderFingerprint ?? "present"}). Keep it for zero-change Outpost recovery, enter an existing placeholder to migrate, or generate a new one.`
-          : "Generate a fresh random placeholder or import the placeholder already configured in your Outpost's config.toml."}
-        control={(
-          <SegmentedControl
-            label="Outpost placeholder token"
-            options={[
-              ...(draft.hasStoredPlaceholder ? [{ label: "Keep stored", value: "keep" as const }] : []),
-              { label: "Generate new", value: "generate" as const },
-              { label: "Enter existing", value: "set" as const },
-            ]}
-            value={draft.placeholderMode}
-            onChange={(placeholderMode) => setDraft({
-              ...draft,
-              placeholderMode,
-              placeholderInput: placeholderMode === "set" ? draft.placeholderInput : "",
-            })}
-          />
-        )}
-      />
+          )}
+        />
+      ) : null}
 
       {draft.placeholderMode === "set" ? (
         <SettingsField
@@ -746,7 +815,7 @@ export function OutpostModelProxiesSettings(props: {
     <SettingsSection
       sectionId="outpost-proxies"
       eyebrow="Contained Outposts"
-      title="Outpost Model Proxies"
+      title="Outpost model access"
       chip={
         degradedCount > 0
           ? `${degradedCount} action needed`
@@ -754,7 +823,9 @@ export function OutpostModelProxiesSettings(props: {
             ? `${listeningCount} listening`
             : `${proxies.length}`
       }
-      description="Host PwrAgent owns upstream model credentials in Secure Storage and serves the key proxy directly for contained Outposts, surviving host and container restarts without worktree files."
+      description={sharedListener
+        ? `Shared listener · ${sharedListener.listenHost ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST}:${sharedListener.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT}. The upstream API key stays on this host.`
+        : "Share a host provider with selected Outposts. The upstream API key stays in host Secure Storage."}
     >
       <div className="settings-paths" aria-label="Outpost model proxies" role="group" ref={listRef}>
         {proxies.length === 0 && !draft ? (
@@ -765,7 +836,8 @@ export function OutpostModelProxiesSettings(props: {
         ) : null}
 
         {proxies.map((entry) => {
-          const status = statusById.get(entry.id);
+          const statuses = runtime?.proxies.filter((item) => item.id === entry.id) ?? [];
+          const status = statuses.find((item) => item.state === "degraded") ?? statuses[0];
           const listenAddress = `${entry.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST}:${status?.boundPort ?? entry.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT}`;
           const editing = draft?.existingId === entry.id;
           // The token comes from the save that generated it; the name and port
@@ -781,8 +853,8 @@ export function OutpostModelProxiesSettings(props: {
           const row = (
             <SettingsPathRow
               title={entry.name}
-              meta={`${entry.id} · ${listenAddress}`}
-              path={`${entry.upstreamUrl} · peer ${status?.authorizedPeerLabel ?? entry.authorizedPeerId}`}
+              meta={entry.codexProviderId ? entry.id : `${entry.id} · ${listenAddress}`}
+              path={entry.codexProviderId ? `Codex · ${entry.codexProviderId}` : entry.upstreamUrl}
               chips={proxyChips(entry, status)}
               selected={false}
               useLabel="Edit"
@@ -793,21 +865,31 @@ export function OutpostModelProxiesSettings(props: {
               }}
             />
           );
-          const showActionable = status && status.state !== "listening";
-          const statusLine = status ? (
-            <p
-              className={
-                showActionable && status.state === "degraded"
-                  ? "outpost-proxy-entry__status settings-error"
-                  : "outpost-proxy-entry__status"
-              }
-              role={showActionable ? (status.state === "degraded" ? "alert" : "status") : undefined}
-            >
-              {status.actionableMessage}
-              {!showActionable && status.requestCount > 0 ? ` · ${status.requestCount} forwarded` : ""}
-              {!showActionable && status.rejectedCount > 0 ? ` · ${status.rejectedCount} rejected` : ""}
-            </p>
-          ) : null;
+          const statusLine = statuses.map((grant) => {
+            const state = grant.provisioning;
+            const failed = grant.state === "degraded" || state === "failed" || state === "conflict";
+            const manual = grant.state === "listening" && (state === "offline" || state === "manual" || state === "failed");
+            const label = grant.authorizedPeerLabel ?? grant.authorizedPeerId;
+            return (
+              <div key={grant.authorizedPeerId}
+                className={failed ? "outpost-proxy-entry__status settings-error" : "outpost-proxy-entry__status"}
+                role={failed ? "alert" : undefined}
+              >
+                {grant.state !== "listening" || !state
+                  ? grant.actionableMessage
+                  : `${label} · ${grant.provisioningError ?? syncLabels[state]}`}
+                {state === "synced" && grant.provisionedAt ? ` at ${new Date(grant.provisionedAt).toLocaleTimeString()}` : ""}
+                {grant.requestCount > 0 ? ` · ${grant.requestCount} forwarded` : ""}
+                {grant.rejectedCount > 0 ? ` · ${grant.rejectedCount} rejected` : ""}
+                {manual ? (
+                  <button type="button" className="button button--ghost" disabled={disabled}
+                    onClick={() => void manualSetup(entry, grant.authorizedPeerId)}>
+                    Rotate token for manual setup
+                  </button>
+                ) : null}
+              </div>
+            );
+          });
           // The accent-bordered card is the editing drawer, as on Codex model
           // providers. At rest a proxy is one plain entry: its row, its status,
           // and the one-time Outpost snippet right after a save made one.
@@ -827,9 +909,8 @@ export function OutpostModelProxiesSettings(props: {
               {result ? (
                 <div className="outpost-proxy-entry__result" role="status">
                   <p>
-                    Generated a new placeholder for <strong>{result.proxyName}</strong> and stored it in
-                    host Secure Storage. Copy this provider entry into the Outpost&apos;s{" "}
-                    <code>config.toml</code> once (never paste it into thread transcripts or logs):
+                    Manual setup for <strong>{result.proxyName}</strong> on {result.peerId}. Only copy this entry into
+                    the Outpost’s <code>config.toml</code> if automatic sync is unavailable. Keep the URL private.
                   </p>
                   <pre className="outpost-proxy-snippet" aria-label="Outpost provider entry">
                     {buildOutpostSnippet(result)}
@@ -882,7 +963,7 @@ export function OutpostModelProxiesSettings(props: {
               disabled={disabled || atLimit}
               type="button"
               onClick={() => {
-                setDraft(emptyDraft(props.peers, false));
+                setDraft(emptyDraft(peers, false));
                 setError(undefined);
               }}
             >
@@ -893,7 +974,7 @@ export function OutpostModelProxiesSettings(props: {
               disabled={disabled || atLimit}
               type="button"
               onClick={() => {
-                setDraft(emptyDraft(props.peers, true));
+                setDraft(emptyDraft(peers, true));
                 setError(undefined);
               }}
             >
@@ -906,7 +987,7 @@ export function OutpostModelProxiesSettings(props: {
                 type="button"
                 onClick={() => void retryProxies()}
               >
-                {retrying ? "Retrying…" : "Retry listeners"}
+                {retrying ? "Syncing…" : degradedCount ? "Retry listeners" : "Sync now"}
               </button>
             ) : null}
           </div>
@@ -922,6 +1003,9 @@ function toConfig(entry: DesktopOutpostModelProxySnapshotEntry): OutpostModelPro
     name: entry.name,
     enabled: entry.enabled !== false,
     authorizedPeerId: entry.authorizedPeerId,
+    additionalPeerIds: entry.additionalPeerIds,
+    allOutposts: entry.allOutposts,
+    codexProviderId: entry.codexProviderId,
     upstreamUrl: entry.upstreamUrl,
     listenHost: entry.listenHost,
     listenPort: entry.listenPort,

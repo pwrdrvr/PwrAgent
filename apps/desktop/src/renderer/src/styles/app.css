@@ -23251,6 +23251,10 @@ button.stack-display__thread,
 }
 
 .outpost-proxy-entry__status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   margin: 0;
   padding: 0 12px 10px;
   color: var(--text-secondary);
@@ -23477,7 +23481,7 @@ button.stack-display__thread,
 }
 
 .codex-provider-models__table {
-  min-width: 560px;
+  min-width: 540px;
 }
 
 .codex-provider-models__table tbody tr:where(:not(:first-child)) {
