@@ -3047,7 +3047,7 @@ export function wireAppServerOwnerServices(): void {
   unsubscribeNavigationRemoteEvents?.();
   unsubscribeNavigationRemoteEvents = getDesktopFederationRuntime().onRemoteBackendEvent((event) => {
     invalidateNavigationEvent(event);
-    appServerService.handlePeerEventForDependencies(event);
+    void appServerService.handlePeerEventForDependencies(event);
   });
   unsubscribeWorkingStateEvents = getDesktopBackendRegistry().onEvent((event) => {
     invalidateNavigationEvent(event);
@@ -3135,7 +3135,7 @@ export function wireAppServerOwnerServices(): void {
   unsubscribeSettledPeerCatchUp?.();
   unsubscribeSettledPeerCatchUp = getDesktopFederationRuntime().onPeerStatusChanged((instanceId, status) => {
     if (status === "connected") {
-      appServerService.catchUpPeerTurns(instanceId);
+      void appServerService.catchUpPeerTurns(instanceId);
       void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
       void appServerService.catchUpPeerPrerequisiteNotices(instanceId);
       void appServerService.syncRefineryAssignmentsToPeer(instanceId);

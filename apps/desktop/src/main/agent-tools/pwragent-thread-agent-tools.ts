@@ -366,7 +366,8 @@ function inputSchemaForOperation(
               properties: {
                 backend: { type: "string" }, threadId: { type: "string" },
                 when: { type: "string", enum: ["turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "merge_build", "marked_done", "compaction_completed", "ci_run", "local_file"] },
-                turnId: { type: "string" }, prUrl: { type: "string" }, headSha: { type: "string" },
+                turnId: { type: "string", description: "Provider turn ID after start. A queued send returns a queue entry ID. Wait for the intended turn to start before registering." },
+                prUrl: { type: "string" }, headSha: { type: "string" },
                 subject: { type: "string", maxLength: 200, description: "For marked_done work that is not a thread: what has to finish. Pass threadId \"\"." },
                 target: {
                   type: "object", additionalProperties: false, required: ["scope", "instanceId"],

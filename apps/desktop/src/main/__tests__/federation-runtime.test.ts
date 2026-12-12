@@ -2149,6 +2149,16 @@ describe("DesktopFederationRuntime", () => {
         }
       }
       expect(hints).toEqual(Array(3).fill({ instanceId: target.instanceId, thread }));
+      const parent = { ...thread, threadId: "tray" };
+      watches.setAncestors(wait.conditions[0]!, [parent]);
+      watches.flush();
+      hints.length = 0;
+      for (const threadId of ["unrelated", parent.threadId]) {
+        owner.forwardLocalBackendEvent({ backend: parent.backend, notification: {
+          method: "thread/settled/updated", params: { threadId, settledAt: 42 },
+        } });
+      }
+      expect(hints).toEqual([{ instanceId: target.instanceId }]);
     },
   );
 

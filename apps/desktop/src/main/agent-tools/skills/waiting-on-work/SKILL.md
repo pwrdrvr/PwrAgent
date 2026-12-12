@@ -165,10 +165,13 @@ For example, after resolving the owning thread IDs, register one wait:
 
 Use actual returned backend/thread IDs and PR URLs. A prerequisite may use a
 different backend from the waiting thread. PR milestones must belong
-to this instance/profile. After sending work to a connected peer, use
+to this instance/profile. Once the peer provider has started the intended turn, use
 `{ "backend": "codex", "threadId": "<worker>", "when": "turn_completed", "target": { "scope": "remote", "instanceId": "<peer>" } }`.
-Pass the exact `turnId` when known. Otherwise the owner pins its active or
-latest turn. Completion, failure, interruption or cancellation wakes the
+Pass the provider's `turnId`. Omit it only when the active or latest turn is
+the one you intend to watch. If `send_message_to_thread` returns
+`queueStatus: "queued"`, its `turnId` identifies a queue entry. Registering
+without an ID could watch the previous turn. Wait for a start notification
+with the provider turn ID or arrange `marked_done` with the worker. Completion, failure, interruption or cancellation wakes the
 coordinator once, including after reconnect. No worker sign-off is needed.
 An already merged PR
 satisfies `pr_merged`. For this condition, closure without merge reports

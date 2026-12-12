@@ -13191,15 +13191,16 @@ describe("app server ipc", () => {
     });
   });
 
-  it("observes a peer failure even when provider history still shows the pinned turn running", async () => {
+  it.each(["live failure", "recent failure", "rolling latest", "rolling explicit", "parent settled", "consumer archived"])(
+    "uses the owner’s turn history and subscription lifecycle for %s", async (scenario) => {
     const appState = await import("../state/app-state");
-    await withRenamedRepositoryStore("remote-turn-", async ({ db }) => {
+    await withRenamedRepositoryStore("remote-turn-", async ({ db, store }) => {
       const { appServerService, submitTurnIfIdle, restore } = await renamedRepositoryService();
       const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
       const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
       const target = { scope: "remote", instanceId: "worker" } as const;
       const parent = { backend: "codex", threadId: "supervisor" } as const;
-      const child = { backend: "codex", threadId: "remote-turn-child" } as const;
+      const child = { backend: "codex", threadId: "remote-turn-child-" + scenario } as const;
       const backend = federationMock.remoteBackend as unknown as { manageThreadDependencies?: unknown };
       const previous = backend.manageThreadDependencies;
       const runtime = federationMock.runtime;
@@ -13208,31 +13209,73 @@ describe("app server ipc", () => {
       const read = vi.fn((request: unknown) => appServerService.manageThreadDependenciesForPeer(request, "viewer"));
       backend.manageThreadDependencies = read;
       const turn = { id: "peer-turn", status: "in_progress", rootTurnId: "private", startedAt: 1 };
-      readThread.mockImplementation((async () => ({
-        replay: { entries: [{ turn }], pagination: { hasPreviousPage: false } },
+      const ancestor = { backend: "codex", threadId: "tray" } as const;
+      let newerPage = false;
+      readThread.mockImplementation((async ({ before }: { before?: string }) => ({
+        replay: newerPage && !before
+          ? { entries: [{ turn: { ...turn, id: "new" } }], pagination: { hasPreviousPage: true, previousCursor: "older" } }
+          : { entries: [{ turn }], pagination: { hasPreviousPage: false } },
       })) as unknown as NonNullable<ReturnType<typeof readThread.getMockImplementation>>);
+      const register = (turnId?: string) => appServerService.manageThreadDependencies({
+        ...parent, action: "create", conditions: [{ ...child, target, when: "turn_completed", ...(turnId ? { turnId } : {}) }],
+        continuation: "Review the worker result.",
+      });
+      const list = () => appServerService.manageThreadDependencies({ ...parent, action: "list" });
+      const fail = (turnId: string) => appServerService.handleAgentEventForDependencies({ backend: child.backend, notification: {
+        method: "turn/failed", params: { threadId: child.threadId, turnId,
+          turn: { id: turnId, status: "failed", error: { message: "Worker stopped" } } },
+      } });
       try {
-        const { dependencies: [wait] } = await appServerService.manageThreadDependencies({
-          ...parent, action: "create", conditions: [{ ...child, target, when: "turn_completed" }],
-          continuation: "Review the worker result.",
-        });
+        if (scenario === "recent failure") {
+          turn.status = "completed";
+          fail("just-ended");
+          expect((await register()).dependencies[0]).toMatchObject({
+            conditions: [{ turnId: "just-ended" }], status: "delivered", outcome: "failure",
+          });
+          return;
+        }
+        if (scenario === "parent settled") await store.setThreadParent({ ...child, parentThreadId: ancestor.threadId, parentThreadBackend: ancestor.backend });
+        const { dependencies: [wait] } = await register();
         expect(wait?.conditions[0]).toMatchObject({ target, turnId: turn.id });
+        if (scenario.startsWith("rolling")) {
+          newerPage = true;
+          await register(scenario === "rolling explicit" ? "new" : undefined);
+          const waits = (await list()).dependencies;
+          expect(waits.find((entry) => entry.id === wait!.id)).toMatchObject({ status: "cancelled", supersededBy: expect.any(String) });
+          expect(waits.filter((entry) => entry.status === "waiting")).toHaveLength(1);
+          return;
+        }
+        if (scenario === "consumer archived") {
+          const retired = await store.observeArchivedThreads([parent], Date.now());
+          expect(retired[0]?.dependencies[0]?.id).toBe(wait!.id);
+          appServerService.handleAgentEventForDependencies({ backend: parent.backend, notification: {
+            method: "thread/dependencies/updated", params: { threadId: parent.threadId, dependencyId: wait!.id },
+          } });
+          await list();
+          expect(runtime.setEventSubscriptions).toHaveBeenLastCalledWith("continue-after-turns", []);
+          return;
+        }
+        if (scenario === "parent settled") {
+          expect(runtime.setEventSubscriptions).toHaveBeenLastCalledWith("continue-after-turns", [{
+            sourceInstanceId: "worker", eventClasses: ["navigation"], threadSelection: { kind: "threads", threads: [child, ancestor] },
+          }]);
+          store.setThreadsSettled({ threads: [ancestor], settled: true, at: 1 });
+          await appServerService.handlePeerEventForDependencies({ backend: ancestor.backend, federationTarget: target,
+            notification: { method: "navigation/invalidated", params: { threadId: ancestor.threadId, sourceMethod: "thread/settled/updated" } } });
+          expect((await list()).dependencies[0]?.evidence[0]?.reason).toMatch(/settled/i);
+          return;
+        }
         expect(runtime.setEventSubscriptions).toHaveBeenCalledWith("continue-after-turns", [{
           sourceInstanceId: "worker", eventClasses: ["navigation"], threadSelection: { kind: "threads", threads: [child] },
         }]);
         expect(read).toHaveBeenLastCalledWith({ action: "read_turn", ...child, turnId: turn.id, brief: true });
         expect((await read.mock.results[0]!.value).turnSnapshot.turns).toEqual([{ id: turn.id, status: turn.status }]);
-        const list = () => appServerService.manageThreadDependencies({ ...parent, action: "list" });
-        appServerService.handleAgentEventForDependencies({ backend: child.backend, notification: {
-          method: "turn/failed", params: { threadId: child.threadId, turnId: turn.id,
-            turn: { id: turn.id, status: "failed", error: { message: "Worker stopped" } } },
-        } });
+        fail(turn.id);
         expect((await list()).dependencies[0]?.status).toBe("waiting");
         const push = () => appServerService.handlePeerEventForDependencies({ backend: child.backend, federationTarget: target,
           notification: { method: "navigation/invalidated", params: { threadId: child.threadId, sourceMethod: "turn/failed" } } });
         readThread.mockClear();
-        push();
-        push();
+        await Promise.all([push(), push()]);
         expect((await list()).dependencies[0]).toMatchObject({ status: "delivered", outcome: "failure" });
         expect(readThread).not.toHaveBeenCalled();
         expect(submitTurnIfIdle).toHaveBeenCalledTimes(1);

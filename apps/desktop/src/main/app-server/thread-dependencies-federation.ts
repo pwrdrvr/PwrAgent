@@ -1,3 +1,4 @@
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { AppServerThreadTurnMetadata } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import type {
@@ -38,7 +39,7 @@ export type ThreadDependenciesFederationRuntime = {
 
 // The viewer selects the owner. The owner never forwards that selection.
 const REQUEST_FIELDS = {
-  action: true, backend: true, threadId: true, turnId: true, conditions: true, mode: true,
+  action: true, backend: true, threadId: true, turnId: true, compareTurnIds: true, conditions: true, mode: true,
   onFailure: true, continuation: true, deliver: true, handoff: true, steps: true, holdMerge: true,
   dependencyId: true, dependencyIds: true, conditionIndex: true, note: true, pullRequest: true,
   repeat: true, wakeOn: true, includeActivity: true, brief: true, federationTarget: false,
@@ -172,13 +173,21 @@ export function dependencyTurnSnapshot(value: DependencyTurnSnapshot | undefined
     return Object.fromEntries(turnKeys.filter((field) => Object.hasOwn(turn, field))
       .map((field) => [field, turn[field as keyof typeof turn]])) as DependencyTurnSnapshot["turns"][number];
   });
-  return { turns, activeTurnId: value.activeTurnId, ended: value.ended } satisfies { [K in keyof Required<DependencyTurnSnapshot>]: DependencyTurnSnapshot[K] };
+  if (value.ancestors !== undefined && (!Array.isArray(value.ancestors) || value.ancestors.length > 32)) throw new Error(invalid);
+  const ancestors = value.ancestors?.map((ancestor) => {
+    if (typeof ancestor?.backend !== "string" || !isAppServerBackendKind(ancestor.backend) || !validId(ancestor.threadId)) {
+      throw new Error(invalid);
+    }
+    return { backend: ancestor.backend, threadId: ancestor.threadId };
+  });
+  return { turns, activeTurnId: value.activeTurnId, ended: value.ended, ancestors } satisfies { [K in keyof Required<DependencyTurnSnapshot>]: DependencyTurnSnapshot[K] };
 }
 
 export async function readRemoteDependencyTurn(
   runtime: ThreadDependenciesFederationRuntime & { connectedOwnerGrants(instanceId: string): readonly FederationCapability[] | undefined },
   condition: ThreadDependencyCondition,
   brief = false,
+  compareTurnIds?: string[],
 ): Promise<DependencyTurnSnapshot> {
   const { target, backend, threadId, turnId } = condition;
   const grants = target && runtime.connectedOwnerGrants(target.instanceId);
@@ -189,6 +198,7 @@ export async function readRemoteDependencyTurn(
   }
   const response = await withinPeerTimeout(manageRemoteThreadDependencies({
     action: "read_turn", backend, threadId, ...(turnId ? { turnId } : {}), ...(brief ? { brief: true } : {}),
+    ...(compareTurnIds?.length ? { compareTurnIds } : {}),
   }, target, undefined, runtime), "The peer did not answer the Continue After turn read in time.");
   return dependencyTurnSnapshot(response.turnSnapshot);
 }

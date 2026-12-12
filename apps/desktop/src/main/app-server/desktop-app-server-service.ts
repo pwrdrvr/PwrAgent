@@ -227,6 +227,7 @@ import { type WatchThreadPullRequestReason } from "@pwragent/shared/contracts/th
 import {
   isThreadDependencyLocalThreadCondition,
   threadDependencyDeliveryKey,
+  type DependencyTurnSnapshot,
   type ManageThreadDependenciesRequest,
   type ManageThreadDependenciesResponse,
   type ThreadDependency,
@@ -1748,7 +1749,8 @@ class DesktopAppServerService {
   private threadDependencyCoordinator: ThreadDependencyCoordinator | undefined;
   // Terminal events can lead the provider's replay. Keep only bounded metadata
   // for peer reads during that gap. Restart catch-up uses provider history.
-  private readonly dependencyTerminals = new Map<string, AppServerThreadTurnMetadata>();
+  private readonly dependencyTerminals = new Map<string, { thread: string; turn: AppServerThreadTurnMetadata }>();
+  private readonly latestDependencyTerminal = new Map<string, AppServerThreadTurnMetadata>();
   /** Peer notices sent this run, so a lost `record_notice` never tells a thread twice. */
   private readonly sentPeerNotices = new SentPeerNotices();
   /** Local threads a peer's wait may name, so unrelated turn ends list no peers. */
@@ -9880,11 +9882,13 @@ class DesktopAppServerService {
    * The thread or a local ancestor is settled. Follows this owner's parent
    * links, as un-settling a working tray does, up to the 32-level budget.
    */
-  private async isFiledAway(thread: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {
+  private async isFiledAway(thread: { backend: AppServerBackendKind; threadId: string },
+    ancestors?: DependencyTurnSnapshot["ancestors"]): Promise<boolean> {
     const store = this.getOverlayStore();
     const seen = new Set<string>();
     let current: { backend: AppServerBackendKind; threadId: string } | undefined = thread;
     while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+      if (seen.size) ancestors?.push(current);
       seen.add(buildThreadIdentityKey(current.backend, current.threadId));
       const overlay = await store.getThreadOverlayState(current);
       if (overlay?.settledAt !== undefined) return true;
@@ -15153,7 +15157,7 @@ class DesktopAppServerService {
           publish: (todo) => getThreadTodoService().publish(todo),
         },
         readThread: (condition, automaticMergeBuild) => this.readDependencyThread(condition, automaticMergeBuild),
-        readRemoteTurn: (condition, brief) => readRemoteDependencyTurn(getDesktopFederationRuntime(), condition, brief),
+        readRemoteTurn: (condition, brief, compare) => readRemoteDependencyTurn(getDesktopFederationRuntime(), condition, brief, compare),
         subscribeRemoteTurns: (subscriptions) => {
           getDesktopFederationRuntime().setEventSubscriptions("continue-after-turns", subscriptions);
         },
@@ -15728,6 +15732,7 @@ class DesktopAppServerService {
   private async readDependencyThread(
     condition: Pick<ThreadDependencyCondition, "backend" | "threadId"> & Partial<ThreadDependencyCondition>,
     automaticMergeBuild?: "recover" | "verified",
+    compareTurnIds?: string[],
   ): Promise<DependencyThreadSnapshot> {
     const registry = getDesktopBackendRegistry();
     const turns = new Map<string, AppServerThreadTurnMetadata>();
@@ -15737,19 +15742,23 @@ class DesktopAppServerService {
       let before: string | undefined;
       // Pages arrive newest first; keep the turns in provider order.
       const pages: AppServerThreadTurnMetadata[][] = [];
+      const missing = new Set(compareTurnIds);
+      if (condition.turnId) missing.add(condition.turnId);
       for (let page = 0; page < 50; page++) {
         const response = await registry.readThread({
           backend: condition.backend, threadId: condition.threadId,
           includeTurns: true, limit: 100, viewOnly: true, preserveAutomaticArchive: true, ...(before ? { before } : {}),
         });
-        pages.unshift(response.replay.entries.flatMap((entry) => entry.turn ? [entry.turn] : []));
+        const entries = response.replay.entries.flatMap((entry) => entry.turn ? [entry.turn] : []);
+        pages.push(entries);
+        for (const turn of entries) missing.delete(turn.id);
         const pagination = response.replay.pagination;
-        if (!condition.turnId || pages.some((turnsOnPage) => turnsOnPage.some((turn) => turn.id === condition.turnId))
+        if (!missing.size
           || !pagination.hasPreviousPage || !pagination.previousCursor || pagination.previousCursor === before) break;
         before = pagination.previousCursor;
       }
       // A turn's latest metadata wins; its first position keeps the order.
-      for (const turn of pages.flat()) turns.set(turn.id, turn);
+      for (const page of pages.reverse()) for (const turn of page) turns.set(turn.id, turn);
     }
     let prs: PrSummary[] = [];
     if (automaticMergeBuild && condition.when === "merge_build" && condition.prUrl) {
@@ -15820,32 +15829,43 @@ class DesktopAppServerService {
   }
 
   private async readDependencyTurnForPeer(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {
-    const { backend, threadId, turnId } = request;
+    const { backend, threadId, turnId, compareTurnIds } = request;
     if (typeof backend !== "string" || !isAppServerBackendKind(backend) || typeof threadId !== "string" || !threadId.trim()
       || (turnId !== undefined && (typeof turnId !== "string" || !turnId.trim() || turnId.length > 2000))) {
       throw new Error("A turn read requires a backend, threadId and optional turnId.");
     }
-    const thread = { backend, threadId };
-    // Registration needs provider order for supersession. Reconciliation
-    // needs only the immutable result and must not wait on a slow replay.
-    const terminal = turnId && this.dependencyTerminals.get(JSON.stringify([backend, threadId, turnId]));
-    if (terminal && request.brief === true) {
-      return { dependencies: [], turnSnapshot: dependencyTurnSnapshot({ turns: [terminal] }) };
+    if (compareTurnIds !== undefined && (!Array.isArray(compareTurnIds) || compareTurnIds.length > 512
+      || compareTurnIds.some((id) => typeof id !== "string" || !id.trim() || id.length > 2000))) {
+      throw new Error("A turn comparison requires at most 512 valid prior turn IDs.");
     }
+    const thread = { backend, threadId };
+    // A terminal can arrive during the replay read. Only append it when the
+    // provider has not placed it in history yet. A newer active turn still wins.
+    const observed = () => turnId
+      ? this.dependencyTerminals.get(JSON.stringify([backend, threadId, turnId]))?.turn
+      : this.latestDependencyTerminal.get(buildThreadIdentityKey(backend, threadId));
+    const known = observed();
+    if (turnId && known && request.brief === true) {
+      return { dependencies: [], turnSnapshot: dependencyTurnSnapshot({ turns: [known] }) };
+    }
+    const ancestors: NonNullable<DependencyTurnSnapshot["ancestors"]> = [];
     const overlay = await this.getOverlayStore().getThreadOverlayState(thread);
     const ended = overlay?.archiveRetentionStartedAt !== undefined || overlay?.archiveTombstonedAt !== undefined
-      ? "archived" : await this.isFiledAway(thread) ? "settled" : undefined;
-    const snapshot = await this.readDependencyThread({ ...thread, when: "turn_completed", turnId }).catch((error) => {
-      if (!terminal && !ended) throw error;
+      ? "archived" : await this.isFiledAway(thread, ancestors) ? "settled" : undefined;
+    const snapshot = await this.readDependencyThread({ ...thread, when: "turn_completed", turnId }, undefined, compareTurnIds).catch((error) => {
+      if (!(turnId && observed()) && !ended) throw error;
       return { turns: [], activeTurnId: undefined };
     });
     const turns = request.brief && turnId ? snapshot.turns.filter((turn) => turn.id === turnId) : [...snapshot.turns];
+    const terminal = observed();
     if (terminal) {
-      const index = turns.findIndex((turn) => turn.id === turnId);
+      const index = turns.findIndex((turn) => turn.id === terminal.id);
       if (index < 0) turns.push(terminal);
       else turns[index] = terminal;
     }
-    return { dependencies: [], turnSnapshot: dependencyTurnSnapshot({ activeTurnId: snapshot.activeTurnId, turns, ended }) };
+    const activeTurnId = snapshot.activeTurnId;
+    if (!request.brief && activeTurnId && !turns.some((entry) => entry.id === activeTurnId)) turns.push({ id: activeTurnId });
+    return { dependencies: [], turnSnapshot: dependencyTurnSnapshot({ activeTurnId, turns, ended, ancestors }) };
   }
 
   /**
@@ -16065,15 +16085,15 @@ class DesktopAppServerService {
     }
   }
 
-  catchUpPeerTurns(instanceId: string, thread?: Pick<ThreadDependency, "backend" | "threadId">): void {
+  async catchUpPeerTurns(instanceId: string, thread?: Pick<ThreadDependency, "backend" | "threadId">): Promise<void> {
     if (!getAppStateMode()) return;
-    void this.threadDependencyCoordinator?.handleRemoteTurnEvent(instanceId, thread)
+    await this.threadDependencyCoordinator?.handleRemoteTurnEvent(instanceId, thread)
       .catch((error) => appServerLog.warn("Continue After peer turn catch-up failed", { instanceId, error: String(error) }));
   }
 
-  handlePeerEventForDependencies(event: AgentEvent): void {
+  async handlePeerEventForDependencies(event: AgentEvent): Promise<void> {
     const hint = remoteTurnHint(event);
-    if (hint) this.catchUpPeerTurns(hint.instanceId, hint.thread);
+    if (hint) await this.catchUpPeerTurns(hint.instanceId, hint.thread);
   }
 
   handleAgentEventForDependencies(event: AgentEvent): void {
@@ -16081,7 +16101,12 @@ class DesktopAppServerService {
     if (event.federationTarget && isRemoteFederationTarget(event.federationTarget)) return;
     const notification = event.notification as AppServerNotification;
     let task: Promise<void> | undefined;
-    if (event.backend === "codex" && (notification.method === "item/started" || notification.method === "item/completed")) {
+    if (notification.method === "thread/dependencies/updated") {
+      const { threadId, dependencyId } = notification.params;
+      if (typeof dependencyId === "string") {
+        this.threadDependencyCoordinator?.refreshRemoteTurnWatch({ backend: event.backend, threadId, id: dependencyId });
+      }
+    } else if (event.backend === "codex" && (notification.method === "item/started" || notification.method === "item/completed")) {
       task = this.getThreadDependencyCoordinator().handleCompactionNotification(notification);
     } else if (notification.method === "turn/completed" || notification.method === "turn/failed" || notification.method === "turn/cancelled") {
       // Codex also completes interrupted turns through this method. Missing
@@ -16093,8 +16118,19 @@ class DesktopAppServerService {
         : notification.method === "turn/failed" ? "failed" : notification.method === "turn/cancelled" ? "cancelled" : undefined;
       const turnId = notification.params.turnId;
       if (turnId && status) {
-        this.dependencyTerminals.set(JSON.stringify([event.backend, notification.params.threadId, turnId]), { id: turnId, status });
-        if (this.dependencyTerminals.size > 512) this.dependencyTerminals.delete(this.dependencyTerminals.keys().next().value!);
+        const thread = buildThreadIdentityKey(event.backend, notification.params.threadId);
+        const key = JSON.stringify([event.backend, notification.params.threadId, turnId]);
+        const terminal = { id: turnId, status };
+        // Repeated notifications must not move an older turn ahead of a newer one.
+        if (!this.dependencyTerminals.has(key) || this.latestDependencyTerminal.get(thread)?.id === turnId) {
+          this.latestDependencyTerminal.set(thread, terminal);
+        }
+        this.dependencyTerminals.set(key, { thread, turn: terminal });
+        if (this.dependencyTerminals.size > 512) {
+          const [oldest, entry] = this.dependencyTerminals.entries().next().value!;
+          this.dependencyTerminals.delete(oldest);
+          if (this.latestDependencyTerminal.get(entry.thread) === entry.turn) this.latestDependencyTerminal.delete(entry.thread);
+        }
       }
       const didFail = status === "failed" || status === "cancelled" || status === "interrupted";
       const identity = { backend: event.backend, threadId: notification.params.threadId };

@@ -12,15 +12,17 @@ const target = { scope: "remote", instanceId: "lab" } as const;
 const condition = { ...worker, target, when: "turn_completed" } as const;
 const terminal = fc.constantFrom("completed" as const, "failed" as const, "interrupted" as const, "cancelled" as const);
 
-it("round trips only provider order, IDs, status and end state across both projections", () => {
+it("round trips provider order, IDs, status, end state and ancestor identities across both projections", () => {
   const turn = schemaCompleteRecord<AppServerThreadTurnMetadata>({
     id: fc.uuid(), status: fc.oneof(terminal, fc.constant("in_progress" as const)), rootTurnId: fc.uuid(),
     startedAt: fc.nat(), completedAt: fc.nat(), durationMs: fc.nat(),
   });
   fc.assert(fc.property(fc.array(turn, { minLength: 1 }), fc.uuid(), fc.constantFrom("settled" as const, "archived" as const),
     (turns, activeTurnId, ended) => {
-      const sent = dependencyTurnSnapshot({ turns, activeTurnId, ended });
-      const expected = { turns: turns.map(({ id, status }) => ({ id, status })), activeTurnId, ended };
+      const ancestors = [{ ...worker, threadId: "tray", privateText: "private" }];
+      const sent = dependencyTurnSnapshot({ turns, activeTurnId, ended, ancestors });
+      const expected = { turns: turns.map(({ id, status }) => ({ id, status })), activeTurnId, ended,
+        ancestors: [{ backend: "codex", threadId: "tray" }] };
       expect(sent).toEqual(expected);
       expect(dependencyTurnSnapshot({ ...sent, turns: turns.map((entry) => ({ ...entry, text: "private" })) })).toEqual(expected);
     }), { numRuns: 20 });
@@ -109,4 +111,71 @@ it.each([8, 16, 32])("reads one pinned turn on reconnect for %i waiting consumer
   expect(reads).toEqual(["lab", "other", "lab"]);
   expect(wakes).toBe(count);
   expect(store.active()).toHaveLength(count);
+});
+
+it.each([1, 10])("bounds recovery after a terminal hint with %i owner read failures", async (failures) => {
+  const store = new MemoryThreadDependencyStore();
+  let reads = 0;
+  let terminalHint = false;
+  const coordinator = new ThreadDependencyCoordinator({
+    store, now: () => 100, changed: async () => undefined,
+    readThread: async () => ({ turns: [], prs: [] }),
+    readRemoteTurn: async () => {
+      if (terminalHint && ++reads <= failures) throw new Error("transient RPC failure");
+      return { turns: [{ id: "watched", status: terminalHint ? "failed" : "in_progress" }] };
+    },
+    submit: async () => ({ status: "started", turnId: "wake" }),
+  });
+  await coordinator.manage({ action: "create", backend: "codex", threadId: "parent", conditions: [condition] });
+  terminalHint = true;
+  await coordinator.handleRemoteTurnEvent("lab", worker);
+  expect(reads).toBe(2);
+  expect(store.list("codex", "parent")[0]).toMatchObject(failures === 1
+    ? { status: "delivered", outcome: "failure" }
+    : { status: "waiting", evidence: [{ reason: expect.stringContaining("transient RPC failure") }] });
+});
+
+it.each(["startup", "reconnect"])("keeps local cancellation independent of slow %s reads and discards stale results", async (phase) => {
+  const store = new MemoryThreadDependencyStore();
+  const parent = { backend: "codex", threadId: "parent" } as const;
+  for (let i = 0; i < 32; i++) {
+    store.register({
+      id: String(i), ...parent, status: "waiting", mode: "all", onFailure: "notify",
+      createdAt: 1, updatedAt: 1, evidence: [], conditions: [{ ...condition, turnId: String(i) }],
+    });
+  }
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  let slow = phase === "startup";
+  let pending = 0;
+  let peak = 0;
+  let wakes = 0;
+  const coordinator = new ThreadDependencyCoordinator({
+    store, now: () => 100, changed: async () => undefined,
+    readThread: async () => ({ turns: [], prs: [] }),
+    readRemoteTurn: async ({ turnId }) => {
+      if (slow) {
+        peak = Math.max(peak, ++pending);
+        started.resolve();
+        await gate.promise;
+        pending--;
+      }
+      return { turns: [{ id: turnId!, status: slow ? "completed" : "in_progress" }] };
+    },
+    submit: async () => { wakes++; return { status: "started", turnId: "wake" }; },
+  });
+  if (!slow) await coordinator.reconcile();
+  slow = true;
+  const catchingUp = phase === "startup" ? coordinator.reconcile() : coordinator.handleRemoteTurnEvent("lab");
+  await started.promise;
+  const cancelled = coordinator.manage({ action: "cancel", ...parent, dependencyId: "0" });
+  const listed = coordinator.manage({ action: "list", ...parent });
+  const responsive = await Promise.race([listed.then(() => true), new Promise<boolean>((resolve) => setImmediate(() => resolve(false)))]);
+  gate.resolve();
+  await Promise.all([catchingUp, cancelled, listed]);
+  expect(responsive).toBe(true);
+  expect(peak).toBeGreaterThan(1);
+  expect(peak).toBeLessThanOrEqual(4);
+  expect(store.get("codex", parent.threadId, "0")?.status).toBe("cancelled");
+  expect(wakes).toBe(31);
 });

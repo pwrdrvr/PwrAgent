@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { RemoteTurnWatches } from "./thread-dependency-remote-turns";
+import { RemoteTurnWatches, turnKey } from "./thread-dependency-remote-turns";
 import type {
   AppServerBackendKind,
   AppServerNotification,
@@ -76,11 +76,8 @@ type TerminalPrObservations = ReadonlyMap<string, DependencyThreadSnapshot["prs"
 /** How a prerequisite thread ended: the operator settled or archived it. */
 type PrerequisiteEnd = "settled" | "archived";
 
-type RemoteTurnReads = {
-  instanceId?: string;
-  thread?: Pick<ThreadDependency, "backend" | "threadId">;
-  snapshots: Map<string, Promise<DependencyTurnSnapshot>>;
-};
+type RemoteTurnReads = Map<string, DependencyTurnSnapshot | Error>;
+type WatchRef = Pick<ThreadDependency, "backend" | "threadId" | "id">;
 
 type DependencySignals = {
   remote?: RemoteTurnReads;
@@ -119,7 +116,7 @@ type LocalFileObservation = Pick<ThreadDependencyEvidence, "state" | "reason">;
 
 type Options = {
   store: ThreadDependencyStorage;
-  readRemoteTurn?(condition: ThreadDependencyCondition, brief: boolean): Promise<DependencyTurnSnapshot>;
+  readRemoteTurn?(condition: ThreadDependencyCondition, brief: boolean, compareTurnIds?: string[]): Promise<DependencyTurnSnapshot>;
   subscribeRemoteTurns?: ConstructorParameters<typeof RemoteTurnWatches>[0];
   authorizeLocalFile?(thread: Pick<ThreadDependency, "backend" | "threadId">, file: ThreadDependencyLocalFile): Promise<ThreadDependencyLocalFile>;
   canClaimLocalFileWake?: () => boolean;
@@ -297,6 +294,7 @@ export class ThreadDependencyCoordinator {
   private readonly freshCiRequestedAt = new Map<string, Map<string, number>>();
 
   private readonly remoteTurns: RemoteTurnWatches;
+  private readonly peerWork = new Map<string, Promise<void>>();
 
   constructor(private readonly options: Options) {
     this.remoteTurns = new RemoteTurnWatches(options.subscribeRemoteTurns);
@@ -307,24 +305,96 @@ export class ThreadDependencyCoordinator {
     return this.options.changed(item);
   }
 
-  private async readRemoteTurn(condition: ThreadDependencyCondition, brief: boolean): Promise<DependencyTurnSnapshot> {
+  private async readRemoteTurn(condition: ThreadDependencyCondition, brief: boolean, compareTurnIds?: string[]): Promise<DependencyTurnSnapshot> {
     if (!this.options.readRemoteTurn) throw new Error("Federation turn reads are unavailable.");
-    return await this.options.readRemoteTurn(condition, brief);
+    return await this.options.readRemoteTurn(condition, brief, compareTurnIds);
   }
 
-  /** A navigation push is a hint. Only the authenticated owner's pinned turn decides the outcome. */
+  /** Archive can retire the row directly, before the coordinator sees thread/archived. */
+  refreshRemoteTurnWatch(ref: WatchRef): void {
+    if (!this.remoteTurns.watchesConsumer(ref)) return;
+    this.currentWatch(ref);
+    this.remoteTurns.flush();
+  }
+
+  private currentWatch(ref: WatchRef): ThreadDependency | undefined {
+    const item = this.options.store.get(ref.backend, ref.threadId, ref.id);
+    if (item && (item.status === "waiting" || item.status === "ready")) return item;
+    this.remoteTurns.remove(ref.id);
+    return undefined;
+  }
+
+  /** Never hold the local event queue across peer catch-up. Overlapping hints
+   * for one owner share the same concurrency limit, even across reconnects. */
   handleRemoteTurnEvent(instanceId: string, thread?: Pick<ThreadDependency, "backend" | "threadId">): Promise<void> {
     if (!this.remoteTurns.has(instanceId, thread)) return Promise.resolve();
-    return this.serialize(async () => {
-      const remote: RemoteTurnReads = { instanceId, thread, snapshots: new Map() };
-      const registrations = this.remoteTurns.registrations(instanceId, thread);
-      const latched = registrations.filter((ref) => this.busyConsumers.has(identity(ref)));
-      for (const ref of registrations) {
-        const item = this.options.store.get(ref.backend, ref.threadId, ref.id);
-        if (item && (item.status === "waiting" || item.status === "ready")) await this.evaluate(item, { remote });
-      }
-      if (latched.length) await this.recoverIdleConsumers(latched);
+    const previous = this.peerWork.get(instanceId) ?? Promise.resolve();
+    const work = previous.catch(() => undefined).then(async () => {
+      const refs = this.remoteTurns.registrations(instanceId, thread);
+      const items = refs.flatMap((ref) => this.currentWatch(ref) ?? []);
+      this.remoteTurns.flush();
+      if (!items.length) return;
+      const remote = await this.readWatchedTurns(items, instanceId, thread);
+      await this.serialize(async () => {
+        const latched = refs.filter((ref) => this.busyConsumers.has(identity(ref)));
+        for (const ref of refs) {
+          // Cancellation, replacement or local delivery may have won during the RPC.
+          const item = this.currentWatch(ref);
+          if (item) await this.evaluate(item, { remote });
+        }
+        if (latched.length) await this.recoverIdleConsumers(latched);
+      });
+    }).finally(() => {
+      if (this.peerWork.get(instanceId) === work) this.peerWork.delete(instanceId);
     });
+    this.peerWork.set(instanceId, work);
+    return work;
+  }
+
+  private async readWatchedTurns(items: ThreadDependency[], instance?: string,
+    thread?: Pick<ThreadDependency, "backend" | "threadId">): Promise<RemoteTurnReads> {
+    const pins = new Map<string, ThreadDependencyCondition>();
+    for (const item of items) {
+      for (const condition of item.conditions) {
+        if (condition.when !== "turn_completed" || !condition.target
+          || (instance && condition.target.instanceId !== instance)
+          || (thread && identity(thread) !== identity(condition))) continue;
+        const previous = evidenceFor(item, condition);
+        if (!previous || previous.state === "waiting") pins.set(turnKey(condition), condition);
+      }
+    }
+    const snapshots: RemoteTurnReads = new Map();
+    const readBatch = async (batch: Map<string, ThreadDependencyCondition>) => {
+      const pending = batch.entries();
+      const read = async () => {
+        for (const [key, condition] of pending) {
+          try {
+            // A lost reply may be the only terminal hint. Retry the idempotent
+            // pinned read once, then leave the wait for the next push or reconnect.
+            const snapshot = await this.readRemoteTurn(condition, true).catch(() => this.readRemoteTurn(condition, true));
+            snapshots.set(key, snapshot);
+          } catch (error) {
+            snapshots.set(key, error instanceof Error ? error : new Error(String(error)));
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, batch.size) }, read));
+    };
+    await readBatch(pins);
+    // On startup and reparenting, subscribe to all newly discovered ancestors
+    // in one replacement, then close the subscription gap for affected pins.
+    const changed = new Set<string>();
+    for (const [key, condition] of pins) {
+      const snapshot = snapshots.get(key);
+      if (snapshot && !(snapshot instanceof Error) && this.remoteTurns.setAncestors(condition, snapshot.ancestors)) {
+        changed.add(prerequisiteIdentity(condition));
+      }
+    }
+    if (changed.size) {
+      this.remoteTurns.flush();
+      await readBatch(new Map([...pins].filter(([, condition]) => changed.has(prerequisiteIdentity(condition)))));
+    }
+    return snapshots;
   }
 
   /** All local events serialize; SQLite compare-and-swap owns cross-process admission. */
@@ -467,6 +537,19 @@ export class ThreadDependencyCoordinator {
     const conditions: ThreadDependencyCondition[] = [];
     // Each prerequisite's turns in provider order, for supersession.
     const turnOrder = new Map<string, string[]>();
+    const priorPins = new Map<string, Set<string>>();
+    const subscriptions: { condition: ThreadDependencyCondition; ancestors: DependencyTurnSnapshot["ancestors"] }[] = [];
+    if (request.conditions!.some((condition) => condition.target && condition.when === "turn_completed")) {
+      for (const wait of this.options.store.list(request.backend, request.threadId)) {
+        if (wait.status !== "waiting" && wait.status !== "ready") continue;
+        for (const pin of wait.conditions) {
+          if (!pin.target || pin.when !== "turn_completed" || !pin.turnId) continue;
+          const key = prerequisiteIdentity(pin);
+          const ids = priorPins.get(key) ?? new Set<string>();
+          priorPins.set(key, ids.add(pin.turnId));
+        }
+      }
+    }
     for (const original of request.conditions!) {
       const condition = { ...original };
       if (condition.localFile) {
@@ -485,9 +568,15 @@ export class ThreadDependencyCoordinator {
         conditions.push(condition);
         continue;
       }
-      const snapshot: DependencyThreadSnapshot = condition.target
-        ? { ...await this.readRemoteTurn(condition, false), prs: [] }
-        : await this.options.readThread(condition, registration.automatic ? "verified" : undefined);
+      let snapshot: DependencyThreadSnapshot;
+      if (condition.target) {
+        const compare = priorPins.get(prerequisiteIdentity(condition));
+        const owner = await this.readRemoteTurn(condition, false, compare && [...compare]);
+        subscriptions.push({ condition, ancestors: owner.ancestors });
+        snapshot = { ...owner, prs: [] };
+      } else {
+        snapshot = await this.options.readThread(condition, registration.automatic ? "verified" : undefined);
+      }
       turnOrder.set(prerequisiteIdentity(condition), snapshot.turns.map((turn) => turn.id));
       if (condition.when === "turn_completed" && !condition.turnId) {
         condition.turnId = snapshot.activeTurnId ?? snapshot.turns.at(-1)?.id;
@@ -537,8 +626,9 @@ export class ThreadDependencyCoordinator {
     const registered = JSON.stringify(item);
     // Subscribe before the second read to cover completion during registration.
     this.remoteTurns.update(item);
+    for (const { condition, ancestors } of subscriptions) this.remoteTurns.setAncestors(condition, ancestors);
     this.remoteTurns.flush();
-    await this.evaluate(item, { remote: { snapshots: new Map() } });
+    await this.evaluate(item, subscriptions.length ? { remote: await this.readWatchedTurns([item]) } : undefined);
     if (
       wasBusy
       && deliver === "agent"
@@ -868,13 +958,12 @@ export class ThreadDependencyCoordinator {
     }));
   }
 
-  reconcile(): Promise<void> {
-    return this.serialize(async () => {
+  async reconcile(): Promise<void> {
+    await this.serialize(async () => {
       await this.recoverIdleConsumers();
       const newlyReadyConsumers = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
       const active = this.options.store.active();
       this.remoteTurns.restore(active);
-      const remote: RemoteTurnReads = { snapshots: new Map() };
       for (const item of active) {
         if (item.status === "dispatching") {
           // Still waiting in this process's queue; its own event settles it.
@@ -895,9 +984,12 @@ export class ThreadDependencyCoordinator {
           // uncertain admission after a crash and create a duplicate turn.
           if (!item.error) await this.save(item, { ...item, error: "Continuation delivery was interrupted. Inspect this thread before scheduling another dependency." });
         } else {
+          // Pure remote waits are evaluated once, after the owner reads below.
+          if (this.remoteTurns.watchesConsumer(item)
+            && item.conditions.every((condition) => condition.target && condition.when === "turn_completed")) continue;
           const wasWaiting = item.status === "waiting";
           const wasBusy = this.busyConsumers.has(identity(item));
-          await this.evaluate(item, { remote });
+          await this.evaluate(item);
           if (wasWaiting && wasBusy && this.busyConsumers.has(identity(item))) {
             const after = this.options.store.get(item.backend, item.threadId, item.id);
             if (after?.status === "ready") {
@@ -910,6 +1002,7 @@ export class ThreadDependencyCoordinator {
         await this.recoverIdleConsumers([...newlyReadyConsumers.values()]);
       }
     });
+    await Promise.all(this.remoteTurns.instances().map((instance) => this.handleRemoteTurnEvent(instance)));
   }
 
   /**
@@ -1310,19 +1403,13 @@ export class ThreadDependencyCoordinator {
       if (condition.when === "turn_completed" && condition.target) {
         // A local turn signal, PR poll or another peer's reconnect cannot
         // observe this turn, even when every backend/thread/turn ID matches.
-        if (!remote || (remote.instanceId && condition.target.instanceId !== remote.instanceId)
-          || (remote.thread && identity(remote.thread) !== identity(condition))) {
+        const snapshot = remote?.get(turnKey(condition));
+        if (!snapshot) {
           evidence.push(previous ?? evaluateCondition(condition, { turns: [], prs: [] }, this.now()));
           continue;
         }
-        const key = JSON.stringify([prerequisiteIdentity(condition), condition.turnId]);
         try {
-          let read = remote.snapshots.get(key);
-          if (!read) {
-            read = this.readRemoteTurn(condition, true);
-            remote.snapshots.set(key, read);
-          }
-          const snapshot = await read;
+          if (snapshot instanceof Error) throw snapshot;
           const turn = snapshot.turns.find((entry) => entry.id === stored.turnId);
           const entry = evaluateCondition(condition, { ...snapshot, prs: [] }, this.now(), turn);
           evidence.push(snapshot.ended && entry.state === "waiting"

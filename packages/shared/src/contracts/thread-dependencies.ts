@@ -433,6 +433,8 @@ export type ManageThreadDependenciesRequest = {
   action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "rearm_compaction" | "record_notice" | "check_notices" | "read_turn";
   /** Federation-only read_turn. Omit to ask for the active or latest turn. */
   turnId?: string;
+  /** Prior pins needed to compare rolling registrations in provider order. */
+  compareTurnIds?: string[];
   backend?: AppServerBackendKind;
   threadId?: string;
   /** The waiting thread's owner, when it is not this window's machine. */
@@ -488,6 +490,8 @@ export type DependencyTurnSnapshot = {
   activeTurnId?: string;
   turns: Pick<AppServerThreadTurnMetadata, "id" | "status">[];
   ended?: "settled" | "archived";
+  /** Owner-local ancestors whose settlement also ends this prerequisite. */
+  ancestors?: { backend: AppServerBackendKind; threadId: string }[];
 };
 
 export type ManageThreadDependenciesResponse = {

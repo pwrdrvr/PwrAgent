@@ -155,13 +155,25 @@ Supply `turnId` to watch an exact turn. Otherwise registration pins the
 owner's active or latest turn, including a turn that finished before
 registration. Failure, interruption and cancellation follow the same
 failure policy as local turns. The worker has no sign-off step.
+When `send_message_to_thread` returns `queueStatus: "queued"`, its ID
+identifies the queue entry. Wait for the actual provider turn to start
+before registering, or arrange explicit sign-off with `marked_done`.
 
-The waiting owner subscribes to navigation for the prerequisite threads
-before checking the pinned turns again. Terminal invalidations, reconnects
+The waiting owner subscribes to navigation for prerequisite threads and
+their owner-local ancestors before checking the pinned turns again.
+Ancestor settlement therefore reaches even a viewer with no sidebar open.
+Terminal invalidations, reconnects
 and gaps in a sequenced stream trigger a fresh `read_turn` through
 `backend.manageThreadDependencies`. The owner answers with turn IDs and
-statuses in provider order, the active ID and any settle or archive state.
+statuses in provider order, the active ID, ancestor identities and any
+settle or archive state. A recent terminal event can precede provider
+replay. For rolling plans the requester supplies prior pins so the owner
+can page back to compare their order.
+
 The waiting owner restores subscriptions from durable waits at startup.
+Catch-up shares reads of the same pin, runs up to four reads per peer
+outside the local event queue, and checks the stored wait again before
+delivery. A failed pinned read gets one recovery attempt without polling.
 The prerequisite owner must support `thread_dependency_turns_v1`, Continue
 After, turn control, navigation and event subscriptions. An unavailable
 owner prevents registration. A later disconnect leaves the wait intact.
