@@ -3238,21 +3238,24 @@ export function createFactoryDeliveryLoopRuntime(
                 // fail-closed placement block, or provider error never pollutes Linear
                 // state without a running turn.
                 assertCurrentScope();
-                const result = await ports.dispatchTask({
-                  projectKey: input.projectKey,
-                  action: planned,
-                  issue,
-                  reserveDispatch,
-                  ...(policy ? { policy } : {}),
-                  config,
-                }).catch((error: unknown) => {
+                let result: FactoryDeliveryLoopDispatchResult | void;
+                try {
+                  result = await ports.dispatchTask({
+                    projectKey: input.projectKey,
+                    action: planned,
+                    issue,
+                    reserveDispatch,
+                    ...(policy ? { policy } : {}),
+                    config,
+                  });
+                } catch (error) {
                   dispatchFailure ??= {
                     check: "harness",
                     detail: error instanceof Error ? error.message : String(error),
                     fix: "configure_harness",
                   };
                   throw error;
-                });
+                }
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
                   if (result.placed === false) {

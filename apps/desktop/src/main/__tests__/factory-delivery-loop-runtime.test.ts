@@ -113,6 +113,27 @@ describe("factory-delivery-loop-runtime", () => {
     expect(live.snapshot.issues[0]?.liveTask?.taskId).toBe("first-thread");
   });
 
+  it("leaves the Local item Ready and reports a harness refusal to snapshot readers", async () => {
+    const projectKey = "directory:/example/aster";
+    const store = createMemoryStore();
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store, leaseHeld: () => true,
+      ports: { dispatchTask: async () => { throw new Error("Codex is unavailable"); } },
+    });
+    await runtime.command({
+      action: "upsert_local_item", projectKey,
+      item: { id: "local-first", title: "Document startup", state: "todo" },
+    });
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    await expect(runtime.evaluateTick({ projectKey })).rejects.toThrow("Codex is unavailable");
+    const snapshot = await runtime.command({ action: "snapshot", projectKey, cached: true });
+    expect(snapshot.lastTick?.blockedBy).toEqual({
+      check: "harness", detail: "Codex is unavailable", fix: "configure_harness",
+    });
+    expect(snapshot.issues[0]).toMatchObject({ id: "local-first", state: "todo" });
+  });
+
   it("does not dispatch tracker work already owned outside Factory", async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom("title", "branch", "attached", "pull_request", "tracker"),
