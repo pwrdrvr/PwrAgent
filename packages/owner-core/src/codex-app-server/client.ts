@@ -7733,7 +7733,8 @@ function normalizeCodexReasoningEffort(
     normalized === "high" ||
     normalized === "xhigh" ||
     normalized === "max" ||
-    normalized === "ultra"
+    normalized === "ultra" ||
+    normalized === "persistent"
   ) {
     return normalized as CodexReasoningEffort;
   }
@@ -8441,7 +8442,7 @@ function buildTurnStartPayload(params: {
     collaborationMode: params.collaborationMode,
     fallbackModel: params.collaborationFallbackModel ?? params.model,
     fallbackReasoningEffort:
-      params.collaborationFallbackReasoningEffort ?? params.reasoningEffort,
+      reasoningEffort ?? params.collaborationFallbackReasoningEffort,
   });
   if (collaborationOverrides) {
     base.model = collaborationOverrides.model;
@@ -9199,7 +9200,11 @@ export class CodexAppServerClient {
             }),
           })
           : params;
-        const result = await requestBeforeSubscriptionTracking(method, prepared, timeoutMs, diagnostics);
+        // Recheck at dispatch, including settings replay after process recovery.
+        const effective = method === "turn/start" || method === "thread/settings/update"
+          ? this.withSupportedPersistentEffort(prepared)
+          : prepared;
+        const result = await requestBeforeSubscriptionTracking(method, effective, timeoutMs, diagnostics);
         this.observeThreadSubscription(method, prepared, result);
         return result;
       } catch (error) {
@@ -12325,6 +12330,38 @@ export class CodexAppServerClient {
     await this.initialModelCatalogRead;
   }
 
+  private withSupportedPersistentEffort(params: unknown): unknown {
+    const request = asRecord(params);
+    if (request?.effort !== "persistent") return params;
+    const threadId = pickString(request, ["threadId"]);
+    const provider = threadId && this.reportedModelProviderForThread(threadId);
+    const id = pickString(request, ["model"]);
+    const model = this.modelCatalog.find((entry) => entry.id === id);
+    if (!this.getProtocolCompatibility().supportsPersistentEffort
+      || (provider && provider !== "openai") || !id || parseCodexProviderModelId(id).providerId
+      || !model?.reasoningEfforts?.length) {
+      throw new Error("Persistent requires Codex 0.151.0 or later and a supported model on the active provider.");
+    }
+    if (model.reasoningEfforts.includes("persistent")) return params;
+
+    // A saved selection can outlive a catalog refresh. Match Codex's
+    // model_catalog_settings fallback in both fields, since a collaboration
+    // mode replaces the entire top-level model/effort pair.
+    const effort = normalizeCodexReasoningEffort(model.defaultReasoningEffort);
+    if (!effort || !model.reasoningEfforts.includes(effort)) {
+      throw new Error("Persistent is unavailable for this model. Choose a supported effort.");
+    }
+    const mode = asRecord(request.collaborationMode);
+    return {
+      ...request,
+      effort,
+      ...(mode ? { collaborationMode: {
+        ...mode,
+        settings: { ...asRecord(mode.settings), reasoning_effort: effort },
+      } } : {}),
+    };
+  }
+
   private async supportsTurnAudio(input: AppServerTurnInputItem[], model: string | undefined): Promise<boolean> {
     if (!model || !input.some((item) => (item.type === "file" || item.type === "localFile")
       && audioMimeForTurnInput(item))) return false;
@@ -12372,6 +12409,17 @@ export class CodexAppServerClient {
       ? parseConsumedCodexModelListResponse(result, this.host.logger)
       : undefined;
     const models = parsed ? extractGeneratedModelOptions(parsed) : extractModelOptions(result);
+    // Older servers can advertise arbitrary strings without implementing the
+    // native Persistent turn budget. Never offer that as a selectable mode.
+    if (!this.getProtocolCompatibility().supportsPersistentEffort) {
+      for (const model of models) {
+        if (model.reasoningEfforts?.includes("persistent")) {
+          model.reasoningEfforts = model.reasoningEfforts.filter((effort) => effort !== "persistent");
+          model.supportsReasoning = model.reasoningEfforts.length > 0;
+        }
+        if (model.defaultReasoningEffort === "persistent") delete model.defaultReasoningEffort;
+      }
+    }
     // A later successful read supersedes this one. A failed overlapping
     // request must not prevent the last good catalog from reaching helpers.
     if (revision > this.modelCatalogSuccessRevision && (sameAccount?.() ?? true)) {
@@ -13105,6 +13153,7 @@ export class CodexAppServerClient {
       || !isDeepStrictEqual(fresh.runtime, params.codexEnvironmentRuntime)
       || fresh.defaultModeRequestUserInput !== params.defaultModeRequestUserInput) return false;
 
+    if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
     // thread/start has no effort field. Even an unchanged overlay can require
     // an effort update; await all effective settings, including permissions,
     // before automatic realtime handoffs can run a coding turn.
@@ -13169,6 +13218,7 @@ export class CodexAppServerClient {
     // Rejoining a loaded thread preserves its model/effort. Automatic voice
     // handoffs have no turn/start settings override, so update the live thread
     // explicitly and await acknowledgement before admitting realtime.
+    if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
     const settings = buildThreadSettingsUpdatePayload(params);
     if (settings || params.approvalPolicy || params.approvalsReviewer || params.sandbox) {
       const payload: CodexThreadSettingsUpdateParams = {
@@ -13816,6 +13866,10 @@ export class CodexAppServerClient {
       },
       this.getProtocolCompatibility(),
     );
+    if (payload.effort === "persistent") {
+      await this.ensureModelCatalog();
+      payload.model ??= resumedModel;
+    }
     const codexInput = await prepareCodexUserInput({
       supportsAudio: await this.supportsTurnAudio(params.input, payload.model ?? resumedModel),
       input: params.input,
@@ -14399,6 +14453,7 @@ export class CodexAppServerClient {
       }
     }
 
+    if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
     const settingsPayload = buildThreadSettingsUpdatePayload({
       threadId: params.threadId,
       model: params.model,
@@ -14487,6 +14542,7 @@ export class CodexAppServerClient {
     // loaded thread directly, preserving the selected reviewer before that turn.
     if (this.pendingFirstTurnThreadResults.has(params.threadId)
       && this.getProtocolCompatibility().supportsAutoReview) {
+      if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
       const [permissions] = buildThreadResumePayloads(params, this.getProtocolCompatibility());
       const payload: CodexThreadSettingsUpdateParams = {
         threadId: params.threadId,
@@ -14768,6 +14824,7 @@ export class CodexAppServerClient {
 
     // Rejoining a loaded thread can preserve its previous model. Compaction
     // has no turn/start override, so apply the selection and await acceptance.
+    if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
     const settings = buildThreadSettingsUpdatePayload(params);
     if (settings) {
       await requestWithFallbacks({

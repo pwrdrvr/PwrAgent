@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -18,6 +19,7 @@ type RequestHandler = (method: string, params: unknown) => unknown | Promise<unk
 function createFakeCodexClient(
   handler: RequestHandler,
   options: CodexClientOptions = {},
+  version = "0.164.0",
 ): {
   client: CodexAppServerClient;
   requests: RecordedRequest[];
@@ -57,7 +59,7 @@ function createFakeCodexClient(
                 JSON.stringify({
                   id: message.id,
                   result: {
-                    userAgent: "codex/0.164.0",
+                    userAgent: `codex/${version}`,
                     codexHome: "/tmp/codex-home",
                     platformFamily: "unix",
                     platformOs: "macos",
@@ -623,5 +625,189 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
       }),
     );
     await client.close();
+  });
+});
+
+describe("native Codex Persistent turns", () => {
+  const model = "gpt-6.3-astra";
+  const threadId = "astra";
+  const input = [{ type: "text" as const, text: "Verify the migration" }];
+
+  function fixture(version = "0.174.0", modelProvider = "openai") {
+    let turn = 0;
+    let offered = true;
+    let resumed = "medium";
+    const fake = createFakeCodexClient((method) => {
+      if (method === "model/list") return {
+        nextCursor: null,
+        data: [model, "other"].map((id) => ({
+          id, displayName: id, hidden: false, isDefault: id === model,
+          serviceTiers: [{ id: "priority" }], additionalSpeedTiers: [], inputModalities: ["text"],
+          defaultReasoningEffort: "high",
+          supportedReasoningEfforts: ["medium", "high", ...(offered && id === model ? ["persistent"] : [])]
+            .map((reasoningEffort) => ({ reasoningEffort })),
+        })),
+      };
+      if (method === "thread/resume" || method === "thread/start") {
+        return { thread: { id: threadId }, model, modelProvider, reasoningEffort: resumed };
+      }
+      if (method === "turn/start") turn++;
+      return { turn: { id: String(turn) } };
+    }, { resolveModelProviderIds: () => new Set<string>() }, version);
+    return {
+      ...fake,
+      resumeWith(value: string) { resumed = value; },
+      refresh(value: boolean) { offered = value; return fake.client.listModels(); },
+      lastTurn: () => fake.requests.findLast((request) => request.method === "turn/start")?.params,
+    };
+  }
+
+  it.each([
+    ["medium", "persistent", undefined, "persistent"],
+    ["persistent", "high", undefined, "high"],
+    ["medium", "high", undefined, "high"],
+    ["high", "medium", "persistent", "persistent"],
+    ["high", "persistent", "medium", "medium"],
+  ] as const)("resumed %s, selected %s, plan override %s sends %s in both fields", async (resume, selected, override, expected) => {
+    const f = fixture();
+    f.resumeWith(resume);
+    try {
+      await f.client.startTurn({
+        threadId, model, input, reasoningEffort: selected, serviceTier: "priority",
+        collaborationMode: { mode: "plan", settings: { model, reasoningEffort: override } },
+      });
+      expect(f.lastTurn()).toMatchObject({
+        model, effort: expected, serviceTier: "priority",
+        collaborationMode: { mode: "plan", settings: { model, reasoning_effort: expected } },
+      });
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it("keeps first-turn selection through stale thread/start defaults", async () => {
+    const f = fixture("0.151.0");
+    try {
+      await f.client.startThread({ model });
+      await f.client.startTurn({ threadId, model, input, reasoningEffort: "persistent" });
+      expect(f.lastTurn()).toMatchObject({ model, effort: "persistent" });
+      expect(f.requests.some((r) => r.method === "thread/resume")).toBe(false);
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it("rejects an old runtime advertising a custom persistent string", async () => {
+    const f = fixture("0.150.1");
+    try {
+      expect((await f.refresh(true))[0]?.reasoningEfforts).not.toContain("persistent");
+      await expect(f.client.startTurn({ threadId, model, input, reasoningEffort: "persistent" }))
+        .rejects.toThrow(/persistent/i);
+      expect(f.lastTurn()).toBeUndefined();
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it("uses the refreshed model default after losing Persistent or changing models", async () => {
+    const f = fixture();
+    try {
+      await f.refresh(true);
+      f.resumeWith("persistent");
+      for (const id of ["other", model]) {
+        if (id === model) await f.refresh(false);
+        await f.client.startTurn({
+          threadId, model: id, input, collaborationMode: { mode: "plan", settings: { model: id } },
+        });
+        expect(f.lastTurn()).toMatchObject({
+          model: id, effort: "high", collaborationMode: { settings: { reasoning_effort: "high" } },
+        });
+      }
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it.each(["bedrock", "vertex"])("does not borrow an identically named OpenAI model on %s", async (provider) => {
+    const f = fixture("0.177.3", provider);
+    try {
+      await expect(f.client.startTurn({ threadId, model, input, reasoningEffort: "persistent" }))
+        .rejects.toThrow(/persistent/i);
+      expect(f.lastTurn()).toBeUndefined();
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it("updates pending settings and reports the applied effort independently of the requested one", async () => {
+    const f = fixture();
+    const observations: AppServerNotification[] = [];
+    f.client.onNotification((event) => { observations.push(event); });
+    try {
+      await f.client.startThread({ model });
+      await f.client.setThreadPermissions({ threadId, model, reasoningEffort: "persistent" });
+      expect(f.requests.find((r) => r.method === "thread/settings/update")?.params)
+        .toMatchObject({ threadId, model, effort: "persistent" });
+      f.emitServerMessage({ method: "thread/settings/updated", params: {
+        threadId, threadSettings: { model, effort: "medium", serviceTier: "priority" },
+      } });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(observations).toContainEqual(expect.objectContaining({
+        method: "thread/codexSettings/observed",
+        params: expect.objectContaining({ threadId, model, reasoningEffort: "medium" }),
+      }));
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it("keeps one start per request across catalog changes, sleep redelivery, steering and interruption", async () => {
+    const effort = fc.constantFrom("high", "persistent");
+    const step = fc.record({
+      offered: fc.boolean(), otherModel: fc.boolean(), selected: effort, resumed: effort,
+      mode: fc.constantFrom("ordinary", "plan", "default"), steer: fc.boolean(), cancel: fc.boolean(),
+      repeats: fc.integer({ min: 1, max: 3 }),
+    });
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 2, maxLength: 6 }), async (steps) => {
+      const f = fixture();
+      try {
+        for (const [index, op] of steps.entries()) {
+          await f.refresh(op.offered);
+          f.resumeWith(op.resumed);
+          const id = op.otherModel ? "other" : model;
+          const expected = op.selected === "persistent" && op.offered && !op.otherModel ? "persistent" : "high";
+          const mode = op.mode === "plan" ? "plan" : "default";
+          await f.client.startTurn({
+            threadId, model: id, input, reasoningEffort: op.selected,
+            ...(op.mode === "ordinary" ? {} : { collaborationMode: { mode } }),
+          });
+          expect(f.lastTurn()).toMatchObject({
+            model: id, effort: expected,
+            ...(op.mode === "ordinary" ? {} : { collaborationMode: { mode, settings: { model: id, reasoning_effort: expected } } }),
+          });
+          const turnId = String(index + 1);
+          const params = { threadId, turnId, item: { type: "sleep", id: String(index), durationMs: 3600000 } };
+          const before = f.requests.length;
+          for (let i = 0; i < op.repeats; i++) f.emitServerMessage({ method: "item/started", params });
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(f.client.inspectAppServerSilentWatchdog({ timeoutMs: 1 })).toMatchObject({ reason: "active-progress" });
+          expect(f.requests).toHaveLength(before);
+          if (op.steer) {
+            await f.client.steerTurn({ threadId, expectedTurnId: turnId, input });
+            expect(f.requests.at(-1)?.params).toMatchObject({ threadId, expectedTurnId: turnId });
+            expect(f.requests.at(-1)?.params).not.toHaveProperty("effort");
+          }
+          if (op.cancel) await f.client.interruptTurn({ threadId, turnId });
+          else f.emitServerMessage({ method: "item/completed", params });
+          f.emitServerMessage({ method: "turn/completed", params: {
+            threadId, turn: { id: turnId, status: op.cancel ? "interrupted" : "completed" },
+          } });
+          expect(f.requests.filter((r) => r.method === "turn/start")).toHaveLength(index + 1);
+          expect(f.requests.filter((r) => r.method === "model/list")).toHaveLength(index + 1);
+        }
+      } finally {
+        await f.client.close();
+      }
+    }), { numRuns: 5 });
   });
 });
