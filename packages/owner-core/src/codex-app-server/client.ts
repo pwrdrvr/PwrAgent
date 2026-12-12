@@ -2081,9 +2081,11 @@ function normalizeThreadSettingsUpdatedNotification(
 ): AppServerNotification {
   const record = asRecord(params) ?? {};
   const settings = asRecord(record.threadSettings) ?? asRecord(record.thread_settings) ?? {};
-  const rawServiceTier =
-    readNullableString(settings, ["serviceTier", "service_tier"]) ??
-    readNullableString(record, ["serviceTier", "service_tier"]);
+  // Null explicitly resets Fast. Only an absent field admits the legacy fallback.
+  const tier = readNullableString(settings, ["serviceTier", "service_tier"]);
+  const rawServiceTier = tier === undefined
+    ? readNullableString(record, ["serviceTier", "service_tier"])
+    : tier;
   const normalizedServiceTier = normalizeObservedCodexServiceTier(rawServiceTier);
   const threadId =
     pickString(record, ["threadId", "thread_id"]) ??
@@ -9002,6 +9004,7 @@ export class CodexAppServerClient {
   private initializeResult: InitializeResult | null = null;
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
   private modelCatalog: BackendModelOption[] = [];
+  private persistentCatalogIndex?: Map<string, BackendModelOption>;
   private modelCatalogRequestRevision = 0;
   private modelCatalogSuccessRevision = 0;
   private readonly realtimeListeners = new Set<(event: NativeVoiceNotification) => void>();
@@ -10376,6 +10379,7 @@ export class CodexAppServerClient {
     this.holdProvisionalAgentText = true;
     this.threadGoalSupport = "unknown";
     this.modelCatalog = [];
+    this.persistentCatalogIndex = undefined;
     this.admittedCatalogRead = undefined;
     this.hasReadModelCatalog = false;
     this.warnedHelperGlobalInstructionSource = false;
@@ -12360,7 +12364,17 @@ export class CodexAppServerClient {
     const threadId = pickString(request, ["threadId"]);
     const provider = threadId && this.reportedModelProviderForThread(threadId);
     const id = pickString(request, ["model"]);
-    const model = this.modelCatalog.find((entry) => entry.id === id);
+    // Build once on first Persistent dispatch per accepted catalog. Keep
+    // the first listing for duplicate ids, as the ordered picker does.
+    if (!this.persistentCatalogIndex) {
+      const index = new Map<string, BackendModelOption>();
+      for (const entry of this.modelCatalog) {
+        const key = entry.id;
+        if (!index.has(key)) index.set(key, entry);
+      }
+      this.persistentCatalogIndex = index;
+    }
+    const model = id ? this.persistentCatalogIndex.get(id) : undefined;
     if (!this.getProtocolCompatibility().supportsPersistentEffort
       || (provider && provider !== "openai") || !id || parseCodexProviderModelId(id).providerId
       || !model?.reasoningEfforts?.length) {
@@ -12450,6 +12464,7 @@ export class CodexAppServerClient {
     if (revision > this.modelCatalogSuccessRevision && (sameAccount?.() ?? true)) {
       this.modelCatalogSuccessRevision = revision;
       this.modelCatalog = models;
+      this.persistentCatalogIndex = undefined;
       this.hasReadModelCatalog = true;
       this.helperModelWarnings.clear();
     }

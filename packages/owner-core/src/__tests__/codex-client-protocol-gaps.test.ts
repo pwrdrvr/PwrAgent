@@ -818,6 +818,56 @@ describe("native Codex Persistent turns", () => {
     }
   });
 
+  it("clears an observed priority tier on explicit null but preserves it across effort-only patches", async () => {
+    const f = fixture();
+    const patches: unknown[] = [];
+    f.client.onNotification((event) => {
+      if (event.method === "thread/codexSettings/observed") patches.push(event.params);
+    });
+    try {
+      await f.client.startThread({ model });
+      for (const threadSettings of [{ serviceTier: "priority" }, { effort: "persistent" }, { serviceTier: null }]) {
+        f.emitServerMessage({ method: "thread/settings/updated", params: { threadId, threadSettings } });
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(patches).toEqual([
+        { threadId, rawServiceTier: "priority", serviceTier: "fast", fastMode: true },
+        { threadId, reasoningEffort: "persistent" },
+        { threadId, rawServiceTier: null, serviceTier: null, fastMode: false },
+      ]);
+    } finally {
+      await f.client.close();
+    }
+  });
+
+  it("bounds catalog reads when switching from a stale Persistent choice to a supported model", async () => {
+    const f = fixture();
+    try {
+      const models = await f.refresh(true);
+      await f.client.startThread({ model });
+      let reads = 0;
+      for (const entry of models) {
+        const id = entry.id;
+        Object.defineProperty(entry, "id", { get() { reads++; return id; } });
+      }
+      // The stale selection on the last row followed by a supported one
+      // used to scan the catalog again. Fixed efforts need no catalog lookup.
+      for (const [id, reasoningEffort] of [
+        ["other", "persistent"], [model, "persistent"], [model, "high"], [model, "high"],
+      ] as const) {
+        await f.client.setThreadPermissions({ threadId, model: id, reasoningEffort });
+      }
+      expect(f.requests.filter((r) => r.method === "thread/settings/update").map((r) => r.params)).toMatchObject([
+        { model: "other", effort: "high" }, { model, effort: "persistent" },
+        { model, effort: "high" }, { model, effort: "high" },
+      ]);
+      expect(f.requests.filter((r) => r.method === "model/list")).toHaveLength(1);
+      expect(reads).toBeLessThanOrEqual(models.length);
+    } finally {
+      await f.client.close();
+    }
+  });
+
   it("keeps one start per request across catalog changes, sleep redelivery, steering and interruption", async () => {
     const effort = fc.constantFrom("high", "persistent");
     const step = fc.record({
