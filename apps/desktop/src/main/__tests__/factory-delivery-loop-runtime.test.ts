@@ -100,7 +100,7 @@ describe("factory-delivery-loop-runtime", () => {
     });
     expect(added.issues[0]).toMatchObject({ id: "local-first", source: "local_brief", state: "todo" });
     expect(added.issues[0]?.sourceThreadUrl).toBeUndefined();
-    expect(added.lastTick?.actions).toContainEqual(expect.objectContaining({ action: "dispatch_implement" }));
+    expect(added.lastTick?.actions ?? []).toContainEqual(expect.objectContaining({ action: "dispatch_implement" }));
     await runtime.command({ action: "enroll", projectKey });
     await runtime.command({ action: "set_mode", projectKey, mode: "live" });
     await runtime.command({ action: "set_mode", projectKey, mode: "dry_run" });

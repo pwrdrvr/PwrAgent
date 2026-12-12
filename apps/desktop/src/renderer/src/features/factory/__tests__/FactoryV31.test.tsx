@@ -464,12 +464,12 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     });
     expect(await screen.findByText(/Saved to profile/)).toBeVisible();
 
-    // Open Backlog -> unified Delivery loop card is at the top with 2 of 2 in pipeline, and WIP-full Linear item shows Dispatch now.
+    // Open Backlog -> unified Delivery loop card is at the top with the running count, and WIP-full Linear item shows Dispatch now.
     await act(async () => {
       fireEvent.click(within(drawer).getByRole("button", { name: "Backlog" }));
     });
     const loopCard = await screen.findByTestId("factory-delivery-loop");
-    expect(within(loopCard).getByText("2 of 2 in pipeline")).toBeVisible();
+    expect(within(loopCard).getByText(/0 of 2 running/)).toBeVisible();
     expect(screen.getByText("Loop picks this up when a WIP slot opens")).toBeVisible();
     expect(screen.getByRole("button", { name: "Dispatch now" })).toBeVisible();
   });
@@ -963,8 +963,9 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(within(sources).getByRole("button", { name: "GitHub Issues" })).toHaveAttribute("aria-pressed", "true");
     expect(within(sources).getByRole("button", { name: "Red main CI" })).toHaveAttribute("aria-pressed", "true");
     expect(within(sources).queryByRole("button", { name: "Linear" })).toBeNull();
-    // Not enrolled: no mode control, and tracker rows say how to dispatch instead of offering a button.
-    expect(within(loopCard).queryByRole("group", { name: "Loop mode" })).toBeNull();
+    // Tracking exposes the Paused control before enrollment.
+    const mode = within(loopCard).getByRole("group", { name: "Loop mode" });
+    expect(within(mode).getByRole("button", { name: "Paused" })).toHaveAttribute("aria-pressed", "true");
     const notEnrolledRow = screen.getByText("Fix GitHub webhook timeout").closest('[role="listitem"]') as HTMLElement;
     expect(within(notEnrolledRow).getByText("Enroll the loop to dispatch")).toBeVisible();
     expect(within(notEnrolledRow).queryByRole("button", { name: "Dispatch" })).toBeNull();
@@ -1065,7 +1066,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(within(sources).queryByRole("button", { name: "Red main CI" })).toBeNull();
     // A host without live dispatch shows a plain Dry run badge instead of a Live control.
     expect(within(loopCard).queryByRole("group", { name: "Loop mode" })).toBeNull();
-    expect(within(loopCard).getByText("Dry run")).toBeVisible();
+    expect(within(loopCard).getByText("Paused")).toBeVisible();
     expect(within(loopCard).getByText(/plans each tick from these sources and dispatches nothing/)).toBeVisible();
 
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "Linear" })); });

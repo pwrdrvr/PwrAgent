@@ -585,7 +585,7 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(saveFactoryWorkflowLibrary).toHaveBeenCalledOnce();
     expect(factoryDeliveryLoop).not.toHaveBeenCalledWith(expect.objectContaining({ action: "set_trackers" }));
     expect(workflow).toBeVisible();
-    expect(screen.getByRole("button", { name: /Setup 1\/4/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /Setup 1\/5/ })).toBeVisible();
   });
 
   it("requires a new dry-run approval after a saved workflow or intake scope changes", () => {

@@ -413,7 +413,6 @@ export interface FactorySetupIntakeOption {
 export interface FactorySetupStepPaneProps {
   stepId: FactorySetupStepId;
   projectName: string;
-  repoSlug: string;
   ownerLabel: string;
   receipt: FactorySetupReceiptModel;
   prTiming: "early" | "late";
@@ -440,7 +439,6 @@ export interface FactorySetupStepPaneProps {
   autopilotMode: FactoryAutopilotMode;
   loopLive: boolean;
   wipCap: number;
-  inFlightCount: number;
   authority?: FactoryAuthoritySummaryModel;
   firstWork?: ReactNode;
   now?: number;
@@ -476,7 +474,6 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const {
     stepId,
     projectName,
-    repoSlug,
     ownerLabel,
     receipt,
     intakeSources,

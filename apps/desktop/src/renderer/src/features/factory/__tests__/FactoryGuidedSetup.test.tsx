@@ -181,7 +181,7 @@ afterEach(() => {
 });
 
 describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", () => {
-  it("renders Setup pill, checklist, local/remote setup receipt, collapsed 40px strip, and 4/4 watching empty state with zero WCAG 2.5.3 violations", () => {
+  it("renders Setup pill, checklist, local/remote setup receipt, collapsed 40px strip, and completed watching empty state with zero WCAG 2.5.3 violations", () => {
     const progress = deriveFactorySetupProgress({
       projectKey: "directory:/repo/pwragent",
       tracked: true,
@@ -248,7 +248,6 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
         <FactorySetupStepPane
           stepId="track"
           projectName="PwrAgnt"
-          repoSlug="pwrdrvr/PwrAgnt"
           ownerLabel="Lab Outpost"
           receipt={receipt}
           plan={deriveFactoryDryRunPlan({
@@ -268,7 +267,6 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
           autopilotMode="off"
           loopLive={false}
           wipCap={2}
-          inFlightCount={0}
           now={NOW}
           onAdvanceStep={onSelectStep}
           onSaveWorkflowAndIntake={() => undefined}
@@ -287,7 +285,7 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
     expect(checkLabelContentNameMatch(container)).toEqual([]);
     expect(checkNoNestedInteractive(container)).toEqual([]);
 
-    // Step 4/4 complete hides the Setup pill and renders FactoryWatchingSummary.
+    // First work complete hides the Setup pill and renders FactoryWatchingSummary.
     const completeProgress = deriveFactorySetupProgress({
       projectKey: "directory:/repo/pwragent",
       tracked: true,
@@ -298,6 +296,7 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
       planComputedAt: NOW - 5_000,
       planReviewedAt: NOW,
       autopilotMode: "semi_auto",
+      firstWorkStarted: true,
     });
 
     const onOpenBacklog = vi.fn();

@@ -2714,7 +2714,7 @@ export function createFactoryDeliveryLoopRuntime(
     );
     let eligibleIssues = scopedCandidates();
     const rawTick = evaluateDeliveryLoopTick({
-      config,
+      config: input.dryRunOverride ? { ...config, enrolled: true } : config,
       issues: eligibleIssues,
       wipIssues: currentIssues,
       now: evaluatedAt,
@@ -3646,7 +3646,6 @@ export function createFactoryDeliveryLoopRuntime(
   }
 
   async function evaluateTick(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0]) {
-    requireLease();
     if (inFlightByProject.has(input.projectKey)) {
       throw new Error(`A delivery loop tick is already running for project '${input.projectKey}'.`);
     }
@@ -3814,7 +3813,7 @@ export function createFactoryDeliveryLoopRuntime(
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
         projected.issues.length > 0
           ? evaluateDeliveryLoopTick({
-            config,
+            config: { ...config, enrolled: true },
             issues: projected.issues,
             wipIssues: baseIssues,
             now: now(),
@@ -4418,7 +4417,7 @@ export function createFactoryDeliveryLoopRuntime(
     const ownership = projectOwnership(cmd.projectKey, projected.issues, lastRepoThreadsByProject.get(cmd.projectKey) ?? []);
     const tick = projected.issues.length > 0
       ? evaluateDeliveryLoopTick({
-        config: nextConfig,
+        config: { ...nextConfig, enrolled: true },
         issues: projected.issues,
         now: updatedAt,
         dryRunOverride: true,

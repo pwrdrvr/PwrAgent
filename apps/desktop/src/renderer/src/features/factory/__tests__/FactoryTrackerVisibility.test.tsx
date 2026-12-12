@@ -51,7 +51,6 @@ function stepPane(overrides: Partial<FactorySetupStepPaneProps>) {
   const props: FactorySetupStepPaneProps = {
     stepId: "workflow",
     projectName: "PwrAgnt",
-    repoSlug: "PwrAgnt",
     ownerLabel: "This Mac",
     receipt: {} as FactorySetupStepPaneProps["receipt"],
     plan: {} as FactorySetupStepPaneProps["plan"],
@@ -65,7 +64,6 @@ function stepPane(overrides: Partial<FactorySetupStepPaneProps>) {
     autopilotMode: "off",
     loopLive: false,
     wipCap: 2,
-    inFlightCount: 0,
     now: NOW,
     onAdvanceStep: () => undefined,
     onSaveWorkflowAndIntake: () => undefined,
@@ -139,7 +137,7 @@ describe("branch labels", () => {
     for (const stepId of ["workflow", "authority"] as const) {
       const { container, unmount } = render(stepPane({ stepId, localBaseBranch: ref }));
       expect(container.textContent).not.toMatch(RAW_REF);
-      expect(container.textContent).toContain(stepId === "workflow" ? `Rebase onto ${name}` : `Land into ${name}`);
+      expect(container.textContent).toContain(stepId === "workflow" ? `Rebase onto ${name}` : "Always you");
       unmount();
     }
   });

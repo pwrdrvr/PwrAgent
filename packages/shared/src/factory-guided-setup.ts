@@ -484,7 +484,7 @@ export function deriveFactorySetupProgress(input: FactorySetupProgressInput): Fa
 
   let assignedCurrent = false;
   const steps: FactorySetupStep[] = raw.map((entry) => {
-    if (entry.attention) {
+    if (entry.attention && !firstWorkStarted) {
       return {
         id: entry.id,
         state: "attention",

@@ -4312,7 +4312,6 @@ function FactoryWorkspace(props: {
                       key={primaryProject.key}
                       stepId={activeSetupStepPane}
                       projectName={primaryProject.label}
-                      repoSlug={guided.setupReceipt.repo}
                       ownerLabel={guided.setupReceipt.owner.label}
                       receipt={guided.setupReceipt}
                       prTiming={primaryPrTiming}
@@ -4358,7 +4357,6 @@ function FactoryWorkspace(props: {
                       autopilotMode={autopilotSnapshots[primaryProject.key]?.policy.autopilot.mode ?? "off"}
                       loopLive={Boolean(primaryDeliveryLoopSnapshot?.config.enrolled && primaryDeliveryLoopSnapshot.config.mode === "live")}
                       wipCap={guided.setupPlan.wip.cap}
-                      inFlightCount={guided.setupPlan.wip.inFlight}
                       onAdvanceStep={(nextStep) => setSelectedSetupStep(nextStep)}
                       onUseAnotherCheckout={props.adding?.add}
                       onRetryFirstRead={handleRefresh}

@@ -753,7 +753,6 @@ function GuidedSetupSceneApp() {
                     <FactorySetupStepPane
                       stepId={authority ? "authority" : localPreview ? "dry-run" : localDelivery || workflowStep ? "workflow" : "track"}
                       projectName={localDelivery ? "Dormer" : isRemote ? "atlas-core" : "atlas"}
-                      repoSlug={localDelivery ? "Dormer" : isRemote ? "acme/atlas-core" : "acme/atlas"}
                       ownerLabel={isRemote ? REMOTE_HOST.label : LOCAL_HOST.label}
                       receipt={receipt}
                       plan={plan}
@@ -778,7 +777,6 @@ function GuidedSetupSceneApp() {
                       resolveOpenPrAuthority={(value) => value}
                       loopLive={authority && params.get("live") === "1"}
                       wipCap={2}
-                      inFlightCount={0}
                       now={NOW}
                       onAdvanceStep={() => undefined}
                       onSaveWorkflowAndIntake={() => undefined}
