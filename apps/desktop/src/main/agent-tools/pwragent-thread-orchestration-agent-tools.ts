@@ -376,7 +376,10 @@ function inputSchemaForOperation(
             description:
               "Exact model ID for the selected backend. Match the requested UI label in list_instance_projects backends[].modelOptions and pass its id. IDs may be aliases. backends[].models also lists the exact IDs.",
           },
-          reasoningEffort: { type: "string" },
+          reasoningEffort: {
+            type: "string",
+            description: "Use a reasoningEffort offered by the selected model in list_instance_projects. Codex persistent can work for hours and use substantially more tokens.",
+          },
           serviceTier: { type: "string" },
           fastMode: { type: "boolean" },
           executionMode: { type: "string" },
@@ -497,7 +500,10 @@ function inputSchemaForOperation(
               "The guidance to deliver to the target thread.",
           },
           model: { type: "string" },
-          reasoningEffort: { type: "string" },
+          reasoningEffort: {
+            type: "string",
+            description: "Use a reasoningEffort offered by the selected model in list_instance_projects. Codex persistent can work for hours and use substantially more tokens.",
+          },
           serviceTier: { type: "string" },
           fastMode: { type: "boolean" },
           executionMode: { type: "string" },

@@ -637,7 +637,10 @@ export function buildLaunchpadOptions(
     backend === "codex" && normalizedModels.some((model) => model.supportsFast);
   const modelReasoningEfforts = mergeStringOptions(
     ownModels.flatMap((model) =>
-      model.supportsReasoning ? model.reasoningEfforts ?? [] : [],
+      // Persistent is model-specific, never a backend-wide fallback.
+      model.supportsReasoning
+        ? (model.reasoningEfforts ?? []).filter((effort) => backend !== "codex" || effort !== "persistent")
+        : [],
     ),
   );
 
@@ -754,7 +757,7 @@ export function selectLowestMonitorReasoningEffort(
       return match;
     }
   }
-  return reasoningEfforts[0];
+  return reasoningEfforts.find((effort) => effort !== "persistent");
 }
 
 /**

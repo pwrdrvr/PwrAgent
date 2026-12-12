@@ -106,7 +106,7 @@ it("persists approved mode changes before the owning backend call and leaves ref
 });
 
 it("waits for the backend model response before storing its reasoning and refreshing", async () => {
-  await fc.assert(fc.asyncProperty(fc.constantFrom("medium", "high"), async reasoningEffort => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom("medium", "high", "persistent"), async reasoningEffort => {
     const f = fixture();
     const reported = Promise.withResolvers<SetThreadModelSettingsResponse>();
     const started = Promise.withResolvers<void>();

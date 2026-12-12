@@ -71,7 +71,7 @@ export function reasoningEffortsForModel(
   return model?.reasoningEfforts ?? options?.reasoningEfforts ?? [];
 }
 
-/** The effort a thread starts at when it names none: the model's default, else Medium, else the first offered. */
+/** The effort a thread starts at when it names none: the model's default, else Medium, else the first fixed effort. */
 export function defaultReasoningEffort(
   options: BackendLaunchpadOptions | undefined,
   model: BackendModelOption | undefined,
@@ -80,7 +80,8 @@ export function defaultReasoningEffort(
   if (model?.defaultReasoningEffort && efforts.includes(model.defaultReasoningEffort)) {
     return model.defaultReasoningEffort;
   }
-  return efforts.includes(DEFAULT_REASONING_EFFORT) ? DEFAULT_REASONING_EFFORT : efforts[0];
+  return efforts.includes(DEFAULT_REASONING_EFFORT) ? DEFAULT_REASONING_EFFORT
+    : efforts.find((effort) => effort !== "persistent");
 }
 
 /** The first candidate the model offers, else its default effort. */
