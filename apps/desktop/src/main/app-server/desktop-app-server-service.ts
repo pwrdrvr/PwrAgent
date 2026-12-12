@@ -28,12 +28,13 @@ import {
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { ThreadPendingWakesCache } from "../app-server/thread-pending-wakes-cache";
 import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thread-archive-policy";
+import { remoteTurnHint } from "./thread-dependency-remote-turns";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
   appendPeerDependents, collectPeerActiveDependencies, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
   invalidatePeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, notePeerNoticesSent,
   PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, untoldThreadsNamedByPeer,
-  readFederationThreadDependenciesRequest,
+  dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
 import { ForgeReadService, repositoryFromPr } from "../pr-status/forge-read-service";
@@ -1745,6 +1746,9 @@ class DesktopAppServerService {
     requestedAt: number;
   }>();
   private threadDependencyCoordinator: ThreadDependencyCoordinator | undefined;
+  // Terminal events can lead the provider's replay. Keep only bounded metadata
+  // for peer reads during that gap. Restart catch-up uses provider history.
+  private readonly dependencyTerminals = new Map<string, AppServerThreadTurnMetadata>();
   /** Peer notices sent this run, so a lost `record_notice` never tells a thread twice. */
   private readonly sentPeerNotices = new SentPeerNotices();
   /** Local threads a peer's wait may name, so unrelated turn ends list no peers. */
@@ -15149,6 +15153,10 @@ class DesktopAppServerService {
           publish: (todo) => getThreadTodoService().publish(todo),
         },
         readThread: (condition, automaticMergeBuild) => this.readDependencyThread(condition, automaticMergeBuild),
+        readRemoteTurn: (condition, brief) => readRemoteDependencyTurn(getDesktopFederationRuntime(), condition, brief),
+        subscribeRemoteTurns: (subscriptions) => {
+          getDesktopFederationRuntime().setEventSubscriptions("continue-after-turns", subscriptions);
+        },
         authorizeLocalFile: async ({ backend, threadId }, file) => authorizeLocalFile(
           await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(backend, threadId), file),
         readLocalFile,
@@ -15811,6 +15819,35 @@ class DesktopAppServerService {
     return owned.action === "list" ? await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime) : response;
   }
 
+  private async readDependencyTurnForPeer(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {
+    const { backend, threadId, turnId } = request;
+    if (typeof backend !== "string" || !isAppServerBackendKind(backend) || typeof threadId !== "string" || !threadId.trim()
+      || (turnId !== undefined && (typeof turnId !== "string" || !turnId.trim() || turnId.length > 2000))) {
+      throw new Error("A turn read requires a backend, threadId and optional turnId.");
+    }
+    const thread = { backend, threadId };
+    // Registration needs provider order for supersession. Reconciliation
+    // needs only the immutable result and must not wait on a slow replay.
+    const terminal = turnId && this.dependencyTerminals.get(JSON.stringify([backend, threadId, turnId]));
+    if (terminal && request.brief === true) {
+      return { dependencies: [], turnSnapshot: dependencyTurnSnapshot({ turns: [terminal] }) };
+    }
+    const overlay = await this.getOverlayStore().getThreadOverlayState(thread);
+    const ended = overlay?.archiveRetentionStartedAt !== undefined || overlay?.archiveTombstonedAt !== undefined
+      ? "archived" : await this.isFiledAway(thread) ? "settled" : undefined;
+    const snapshot = await this.readDependencyThread({ ...thread, when: "turn_completed", turnId }).catch((error) => {
+      if (!terminal && !ended) throw error;
+      return { turns: [], activeTurnId: undefined };
+    });
+    const turns = request.brief && turnId ? snapshot.turns.filter((turn) => turn.id === turnId) : [...snapshot.turns];
+    if (terminal) {
+      const index = turns.findIndex((turn) => turn.id === turnId);
+      if (index < 0) turns.push(terminal);
+      else turns[index] = terminal;
+    }
+    return { dependencies: [], turnSnapshot: dependencyTurnSnapshot({ activeTurnId: snapshot.activeTurnId, turns, ended }) };
+  }
+
   /**
    * A peer's Continue After request about this machine's threads. The router
    * already required its turn_control grant, which can read every thread's
@@ -15823,6 +15860,7 @@ class DesktopAppServerService {
     if (owned.action === "active") {
       return getAppStateMode() ? { dependencies: this.getThreadDependencyCoordinator().active() } : { dependencies: [] };
     }
+    if (owned.action === "read_turn") return await this.readDependencyTurnForPeer(owned);
     if (owned.action === "check_notices") {
       // The requester just registered a wait naming this thread. Its listing
       // is read fresh, and the check runs after this answer: a notice is a
@@ -16027,6 +16065,17 @@ class DesktopAppServerService {
     }
   }
 
+  catchUpPeerTurns(instanceId: string, thread?: Pick<ThreadDependency, "backend" | "threadId">): void {
+    if (!getAppStateMode()) return;
+    void this.threadDependencyCoordinator?.handleRemoteTurnEvent(instanceId, thread)
+      .catch((error) => appServerLog.warn("Continue After peer turn catch-up failed", { instanceId, error: String(error) }));
+  }
+
+  handlePeerEventForDependencies(event: AgentEvent): void {
+    const hint = remoteTurnHint(event);
+    if (hint) this.catchUpPeerTurns(hint.instanceId, hint.thread);
+  }
+
   handleAgentEventForDependencies(event: AgentEvent): void {
     if (!getAppStateMode()) return;
     if (event.federationTarget && isRemoteFederationTarget(event.federationTarget)) return;
@@ -16043,6 +16092,10 @@ class DesktopAppServerService {
         ? observedStatus as AppServerThreadTurnMetadata["status"]
         : notification.method === "turn/failed" ? "failed" : notification.method === "turn/cancelled" ? "cancelled" : undefined;
       const turnId = notification.params.turnId;
+      if (turnId && status) {
+        this.dependencyTerminals.set(JSON.stringify([event.backend, notification.params.threadId, turnId]), { id: turnId, status });
+        if (this.dependencyTerminals.size > 512) this.dependencyTerminals.delete(this.dependencyTerminals.keys().next().value!);
+      }
       const didFail = status === "failed" || status === "cancelled" || status === "interrupted";
       const identity = { backend: event.backend, threadId: notification.params.threadId };
       void this.settleFactoryWorkflowRunForThread(

@@ -11,7 +11,7 @@ input schema for argument details and result semantics.
 | Waiting for | PwrAgent workflow |
 | --- | --- |
 | CI or merge of this thread's attached PR | `check_thread_pull_request_status`, follow `prAutomation.guidance`, then `watch_thread_pull_request` if a notification is needed. |
-| Another local thread's turn, passing CI, or PR merge | `manage_thread_dependencies` (the **Continue After** UI) with `action: "create"`. Use `mode: "all"` for several prerequisites. |
+| A local or connected peer thread's turn, or local passing CI or PR merge | `manage_thread_dependencies` (the **Continue After** UI) with `action: "create"`. Use `mode: "all"` for several prerequisites. |
 | Work that finishes only when someone says so, before merging or before the operator acts, including a peer's thread or work outside PwrAgent | `manage_thread_dependencies` with a `marked_done` condition. |
 | An existing local watcher writes a result or exit marker in this workspace | `manage_thread_dependencies` with one `local_file` condition. Keep the watcher running and end the turn. |
 | A GitHub Actions run or GitLab pipeline with no PR, such as a tag-push release: its approval gate, a failed job, or its finish | `manage_thread_dependencies` with a `ci_run` condition. |
@@ -90,9 +90,9 @@ For "mark us waiting on", "do not merge until", or "when that thread is done,
 remind me to …", create a Continue After wait with a `marked_done`
 condition. It fits work whose end is a judgement: an investigation, a
 validation pass, a review. Name a thread by backend and thread id; a thread
-on a connected peer also takes `target: { scope: "remote", instanceId }` and
-can only be `marked_done`. For work that is not a thread, pass `threadId: ""`
-and say what has to finish in `subject`. A peer prerequisite can be offline.
+on a connected peer also takes `target: { scope: "remote", instanceId }` for
+`marked_done` or `turn_completed`. For work that is not a thread, pass `threadId: ""`
+and say what has to finish in `subject`. A manual sign-off can be registered while the peer is offline.
 When the operator settles a prerequisite thread, its `marked_done` waits
 end: `markedDoneBy: "settle"` on the same machine, `"peer:<owner>"` for a
 peer's thread. The wake says it was settled; check what the thread actually
@@ -164,8 +164,12 @@ For example, after resolving the owning thread IDs, register one wait:
 ```
 
 Use actual returned backend/thread IDs and PR URLs. A prerequisite may use a
-different backend from the waiting thread. Turn and PR milestones must
-belong to this instance/profile; a peer's thread can only be `marked_done`.
+different backend from the waiting thread. PR milestones must belong
+to this instance/profile. After sending work to a connected peer, use
+`{ "backend": "codex", "threadId": "<worker>", "when": "turn_completed", "target": { "scope": "remote", "instanceId": "<peer>" } }`.
+Pass the exact `turnId` when known. Otherwise the owner pins its active or
+latest turn. Completion, failure, interruption or cancellation wakes the
+coordinator once, including after reconnect. No worker sign-off is needed.
 An already merged PR
 satisfies `pr_merged`. For this condition, closure without merge reports
 failure and keeps the dependent work blocked. For CI prerequisites, use

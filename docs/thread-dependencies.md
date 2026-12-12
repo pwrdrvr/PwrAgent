@@ -113,7 +113,7 @@ The guard table is additive and introduces no timer.
 Use `watch_thread_pull_request` for CI or merge notifications on this thread's
 attached PR. Follow `prAutomation.guidance` for Auto-fix PR coordination.
 Use `manage_thread_dependencies` (**Continue After…**) when work should resume
-after another local thread finishes, its CI passes, or its PR merges. Several
+after a local or peer turn ends, or after a local thread’s CI passes or its PR merges. Several
 prerequisite PRs belong in one registration with `mode: "all"`. Start with
 `search_threads` and `contentMode: "metadata"`. Confirm each candidate's PR
 attachment with `get_thread_status`. If an owner is still unconfirmed, repeat
@@ -144,9 +144,27 @@ thread on a connected peer (`target: { scope: "remote", instanceId }`), or
 work outside PwrAgent (`threadId: ""` with a `subject`). It is met only by
 `action: "mark_done"`, from the operator's **Mark Done…** or an agent, with
 an optional note. A finished turn, idle state, or disconnection never marks
-it done; Settle and Archive do (see below). A peer's thread can only be
-`marked_done`; turn and PR milestones stay on the waiting thread's own
-instance.
+it done. Settle and Archive do (see below). PR milestones stay on the
+waiting thread's own instance.
+
+### Waiting for a peer's turn
+
+Use `turn_completed` with an explicit backend, thread ID and
+`target: { scope: "remote", instanceId }` for a turn on a connected peer.
+Supply `turnId` to watch an exact turn. Otherwise registration pins the
+owner's active or latest turn, including a turn that finished before
+registration. Failure, interruption and cancellation follow the same
+failure policy as local turns. The worker has no sign-off step.
+
+The waiting owner subscribes to navigation for the prerequisite threads
+before checking the pinned turns again. Terminal invalidations, reconnects
+and gaps in a sequenced stream trigger a fresh `read_turn` through
+`backend.manageThreadDependencies`. The owner answers with turn IDs and
+statuses in provider order, the active ID and any settle or archive state.
+The waiting owner restores subscriptions from durable waits at startup.
+The prerequisite owner must support `thread_dependency_turns_v1`, Continue
+After, turn control, navigation and event subscriptions. An unavailable
+owner prevents registration. A later disconnect leaves the wait intact.
 
 ### When a prerequisite thread is settled or archived
 

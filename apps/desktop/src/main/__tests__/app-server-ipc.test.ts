@@ -217,6 +217,8 @@ const federationMock = vi.hoisted(() => {
       hydrateThreadMessageOrigins: vi.fn(async (response) => response),
       remoteBackend: vi.fn(() => remoteBackend),
       remoteTargetSupportsCapability: vi.fn(() => true),
+      connectedOwnerGrants: vi.fn<DesktopFederationRuntime["connectedOwnerGrants"]>(),
+      setEventSubscriptions: vi.fn(),
       remoteNavigationSnapshot: vi.fn(),
       remoteNavigationQueryPage: vi.fn(),
       // The owner's page as it arrived. Tests supply it through
@@ -13182,6 +13184,63 @@ describe("app server ipc", () => {
           .toEqual([expect.objectContaining({ prUrl: RENAMED_PR_URL })]);
         expect(fetchPullRequestByUrl).toHaveBeenCalledTimes(1);
       } finally {
+        stateDb.mockRestore();
+        mode.mockRestore();
+        restore();
+      }
+    });
+  });
+
+  it("observes a peer failure even when provider history still shows the pinned turn running", async () => {
+    const appState = await import("../state/app-state");
+    await withRenamedRepositoryStore("remote-turn-", async ({ db }) => {
+      const { appServerService, submitTurnIfIdle, restore } = await renamedRepositoryService();
+      const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+      const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+      const target = { scope: "remote", instanceId: "worker" } as const;
+      const parent = { backend: "codex", threadId: "supervisor" } as const;
+      const child = { backend: "codex", threadId: "remote-turn-child" } as const;
+      const backend = federationMock.remoteBackend as unknown as { manageThreadDependencies?: unknown };
+      const previous = backend.manageThreadDependencies;
+      const runtime = federationMock.runtime;
+      runtime.connectedOwnerGrants.mockReturnValue(["thread_dependencies_v1", "thread_dependency_turns_v1",
+        "turn_control", "event_subscriptions", "thread_navigation"]);
+      const read = vi.fn((request: unknown) => appServerService.manageThreadDependenciesForPeer(request, "viewer"));
+      backend.manageThreadDependencies = read;
+      const turn = { id: "peer-turn", status: "in_progress", rootTurnId: "private", startedAt: 1 };
+      readThread.mockImplementation((async () => ({
+        replay: { entries: [{ turn }], pagination: { hasPreviousPage: false } },
+      })) as unknown as NonNullable<ReturnType<typeof readThread.getMockImplementation>>);
+      try {
+        const { dependencies: [wait] } = await appServerService.manageThreadDependencies({
+          ...parent, action: "create", conditions: [{ ...child, target, when: "turn_completed" }],
+          continuation: "Review the worker result.",
+        });
+        expect(wait?.conditions[0]).toMatchObject({ target, turnId: turn.id });
+        expect(runtime.setEventSubscriptions).toHaveBeenCalledWith("continue-after-turns", [{
+          sourceInstanceId: "worker", eventClasses: ["navigation"], threadSelection: { kind: "threads", threads: [child] },
+        }]);
+        expect(read).toHaveBeenLastCalledWith({ action: "read_turn", ...child, turnId: turn.id, brief: true });
+        expect((await read.mock.results[0]!.value).turnSnapshot.turns).toEqual([{ id: turn.id, status: turn.status }]);
+        const list = () => appServerService.manageThreadDependencies({ ...parent, action: "list" });
+        appServerService.handleAgentEventForDependencies({ backend: child.backend, notification: {
+          method: "turn/failed", params: { threadId: child.threadId, turnId: turn.id,
+            turn: { id: turn.id, status: "failed", error: { message: "Worker stopped" } } },
+        } });
+        expect((await list()).dependencies[0]?.status).toBe("waiting");
+        const push = () => appServerService.handlePeerEventForDependencies({ backend: child.backend, federationTarget: target,
+          notification: { method: "navigation/invalidated", params: { threadId: child.threadId, sourceMethod: "turn/failed" } } });
+        readThread.mockClear();
+        push();
+        push();
+        expect((await list()).dependencies[0]).toMatchObject({ status: "delivered", outcome: "failure" });
+        expect(readThread).not.toHaveBeenCalled();
+        expect(submitTurnIfIdle).toHaveBeenCalledTimes(1);
+        expect(runtime.setEventSubscriptions).toHaveBeenLastCalledWith("continue-after-turns", []);
+      } finally {
+        backend.manageThreadDependencies = previous;
+        runtime.connectedOwnerGrants.mockReset();
+        runtime.setEventSubscriptions.mockReset();
         stateDb.mockRestore();
         mode.mockRestore();
         restore();

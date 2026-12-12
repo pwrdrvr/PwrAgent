@@ -924,6 +924,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_dependencies_v1",
   "thread_dependency_provenance_v1",
   "thread_dependency_notices_v1",
+  "thread_dependency_turns_v1",
   "thread_research",
   "agent_notifications",
   "thread_settle_snooze",
@@ -1787,7 +1788,7 @@ export class DesktopFederationRuntime {
     }
   }
 
-  private connectedOwnerGrants(instanceId: FederationInstanceId): readonly FederationCapability[] | undefined {
+  connectedOwnerGrants(instanceId: FederationInstanceId): readonly FederationCapability[] | undefined {
     if (instanceId === this.localInstanceId) return undefined;
     const direct = this.router?.getConnection(instanceId);
     if (direct) return direct.capabilities;
