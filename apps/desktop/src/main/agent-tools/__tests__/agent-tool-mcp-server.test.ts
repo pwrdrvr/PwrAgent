@@ -7,6 +7,7 @@ import {
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildAgentToolStdioServer } from "../agent-tool-mcp-stdio";
+import { ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS } from "../antigravity-mcp-catalog";
 import { buildMcpGatewayToolDefinitions } from "../pwragent-mcp-gateway-tools";
 import { McpGatewayToolService, type McpGatewayToolServiceOptions } from "../../mcp-connections/mcp-gateway-tool-service";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -658,7 +659,7 @@ describe("AgentToolMcpServer", () => {
     }
   });
 
-  it("serves and dispatches the dynamic-tool catalog over loopback MCP", async () => {
+  it("serves and dispatches the deferred Kimi catalog over loopback MCP", async () => {
     const dispatch = vi.fn<AgentToolDefinition["dispatch"]>(() => agentToolSuccess({ status: "ok" }));
     const catalog = buildCatalog(
       new AgentToolRouter([
@@ -701,9 +702,11 @@ describe("AgentToolMcpServer", () => {
     const client = await connectClient(registration);
     try {
       expect(client.getInstructions()).toBe(
-        PWRAGENT_AGENT_TOOL_NAMESPACE_DESCRIPTION,
+        `${PWRAGENT_AGENT_TOOL_NAMESPACE_DESCRIPTION} ${ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS}`,
       );
-      await expect(client.listTools()).resolves.toMatchObject({
+      expect((await client.listTools()).tools.map(({ name }) => name).sort()).toEqual(["call_pwragent_tool", "tool_search"]);
+      const search = await client.callTool({ name: "tool_search", arguments: { query: "inspect" } });
+      expect(search.structuredContent).toMatchObject({
         tools: [
           {
             name: "inspect",
@@ -714,8 +717,8 @@ describe("AgentToolMcpServer", () => {
       });
       await expect(
         client.callTool({
-          name: "inspect",
-          arguments: {},
+          name: "call_pwragent_tool",
+          arguments: { toolName: "inspect", arguments: {} },
         }),
       ).resolves.toMatchObject({
         structuredContent: {
@@ -741,7 +744,7 @@ describe("AgentToolMcpServer", () => {
     );
   });
 
-  it("lists tools but rejects calls until the registration is thread-bound", async () => {
+  it("lists Kimi discovery tools but rejects calls until the registration is thread-bound", async () => {
     const dispatch = vi.fn(() => agentToolSuccess({ status: "ok" }));
     const catalog = buildCatalog(
       new AgentToolRouter([
@@ -775,19 +778,11 @@ describe("AgentToolMcpServer", () => {
     const client = await connectClient(registration);
 
     try {
-      await expect(client.listTools()).resolves.toMatchObject({
-        tools: [
-          {
-            name: "inspect",
-          },
-        ],
+      expect((await client.listTools()).tools.map(({ name }) => name).sort()).toEqual(["call_pwragent_tool", "tool_search"]);
+      const inspect = () => client.callTool({
+        name: "call_pwragent_tool", arguments: { toolName: "inspect", arguments: {} },
       });
-      await expect(
-        client.callTool({
-          name: "inspect",
-          arguments: {},
-        }),
-      ).resolves.toMatchObject({
+      await expect(inspect()).resolves.toMatchObject({
         isError: true,
         structuredContent: {
           code: "forbidden",
@@ -797,12 +792,7 @@ describe("AgentToolMcpServer", () => {
       expect(dispatch).not.toHaveBeenCalled();
 
       registration.bindThread("thread-1");
-      await expect(
-        client.callTool({
-          name: "inspect",
-          arguments: {},
-        }),
-      ).resolves.toMatchObject({
+      await expect(inspect()).resolves.toMatchObject({
         structuredContent: {
           status: "ok",
         },

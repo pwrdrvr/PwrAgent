@@ -258,8 +258,14 @@ describe("DesktopBackendRegistry", () => {
           }));
           const source = await client.callTool({ name: "get_current_turn_input_source", arguments: {} });
           expect(source.structuredContent).toEqual({ source: "federation" });
-          const listed = (await client.listTools()).tools.map(({ name }) => name).filter((name) => name.startsWith("research_"));
-          expect(listed).toHaveLength(enabled ? 5 : 0);
+          expect((await client.listTools()).tools.filter(({ name }) => name.startsWith("research_"))).toEqual([]);
+          const research = await client.callTool({
+            name: "tool_search",
+            arguments: { query: "research_start research_read research_update research_search research_assign" },
+          });
+          const { tools } = research.structuredContent as { tools: Array<{ name: string }> };
+          expect(tools.map(({ name }) => name).filter((name) => name.startsWith("research_")).sort())
+            .toEqual(codexTools.map(({ name }) => name).sort());
           expect(registry.researchContextIsLive({ backend, threadId, turnId: turn.turnId, callId: "live", transport: "mcp" })).toBe(enabled);
           expect(registry.researchContextIsLive({ backend, threadId, turnId: "ended-turn", callId: "stale", transport: "mcp" })).toBe(false);
           // Claude reaches the same MCP server; its turns carry opaque IDs.
@@ -272,7 +278,9 @@ describe("DesktopBackendRegistry", () => {
           } } } as AgentEvent);
           expect(registry.researchContextIsLive({ backend: "claude", threadId: "claude-coordinator", turnId: "claude-turn", callId: "ended", transport: "mcp" })).toBe(false);
           if (enabled) {
-            const result = await client.callTool({ name: "research_read", arguments: {} });
+            const result = await client.callTool({
+              name: "call_pwragent_tool", arguments: { toolName: "research_read", arguments: {} },
+            });
             expect(result.isError).not.toBe(true);
             expect(summaries).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ backend, threadId, turnId: turn.turnId }));
           }

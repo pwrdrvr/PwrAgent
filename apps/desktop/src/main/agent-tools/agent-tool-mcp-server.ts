@@ -842,9 +842,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     catalog?: readonly AgentMcpTool[],
   ): Promise<AgentMcpTool[]> {
     if (!usesAcpCatalogDiscovery(context)) return [];
-    // Antigravity's HTTP catalog already defers general PwrAgent tools.
-    const antigravityHttp = context.backend === "acp:antigravity" && !context.stdioFallback;
-    if (!antigravityHttp) {
+    // Managed HTTP gateways need discovery even when no workflow tools are enabled.
+    const gateway = usesManagedAcpHttpCatalog(context);
+    if (!gateway) {
       const candidates = catalog ?? await this.resolveMcpTools(context, ORIENTED_PWRAGENT_TOOLS);
       if (!candidates.some(({ name }) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR || name === FILE_OUTLINE)) return [];
     }
@@ -852,7 +852,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     for (const tool of ACP_MCP_TOOL_DISCOVERY) {
       if (await this.isToolAdvertised(tool.name, context)) tools.push(tool);
     }
-    return antigravityHttp || canDeferAcpTools(tools) ? tools : [];
+    if (gateway && context.backend === "acp:antigravity") return tools;
+    return canDeferAcpTools(tools) ? tools : [];
   }
 
   private capabilityOrientation(
@@ -1096,10 +1097,15 @@ function usesAcpCatalogDiscovery(context: AgentToolMcpClientContext): boolean {
   return context.backend.startsWith("acp:") && !context.managedReview && !context.taskMonitor;
 }
 
+function usesManagedAcpHttpCatalog(context: AgentToolMcpClientContext): boolean {
+  return usesManagedAcpConnectionGateway(context.backend) && !context.stdioFallback;
+}
+
 function directAcpTool(context: AgentToolMcpClientContext, name: string): boolean {
-  return !ORIENTED_PWRAGENT_TOOLS.has(name)
-    && (context.backend !== "acp:antigravity" || context.stdioFallback !== undefined
-      || ACP_GATEWAY_DIRECT_MCP_TOOLS.has(name));
+  if (!usesManagedAcpHttpCatalog(context)) return !ORIENTED_PWRAGENT_TOOLS.has(name);
+  // Gemini and Kimi expose the context route returned by search_mcp_tools directly.
+  return ACP_GATEWAY_DIRECT_MCP_TOOLS.has(name)
+    || (context.backend !== "acp:antigravity" && name === "read_mcp_context");
 }
 
 function canDeferAcpTools(discoveryTools: readonly AgentMcpTool[]): boolean {

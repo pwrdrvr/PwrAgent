@@ -84,7 +84,7 @@ it.each(["acp:antigravity", "acp:gemini", "acp:kimi"] as const)(
         expect(names).toEqual([...directTools, ...discoveryTools].sort());
         expect(Buffer.byteLength(JSON.stringify(listing.tools))).toBeLessThanOrEqual(16 * 1024);
       } else {
-        expect(names).toEqual(expect.arrayContaining([...directTools, ...discoveryTools, "read_mcp_context"]));
+        expect(names).toEqual([...directTools, ...discoveryTools, "read_mcp_context"].sort());
       }
       const call = async (name: string, args: object) =>
         (await post(client, "tools/call", { name, arguments: args })).result.structuredContent;
@@ -107,6 +107,48 @@ it.each(["acp:antigravity", "acp:gemini", "acp:kimi"] as const)(
       selected = false;
       expect((await read()).code).toBe("mcp_gateway_error");
       expect(calls).toEqual([{ connectionId: "orchard", contextRequest, scopeKey: JSON.stringify(["gateway", backend, "thread"]) }]);
+    } finally {
+      await server.close();
+    }
+  },
+);
+
+it.each(["acp:gemini", "acp:kimi"] as const)(
+  "%s defers even a review-only catalog and checks the live target at invocation",
+  async (backend) => {
+    const review = definition("start_review");
+    const router = new AgentToolRouter([review]);
+    let permitted = true;
+    let discovery = true;
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: () => [{ id: "thread_orchestration", router }],
+      resolveCallContext: () => ({ ...turn, backend }),
+      isToolAdvertised: (name) => name !== "call_pwragent_tool" || discovery,
+      authorizeToolCall: ({ tool, catalogId }) =>
+        tool === review.name && catalogId === "thread_orchestration" && !permitted ? "test denial" : undefined,
+    });
+    try {
+      const client = await server.registerClient({ ...turn, backend });
+      const names = async () => (await post(client, "tools/list")).result.tools.map(({ name }: { name: string }) => name).sort();
+      expect(await names()).toEqual(discoveryTools);
+      expect(await client.readTool?.(review.name)).toBeUndefined();
+      const search = await post(client, "tools/call", { name: "tool_search", arguments: { query: review.name } });
+      const [found] = search.result.structuredContent.tools;
+      expect(found).toMatchObject({ name: review.name, inputSchema: review.inputSchema });
+      expect(await client.readTool?.(found.name, "catalog")).toMatchObject({ inputSchema: found.inputSchema });
+      const args = { marker: "review" };
+      const invoke = (sessionId?: string) => post(client, "tools/call", {
+        name: "call_pwragent_tool",
+        arguments: { toolName: found.name, arguments: args },
+      }, sessionId);
+      expect((await invoke()).result.structuredContent.code).toBe("forbidden");
+      const sessionId = await initialize(client);
+      expect((await invoke(sessionId)).result.structuredContent).toMatchObject({ ...turn, backend, name: review.name, args });
+      permitted = false;
+      expect((await invoke(sessionId)).result.structuredContent.code).toBe("forbidden");
+      discovery = false;
+      expect(await names()).toEqual([review.name]);
+      expect(await client.readTool?.(review.name)).toMatchObject({ inputSchema: review.inputSchema });
     } finally {
       await server.close();
     }
@@ -223,12 +265,7 @@ it("uses the live catalog and enforces the target tool's permission and session 
       arguments: { toolName, arguments: { marker: "test" } },
     }, sessionId);
     expect((await call("handoff_task")).result.structuredContent.code).toBe("forbidden");
-    const initialization = await send(client, "initialize", {
-      protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fixture", version: "1" },
-    });
-    const sessionId = initialization.headers.get("Mcp-Session-Id") ?? undefined;
-    expect(sessionId).toBeDefined();
-    await initialization.text();
+    const sessionId = await initialize(client);
     const result = (await call("handoff_task", sessionId)).result.structuredContent;
     expect(result).toMatchObject({ ...turn, name: "handoff_task", args: { marker: "test" } });
     expect((await call("handoff_task", sessionId)).result.structuredContent.callId).toBe(result.callId);
@@ -278,6 +315,16 @@ it("keeps creation on the parent and lifecycle calls on the monitor over ACP std
 });
 
 type Registration = Awaited<ReturnType<AgentToolMcpServer["registerClient"]>>;
+
+async function initialize(client: Registration) {
+  const initialization = await send(client, "initialize", {
+    protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fixture", version: "1" },
+  });
+  const sessionId = initialization.headers.get("Mcp-Session-Id") ?? undefined;
+  expect(sessionId).toBeDefined();
+  await initialization.text();
+  return sessionId;
+}
 
 function send({ server }: Registration, method: string, params?: object, sessionId?: string) {
   return fetch(server.url, {
