@@ -144,6 +144,23 @@ export function sessionNoticeText(status: ThreadMaintenanceSessionStatus | undef
   }
 }
 
+/**
+ * The minimized notice's hide label: what brings the session back. File →
+ * Thread Maintenance… always reopens it. A window fronting a peer has only
+ * the sidebar's Archive Settled, which the reducer lets reopen a session only
+ * while it scans or runs; otherwise it starts a new search in its place.
+ */
+export function sessionHideLabel(
+  status: ThreadMaintenanceSessionStatus | undefined,
+  what: string,
+  settledOnly: boolean,
+): string {
+  if (!settledOnly) return `Hide this notice; File → Thread Maintenance… reopens ${what}`;
+  return sessionCanDiscard(status)
+    ? "Hide this notice; Archive Settled in the sidebar starts a new search"
+    : `Hide this notice; Archive Settled in the sidebar reopens ${what}`;
+}
+
 /** Discarding drops a scan in flight or a run's view, so it is offered only
  * once neither is under way. Closing the notice is always safe. */
 export function sessionCanDiscard(status: ThreadMaintenanceSessionStatus | undefined): boolean {

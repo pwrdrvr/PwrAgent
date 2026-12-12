@@ -6,6 +6,7 @@ import { archiveSettledRunText } from "./archive-settled-run";
 import { archiveSettledCounts, type ArchiveSettledCleanup } from "./ArchiveSettledView";
 import {
   sessionCanDiscard,
+  sessionHideLabel,
   sessionNoticeText,
   type ThreadMaintenanceSessionController,
 } from "./thread-maintenance-session";
@@ -31,11 +32,7 @@ export function ThreadMaintenanceMinimizedNotice(props: {
   settledOnly?: boolean;
 }) {
   const { session, status, restore, hideNotice, discard } = props.controller;
-  const hideLabel = (what: string): string => !props.settledOnly
-    ? `Hide this notice; File → Thread Maintenance… reopens ${what}`
-    : sessionCanDiscard(status)
-      ? "Hide this notice; Archive Settled in the sidebar starts a new search"
-      : `Hide this notice; Archive Settled in the sidebar reopens ${what}`;
+  const hideLabel = (what: string): string => sessionHideLabel(status, what, props.settledOnly === true);
   const [folded, setFolded] = useState(false);
   if (!session?.minimized || session.noticeHidden) return null;
   const settledState = props.settled?.state;
