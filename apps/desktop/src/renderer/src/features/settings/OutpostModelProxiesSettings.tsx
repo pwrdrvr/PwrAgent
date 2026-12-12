@@ -357,7 +357,9 @@ export function OutpostModelProxiesSettings(props: {
         );
       }
 
-      setGeneratedSnippet(undefined);
+      // Only the same grant can keep a generated token across edits.
+      setGeneratedSnippet((current) => current?.proxyId === id && draft.placeholderMode === "keep"
+        && !draft.allOutposts && draft.peerIds.includes(current.peerId) ? current : undefined);
       if (draft.placeholderMode === "set" && placeholderToSave && props.desktopApi?.setOutpostModelProxyPlaceholder) {
         const res = await props.desktopApi.setOutpostModelProxyPlaceholder({
           proxyId: id,

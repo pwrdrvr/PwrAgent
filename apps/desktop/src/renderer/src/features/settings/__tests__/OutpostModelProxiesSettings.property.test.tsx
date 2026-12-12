@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import {
+  outpostProxyGrantId,
+  outpostProxyPeers,
   suggestOutpostModelProxyId,
   type OutpostModelProxyConfig,
   type OutpostModelProxyRuntimeSnapshot,
@@ -25,6 +27,7 @@ afterEach(() => {
 });
 
 const PEER_ID = "4f9b407d-2bb9-4893-9b98-28b88952a3de";
+const SECOND_PEER = "91b33bc2-46c2-4cb7-911f-41f8665f95b7";
 const PEERS: FederationPeerSummary[] = [
   {
     id: PEER_ID,
@@ -45,6 +48,7 @@ const PEERS: FederationPeerSummary[] = [
     canRevoke: true,
   },
 ];
+PEERS.push({ ...PEERS[0]!, id: SECOND_PEER, label: "Docker Build Outpost" });
 /** Runtime reads and reconciles one command may cost: a write, a placeholder
  *  change and the settings refresh after it each re-read at most once. */
 const RUNTIME_IPC_PER_COMMAND = 3;
@@ -94,24 +98,25 @@ function makeWorld() {
   let runtimeIpc = 0;
   let failNextPlaceholder = false;
   const runtime = (): OutpostModelProxyRuntimeSnapshot => ({
-    proxies: configs.map((config) => ({
+    proxies: configs.flatMap((config) => outpostProxyPeers(config).map((peerId) => ({
       id: config.id,
       name: config.name,
-      authorizedPeerId: config.authorizedPeerId,
+      authorizedPeerId: peerId,
+      provisioning: "offline" as const,
       upstreamOrigin: "https://api.example.invalid",
       listenHost: "127.0.0.1",
       listenPort: config.listenPort ?? 8787,
       boundPort: config.listenPort ?? 8787,
-      state: "listening",
-      code: "listening",
+      state: "listening" as const,
+      code: "listening" as const,
       actionableMessage: `Listening for ${config.name}.`,
       requestCount: 0,
       rejectedCount: 0,
-    })),
+    }))),
   });
   const snapshot = () => baseSnapshot(configs.map((config) => ({
     ...config,
-    hasPlaceholder: stored.has(config.id),
+    hasPlaceholder: stored.has(outpostProxyGrantId(config.id, config.authorizedPeerId)),
     hasApiKey: false,
   })));
   const desktopApi = {
@@ -123,7 +128,11 @@ function makeWorld() {
       runtimeIpc += 1;
       return runtime();
     },
-    setOutpostModelProxyPlaceholder: async (request: { proxyId: string; mode: string; placeholder?: string }) => {
+    setOutpostModelProxyPlaceholder: async (request: { proxyId: string; peerId?: string; mode: string; placeholder?: string }) => {
+      const config = configs.find((entry) => entry.id === request.proxyId)!;
+      const peer = request.peerId ?? config.authorizedPeerId;
+      expect(outpostProxyPeers(config)).toContain(peer);
+      const grant = outpostProxyGrantId(config.id, peer);
       if (failNextPlaceholder) {
         failNextPlaceholder = false;
         throw new Error("Keychain locked");
@@ -132,15 +141,15 @@ function makeWorld() {
       if (request.mode === "generate") {
         tokens += 1;
         generatedPlaceholder = `ph_gen${String(tokens).padStart(8, "0")}`;
-        stored.set(request.proxyId, generatedPlaceholder);
+        stored.set(grant, generatedPlaceholder);
       } else if (request.mode === "set" && request.placeholder) {
-        stored.set(request.proxyId, request.placeholder);
+        stored.set(grant, request.placeholder);
       }
       return { runtime: runtime(), ...(generatedPlaceholder ? { generatedPlaceholder } : {}) };
     },
   } as unknown as DesktopApi;
   return {
-    stored,
+    token: (id: string, peer = PEER_ID) => stored.get(outpostProxyGrantId(id, peer)),
     desktopApi,
     snapshot,
     failNextPlaceholder: () => {
@@ -152,9 +161,9 @@ function makeWorld() {
       return count;
     },
     write: (next: OutpostModelProxyConfig[]) => {
-      for (const config of configs) {
-        if (!next.some((entry) => entry.id === config.id)) stored.delete(config.id);
-      }
+      const remaining = new Set(next.flatMap((entry) =>
+        outpostProxyPeers(entry).map((peer) => outpostProxyGrantId(entry.id, peer))));
+      for (const grant of stored.keys()) if (!remaining.has(grant)) stored.delete(grant);
       configs = next;
     },
     ids: () => configs.map((config) => config.id),
@@ -257,6 +266,7 @@ async function replay(commands: Command[]) {
       } else if (cmd.kind === "edit" || cmd.kind === "cancel") {
         const id = ids[cmd.index];
         if (!id) continue;
+        const snippetBeforeEdit = entryFor(id).querySelector("pre");
         await openEdit(id);
         if (cmd.rename) rename(cmd.rename);
         if (cmd.kind === "edit" && cmd.port) {
@@ -264,10 +274,10 @@ async function replay(commands: Command[]) {
         }
         if (cmd.kind === "edit") {
           setTokens += 1;
-          const mode = cmd.mode === "keep" && !world.stored.has(id) ? "generate" : cmd.mode;
+          const mode = cmd.mode === "keep" && !world.token(id) ? "generate" : cmd.mode;
           chooseMode(mode, `ph_set${String(setTokens).padStart(8, "0")}`);
           fireEvent.click(screen.getByRole("button", { name: "Save proxy" }));
-          if (mode === "generate") generatedFor = id;
+          if (mode === "generate" || (mode === "keep" && snippetBeforeEdit)) generatedFor = id;
         } else {
           fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
         }
@@ -302,10 +312,10 @@ async function replay(commands: Command[]) {
         expect({
           label,
           id,
-          name: /name = "(.*) \(host proxy\)"/u.exec(text)?.[1],
+          name: /name = "(.*)"/u.exec(text)?.[1],
           port: /:(\d+)\/[^/]+\/v1"/u.exec(text)?.[1],
           placeholder: /:\d+\/([^/]+)\/v1"/u.exec(text)?.[1],
-        }).toEqual({ label, id, name: world.nameOf(id), port: world.portOf(id), placeholder: world.stored.get(id) });
+        }).toEqual({ label, id, name: world.nameOf(id), port: world.portOf(id), placeholder: world.token(id) });
       }
       // A Generate save always shows the snippet for the token it made.
       if (generatedFor) {
@@ -324,6 +334,42 @@ async function replay(commands: Command[]) {
 }
 
 describe("OutpostModelProxiesSettings model", () => {
+  it("keeps a manual snippet only while its own grant survives", async () => {
+    const world = makeWorld();
+    render(<Harness world={world} />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Add Outpost proxy" }));
+    rename("Alpha");
+    fireEvent.change(screen.getByPlaceholderText("https://api.example.com/v1"), {
+      target: { value: "https://api.example.invalid/v1" },
+    });
+    chooseMode("generate", "");
+    const save = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save proxy" }));
+      await flush();
+    };
+    await save();
+    const first = world.token("alpha")!;
+    const toggleSecond = async () => {
+      await openEdit("alpha");
+      fireEvent.click(screen.getByRole("switch", { name: /Docker Build Outpost/ }));
+      await save();
+    };
+    await toggleSecond();
+    expect(entryFor("alpha").querySelector("pre")?.textContent).toContain(first);
+    const rotate = screen.getAllByRole("button", { name: "Rotate token for manual setup" });
+    expect(rotate).toHaveLength(2);
+    fireEvent.click(rotate[1]!);
+    await flush();
+    const second = world.token("alpha", SECOND_PEER)!;
+    expect(second).not.toBe(first);
+    expect(entryFor("alpha").querySelector("pre")?.textContent).toContain(second);
+    await toggleSecond();
+    expect(world.token("alpha", SECOND_PEER)).toBeUndefined();
+    expect(world.token("alpha")).toBe(first);
+    expect(entryFor("alpha").querySelector("pre")).toBeNull();
+  });
+
   // Shrunk from seed -1387840274: a Keep stored save after a rename left the
   // snippet naming the proxy by its old name.
   it("renames the snippet when the proxy is renamed and its placeholder kept", async () => {
