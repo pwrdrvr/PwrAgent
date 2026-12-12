@@ -54,6 +54,12 @@ export class ThreadModelSettings {
     private readonly host: RegistryHost<ThreadModelSettingsHost>,
   ) {}
 
+  // Observations also read and replace the full overlay. A separate queue
+  // would let an in-flight speed edit restore the previous reasoning effort.
+  runCodexSettingsObservation(threadId: string, observe: () => Promise<void>): Promise<void> {
+    return this.threadModelSettingsLocks.run(buildThreadIdentityKey("codex", threadId), observe);
+  }
+
   async setThreadModelSettings(
     params: SetThreadModelSettingsRequest
   ): Promise<SetThreadModelSettingsResponse> {

@@ -1461,7 +1461,6 @@ export class DesktopBackendRegistry {
   private missingCodexThreadEvaluation?: Promise<void>;
   /** Visible Codex thread count from the full list, for the operator notice. */
   private codexVisibleThreadCount = 0;
-  private readonly codexSettingsObservationLocks = new PerKeyAsyncLock();
   private readonly observedCodexSettingsByThread = new Map<string, ObservedCodexSettings>();
   /**
    * Codex reverts in flight, and whether Codex has already announced the
@@ -22024,7 +22023,7 @@ export class DesktopBackendRegistry {
           ) {
             // Notifications are partial patches. Apply each read, write and
             // update event in wire order without blocking unrelated threads.
-            await this.codexSettingsObservationLocks.run(
+            await this.threadModelSettings.runCodexSettingsObservation(
               notification.params.threadId,
               () => this.recordObservedCodexSettings(notification),
             );

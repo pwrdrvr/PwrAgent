@@ -3439,6 +3439,56 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it.each(["speed", "observation"] as const)("preserves both speed and Persistent when the %s read stalls", async (first) => {
+    const thread = { backend: "codex" as const, threadId: "astra" };
+    const model = "gpt-6.3-astra";
+    const codexClient = new MockBackendClient({
+      threads: [],
+      models: [{ id: model, supportsFast: true, supportsReasoning: true, reasoningEfforts: ["high", "persistent"] }],
+    });
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        "codex:astra": {
+          ...thread, model, reasoningEffort: "high", fastMode: false, executionMode: "default", extraLinkedDirectories: [],
+        },
+      },
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const updates: AgentEvent[] = [];
+    const unsubscribe = registry.onEvent((event) => {
+      if (event.notification.method === "thread/modelSettings/updated") updates.push(event);
+    });
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    const read = overlayStore.getThreadOverlayState;
+    vi.spyOn(overlayStore, "getThreadOverlayState").mockImplementationOnce(async (identity) => {
+      const snapshot = await read(identity);
+      entered.resolve();
+      await release.promise;
+      return snapshot;
+    });
+    const speed = () => registry.setThreadModelSettings({ ...thread, fastMode: true });
+    const observe = () => codexClient.emit({
+      method: "thread/codexSettings/observed",
+      params: { threadId: thread.threadId, reasoningEffort: "persistent" },
+    });
+    try {
+      const stalled = first === "speed" ? speed() : observe();
+      await entered.promise;
+      const other = first === "speed" ? observe() : speed();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      await Promise.all([stalled, other]);
+      const expected = { model, reasoningEffort: "persistent", fastMode: true };
+      expect(await read(thread)).toMatchObject(expected);
+      expect(updates.at(-1)?.notification.params).toMatchObject(expected);
+    } finally {
+      release.resolve();
+      unsubscribe();
+      await registry.close();
+    }
+  });
+
   it("persists an applied fixed effort once when Codex downgrades Persistent and repeats the observation", async () => {
     const thread = { backend: "codex" as const, threadId: "astra" };
     const model = "gpt-6.3-astra";
