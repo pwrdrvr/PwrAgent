@@ -137,6 +137,40 @@ describe("relative Markdown image links", () => {
     });
   });
 
+  it("looks up the thread's base and roots once per read, not per message or link", async () => {
+    // Scaling budget: a read of many messages with relative image links must
+    // not multiply thread lookups (each can list every thread on a miss).
+    await writeFile(path.join(worktree, "shared.svg"), SAMPLE_SVG);
+    const rows = Array.from({ length: 12 }, (_, index) => ({
+      id: `m${index}`,
+      role: "assistant" as const,
+      text: `[a](shared.svg) [b](./shared.svg) [missing](gone-${index}.svg)`,
+    }));
+    const baseLookups = vi.fn(async () => worktree);
+    const rootLookups = vi.fn(async () => [worktree]);
+    const result = await materializeTranscriptImageUrlsForRenderer(
+      {
+        backend: "codex",
+        threadId: "relative-links",
+        fetchedAt: 0,
+        replay: {
+          entries: rows.map((row) => ({ type: "message" as const, ...row })),
+          messages: rows,
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      },
+      { resolveRoot: () => cacheRoot, retainLocalImage: async () => undefined },
+      { resolveApprovedLocalImageRoots: rootLookups, resolveRelativeImageLinkBase: baseLookups },
+    );
+
+    expect(result.replay.messages.map((message) => imageSourceUrls({
+      ...result,
+      replay: { ...result.replay, messages: [message] },
+    }))).toEqual(rows.map(() => [pathToFileURL(path.join(worktree, "shared.svg")).toString()]));
+    expect({ base: baseLookups.mock.calls.length, roots: rootLookups.mock.calls.length })
+      .toEqual({ base: 1, roots: 1 });
+  });
+
   it("leaves relative links alone without a base, outside approved roots, or as URLs", async () => {
     const outside = path.join(tempDir, "outside.svg");
     await writeFile(outside, SAMPLE_SVG);
