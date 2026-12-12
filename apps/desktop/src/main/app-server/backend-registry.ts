@@ -704,6 +704,7 @@ import {
   type AgentToolMcpRegistration,
   type AgentToolMcpServerLike,
   type CodexAgentToolMcpResult,
+  type CodexAgentToolMcpRegistration,
   type ResolvedAgentToolMcpCallContext,
 } from "../agent-tools/agent-tool-mcp-server";
 
@@ -1005,6 +1006,7 @@ import {
   readRecord,
 } from "./backend-registry-notification-values";
 import {
+  PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME,
   PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME,
   TOKEN_MISER_MANAGED_CAPABILITY_REASON,
   buildClaudeConnectionMcpServerName,
@@ -2208,6 +2210,7 @@ export class DesktopBackendRegistry {
   private readonly isCodexBootstrapDeferredFn: () => boolean;
   private readonly resolveCodexDefaultModeRequestUserInputFn: () => boolean;
   private readonly resolveCodexAgentToolsMcpFn: () => boolean;
+  private readonly codexAgentToolsNativeIpc: boolean;
   private readonly resolveDefaultPrAutoDispatchEnabledFn: () => boolean;
   private readonly resolveProviderModelDefaultsFn: () => Record<
     string,
@@ -2376,6 +2379,7 @@ export class DesktopBackendRegistry {
     this.pendingEnvironmentLaunchStore = dependencies.pendingEnvironmentLaunchStore;
     this.resolveCodexDefaultModeRequestUserInputFn = dependencies.resolveCodexDefaultModeRequestUserInputFn;
     this.resolveCodexAgentToolsMcpFn = dependencies.resolveCodexAgentToolsMcpFn;
+    this.codexAgentToolsNativeIpc = dependencies.codexAgentToolsNativeIpc;
     this.resolveDefaultPrAutoDispatchEnabledFn = dependencies.resolveDefaultPrAutoDispatchEnabledFn;
     this.resolveProviderModelDefaultsFn = dependencies.resolveProviderModelDefaultsFn;
     this.resolveHelperModelSettingsFn = dependencies.resolveHelperModelSettingsFn;
@@ -5753,6 +5757,7 @@ export class DesktopBackendRegistry {
                 config: await this.buildCodexAgentToolsMcpConfigForThread(
                   params.threadId,
                   this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                  overlay,
                 ),
               } : {}),
               developerInstructions: instructions,
@@ -11458,7 +11463,7 @@ export class DesktopBackendRegistry {
         ? this.registerPdfMcpClient({})
         : Promise.resolve(undefined));
     const agentToolsMcpPreparation = resources.registerConnections(useAgentToolsMcp
-      ? this.registerCodexAgentToolsMcp({ tokenMiserEnabled }).then((registration) => [{
+      ? this.registerCodexAgentToolsMcp({ tokenMiserEnabled }, true).then((registration) => [{
           ...registration,
           revoke: () => registration.revokeUnbound?.(),
         }])
@@ -11694,6 +11699,9 @@ export class DesktopBackendRegistry {
             ...identity, executionMode: effectiveExecutionMode,
             ...(codexSkillProfile ? { codexSkillProfile } : {}),
             ...(useAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
+            ...(agentToolsMcpRegistration && "command" in agentToolsMcpRegistration.server
+              ? { codexAgentToolsMcpTransport: "stdio" }
+              : {}),
             ...(dynamicTools ? { codexCapabilityToolNames: codexCapabilityToolNames(dynamicTools, startEagerTools) } : {}),
           });
           metadata.codexSkillProfile = codexSkillProfile;
@@ -12005,7 +12013,7 @@ export class DesktopBackendRegistry {
         : buildLocalLinkedDirectory(cwd);
     let result: { threadId: string };
     let pdfMcpRegistration: AgentToolMcpRegistration | undefined;
-    let agentToolsMcpRegistration: AgentToolMcpRegistration | undefined;
+    let agentToolsMcpRegistration: AgentToolMcpRegistration | CodexAgentToolMcpRegistration | undefined;
     let forkedCodexEnvironmentRuntime: CodexThreadEnvironmentRuntime | undefined;
     let codexEnvironmentStartupFailure: CodexEnvironmentStartupFailure | undefined;
     const normalizedForkPrimaryCwd = cwd?.trim()
@@ -12129,7 +12137,9 @@ export class DesktopBackendRegistry {
         }
         pending?.stage("provider");
         if (sourceOverlay?.codexAgentToolsMcp) {
-          agentToolsMcpRegistration = await this.registerCodexAgentToolsMcp({ tokenMiserEnabled });
+          agentToolsMcpRegistration = await this.registerCodexAgentToolsMcp(
+            { tokenMiserEnabled }, sourceOverlay.codexAgentToolsMcpTransport === "stdio",
+          );
         }
         const codexThreadConfig = mergeCodexThreadConfigs(
           pdfMcpConfig,
@@ -12232,6 +12242,9 @@ export class DesktopBackendRegistry {
           ? { codexSkillProfile: sourceOverlay.codexSkillProfile }
           : {}),
         ...(agentToolsMcpRegistration ? { codexAgentToolsMcp: true } : {}),
+        ...(agentToolsMcpRegistration && "command" in agentToolsMcpRegistration.server
+          ? { codexAgentToolsMcpTransport: "stdio" }
+          : {}),
       });
       if (backend === "codex" && sourceOverlay?.tokenMiserEnabled !== undefined) {
         await this.overlayStore.setThreadTokenMiser({
@@ -14648,13 +14661,18 @@ export class DesktopBackendRegistry {
       : "render_initial_pages";
   }
 
-  private async registerCodexAgentToolsMcp(params: {
-    threadId?: string;
-    tokenMiserEnabled: boolean;
-    federationPlacementOnly?: true;
-  }): Promise<AgentToolMcpRegistration> {
+  private async registerCodexAgentToolsMcp(
+    params: { threadId?: string; tokenMiserEnabled: boolean; federationPlacementOnly?: true },
+    preferNative: boolean,
+  ): Promise<AgentToolMcpRegistration | CodexAgentToolMcpRegistration> {
     if (!this.agentToolMcpServer) {
       throw new Error("PwrAgent tools via MCP are unavailable on this instance.");
+    }
+    if (preferNative && this.codexAgentToolsNativeIpc) {
+      if (!this.agentToolMcpServer.registerCodexClient) {
+        throw new Error("PwrAgent tools via native MCP are unavailable on this instance.");
+      }
+      return await this.agentToolMcpServer.registerCodexClient({ backend: "codex", ...params });
     }
     return await this.agentToolMcpServer.registerClient({ backend: "codex", ...params });
   }
@@ -14662,19 +14680,23 @@ export class DesktopBackendRegistry {
   private async buildCodexAgentToolsMcpConfigForThread(
     threadId: string,
     tokenMiserEnabled: boolean,
+    overlay: ThreadOverlayState,
   ) {
-    return buildCodexAgentToolsMcpConfig(await this.registerCodexAgentToolsMcp({ threadId, tokenMiserEnabled }));
+    return buildCodexAgentToolsMcpConfig(await this.registerCodexAgentToolsMcp(
+      { threadId, tokenMiserEnabled }, overlay.codexAgentToolsMcpTransport === "stdio",
+    ));
   }
 
   private async resolveCodexAgentToolsMcpResumeConfig(
     threadId: string,
     config: CodexThreadStartParams["config"],
   ): Promise<CodexThreadStartParams["config"]> {
-    if (readRecord(config?.mcp_servers)?.[PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME]) return config;
+    const servers = readRecord(config?.mcp_servers);
+    if (servers?.[PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME] || servers?.[PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME]) return config;
     const overlay = await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId });
     if (!overlay?.codexAgentToolsMcp) return config;
     const ownedMcp = await this.buildCodexAgentToolsMcpConfigForThread(
-      threadId, this.resolveCodexTokenMiserEnabledForOverride(overlay.tokenMiserEnabled),
+      threadId, this.resolveCodexTokenMiserEnabledForOverride(overlay.tokenMiserEnabled), overlay,
     );
     return mergeCodexThreadConfigs(config, ownedMcp);
   }
@@ -14919,6 +14941,11 @@ export class DesktopBackendRegistry {
             instructions: [orientation, instructions].filter(Boolean).join("\n\n") || undefined,
             readAgentMemory: this.readAgentMemoryContext.bind(this, { backend: params.backend, threadId: params.threadId }),
             mcpServers,
+            ...(owned && this.agentToolMcpServer?.registerOwnedClient ? {
+              registerOwnedMcp: async (child, isCurrent) => await this.agentToolMcpServer?.registerOwnedClient?.({
+                backend: "claude", threadId: params.threadId,
+              }, { child, isCurrent }),
+            } : {}),
             ...(this.subAgentMonitorService.taskMonitorForThread(params) ? { strictMcpConfig: true } : {}),
             // PwrAgent's server lists tools by this member's containment.
             ...(owned ? { agentToolCatalogKey: localMemberRole() } : {}),
@@ -15193,7 +15220,7 @@ export class DesktopBackendRegistry {
           ? this.registerPdfMcpClient({ threadId: params.threadId })
           : Promise.resolve(undefined);
         const agentToolsMcpPreparation = overlay?.codexAgentToolsMcp
-          ? this.buildCodexAgentToolsMcpConfigForThread(params.threadId, tokenMiserEnabledForThread)
+          ? this.buildCodexAgentToolsMcpConfigForThread(params.threadId, tokenMiserEnabledForThread, overlay)
           : Promise.resolve(undefined);
         // Re-read per turn so a mid-thread change to the selection or the
         // provider policy lands on the operator's next message.
@@ -15349,7 +15376,9 @@ export class DesktopBackendRegistry {
             && this.federationHandler && this.agentToolMcpServer
             && isAgentToolAdvertisedLocally("create_instance_thread")
             && resolveTurnInputSource(params) === "messaging"
-            ? await this.registerCodexAgentToolsMcp({ threadId: params.threadId, tokenMiserEnabled: false, federationPlacementOnly: true })
+            ? await this.registerCodexAgentToolsMcp(
+                { threadId: params.threadId, tokenMiserEnabled: false, federationPlacementOnly: true }, false,
+              )
             : undefined;
           const pwrdrvrTokenMiser =
             await this.buildSupportedPwrdrvrTokenMiserActivation({
@@ -16957,7 +16986,7 @@ export class DesktopBackendRegistry {
     const tokenMiser = this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled);
     const [resolvedCwd, connections, agentTools] = await joinConcurrent([
       cwd, this.prepareCodexMcpConnections(threadId, overlay, cwd),
-      overlay?.codexAgentToolsMcp ? this.buildCodexAgentToolsMcpConfigForThread(threadId, tokenMiser) : Promise.resolve(undefined),
+      overlay?.codexAgentToolsMcp ? this.buildCodexAgentToolsMcpConfigForThread(threadId, tokenMiser, overlay) : Promise.resolve(undefined),
     ]);
     return { ...executionModeSettings(mode), cwd: resolvedCwd, codexEnvironmentRuntime: overlay?.codexEnvironmentRuntime,
       config: mergeCodexThreadConfigs(connections, agentTools),
@@ -23761,6 +23790,7 @@ export class DesktopBackendRegistry {
                   config: await this.buildCodexAgentToolsMcpConfigForThread(
                     threadId,
                     this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                    overlay,
                   ),
                 });
               } else {
@@ -23906,6 +23936,7 @@ export class DesktopBackendRegistry {
                   config: await this.buildCodexAgentToolsMcpConfigForThread(
                     params.threadId,
                     this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                    overlay,
                   ),
                 } : {}),
                 // Clear any legacy provider-delivered override; AGENTS.md in the

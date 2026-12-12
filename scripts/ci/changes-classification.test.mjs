@@ -149,6 +149,7 @@ const platformPaths = [
   { path: "apps/desktop/e2e/electron-launcher-ownership.spec.ts", macos: false, windows: true },
   { path: "apps/desktop/native/dock-tile-plugin/main.m", macos: true, windows: false },
   { path: "apps/desktop/native/mcp-ipc-relay/src/lib.rs", macos: true, windows: true },
+  { path: "apps/desktop/native/mcp-stdio-relay/Cargo.lock", macos: true, windows: false },
   { path: "apps/desktop/native/windows-job-launcher/main.c", macos: false, windows: true },
   { path: "apps/desktop/build/icon.icon/icon.json", macos: true, windows: false },
   { path: "scripts/ci/macos-e2e-run-lane.sh", macos: true, windows: false },

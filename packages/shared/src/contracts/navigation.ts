@@ -4256,8 +4256,10 @@ export type ThreadOverlayState = {
   /** Clone-qualified stack roots for which this thread is the lead. */
   stackLead?: string[];
   codexSkillProfile?: CodexThreadSkillProfile;
-  /** Tool transport selected when this Codex thread was created. */
+  /** This Codex thread uses MCP for PwrAgent tools. Absent means Dynamic Tools. */
   codexAgentToolsMcp?: true;
+  /** Explicit native IPC selection. Older MCP overlays use HTTP. */
+  codexAgentToolsMcpTransport?: "stdio";
   /** Names needed for capability guidance and Research admission in the initial Codex dynamic catalog. */
   codexCapabilityToolNames?: string[];
   /** Absent follows the profile default. */

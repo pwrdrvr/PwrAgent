@@ -42,7 +42,7 @@ it("isolates the legacy placement MCP registration from the full catalog for the
   } finally { await Promise.all([scoped.close(), full.close()]); await server.close(); }
 });
 
-it("retires one Antigravity HTTP registration without revoking its replacement or a peer", async () => {
+it("retires a bound Antigravity HTTP registration without revoking ordinary, replacement, or peer clients", async () => {
   const server = new AgentToolMcpServer({
     resolveCatalogs: () => [],
     resolveCallContext: (context) => context.threadId
@@ -63,11 +63,15 @@ it("retires one Antigravity HTTP registration without revoking its replacement o
     return response.status;
   };
   try {
-    const [first, replacement, peer] = await Promise.all(["one", "one", "two"].map((threadId) =>
+    const first = await server.registerClient({ backend, sessionRegistration: true });
+    first.bindThread("one");
+    const ordinary = await server.registerClient({ backend, threadId: "one" });
+    const [replacement, peer] = await Promise.all(["one", "two"].map((threadId) =>
       server.registerClient({ backend, threadId, sessionRegistration: true })));
-    expect(await Promise.all([first!, replacement!, peer!].map(post))).toEqual([200, 200, 200]);
-    first!.releaseSessionRegistration?.();
-    expect(await Promise.all([first!, replacement!, peer!].map(post))).toEqual([404, 200, 200]);
+    const clients = [first, ordinary, replacement!, peer!];
+    expect(await Promise.all(clients.map(post))).toEqual([200, 200, 200, 200]);
+    first.releaseSessionRegistration?.();
+    expect(await Promise.all(clients.map(post))).toEqual([404, 200, 200, 200]);
   } finally {
     await server.close();
   }

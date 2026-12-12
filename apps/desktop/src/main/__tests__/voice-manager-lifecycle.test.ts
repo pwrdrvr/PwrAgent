@@ -233,6 +233,46 @@ describe("Voice manager tool catalog refresh, rotation, and tool contracts", () 
     }
   });
 
+  it("keeps HTTP MCP when clearing a legacy Voice manager's developer instructions", async () => {
+    const threadId = "legacy-mcp-manager";
+    const replace = vi.fn(async (_params: unknown) => {});
+    const codexClient = Object.assign(new MockBackendClient({}), { replaceThreadDeveloperInstructions: replace });
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        [`codex:${threadId}`]: {
+          backend: "codex", threadId, extraLinkedDirectories: [], codexAgentToolsMcp: true,
+          agent: {
+            name: VOICE_MANAGER_AGENT_NAME, instructions: "Legacy provider instructions",
+            instructionLineCount: 1, instructionsTooLong: false, updatedAt: 1,
+          },
+        },
+      },
+    });
+    const url = "http://127.0.0.1:8765/mcp";
+    const registerClient = vi.fn(async () => ({
+      server: { name: "pwragent_apps", type: "http" as const, url, headers: [{ name: "Authorization", value: "Bearer fixture" }] },
+      bindThread: vi.fn(),
+    }));
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore, codexAgentToolsNativeIpc: true,
+      agentToolMcpServer: { registerClient, close: async () => {} },
+    });
+    try {
+      const result = await registry.prepareVoiceManagerThread({ threadId, instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS, requiredTools: [] });
+      expect(result).toEqual({ status: "ready" });
+      expect(registerClient).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", threadId }));
+      const params = replace.mock.calls[0]?.[0] as {
+        developerInstructions?: string; config?: { mcp_servers?: Record<string, unknown> };
+      } | undefined;
+      expect(params?.developerInstructions).toBe("");
+      expect(Object.values(params?.config?.mcp_servers ?? {})).toEqual([
+        expect.objectContaining({ required: true, url, http_headers: { Authorization: "Bearer fixture" } }),
+      ]);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("rotates when refreshThreadTools fails or is unavailable on a stale tool catalog, and skips when a turn is active", async () => {
     const threadId = "01a1a1f4-9707-72e1-87f5-7970f2fcce74";
     const codexClient = new MockBackendClient({

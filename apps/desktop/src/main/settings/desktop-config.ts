@@ -306,6 +306,7 @@ export type DesktopSettingsConfig = {
     tokenMiserGate?: TokenMiserGateProvider;
     tokenMiserSummarizer?: TokenMiserSummarizerMode;
     codexAgentToolsMcp?: boolean;
+    codexAgentToolsNativeIpc?: boolean;
     researchEnabled?: boolean;
     fileOutlineEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
@@ -3081,6 +3082,7 @@ function normalizeDesktopConfig(
       tokenMiserDefaultEnabled:
         readBoolean(experimental?.token_miser_default_enabled),
       codexAgentToolsMcp: readBoolean(experimental?.codex_agent_tools_mcp),
+      codexAgentToolsNativeIpc: readBoolean(experimental?.codex_agent_tools_native_ipc),
       researchEnabled: readBoolean(experimental?.research_enabled),
       fileOutlineEnabled: readBoolean(experimental?.file_outline_enabled),
       resourceCheckoutsEnabled: readBoolean(

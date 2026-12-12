@@ -1,3 +1,4 @@
+import { CODEX_AGENT_TOOL_SERVER_NAME } from "../agent-tools/codex-agent-tool-ipc";
 import type { OwnerRuntimePolicy } from "../owner-runtime-policy";
 import { MCP_PROJECT_TOOL_APPROVAL_OFFER_META_KEY } from "@pwragent/shared/contracts/mcp-connections";
 import { encodeCodexMcpConnectionId, PWRAGENT_MCP_SERVER_HASH_LENGTH, PWRAGENT_MCP_SERVER_PREFIX } from "../../shared/tool-activity";
@@ -30,7 +31,7 @@ import {
 } from "../token-miser/token-miser-types";
 import { TokenMiserService } from "../token-miser/token-miser-service";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
-import { type AgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
+import { type AgentToolMcpRegistration, type CodexAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
 
 
 
@@ -187,43 +188,44 @@ export function buildCodexTokenMiserDynamicToolSpecs(
 }
 
 export const PWRAGENT_PDF_MCP_SERVER_NAME = "pwragent_pdf";
-// A process-scoped alias stays stable through App Server replacement while
-// keeping Codex's recursive config merge away from user-defined servers.
-export const PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME = `pwragent_apps_${randomUUID().replaceAll("-", "")}`;
+export { CODEX_AGENT_TOOL_SERVER_NAME as PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME };
+// Codex merges config recursively by server name. Give HTTP its own alias
+// so its URL and bearer headers can never merge into a stdio entry.
+export const PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME = `pwragent_apps_${randomUUID().replaceAll("-", "")}`;
 
 export function buildCodexPdfMcpConfig(
   registration: AgentToolMcpRegistration,
 ): CodexThreadStartParams["config"] {
-  return buildCodexOwnedMcpConfig(PWRAGENT_PDF_MCP_SERVER_NAME, registration, false);
-}
-
-export function buildCodexAgentToolsMcpConfig(
-  registration: AgentToolMcpRegistration,
-): CodexThreadStartParams["config"] {
-  return buildCodexOwnedMcpConfig(
-    PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME, registration, true, MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS,
-  );
-}
-
-function buildCodexOwnedMcpConfig(
-  serverName: string,
-  registration: AgentToolMcpRegistration,
-  required: boolean,
-  toolTimeoutSeconds?: number,
-): CodexThreadStartParams["config"] {
   return {
     mcp_servers: {
-      [serverName]: {
+      [PWRAGENT_PDF_MCP_SERVER_NAME]: {
         enabled: true,
-        ...(required ? { required: true } : {}),
-        ...(toolTimeoutSeconds === undefined ? {} : { tool_timeout_sec: toolTimeoutSeconds }),
-        http_headers: Object.fromEntries(
-          registration.server.headers.map(({ name, value }) => [name, value]),
-        ),
+        http_headers: Object.fromEntries(registration.server.headers.map(({ name, value }) => [name, value])),
         url: registration.server.url,
       },
     },
-  } as CodexThreadStartParams["config"];
+  };
+}
+
+export function buildCodexAgentToolsMcpConfig(
+  { server }: AgentToolMcpRegistration | CodexAgentToolMcpRegistration,
+): CodexThreadStartParams["config"] {
+  const [name, transportConfig] = "command" in server
+    ? [CODEX_AGENT_TOOL_SERVER_NAME, server]
+    : [PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME, {
+        http_headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+        url: server.url,
+      }];
+  return {
+    mcp_servers: {
+      [name]: {
+        enabled: true,
+        required: true,
+        ...transportConfig,
+        tool_timeout_sec: MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS,
+      },
+    },
+  };
 }
 
 export function buildCodexPdfMcpDisabledConfig(): CodexThreadStartParams["config"] {

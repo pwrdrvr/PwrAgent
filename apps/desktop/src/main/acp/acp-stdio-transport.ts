@@ -1,5 +1,5 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -10,6 +10,7 @@ import {
   type AcpLaunchDescriptor,
 } from "./acp-launch-descriptor.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
+import type { OwnedCodexProcess } from "../agent-tools/codex-agent-tool-ipc";
 import {
   createCommandInvocation,
   readJsonRpcLines,
@@ -264,6 +265,16 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     return this.current?.line.stopped ?? false;
   }
 
+  readOwnedMcpProcess(): OwnedCodexProcess | undefined {
+    const connection = this.current;
+    const child = connection?.line.ownedChild;
+    if (!connection || !child) return undefined;
+    return {
+      child,
+      isCurrent: () => !this.closed && this.current === connection && connection.line.ownedChild === child,
+    };
+  }
+
   get antigravityPlain(): boolean {
     return this.current?.line.antigravityPlain ?? false;
   }
@@ -500,6 +511,12 @@ class AcpLineStdioTransport implements JsonRpcTransport {
 
   get stopped(): boolean {
     return this.failure !== undefined;
+  }
+
+  get ownedChild(): ChildProcess | undefined {
+    const child = this.childProcess;
+    return child instanceof ChildProcess && !this.stopped && !child.killed
+      && child.exitCode === null && child.signalCode === null ? child : undefined;
   }
 
   assertOpen(): void {

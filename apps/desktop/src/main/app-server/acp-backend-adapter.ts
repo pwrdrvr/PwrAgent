@@ -4961,6 +4961,21 @@ export class AcpBackendAdapter {
     }
     const readPreference = this.readJobMonitorCreationPreference;
     const observeJobMonitorCatalog = !!readPreference && verifiedJobMonitorCatalogBuild(agent);
+    const transport = this.createAcpTransport?.({ ...agent, launchDescriptor }) ?? new AcpStdioJsonRpcTransport({
+      launchDescriptor,
+      ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+      ...(antigravity && this.options.antigravityTokenMiserHook
+        ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
+        : {}),
+      observer: createCompositeJsonRpcObserver([
+        acpCapture?.observer,
+        createProtocolLogObserverFromEnv({ backend: agent.backendId }),
+      ]),
+    });
+    // The verified ACP launcher starts the MCP command under its local
+    // session worker. Other adapters and launch shapes keep their HTTP path.
+    const preferOwnedMcp = antigravity && !workspaceCwd && agent.version === "1.5.18"
+      && launchDescriptor.args.includes("--process-per-session") && !acpCapture;
     const client = new AcpAgentClient({
       backendId: agent.backendId,
       clientCapabilities: { clientInfo: readAcpClientInfo() },
@@ -5048,21 +5063,7 @@ export class AcpBackendAdapter {
       observePromptQuota: (sessionId) => this.captureQuotaObserver(agent.backendId, sessionId),
       rolloutStore: this.acpRolloutStore,
       store: this.acpSessionStore as AcpSessionStorage,
-      transport:
-        this.createAcpTransport?.({ ...agent, launchDescriptor }) ??
-        new AcpStdioJsonRpcTransport({
-          launchDescriptor,
-          ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
-          ...(antigravity && this.options.antigravityTokenMiserHook
-            ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
-            : {}),
-          observer: createCompositeJsonRpcObserver([
-            acpCapture?.observer,
-            createProtocolLogObserverFromEnv({
-              backend: agent.backendId,
-            }),
-          ]),
-        }),
+      transport,
       onSessionUpdate: async ({
         vendorTaskActivity,
         assistantMessageItemId,
@@ -5814,19 +5815,27 @@ export class AcpBackendAdapter {
         const taskMonitor = startingTaskMonitor || (sessionId && this.options.isTaskMonitorThread?.(backendId, sessionId));
         if (this.agentToolMcpServer) {
           try {
-            const registration = await this.agentToolMcpServer.registerClient({
+            const context = {
               backend: backendId,
               threadId: sessionId,
               ...(workspaceCwd ? { sessionRegistration: true } : {}),
-              ...(taskMonitor ? { taskMonitor: true } : {}),
-              ...(!http ? { stdioFallback: useManagedGateway ? "managed-connections" as const : true } : {}),
+              ...(taskMonitor ? { taskMonitor: true as const } : {}),
               ...(http && observeJobMonitorCatalog ? { observeJobMonitorCatalog: true } : {}),
+            };
+            const ownedProcess = http && preferOwnedMcp && transport instanceof AcpStdioJsonRpcTransport
+              ? transport.readOwnedMcpProcess() : undefined;
+            const native = ownedProcess
+              ? await this.agentToolMcpServer.registerOwnedClient?.(context, ownedProcess) : undefined;
+            const registration = native ?? await this.agentToolMcpServer.registerClient({
+              ...context,
+              ...(!http ? { stdioFallback: useManagedGateway ? "managed-connections" as const : true } : {}),
             });
             const readTool = registration.readTool;
             baseRegistration = {
-              servers: [http ? registration.server : buildAgentToolStdioServer(registration.server)],
+              servers: [registration.server.type === "stdio" || http
+                ? registration.server : buildAgentToolStdioServer(registration.server)],
               bindThread: registration.bindThread,
-              releaseSessionRegistration: registration.releaseSessionRegistration,
+              releaseSessionRegistration: native?.revoke ?? registration.releaseSessionRegistration,
               readCapabilityOrientation: registration.readCapabilityOrientation,
               ...(readTool ? {
                 hostApprovesToolCall: async (serverName: string, toolName: string, args?: unknown) => {

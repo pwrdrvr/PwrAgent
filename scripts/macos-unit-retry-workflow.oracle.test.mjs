@@ -17,9 +17,13 @@ test("release and full macOS CI use the same reporters, completion checks, and r
   const release = unitSteps("release.yml", "test");
   expect(ci).toHaveLength(3);
   expect(release).toHaveLength(3);
-  const full = ci[0].replace(/\n\s+UNIT_MODE: [^\n]+/, "").replace(
+  // PR tests and retries can reuse the unsigned fixture. Release builds it from source.
+  const fixtureEnv = /\n +PWRAGENT_MCP_STDIO_TEST_ARTIFACT: \$\{\{ steps\.mcp-stdio\.outputs\.directory \}\}(?=\n)/;
+  expect(ci[0]).toMatch(fixtureEnv);
+  expect(ci[2]).toMatch(fixtureEnv);
+  const full = ci[0].replace(fixtureEnv, "").replace(/\n\s+UNIT_MODE: [^\n]+/, "").replace(
     /run: \|\n\s+if [^\n]+\n\s+pnpm exec node scripts\/ci\/run-pr-test-impact\.mjs unit macos [^\n]+\n\s+else\n\s+([^\n]+)\n\s+fi$/,
     "run: $1",
   );
-  expect([full, ...ci.slice(1)]).toEqual(release);
+  expect([full, ci[1], ci[2].replace(fixtureEnv, "")]).toEqual(release);
 });

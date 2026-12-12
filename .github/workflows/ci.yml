@@ -217,6 +217,9 @@ jobs:
               || path.startsWith("apps/desktop/native/dock-tile-plugin/")
               || path.startsWith("apps/desktop/native/speech-transcriber/")
               || path.startsWith("apps/desktop/native/mcp-ipc-relay/")
+              || path.startsWith("apps/desktop/native/mcp-stdio-relay/")
+              || path === "apps/desktop/scripts/build-mcp-stdio-relay.mjs"
+              || path === "apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs"
               || path.startsWith("apps/desktop/build/")
               || path.startsWith("apps/desktop/scripts/macos-")
               || path.startsWith("apps/desktop/scripts/assemble-mac-")
@@ -592,6 +595,10 @@ jobs:
     # (~4m). See docs/linux-unit-sharding.md. Setup costs about 30s per lane.
     name: Test (lane ${{ matrix.lane }} of 6)
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     timeout-minutes: 20
     needs: [changes, install-deps, pr-test-impact-plan]
     # A pull request's test plan can narrow these lanes; see the
@@ -629,11 +636,17 @@ jobs:
           name: pr-test-impact-plan
           path: .local/ci/pr-test-impact
 
+      - name: Restore the Rust MCP test fixture
+        id: mcp-stdio
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/restore-mcp-stdio-test-fixture
+
       - name: Test
         id: unit-tests
         continue-on-error: true
         timeout-minutes: 10
         env:
+          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
           # Keep the linked-input relay oracle's first-attempt phases with the retry reports.
           PWRAGENT_NATIVE_ORACLE_LINKED_INPUT_PROFILE: ${{ github.workspace }}/.local/ci/retry/native-relay-first.jsonl
@@ -653,6 +666,7 @@ jobs:
         id: unit-retry
         if: steps.unit-tests.outcome == 'failure'
         env:
+          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           # Keep the same accounting on the retry so a budget mismatch still fails.
           PWRAGENT_DEV_SQLITE_WRITE_METRICS: ${{ github.event_name == 'pull_request' && '1' || '' }}
           PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE: ${{ github.event_name == 'pull_request' && format('{0}/.local/ci/sqlite-writes/retry.jsonl', github.workspace) || '' }}
@@ -1554,6 +1568,10 @@ jobs:
   test-macos:
     name: macOS unit tests (lane ${{ matrix.lane }} of 4)
     runs-on: macos-26
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     needs: [changes, macos-install-deps, pr-test-impact-plan]
     # Exercise the release unit-test platform before a tag is cut. Pull
     # requests and main pushes scope to Darwin-native unit tests unless
@@ -1609,10 +1627,18 @@ jobs:
           name: pr-test-impact-plan
           path: .local/ci/pr-test-impact
 
+      - name: Restore the Rust MCP test fixture
+        id: mcp-stdio
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/restore-mcp-stdio-test-fixture
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+
       - name: Test (unit)
         id: unit-tests
         continue-on-error: true
         env:
+          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           # Require the icon compile check wherever Vitest assigns its suite.
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
@@ -1637,6 +1663,7 @@ jobs:
         id: unit-retry
         if: steps.unit-tests.outcome == 'failure'
         env:
+          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
           PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/retry
