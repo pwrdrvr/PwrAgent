@@ -18285,16 +18285,19 @@ button.stack-display__thread,
 /* Per-pane head: editorial preamble at the top of every settings pane.
    Eyebrow (uppercase 11px accent) + 22px title + helper paragraph.
    Optional `__action` slot (right side) for a button like "Check for
-   updates". */
+   updates". When the text's 340px and the buttons do not fit on one line,
+   the buttons drop below the text, still at the right edge, instead of
+   squeezing the help text into a narrow column. */
 .settings-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: 16px;
   margin-bottom: 4px;
 }
 
 .settings-head__text {
-  flex: 1;
+  flex: 1 1 340px;
   min-width: 0;
 }
 
@@ -18332,7 +18335,9 @@ button.stack-display__thread,
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
 }
 
 /* ----------------------------------------------------------------
@@ -22363,20 +22368,7 @@ button.stack-display__thread,
   border-radius: 6px;
 }
 
-/* Keep the page actions together when the Settings pane gets narrow. */
-.settings-head:has(.provider-setup-actions) {
-  flex-wrap: wrap;
-}
-
-.settings-head:has(.provider-setup-actions) .settings-head__text {
-  flex: 1 1 340px;
-}
-
-.settings-head__action:has(.provider-setup-actions) {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
+/* Refresh stays beside Set up an agent when the heading's buttons wrap. */
 .provider-setup-actions {
   display: flex;
   flex-wrap: wrap;
