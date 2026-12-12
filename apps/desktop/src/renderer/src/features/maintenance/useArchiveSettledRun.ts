@@ -237,6 +237,24 @@ export function archiveSettledArchiving(state: ArchiveSettledState): boolean {
   return state.phase === "running" && !state.run.archivingDone;
 }
 
+export type ThreadMaintenanceAccess = {
+  /** File → Thread Maintenance…: this machine's scan and run. */
+  canMaintainThreads: boolean;
+  /** The sidebar's Archive Settled, which a window fronting a peer offers
+   * too: it archives the peer's threads through the peer. */
+  canArchiveSettled: boolean;
+  /** The peer this window fronts, whose own threads use `backends`. */
+  windowInstanceId?: string;
+};
+
+/** What this window offers. Thread maintenance works on this machine's
+ * threads, so a window fronting a peer has only Archive Settled. */
+export function threadMaintenanceAccess(scanAvailable: boolean): ThreadMaintenanceAccess {
+  const target = readRendererFederationTarget();
+  if (!target) return { canMaintainThreads: scanAvailable, canArchiveSettled: scanAvailable };
+  return { canMaintainThreads: false, canArchiveSettled: true, windowInstanceId: target.instanceId };
+}
+
 /**
  * App's half of Archive Settled in Thread Maintenance: the run, the launcher
  * that starts a sidebar request's search, the reset when the session ends,
@@ -245,15 +263,7 @@ export function archiveSettledArchiving(state: ArchiveSettledState): boolean {
  */
 export function useThreadMaintenanceArchiveSettled(
   threadMaintenance: ThreadMaintenanceSessionController,
-  access: {
-    /** File → Thread Maintenance…: this machine's scan and run. */
-    canMaintainThreads: boolean;
-    /** The sidebar's Archive Settled, which a window fronting a peer offers
-     * too: it archives the peer's threads through the peer. */
-    canArchiveSettled: boolean;
-    /** The peer this window fronts, whose own threads use `backends`. */
-    windowInstanceId?: string;
-  },
+  access: ThreadMaintenanceAccess,
   /** The shell's thread navigation, passed whole to keep the shell small. */
   navigation: {
     threads: readonly NavigationThreadSummary[];

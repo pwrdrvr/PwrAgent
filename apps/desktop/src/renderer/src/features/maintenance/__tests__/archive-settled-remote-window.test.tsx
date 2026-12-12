@@ -9,7 +9,7 @@ import { useThreadNavigation } from "../../../lib/useThreadNavigation";
 import { ARCHIVE_SETTLED_AGE_OPTIONS } from "../../navigation/archive-settled";
 import { archiveSettledStatus } from "../ArchiveSettledView";
 import { useThreadMaintenanceSession } from "../thread-maintenance-session";
-import { useThreadMaintenanceArchiveSettled } from "../useArchiveSettledRun";
+import { threadMaintenanceAccess, useThreadMaintenanceArchiveSettled } from "../useArchiveSettledRun";
 
 /**
  * Archive Settled in a window fronting a peer. The sidebar's Archive Settled
@@ -92,10 +92,8 @@ describe("Archive Settled session in a peer's window", () => {
     const hook = renderHook(() => {
       const navigation = useThreadNavigation(api);
       const session = useThreadMaintenanceSession();
-      // As App derives it for a window whose target is PEER.
-      const settled = useThreadMaintenanceArchiveSettled(session, {
-        canMaintainThreads: false, canArchiveSettled: true, windowInstanceId: PEER.instanceId,
-      }, { threads: THREADS, directories: [PROJECT], archiveThreads: navigation.archiveThreads }, [CODEX]);
+      // App's own derivation, in a window whose target is PEER.
+      const settled = useThreadMaintenanceArchiveSettled(session, threadMaintenanceAccess(true), { threads: THREADS, directories: [PROJECT], archiveThreads: navigation.archiveThreads }, [CODEX]);
       return { session, settled };
     });
     const flush = () => act(async () => { for (let i = 0; i < 6; i += 1) await Promise.resolve(); });
@@ -105,6 +103,14 @@ describe("Archive Settled session in a peer's window", () => {
     });
     return { hook, requested, replies, flush, report };
   }
+
+  it("offers Archive Settled but not Thread maintenance in a peer's window", () => {
+    expect(threadMaintenanceAccess(true)).toEqual({ canMaintainThreads: true, canArchiveSettled: true });
+    windowGlobal.__pwragentFederationTarget = PEER;
+    expect(threadMaintenanceAccess(true)).toEqual({
+      canMaintainThreads: false, canArchiveSettled: true, windowInstanceId: PEER.instanceId,
+    });
+  });
 
   it("opens no Thread maintenance session of its own", async () => {
     const { hook, flush } = renderPeerWindow();
