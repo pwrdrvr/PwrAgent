@@ -374,6 +374,27 @@ function formatTrackerSync(evaluatedAt: number): string {
   return /^\d+[mhd]$/.test(relative) ? `Synced ${relative} ago` : `Synced ${relative}`;
 }
 
+/**
+ * Each tracker's own sync line. The loop's last evaluation counts as a sync
+ * only for a source whose read did not fail on it; a failed Linear or Jira
+ * read says so instead of borrowing the evaluation time.
+ */
+export function factoryTrackerSyncLabels(
+  snapshot: Pick<FactoryDeliveryLoopSnapshot, "lastTick" | "linearReadFailed" | "atlassianReadFailed">,
+): Partial<Record<FactoryTrackerKind, string>> {
+  const evaluatedAt = snapshot.lastTick?.evaluatedAt;
+  const synced = evaluatedAt ? formatTrackerSync(evaluatedAt) : undefined;
+  const labels: Partial<Record<FactoryTrackerKind, string>> = {};
+  for (const kind of FACTORY_TRACKER_KINDS) {
+    const failed = kind === "linear" ? snapshot.linearReadFailed
+      : kind === "atlassian" ? snapshot.atlassianReadFailed
+        : false;
+    const label = failed ? "Last read failed" : synced;
+    if (label) labels[kind] = label;
+  }
+  return labels;
+}
+
 function formatIssueBacklogDetails(
   issue: FactoryDeliveryLoopIssueInput,
   loopProjectLabel: string | undefined,
@@ -924,8 +945,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       local: activeLoopProject?.label ? `${activeLoopProject.label} to-dos` : "This project's to-dos",
     };
   }, [activeLoopProject, activeLoopSnapshot, linearOptions]);
-  const trackerSyncedAt = activeLoopSnapshot?.lastTick?.evaluatedAt;
-  const trackerSyncLabel = trackerSyncedAt ? formatTrackerSync(trackerSyncedAt) : undefined;
+  const trackerSyncLabels = useMemo(
+    () => (activeLoopSnapshot ? factoryTrackerSyncLabels(activeLoopSnapshot) : {}),
+    [activeLoopSnapshot],
+  );
   const hasAside = Boolean(activeLoopSnapshot || loopAuthoritySummary);
   const showMultiRepoPills = scope === "all"
     || (selectedProjectKeys !== undefined && selectedProjectKeys.size > 1)
@@ -2228,7 +2251,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 watchedTrackers={watchedTrackers}
                 disabled={Boolean(deliveryLoopBusy) || !onDeliveryLoopCommand}
                 scopeLabels={trackerScopeLabels}
-                syncLabel={trackerSyncLabel}
+                syncLabels={trackerSyncLabels}
                 redMainOn={redMainOn}
                 onToggleTracker={handleToggleTracker}
                 onToggleRedMain={handleToggleRedMain}

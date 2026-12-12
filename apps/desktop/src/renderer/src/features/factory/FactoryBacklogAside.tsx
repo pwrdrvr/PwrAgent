@@ -110,7 +110,8 @@ export function FactoryTrackersCard(props: {
   watchedTrackers: readonly FactoryTrackerKind[];
   disabled: boolean;
   scopeLabels: Partial<Record<FactoryTrackerKind, string>>;
-  syncLabel?: string;
+  /** Each source's own read status; a source without one shows no sync time. */
+  syncLabels: Partial<Record<FactoryTrackerKind, string>>;
   redMainOn: boolean;
   onToggleTracker: (kind: FactoryTrackerKind) => void;
   onToggleRedMain: () => void;
@@ -193,7 +194,7 @@ export function FactoryTrackersCard(props: {
               icon={trackerIcon(kind)}
               name={name}
               scope={scope}
-              sync={on && switchable ? props.syncLabel : undefined}
+              sync={on && switchable ? props.syncLabels[kind] : undefined}
               action={action}
             >
               {detail}
@@ -206,7 +207,6 @@ export function FactoryTrackersCard(props: {
               key="confluence"
               scope={snapshot.atlassianPrdScope}
               site={snapshot.config.atlassianSite}
-              sync={props.syncLabel}
             />,
           ];
         })}

@@ -3717,6 +3717,35 @@ it("I5: a raised Factory window restores the held view when main says it is read
   expect(JSON.parse(window.localStorage.getItem("pwragent.factory.viewPreferences")!)).toMatchObject({ scope: birchKey });
 });
 
+it("I5: the restore closes an overlay opened during the Settings detour so the held place is visible", async () => {
+  const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+  const ready: Array<() => void> = [];
+  const onFactorySettingsRestoreReady = vi.fn((callback: () => void) => {
+    ready.push(callback);
+    return () => {
+      ready.splice(ready.indexOf(callback), 1);
+    };
+  });
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore, onFactorySettingsRestoreReady });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+  });
+  await click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+  expect(screen.getByRole("dialog")).toBeVisible();
+
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "backlog" });
+  await act(async () => { ready[0]!(); });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
 it("I5: coming back from Settings restores the held project and view on mount and on window focus", async () => {
   const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
   const birchKey = birchWindowApi({ takeFactorySettingsRestore });

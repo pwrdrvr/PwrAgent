@@ -28,7 +28,7 @@ export interface FactoryFleetAdoptableHold {
 /**
  * The Fleet headline and its secondary rows. The headline counts only what is
  * moving (`working`) and what is waiting on the operator (`needsYou`); stale
- * workers, outside threads (adoptable, watched or idle), held issues, and the
+ * workers, outside threads (adoptable, watched, idle or offline), held issues, and the
  * refinery are context that the popover lists but the headline never adds.
  */
 export interface FactoryFleetHeadline {
@@ -40,6 +40,8 @@ export interface FactoryFleetHeadline {
   stale: number;
   watching: FactoryDeliveryLoopExternalThread[];
   idle: FactoryDeliveryLoopExternalThread[];
+  /** Outside threads whose owner is unreachable; never reported as idle. */
+  offline: FactoryDeliveryLoopExternalThread[];
   held: number;
 }
 
@@ -52,6 +54,7 @@ export function deriveFactoryFleetHeadline(params: {
   const adoptable: FactoryFleetAdoptableHold[] = [];
   const watching: FactoryDeliveryLoopExternalThread[] = [];
   const idle: FactoryDeliveryLoopExternalThread[] = [];
+  const offline: FactoryDeliveryLoopExternalThread[] = [];
   const claimedKeys = new Set<string>();
   for (const thread of params.outsideThreads ?? []) {
     const keys = thread.adoptableIssueKeys.filter((key) => !claimedKeys.has(key));
@@ -60,6 +63,8 @@ export function deriveFactoryFleetHeadline(params: {
       adoptable.push({ thread, issueKeys: keys });
     } else if (thread.status === "active") {
       watching.push(thread);
+    } else if (thread.status === "offline") {
+      offline.push(thread);
     } else {
       idle.push(thread);
     }
@@ -74,6 +79,7 @@ export function deriveFactoryFleetHeadline(params: {
     stale: counts.stale,
     watching,
     idle,
+    offline,
     held: Math.max(0, params.heldCount ?? 0),
   };
 }
@@ -85,6 +91,19 @@ const WORKER_TONE: Record<FactoryWorkerState, FactoryStatusMarkTone> = {
 };
 
 const POPOVER_LIST_LIMIT = 5;
+
+/** "3 other threads in scope: 2 are idle and 1 is offline. They aren’t counted above." */
+export function describeQuietOutsideThreads(idle: number, offline: number): string {
+  const verb = (count: number) => (count === 1 ? "is" : "are");
+  const total = idle + offline;
+  const lead = `${total} other ${total === 1 ? "thread" : "threads"} in scope`;
+  const states = idle > 0 && offline > 0
+    ? `: ${idle} ${verb(idle)} idle and ${offline} ${verb(offline)} offline`
+    : offline > 0
+      ? ` ${verb(offline)} offline`
+      : ` ${verb(idle)} idle`;
+  return `${lead}${states}. They aren’t counted above.`;
+}
 
 export interface FactoryFleetHealthStripProps {
   fleet: FactoryFleetHealth;
@@ -422,12 +441,9 @@ export function FactoryFleetPopover(props: {
         </section>
       ) : null}
 
-      {headline.idle.length > 0 ? (
+      {headline.idle.length + headline.offline.length > 0 ? (
         <div className="factory-toolbar-popover__foot factory-fleet-health__foot">
-          <span>
-            {headline.idle.length} other {headline.idle.length === 1 ? "thread" : "threads"} in scope{" "}
-            {headline.idle.length === 1 ? "is" : "are"} idle. They aren’t counted above.
-          </span>
+          <span>{describeQuietOutsideThreads(headline.idle.length, headline.offline.length)}</span>
           {onReviewOutside ? (
             <button type="button" className="factory-link-btn" onClick={onReviewOutside}>
               Show

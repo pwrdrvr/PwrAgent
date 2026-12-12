@@ -592,6 +592,48 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(screen.getByRole("button", { name: /Setup 1\/5/ })).toBeVisible();
   });
 
+  it("I5: coming back from Settings reopens the held project's guided setup step after Factory moved elsewhere", async () => {
+    const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
+    const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+    const ready: Array<() => void> = [];
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [project],
+      readFactoryProject: async () => makeEmptyProjection(project.key),
+      readFactoryLocalItems: async () => [],
+      factoryDeliveryLoop: vi.fn(async (_cmd: FactoryDeliveryLoopCommand) => ({
+        ...makeDryRunSnapshot(project.key),
+        config: { ...makeDryRunSnapshot(project.key).config, enrolled: false, enabledTrackers: ["local"] },
+        configSources: { trackers: "profile", redMain: "default" },
+      })),
+      openFactoryThread: async () => {},
+      takeFactorySettingsRestore,
+      onFactorySettingsRestoreReady: (callback: () => void) => {
+        ready.push(callback);
+        return () => {
+          ready.splice(ready.indexOf(callback), 1);
+        };
+      },
+    });
+    render(<FactoryWindow />);
+    // The first unfinished step opens by default; Connect was pressed on a later one.
+    await screen.findByTestId("factory-setup-step-workflow");
+    expect(screen.queryByTestId("factory-setup-step-authority")).toBeNull();
+
+    // During the Settings detour the operator moved Factory to the Board.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /^Board/ }));
+    });
+    expect(screen.queryByTestId("factory-setup-step-workflow")).toBeNull();
+
+    takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: project.key, view: "queue", step: "authority" });
+    await act(async () => { ready[0]!(); });
+    await waitFor(() => {
+      expect(screen.getByTestId("factory-setup-step-authority")).toBeVisible();
+    });
+    expect(screen.getByRole("tab", { name: /^Queue/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByTestId("factory-setup-step-workflow")).toBeNull();
+  });
+
   it("requires a new dry-run approval after a saved workflow or intake scope changes", () => {
     const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
     const snapshot = makeDryRunSnapshot(project.key);
