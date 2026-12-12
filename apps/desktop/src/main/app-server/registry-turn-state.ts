@@ -17,11 +17,11 @@ import {
   type CodexStatusObservation,
   type CodexThreadActivity,
   type CodexThreadActivityEvent,
-  type ReviewAdmission,
   type ReviewChildLink,
   type CodexOperationPatch,
   type CodexOperationReceipt,
 } from "./codex-thread-activity";
+import { ReviewAdmissionQueue, type ReviewAdmission } from "./review-admission-queue";
 import { buildActiveTurnKey, buildActiveTurnModeKey, parseActiveTurnKey, parseThreadTurnKeyBody } from "./thread-turn-keys";
 
 type TurnIdentity = { backend: AppServerBackendKind; threadId: string; turnId: string };
@@ -38,6 +38,7 @@ export type CodexStartDeliveryReceipt = Readonly<{ threadId: string; turnId: str
 
 /** In-memory activity owner, constructed by the owner composition root. */
 export class RegistryTurnState {
+  readonly reviewQueue = new ReviewAdmissionQueue();
   private readonly activities = new Map<string, CodexThreadActivity>();
   private readonly otherProviderReviewActivities = new Map<string, {
     backend: Exclude<AppServerBackendKind, "codex">; threadId: string; state: CodexThreadActivity;
@@ -91,7 +92,7 @@ export class RegistryTurnState {
     const forget = next.phase === "idle" && next.statusWatermark === 0 && next.lifecycleStatusWatermark === 0
       && next.listingStatusWatermark === 0 && !next.observation
       && next.turns.length === 0 && next.operations.length === 0 && next.deliveries.length === 0
-      && next.origins.length === 0 && next.admissions.length === 0 && next.reviewStarts.length === 0
+      && next.origins.length === 0 && next.reviewStarts.length === 0
       && next.liveReviews.length === 0 && next.reviewChildren.length === 0;
     if (forget) this.activities.delete(threadId);
     else this.activities.set(threadId, next);
@@ -516,11 +517,6 @@ export class RegistryTurnState {
     }
   }
 
-  private reviewActivities() {
-    return [...this.activities].map(([threadId, state]) => ({ backend: "codex" as AppServerBackendKind, threadId, state }))
-      .concat([...this.otherProviderReviewActivities.values()]);
-  }
-
   private reviewTransition(identity: { backend: AppServerBackendKind; threadId: string }, event: CodexThreadActivityEvent): void {
     if (identity.backend === "codex") this.transition(identity.threadId, event);
     else {
@@ -535,11 +531,12 @@ export class RegistryTurnState {
     return backend === "codex" ? this.codex(threadId)
       : this.otherProviderReviewActivities.get(buildThreadIdentityKey(backend, threadId))?.state ?? this.emptyActivity;
   }
+
   reviewAdmissionsForThread(thread: ReviewStartOwner): readonly ReviewAdmission[] {
-    return this.reviewActivity(thread).admissions;
+    return this.reviewQueue.list(thread);
   }
-  reviewAdmissions(): PendingReviewStartRecord[] { return this.reviewActivities().flatMap(({ state }) => state.admissions); }
-  reviewAdmission(id: string): PendingReviewStartRecord | undefined { return this.reviewAdmissions().find(admission => admission.pendingReviewId === id); }
+  reviewAdmissions(): PendingReviewStartRecord[] { return this.reviewQueue.list(); }
+  reviewAdmission(id: string): PendingReviewStartRecord | undefined { return this.reviewQueue.get(id); }
   setReviewAdmission(record: PendingReviewStartRecord): void {
     let admission: ReviewAdmission;
     if (record.status === "started") {
@@ -549,7 +546,7 @@ export class RegistryTurnState {
       if (record.error === undefined) throw new Error("A refused review admission requires its reason");
       admission = { ...record, status: record.status, error: record.error };
     } else admission = { ...record, status: record.status };
-    this.reviewTransition(record, { type: "reviewAdmission", admission });
+    this.reviewQueue.set(admission);
   }
 
   beginReviewStart({ backend, threadId }: ReviewStartOwner): ReviewStartOwner {

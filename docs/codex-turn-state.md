@@ -116,7 +116,7 @@ activity records; sequence fences and request/history evidence are retained.
 
 | Phase | Required evidence | Admission projection |
 | --- | --- | --- |
-| `idle` | Status high-water mark, request receipts, causal origins and review admission history can remain. | Available. |
+| `idle` | Status high-water mark, request receipts and causal origins can remain. | Available. |
 | `reserved` | Request owner and operation kind, or the owner of an accepted compaction. | Busy; ignoring a start reservation does not ignore an accepted compaction. |
 | `started`, execution | Primary turn ID and execution mode; all owned turns retain their individual correlations. | Busy. |
 | `started`, provider | Provider status is active, including discovered turns without a local ID. | Busy. |
@@ -159,10 +159,21 @@ and interrupt order without secondary mutable Codex indexes.
 
 Claude and ACP registration and causal-origin state remain separate from the
 Codex activity map, inside the same owner used by shared readers. Their existing
-registration/deletion behavior is preserved. Shared review admission uses the
-same reducer and keeps provider identity explicit; non-Codex review data cannot
-enter the Codex map. The process-wide voice lease count and app restart gate
+registration/deletion behavior is preserved. The process-wide voice lease count and app restart gate
 remain registry-owned because neither is per-thread Codex activity.
+
+`RegistryTurnState.reviewQueue` owns review admission for every provider.
+The queue indexes receipts by ID and scopes idempotency keys by backend,
+thread and requester (agent or operator). Only live reviews contribute to
+activity. Scheduled requests share a binding to the turn they await, so a
+handoff can move the remaining queue without rewriting each receipt. Reads
+return snapshots in admission order and a drain skips settled history.
+
+A claim moves the head from scheduled to starting before provider admission.
+If another turn wins during preparation, the head returns to scheduled in
+its original position. Started, failed and cancelled receipts are final.
+When the provider finishes before acknowledging the start, the owner applies
+that outcome to the remaining requests once their turn ID is known.
 
 Historical review card metadata remains with `ManagedReviewService`, including
 the shared usage metadata updated by the sub-agent monitor. It does not decide

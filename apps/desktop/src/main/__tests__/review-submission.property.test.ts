@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { claimAgentReviewBudget, type AgentReviewBudget } from "@pwragent/owner-core/agent-review-admission";
 import type {
   AppServerPendingRequestNotification,
   AppServerReviewPullRequestSnapshot,
@@ -238,22 +239,42 @@ describe("agent review submission", () => {
       }));
   });
 
-  it("bounds automatic review starts even as each CI wake names a different commit", async () => {
-    await fc.assert(fc.asyncProperty(
+  it("charges distinct immutable commit diffs to the same automatic review budget", () => {
+    fc.assert(fc.property(
       fc.uniqueArray(fc.integer({ min: 1, max: 100 }), { minLength: 4, maxLength: 7 }),
-      async (commits) => await withReviewOwner(async (owner) => {
+      (commits) => {
+        let budget: AgentReviewBudget | undefined;
         for (const [index, value] of commits.entries()) {
-          const turn = await owner.start("automation", {
-            kind: "watch", prKey: pullRequest.prKey, prNumber: pullRequest.number, headSha: commit(value).sha, outcome: "success",
+          const next = claimAgentReviewBudget(budget, {
+            ...thread, turnId: `wake-${index}`, diff: immutableReviewDiffHash({ ...thread, target: commit(value) }),
           });
-          const accepted = await owner.ask(turn, commit(value), `call-${index}`);
-          await owner.complete(turn);
-          if (accepted) await owner.complete(`review-${owner.providerStarts()}`);
+          if (index >= 3) {
+            expect(next).toBe("limit");
+          } else {
+            if (typeof next === "string") throw new Error(`Review ${index + 1} refused: ${next}`);
+            expect(next.attempts).toHaveLength(index + 1);
+            budget = next;
+          }
         }
-        // New call IDs, turn IDs and commit SHAs cannot extend an autonomous run.
-        expect(owner.providerStarts()).toBe(3);
-      }),
-    ), { numRuns: 12 });
+      },
+    ));
+  });
+
+  it("bounds automatic review starts even as each CI wake names a different commit", async () => {
+    // Exercise the longest sequence through the real registry once. Vary
+    // the diff identities above without rebuilding the owner for each case.
+    await withReviewOwner(async (owner) => {
+      for (const value of [1, 2, 3, 4, 5, 6, 7]) {
+        const turn = await owner.start("automation", {
+          kind: "watch", prKey: pullRequest.prKey, prNumber: pullRequest.number, headSha: commit(value).sha, outcome: "success",
+        });
+        const accepted = await owner.ask(turn, commit(value), `call-${value}`);
+        await owner.complete(turn);
+        if (accepted) await owner.complete(`review-${owner.providerStarts()}`);
+        expect(accepted).toBe(value <= 3);
+        expect(owner.providerStarts()).toBe(Math.min(value, 3));
+      }
+    });
   });
 
   it("stops the fourth CI wake and lets a new operator turn request another review", async () => {
