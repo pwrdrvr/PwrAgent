@@ -15194,6 +15194,7 @@ class DesktopAppServerService {
           if (hold) appServerLog.debug("Continue After CI held", { threadId: dependency.threadId, reason: hold });
           return hold;
         },
+        endedCiHold: (dependency, endedCi) => this.endedDependencyCiHold(dependency, endedCi),
         recoverCompaction: async (dependency, prompt, canSubmit, admit) => {
           const registry = getDesktopBackendRegistry();
           return await registry.steerCompactionRecovery({
@@ -15211,9 +15212,7 @@ class DesktopAppServerService {
         readPullRequest: async (prUrl) => {
           // An archived thread's PR is no longer polled: its last status lives in the cache.
           await this.loadPrStatusRegistry();
-          const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(prUrl));
-          return ref ? this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(
-            getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))) : undefined;
+          return this.cachedDependencyPr(prUrl);
         },
         notifyPrerequisite: async (target, waits, context) => await this.notifyDependencyPrerequisite(target, waits, context),
         peerMayNameThread: (target) => this.peerNamedThreads.has(target) && hasPeerNoticeOwners(getDesktopFederationRuntime()),
@@ -15459,6 +15458,25 @@ class DesktopAppServerService {
     return { githubEnterpriseHosts: getDesktopSettingsService().resolveGithubEnterpriseHosts() };
   }
 
+  private cachedDependencyPr(prUrl: string): PrStatusRegistryEntry | undefined {
+    const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(prUrl));
+    return ref ? this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(
+      getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))) : undefined;
+  }
+
+  /** One synchronous pass after all stack reads, including those of later conditions. */
+  private endedDependencyCiHold(dependency: ThreadDependency, endedCi: EndedCiPrerequisites): string | undefined {
+    const state = dependency.outcome === "success" ? "satisfied" : "failed";
+    for (const [index, end] of endedCi) {
+      const entry = dependency.evidence[index]!;
+      if (entry.state !== state || !entry.prUrl) continue;
+      const current = evaluateEndedPr(entry, end, entry.prUrl, this.cachedDependencyPr(entry.prUrl), Date.now());
+      if (current?.state !== entry.state || current.reason !== entry.reason || current.headSha !== entry.headSha) {
+        return "Waiting for current CI evidence for the ended prerequisite";
+      }
+    }
+  }
+
   private async dependencyCiHold(dependency: ThreadDependency, endedCi: EndedCiPrerequisites): Promise<string | undefined> {
     const state = dependency.outcome === "success" ? "satisfied" : "failed";
     for (const [index, entry] of dependency.evidence.entries()) {
@@ -15476,19 +15494,13 @@ class DesktopAppServerService {
           if (hold) return hold;
         }
       } else if ((condition.when === "ci_passed" || condition.when === "merge_build") && entry.prUrl) {
-        const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(entry.prUrl));
-        const fresh = ref && this.prStatusRegistry.get(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }));
-        const end = endedCi.get(index);
-        if (end) {
-          // An archived worker no longer polls. Recheck its final decision,
-          // including a failure with no cached PR, against the latest registry.
-          const current = evaluateEndedPr(entry, end, entry.prUrl, fresh, Date.now());
-          if (current?.state !== entry.state || current.reason !== entry.reason || current.headSha !== entry.headSha) {
-            return "Waiting for current CI evidence for the ended prerequisite";
-          }
-          if (!fresh) continue;
-        } else {
-          if (!fresh) return "Waiting for fresh CI status for the prerequisite PR";
+        const fresh = this.cachedDependencyPr(entry.prUrl);
+        if (!fresh) {
+          // An ended prerequisite can have a final failure with no cached PR.
+          if (endedCi.has(index)) continue;
+          return "Waiting for fresh CI status for the prerequisite PR";
+        }
+        if (!endedCi.has(index)) {
           if (entry.headSha !== fresh.pr.headSha) return "Waiting for CI evidence for the prerequisite PR's current head";
           if (condition.when === "ci_passed") {
             const current = evaluateCondition(condition, { turns: [], prs: [fresh] }, Date.now(),
@@ -15504,6 +15516,7 @@ class DesktopAppServerService {
         }
       }
     }
+    return this.endedDependencyCiHold(dependency, endedCi);
   }
 
   /**

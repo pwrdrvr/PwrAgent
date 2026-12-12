@@ -149,6 +149,8 @@ type Options = {
   }>;
   changed(dependency: ThreadDependency): Promise<void>;
   stackHold?: (dependency: ThreadDependency, endedCi: EndedCiPrerequisites) => Promise<string | undefined>;
+  /** Repeat the in-memory evidence check after settlement or reminder preparation yields. */
+  endedCiHold?: (dependency: ThreadDependency, endedCi: EndedCiPrerequisites) => string | undefined;
   canDispatch?: (dependency: ThreadDependency) => boolean;
   /**
    * The thread or a local ancestor is settled. Conditions naming it resolve
@@ -1530,7 +1532,10 @@ export class ThreadDependencyCoordinator {
     const quiet = success && item.wakeOn === "failure";
     const outcome = success ? "success" : failure ? "failure" : staleOnly && item.status === "ready" ? item.outcome : undefined;
     const evaluated = { ...item, conditions, evidence, outcome };
-    const holdReason = hasCi && (success || failure) ? await this.options.stackHold?.(evaluated, endedCi) : undefined;
+    let holdReason = hasCi && (success || failure) ? await this.options.stackHold?.(evaluated, endedCi) : undefined;
+    if (quiet && !holdReason && endedCi.size) {
+      holdReason = await this.settlementHold(evaluated, endedCi) ?? this.endedDeliveryHold(evaluated, endedCi);
+    }
     const held = Boolean(holdReason);
     const next: ThreadDependency = {
       ...item, conditions, evidence: persistedEvidence,
@@ -1564,7 +1569,7 @@ export class ThreadDependencyCoordinator {
     // A card needs no idle consumer: it starts no turn.
     if (threadDependencyDeliveryTarget(current) === "operator") {
       await note();
-      return this.remind(current);
+      return this.remind(current, endedCi);
     }
     // CI wakes stay in this coordinator while busy so it can refresh evidence.
     if (this.busyConsumers.has(identity(current))) return note(BUSY_ADMISSION);
@@ -1591,13 +1596,8 @@ export class ThreadDependencyCoordinator {
         backend: claim.backend, threadId: claim.threadId,
         ...(hasCi && this.options.stackHold ? { canAdmit: async () => {
           admissionHold = await this.options.stackHold?.(claim, endedCi);
-          // Restore can race claim publication or a stack read. An active
-          // prerequisite must never inherit the archive freshness exception.
-          for (const [index, end] of endedCi) {
-            if (end === "archived" && !this.options.store.isConsumerArchived(claim.conditions[index]!)) {
-              admissionHold = "Rechecking CI after the prerequisite was restored.";
-              break;
-            }
+          if (!admissionHold && endedCi.size) {
+            admissionHold = await this.settlementHold(claim, endedCi) ?? this.endedDeliveryHold(claim, endedCi);
           }
           return !admissionHold;
         } } : {}),
@@ -1760,7 +1760,14 @@ export class ThreadDependencyCoordinator {
     // A merged PR's build is followed by its URL, not through the thread.
     if (condition.when === "merge_build" && entry.state === "waiting" && entry.reason === MERGE_BUILD_WAITING_REASON) return entry;
     const prUrl = entry.prUrl ?? condition.prUrl ?? previous?.prUrl;
-    const known = prUrl ? await this.options.readPullRequest?.(this.canonicalizePrUrl(prUrl)).catch(() => undefined) : undefined;
+    let known: DependencyThreadSnapshot["prs"][number] | undefined;
+    try {
+      if (prUrl) known = await this.options.readPullRequest?.(this.canonicalizePrUrl(prUrl));
+    } catch {
+      // A failed load says nothing about whether the durable cache contains
+      // a PR. Keep its identity for the next event or reconciliation.
+      return { ...entry, prUrl, state: "waiting", observedAt: now, reason: "Prerequisite PR status is unavailable" };
+    }
     const decision = evaluateEndedPr(entry, end, prUrl, known, now);
     if (condition.when === "merge_build" && known && decision?.state === "satisfied") {
       this.mergeBuildPrs.set(known.pr.url, known.pr);
@@ -1807,16 +1814,48 @@ export class ThreadDependencyCoordinator {
     }
   }
 
+  /** Undo, pinning or a new turn can reverse settlement while a claim is published. */
+  private async settlementHold(item: ThreadDependency, endedCi: EndedCiPrerequisites): Promise<string | undefined> {
+    const state = item.outcome === "success" ? "satisfied" : "failed";
+    const checked = new Set<string>();
+    for (const [index, end] of endedCi) {
+      if (end !== "settled" || item.evidence[index]?.state !== state) continue;
+      const condition = item.conditions[index]!;
+      const key = identity(condition);
+      if (checked.has(key)) continue;
+      checked.add(key);
+      if (!await this.options.isPrerequisiteSettled?.(condition).catch(() => false)) {
+        return "Rechecking CI after settlement changed.";
+      }
+    }
+  }
+
+  /** Check archive and registry state synchronously after the last asynchronous read. */
+  private endedDeliveryHold(item: ThreadDependency, endedCi: EndedCiPrerequisites): string | undefined {
+    const state = item.outcome === "success" ? "satisfied" : "failed";
+    for (const [index, end] of endedCi) {
+      if (end === "archived" && item.evidence[index]?.state === state
+        && !this.options.store.isConsumerArchived(item.conditions[index]!)) {
+        return "Rechecking CI after the prerequisite was restored.";
+      }
+    }
+    return this.options.endedCiHold?.(item, endedCi);
+  }
+
   /**
    * Operator delivery. The card insert and the ready→delivered
    * compare-and-swap commit in one transaction, so a lost claim raises no
    * card and a crash leaves either both or neither. There is no uncertain
    * dispatching state to review, unlike a backend turn.
    */
-  private async remind(current: ThreadDependency): Promise<void> {
+  private async remind(current: ThreadDependency, endedCi: EndedCiPrerequisites): Promise<void> {
     const delivery = this.options.operatorTodos;
     if (!delivery) return;
     const placement = await delivery.prepare(current).catch((): DependencyTodoPlacement => ({}));
+    if (endedCi.size) {
+      const hold = await this.settlementHold(current, endedCi) ?? this.endedDeliveryHold(current, endedCi);
+      if (hold) return this.noteAdmission(current, hold);
+    }
     let raised: { todo: ThreadTodo; dependency: ThreadDependency } | undefined;
     try {
       raised = this.options.store.transaction(() => {
