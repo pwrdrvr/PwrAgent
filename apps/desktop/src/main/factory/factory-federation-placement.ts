@@ -817,7 +817,7 @@ export function createFactoryFederationPlacementService(
         // reconnects or the lease expires past TTL + grace.
         return {
           kind: "abandoned",
-          reason: `Executing peer '${lease.hostLabel ?? lease.hostInstanceId}' is ${peer?.status ?? "not enrolled"}.`,
+          reason: `Executing peer '${lease.hostLabel ?? peer?.label ?? "Unknown peer"}' is ${peer?.status ?? "not enrolled"}.`,
           clearOwningThread: false,
         };
       }

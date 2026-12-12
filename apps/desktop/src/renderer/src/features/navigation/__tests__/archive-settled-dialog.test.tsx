@@ -7,6 +7,8 @@ import { THREAD_SETTLE_FEDERATION_CAPABILITY } from "@pwragent/shared/contracts/
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { tabEscapes } from "../../../test/tab-walk";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { ARCHIVE_SETTLED_AGE_OPTIONS } from "../archive-settled";
+import { ArchiveSettledDialog } from "../ArchiveSettledDialog";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 import { buildLargeDirectoryFixture } from "./fixtures/directory-performance";
 
@@ -191,6 +193,46 @@ describe("Archive Settled menu and confirmation dialog", () => {
     expect(screen.getByRole("dialog")).toBe(second);
   });
 
+  it("makes no age claim after losing the directory between pages", async () => {
+    const getNavigationQueryPage = vi.fn().mockResolvedValueOnce({
+      protocol: 2, generation: "g1", ownerEpoch: "e1", coverage: { state: "complete" },
+      entries: [{ row: { id: "a", source: "codex", settledAt: BASE_NOW - 60 * DAY_MS } }],
+      complete: false, nextCursor: "next",
+    }).mockRejectedValueOnce(new Error("Federation peer peer disconnected."));
+    vi.stubGlobal("pwragent", { getNavigationQueryPage });
+    try {
+      render(<ArchiveSettledDialog directory={{ key: "project", label: "Project 1" }}
+        option={ARCHIVE_SETTLED_AGE_OPTIONS[1]!} now={BASE_NOW} loadedThreads={[]} canArchive={() => true}
+        archive={vi.fn()} onClose={vi.fn()} />);
+      const dialog = within(screen.getByRole("dialog"));
+      expect(await dialog.findByText("No settled threads to archive in Project 1.")).toBeInTheDocument();
+      expect(getNavigationQueryPage).toHaveBeenCalledTimes(2);
+      expect(dialog.queryByRole("alert")).toBeNull();
+      expect(dialog.queryByRole("button", { name: /^Archive / })).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not claim a thread stayed when the archive reply was lost", async () => {
+    const fixture = buildLargeDirectoryFixture({
+      pinnedThreadsPerDirectory: 1, unpinnedThreadsPerDirectory: 2, directoryThreadsCollapsed: false,
+    });
+    const thread = fixture.threads[2]!;
+    thread.settledAt = BASE_NOW - 60 * DAY_MS;
+    render(<ArchiveSettledDialog directory={fixture.directories[0]!}
+      option={ARCHIVE_SETTLED_AGE_OPTIONS[1]!} now={BASE_NOW} loadedThreads={[thread]} canArchive={() => true}
+      archive={async ([row], _, reporter) => {
+        reporter.failed(row!, "Federation peer peer disconnected.");
+        return 0;
+      }} onClose={vi.fn()} />);
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(await dialog.findByRole("button", { name: "Archive 1 thread" }));
+    expect(await dialog.findByText(/unconfirmed/i)).toBeInTheDocument();
+    expect(dialog.queryByText(/remains? in Settled/)).toBeNull();
+    expect(dialog.queryByRole("alert")).toBeNull();
+  });
+
   it("shows empty state when no settled threads match the chosen age filter", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(BASE_NOW);
@@ -225,7 +267,7 @@ describe("Archive Settled menu and confirmation dialog", () => {
 
     const dialog = await screen.findByRole("dialog");
     await vi.waitFor(() => {
-      expect(within(dialog).getByText("No settled threads in Project 1 are older than 30 days.")).toBeInTheDocument();
+      expect(within(dialog).getByText("No settled threads to archive in Project 1.")).toBeInTheDocument();
     });
     expect(within(dialog).queryByRole("button", { name: /^Archive / })).toBeNull();
   });

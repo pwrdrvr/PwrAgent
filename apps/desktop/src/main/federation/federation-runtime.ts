@@ -341,6 +341,7 @@ import {
   isFederationInstanceId,
   isFederationEventClass,
   formatFederationPeerDisplayLabel,
+  formatFederationPeerShortDisplayLabel,
   formatFederationPeerTargetLabels,
   isRemoteFederationTarget,
   type FederationRemoteTarget,
@@ -720,9 +721,9 @@ const log = getMainLogger("pwragent:federation-runtime");
 export class FederationNavigationUpgradeRequiredError extends Error {
   readonly code = "navigation_upgrade_required";
 
-  constructor(instanceId: FederationInstanceId) {
+  constructor(label: string) {
     super(
-      `Federation peer ${instanceId} does not support bounded navigation reads. Upgrade that peer before browsing its threads.`,
+      `${label} does not support bounded navigation reads. Upgrade that peer before browsing its threads.`,
     );
     this.name = "FederationNavigationUpgradeRequiredError";
   }
@@ -732,12 +733,6 @@ export class FederationNavigationUpgradeRequiredError extends Error {
 function peerThreadPullRequestMergeDeps() {
   return desktopThreadPullRequestMergeDeps(async (thread) => await getDesktopBackendRegistry()
     .refreshOwnedThreadPullRequests({ backend: thread.backend, threadId: thread.threadId, trigger: "user" }));
-}
-
-function navigationUpgradeRequired(
-  instanceId: FederationInstanceId,
-): FederationNavigationUpgradeRequiredError {
-  return new FederationNavigationUpgradeRequiredError(instanceId);
 }
 
 export function navigationWireResponseThreadCount(
@@ -2504,17 +2499,17 @@ export class DesktopFederationRuntime {
     target: FederationRemoteTarget,
   ): void {
     const id = target.instanceId;
-    if (id === this.localInstanceId) throw new FederationPeerUnavailableError(id);
+    if (id === this.localInstanceId) throw this.peerUnavailable(id);
     const direct = this.router?.getConnection(id);
     const peer = direct ? { status: "connected", navigationQueryProtocol: direct.navigationQueryProtocol }
       : this.navigationPeer(id);
     // Remembered metadata is not a protocol negotiation. During reconnect the
     // peer may still carry the previous process's capabilities.
     if (!peer || peer.status !== "connected") {
-      throw new FederationPeerUnavailableError(target.instanceId);
+      throw this.peerUnavailable(target.instanceId);
     }
     if (peer.navigationQueryProtocol !== 2) {
-      throw navigationUpgradeRequired(target.instanceId);
+      throw this.navigationUpgradeRequired(target.instanceId);
     }
   }
 
@@ -3880,7 +3875,7 @@ export class DesktopFederationRuntime {
           )
         ) {
           throw new Error(
-            `Federation instance ${target.instanceId} does not support binary turn attachments.`,
+            `${this.peerErrorLabel(target.instanceId)} does not support binary turn attachments.`,
           );
         }
         return await prepareOutgoingFederationTurnInput({
@@ -4301,7 +4296,7 @@ export class DesktopFederationRuntime {
         const rpc = this.rpcFor(target);
         const didDisconnect = (): boolean => this.rpcByPeer.get(target.instanceId) !== rpc;
         return { rpc, didDisconnect, send: async (envelope) => {
-          if (didDisconnect()) throw new FederationPeerUnavailableError(target.instanceId);
+          if (didDisconnect()) throw this.peerUnavailable(target.instanceId);
           await this.sendEnvelopeToTargetWithBackpressure(target.instanceId, envelope);
         } };
       },
@@ -4416,7 +4411,7 @@ export class DesktopFederationRuntime {
     }
     const backend = this.remoteBackend(target);
     if (!backend.getNavigationQueryPage) {
-      throw navigationUpgradeRequired(target.instanceId);
+      throw this.navigationUpgradeRequired(target.instanceId);
     }
     const ownerRequest = navigationRequestForOwner(request, target);
     let page: FederationNavigationPageResult;
@@ -4424,7 +4419,7 @@ export class DesktopFederationRuntime {
       page = await backend.getNavigationQueryPage(ownerRequest, rpcOptions);
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
-        throw navigationUpgradeRequired(target.instanceId);
+        throw this.navigationUpgradeRequired(target.instanceId);
       }
       throw error;
     }
@@ -4516,7 +4511,7 @@ export class DesktopFederationRuntime {
     try {
       return await this.remoteBackend(target).markNavigationDirectorySeen(ownerRequest);
     } catch (error) {
-      if (hasFederationErrorCode(error, "method_not_found")) throw navigationUpgradeRequired(target.instanceId);
+      if (hasFederationErrorCode(error, "method_not_found")) throw this.navigationUpgradeRequired(target.instanceId);
       throw error;
     }
   }
@@ -4527,7 +4522,7 @@ export class DesktopFederationRuntime {
     try {
       return await this.remoteBackend(target).removeNavigationDirectory(ownerRequest);
     } catch (error) {
-      if (hasFederationErrorCode(error, "method_not_found")) throw navigationUpgradeRequired(target.instanceId);
+      if (hasFederationErrorCode(error, "method_not_found")) throw this.navigationUpgradeRequired(target.instanceId);
       throw error;
     }
   }
@@ -4539,12 +4534,12 @@ export class DesktopFederationRuntime {
   ): Promise<NavigationLaunchpadConfigResponse> {
     this.assertRemoteNavigationQueryProtocol(target);
     const backend = this.remoteBackend(target);
-    if (!backend.getNavigationLaunchpadConfig) throw navigationUpgradeRequired(target.instanceId);
+    if (!backend.getNavigationLaunchpadConfig) throw this.navigationUpgradeRequired(target.instanceId);
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     try {
       return await backend.getNavigationLaunchpadConfig(ownerRequest, rpcOptions);
     } catch (error) {
-      if (hasFederationErrorCode(error, "method_not_found")) throw navigationUpgradeRequired(target.instanceId);
+      if (hasFederationErrorCode(error, "method_not_found")) throw this.navigationUpgradeRequired(target.instanceId);
       throw error;
     }
   }
@@ -4557,7 +4552,7 @@ export class DesktopFederationRuntime {
     this.assertRemoteNavigationQueryProtocol(target);
     const backend = this.remoteBackend(target);
     if (!backend.getNavigationSelectedDetail) {
-      throw navigationUpgradeRequired(target.instanceId);
+      throw this.navigationUpgradeRequired(target.instanceId);
     }
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     const ownerRef = {
@@ -4572,7 +4567,7 @@ export class DesktopFederationRuntime {
       );
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
-        throw navigationUpgradeRequired(target.instanceId);
+        throw this.navigationUpgradeRequired(target.instanceId);
       }
       throw error;
     }
@@ -4612,7 +4607,7 @@ export class DesktopFederationRuntime {
     this.assertRemoteNavigationQueryProtocol(target);
     const backend = this.remoteBackend(target);
     if (!backend.getNavigationQueueProjection) {
-      throw navigationUpgradeRequired(target.instanceId);
+      throw this.navigationUpgradeRequired(target.instanceId);
     }
     const { federationTarget: _federationTarget, ...ownerRequest } = request;
     const ownerRef = {
@@ -4630,7 +4625,7 @@ export class DesktopFederationRuntime {
       };
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
-        throw navigationUpgradeRequired(target.instanceId);
+        throw this.navigationUpgradeRequired(target.instanceId);
       }
       throw error;
     }
@@ -4642,28 +4637,37 @@ export class DesktopFederationRuntime {
     _selectionOverride?: FederationThreadSelection,
     _rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSnapshot> {
-    throw navigationUpgradeRequired(target.instanceId);
+    throw this.navigationUpgradeRequired(target.instanceId);
   }
 
-  /** Identify a failed navigation action without creating an instance identity or requiring a live connection. */
-  navigationActionOwnerLabel(target?: FederationTarget): string {
+  /** Resolve even a disconnected owner without requiring a live connection
+   * or creating a local identity during startup and shutdown. */
+  peerErrorLabel(id: FederationInstanceId): string {
     try {
-      if (target?.scope === "remote") {
-        const peersById = new Map(this.remotePeerDirectory);
-        if (isAppStateInitialized()) {
-          for (const peer of this.store().listPeers({ includeRevoked: true })) peersById.set(peer.id, peer);
-        }
-        const peer = peersById.get(target.instanceId);
-        return peer ? `${formatFederationPeerDisplayLabel(peer)} (${target.instanceId})` : target.instanceId;
+      const peer = (isAppStateInitialized() ? this.store().getPeer(id) : undefined)
+        ?? this.remotePeerDirectory.get(id);
+      if (peer?.label && peer.label !== id) {
+        return formatFederationPeerShortDisplayLabel({
+          ...peer, shortLabel: this.shortNames.shortLabelFor(id, peer.label),
+        });
       }
-      const label = this.readRuntimeConfig().instanceLabel || defaultInstanceLabel();
-      const instanceId = this.localInstanceId
-        ?? (isAppStateInitialized() ? desktopFederationState.read("instanceId") : undefined);
-      return instanceId ? `${label} (${instanceId}, local)` : `${label} (local)`;
     } catch {
-      if (target?.scope === "remote") return target.instanceId;
-      return this.localInstanceId ? `${this.localInstanceId} (local)` : "local instance";
+      // The profile may already be closed when outstanding requests fail.
     }
+    return "Unknown peer";
+  }
+
+  private navigationUpgradeRequired(id: FederationInstanceId): FederationNavigationUpgradeRequiredError {
+    return new FederationNavigationUpgradeRequiredError(this.peerErrorLabel(id));
+  }
+
+  private peerUnavailable(id: FederationInstanceId): FederationPeerUnavailableError {
+    return new FederationPeerUnavailableError(id, `Federation peer “${this.peerErrorLabel(id)}” is not connected.`);
+  }
+
+  navigationActionOwnerLabel(target?: FederationTarget): string {
+    if (target?.scope === "remote") return this.peerErrorLabel(target.instanceId);
+    return "this machine";
   }
 
   private diagnosticInstanceLabel(instanceId: string): string {
@@ -5191,7 +5195,7 @@ export class DesktopFederationRuntime {
       this.assertRemoteNavigationQueryProtocol(target);
       if (!this.remoteTargetSupportsCapability(target, "thread_grouping")
         || !this.remoteTargetSupportsCapability(target, "archive_subthread_promotion_v1")) {
-        throw new Error(`Archive child promotion is unavailable or denied on ${instanceId}.`);
+        throw new Error(`Archive child promotion is unavailable or denied on ${this.peerErrorLabel(instanceId)}.`);
       }
     }
     const apply = async (instanceId: string, dryRun: boolean) => {
@@ -6498,7 +6502,7 @@ export class DesktopFederationRuntime {
     // replacement must not reuse any selection state from the prior session.
 
     const replacingPeer = this.router?.getConnection(connection.peerId) !== undefined;
-    this.rpcByPeer.get(connection.peerId)?.rejectAll(new FederationPeerUnavailableError(connection.peerId));
+    this.rpcByPeer.get(connection.peerId)?.rejectAll(this.peerUnavailable(connection.peerId));
     this.rpcByPeer.delete(connection.peerId);
     this.checkoutRoster = undefined;
     this.flushSubscriptionsForRoute(connection.peerId);
@@ -6559,12 +6563,7 @@ export class DesktopFederationRuntime {
     // Remote PTY sessions this peer opened get the 10s reap grace; if the
     // peer reconnects first, registerGatewayConnection cancels the reap.
     this.ptyService?.notifyPeerDisconnected(peerId);
-    this.rpcByPeer.get(peerId)?.rejectAll(
-      new FederationPeerUnavailableError(
-        peerId,
-        `Federation peer ${peerId} disconnected.`,
-      ),
-    );
+    this.rpcByPeer.get(peerId)?.rejectAll(this.peerUnavailable(peerId));
     this.rpcByPeer.delete(peerId);
 
   }
@@ -6826,7 +6825,7 @@ export class DesktopFederationRuntime {
       return;
     }
 
-    throw new FederationPeerUnavailableError(targetInstanceId);
+    throw this.peerUnavailable(targetInstanceId);
   }
 
   /**
@@ -6866,7 +6865,7 @@ export class DesktopFederationRuntime {
       return;
     }
 
-    throw new FederationPeerUnavailableError(targetInstanceId);
+    throw this.peerUnavailable(targetInstanceId);
   }
 
   private sendEnvelopeToEventSubscriber(

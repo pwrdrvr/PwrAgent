@@ -26896,8 +26896,8 @@ export class DesktopBackendRegistry {
             ? "stale_target"
             : "peer_unavailable",
           this.federatedThreadControlHandler
-            ? `Thread ${threadId} was not found on federation instance ${instanceId}.`
-            : `Federation routing is unavailable; instance ${instanceId} could not be reached.`,
+            ? `Thread ${threadId} was not found on the selected federation instance.`
+            : "Federation routing is unavailable. The selected instance could not be reached.",
           { backend, instanceId, threadId },
         );
       } else {

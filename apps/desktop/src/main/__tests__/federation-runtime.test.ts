@@ -532,23 +532,19 @@ describe("DesktopFederationRuntime", () => {
     }));
   });
 
-  it("identifies local and disconnected navigation owners and falls back to the exact peer ID", () => {
-    const settings = vi.spyOn(desktopSettingsSingleton, "getDesktopSettingsService").mockReturnValue({
-      readFederationConfig: () => ({ instanceLabel: "Fixture Desktop" }),
-    } as unknown as ReturnType<typeof desktopSettingsSingleton.getDesktopSettingsService>);
+  it("names local, disconnected and unknown navigation owners without exposing IDs", () => {
     const runtime = new DesktopFederationRuntime();
     const harness = runtime as unknown as RuntimeHarness;
     harness.localInstanceId = "pwr_local";
     const initialized = vi.spyOn(appState, "isAppStateInitialized").mockReturnValue(false);
     harness.remotePeerDirectory.set("pwr_remote", { id: "pwr_remote", label: "Fixture Laptop", status: "disconnected" });
     try {
-      expect(runtime.navigationActionOwnerLabel()).toBe("Fixture Desktop (pwr_local, local)");
+      expect(runtime.navigationActionOwnerLabel()).toBe("this machine");
       expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_remote" }))
-        .toBe("Fixture Laptop (pwr_remote)");
-      expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_missing" })).toBe("pwr_missing");
+        .toBe("Fixture Laptop");
+      expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_missing" })).toBe("Unknown peer");
     } finally {
       initialized.mockRestore();
-      settings.mockRestore();
     }
   });
 
@@ -1830,6 +1826,23 @@ describe("DesktopFederationRuntime", () => {
     expect(getPeer).toHaveBeenCalledTimes(count * 2);
     expect(listPeers).not.toHaveBeenCalled();
     expect(listConnections).not.toHaveBeenCalled();
+  });
+
+  it("names the peer in offline and upgrade errors while retaining its routing identity", () => {
+    const runtime = new DesktopFederationRuntime();
+    const harness = runtime as unknown as RuntimeHarness & { shortNames: { shortLabelFor: () => string | undefined } };
+    harness.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
+    vi.spyOn(harness.shortNames, "shortLabelFor").mockReturnValue("Mini");
+    const target = { scope: "remote" as const, instanceId: "pwr_00000000-0000-4000-8000-000000000001" };
+    for (const status of ["disconnected", "connected"]) {
+      harness.remotePeerDirectory.set(target.instanceId, { id: target.instanceId, status, label: "Studio Computer", capabilities: [] });
+      const read = () => runtime.assertRemoteNavigationQueryProtocol(target);
+      expect(read).toThrow(/Mini/);
+      expect(read).not.toThrow(target.instanceId);
+      if (status === "disconnected") expect(read).toThrow(expect.objectContaining({
+        instanceId: target.instanceId, code: "FEDERATION_PEER_UNAVAILABLE",
+      }));
+    }
   });
 
   it("distinguishes unavailable peers from a connected peer's negotiated navigation protocol", () => {

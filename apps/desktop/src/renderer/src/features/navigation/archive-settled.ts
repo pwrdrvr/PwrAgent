@@ -7,8 +7,10 @@ import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { offlinePeerFailure } from "../../lib/federation-error";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import {
+  ArchiveGroupUnavailableError,
   readNavigationArchiveGroup,
   type NavigationArchiveMember,
 } from "../../lib/navigation-archive-group";
@@ -96,7 +98,8 @@ function isBusyForArchive(
  * Pure candidate-set selection for Archive Settled:
  * - Includes only settled, unpinned, idle, non-archived ordinary threads
  *   matching the chosen age filter (`all` or `now - settledAt >= minAgeMs`).
- * - Excludes pinned, unpinned, snoozed, archived, and native sub-agent threads.
+ * - Excludes pinned, unsettled, snoozed, archived, and native sub-agent threads.
+ *   Disconnected roots and trays are outside the search, including its counts.
  * - Counts settled roots matching the age filter that are busy or fail
  *   `canArchive` (or whose tray contains a busy/unarchivable descendant) in
  *   `skippedCount` without including them.
@@ -125,6 +128,7 @@ export function selectArchiveSettledCandidates(params: {
     if (root.settledAt === undefined || !Number.isFinite(root.settledAt)) continue;
     if (isThreadSnoozed(root, now)) continue;
     if (option.minAgeMs !== undefined && now - root.settledAt < option.minAgeMs) continue;
+    if (root.federation?.peerStatus === "disconnected") continue;
     if (isBusyForArchive(root) || !canArchive(root)) {
       skippedCount += 1;
       continue;
@@ -146,6 +150,7 @@ export function selectArchiveSettledCandidates(params: {
   for (const root of eligibleRoots) {
     const rootKey = threadSummaryIdentityKey(root);
     const rawDescendants = descendantsOf ? descendantsOf(root) : [];
+    if (rawDescendants.some((thread) => thread.federation?.peerStatus === "disconnected")) continue;
     const trayDescendants: NavigationThreadSummary[] = [];
     let trayBlocked = false;
 
@@ -416,6 +421,10 @@ export async function discoverArchiveSettledPlan(params: {
         }
         if (cursor) seenCursors.add(cursor);
       } while (cursor);
+    } catch (error) {
+      if (!offlinePeerFailure(error)) throw error;
+      // A lost directory cursor cannot certify even the first page.
+      return selectArchiveSettledCandidates({ roots: [], now, option, canArchive });
     } finally {
       await api.releaseNavigationQuery?.(token).catch(() => undefined);
     }
@@ -451,12 +460,33 @@ export async function discoverArchiveSettledPlan(params: {
     canArchive,
   });
 
+  const unavailable = new Set<string>();
+  const blocked = new Set<string>();
   const descendantsByRootKey = new Map<string, NavigationThreadSummary[]>();
   for (const { root } of preliminary.matchedRoots) {
     const rootKey = threadSummaryIdentityKey(root);
     const mayHaveChildren = rootsWithOwnerChildren.has(rootKey);
     if (api?.getNavigationQueryPage && mayHaveChildren) {
-      const members = await readNavigationArchiveGroup({ api, thread: root, windowTarget });
+      let members: NavigationArchiveMember[];
+      try {
+        members = await readNavigationArchiveGroup({ api, thread: root, windowTarget });
+      } catch (error) {
+        if (error instanceof ArchiveGroupUnavailableError && error.reason === "denied") {
+          blocked.add(rootKey);
+        } else if (error instanceof ArchiveGroupUnavailableError || offlinePeerFailure(error)) {
+          unavailable.add(rootKey);
+        } else {
+          throw error;
+        }
+        continue;
+      }
+      // The owner may have started work since the directory read. Check
+      // its root as well as its children before offering this tray.
+      const ownerRoot = members.find((member) => threadSummaryIdentityKey(member) === rootKey);
+      if (ownerRoot && (ownerRoot.hasQueuedTurns || ownerRoot.archivedAt !== undefined || isNavigationThreadRunning(ownerRoot))) {
+        blocked.add(rootKey);
+        continue;
+      }
       descendantsByRootKey.set(
         rootKey,
         members
@@ -472,10 +502,10 @@ export async function discoverArchiveSettledPlan(params: {
   }
 
   return selectArchiveSettledCandidates({
-    roots,
+    roots: roots.filter((root) => !unavailable.has(threadSummaryIdentityKey(root))),
     now,
     option,
-    canArchive,
+    canArchive: (thread) => !blocked.has(threadSummaryIdentityKey(thread)) && canArchive(thread),
     descendantsOf: (root) => descendantsByRootKey.get(threadSummaryIdentityKey(root)) ?? [],
   });
 }

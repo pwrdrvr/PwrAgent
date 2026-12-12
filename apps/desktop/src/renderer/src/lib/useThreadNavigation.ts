@@ -5489,7 +5489,7 @@ export function useThreadNavigation(
           loading: false,
           refreshing: false,
           error: params.unavailableReason ??
-            `Federation peer ${params.instanceId} is ${params.status}.`,
+            `${readRendererFederationLabel() ?? "The remote peer"} is ${params.status}.`,
         }));
         return;
       }
@@ -8452,7 +8452,7 @@ export function useThreadNavigation(
           localDirectory.kind === "workspace"
             ? pickOwnerWorkspaceDirectory(ownerDirectories)
             : findPeerCounterpartDirectory(localDirectory, ownerDirectories),
-        `${targetLabel ?? target.instanceId} has no project named ${localDirectory.label}.`,
+        `${targetLabel ?? "The remote peer"} has no project named ${localDirectory.label}.`,
       );
     },
     [openFederatedLaunchpadFromOwnerIndex],
@@ -8556,7 +8556,7 @@ export function useThreadNavigation(
         );
         if (!cached) {
           setLaunchpadError(
-            `${options.targetLabel ?? target.instanceId} is offline. Try again when it reconnects.`,
+            `${options.targetLabel ?? "The remote peer"} is offline. Try again when it reconnects.`,
           );
           return;
         }
@@ -8720,7 +8720,7 @@ export function useThreadNavigation(
           ? pickOwnerWorkspaceDirectory(ownerDirectories)
           : findPeerCounterpartDirectory(project, ownerDirectories);
         if (!directory) {
-          throw new Error(`${targetLabel ?? instanceId} has no project named ${project.label}.`);
+          throw new Error(`${targetLabel ?? "The remote peer"} has no project named ${project.label}.`);
         }
         return {
           directoryKey: directory.key,

@@ -7,6 +7,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { useFederationErrorText } from "../../lib/federation-display-label";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
@@ -169,10 +170,18 @@ type DialogState =
   | { kind: "ready"; plan: ArchiveSettledSelection }
   | { kind: "archiving"; plan: ArchiveSettledSelection; run: ArchiveSettledRunView }
   | { kind: "failed"; message: string; plan?: ArchiveSettledSelection }
-  | { kind: "partial"; archived: number; total: number };
+  | { kind: "partial"; archived: number; remaining: number; unconfirmed: number };
 
 function formatThreads(count: number): string {
   return count === 1 ? "1 thread" : `${count} threads`;
+}
+
+function partialSummary({ archived, remaining, unconfirmed }: Extract<DialogState, { kind: "partial" }>): string {
+  const parts = [];
+  if (archived && unconfirmed) parts.push(`Archived ${formatThreads(archived)}.`);
+  if (unconfirmed) parts.push(`Archive unconfirmed for ${formatThreads(unconfirmed)}.`);
+  if (remaining) parts.push(`${formatThreads(remaining)} could not be archived and ${remaining === 1 ? "remains" : "remain"} in Settled.`);
+  return parts.join(" ");
 }
 
 function formatSubthreads(count: number): string {
@@ -187,6 +196,7 @@ function formatSubthreads(count: number): string {
  */
 export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
   const { directory, option, loadedThreads, canArchive, archive, onClose } = props;
+  const errorText = useFederationErrorText();
   const [state, setState] = useState<DialogState>({ kind: "loading" });
   const cancelRef = useRef<HTMLButtonElement>(null);
   const busy = state.kind === "archiving";
@@ -257,7 +267,8 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
         if (archived >= plan.archiveOrder.length) {
           onClose();
         } else {
-          setState({ kind: "partial", archived, total: plan.archiveOrder.length });
+          const { unconfirmed } = ledger.view();
+          setState({ kind: "partial", archived, unconfirmed, remaining: plan.archiveOrder.length - archived - unconfirmed });
         }
       },
       (error: unknown) => {
@@ -293,16 +304,14 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
       >
         <h2 id="archive-settled-title">
           {state.kind === "partial"
-            ? `Archived ${formatThreads(state.archived)} in ${directory.label}`
+            ? state.unconfirmed ? `Archive results for ${directory.label}` : `Archived ${formatThreads(state.archived)} in ${directory.label}`
             : totalCount > 0
               ? `Archive ${formatThreads(totalCount)} in ${directory.label}?`
               : `Archive settled threads in ${directory.label}`}
         </h2>
         <p id="archive-settled-summary">
           {state.kind === "partial"
-            ? `${formatThreads(state.total - state.archived)} could not be archived and ${
-                state.total - state.archived === 1 ? "remains" : "remain"
-              } in Settled.`
+            ? partialSummary(state)
             : state.kind === "loading"
               ? option.minAgeMs !== undefined
                 ? `Finding settled threads ${option.label}…`
@@ -311,9 +320,7 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
                 ? "Could not read settled threads. No threads were archived."
                 : totalCount > 0
                   ? `${ageDescription}Archiving moves these threads out of the sidebar and archives them with their provider.`
-                  : option.minAgeMs !== undefined
-                    ? `No settled threads in ${directory.label} are ${option.label}.`
-                    : `No settled threads to archive in ${directory.label}.`}
+                  : `No settled threads to archive in ${directory.label}.`}
           {plan && plan.descendantCount > 0
             ? ` Includes ${formatSubthreads(plan.descendantCount)} inside settled trays.`
             : ""}
@@ -346,7 +353,7 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
           </ul>
         ) : null}
         {state.kind === "failed" ? (
-          <p className="settle-unpinned-dialog__error" role="alert">{state.message}</p>
+          <p className="settle-unpinned-dialog__error" role="alert">{errorText(state.message)}</p>
         ) : null}
         <div className="pr-detach-warning-dialog__actions">
           <button
@@ -364,7 +371,7 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
               onClick={confirm}
             >
               {state.kind === "archiving"
-                ? `Archiving ${state.run.archived + state.run.failed} of ${state.run.total}…`
+                ? `Archiving ${state.run.processed} of ${state.run.total}…`
                 : `Archive ${formatThreads(totalCount)}`}
             </button>
           ) : null}

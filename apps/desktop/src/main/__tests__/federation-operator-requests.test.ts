@@ -25,7 +25,7 @@ function fixture() {
   const onUnavailable = vi.fn();
   const service = new FederatedOperatorRequestService({ localList, localMarkSeen,
     remote: remote as ConstructorParameters<typeof FederatedOperatorRequestService>[0]["remote"],
-    mountedThreads: async () => [mount, mount], onUnavailable });
+    peerLabel: () => "Mini", mountedThreads: async () => [mount, mount], onUnavailable });
   return { service, localList, localMarkSeen, remote, onUnavailable };
 }
 
@@ -64,6 +64,12 @@ describe("federated operator queue", () => {
     expect(mountedResponse.questions).toEqual(local.questions);
     expect(mountedResponse.unavailableInstances).toEqual([unavailable]);
     expect(mountedResponse.errors).toBeUndefined();
+  });
+
+  it("names the mounted owner when a request fails", async () => {
+    const { service, remote } = fixture();
+    remote.mockRejectedValue(new Error("Store failed"));
+    expect((await service.list()).errors).toEqual(["Mini: Store failed"]);
   });
 
   it("batches seen marks once per owner without persisting remote marks locally", async () => {

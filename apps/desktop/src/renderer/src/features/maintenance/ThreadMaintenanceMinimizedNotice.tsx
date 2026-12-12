@@ -33,19 +33,20 @@ export function ThreadMaintenanceMinimizedNotice(props: {
   if (status?.settled && settledState?.phase === "running") {
     const { run, scope } = settledState;
     const counts = archiveSettledCounts(run);
-    const percent = run.total ? Math.round(((run.archived + run.failed) / run.total) * 100) : 100;
+    const percent = run.total ? Math.round((run.processed / run.total) * 100) : 100;
     const rows = props.cleanup && !run.finished
       ? archiveCleanupSlotRows(props.cleanup.progress, { slots: props.cleanup.slots })
       : [undefined, undefined, undefined, undefined];
     const scopeName = scope.project?.label ?? "All projects";
+    const unconfirmed = run.finished && run.unconfirmed > 0;
     const notice: AppNoticeToastNotice = {
       id: `thread-maintenance-session:${session.id}`,
-      title: run.finished ? "Archived settled threads" : "Archiving settled threads",
-      message: counts.message,
+      title: run.finished
+        ? run.unconfirmed ? "Settled thread archive results" : "Archived settled threads"
+        : "Archiving settled threads",
+      message: unconfirmed ? `${counts.status} · ${counts.message}` : counts.message,
       autoDismiss: false,
-      status: run.finished
-        ? { label: counts.status, state: "success" }
-        : { label: counts.status, state: "progress" },
+      ...(!unconfirmed ? { status: { label: counts.status, state: run.finished ? "success" : "progress" } } : {}),
       dismissLabel: "Hide this notice; File → Thread Maintenance… reopens it",
       ...(run.finished ? {} : {
         minimize: { minimized: folded, onToggle: () => setFolded((value) => !value), title: `Archiving settled threads · ${run.archived} of ${run.total}` },

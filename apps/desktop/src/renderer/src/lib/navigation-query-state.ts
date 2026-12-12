@@ -1,3 +1,4 @@
+import { offlinePeerFailure } from "./federation-error";
 import { parseThreadIdentityKey, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -143,7 +144,8 @@ export function beginNavigationPageRead(state: NavigationPageState): NavigationP
 
 /** Electron may preserve only the message when a typed peer error crosses IPC. */
 export function isNavigationPeerUnavailable(message: string | undefined): boolean {
-  return Boolean(message && (/Federation peer \S+ is not connected\./.test(message)
+  return Boolean(message && (offlinePeerFailure(message)
+    || /Federation peer \S+ is not connected\./.test(message)
     || message.includes("Target federation peer is not connected.")
     || message.includes("FEDERATION_PEER_UNAVAILABLE")));
 }
