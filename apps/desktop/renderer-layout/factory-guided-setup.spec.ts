@@ -33,6 +33,53 @@ const CAPTURE_SHOTS = process.env.CAPTURE_GUIDED_SETUP_SHOTS === "1";
 const CAPTURE_PW377 = process.env.CAPTURE_PW377;
 const CAPTURE_STEP2 = process.env.CAPTURE_FACTORY_STEP2;
 
+for (const theme of ["light", "dark"]) {
+  test(`Factory profile ownership and Settings return fit the 650px viewport in ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width: 650, height: 900 });
+    const open = async (scene: string) => {
+      await page.goto(`/factory-guided-setup.html?scene=${scene}&theme=${theme}`);
+    };
+    const fits = async (surface: string) => {
+      const issues = await page.evaluate(async (name) => {
+        await document.fonts.ready;
+        await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+        return window.guidedSetupInvariants!.checkGeometry(name);
+      }, surface);
+      expect(issues).toEqual([]);
+    };
+
+    await open("s1-first-use");
+    await expect(page.getByRole("heading", { name: "Track a repository to start" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Track this project, Dormer" })).toBeInViewport({ ratio: 1 });
+    await fits("first project");
+    await page.getByTestId("factory-scope").click();
+    await expect(page.getByRole("button", { name: /Dormer.*Untracked/ })).toBeVisible();
+
+    await open("s1-owner-conflict");
+    const conflict = page.getByTestId("factory-owner-conflict");
+    await expect(conflict).toContainText("Owned by Studio Mac");
+    const takeOver = conflict.getByRole("button", { name: "Make this Mac the owner" });
+    await expect(takeOver).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole("button", { name: "Track this project, Dormer" })).toBeDisabled();
+    await fits("owner conflict");
+    await takeOver.click();
+    await expect(conflict).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Track this project, Dormer" })).toBeEnabled();
+
+    await open("s1-settings-return");
+    const workflow = page.getByTestId("factory-setup-step-workflow");
+    await expect(workflow.getByTestId("factory-workflow-tracking-receipt")).toContainText("Tracking Dormer");
+    const todos = workflow.getByRole("switch", { name: "Watch To-dos" });
+    await expect(todos).toBeChecked();
+    await todos.click();
+    await page.evaluate(() => window.returnFromTrackerSettings!());
+    await expect(workflow.getByText(/Linear.*connected · back to step 2/)).toBeVisible();
+    await expect(todos).toHaveAttribute("aria-checked", "false");
+    await expect(workflow.getByRole("button", { name: "Save and preview a dry run" })).toBeInViewport({ ratio: 1 });
+    await fits("Settings return");
+  });
+}
+
 test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layout", () => {
   test("PWR-377 authority and local delivery fit and remain keyboard accessible", async ({ page }) => {
     for (const theme of ["light", "dark"]) {

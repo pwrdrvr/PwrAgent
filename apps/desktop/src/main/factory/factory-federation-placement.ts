@@ -575,6 +575,7 @@ export function createFactoryFederationPlacementService(
     issue: FactoryDeliveryLoopIssueInput;
     action: FactoryDeliveryLoopPlannedAction;
     policy?: FactoryPolicy;
+    reserveDispatch?: () => void;
     existingThreadId?: string;
     existingWorktreePath?: string;
   }) {
@@ -659,6 +660,7 @@ export function createFactoryFederationPlacementService(
     };
 
     try {
+      input.reserveDispatch?.();
       if (chosen.isLocal) {
         const result = await deps.dispatchLocal({
           projectKey: input.projectKey,

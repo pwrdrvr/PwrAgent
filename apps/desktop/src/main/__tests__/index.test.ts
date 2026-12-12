@@ -692,6 +692,9 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     setAgentEventPublisher: vi.fn(),
     setEnvironmentSetupProgressPublisher: vi.fn(),
     setFactoryPeerHandler: vi.fn(),
+    prepareFactoryLocalIdentity: vi.fn().mockResolvedValue(undefined),
+    localFederationInstanceId: () => "pwr_local",
+    factoryLocalIdentity: () => ({ instanceId: "pwr_local", machineId: "mach_local" }),
     setRemoteProjectService: vi.fn(),
     abortRemoteProjectClones: vi.fn(),
     drainRemoteProjectClones: drainRemoteProjectClonesMock,
@@ -1097,11 +1100,14 @@ describe("bootstrapApp", async () => {
     let finishFederation!: () => void;
     const runningFederation = new Promise<void>((resolve) => { finishFederation = resolve; });
     federationRuntimeRestartMock.mockReturnValueOnce(runningFederation);
-    const snapshot = vi.spyOn(runtimeFederationLeaseCoordinatorMock, "snapshot");
+    const { getRuntimeLeaseManager } = await import("../runtime-lease-manager");
+    let restoreSnapshot: (() => void) | undefined;
     try {
       await import("../index");
       await flushMicrotasks();
       expect(federationRuntimeRestartMock).toHaveBeenCalledOnce();
+      const snapshot = vi.spyOn(getRuntimeLeaseManager(), "snapshot");
+      restoreSnapshot = () => { snapshot.mockRestore(); };
       const { prepareOwnerShutdown } = await import("../owner-services");
       prepareOwnerShutdown();
       snapshot.mockClear();
@@ -1110,7 +1116,7 @@ describe("bootstrapApp", async () => {
       expect(snapshot).not.toHaveBeenCalled();
     } finally {
       finishFederation();
-      snapshot.mockRestore();
+      restoreSnapshot?.();
     }
   });
 
@@ -4125,7 +4131,10 @@ vi.mock("../settings/config-store/desktop-config-store-singleton", async () => {
 });
 
 vi.mock("../runtime-lease-manager", () => {
-  const manager = { markExited: vi.fn(), acquire: vi.fn(() => ({ acquired: true })), release: vi.fn() };
+  const manager = {
+    markExited: vi.fn(), acquire: vi.fn(() => ({ acquired: true })), release: vi.fn(),
+    snapshot: vi.fn(() => ({ instanceId: "fixture-runtime", leaseHeld: true })),
+  };
   return {
     initializeRuntimeLeaseManager: () => { leaseManagerState.constructed = true; return manager; },
     disposeRuntimeLeaseManager: () => { leaseManagerState.constructed = false; },

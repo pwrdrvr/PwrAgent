@@ -139,6 +139,7 @@ import {
 } from "./FactoryAtlassianScope";
 import { FactoryProblemDetail, useFactoryReadHealth } from "./FactoryStallRecovery";
 import { useFactoryGuidedWorkspace } from "./useFactoryGuidedWorkspace";
+import { useFactoryOwnership } from "./useFactoryOwnership";
 import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
 import { FactoryLocalAutopilotPanel, formatFactoryProjectMarkdownExport } from "./FactoryPolicyPanel";
@@ -606,13 +607,9 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
 function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
   return (
     <div className="factory-initial factory-first-run">
-      <h1>Watch every change on its way to main</h1>
+      <h1>Track a repository to start</h1>
       {props.listError ? <p role="alert">Could not load registered projects.</p> : null}
-      <ol className="factory-steps">
-        <li><span><strong>Add a project.</strong> Choose a local Git checkout.</span></li>
-        <li><span><strong>Factory builds your morning queue.</strong> Ready pull requests, blockers, and reviews sort themselves cleanly.</span></li>
-        <li><span><strong>Decide in 30 seconds.</strong> Inspect the proof strip and merge, review, or fix in one click.</span></li>
-      </ol>
+      <p>Add a local Git checkout to use with Factory.</p>
       <div className="factory-actions">
         {props.adding ? (
           <button className="button button--primary" type="button" onClick={props.adding.add} disabled={props.adding.busy}>
@@ -738,6 +735,7 @@ function FactoryWorkspace(props: {
   }, []);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
+  const ownership = useFactoryOwnership(props.autopilot);
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
   const [workflowLibraryRefreshNonce, setWorkflowLibraryRefreshNonce] = useState(0);
   const [prePrReadState, setPrePrReadState] = useState(INITIAL_PREPR_READ_STATE);
@@ -1093,6 +1091,7 @@ function FactoryWorkspace(props: {
             seq,
             items,
             now: observedAt,
+            projectKeys: activeProjectKeySet,
           }));
           readHealth.recordSuccess({
             id: "local-items",
@@ -1510,11 +1509,13 @@ function FactoryWorkspace(props: {
       activeKeys.add(project.key);
       const entry = fleet.entriesByProject.get(project.key);
       const projectLocals = localItemsByProject.get(project.key);
+      const reportEmpty = !project.isGitRepository || Boolean(project.origin)
+        || (!prePrReadState.error && prePrReadState.readProjectKeys?.has(project.key));
       if (entry?.error) {
         failed.push({ projectKey: project.key, label: project.label, error: entry.error });
       }
       if (!entry?.inventory && !entry?.branch && (!projectLocals || projectLocals.length === 0)) {
-        // No count: the picker must not show an unread or failed project as empty.
+        if (reportEmpty && project.isGitRepository && !project.origin) counts.set(project.key, 0);
         reviewCounts.set(project.key, 0);
         cache.delete(project.key);
         continue;
@@ -1530,7 +1531,7 @@ function FactoryWorkspace(props: {
         && cached.hasAutopilot === hasAutopilot
       ) {
         for (const item of cached.items) items.push(item);
-        counts.set(project.key, cached.rowCount);
+        if (cached.rowCount || reportEmpty) counts.set(project.key, cached.rowCount);
         total += cached.rowCount;
         reviewCounts.set(project.key, cached.reviewCount);
         if (cached.latestUpdatedAt > 0) lastActivity.set(project.key, cached.latestUpdatedAt);
@@ -1554,7 +1555,7 @@ function FactoryWorkspace(props: {
         : [];
       const localRows = (projectLocals ?? []).map(localItemToFactoryRow);
       const projectRows = [...prRows, ...localRows];
-      counts.set(project.key, projectRows.length);
+      if (projectRows.length || reportEmpty) counts.set(project.key, projectRows.length);
       total += projectRows.length;
       const repoSlug = entry?.repository
         ? `${entry.repository.owner}/${entry.repository.name}`
@@ -1617,7 +1618,7 @@ function FactoryWorkspace(props: {
       totalProjectItemCount: total,
       failedProjects: failed,
     };
-  }, [autopilotSnapshots, fleet.entriesByProject, localItemsByProject, props.autopilot, props.projects]);
+  }, [autopilotSnapshots, fleet.entriesByProject, localItemsByProject, prePrReadState.error, prePrReadState.readProjectKeys, props.autopilot, props.projects]);
 
   const allQueueItemsRef = useRef(allQueueItems);
   allQueueItemsRef.current = allQueueItems;
@@ -1975,14 +1976,22 @@ function FactoryWorkspace(props: {
   }, [primaryProject, workflowLibrary]);
   const primaryLocalOnly = Boolean(primaryProject?.isGitRepository && !primaryProject.origin);
   const primaryRepoWorkflow = primaryProjectKey ? autopilotSnapshots[primaryProjectKey]?.policy.workflow : undefined;
-  const projectWorkflowLibrary: FactoryWorkflowLibrarySnapshot = workflowLibrary?.assignments && Array.isArray(workflowLibrary.workflows)
-    ? workflowLibrary : { assignments: {}, workflows: [], snippets: [] };
+  const projectWorkflowLibrary = useMemo<FactoryWorkflowLibrarySnapshot>(() =>
+    workflowLibrary?.assignments && Array.isArray(workflowLibrary.workflows)
+      ? workflowLibrary : { assignments: {}, workflows: [], snippets: [] }, [workflowLibrary]);
   const resolvePrimaryOpenPr = (ceiling?: FactoryOpenPrAuthority) => {
     if (!primaryProjectKey) return "ask";
     const scoped = ceiling ? withProjectOpenPrAuthority(projectWorkflowLibrary, primaryProjectKey, ceiling) : projectWorkflowLibrary;
     return factoryOpenPrAuthority(resolveEffectiveProjectWorkflow(primaryProjectKey, scoped, primaryRepoWorkflow).steps.find((step) => step.kind === "open_pr"));
   };
   const primaryOpenPr = primaryProject?.origin && !primaryProject.remoteOnly ? resolvePrimaryOpenPr() : undefined;
+  const primaryWorkflowRevision = useMemo(() => {
+    if (!primaryProjectKey) return undefined;
+    const { workflowId, baseWorkflow, steps } = resolveEffectiveProjectWorkflow(
+      primaryProjectKey, projectWorkflowLibrary, primaryRepoWorkflow, primaryLocalOnly,
+    );
+    return JSON.stringify([workflowId, baseWorkflow?.revision, steps]);
+  }, [primaryLocalOnly, primaryProjectKey, primaryRepoWorkflow, projectWorkflowLibrary]);
 
   const [setupSaving, setSetupSaving] = useState(false);
   const primaryProjectKeyRef = useRef(primaryProjectKey);
@@ -2006,6 +2015,7 @@ function FactoryWorkspace(props: {
     readHealthBySource: readHealth.sourcesById,
     attemptsByItem: actionReceipts.attemptsByItem,
     prTiming: primaryPrTiming,
+    workflowRevision: primaryWorkflowRevision,
     openPrAuthority: primaryOpenPr,
     trackingError: props.adding?.error,
   });
@@ -2041,6 +2051,26 @@ function FactoryWorkspace(props: {
   const autoSetupStep = queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount < 4
     ? (selectedSetupStep ?? guided.setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track")
     : selectedSetupStep;
+  useEffect(() => {
+    if (autoSetupStep !== "workflow") return;
+    const refreshSetup = () => setAutopilotRefreshNonce((n) => n + 1);
+    window.addEventListener("focus", refreshSetup);
+    return () => window.removeEventListener("focus", refreshSetup);
+  }, [autoSetupStep]);
+  const connectedTrackerRef = useRef<{ projectKey: string; ids: Set<string> } | undefined>(undefined);
+  const [trackerReturnReceipt, setTrackerReturnReceipt] = useState<{ projectKey: string; text: string }>();
+  useEffect(() => {
+    if (!primaryProjectKey || !primaryDeliveryLoopSnapshot || autoSetupStep !== "workflow") return;
+    const trackers = guided.setupIntakeSources.filter((source) =>
+      source.connected && (source.kind === "linear" || source.kind === "atlassian"));
+    const previous = connectedTrackerRef.current;
+    connectedTrackerRef.current = { projectKey: primaryProjectKey, ids: new Set(trackers.map((source) => source.id)) };
+    if (previous?.projectKey !== primaryProjectKey) return;
+    const connected = trackers.filter((source) => !previous.ids.has(source.id));
+    if (connected.length > 0) {
+      setTrackerReturnReceipt({ projectKey: primaryProjectKey, text: `${connected.map((source) => source.label).join(" and ")} connected · back to step 2` });
+    }
+  }, [autoSetupStep, guided.setupIntakeSources, primaryDeliveryLoopSnapshot, primaryProjectKey]);
 
   const availableItemIds = useMemo(() => new Set(railItemById.keys()), [railItemById]);
   const availableProblemKeys = useMemo(() => new Set(guided.problems.map((p) => p.key)), [guided.problems]);
@@ -2847,7 +2877,7 @@ function FactoryWorkspace(props: {
   }, [applyScopeFilter, scopeFilter]);
 
   const handleTrackSidebarProject = useCallback((project: FactoryProjectOption) => {
-    if (trackingProjectKey) return;
+    if (trackingProjectKey || ownership.holder) return;
     if (!project.remoteOnly && ((project.requiresRegistration && project.tracked !== false) || !props.autopilot)) {
       props.adding?.addPath(project.path);
       return;
@@ -2872,11 +2902,12 @@ function FactoryWorkspace(props: {
       },
       (cause) => {
         setAutopilotError(cause instanceof Error ? cause.message : `Could not track ${project.label}.`);
+        void ownership.refresh();
       },
     ).finally(() => {
       setTrackingProjectKey(undefined);
     });
-  }, [fleet, online, projectKeys, props, showToast, trackingProjectKey]);
+  }, [fleet, online, ownership.holder, ownership.refresh, projectKeys, props, showToast, trackingProjectKey]);
 
   const handleUntrackSidebarProject = useCallback((project: FactoryProjectOption) => {
     if (trackingProjectKey || !props.autopilot) return;
@@ -3958,8 +3989,9 @@ function FactoryWorkspace(props: {
           onSelectScope={handleSelectScope}
           onCycleScopeProject={handleCycleScopeProject}
           onTrackProject={handleTrackSidebarProject}
-          onUntrackProject={props.autopilot ? handleUntrackSidebarProject : undefined}
+          onUntrackProject={props.autopilot && !ownership.holder ? handleUntrackSidebarProject : undefined}
           trackingProjectKey={trackingProjectKey}
+          trackingBlocked={Boolean(ownership.holder)}
           onAddProject={props.adding?.add}
           addingProject={props.adding?.busy}
           homeView={homeView}
@@ -4010,7 +4042,33 @@ function FactoryWorkspace(props: {
             {scopedRows.length > 0 ? `${fleet.error} Showing last confirmed evidence.` : fleet.error}
           </p>
         ) : null}
-        {autopilotError && props.overlay !== "policy" ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
+        {autopilotError && !ownership.holder && props.overlay !== "policy" ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
+        {ownership.holder ? (
+          <div className="factory-banner factory-owner-banner" data-testid="factory-owner-conflict">
+            <div role="status">
+              <strong>Owned by {ownership.holder.deviceName}</strong>
+              <p>One PwrAgent process tracks projects and dispatches work for this profile.</p>
+            </div>
+            <button
+              type="button"
+              className="button button--primary"
+              disabled={ownership.takingOver}
+              onClick={() => {
+                void ownership.takeOver().then((held) => {
+                  if (!held) return;
+                  setAutopilotError(undefined);
+                  props.onRefreshProjects();
+                  handleRefresh();
+                  showToast("This Mac now owns Factory");
+                }, (cause: unknown) => {
+                  showToast(cause instanceof Error ? cause.message : "Could not take over Factory.");
+                });
+              }}
+            >
+              Make this Mac the owner
+            </button>
+          </div>
+        ) : null}
 
         <div className="factory-v3-body">
           {homeView === "queue" ? (
@@ -4026,6 +4084,9 @@ function FactoryWorkspace(props: {
                 onBrowseRemotePrs={remotePrProjects.length > 0 ? () => props.setOverlay("remotePrs") : undefined}
                 untrackedProjects={untrackedSidebarProjects}
                 trackingProjectKey={trackingProjectKey}
+                trackingBlocked={Boolean(ownership.holder)}
+                emptyLocalProjectName={primaryLocalOnly && primaryProject && scopedProjects.length === 1
+                  && projectItemCounts.get(primaryProject.key) === 0 ? primaryProject.label : undefined}
                 onTrackUntrackedProject={(key) => {
                   const target = props.pickerProjects.find((p) => p.key === key);
                   if (target) handleTrackSidebarProject(target);
@@ -4261,6 +4322,7 @@ function FactoryWorkspace(props: {
                       resolveOpenPrAuthority={primaryProject.origin && !primaryProject.remoteOnly && api?.saveFactoryWorkflowLibrary
                         ? resolvePrimaryOpenPr : undefined}
                       intakeSources={guided.setupIntakeSources}
+                      connectionReceipt={trackerReturnReceipt?.projectKey === primaryProject.key ? trackerReturnReceipt.text : undefined}
                       worktreePoolSize={props.deliveryLoop && !guided.setupReceipt.remote
                         ? primaryDeliveryLoopSnapshot?.config.worktreePoolSize ?? autopilotSnapshots[primaryProject.key]?.policy.worktreePoolSize ?? 0
                         : undefined}
@@ -4290,90 +4352,86 @@ function FactoryWorkspace(props: {
                         setSetupSaving(true);
                         void (async () => {
                           try {
-                            let allOk = true;
-                            if (api?.saveFactoryWorkflowLibrary) {
-                              const targetWorkflowId = primaryLocalOnly ? BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID : prTiming === "late"
-                                ? BUILTIN_PR_LATE_WORKFLOW_ID
-                                : BUILTIN_PR_EARLY_WORKFLOW_ID;
-                              const baseLib: FactoryWorkflowLibrarySnapshot = {
-                                workflows: Array.isArray(workflowLibrary?.workflows) ? workflowLibrary.workflows : [],
-                                snippets: Array.isArray(workflowLibrary?.snippets) ? workflowLibrary.snippets : [],
-                                assignments: workflowLibrary?.assignments ?? {},
-                              };
-                              const wfOk = await handleSaveWorkflowLibrary({
-                                ...baseLib,
-                                assignments: {
-                                  ...baseLib.assignments,
-                                  [primaryProject.key]: { workflowId: targetWorkflowId,
-                                    openPrAuthority: baseLib.assignments[primaryProject.key]?.openPrAuthority },
-                                },
-                              });
-                              if (!wfOk) allOk = false;
+                            if (!api?.saveFactoryWorkflowLibrary || !props.deliveryLoop) {
+                              showToast("Workflow and intake settings are unavailable.");
+                              return;
                             }
-                            if (props.deliveryLoop) {
-                              const savedConfig = primaryDeliveryLoopSnapshot?.config;
-                              if (linearScope && savedConfig) {
-                                const teamChanged = linearScope.linearTeamKey !== (savedConfig.linearTeamKey ?? null);
-                                const projectChanged = linearScope.linearProjectId !== (savedConfig.linearProjectId ?? null);
-                                if (teamChanged || projectChanged) {
-                                  const result = await deliveryLoopState.runCommandResult({
-                                    action: "set_linear_scope",
-                                    projectKey: primaryProject.key,
-                                    ...(teamChanged ? { linearTeamKey: linearScope.linearTeamKey } : {}),
-                                    ...(teamChanged || projectChanged ? { linearProjectId: linearScope.linearProjectId } : {}),
-                                  });
-                                  if (!result.ok) {
-                                    showToast(result.error || "Could not save Linear scope.");
-                                    return;
-                                  }
-                                }
-                              }
-                              const atlassianChanges = atlassianScope && primaryDeliveryLoopSnapshot
-                                ? atlassianScopeChanges(atlassianScopeFromSnapshot(primaryDeliveryLoopSnapshot), atlassianScope)
-                                : undefined;
-                              if (atlassianChanges) {
+                            const targetWorkflowId = primaryLocalOnly ? BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID : prTiming === "late"
+                              ? BUILTIN_PR_LATE_WORKFLOW_ID
+                              : BUILTIN_PR_EARLY_WORKFLOW_ID;
+                            const baseLib: FactoryWorkflowLibrarySnapshot = {
+                              workflows: Array.isArray(workflowLibrary?.workflows) ? workflowLibrary.workflows : [],
+                              snippets: Array.isArray(workflowLibrary?.snippets) ? workflowLibrary.snippets : [],
+                              assignments: workflowLibrary?.assignments ?? {},
+                            };
+                            const wfOk = await handleSaveWorkflowLibrary({
+                              ...baseLib,
+                              assignments: {
+                                ...baseLib.assignments,
+                                [primaryProject.key]: { workflowId: targetWorkflowId,
+                                  openPrAuthority: baseLib.assignments[primaryProject.key]?.openPrAuthority },
+                              },
+                            });
+                            if (!wfOk) return;
+                            const savedConfig = primaryDeliveryLoopSnapshot?.config;
+                            if (linearScope && savedConfig) {
+                              const teamChanged = linearScope.linearTeamKey !== (savedConfig.linearTeamKey ?? null);
+                              const projectChanged = linearScope.linearProjectId !== (savedConfig.linearProjectId ?? null);
+                              if (teamChanged || projectChanged) {
                                 const result = await deliveryLoopState.runCommandResult({
-                                  action: "set_atlassian_scope",
+                                  action: "set_linear_scope",
                                   projectKey: primaryProject.key,
-                                  ...atlassianChanges,
+                                  ...(teamChanged ? { linearTeamKey: linearScope.linearTeamKey } : {}),
+                                  ...(teamChanged || projectChanged ? { linearProjectId: linearScope.linearProjectId } : {}),
                                 });
                                 if (!result.ok) {
-                                  showToast(result.error || "Could not save Jira scope.");
+                                  showToast(result.error || "Could not save Linear scope.");
                                   return;
                                 }
                               }
-                              const trackers = trackersToSave(
+                            }
+                            const atlassianChanges = atlassianScope && primaryDeliveryLoopSnapshot
+                              ? atlassianScopeChanges(atlassianScopeFromSnapshot(primaryDeliveryLoopSnapshot), atlassianScope)
+                              : undefined;
+                            if (atlassianChanges) {
+                              const result = await deliveryLoopState.runCommandResult({
+                                action: "set_atlassian_scope",
+                                projectKey: primaryProject.key,
+                                ...atlassianChanges,
+                              });
+                              if (!result.ok) {
+                                showToast(result.error || "Could not save Jira scope.");
+                                return;
+                              }
+                            }
+                            if (worktreePoolSize !== undefined) {
+                              const poolResult = await deliveryLoopState.runCommandResult({
+                                action: "set_worktree_pool_size", projectKey: primaryProject.key, worktreePoolSize,
+                              });
+                              if (!poolResult.ok) {
+                                showToast(poolResult.error || "Could not save the worktree pool size.");
+                                return;
+                              } else if (poolResult.snapshot.worktreePool?.cleanupWarning) {
+                                showToast(`Pool size saved. ${poolResult.snapshot.worktreePool.cleanupWarning}`);
+                              }
+                            }
+                            const result = await deliveryLoopState.runCommandResult({
+                              action: "set_trackers",
+                              projectKey: primaryProject.key,
+                              enabledTrackers: trackersToSave(
                                 enabledSourceIds,
                                 guided.setupIntakeSources.some((source) => source.kind === "atlassian"),
                                 savedConfig?.enabledTrackers,
-                              );
-                              const trackerRes = await deliveryLoopState.runCommandResult({
-                                action: "set_trackers",
-                                projectKey: primaryProject.key,
-                                enabledTrackers: trackers,
-                                redMainEnabled: enabledSourceIds.includes("github-ci"),
-                              });
-                              if (!trackerRes.ok) {
-                                allOk = false;
-                                showToast(trackerRes.error || "Could not save intake sources.");
-                              }
-                              if (worktreePoolSize !== undefined && allOk) {
-                                const poolResult = await deliveryLoopState.runCommandResult({
-                                  action: "set_worktree_pool_size", projectKey: primaryProject.key, worktreePoolSize,
-                                });
-                                if (!poolResult.ok) {
-                                  allOk = false;
-                                  showToast(poolResult.error || "Could not save the worktree pool size.");
-                                } else if (poolResult.snapshot.worktreePool?.cleanupWarning) {
-                                  showToast(`Pool size saved. ${poolResult.snapshot.worktreePool.cleanupWarning}`);
-                                }
-                              }
+                              ),
+                              redMainEnabled: enabledSourceIds.includes("github-ci"),
+                              completeWorkflowSetup: true,
+                            });
+                            if (!result.ok) {
+                              showToast(result.error || "Could not save intake sources.");
+                              return;
                             }
-                            if (allOk) {
-                              guided.markWorkflowSaved(primaryProject.key);
-                              if (primaryProjectKeyRef.current === primaryProject.key) {
-                                setSelectedSetupStep("dry-run");
-                              }
+                            if (primaryProjectKeyRef.current === primaryProject.key) {
+                              setSelectedSetupStep("dry-run");
                             }
                           } finally {
                             setSetupSaving(false);

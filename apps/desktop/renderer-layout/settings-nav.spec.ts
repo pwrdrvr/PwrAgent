@@ -387,14 +387,8 @@ for (const height of [900, 640]) {
     await expect(control).toBeDisabled();
     const row = control.locator("xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' settings-field ')][1]");
     await expect(row).toBeFocused();
-    // One scroll to the settled place: no jump once the group has opened.
-    const topAt = () => row.evaluate((element) =>
-      Math.round(element.getBoundingClientRect().top - element.closest(".settings-content")!.getBoundingClientRect().top));
-    await page.waitForTimeout(250);
-    const settled = await topAt();
-    await page.waitForTimeout(400);
-    expect(await topAt()).toBe(settled);
-    expect(await row.evaluate((element) => {
+    // Focus can land before the reveal scroll brings the row into the pane.
+    await expect.poll(() => row.evaluate((element) => {
       const pane = element.closest(".settings-content")!.getBoundingClientRect();
       const box = element.getBoundingClientRect();
       const style = getComputedStyle(element);
@@ -406,5 +400,12 @@ for (const height of [900, 640]) {
         focusRing: element.matches(":focus-visible") && style.outlineStyle !== "none",
       };
     })).toEqual({ inert: false, topInPane: true, revealed: true, focusRing: true });
+
+    // Once revealed, the row must stay put while the nested group settles.
+    const topAt = () => row.evaluate((element) =>
+      Math.round(element.getBoundingClientRect().top - element.closest(".settings-content")!.getBoundingClientRect().top));
+    const settled = await topAt();
+    await page.waitForTimeout(400);
+    expect(await topAt()).toBe(settled);
   });
 }

@@ -40,12 +40,12 @@ export function createOwnerFactoryScaling(options: { federation: DesktopFederati
     if (!row || row.projectKey !== projectKey || row.repository !== repository || factoryWorkItemKey(approvalWorkItem(row)) !== outcomeId) {
       throw new Error("Select the exact Factory approval, issue and repository.");
     }
-    if (!sameFactoryOwner(owner(), row.owner)) throw new Error("Factory requires the selected local Federation owner.");
+    if (!sameFactoryOwner(owner(), row.owner)) throw new Error("Factory requires the selected local Factory owner.");
     if (!sameFactoryOwner(row.owner, row.target)) throw new Error("Scaling evidence requires the approved worktree on the local owner.");
     const worktree = row.target.worktreePath;
     const project = await registeredFactoryProject(projectKey);
     const candidate = project ? await readFactoryCleanCandidate(project, repository, selection, worktree) : { state: "unverified" } as const;
-    if (!sameFactoryOwner(owner(), row.owner)) throw new Error("Factory lost the selected local Federation owner.");
+    if (!sameFactoryOwner(owner(), row.owner)) throw new Error("Factory lost the selected local Factory owner.");
 
     // The local owner lease fences this synchronous read/compare/replace, including across restarts.
     const file = factoryScalingReceiptPath(approvalId);

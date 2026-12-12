@@ -24,6 +24,7 @@ import {
 } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryAutopilotCommand,
+  FactoryProjectAutopilotCommand,
   FactoryLocalProjectPolicy,
   FactoryAutopilotProjectSnapshot,
   FactoryAutopilotSyncPrInput,
@@ -418,6 +419,7 @@ export interface FactoryAutopilotGuardLookup {
 export interface FactoryAutopilotRuntimeOptions {
   store?: FactoryAutopilotStore;
   leaseHeld(): boolean;
+  profileOwner?: Pick<import("@pwragent/owner-core/factory-profile-owner").FactoryProfileOwner, "status" | "require" | "takeOver">;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
   resolveProjectRepository?: (projectKey: string) => Promise<string | undefined>;
   /**
@@ -569,7 +571,7 @@ function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
   };
 }
 
-function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
+function parseCommand(rawRequest: unknown): FactoryProjectAutopilotCommand {
   const input = asRecord(rawRequest);
   const action = requireText(input.action, "action", 64);
   const projectKey = requireText(input.projectKey, "projectKey", 4096);
@@ -1295,6 +1297,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   function requireLease(): void {
+    if (options.profileOwner) return options.profileOwner.require();
     if (!options.leaseHeld()) {
       throw new Error("Factory Autopilot requires the active owner lease.");
     }
@@ -1522,6 +1525,13 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function command(rawRequest: unknown): Promise<unknown> {
+    const input = asRecord(rawRequest);
+    if (input.action === "owner_status" || input.action === "take_over_owner") {
+      if (!options.profileOwner) throw new Error("Factory requires an active owner profile.");
+      return input.action === "owner_status"
+        ? options.profileOwner.status()
+        : options.profileOwner.takeOver(requireText(input.expectedOwnerInstanceId, "owner", 128));
+    }
     const parsed = parseCommand(rawRequest);
     const existingRun = "runId" in parsed && parsed.runId
       ? engine.readRun(parsed.projectKey, parsed.runId)
@@ -1552,6 +1562,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         ) {
           throw new Error("Registered project required.");
         }
+        requireLease();
         await options.updateLocalPolicy(parsed.projectKey, parsed.patch);
         return await buildSnapshot(parsed.projectKey);
       case "snapshot":

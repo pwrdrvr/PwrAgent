@@ -561,6 +561,81 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(factoryAutopilot).not.toHaveBeenCalledWith(expect.objectContaining({ action: "update_local_policy" }));
   });
 
+  it("never saves an intake receipt when the workflow write fails", async () => {
+    const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
+    const saveFactoryWorkflowLibrary = vi.fn(async () => { throw new Error("Disk unavailable"); });
+    const factoryDeliveryLoop = vi.fn(async (_cmd: FactoryDeliveryLoopCommand) => ({
+      ...makeDryRunSnapshot(project.key),
+      config: { ...makeDryRunSnapshot(project.key).config, enrolled: false, enabledTrackers: ["local"] },
+      configSources: { trackers: "profile", redMain: "default" },
+    }));
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [project],
+      readFactoryProject: async () => makeEmptyProjection(project.key),
+      readFactoryLocalItems: async () => [],
+      saveFactoryWorkflowLibrary,
+      factoryDeliveryLoop,
+      openFactoryThread: async () => {},
+    });
+    render(<FactoryWindow />);
+    const workflow = await screen.findByTestId("factory-setup-step-workflow");
+    await act(async () => {
+      fireEvent.click(within(workflow).getByRole("button", { name: "Save and preview a dry run" }));
+    });
+    expect(saveFactoryWorkflowLibrary).toHaveBeenCalledOnce();
+    expect(factoryDeliveryLoop).not.toHaveBeenCalledWith(expect.objectContaining({ action: "set_trackers" }));
+    expect(workflow).toBeVisible();
+    expect(screen.getByRole("button", { name: /Setup 1\/4/ })).toBeVisible();
+  });
+
+  it("requires a new dry-run approval after a saved workflow or intake scope changes", () => {
+    const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
+    const snapshot = makeDryRunSnapshot(project.key);
+    const { result, rerender } = renderHook((props: { workflowRevision: string; team: string }) => useFactoryGuidedWorkspace({
+      primaryProject: project,
+      deliveryLoopSnapshot: {
+        ...snapshot,
+        config: {
+          ...snapshot.config, workflowSavedAt: NOW, linearTeamKey: props.team, enabledTrackers: ["local"],
+        },
+      },
+      workflowRevision: props.workflowRevision,
+      localItems: [],
+      queueItems: [],
+      readHealth: { sources: [] },
+      readHealthBySource: {},
+      attemptsByItem: {},
+    }), { initialProps: { workflowRevision: "early", team: "AST" } });
+    const dryRun = () => result.current.setupProgress?.steps.find((step) => step.id === "dry-run")?.state;
+    act(() => result.current.markPlanReviewed(project.key, NOW));
+    expect(dryRun()).toBe("done");
+    rerender({ workflowRevision: "late", team: "AST" });
+    expect(dryRun()).not.toBe("done");
+    act(() => result.current.markPlanReviewed(project.key, NOW));
+    expect(dryRun()).toBe("done");
+    rerender({ workflowRevision: "late", team: "OPS" });
+    expect(dryRun()).not.toBe("done");
+  });
+
+  it("reports no local work only after this checkout's items are read", async () => {
+    const project = { ...LOCAL_PROJECT, isGitRepository: true, origin: undefined };
+    const items = Promise.withResolvers<FactoryLocalItem[]>();
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [project],
+      readFactoryProject: async () => makeEmptyProjection(project.key),
+      readFactoryLocalItems: () => items.promise,
+      openFactoryThread: async () => {},
+    });
+    render(<FactoryWindow />);
+    const trigger = await screen.findByTestId("factory-scope");
+    await act(async () => { fireEvent.click(trigger); });
+    const scope = screen.getByTestId("factory-scope-menu");
+    expect(within(scope).getByText(/Tracked · (Loading|Not loaded)/)).toBeVisible();
+    expect(within(scope).queryByText("Tracked · No local work yet")).toBeNull();
+    await act(async () => { items.resolve([]); });
+    expect(within(scope).getByText("Tracked · No local work yet")).toBeVisible();
+  });
+
   it("keeps Step 1 in reading while inventory is pending, crosses 5m/15m thresholds on clock tick while idle, and prunes untracked read health", () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);

@@ -292,6 +292,7 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
         pendingAutopilot.set(`sync:${cmd.projectKey}`, gate);
         return gate.promise;
       }
+      if (!("projectKey" in cmd)) return { held: true };
       return makeSnapshot(cmd.projectKey, "observe", 0, []);
     });
 

@@ -7,6 +7,8 @@ import {
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
+import { AppRuntimeInstanceStore } from "@pwragent/sqlite-storage/app-runtime-instance-store";
+import { RuntimeLeaseManager } from "@pwragent/owner-core/runtime-lease-manager";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { createFactoryDeliveryLoopLinearClient } from "../factory/factory-delivery-loop-linear";
 import { createFactoryDeliveryLoopOwnerWiring } from "../factory/factory-delivery-loop-wiring";
@@ -36,6 +38,77 @@ function makeIssue(overrides: Partial<FactoryDeliveryLoopIssueInput> & { id: str
     ...overrides,
   };
 }
+
+it.each([false, true])("blocks takeover until an accepted dispatch and its execution lease are recorded (tracker fails: %s)", async (trackerFails) => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-factory-dispatch-handoff-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const leases = new AppRuntimeInstanceStore(db);
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const manager = (instanceId: string, processId: number) => new RuntimeLeaseManager({
+    instanceId, processId, store: leases, profileName: "default", cwd: "/example",
+    now: () => clock, startedAt: clock, systemBootedAt: 0, runtimeIdentityIsAlive: () => true,
+  });
+  const original = manager("old-owner", 123);
+  const replacement = manager("replacement", 456);
+  expect(original.acquire("factory").acquired).toBe(true);
+  replacement.ensureInstanceRecorded();
+  const started = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<void>();
+  const threadRef = "pwragent://thread/accepted?backend=codex";
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => original.snapshot("factory").leaseHeld,
+    reserveDispatch: () => original.reserveFactoryDispatch(),
+    now: () => ++clock,
+    ports: {
+      dispatchTask: async ({ reserveDispatch }) => {
+        reserveDispatch?.();
+        started.resolve();
+        await response.promise;
+        return { taskId: threadRef };
+      },
+      transitionIssueState: async () => {
+        if (trackerFails) throw new Error("Tracker unavailable");
+      },
+    },
+  });
+  const projectKey = "directory:/example/handoff";
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+  store.saveIssuesBatch(projectKey, [makeIssue({ id: "iss-1", key: "AST-1" })]);
+  const { writes } = await measureSqliteWrites(async () => {
+    const tick = runtime.evaluateTick({ projectKey });
+    try {
+      await Promise.race([started.promise, tick]);
+      expect(replacement.takeOverFactoryLease("old-owner")).toMatchObject({
+        acquired: false, blocker: "dispatch_pending",
+      });
+    } finally {
+      response.resolve();
+      if (trackerFails) await expect(tick).rejects.toThrow("Tracker unavailable");
+      else await tick;
+    }
+  });
+  expect(replacement.takeOverFactoryLease("old-owner").acquired).toBe(true);
+  expect(store.listIssues(projectKey)[0]).toMatchObject({
+    liveTask: { taskId: threadRef },
+    executionLease: { threadRef },
+  });
+  expectSqliteWriteBudget({
+    scenario: "factory-dispatch-handoff-receipt",
+    note: "One dispatch reservation, one accepted issue and execution lease batch, and one reservation release",
+    writes,
+  });
+});
 
 it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks", async () => {
   const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];

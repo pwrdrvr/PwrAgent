@@ -73,7 +73,7 @@ describe("Federated Factory v2 UI", () => {
 
     expect(scoped.getByText("Remote · M2 Max")).toBeInTheDocument();
     expect(scoped.getByText("Remote · offline")).toBeInTheDocument();
-    expect(scoped.getByText("On Linux Outpost")).toBeInTheDocument();
+    expect(scoped.getByText("Untracked · On Linux Outpost")).toBeInTheDocument();
 
     // WCAG 2.5.3: every scope row checkbox/button aria-label must start with its visible text.
     for (const row of menu!.querySelectorAll<HTMLElement>(".factory-scope-row")) {

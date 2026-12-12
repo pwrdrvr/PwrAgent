@@ -49,6 +49,12 @@ const state = vi.hoisted(() => ({
   writeConfigPatchTargeted: vi.fn(),
 }));
 
+vi.mock("../runtime-lease-manager", () => ({
+  getExistingRuntimeLeaseManager: () => ({
+    snapshot: (kind: string) => ({ leaseHeld: kind === "factory" }),
+  }),
+}));
+
 vi.mock("../federation/federation-runtime", () => ({
   getExistingDesktopFederationRuntime: () => ({
     knownLocalInstanceId: () => state.localInstanceId,

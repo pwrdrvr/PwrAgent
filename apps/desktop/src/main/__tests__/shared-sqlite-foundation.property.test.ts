@@ -70,7 +70,7 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // subthread lookup indexes, pin mount tokens, lifetime automation cost,
   // transcript accounting indexes, pending ACP compaction storage, Factory
   // workflow tables (review coverage verdicts too), the active merge-hold
-  // lookup, and active notice protection.
+  // lookup, active notice protection, and the Factory owner device name.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
@@ -151,6 +151,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.name !== "remote_thread_pin_mount_update"
   ).map(row => {
     switch (row.name) {
+      case "app_runtime_instances":
+        return { ...row, sql: row.sql?.replace("  device_name                 TEXT,\n", "") };
       case "remote_thread_pins":
         return { ...row, sql: row.sql?.replace(", mount_token BLOB NOT NULL DEFAULT X''", "") };
       case "thread_usage_lines":

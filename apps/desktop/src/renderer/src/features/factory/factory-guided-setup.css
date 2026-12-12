@@ -773,6 +773,21 @@
   font-size: 13.5px;
 }
 
+.factory-setup-receipt--compact {
+  display: grid;
+  gap: 4px;
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+
+.factory-setup-receipt--compact .factory-setup-receipt__line {
+  flex-wrap: wrap;
+}
+
+.factory-setup-receipt--compact p {
+  margin: 0;
+}
+
 .factory-setup-step__actions {
   display: flex;
   flex-wrap: wrap;

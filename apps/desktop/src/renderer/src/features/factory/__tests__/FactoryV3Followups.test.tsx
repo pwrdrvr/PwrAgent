@@ -804,9 +804,9 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     fireEvent.change(filterInput, { target: { value: "pwr" } });
     const filteredRows = trackedRows();
     expect(filteredRows.map((el) => el.textContent?.trim())).toEqual([
-      "PwrAgnt 5 PRs",
+      "PwrAgnt Tracked · 5 PRs",
       // No count was read for it, so it must not claim to be empty.
-      "docs.pwrsnap.com Not loaded",
+      "docs.pwrsnap.com Tracked · Not loaded",
     ]);
 
     // Pressing Enter selects the top match ("PwrAgnt") and closes the menu.
@@ -863,15 +863,15 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     expect(screen.getByTestId("factory-scope")).toHaveTextContent("+1 untracked");
     const list = screen.getByTestId("factory-scope-list");
     expect([...list.querySelectorAll(".factory-scope-row")].map((el) => el.textContent?.trim())).toEqual([
-      "finicky Couldn't load",
-      "streaming-sitemaps Not loaded",
-      "PwrAgnt pwrdrvr/PwrAgnt 3 checkouts",
+      "finicky Tracked · Couldn't load",
+      "streaming-sitemaps Tracked · Not loaded",
+      "PwrAgnt pwrdrvr/PwrAgnt Untracked · 3 checkouts",
     ]);
-    expect(within(list).getByRole("button", { name: /^finicky Couldn't load, selected\./ }))
+    expect(within(list).getByRole("button", { name: /^finicky Tracked · Couldn't load, selected\./ }))
       .toHaveAttribute("data-scope-filter-state", "include");
 
     // Tracking the repository registers its primary clone, not a worktree.
-    fireEvent.click(within(list).getByRole("button", { name: "PwrAgnt pwrdrvr/PwrAgnt 3 checkouts, not tracked. Click to track it." }));
+    fireEvent.click(within(list).getByRole("button", { name: "PwrAgnt pwrdrvr/PwrAgnt Untracked · 3 checkouts, not tracked. Click to track it." }));
     expect(onTrackProject).toHaveBeenCalledWith(expect.objectContaining({ path: "/Users/dev/pwrdrvr/PwrAgnt" }));
 
     // Clear drops the selection and shows every tracked project.
@@ -906,7 +906,7 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     // A saved key for a project that is no longer tracked selects nothing.
     const stale = renderBar({ include: ["directory:/example/untracked"], exclude: [] });
     expect(screen.queryByRole("button", { name: "Clear project selection" })).toBeNull();
-    expect(screen.getByRole("button", { name: /^aster 2 PRs, shown\./ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /^aster Tracked · 2 PRs, shown\./ })).toBeVisible();
     stale.unmount();
 
     renderBar({ include: [], exclude: [tracked.key] });
@@ -1013,7 +1013,7 @@ describe("Factory project scope picker: scrollable, sorted by activity/recency, 
     expect(onTrackProject).not.toHaveBeenCalled();
 
     // Another row still tracks its repository in one click.
-    fireEvent.click(within(menu).getByRole("button", { name: "spruce example-org/spruce, not tracked. Click to track it." }));
+    fireEvent.click(within(menu).getByRole("button", { name: "spruce example-org/spruce Untracked, not tracked. Click to track it." }));
     expect(onTrackProject).toHaveBeenCalledWith(spruce);
     view.unmount();
   });

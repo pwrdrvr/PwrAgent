@@ -420,6 +420,7 @@ export interface FactorySetupStepPaneProps {
   verifyCommands?: readonly string[];
   resolveOpenPrAuthority?: (ceiling: FactoryOpenPrAuthority) => FactoryOpenPrAuthority;
   intakeSources: readonly FactorySetupIntakeOption[];
+  connectionReceipt?: string;
   worktreePoolSize?: number;
   linearScope?: LinearScopeSelection;
   linearScopeFromRepo?: boolean;
@@ -505,11 +506,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const connectedIntake = intakeSources.filter((source) => source.connected);
   const unconnectedIntake = intakeSources.filter((source) => !source.connected);
   const [timing, setTiming] = useState<"early" | "late">(props.prTiming);
-  const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>(() => {
-    const map: Record<string, boolean> = {};
-    for (const src of intakeSources) map[src.id] = src.enabled;
-    return map;
-  });
+  const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>({});
   const [selectedMode, setSelectedMode] = useState<"off" | "observe" | "semi_auto">(
     props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode,
   );
@@ -526,16 +523,9 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     setTiming(props.prTiming);
   }, [props.prTiming]);
 
-  const intakeSignature = intakeSources.map((s) => `${s.id}:${s.connected ? 1 : 0}:${s.enabled ? 1 : 0}`).join("|");
   useEffect(() => {
-    const map: Record<string, boolean> = {};
-    for (const entry of intakeSignature.split("|")) {
-      if (!entry) continue;
-      const [id, , enabled] = entry.split(":");
-      if (id) map[id] = enabled === "1";
-    }
-    setEnabledMap(map);
-  }, [intakeSignature]);
+    if (stepId !== "workflow") setEnabledMap({});
+  }, [stepId]);
 
   useEffect(() => {
     setSelectedMode(props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode);
@@ -610,6 +600,19 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
             {props.localOnly ? "Choose where Factory finds work for this checkout." : "Pick when a pull request opens, then where Factory finds work."}
           </p>
         </header>
+        {receipt.status === "ok" ? (
+          <div className="factory-setup-receipt factory-setup-receipt--compact" data-testid="factory-workflow-tracking-receipt">
+            <div className="factory-setup-receipt__head">
+              <FactoryStatusMark tone="done" />
+              <strong>Tracking {projectName}</strong>
+            </div>
+            <div className="factory-setup-receipt__line">
+              <span className="factory-mono">{receipt.checkout.path} · {receipt.checkout.branch}</span>
+              <span>{props.localOnly ? "Local delivery" : "GitHub pull requests"} · {ownerLabel}</span>
+            </div>
+            {props.connectionReceipt ? <p role="status">{props.connectionReceipt}</p> : null}
+          </div>
+        ) : null}
         {props.localOnly ? (
           <div className="factory-field factory-field--wide" data-testid="factory-local-delivery">
             <div className="factory-field__row">

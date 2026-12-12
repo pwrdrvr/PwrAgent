@@ -1487,12 +1487,12 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     render(<FactoryWindow />);
 
     // 1. An untracked sidebar repository is offered, never read.
-    expect(await screen.findByText("Choose a project for Factory to track")).toBeVisible();
+    expect(await screen.findByText("Track a repository to start")).toBeVisible();
     expect(read).not.toHaveBeenCalled();
 
     // 2. Track reads it; only the thread-linked PR is a Factory item.
     await act(async () => {
-      fireEvent.click(within(screen.getByTestId("factory-track-list")).getByRole("button", { name: "Track PwrAgnt" }));
+      fireEvent.click(within(screen.getByTestId("factory-track-list")).getByRole("button", { name: "Track this project, PwrAgnt" }));
     });
     const rail = await screen.findByTestId("factory-queue-rail");
     await waitFor(() => expect(within(rail).getByText(/teammate PR owned by federated thread/)).toBeVisible());

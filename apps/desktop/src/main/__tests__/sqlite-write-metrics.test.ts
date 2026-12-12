@@ -4602,6 +4602,7 @@ describe("sqlite write metrics", () => {
     leases.acquire("federation");
     leases.acquire("mcp_connections");
     leases.acquire("background");
+    leases.acquire("factory");
 
     const { writes } = await measureSqliteWrites(() => {
       for (let tick = 0; tick < 360; tick += 1) {
@@ -4609,12 +4610,37 @@ describe("sqlite write metrics", () => {
         leases.snapshot("federation");
         leases.snapshot("mcp_connections");
         leases.snapshot("background");
+        leases.snapshot("factory");
       }
     });
 
     expectSqliteWriteBudget({
-      note: "one idle hour: PID-owned messaging, federation, MCP connection, and background leases",
+      note: "one idle hour: PID-owned messaging, federation, MCP connection, background, and Factory leases",
       scenario: "idle-hour-runtime-leases",
+      writes,
+    });
+  });
+
+  it("persists each change of Factory owner in one commit", async () => {
+    const store = new AppRuntimeInstanceStore(stateDb);
+    const manager = (instanceId: string, processId: number) => new RuntimeLeaseManager({
+      store, instanceId, processId, profileName: "default", cwd: "/tmp/PwrAgnt",
+      now: () => 1_800_000_000_000, processIsAlive: () => true,
+    });
+    const original = manager("factory-original", 1234);
+    const replacement = manager("factory-replacement", 1235);
+    original.ensureInstanceRecorded();
+    replacement.ensureInstanceRecorded();
+    const { writes } = await measureSqliteWrites(() => {
+      expect(original.acquire("factory").acquired).toBe(true);
+      expect(replacement.acquire("factory").acquired).toBe(false);
+      expect(replacement.takeOverFactoryLease("factory-original").acquired).toBe(true);
+      expect(original.release("factory")).toBe(false);
+      expect(replacement.release("factory")).toBe(true);
+    });
+    expectSqliteWriteBudget({
+      note: "Factory acquisition, explicit takeover, and release each commit once",
+      scenario: "factory-profile-owner-lifecycle",
       writes,
     });
   });
