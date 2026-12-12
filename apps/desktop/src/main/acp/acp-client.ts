@@ -115,6 +115,7 @@ import { AcpClientRequestHandler } from "./acp-client-request-handler.js";
 import { AcpClientTerminalHost } from "./acp-client-terminals.js";
 import type { AcpMcpBridge } from "./acp-mcp-bridge.js";
 import { isAntigravitySteerableVersion } from "./acp-agent-capabilities.js";
+import { acpAssistantTextError } from "./acp-assistant-text-error.js";
 import type { AcpPromptQuotaObserver } from "./acp-quota-holds.js";
 import {
   normalizeGrokBillingStatus,
@@ -2653,7 +2654,7 @@ export class AcpAgentClient {
         onDispatch: () => { observeQuota = this.options.observePromptQuota?.(params.sessionId); },
       });
       result = await promptRequest;
-      const responseError = this.missingPromptResponseError(params.sessionId, result);
+      const responseError = this.promptResponseError(params.sessionId, result);
       if (responseError) {
         throw responseError;
       }
@@ -3247,7 +3248,7 @@ export class AcpAgentClient {
           activeTurn.accumulatedPromptUsage,
           readAcpPromptResultUsage(result, this.options.backendId),
         );
-        const responseError = this.missingPromptResponseError(sessionId, result);
+        const responseError = this.promptResponseError(sessionId, result);
         if (responseError) {
           failedPromptUsage = promptUsage
             ? readAcpPromptResultUsageEnvelope({ usage: promptUsage }, this.options.backendId)
@@ -3475,7 +3476,11 @@ export class AcpAgentClient {
         suppression.model = promptUsage.model ?? suppression.model;
       }
       const text = suppression.finalTextChunks.join("").trim() || suppression.fallbackOutputText?.trim() || "";
-      if (!promptWasCancelled(result)) observeQuota?.({ text });
+      if (!promptWasCancelled(result)) {
+        const error = acpAssistantTextError(this.options.backendId, text);
+        if (error) throw error;
+        observeQuota?.({ text });
+      }
       return {
         text,
         ...(suppression.model ? { model: suppression.model } : {}),
@@ -6536,7 +6541,7 @@ export class AcpAgentClient {
     };
   }
 
-  private missingPromptResponseError(
+  private promptResponseError(
     sessionId: string,
     result: unknown,
   ): Error | undefined {
@@ -6544,9 +6549,11 @@ export class AcpAgentClient {
       return;
     }
     const activeTurn = this.activeTurns.get(sessionId);
+    if (activeTurn?.assistantText.trim()) {
+      return acpAssistantTextError(this.options.backendId, activeTurn.assistantText);
+    }
     if (
-      activeTurn?.assistantText.trim()
-      || activeTurn?.hasAssistantImage
+      activeTurn?.hasAssistantImage
       || activeTurn?.isCompactCommand
       || activeTurn?.compacted
     ) {

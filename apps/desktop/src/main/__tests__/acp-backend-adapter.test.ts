@@ -1204,6 +1204,116 @@ describe("AcpBackendAdapter", () => {
     });
   });
 
+  function antigravityErrorFixture(version: string) {
+    const backend = "acp:antigravity" as const;
+    const agent = buildAntigravityQuotaAgent("/fixture/agy");
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-error-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const prompt = "Inspect the changes";
+    const partial = "I checked the first file.\n";
+    const warning = "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+    const terminals: AgentEvent["notification"][] = [];
+    const terminal = Promise.withResolvers<void>();
+    const createTransport = () => {
+      const transport = new FakeAcpAgentTransport({
+        initialize: {
+          protocolVersion: 1,
+          agentInfo: { name: "antigravity", version },
+          agentCapabilities: { loadSession: true },
+        },
+      });
+      const request = transport.request.bind(transport);
+      transport.request = async (method, params, timeout) => {
+        if (method !== "session/prompt" && method !== "session/load") return request(method, params, timeout);
+        if (method === "session/load") {
+          transport.emitSessionUpdate("session-1", {
+            sessionUpdate: "user_message_chunk", content: { type: "text", text: prompt },
+          });
+        }
+        for (const text of [partial, warning.slice(0, 10), warning.slice(10)]) {
+          transport.emitSessionUpdate("session-1", {
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text },
+          });
+        }
+        return method === "session/prompt" ? { stopReason: "end_turn" } : {};
+      };
+      return transport;
+    };
+    const makeAdapter = () => createTestAcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: {
+        getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn(),
+      },
+      acpSessionStore: {
+        getSession: (_backend, id) => sessions.get(id), listSessions: () => [...sessions.values()],
+        upsertSession: row => { sessions.set(row.sessionId, row); },
+      },
+      acpRolloutStore: new AcpRolloutStore(root),
+      createAcpTransport: createTransport,
+      emit: async event => {
+        if (event.notification.method === "turn/failed" || event.notification.method === "turn/completed") {
+          terminals.push(event.notification);
+          terminal.resolve();
+        }
+      },
+      handleServerRequest: async () => ({}),
+    });
+    return { backend, root, prompt, partial, warning, makeAdapter, sessions, terminals, settled: terminal.promise };
+  }
+
+  it.each(["control", "ephemeral"])("rejects an Antigravity inline API error from a %s prompt", async (kind) => {
+    const { backend, root, prompt, warning, makeAdapter } = antigravityErrorFixture("1.5.20");
+    const adapter = makeAdapter();
+    try {
+      if (kind === "ephemeral") {
+        await expect(adapter.runEphemeralPrompt(backend, {
+          cwd: root, prompt, timeoutMs: 5_000, maxOutputChars: 1_000,
+        })).rejects.toThrow(warning);
+      } else {
+        const client = await adapter.getClient(backend);
+        const { sessionId } = await client.startSession({ cwd: root, executionMode: "default" });
+        await expect(client.sendControlPrompt!({ sessionId, prompt })).rejects.toThrow(warning);
+      }
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  // Cover both full local rollouts and the lifecycle overlay on native session/load.
+  it.each(["1.5.18", "1.5.20"])("fails an Antigravity inline API error live and after reload (%s)", async (version) => {
+    const { backend, root, prompt, partial, warning, makeAdapter, sessions, terminals, settled } =
+      antigravityErrorFixture(version);
+    const adapter = makeAdapter();
+    const turnId = "failed-turn";
+    const expected = [
+      { text: prompt, turn: { id: turnId, status: "failed" } },
+      { text: partial + warning, turn: { id: turnId, status: "failed" } },
+    ];
+    try {
+      const client = await adapter.getClient(backend);
+      const { sessionId } = await client.startSession({ cwd: root, executionMode: "default" });
+      await client.startPrompt({ sessionId, prompt, turnId });
+      await settled;
+      expect(terminals).toMatchObject([{
+        method: "turn/failed",
+        params: { turnId, turn: { status: "failed", error: { message: warning } } },
+      }]);
+      expect(client.readReplay(sessionId).entries.filter(entry => entry.type === "message")).toMatchObject(expected);
+    } finally {
+      await adapter.close();
+    }
+    const cold = makeAdapter();
+    try {
+      const client = await cold.getClient(backend);
+      const replay = await client.loadSession(sessions.get("session-1")!);
+      expect(replay.entries.filter(entry => entry.type === "message")).toMatchObject(expected);
+      expect(replay.entries).toContainEqual(expect.objectContaining({ summary: "Turn failed", status: "failed" }));
+    } finally {
+      await cold.close();
+    }
+  });
+
   it("skips process launch when helper admission changes during installed-agent lookup", async () => {
     const agent = buildAntigravityQuotaAgent("/fixture/agent");
     const lookup = Promise.withResolvers<AcpInstalledAgentRecord>();
