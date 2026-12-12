@@ -893,6 +893,8 @@ export interface FactoryInvariantsHandle {
   injectFault: (fault: FactoryFaultInjectionKind) => Promise<void>;
   checkSurface: (options?: {
     surface?: string;
+    /** Check only this subtree, such as a modal slideover that covers the window. */
+    rootSelector?: string;
     allowHorizontalScrollSelector?: string;
     ignoreControlSelector?: string;
     ignoreHitTestSelector?: string;
@@ -1035,7 +1037,9 @@ host.factoryInvariants = {
   },
   checkSurface(options = {}) {
     const surface = options.surface ?? "factory-window";
-    const root = document.querySelector<HTMLElement>("[data-testid='factory-window']") ?? document.body;
+    const root = (options.rootSelector ? document.querySelector<HTMLElement>(options.rootSelector) : null)
+      ?? document.querySelector<HTMLElement>("[data-testid='factory-window']")
+      ?? document.body;
     const overflow = checkNoHorizontalOverflow(root, {
       surface,
       allowHorizontalScrollSelector: options.allowHorizontalScrollSelector,

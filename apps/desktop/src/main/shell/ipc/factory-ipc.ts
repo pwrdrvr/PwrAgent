@@ -44,6 +44,10 @@ import {
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
+  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL,
+  FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
+  FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
@@ -67,7 +71,14 @@ import {
 } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { resolveFactoryUiCommand } from "../factory-command-bus";
+import {
+  factoryTrackerSettingsRoute,
+  parseFactoryConnectTracker,
+  parseFactoryReturnState,
+} from "@pwragent/shared/factory-settings-return";
+import { createFactorySettingsReturnStore } from "../factory-settings-return";
 import { showFactoryWindow } from "../factory-window";
+import { requestOpenSettings } from "../window-open-settings";
 import { isFederationWindowWebContents } from "../federation-window-registry";
 import { primaryMainWindowWebContents } from "../primary-main-window";
 import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
@@ -82,6 +93,10 @@ const channels = [
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
+  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL,
+  FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
+  FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
@@ -128,6 +143,9 @@ function isLocalFactoryOperator(event: IpcMainInvokeEvent): boolean {
     && !isFederationWindowWebContents(event.sender)
     && (isLocalMainWindowWebContents(event.sender) || isFactoryWindowWebContents(event.sender));
 }
+
+// One profile, one Factory window: the Settings detour's way back is global.
+const settingsReturn = createFactorySettingsReturnStore();
 
 function requireFactoryWindow(event: IpcMainInvokeEvent): void {
   if (!isLocalFactoryWindow(event)) {
@@ -177,6 +195,39 @@ export function registerFactoryIpcHandlers(
     }
     const sourceWindow = BrowserWindow.fromWebContents(event.sender);
     showFactoryWindow({ sourceWindow });
+  });
+  ipcMain.handle(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, (event, request: unknown) => {
+    requireFactoryWindow(event);
+    const record = request && typeof request === "object" ? request as Record<string, unknown> : {};
+    const tracker = parseFactoryConnectTracker(record.tracker);
+    const returnState = parseFactoryReturnState(record.returnState);
+    if (!tracker || !returnState) throw new Error("Choose a tracker to connect.");
+    settingsReturn.begin({ ...returnState, tracker });
+    const route = factoryTrackerSettingsRoute(tracker);
+    requestOpenSettings(route.section, route.subsection);
+  });
+  ipcMain.handle(FACTORY_READ_SETTINGS_RETURN_CHANNEL, (event) => {
+    if (!isLocalMainWindow(event)) {
+      throw new Error("Factory's way back is shown in the local main window.");
+    }
+    return settingsReturn.pending() ?? null;
+  });
+  ipcMain.handle(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, (event, returnToFactory: unknown) => {
+    if (!isLocalMainWindow(event)) {
+      throw new Error("Return to Factory from the local main window.");
+    }
+    if (returnToFactory !== true) {
+      settingsReturn.dismiss();
+      return;
+    }
+    if (!settingsReturn.complete()) return;
+    // Raises the open Factory window, or reopens it; either way the window
+    // takes the place to restore on mount or focus.
+    showFactoryWindow({ sourceWindow: BrowserWindow.fromWebContents(event.sender) });
+  });
+  ipcMain.handle(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, (event) => {
+    requireFactoryWindow(event);
+    return settingsReturn.takeRestore() ?? null;
   });
   ipcMain.handle(FACTORY_ADMISSION_CHANNEL, (event, request: unknown) => {
     if (!isLocalMainWindow(event)) {

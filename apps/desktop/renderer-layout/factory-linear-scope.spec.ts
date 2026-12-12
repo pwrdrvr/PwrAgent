@@ -8,9 +8,13 @@ test("Linear scope pickers stay usable with a whole-team warning at narrow and w
     await page.goto(`/factory-v3-1.html?theme=${theme}&linearScope=1`);
     await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
     const backlog = page.getByTestId("factory-backlog");
-    const card = backlog.getByTestId("factory-delivery-loop");
-    const team = card.getByRole("combobox", { name: "Linear team" });
-    const project = card.getByRole("combobox", { name: "Linear project" });
+    const card = backlog.getByTestId("factory-trackers");
+    const linear = card.locator("[data-tracker-source='linear']");
+    // The Linear source is the same row shape as every tracker: name, scope, action, then its pickers.
+    await expect(linear.locator(".factory-tracker__name")).toHaveText("Linear");
+    await expect(linear.getByRole("switch", { name: "Watch Linear" })).toBeChecked();
+    const team = linear.getByRole("combobox", { name: "Linear team" });
+    const project = linear.getByRole("combobox", { name: "Linear project" });
     await expect(team).toHaveText("AST");
     await expect(project).toHaveText("Whole team");
     await expect(card.getByRole("status")).toContainText("Scoped to whole team AST");
@@ -32,7 +36,8 @@ test("Linear scope pickers stay usable with a whole-team warning at narrow and w
     await project.click();
     await page.getByRole("option", { name: "Aster Web" }).click();
     await expect(project).toHaveText("Aster Web");
-    await expect(card.getByRole("button", { name: "Live", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(backlog.getByTestId("factory-delivery-loop").getByRole("button", { name: "Live", exact: true }))
+      .toHaveAttribute("aria-pressed", "true");
     await expect(card.getByText("Scoped to whole team AST")).toHaveCount(0);
     await backlog.getByRole("tab", { name: "Linear", exact: true }).click();
     await expect(backlog.getByRole("heading", { name: "Connected to AST / Aster Web" })).toBeVisible();
@@ -50,8 +55,8 @@ test("past 30 projects, Choose project opens a fixed-size search popover that pa
     await page.setViewportSize({ width, height: 800 });
     await page.goto(`/factory-v3-1.html?theme=${theme}&linearScope=many`);
     await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
-    const card = page.getByTestId("factory-backlog").getByTestId("factory-delivery-loop");
-    const project = card.getByRole("combobox", { name: "Linear project" });
+    const card = page.getByTestId("factory-backlog").getByTestId("factory-trackers");
+    const project = card.locator("[data-tracker-source='linear']").getByRole("combobox", { name: "Linear project" });
     await expect(project).toHaveText("Whole team");
     await expect(project).toHaveAttribute("aria-haspopup", "dialog");
 
