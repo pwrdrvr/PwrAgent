@@ -206,6 +206,14 @@ retains the public dynamic-tool authorization facade:
   (`checkDynamicToolPermission`), with `mutate_thread` gated per mutated field
   and `send_messaging_file` gated on `message.reply`.
 
+A delegated turn keeps the messaging request that authorized the delegation.
+A steer can join input from another conversation, even when both conversations
+belong to the same person. When those sources differ, start a fresh turn from
+one authorized conversation to restore tool access. The tool error distinguishes
+an unverifiable or mixed source from a missing tool grant. The agent's
+`start_review` tool checks `tools.thread_orchestration`, including when the
+request includes `afterReview: "auto-fix"`.
+
 A turn PwrAgent starts later on the agent's behalf (a follow-up, a Continue
 After wait, a PR watch, a Claude Code review, or a Job Monitor) keeps the contact whose turn
 registered it, so its tool calls are checked against that contact's role.

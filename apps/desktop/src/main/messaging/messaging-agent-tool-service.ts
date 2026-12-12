@@ -27,8 +27,10 @@ export type DynamicToolPermissionCheck = {
 export type DynamicToolPermissionResult = {
   /** True when the messaging policy allows this tool call. */
   allowed: boolean;
-  /** The permission that was required (present when denied). */
+  /** The permission that was checked and found missing. */
   permission?: string;
+  /** A refusal to establish authority, before checking the tool's grants. */
+  denialReason?: "ambiguous_messaging_source" | "unverified_messaging_source";
   /** Lifecycle calls require enforcing RBAC even for admitted legacy actors. */
   rbacNotEnforced?: true;
   /** The origin owner evaluated the placement-specific permissions and access policy. */
