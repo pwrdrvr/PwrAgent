@@ -39,18 +39,18 @@ function flattenTools(specs: DynamicToolSpec[]): Array<{ name: string; deferLoad
 }
 
 /**
- * Rule: Federation/local resource checkout tools are gated by the Experimental
- * flag across every agent surface (Codex dynamic tools + tool search, and the
+ * Rule: Federation/local resource checkout tools follow the configured
+ * predicate across every agent surface (Codex dynamic tools + tool search, and the
  * PwrAgent MCP server used by Claude and ACP).
  *
- * - While the flag is off (including the default when no predicate is passed),
+ * - While the predicate is false (including when no predicate is passed),
  *   threads without outstanding checkouts see no tools. Cleanup still reaches
  *   the authority through a live turn, including with a stale tool catalog.
  * - While the flag is on, all checkout tools are advertised/listed and live calls
  *   reach the checkout handler. Without tool discovery, the Codex tools load
  *   eagerly so a provider without search can use them.
  */
-describe("resource checkout experimental gate", () => {
+describe("resource checkout tool gate", () => {
   it("defaults to off when setResourceCheckoutHandler receives no enabled predicate", async () => {
     const codexClient = new MockBackendClient({ threads: [] });
     const registry = createDesktopBackendRegistry({

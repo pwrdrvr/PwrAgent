@@ -2,11 +2,14 @@
 
 [Resources](resource-checkouts-ui.md) uses the same owner service as the
 `pwragent` agent tools. Agent discovery and invocation of the
-`resource_checkout_*` tools are gated behind **Settings → Experimental →
-Federation resources** (`[experimental] resource_checkouts_enabled = true`,
-disabled by default). With the setting off, threads with outstanding checkouts
-retain tools to read their receipts, release their holds, and cancel their
-queued requests. The same cleanup calls work from a previously loaded catalog.
+`resource_checkout_*` tools are enabled by default. To turn them off, use
+**Settings → Federation → Resource checkouts** or set
+`resource_checkouts_enabled = false` under `[federation]` in the profile's
+`config.toml`. Upgraded profiles use their saved Experimental preference when
+the Federation preference is missing or invalid. With the setting off, threads
+with outstanding checkouts retain tools to read their receipts, release their
+holds, and cancel queued requests. The same cleanup calls work from a
+previously loaded catalog.
 With the setting on, Codex loads the checkout tools eagerly when Codex Tool
 Discovery is off. The owner derives a local operator from its main window and
 an agent from its authenticated thread. Request keys are scoped
@@ -115,8 +118,8 @@ An operator can place `resource-checkout-authorities.json` at the PwrAgent
 root of the authority and restart its profile. Obtain the authority's
 Federation instance ID from its health response and its machine ID from the
 root's `machine-id`. An enrolled full member discovers the resource in
-Resources. Enable **Settings → Experimental → Federation resources** on a
-requesting profile to let its agents discover and request the same resource.
+Resources. Its agents can discover and request the same resource when
+**Settings → Federation → Resource checkouts** is on.
 Use one configured owner per immutable external identity. This example
 declares an invented resource.
 

@@ -57,6 +57,7 @@ import {
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
+  ToggleField,
   settingsChipClassName,
   type SettingsChipTone,
 } from "./SettingsLayout";
@@ -64,6 +65,7 @@ import { FederationShortNameField } from "./FederationShortNameField";
 import { FormSecretInput } from "./FormSecretInput";
 import { SecretStatusLine, useSecretRemoveConfirm } from "./SecretStatusLine";
 import { SettingsSwitch } from "./SettingsSwitch";
+import { sourceBadge } from "./settings-fields";
 import { describeFormSecret } from "./secret-field-state";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 import { useSettingsDraft } from "./useSettingsDraft";
@@ -1389,6 +1391,26 @@ export function FederationSettings(props: FederationSettingsProps) {
         saving={props.saving}
         onWriteConfig={props.onWriteConfig}
       />
+
+      <SettingsSection
+        sectionId="resource-checkouts"
+        title="Resource checkouts"
+        description="Let agents discover and reserve local CPU capacity and resources shared over Federation."
+        chip={federation.resourceCheckoutsEnabled.value ? "On" : "Off"}
+        chipKind={federation.resourceCheckoutsEnabled.value ? "ok" : "default"}
+      >
+        <div className="settings-fields">
+          <ToggleField
+            checked={federation.resourceCheckoutsEnabled.value}
+            disabled={props.saving}
+            label="Enable resource checkout tools"
+            sub="Applies to Codex, Claude and ACP threads."
+            help="Turning this off blocks new agent reservations. Threads can still check status, release their holds, and cancel queued requests. The Resources window stays available. New threads and runtimes with tool refresh pick up changes on their next turn."
+            source={sourceBadge(federation.resourceCheckoutsEnabled)}
+            onChange={(resourceCheckoutsEnabled) => props.onWriteConfig({ federation: { resourceCheckoutsEnabled } })}
+          />
+        </div>
+      </SettingsSection>
 
       <SettingsSection
         sectionId="encryption"

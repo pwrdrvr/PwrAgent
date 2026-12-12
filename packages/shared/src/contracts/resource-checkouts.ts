@@ -61,7 +61,7 @@ export type ResourceCheckoutsSnapshot = {
   registerGate: ResourceActionGate;
   /**
    * Whether this profile's agents get the checkout tools (Settings →
-   * Experimental → Federation resources). While `disabled`, no agent on this
+   * Federation → Resource checkouts). While `disabled`, no agent on this
    * profile can discover or reserve a resource; the operator still can.
    */
   agentTools: "enabled" | "disabled";

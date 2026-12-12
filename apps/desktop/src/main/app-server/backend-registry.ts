@@ -3557,7 +3557,7 @@ export class DesktopBackendRegistry {
     this.checkoutHandler = handler
       ? (operation, args, context) => {
         if (!this.resourceCheckoutsEnabled() && !isResourceCheckoutCleanupCall(operation, args)) {
-          throw new Error("Federation resource tools are disabled. Enable Federation resources in Settings → Experimental.");
+          throw new Error("Resource checkout tools are disabled. Turn them on in Settings → Federation → Resource checkouts.");
         }
         if (!this.isLiveDynamicToolCall(context.backend, context)) throw new Error("Resource tools require an active thread turn.");
         if (operation === "resource_checkout_acquire" && context.turnId) {

@@ -3173,6 +3173,7 @@ function settingsSnapshot(): DesktopSettingsSnapshot {
       listenHost: { value: "127.0.0.1", source: "config" },
       listenPort: { value: 8765, source: "config" },
       compressionEnabled: { value: true, source: "default" },
+      resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },

@@ -2994,13 +2994,17 @@ describe("SettingsScreen", () => {
     await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
   });
 
-  it("offers Federation resource checkout tools as a default-off experiment and writes only its feature flag", async () => {
+  it("offers default-on resource checkout tools under Federation and saves an explicit opt-out", async () => {
     const settings = createSettingsState();
-    render(<SettingsScreen initialSection="experimental" settings={settings} />);
+    const { unmount } = render(<SettingsScreen initialSection="federation" initialSubsection="resource-checkouts" settings={settings} />);
     const toggle = screen.getByRole("switch", { name: "Enable resource checkout tools" });
-    expect(toggle).not.toBeChecked();
+    expect(toggle).toBeChecked();
     fireEvent.click(toggle);
-    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { resourceCheckoutsEnabled: true } }));
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ federation: { resourceCheckoutsEnabled: false } }));
+
+    unmount();
+    render(<SettingsScreen initialSection="experimental" settings={settings} />);
+    expect(screen.queryByRole("switch", { name: "Enable resource checkout tools" })).not.toBeInTheDocument();
   });
 
   it("offers Research for all local backends without a discovery toggle", async () => {
@@ -10458,6 +10462,7 @@ describe("SettingsScreen", () => {
       "Configuration",
       "Tailscale",
       "Capabilities",
+      "Resource checkouts",
       "Encryption",
       "Connection",
       "Instances",

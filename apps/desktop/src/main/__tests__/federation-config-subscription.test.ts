@@ -28,6 +28,16 @@ function fixture() {
 }
 
 describe("federation config subscription", () => {
+  it("keeps Federation sessions open when resource checkout availability changes", async () => {
+    const { configPath, store, runtime } = fixture();
+    await store.write({ federation: { resourceCheckoutsEnabled: false } }, ["federation"]);
+    await applyFederationConfigPatch(runtime, { resourceCheckoutsEnabled: false });
+    writeFileSync(configPath, '[federation]\nmode = "dual"\nlisten_port = 47830\nresource_checkouts_enabled = true\n');
+    store.reloadFromDisk("watch");
+    expect(runtime.restart).not.toHaveBeenCalled();
+    expect(runtime.applyCloudflareGatewaySetting).not.toHaveBeenCalled();
+  });
+
   it("applies persisted Cloudflare toggles without restarting unrelated connections", async () => {
     const { store, runtime } = fixture();
     for (const enabled of [false, true]) {
