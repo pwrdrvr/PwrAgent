@@ -27,6 +27,7 @@ import type {
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryAtlassianScopeOptions, FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryOpenTrackerSettingsRequest, FactoryReturnState } from "@pwragent/shared/factory-settings-return";
 import type {
   FactoryProjectOption,
   FactoryProjectProjection,
@@ -1774,6 +1775,17 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openResourceCheckoutsWindow?: (focus?: ResourceCheckoutsWindowFocus) => Promise<void>;
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
   openFactoryWindow?: () => Promise<void>;
+  /**
+   * Factory window: open the Settings section that connects `tracker` in the
+   * main window, holding Factory's place so Settings can offer the way back.
+   */
+  openFactoryTrackerSettings?: (request: FactoryOpenTrackerSettingsRequest) => Promise<void>;
+  /** Main window: the Factory place Settings' "Back to Factory" bar returns to. */
+  readFactorySettingsReturn?: () => Promise<FactoryReturnState | null>;
+  /** Main window: return to Factory (`true`) or forget the way back (`false`). */
+  completeFactorySettingsReturn?: (returnToFactory: boolean) => Promise<void>;
+  /** Factory window: the place to restore after a Settings detour, exactly once. */
+  takeFactorySettingsRestore?: () => Promise<FactoryReturnState | null>;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
   mergeFactoryPullRequest?: (request: FactoryMergeRequest) => Promise<FactoryMergeResult>;
   listFactoryQueueSnoozes?: () => Promise<FactoryQueueSnoozeRecord[]>;

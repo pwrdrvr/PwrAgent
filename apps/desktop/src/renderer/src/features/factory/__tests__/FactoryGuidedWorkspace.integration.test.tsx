@@ -428,8 +428,12 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     });
 
     // Without ever opening the Policy overlay, Fleet Health strip and Stuck show the offline Refinery.
+    // The offline Refinery counts as needs you and is named in the Fleet popover.
     const fleetStrip = await screen.findByTestId("factory-fleet-health");
-    expect(fleetStrip).toHaveTextContent("Refinery offline");
+    expect(Number(within(fleetStrip).getByText(/^\d+$/, { selector: '[data-count="needs-you"]' }).textContent)).toBeGreaterThan(0);
+    fireEvent.click(fleetStrip);
+    expect(screen.getByTestId("factory-fleet-popover")).toHaveTextContent("Refinery · offline");
+    fireEvent.click(fleetStrip);
     expect(screen.getByRole("region", { name: "Stuck" })).toHaveTextContent("Mac Mini");
   });
 

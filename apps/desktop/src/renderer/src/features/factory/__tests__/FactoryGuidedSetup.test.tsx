@@ -497,10 +497,10 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
     );
 
     // Popover contract on FleetHealthStrip.
+    // The headline counts only working + needs you; stale workers and the refinery are popover context.
     const fleetTrigger = screen.getByTestId("factory-fleet-health");
-    expect(fleetTrigger).toHaveTextContent("1 stuck");
-    expect(fleetTrigger).toHaveTextContent("1 stale");
-    expect(fleetTrigger).toHaveTextContent("Refinery offline");
+    expect(fleetTrigger).toHaveAccessibleName(`1 working ${derived.fleetHealth.needRecovery} needs you`);
+    expect(fleetTrigger).not.toHaveTextContent(/stale|stuck|Refinery/);
     expect(checkLabelContentNameMatch(container)).toEqual([]);
     expect(checkNoNestedInteractive(container)).toEqual([]);
 
@@ -509,13 +509,17 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
       queryPanel: () => screen.queryByTestId("factory-fleet-popover"),
     })).toEqual([]);
 
-    // Open popover and verify worst-first worker order (stuck -> stale -> working).
+    // Open popover: needs you first (stuck worker), then working, then the uncounted context.
     fireEvent.click(fleetTrigger);
     const popover = screen.getByTestId("factory-fleet-popover");
-    const items = within(popover).getAllByRole("listitem");
-    expect(items[0]).toHaveTextContent("Wedged lint worker");
-    expect(items[1]).toHaveTextContent("Slow review run");
-    expect(items[2]).toHaveTextContent("Normal active build");
+    const needsYou = within(popover).getByRole("region", { name: /^Needs you/ });
+    expect(within(needsYou).getAllByRole("listitem")[0]).toHaveTextContent("Wedged lint worker");
+    const working = within(popover).getByRole("region", { name: /^Working/ });
+    expect(within(working).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(working).getByRole("listitem")).toHaveTextContent("Normal active build");
+    const context = within(popover).getByRole("region", { name: "Not counted above" });
+    expect(within(context).getAllByRole("listitem")[0]).toHaveTextContent("Slow review run");
+    expect(context).toHaveTextContent("Refinery · offline");
     fireEvent.click(within(popover).getByRole("button", { name: /Show in Stuck/i }));
     expect(onShowInStuck).toHaveBeenCalledTimes(1);
 

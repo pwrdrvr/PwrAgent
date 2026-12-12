@@ -6649,6 +6649,26 @@
   gap: 6px;
 }
 
+/* Backlog rows carry a "Who acts" column between the issue and its action. */
+.factory-brow.factory-brow--who {
+  grid-template-columns: minmax(0, 1fr) 136px auto;
+}
+
+.factory-brow__who {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.factory-brow__who .factory-chip[data-who="you"] {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.factory-brow__who .factory-chip[data-who="tracker"] {
+  color: var(--text-muted);
+}
+
 .factory-brow__menu-spacer {
   display: inline-block;
   width: 28px;
@@ -8038,6 +8058,201 @@
   background: var(--bg-panel);
 }
 
+/* Intake first; loop settings sit in an aside to the right, or below on a narrow window. */
+.factory-backlog__layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+
+@container factory-backlog (min-width: 900px) {
+  .factory-backlog__layout--aside {
+    grid-template-columns: minmax(0, 1fr) minmax(260px, 320px);
+  }
+}
+
+.factory-backlog__main,
+.factory-backlog__aside {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-width: 0;
+}
+
+.factory-aside-card {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.factory-aside-card__head h2 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.factory-aside-card__line {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.factory-aside-card > .button {
+  justify-self: start;
+}
+
+.factory-aside-card__foot {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.factory-aside-card__foot .factory-loop-card__scope-note {
+  padding: 0;
+  border-bottom: 0;
+}
+
+/* Every tracker source shares one row shape: icon, name over scope · sync, one action. */
+.factory-trackers {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.factory-tracker {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.factory-trackers > .factory-tracker:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.factory-tracker__row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+}
+
+.factory-tracker__icon {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.factory-tracker__text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.factory-tracker__name {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.factory-tracker__scope {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.factory-tracker__action {
+  display: inline-flex;
+  align-items: center;
+  justify-self: end;
+}
+
+.factory-tracker__detail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 26px;
+}
+
+.factory-tracker__detail .factory-linear-scope {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.factory-tracker__detail .select-trigger {
+  min-height: 26px;
+  padding: 3px 8px;
+}
+
+.factory-tracker__sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.factory-tracker__popover-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.factory-prd-popover {
+  width: min(320px, calc(100vw - 24px));
+}
+
+.factory-prd-popover__pages {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.factory-prd-popover__page {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+}
+
+.factory-prd-popover__text {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+
+.factory-prd-popover__title {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.factory-prd-popover__meta,
+.factory-prd-popover__empty {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.factory-prd-popover__empty {
+  margin: 4px 8px;
+}
+
 .factory-loop-card {
   border: 1px solid var(--border-strong);
   border-radius: 8px;
@@ -8278,57 +8493,12 @@
   font-weight: 600;
 }
 
-.factory-loop-card__sources {
+/* Provenance line and its Reset actions wrap together in the Trackers card footer. */
+.factory-loop-card__provenance-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 10px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.factory-loop-card__sources-lbl {
-  color: var(--text-muted);
-  font-size: 12px;
-}
-
-.factory-loop-card__source-list,
-.factory-loop-card__source {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.factory-loop-card__source .factory-filter:disabled {
-  cursor: default;
-}
-
-.factory-loop-card__source .factory-filter:disabled:not([aria-pressed="true"]) {
-  opacity: 0.55;
-}
-
-.factory-loop-card__source .factory-filter[aria-pressed="true"]:disabled:hover {
-  background: var(--accent-soft);
-}
-
-.factory-loop-card .factory-loop-card__source .select-trigger {
-  min-height: 26px;
-  padding: 3px 8px;
-}
-
-.factory-loop-card__source .factory-loop-card__team-input {
-  width: 96px;
-  min-height: 26px;
-  padding: 3px 8px;
-}
-
-/* Provenance line and its Reset action share the row's right edge and wrap together. */
-.factory-loop-card__provenance-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
+  gap: 6px 8px;
 }
 
 .factory-loop-card__provenance {
@@ -10049,6 +10219,15 @@
 }
 
 @container factory-backlog (max-width: 720px) {
+  .factory-brow.factory-brow--who {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .factory-brow--who .factory-brow__who {
+    grid-row: 2;
+    grid-column: 1;
+  }
+
   .factory-brow .select-trigger.factory-brow__placement {
     width: 28px;
     min-height: 26px;
@@ -10139,20 +10318,6 @@
 
 .factory-atlassian-scope__input[aria-label="Atlassian site"] {
   width: 180px;
-}
-
-.factory-atlassian-prd {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  padding: 2px 8px;
-  border: 1px solid var(--accent-border-soft);
-  border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
 }
 
 .factory-atlassian-counts {

@@ -1,38 +1,24 @@
-.factory-outside {
-  display: grid;
-  gap: 10px;
-  min-width: 0;
+/* Rows held outside Factory: dimmed, dashed, and marked External. */
+.factory-brow[data-external="true"] {
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-secondary);
 }
 
-.factory-outside__head {
-  flex-wrap: wrap;
+.factory-brow[data-external="true"] .factory-brow__title {
+  color: var(--text-secondary);
 }
 
-.factory-outside__toggle {
-  min-width: 24px;
-  min-height: 24px;
-  padding: 0;
+.factory-brow__external-chip {
+  flex: none;
+  color: var(--text-muted);
 }
 
-.factory-outside[data-collapsed="true"] .factory-outside__toggle svg {
-  transform: rotate(-90deg);
-}
-
-.factory-outside .factory-backlog__list[hidden] {
-  display: none;
-}
-
-.factory-outside__aside,
 .factory-outside__issues-label,
 .factory-adopt__count,
 .factory-adopt__keep {
   color: var(--text-secondary);
   font-size: 12px;
-}
-
-.factory-outside .factory-brow.factory-brow--outside {
-  border-style: dashed;
-  background: transparent;
 }
 
 .factory-brow--outside .factory-brow__act {

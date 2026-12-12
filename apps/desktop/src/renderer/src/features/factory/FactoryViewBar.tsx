@@ -131,6 +131,10 @@ export interface FactoryViewBarProps {
   outsideThreads?: readonly FactoryDeliveryLoopExternalThread[];
   onOpenOutsideThread?: (threadRef: string) => void;
   onShowInStuck?: () => void;
+  /** Issues whose dispatch is held; a secondary Fleet row, never the headline. */
+  fleetHeldCount?: number;
+  /** Opens the Backlog's External filter; defaults to opening the Backlog. */
+  onReviewOutside?: () => void;
   hasRefreshFailure?: boolean;
   refreshFailureText?: string;
   busy: boolean;
@@ -173,6 +177,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     outsideThreads,
     onOpenOutsideThread,
     onShowInStuck,
+    fleetHeldCount,
+    onReviewOutside,
     hasRefreshFailure = false,
     refreshFailureText,
     busy,
@@ -708,7 +714,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
             fleet={fleetHealth}
             outsideThreads={outsideThreads}
             onOpenThread={onOpenOutsideThread}
-            onReviewOutside={() => onSelectHomeView("backlog")}
+            heldCount={fleetHeldCount}
+            onReviewOutside={onReviewOutside ?? (() => onSelectHomeView("backlog"))}
             onShowInStuck={onShowInStuck}
           />
         ) : null}
