@@ -85,6 +85,7 @@ export class DesktopResourceCheckoutService {
   private external?: ResourceCheckoutAuthority;
   private externalStore?: Store;
   private readonly hosted = new Set<string>();
+  private readonly publishing = new Set<string>();
   /** Hosted definitions whose saved record conflicts with the configuration. */
   private readonly changedDefinitions = new Set<string>();
   private readonly operator: CheckoutActor;
@@ -574,9 +575,37 @@ export class DesktopResourceCheckoutService {
    * Local control plane only. The operator's file authorizes exactly the named
    * definition. Never merge tool input or unpublished draft text into it.
    */
-  publishDefinition(resourceId: string, revision: number): ResourceCheckoutActionResult {
+  async publishDefinition(resourceId: string, revision: number, signal?: AbortSignal): Promise<ResourceCheckoutActionResult> {
+    let binding = this.publicationBinding(resourceId, revision);
+    if ("outcome" in binding) return binding;
+    if (!this.hosted.has(resourceId)) {
+      if (this.publishing.has(resourceId)) return rejectCheckout("conflict", "Publication is already in progress. Retry this revision.");
+      this.publishing.add(resourceId);
+      try {
+        await this.catalog.refresh(undefined, { publicationKey: resourceId });
+      } catch (error) {
+        this.options.warn(error);
+        return rejectCheckout("authority_unreachable", "Could not verify every connected checkout owner. Check peer connections and retry publication.");
+      } finally {
+        this.publishing.delete(resourceId);
+      }
+      // The operator may have revoked or edited the binding during Federation I/O.
+      binding = this.publicationBinding(resourceId, revision);
+      if ("outcome" in binding) return binding;
+    }
+    signal?.throwIfAborted();
+    const claimed = this.catalog.hasClaim(resourceId);
+    if (this.peerRosterReadFailing) return rejectCheckout("authority_unreachable", "Check the Federation peer roster and retry publication.");
+    if (claimed) return rejectCheckout("conflict", "Another Federation owner advertises this key. Resolve ownership first.");
+    return this.installPublication(binding);
+  }
+
+  private publicationBinding(resourceId: string, revision: number): ExternalBinding | ReturnType<typeof rejectCheckout> {
     if (this.closing || this.closed) return rejectCheckout("authority_unreachable", "The checkout authority is shutting down.");
-    const { readBindings, openExternalStore } = this.options;
+    if (this.options.agentToolsEnabled && !this.options.agentToolsEnabled()) {
+      return rejectCheckout("not_authorized", "Enable Federation resources on this owner to publish.");
+    }
+    const { readBindings } = this.options;
     if (!readBindings) return rejectCheckout("not_applicable", "This host cannot read operator checkout bindings.");
     let binding: ExternalBinding | undefined;
     try {
@@ -596,8 +625,13 @@ export class DesktopResourceCheckoutService {
     if (!this.localBindings.has(resourceId) && this.localBindings.size >= MAX_EXTERNAL_DOMAINS) {
       return rejectCheckout("policy", "The running owner has reached its checkout domain limit.");
     }
-    if (this.catalog.hasClaim(resourceId)) return rejectCheckout("conflict", "Another Federation owner advertises this key. Resolve ownership first.");
+    return binding;
+  }
+
+  private installPublication(binding: ExternalBinding): ResourceCheckoutActionResult {
+    const { resourceId, revision } = binding.definition;
     if (!this.external) {
+      const { openExternalStore } = this.options;
       if (!openExternalStore) return rejectCheckout("ownership_unresolved", "Verify this owner's machine ID and host evidence before publishing.");
       try {
         this.externalStore = openExternalStore();
@@ -953,6 +987,11 @@ export class DesktopResourceCheckoutService {
     const request = object(value);
     const actor = this.peerActor(sourceInstanceId, request.subject);
     if (request.operation === "catalog") {
+      // Overlapping publishers must not both observe an empty catalog. An
+      // ordinary reader still sees only committed definitions.
+      if (typeof request.publicationKey === "string" && this.publishing.has(request.publicationKey)) {
+        throw new Error("Another owner is publishing this resource. Retry discovery.");
+      }
       return catalogPage(this.catalogGeneration, this.publications, request.offset, (binding) => this.labelView(this.externalView(binding, actor)));
     }
     const id = text(request.resourceId, "resource ID");

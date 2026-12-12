@@ -84,6 +84,15 @@ it("erases a cached catalog when the authority withdraws access on a live connec
   expect(catalog.current().size).toBe(0);
 });
 
+it("does not authorize publication from a catalog response after the peer disconnects", async () => {
+  const peers = new Map<string, "connected" | "disconnected">([["owner", "connected"]]);
+  const catalog = new CheckoutPeerCatalog(() => peers, async <T>() => {
+    peers.set("owner", "disconnected");
+    return catalogPage("session", [], 0, (item) => item) as T;
+  }, () => 1);
+  await expect(catalog.refresh(undefined, { publicationKey: "lab:one" })).rejects.toThrow(/connected/);
+});
+
 it("keeps the previous complete owner page when a peer returns a malformed projection", async () => {
   const peers: CheckoutPeers = new Map([["owner", "connected"], ["other", "connected"]]);
   let bad: Record<string, unknown> | undefined;

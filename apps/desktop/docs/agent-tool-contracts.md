@@ -47,6 +47,14 @@ unknown native tool on those clients.
   `complete_monitoring`. Do not add new operations or schemas to it; retain only
   the dispatch needed for those existing threads.
 
+Native checkout search intersects current policy with the declarations for the
+turn. A pre-upgrade capability list omitted checkout names, so a frozen thread
+with such a list can still discover the historical checkout operations,
+including cleanup, subject to live policy. It cannot discover publication.
+New records mark checkout coverage explicitly, even for an empty catalog.
+For a Codex-initiated continuation, search uses the last known declarations
+for that thread in this process. Without a record, it omits checkout tools.
+
 ## Live MCP Gateway Tools
 
 - `search_mcp_tools` and `call_mcp_tool` are fixed contracts. External tool names

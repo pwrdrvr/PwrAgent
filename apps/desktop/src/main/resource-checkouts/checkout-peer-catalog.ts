@@ -92,12 +92,14 @@ export class CheckoutPeerCatalog {
     }
   }
 
-  private async readOwner(id: string, owner: Owner, subject?: unknown): Promise<CheckoutView[]> {
+  private async readOwner(id: string, owner: Owner, subject?: unknown, publicationKey?: string): Promise<CheckoutView[]> {
     const views: CheckoutView[] = [];
     const keys = new Set<string>();
     let generation: string | undefined;
     for (let offset = 0; offset < MAX_EXTERNAL_DOMAINS; offset += PAGE_SIZE) {
-      const page = object(await this.request(id, { operation: "catalog", offset, subject }));
+      const page = object(await this.request(id, {
+        operation: "catalog", offset, subject, ...(publicationKey ? { publicationKey } : {}),
+      }));
       const received = text(page.generation, "catalog generation");
       if (generation !== undefined && generation !== received) throw new Error("The checkout owner restarted during discovery.");
       generation = received;
@@ -121,21 +123,23 @@ export class CheckoutPeerCatalog {
     throw new Error("Invalid checkout catalog page.");
   }
 
-  async refresh(subject?: unknown, scope: "all" | "new_connections" = "all"): Promise<Map<string, CheckoutRoute>> {
+  async refresh(subject?: unknown, scope: "all" | "new_connections" | { publicationKey: string } = "all"): Promise<Map<string, CheckoutRoute>> {
     this.reconcile();
     const observation = ++this.observation;
     const results = new Map<Owner, CheckoutView[]>();
     const answered = new Set<Owner>();
     const now = this.now();
+    const publicationKey = typeof scope === "object" ? scope.publicationKey : undefined;
     const pending = [...this.owners].filter(([, owner]) => owner.connected
-      && (scope === "all" || owner.needsOperatorRead) && (subject !== undefined || owner.emptyUntil <= now));
+      && (scope !== "new_connections" || owner.needsOperatorRead)
+      && (publicationKey !== undefined || subject !== undefined || owner.emptyUntil <= now));
     const entries = pending.values();
     await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
       for (const [id, owner] of entries) {
         if (this.owners.get(id) !== owner) continue;
         if (!subject) owner.needsOperatorRead = false;
         try {
-          results.set(owner, await this.readOwner(id, owner, subject));
+          results.set(owner, await this.readOwner(id, owner, subject, publicationKey));
           answered.add(owner);
         } catch {
           results.set(owner, owner.views.map((view) => stale(view, !!subject)));
@@ -159,6 +163,12 @@ export class CheckoutPeerCatalog {
       if (!subject) owner.views = views;
       else owner.views = owner.views.filter(view => owner.destinations.get(view.resource.resourceId)?.epoch === view.authority.epoch);
       this.index = undefined;
+    }
+    // A failed, replaced or newly connected peer cannot attest absence.
+    // Ordinary discovery can serve stale rows, but publication must retry.
+    if (publicationKey && (pending.some(([id, owner]) => this.owners.get(id) !== owner || !answered.has(owner))
+      || [...this.owners.values()].some((owner) => owner.connected && !answered.has(owner)))) {
+      throw new Error("Could not verify all connected checkout authorities.");
     }
     const index = this.routeIndex();
     if (!subject) return index.operator;

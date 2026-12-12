@@ -20,6 +20,7 @@ import {
   createAcpSessionStoreMock,
   createKimiAgentRecord,
   createOverlayStoreMock,
+  emitCompletedTurn,
   MockBackendClient,
 } from "./helpers/backend-registry-fixture";
 
@@ -257,6 +258,48 @@ describe("resource checkout experimental gate", () => {
     for (const tool of query.split(" ")) {
       expect(found.some(({ codeModeName }) => codeModeName === `pwragent__${tool}`)).toBe(received.includes(tool));
     }
+  });
+
+  it.each([
+    { scenario: "legacy", enabled: true, expected: RESOURCE_CHECKOUT_TOOLS.filter((name) => name !== "resource_checkout_publish") },
+    { scenario: "legacy", enabled: false, expected: CHECKOUT_CLEANUP_TOOLS },
+    { scenario: "unknown", enabled: true, expected: [] },
+    { scenario: "goal", enabled: true, expected: [] },
+    { scenario: "refreshed", enabled: true, expected: RESOURCE_CHECKOUT_TOOLS },
+  ])("uses the frozen catalog for $scenario search (enabled $enabled)", async ({ scenario, enabled, expected }) => {
+    const codexClient = new MockBackendClient({
+      threads: [],
+      serverCapabilities: scenario === "refreshed"
+        ? { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } }
+        : {},
+    });
+    const overlayStore = createOverlayStoreMock({ overlays: { "codex:old": {
+      backend: "codex", threadId: "old", extraLinkedDirectories: [], codexCapabilityToolNames: ["tool_search", "handoff_task"],
+    } } });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    onTestFinished(() => registry.close());
+    let available = false;
+    registry.setResourceCheckoutHandler(async () => ({}), undefined, () => available, () => scenario === "legacy");
+    const threadId = scenario === "goal" || scenario === "refreshed"
+      ? (await registry.startThread({ backend: "codex", cwd: os.tmpdir() })).threadId
+      : scenario === "legacy" ? "old" : "unrecorded";
+    available = enabled;
+    let turnId = "continuation";
+    if (scenario === "legacy" || scenario === "refreshed") {
+      const started = await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Render" }] });
+      if (scenario === "legacy") turnId = started.turnId;
+      else await emitCompletedTurn(registry, "codex", threadId, started.turnId);
+    }
+    await registry.publishLocalEvent({
+      backend: "codex", notification: { method: "turn/started", params: { threadId, turnId, turn: { id: turnId } } },
+    });
+    const response = await codexClient.emitRequest({
+      method: "item/tool/call",
+      params: { threadId, turnId, callId: "search", requestId: "search", namespace: "pwragent", tool: "tool_search",
+        arguments: { query: RESOURCE_CHECKOUT_TOOLS.join(" ") } },
+    } as AppServerPendingRequestNotification) as { contentItems: Array<{ text: string }> };
+    const found = JSON.parse(response.contentItems[0].text).tools as Array<{ name: string }>;
+    expect(found.map(({ name }) => name).filter((name) => name.startsWith("resource_checkout_")).sort()).toEqual([...expected].sort());
   });
 
   it("keeps a held checkout discoverable and releasable by its owner after a tool refresh", async () => {

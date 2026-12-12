@@ -18,12 +18,12 @@ const gpu = {
 const context = { backend: "codex", threadId: "render", turnId: "one", transport: "codex_dynamic_tool" } as const;
 const acquire = { purpose: "Blender", expectedDurationMs: 10_000, idempotencyKey: "render", resourceId };
 
-function fixture() {
+function fixture(beforeCatalogRead?: () => Promise<void>) {
   const root = mkdtempSync(path.join(os.tmpdir(), "checkout-live-"));
   const save = (...domains: unknown[]) => writeFileSync(path.join(root, "resource-checkout-authorities.json"),
     JSON.stringify({ version: 1, allowAgentDrafts: false, domains }));
   const live = new Set<DesktopResourceCheckoutService>();
-  const open = () => {
+  const open = (): DesktopResourceCheckoutService => {
     const config = readExternalCheckoutBindings(root);
     const options = {
       ...config,
@@ -33,15 +33,22 @@ function fixture() {
       readBindings: () => readExternalCheckoutBindings(root).bindings,
       openExternalStore: () => openFederationCheckoutStorage(root, "identity"),
       checkoutPeers: () => new Map([["peer", "connected" as const]]),
-      now: () => 10, warn: vi.fn(), requestPeer: async () => { throw new Error("offline"); },
+      now: () => 10, warn: vi.fn(),
+      requestPeer: async <T>(_id: string, request: unknown) => {
+        await beforeCatalogRead?.();
+        return peer.receivePeer("owner", request) as T;
+      },
     };
     const service = new DesktopResourceCheckoutService(options);
     live.add(service);
     return service;
   };
   const owner = open();
+  const peerRoot = mkdtempSync(path.join(root, "peer-"));
   const peer = new DesktopResourceCheckoutService({
     viewer: { instanceId: "peer", machineId: "client", instanceLabel: "Peer", profile: "studio" },
+    readBindings: () => readExternalCheckoutBindings(peerRoot).bindings,
+    openExternalStore: () => openFederationCheckoutStorage(peerRoot, "peer"),
     bindings: [], now: () => 10, warn: vi.fn(), checkoutPeers: () => new Map([["owner", "connected"]]),
     requestPeer: async <T>(_id: string, request: unknown) => owner.receivePeer("peer", request) as T,
   });
@@ -52,7 +59,10 @@ function fixture() {
   });
   const handle = createResourceCheckoutToolHandler(owner);
   const publish = (revision = 2) => handle("resource_checkout_publish", { resourceId, revision }, context);
-  return { root, owner, peer, handle, save, publish, open };
+  const savePeer = () => writeFileSync(path.join(peerRoot, "resource-checkout-authorities.json"), JSON.stringify({
+    version: 1, domains: [{ ...gpu, authorityInstanceId: "peer", authorityMachineId: "client" }],
+  }));
+  return { root, owner, peer, handle, save, savePeer, publish, open };
 }
 
 it("publishes an operator-saved M5 Max GPU on the first live apply and preserves both queues through updates", async () => {
@@ -150,4 +160,42 @@ it("does not adopt a copied Federation store or disturb the local CPU ledger", a
   } finally {
     original.close();
   }
+});
+
+it("refuses a second authority even if both connected owners cached empty catalogs before publication", async () => {
+  const { owner, peer, save, savePeer, publish } = fixture();
+  await Promise.all([owner.refreshPeers(), peer.refreshPeers()]);
+  save(gpu);
+  savePeer();
+  expect(await publish()).toMatchObject({ outcome: "accepted" });
+  expect(await owner.perform({ ...acquire, kind: "request" })).toMatchObject({ outcome: "granted" });
+  expect(await peer.publishDefinition(resourceId, 2)).toMatchObject({ outcome: "rejected", reason: "conflict" });
+  expect(await peer.perform({ ...acquire, kind: "request" })).toMatchObject({ outcome: "queued" });
+  expect(owner.read().resources.find((row) => row.resourceId === resourceId)?.queue).toHaveLength(1);
+});
+
+it("does not assume an unreachable connected peer has an empty catalog", async () => {
+  const { save, publish } = fixture(async () => { throw new Error("peer did not respond"); });
+  save(gpu);
+  expect(await publish()).toMatchObject({ outcome: "rejected", reason: "authority_unreachable" });
+});
+
+it("rechecks operator consent after waiting for fresh claims", async () => {
+  const gate = Promise.withResolvers<void>();
+  const { save, publish } = fixture(() => gate.promise);
+  save(gpu);
+  const pending = publish();
+  save();
+  gate.resolve();
+  expect(await pending).toMatchObject({ outcome: "rejected", reason: "not_authorized" });
+});
+
+it("never admits two simultaneous claims from connected owners", async () => {
+  const { save, savePeer, publish, peer } = fixture();
+  save(gpu);
+  savePeer();
+  const results = await Promise.all([publish(), peer.publishDefinition(resourceId, 2)]);
+  const winners = results.filter((result) => (result as { outcome: string }).outcome === "accepted");
+  expect(winners.length).toBeLessThanOrEqual(1);
+  if (!winners.length) expect(await publish()).toMatchObject({ outcome: "accepted" });
 });

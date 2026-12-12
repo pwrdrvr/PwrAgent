@@ -15,7 +15,8 @@ export type CheckoutToolMode = "enabled" | "cleanup" | "hidden";
 type CheckoutHandoff = Extract<ResourceCheckoutActionRequest, { kind: "delegate_execution" }>;
 type SendHandoff = (context: AgentToolCallContext, executor: CheckoutHandoff["executor"], prompt: string, bind: () => Promise<void>) => Promise<unknown>;
 
-export const RESOURCE_CHECKOUT_TOOL_NAMES = [
+/** Frozen upper bound for native catalogs created before checkout names were recorded. */
+export const LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES = [
   "resource_checkout_discover",
   "resource_checkout_acquire",
   "resource_checkout_action",
@@ -23,6 +24,10 @@ export const RESOURCE_CHECKOUT_TOOL_NAMES = [
   "resource_checkout_wait",
   "resource_checkout_handoff",
   "resource_checkout_execute",
+] as const;
+
+export const RESOURCE_CHECKOUT_TOOL_NAMES = [
+  ...LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES,
   "resource_checkout_publish",
 ] as const;
 const toolNames = RESOURCE_CHECKOUT_TOOL_NAMES;
@@ -326,7 +331,7 @@ function createCheckoutOperationHandler(
       if (Object.keys(args).some((key) => key !== "resourceId" && key !== "revision")) {
         return { outcome: "rejected", reason: "policy", message: "Pass only resourceId and revision. The operator file supplies all definition fields." };
       }
-      return service.publishDefinition(canonicalKey(args.resourceId), positiveInt(args.revision, "definition revision"));
+      return await service.publishDefinition(canonicalKey(args.resourceId), positiveInt(args.revision, "definition revision"), context.signal);
     }
     if (op === "resource_checkout_execute") {
       const token = parseCheckoutToken(args);

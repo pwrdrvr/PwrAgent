@@ -956,7 +956,7 @@ export function createOverlayStoreMock(params?: {
         threadId,
         executionMode,
         ...(codexAgentToolsMcp ? { codexAgentToolsMcp } : {}),
-        ...(codexCapabilityToolNames ? { codexCapabilityToolNames } : {}),
+        ...(codexCapabilityToolNames ? { codexCapabilityToolNames, codexCheckoutToolsRecorded: true } : {}),
         extraLinkedDirectories: overlays.get(key)?.extraLinkedDirectories ?? [],
       } as ThreadOverlayState;
       overlays.set(key, next);
