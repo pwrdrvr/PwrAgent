@@ -1214,7 +1214,7 @@ export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
  * request connects that tracker and holds Factory's place; a destination
  * request (Director voice) opens its section with no way back.
  */
-export const FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL = "factory:openTrackerSettings";
+export const FACTORY_OPEN_SETTINGS_CHANNEL = "factory:openSettings";
 /** Main window → main: the Factory place the Settings "Back to Factory" bar returns to, if any. */
 export const FACTORY_READ_SETTINGS_RETURN_CHANNEL = "factory:readSettingsReturn";
 /** Main window → main: return to Factory (`true`) or forget the way back (`false`). */

@@ -5,7 +5,7 @@ import {
   FACTORY_MERGE_PR_CHANNEL, FACTORY_READY_PR_CHANNEL, FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
-  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
@@ -311,18 +311,18 @@ it("I5: Back to Factory tells an already-open Factory window its place is ready,
 
   // Open window: raise it, then say the place is ready (no focus event fires).
   mocks.factoryContents.mockReturnValue({ send });
-  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
+  invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
   invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, main, true);
   expect(calls).toEqual(["show", `send:${FACTORY_SETTINGS_RESTORE_READY_CHANNEL}`]);
 
   // Stay in Settings: nothing is raised or announced.
-  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
+  invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
   invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, main, false);
   expect(send).toHaveBeenCalledOnce();
 
   // Closed window: reopening takes the place on mount; there is no window to tell.
   mocks.factoryContents.mockReturnValue(undefined);
-  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
+  invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
   invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, main, true);
   expect(mocks.showFactory).toHaveBeenCalledTimes(2);
   expect(send).toHaveBeenCalledOnce();
@@ -333,7 +333,7 @@ it("I5: Connect opens the tracker's Settings section and Back to Factory restore
   const factory = windowFrame(WINDOW_KIND_FACTORY);
   const returnState = { projectKey: "directory:/repo/aster", view: "queue", step: "track", projectLabel: "Aster" };
 
-  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "atlassian", returnState });
+  invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { tracker: "atlassian", returnState });
   expect(mocks.openSettings).toHaveBeenCalledWith("plugins", undefined);
   // The main window's Settings overlay sees where Back to Factory goes.
   expect(invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL, main)).toEqual({ ...returnState, tracker: "atlassian" });
@@ -348,7 +348,7 @@ it("I5: Connect opens the tracker's Settings section and Back to Factory restore
   expect(invoke(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, factory)).toBeNull();
 
   // Dismissing forgets the way back without opening Factory.
-  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState: { projectKey: "k", view: "backlog" } });
+  invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState: { projectKey: "k", view: "backlog" } });
   expect(mocks.openSettings).toHaveBeenLastCalledWith("plugins", undefined);
   invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, main, false);
   expect(invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL, main)).toBeNull();
@@ -357,7 +357,7 @@ it("I5: Connect opens the tracker's Settings section and Back to Factory restore
   expect(invoke(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, factory)).toBeNull();
 
   // A malformed request opens nothing.
-  expect(() => invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "slack", returnState })).toThrow();
+  expect(() => invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { tracker: "slack", returnState })).toThrow();
   expect(mocks.openSettings).toHaveBeenCalledTimes(2);
 });
 
@@ -367,16 +367,16 @@ it("Director voice's Voice settings opens AI Providers → Codex from Factory an
   const returnState = { projectKey: "directory:/repo/aster", view: "backlog" };
 
   // An older Connect left a way back; the voice page is not about that tracker.
-  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
+  invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
   expect(invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL, main)).toEqual({ ...returnState, tracker: "linear" });
 
-  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { destination: "director-voice" });
+  invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { destination: "director-voice" });
   expect(mocks.openSettings).toHaveBeenLastCalledWith("models", "codex");
   expect(invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL, main)).toBeNull();
   expect(invoke(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, factory)).toBeNull();
 
   // Only the Factory window may ask, and only for a destination it knows.
-  expect(() => invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, main, { destination: "director-voice" })).toThrow();
-  expect(() => invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { destination: "billing" })).toThrow();
+  expect(() => invoke(FACTORY_OPEN_SETTINGS_CHANNEL, main, { destination: "director-voice" })).toThrow();
+  expect(() => invoke(FACTORY_OPEN_SETTINGS_CHANNEL, factory, { destination: "billing" })).toThrow();
   expect(mocks.openSettings).toHaveBeenCalledTimes(2);
 });

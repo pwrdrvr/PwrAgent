@@ -64,6 +64,7 @@ import {
   HOT_CPU_POST_CAP_EVENT_CHANNEL,
   HOT_CPU_PROFILE_CAPTURED_EVENT_CHANNEL,
   WINDOW_OPEN_NEW_THREAD_CHANNEL,
+  WINDOW_OPEN_SETTINGS_CHANNEL,
   WINDOW_SHOW_THREAD_CHANNEL,
 } from "../../shared/ipc";
 import { mainWindowEventChannels } from "./main-window-channels";
@@ -424,6 +425,8 @@ export function createMainWindow(options?: {
   federationTarget?: FederationRemoteTarget;
   initialLaunchpad?: boolean;
   initialThread?: WindowShowThreadRequest;
+  /** Settings section (and sub-screen) to open once the renderer is ready. */
+  initialSettings?: { section?: string; subsection?: string };
   startupCpuProfiler?: {
     attachWindow: (window: BrowserWindow) => void;
   };
@@ -577,6 +580,12 @@ export function createMainWindow(options?: {
       );
     } else if (options?.initialLaunchpad) {
       window.webContents.send(WINDOW_OPEN_NEW_THREAD_CHANNEL);
+    } else if (options?.initialSettings) {
+      window.webContents.send(
+        WINDOW_OPEN_SETTINGS_CHANNEL,
+        options.initialSettings.section,
+        options.initialSettings.subsection,
+      );
     }
   };
   window.once("ready-to-show", () => {

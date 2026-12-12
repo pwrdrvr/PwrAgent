@@ -3284,7 +3284,7 @@ function FactoryWorkspace(props: {
 
   // I5: Connect opens the tracker's Settings section in the main window and
   // hands main the place to come back to.
-  const openTrackerSettings = api?.openFactoryTrackerSettings;
+  const openTrackerSettings = api?.openFactorySettings;
   const handleConnectTracker = useCallback((
     tracker: FactoryConnectTracker,
     place: { projectKey: string; projectLabel?: string; step?: FactorySetupStepId },

@@ -174,7 +174,7 @@ import {
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
-  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
@@ -3284,9 +3284,9 @@ const desktopApi = Object.freeze({
   ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
     ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
-  openFactoryTrackerSettings: (
+  openFactorySettings: (
     request: import("@pwragent/shared/factory-settings-return").FactoryOpenSettingsRequest,
-  ): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, request),
+  ): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_SETTINGS_CHANNEL, request),
   readFactorySettingsReturn: (): Promise<
     import("@pwragent/shared/factory-settings-return").FactoryReturnState | null
   > => ipcRenderer.invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL),

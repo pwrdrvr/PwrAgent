@@ -3676,14 +3676,14 @@ function birchWindowApi(extra: Record<string, unknown>) {
 }
 
 it("I5: Connect opens the tracker's Settings section with the project and view to come back to", async () => {
-  const openFactoryTrackerSettings = vi.fn(async () => {});
-  const birchKey = birchWindowApi({ openFactoryTrackerSettings });
+  const openFactorySettings = vi.fn(async () => {});
+  const birchKey = birchWindowApi({ openFactorySettings });
   render(<FactoryWindow />);
   await selectScopeProject(/^Birch\b/);
   await click(screen.getByRole("tab", { name: /^Backlog/ }));
   const trackers = await screen.findByTestId("factory-trackers");
   await click(within(trackers).getByTestId("factory-connect-linear"));
-  expect(openFactoryTrackerSettings).toHaveBeenCalledExactlyOnceWith({
+  expect(openFactorySettings).toHaveBeenCalledExactlyOnceWith({
     tracker: "linear",
     returnState: { projectKey: birchKey, projectLabel: "Birch", view: "backlog" },
   });
@@ -3821,11 +3821,11 @@ it("Voice settings from a stalled Factory director voice asks main for Director 
     configurable: true,
     value: { getUserMedia: vi.fn(async () => stream) },
   });
-  const openFactoryTrackerSettings = vi.fn(async () => {});
+  const openFactorySettings = vi.fn(async () => {});
   // Main never answers the start, so the session stays connecting.
   const startNativeVoice = vi.fn(() => new Promise<void>(() => {}));
   birchWindowApi({
-    openFactoryTrackerSettings,
+    openFactorySettings,
     nativeVoiceCapability: vi.fn(async () => ({ available: true, camera: { available: true } })),
     respondToNativeVoice: vi.fn(async () => {}),
     startNativeVoice,
@@ -3853,7 +3853,7 @@ it("Voice settings from a stalled Factory director voice asks main for Director 
         fireEvent.click(within(panel).getByRole("button", { name: "Voice settings" }));
         await vi.advanceTimersByTimeAsync(0);
       });
-      expect(openFactoryTrackerSettings).toHaveBeenCalledExactlyOnceWith({ destination: "director-voice" });
+      expect(openFactorySettings).toHaveBeenCalledExactlyOnceWith({ destination: "director-voice" });
       await act(async () => {
         fireEvent.click(within(panel).getByRole("button", { name: "Close director voice" }));
         await vi.advanceTimersByTimeAsync(0);

@@ -19,9 +19,9 @@ export function directorVoiceSettingsOpener(
  * bridge cannot ask, so the panel offers only Retry.
  */
 export function factoryDirectorVoiceSettingsOpener(
-  api: Pick<DesktopApi, "openFactoryTrackerSettings"> | null | undefined,
+  api: Pick<DesktopApi, "openFactorySettings"> | null | undefined,
 ): (() => void) | undefined {
-  const open = api?.openFactoryTrackerSettings;
+  const open = api?.openFactorySettings;
   if (!open) return undefined;
   return () => {
     // Main rejects only a sender that is not the Factory window, and this

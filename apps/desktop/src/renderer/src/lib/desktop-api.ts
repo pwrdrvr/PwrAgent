@@ -1781,7 +1781,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
    * can offer the way back; `{ destination }` opens that section (Director
    * voice) with no way back.
    */
-  openFactoryTrackerSettings?: (request: FactoryOpenSettingsRequest) => Promise<void>;
+  openFactorySettings?: (request: FactoryOpenSettingsRequest) => Promise<void>;
   /** Main window: the Factory place Settings' "Back to Factory" bar returns to. */
   readFactorySettingsReturn?: () => Promise<FactoryReturnState | null>;
   /** Main window: return to Factory (`true`) or forget the way back (`false`). */

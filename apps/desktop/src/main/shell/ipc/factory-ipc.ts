@@ -44,7 +44,7 @@ import {
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
-  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL,
   FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
   FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
@@ -96,7 +96,7 @@ const channels = [
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
-  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL,
   FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
   FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
@@ -199,7 +199,7 @@ export function registerFactoryIpcHandlers(
     const sourceWindow = BrowserWindow.fromWebContents(event.sender);
     showFactoryWindow({ sourceWindow });
   });
-  ipcMain.handle(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, (event, request: unknown) => {
+  ipcMain.handle(FACTORY_OPEN_SETTINGS_CHANNEL, (event, request: unknown) => {
     requireFactoryWindow(event);
     const record = request && typeof request === "object" ? request as Record<string, unknown> : {};
     const destination = parseFactorySettingsDestination(record.destination);
