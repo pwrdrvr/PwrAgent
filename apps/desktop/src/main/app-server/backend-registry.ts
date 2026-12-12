@@ -1207,6 +1207,8 @@ type IdleSubmission = {
   messageOrigin?: AppServerThreadMessageOrigin;
   isCompactCommand?: boolean;
   canAdmit?: () => boolean | Promise<boolean>;
+  /** Final synchronous check after every member has prepared for dispatch. */
+  stillCurrent?: () => boolean;
 };
 
 /** What `submitTurnIfIdle` returns when a wake may join a running turn. */
@@ -4560,12 +4562,14 @@ export class DesktopBackendRegistry {
                       ? {
                           ...baseParams,
                           status: "cancelled",
+                          ...(event.recheck ? { recheck: true } : {}),
                         }
                       : {
                           ...baseParams,
                           status: "terminal",
                           turnId: event.turnId,
                           terminalStatus: event.status,
+                          ...(event.moreMembers ? { moreMembers: true } : {}),
                         },
       },
     });
@@ -13668,7 +13672,7 @@ export class DesktopBackendRegistry {
         callerOrigin: "automation",
       });
     }
-    const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, ...entry } = params;
+    const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, stillCurrent, ...entry } = params;
     const join = joinRunningTurn && isSteerableAgentTraffic(entry.messageOrigin);
     const handoff = reviewAutoFixHandoff && Boolean(entry.messageOrigin?.reviewAutoFix);
     const overlay = await this.overlayStore.getThreadOverlayState({ backend: params.backend, threadId: params.threadId });
@@ -13696,6 +13700,12 @@ export class DesktopBackendRegistry {
     try {
       return await this.admitThreadAttachments(entry, async (input, onAdmission): Promise<JoinedSubmissionResult> => {
         // Attachment preparation can yield to a new stack or archive observation.
+        if (join && canAdmit) {
+          return this.threadTurnQueue.submitSteer({ ...entry, input, origin }, {
+            onAdmission,
+            guard: { prepare: passesAdmission, current: () => !isArchived() && stillCurrent?.() !== false },
+          });
+        }
         if (!guard && !await passesAdmission()) return { status: "busy" };
         return join
           ? this.threadTurnQueue.submitSteer({ ...entry, input, origin }, { onAdmission })

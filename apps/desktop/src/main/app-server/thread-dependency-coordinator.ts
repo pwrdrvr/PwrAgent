@@ -83,6 +83,7 @@ type WatchRef = Pick<ThreadDependency, "backend" | "threadId" | "id">;
 
 type DependencySignals = {
   remote?: RemoteTurnReads;
+  withdrawn?: boolean;
   turnSignal?: { target: { backend: string; threadId: string }; turn: AppServerThreadTurnMetadata };
   localFileObservation?: LocalFileObservation;
   terminalPrs?: TerminalPrObservations;
@@ -135,6 +136,7 @@ type Options = {
     origin: "automation";
     messageOrigin: AppServerThreadMessageOrigin;
     canAdmit?: () => Promise<boolean>;
+    stillCurrent?: () => boolean;
   }): Promise<{
     /**
      * `held` and `discarded`: the consumer's project is paused, and its
@@ -150,7 +152,7 @@ type Options = {
   changed(dependency: ThreadDependency): Promise<void>;
   stackHold?: (dependency: ThreadDependency, endedCi: EndedCiPrerequisites) => Promise<string | undefined>;
   /** Repeat the in-memory evidence check after settlement or reminder preparation yields. */
-  endedCiHold?: (dependency: ThreadDependency, endedCi: EndedCiPrerequisites) => string | undefined;
+  currentCiHold?: (dependency: ThreadDependency, endedCi: EndedCiPrerequisites) => string | undefined;
   canDispatch?: (dependency: ThreadDependency) => boolean;
   /**
    * The thread or a local ancestor is settled. Conditions naming it resolve
@@ -1030,7 +1032,7 @@ export class ThreadDependencyCoordinator {
     backend: AppServerBackendKind;
     threadId: string;
     dependencyId: string;
-    status: "started" | "cancelled";
+    status: "started" | "cancelled" | "recheck";
     turnId?: string;
   }): Promise<void> {
     return this.serialize(async () => {
@@ -1041,6 +1043,14 @@ export class ThreadDependencyCoordinator {
       }));
       const item = this.options.store.get(progress.backend, progress.threadId, progress.dependencyId);
       if (!item || item.status !== "dispatching") return;
+      if (progress.status === "recheck") {
+        if (!admittedHere && this.options.hasDeliveryReceipt?.(item)) {
+          await this.save(item, { ...item, status: "delivered", error: undefined });
+          return;
+        }
+        await this.evaluate(item, { withdrawn: true });
+        return;
+      }
       const hadError = Boolean(item.error);
       if (progress.status === "started") {
         const saved = await this.save(item, { ...item, status: "delivered", turnId: progress.turnId, error: undefined });
@@ -1304,7 +1314,7 @@ export class ThreadDependencyCoordinator {
   }
 
   private async evaluate(item: ThreadDependency,
-    { turnSignal: signal, localFileObservation, terminalPrs, endedThreads, remote }: DependencySignals = {}): Promise<void> {
+    { turnSignal: signal, localFileObservation, terminalPrs, endedThreads, remote, withdrawn }: DependencySignals = {}): Promise<void> {
     if (this.options.store.isConsumerArchived(item)) {
       const retired = this.options.store.retireForArchivedThread(item, this.now());
       this.busyConsumers.delete(identity(item));
@@ -1316,7 +1326,7 @@ export class ThreadDependencyCoordinator {
       }
       return;
     }
-    if (item.status === "dispatching") return;
+    if (item.status === "dispatching" && !withdrawn) return;
     if (item.conditions[0]?.when === "compaction_completed") {
       if (item.status === "ready" && signal?.turn.id === item.compaction?.turnId) {
         await this.save(item, settledCompaction(item, undefined, "Recovery skipped: the compacted assignment is no longer active."));
@@ -1534,7 +1544,7 @@ export class ThreadDependencyCoordinator {
     const evaluated = { ...item, conditions, evidence, outcome };
     let holdReason = hasCi && (success || failure) ? await this.options.stackHold?.(evaluated, endedCi) : undefined;
     if (quiet && !holdReason && endedCi.size) {
-      holdReason = await this.settlementHold(evaluated, endedCi) ?? this.endedDeliveryHold(evaluated, endedCi);
+      holdReason = await this.settlementHold(evaluated, endedCi) ?? this.currentDeliveryHold(evaluated, endedCi);
     }
     const held = Boolean(holdReason);
     const next: ThreadDependency = {
@@ -1571,7 +1581,7 @@ export class ThreadDependencyCoordinator {
       await note();
       return this.remind(current, endedCi);
     }
-    // CI wakes stay in this coordinator while busy so it can refresh evidence.
+    // A lock or provider refusal still waits for an availability event.
     if (this.busyConsumers.has(identity(current))) return note(BUSY_ADMISSION);
     // A sibling claim may already have started this consumer. Do not admit
     // another saved plan until that uncertain delivery has been reviewed.
@@ -1589,18 +1599,28 @@ export class ThreadDependencyCoordinator {
     await this.changed(claim);
     // Archive can revoke the claim while publication is in flight. Restore
     // must not turn that revoked subscription into a new continuation.
-    if (JSON.stringify(this.options.store.get(claim.backend, claim.threadId, claim.id)) !== JSON.stringify(claim)) return;
+    const claimed = JSON.stringify(claim);
+    const ownsClaim = () => JSON.stringify(this.options.store.get(claim.backend, claim.threadId, claim.id)) === claimed;
+    if (!ownsClaim()) return;
     try {
       let admissionHold: string | undefined;
       const result = await this.options.submit({
         backend: claim.backend, threadId: claim.threadId,
-        ...(hasCi && this.options.stackHold ? { canAdmit: async () => {
-          admissionHold = await this.options.stackHold?.(claim, endedCi);
-          if (!admissionHold && endedCi.size) {
-            admissionHold = await this.settlementHold(claim, endedCi) ?? this.endedDeliveryHold(claim, endedCi);
-          }
-          return !admissionHold;
-        } } : {}),
+        ...(hasCi && this.options.stackHold ? {
+          canAdmit: async () => {
+            admissionHold = await this.options.stackHold?.(claim, endedCi);
+            if (!admissionHold && endedCi.size) {
+              admissionHold = await this.settlementHold(claim, endedCi) ?? this.currentDeliveryHold(claim, endedCi);
+            }
+            return !admissionHold;
+          },
+          // A sibling's stack read can outlive this member's validation.
+          stillCurrent: () => this.options.canDispatch?.(claim) !== false
+            && !this.options.store.isConsumerArchived(claim)
+            && !this.options.store.isConsumerLocked(claim)
+            && !this.currentDeliveryHold(claim, endedCi)
+            && ownsClaim(),
+        } : {}),
         input: [{ type: "text", text: buildDependencyPrompt(claim) }],
         origin: "automation", messageOrigin: { kind: "pwragent", dependencyId: claim.id,
           causalMessagingSource: claim.causalMessagingSource, causalMessagingAmbiguous: claim.causalMessagingAmbiguous },
@@ -1831,7 +1851,7 @@ export class ThreadDependencyCoordinator {
   }
 
   /** Check archive and registry state synchronously after the last asynchronous read. */
-  private endedDeliveryHold(item: ThreadDependency, endedCi: EndedCiPrerequisites): string | undefined {
+  private currentDeliveryHold(item: ThreadDependency, endedCi: EndedCiPrerequisites): string | undefined {
     const state = item.outcome === "success" ? "satisfied" : "failed";
     for (const [index, end] of endedCi) {
       if (end === "archived" && item.evidence[index]?.state === state
@@ -1839,7 +1859,7 @@ export class ThreadDependencyCoordinator {
         return "Rechecking CI after the prerequisite was restored.";
       }
     }
-    return this.options.endedCiHold?.(item, endedCi);
+    return this.options.currentCiHold?.(item, endedCi);
   }
 
   /**
@@ -1853,7 +1873,7 @@ export class ThreadDependencyCoordinator {
     if (!delivery) return;
     const placement = await delivery.prepare(current).catch((): DependencyTodoPlacement => ({}));
     if (endedCi.size) {
-      const hold = await this.settlementHold(current, endedCi) ?? this.endedDeliveryHold(current, endedCi);
+      const hold = await this.settlementHold(current, endedCi) ?? this.currentDeliveryHold(current, endedCi);
       if (hold) return this.noteAdmission(current, hold);
     }
     let raised: { todo: ThreadTodo; dependency: ThreadDependency } | undefined;

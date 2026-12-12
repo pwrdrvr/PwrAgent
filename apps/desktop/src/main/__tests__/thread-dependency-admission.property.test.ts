@@ -19,10 +19,10 @@ const pr: PrSummary = {
 };
 
 function ciGates(service: ReturnType<typeof initializeDesktopAppServerService>):
-  Pick<ConstructorParameters<typeof ThreadDependencyCoordinator>[0], "stackHold" | "endedCiHold"> {
+  Pick<ConstructorParameters<typeof ThreadDependencyCoordinator>[0], "stackHold" | "currentCiHold"> {
   return {
     stackHold: (...args) => service["dependencyCiHold"](...args),
-    endedCiHold: (...args) => service["endedDependencyCiHold"](...args),
+    currentCiHold: (...args) => service["currentDependencyCiHold"](...args),
   };
 }
 
