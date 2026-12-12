@@ -12972,7 +12972,7 @@ describe("SettingsScreen search", () => {
       expect(options()[0]).toHaveTextContent("AI Providers");
     }
     fireEvent.click(options()[0]!);
-    expect(screen.getByRole("button", { name: "Refresh all providers" }).closest(".settings-titlebar"))
+    expect(screen.getByRole("button", { name: "Refresh all providers" }).closest(".settings-head"))
       .toBeInTheDocument();
   });
 

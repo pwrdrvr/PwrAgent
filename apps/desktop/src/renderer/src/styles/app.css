@@ -17498,10 +17498,6 @@ button.stack-display__thread,
   min-width: 0;
 }
 
-.settings-titlebar__spacer:not(:empty) {
-  min-width: max-content;
-}
-
 /* ----------------------------------------------------------------
    SETTINGS NAV — full-height left column. Mirrors the main app
    screen's `.sidebar` pattern: brand at the top in `__masthead`
@@ -22367,6 +22363,44 @@ button.stack-display__thread,
   border-radius: 6px;
 }
 
+/* Keep the page actions together when the Settings pane gets narrow. */
+.settings-head:has(.provider-setup-actions) {
+  flex-wrap: wrap;
+}
+
+.settings-head:has(.provider-setup-actions) .settings-head__text {
+  flex: 1 1 340px;
+}
+
+.settings-head__action:has(.provider-setup-actions) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.provider-setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Size the button to the refresh label even while it offers Cancel. */
+.provider-refresh-button {
+  display: grid;
+  place-items: center;
+}
+
+.provider-refresh-button > span {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.provider-refresh-button > [aria-hidden="true"] {
+  visibility: hidden;
+}
+
 /* ------------------------------------------------------------------
    PROVIDER REFRESH PROGRESS (Settings -> AI Providers)
 
@@ -22376,24 +22410,6 @@ button.stack-display__thread,
    run moves: the mark is one 12px box whether it holds the spinner or a
    dot, and the time is tabular so ticking seconds do not nudge the row.
    ------------------------------------------------------------------ */
-.provider-refresh-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.provider-refresh-actions .button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 28px;
-  padding: 0 10px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-
 .provider-refresh {
   display: flex;
   flex-direction: column;

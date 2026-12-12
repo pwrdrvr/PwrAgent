@@ -84,18 +84,43 @@ const managedRows: McpConnectionStatus[] = [
 const connections: McpConnectionStatus[] = params.get("mcp") === "rows"
   ? managedRows
   : params.get("linear") === "1" ? [linear] : [];
+const refreshFailure = params.get("refreshFailure");
+const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line"] as const;
 const desktopApi: DesktopApi = {
   platform: "darwin",
-  startProviderCatalogRefresh: async () => ({
-    runId: 1, revision: 1, status: "running", startedAt: Date.now(),
-    providers: [{ id: "codex", label: "Codex", status: "running" }],
-  }),
-  cancelProviderCatalogRefresh: async () => ({
-    state: {
-      runId: 1, revision: 2, status: "cancelled", startedAt: Date.now(),
-      providers: [{ id: "codex", label: "Codex", status: "cancelled" }],
-    },
-  }),
+  listBackends: async () => ({ fetchedAt: 1000, backends: [] }),
+  ...(params.has("messaging") ? {
+    getMessagingPlatformStatuses: async () => platforms.map((platform) => ({
+      platform, health: "enabled", changedAt: 1000,
+    })),
+    onMessagingPlatformStatusEvent: () => () => undefined,
+  } : {}),
+  startProviderCatalogRefresh: async () => {
+    if (refreshFailure === "start") throw new Error("Cannot start discovery");
+    const run = { runId: 1, revision: 1, startedAt: Date.now() };
+    if (refreshFailure === "delayed") {
+      await new Promise<void>((resolve) => { window.finishDiscovery = resolve; });
+    }
+    if (refreshFailure === "provider" || refreshFailure === "delayed") {
+      return {
+        ...run, status: "completed", finishedAt: Date.now(),
+        providers: [{ id: "codex", label: "Codex", status: "failed", error: "Discovery timed out" }],
+      };
+    }
+    return {
+      ...run, status: "running",
+      providers: [{ id: "codex", label: "Codex", status: "running" }],
+    };
+  },
+  cancelProviderCatalogRefresh: async () => {
+    if (refreshFailure === "cancel") throw new Error("Cannot stop discovery");
+    return {
+      state: {
+        runId: 1, revision: 2, status: "cancelled", startedAt: Date.now(),
+        providers: [{ id: "codex", label: "Codex", status: "cancelled" }],
+      },
+    };
+  },
   listMcpConnections: async () => ({ connections, linearPasteImages: true }),
   listMcpConnectionTools: async (request: { connectionId: string }) => ({
     connectionId: request.connectionId,
@@ -211,13 +236,30 @@ function checkMcpGatewayInvariants() {
   };
 }
 
+function checkProviderHeader() {
+  const violations: InvariantViolation[] = [];
+  let checked = 0;
+  for (const surface of [".settings-titlebar", ".settings-content .settings-head"]) {
+    const root = document.querySelector<HTMLElement>(surface)!;
+    const overflow = checkNoHorizontalOverflow(root, { surface });
+    const hits = checkInteractiveHitTests(root, { surface, clipElement: root, probeCorners: true });
+    violations.push(...overflow.violations, ...hits.violations);
+    checked += hits.checked;
+  }
+  return { checked, violations };
+}
+
 declare global {
   interface Window {
+    finishDiscovery?: () => void;
+    noticeMessage?: string;
+    checkProviderHeader: typeof checkProviderHeader;
     mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
     settingsNavFixture?: { selectSection: (section: SettingsSection) => void };
   }
 }
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
+window.checkProviderHeader = checkProviderHeader;
 
 // `?appearance=1`: General draws its Appearance card, which needs a live
 // appearance controller. The setters change nothing; the card is under test.
@@ -251,6 +293,7 @@ function renderSection(section: SettingsSection | null) {
       desktopApi={section ? desktopApi : undefined}
       initialSection={section ?? undefined}
       settings={settings}
+      onShowNotice={(notice) => { window.noticeMessage = notice.message; }}
       onClose={() => undefined}
     />,
   );

@@ -106,8 +106,10 @@ import {
   useManagedRuntimeProgress,
 } from "./ManagedRuntimeProgress";
 import { useOpenAiCodexInstall } from "./useOpenAiCodexInstall";
+import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import {
   ProviderCatalogRefreshControl,
+  ProviderCatalogRefreshResults,
   useProviderCatalogRefresh,
 } from "./ProviderCatalogRefresh";
 import {
@@ -200,7 +202,7 @@ function migrationMatchesSelection(
 }
 
 export function ModelsSettings(props: {
-  titlebarActions?: HTMLDivElement | null;
+  onShowNotice?: (notice: AppNoticeToastNotice) => void;
   skillProfileDirectories?: readonly SkillProfileDirectory[];
   skillProfileThreads?: readonly NavigationThreadSummary[];
   onSaveCodexSkillProfiles?: (profiles: CodexSkillProfile[]) => Promise<boolean>;
@@ -1260,17 +1262,22 @@ export function ModelsSettings(props: {
         title="AI providers"
         help="Choose models for new threads and for work PwrAgent starts on its own, inspect discovered models, and configure provider credentials."
         action={
-          <GuidedSetupButton request={{ flow: "agents" }} variant="primary">
-            Set up an agent
-          </GuidedSetupButton>
+          <div className="provider-setup-actions">
+            <ProviderCatalogRefreshControl
+              controller={catalogRefresh}
+              disabled={refreshingCatalog || props.saving}
+            />
+            <GuidedSetupButton request={{ flow: "agents" }} variant="primary">
+              Set up an agent
+            </GuidedSetupButton>
+          </div>
         }
       />
 
-      <ProviderCatalogRefreshControl
-        titlebarActions={props.titlebarActions}
+      <ProviderCatalogRefreshResults
         controller={catalogRefresh}
-        disabled={refreshingCatalog || props.saving}
         catalogError={catalogError}
+        onShowNotice={props.onShowNotice}
       />
 
       <ProviderModelDefaultsSettings

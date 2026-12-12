@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import type {
   ProviderCatalogRefreshProviderState,
   ProviderCatalogRefreshState,
 } from "@pwragent/shared/contracts/backend";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
+import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { RefreshIcon } from "../../icons/RefreshIcon";
 import { PendingSpinner } from "../../components/PendingSpinner";
 
@@ -40,6 +40,9 @@ export function useProviderCatalogRefresh(
     }
     stateRef.current = next;
     setState(next);
+    if (current?.runId !== next.runId || next.status !== "running") {
+      setError(undefined);
+    }
     if (
       current?.runId === next.runId
       && current.status === "running"
@@ -94,7 +97,12 @@ export function useProviderCatalogRefresh(
           accept(response.state);
         }
       },
-      (cancelError: unknown) => setError(errorMessage(cancelError)),
+      (cancelError: unknown) => {
+        const current = stateRef.current;
+        if (current?.runId === runId && current.status === "running") {
+          setError(errorMessage(cancelError));
+        }
+      },
     );
   }, [accept, desktopApi]);
 
@@ -108,66 +116,71 @@ export function useProviderCatalogRefresh(
   };
 }
 
-/**
- * The Refresh / Cancel control plus, while a run is out or after one that
- * left a provider without an answer, one row per provider.
- */
 export function ProviderCatalogRefreshControl(props: {
-  titlebarActions?: HTMLDivElement | null;
-  catalogError?: string;
   controller: ProviderCatalogRefreshController;
   disabled: boolean;
 }) {
   const { controller } = props;
-  const state = controller.state;
-  const running = controller.running;
+  return (
+    <button
+      className="button button--secondary provider-refresh-button"
+      disabled={!controller.running && (props.disabled || !controller.available)}
+      type="button"
+      onClick={controller.running ? controller.cancel : controller.start}
+    >
+      <span aria-hidden={controller.running}>
+        <RefreshIcon size={14} />
+        Refresh all providers
+      </span>
+      {controller.running ? <span>Cancel</span> : null}
+    </button>
+  );
+}
+
+export function ProviderCatalogRefreshResults(props: {
+  controller: ProviderCatalogRefreshController;
+  catalogError?: string;
+  onShowNotice?: (notice: AppNoticeToastNotice) => void;
+}) {
+  const { controller, onShowNotice } = props;
+  const { state, running } = controller;
   const now = useNow(running);
   const answered = state?.providers.filter((provider) =>
     isFinished(provider.status),
   ).length ?? 0;
-  const total = state?.providers.length ?? 0;
-  const showProviders = Boolean(
-    state
-    && (running
-      || state.providers.some(
-        (provider) =>
-          provider.status === "failed" || provider.status === "cancelled",
-      )),
-  );
+  const failed = state?.providers.filter((provider) => provider.status === "failed");
+  const showProviders = running || Boolean(failed?.length)
+    || state?.providers.some((provider) => provider.status === "cancelled");
+  const failure = controller.error
+    ?? (props.catalogError ? `Last refresh failed: ${props.catalogError}` : undefined)
+    ?? (failed?.length ? `Refresh failed for ${failed.map((provider) => provider.label).join(", ")}.` : undefined);
+  const alertRef = useRef<HTMLParagraphElement>(null);
 
-  // Keep the action in the fixed title bar and give the results the full
-  // width of the pane, independent of the collapsible defaults section.
-  const actions = (
-    <div className="provider-refresh-actions">
-      {running ? (
-        <span className="settings-pending" role="status">
-          <PendingSpinner pairing="paired" size="sm" />
-          {`Refreshing… ${answered} of ${total} done`}
-        </span>
-      ) : null}
-      <button
-        className="button button--secondary"
-        disabled={!running && (props.disabled || !controller.available)}
-        type="button"
-        onClick={running ? controller.cancel : controller.start}
-      >
-        {running ? "Cancel" : (
-          <>
-            <RefreshIcon size={14} />
-            Refresh all providers
-          </>
-        )}
-      </button>
-    </div>
-  );
+  // A run can finish after the user has scrolled past the page header.
+  useEffect(() => {
+    const alert = alertRef.current;
+    const pane = alert?.closest(".settings-content");
+    if (!failure || !alert || !pane || !onShowNotice) return;
+    if (alert.getBoundingClientRect().top >= pane.getBoundingClientRect().top) return;
+    onShowNotice({
+      id: "provider-refresh-failure",
+      title: "Provider refresh",
+      message: failure,
+      tone: "error",
+      autoDismiss: true,
+    });
+  }, [failure, onShowNotice]);
 
   return (
     <>
-      {props.titlebarActions ? createPortal(actions, props.titlebarActions) : actions}
-      {props.catalogError ? (
-        <p className="settings-row__error" role="alert">
-          Last refresh failed: {props.catalogError}
-        </p>
+      {running ? (
+        <span className="settings-pending" role="status">
+          <PendingSpinner pairing="paired" size="sm" />
+          {`Refreshing… ${answered} of ${state?.providers.length ?? 0} done`}
+        </span>
+      ) : null}
+      {failure ? (
+        <p className="settings-row__error" role="alert" ref={alertRef}>{failure}</p>
       ) : null}
       {state && showProviders ? (
         <ul className="provider-refresh" aria-label="Provider refresh">
@@ -185,11 +198,6 @@ export function ProviderCatalogRefreshControl(props: {
       ) : null}
       {state && !running && !showProviders ? (
         <p className="settings-field__help" role="status">{summarize(state)}</p>
-      ) : null}
-      {controller.error ? (
-        <p className="settings-field__help settings-field__value--warn" role="alert">
-          {controller.error}
-        </p>
       ) : null}
     </>
   );
