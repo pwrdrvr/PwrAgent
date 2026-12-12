@@ -109,7 +109,6 @@ import { useOpenAiCodexInstall } from "./useOpenAiCodexInstall";
 import {
   ProviderCatalogRefreshControl,
   useProviderCatalogRefresh,
-  type ProviderCatalogRefreshController,
 } from "./ProviderCatalogRefresh";
 import {
   acpRelativeTime,
@@ -201,6 +200,7 @@ function migrationMatchesSelection(
 }
 
 export function ModelsSettings(props: {
+  titlebarActions?: HTMLDivElement | null;
   skillProfileDirectories?: readonly SkillProfileDirectory[];
   skillProfileThreads?: readonly NavigationThreadSummary[];
   onSaveCodexSkillProfiles?: (profiles: CodexSkillProfile[]) => Promise<boolean>;
@@ -1266,15 +1266,19 @@ export function ModelsSettings(props: {
         }
       />
 
+      <ProviderCatalogRefreshControl
+        titlebarActions={props.titlebarActions}
+        controller={catalogRefresh}
+        disabled={refreshingCatalog || props.saving}
+        catalogError={catalogError}
+      />
+
       <ProviderModelDefaultsSettings
         backends={backends}
         desktopApi={props.desktopApi}
         defaults={props.snapshot.models.providerDefaults ?? {}}
         migrations={props.snapshot.models.providerThreadMigrations ?? {}}
         codexFastAllowed={props.snapshot.models.codex.allowFast?.value ?? true}
-        error={catalogError}
-        catalogRefresh={catalogRefresh}
-        catalogReading={refreshingCatalog}
         saving={props.saving}
         onSave={props.onSaveProviderDefaults}
         onSaveMigrations={props.onSaveProviderThreadMigrations}
@@ -1555,10 +1559,6 @@ function ProviderModelDefaultsSettings(props: {
   defaults: Record<string, DesktopProviderModelDefaults>;
   migrations: Record<string, DesktopProviderThreadModelMigration>;
   codexFastAllowed: boolean;
-  error?: string;
-  catalogRefresh: ProviderCatalogRefreshController;
-  /** A cache read or Codex-only refresh is out. */
-  catalogReading: boolean;
   saving: boolean;
   onSave: (
     defaults: Record<string, DesktopProviderModelDefaults>,
@@ -1876,34 +1876,8 @@ function ProviderModelDefaultsSettings(props: {
           );
         })}
         {providers.length === 0 ? (
-          <SettingsField
-            layout="trailing"
-            label="Discovered models"
-            sub={props.error ?? "No provider has reported a model catalog yet."}
-            control={
-              <ProviderCatalogRefreshControl
-                controller={props.catalogRefresh}
-                disabled={props.catalogReading || props.saving}
-              />
-            }
-          />
-        ) : (
-          <SettingsField
-            layout="trailing"
-            label="Model catalog"
-            sub={
-              props.error
-                ? `Last refresh failed: ${props.error}`
-                : "Refresh every provider after installing or upgrading a CLI."
-            }
-            control={
-              <ProviderCatalogRefreshControl
-                controller={props.catalogRefresh}
-                disabled={props.catalogReading || props.saving}
-              />
-            }
-          />
-        )}
+          <p className="settings-empty">No provider has reported a model catalog yet.</p>
+        ) : null}
         {status ? <p className="settings-empty">{status}</p> : null}
       </div>
       {pendingMigration ? (

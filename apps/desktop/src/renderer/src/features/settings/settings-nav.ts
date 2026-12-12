@@ -132,7 +132,7 @@ export const SETTINGS_SECTION_SEARCH_KEYWORDS: Partial<Record<SettingsSection, r
   federation: ["peers", "instances", "remote", "pairing"],
   keyboard: ["shortcuts", "hotkeys", "keybindings"],
   messaging: ["chat", "bots"],
-  models: ["models", "providers", "agents"],
+  models: ["models", "providers", "agents", "refresh all providers", "model catalog", "discovered models"],
   plugins: ["mcp", "connections", "servers", "tools"],
   pricing: ["cost", "spend", "credits"],
   troubleshooting: ["logs", "diagnostics", "debug"],

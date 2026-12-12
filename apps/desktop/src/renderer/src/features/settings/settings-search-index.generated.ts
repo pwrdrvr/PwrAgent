@@ -313,8 +313,6 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"section","label":"Helpers","section":"models","sectionSlug":"helper-model","description":"PwrAgent uses this model for work it starts on its own, such as thread titles, task monitors and automation prompts. It does not change the model of any thread."},
   {"kind":"field","label":"Helper model","section":"models","sectionSlug":"helper-model","sectionTitle":"Helpers","description":"Runs on Codex."},
   {"kind":"section","label":"New thread defaults","section":"models","sectionSlug":"new-thread-defaults","description":"Changing a model, reasoning, or access updates all launchpads for that provider in this profile. Existing threads keep their settings."},
-  {"kind":"field","label":"Discovered models","section":"models","sectionSlug":"new-thread-defaults","sectionTitle":"New thread defaults"},
-  {"kind":"field","label":"Model catalog","section":"models","sectionSlug":"new-thread-defaults","sectionTitle":"New thread defaults"},
   {"kind":"section","label":"Profile decisions","section":"models","sectionSlug":"profile-decisions","description":"Decisions an agent registered for this whole profile. Every thread can run them, and they stay until you or an agent delete them. A thread's own decisions are on its Decisions tab."},
   {"kind":"section","label":"Providers","section":"models","sectionSlug":"provider-index","description":"Each provider has its own screen for paths, auth, and connection checks."},
   {"kind":"section","label":"Agent dispatch","section":"models","page":"*"},

@@ -86,6 +86,16 @@ const connections: McpConnectionStatus[] = params.get("mcp") === "rows"
   : params.get("linear") === "1" ? [linear] : [];
 const desktopApi: DesktopApi = {
   platform: "darwin",
+  startProviderCatalogRefresh: async () => ({
+    runId: 1, revision: 1, status: "running", startedAt: Date.now(),
+    providers: [{ id: "codex", label: "Codex", status: "running" }],
+  }),
+  cancelProviderCatalogRefresh: async () => ({
+    state: {
+      runId: 1, revision: 2, status: "cancelled", startedAt: Date.now(),
+      providers: [{ id: "codex", label: "Codex", status: "cancelled" }],
+    },
+  }),
   listMcpConnections: async () => ({ connections, linearPasteImages: true }),
   listMcpConnectionTools: async (request: { connectionId: string }) => ({
     connectionId: request.connectionId,

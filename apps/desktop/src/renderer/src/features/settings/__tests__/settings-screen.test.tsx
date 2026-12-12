@@ -12965,6 +12965,17 @@ describe("SettingsScreen search", () => {
     expect(screen.getByRole("status")).toHaveTextContent(/^\d+ results?$/);
   });
 
+  it("finds the provider header action by its name and former catalog labels", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    for (const query of ["discovered models", "model catalog", "refresh all providers"]) {
+      typeSearch(query);
+      expect(options()[0]).toHaveTextContent("AI Providers");
+    }
+    fireEvent.click(options()[0]!);
+    expect(screen.getByRole("button", { name: "Refresh all providers" }).closest(".settings-titlebar"))
+      .toBeInTheDocument();
+  });
+
   it("says so when nothing matches", () => {
     render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
     typeSearch("zzqx");
