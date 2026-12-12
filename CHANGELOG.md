@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.19 - 2026-12-12
+
+- Thread Terminal - Dock the terminal on the right and keep the transcript readable alongside it. Empty reasoning rows stay hidden, and live thinking appears in the pending bar.
+- Factory - Get guided setup for your first Local work item and run Factory on a profile with Federation turned off.
+- Continue After - Resolve waits when a prerequisite thread is archived or settled, notify threads that someone is waiting for them to mark work done, and identify PRs whose status cannot be read.
+- Resources - See busy CPUs on the machine chart and how a CPU checkout ended. Let short jobs use spare capacity with a bounded delay for the next queued checkout.
+- Reliability - Prevent scheduled reviews from blocking turn completion, report inline Antigravity API errors, and name affected peers when Archive Settled encounters offline trays.
+
 ## v1.6.18 - 2026-12-10
 
 - Appearance and Shortcuts - Choose installed fonts and adjust text size by surface. Configure shortcuts for thread actions.
