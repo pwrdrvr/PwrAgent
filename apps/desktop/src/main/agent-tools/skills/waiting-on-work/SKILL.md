@@ -183,6 +183,12 @@ thread and spends no model turns while waiting, whether the wait takes minutes
 or days. After registration succeeds, end the turn. This schedules the follow-up;
 it does not merge any prerequisite PR or enforce their merge order.
 
+To resume the parent when a child opens a reviewable PR, omit `continueAfter`
+from `handoff_task`. Once the child starts, call `manage_thread_dependencies`
+from the parent with `action: "create"` and a continuation. Put the child's
+returned `backend` and `threadId` inside the `pr_attached` condition. Leave
+the top-level thread identity unset so the parent owns the wait.
+
 When delegating child work that should automatically resume after a prerequisite
 (for example, building on top of this thread's PR now and opening the child PR
 once this thread's PR merges), pass `continueAfter` directly on `handoff_task`

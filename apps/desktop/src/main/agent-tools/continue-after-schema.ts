@@ -20,7 +20,7 @@ export function buildInitialContinueAfterInputSchema(description: string): Recor
     properties: {
       conditions: {
         type: "array",
-        description: "Omit backend and threadId to wait on this thread.",
+        description: "Omit backend and threadId and the child waits on the parent.",
         items: {
           type: "object",
           required: ["when"],

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ResolvedInitialThreadContinueAfter } from "@pwragent/shared/contracts/thread-dependencies";
+import { buildPwrAgentThreadOrchestrationToolDefinitions } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import { ThreadWorkspaceService } from "../app-server/thread-workspace-service";
 import { buildPwrAgentThreadTodoToolRouter } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import * as appState from "../state/app-state";
@@ -97,6 +98,16 @@ describe("ThreadWorkspaceService handoff_task continueAfter integration", () => 
     expect(threadDependencyToolHandler).toHaveBeenCalledWith(expect.objectContaining({
       action: "create", threadId: "child-thread-1", conditions: [condition],
     }), {}, "agent:acp:antigravity:parent-thread-1");
+  });
+
+  it("advertises which thread resumes and how to wait in the other direction", () => {
+    const tool = buildPwrAgentThreadOrchestrationToolDefinitions(undefined).find(({ name }) => name === "handoff_task")!;
+    expect(tool.description).toMatch(/continueAfter.*child waits.*parent/i);
+    expect(tool.description).toMatch(/manage_thread_dependencies.*child/i);
+    expect(tool.inputSchema).toMatchObject({ properties: { continueAfter: {
+      description: expect.stringMatching(/child/i),
+      properties: { conditions: { description: expect.stringMatching(/child waits.*parent/i) } },
+    } } });
   });
 
   it("registers Continue After on the child thread after startTurn and defaults omitted prerequisite to parent", async () => {

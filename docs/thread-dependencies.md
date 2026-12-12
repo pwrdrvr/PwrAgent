@@ -807,8 +807,12 @@ readiness; their terminal turn event retries admission after rechecking the
 prerequisites. CI continuations wait outside the send queue until the owner
 can start them with current evidence.
 
-A `ci_passed` prerequisite counts only on PR status read in the last
-minute. PRs poll on their own cadences (150 s warm, 300 s cold, four times
+An active worker's open PR counts for `ci_passed` only on status read in
+the last minute. Archive stops polling the worker's PR. Admission rechecks
+the archive decision against the last known status, including a failure if
+the PR never passed. A restored worker again needs fresh status. A settled
+worker's open PR still needs a fresh read to decide the wait.
+PRs poll on their own cadences (150 s warm, 300 s cold, four times
 longer while every window is hidden), so a PR event finds the other PRs'
 reads older than that. When stale CI status is all that holds a wait the
 stored evidence would release, the owner asks the PR poller to read every

@@ -270,8 +270,8 @@ import {
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import {
-  canTellPrerequisiteNow, evaluateCondition, isPrDependencyCondition, THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
-  validateDependencyCreate, type DependencyThreadSnapshot, type ThreadDependencyUnreadablePr,
+  canTellPrerequisiteNow, evaluateCondition, evaluateEndedPr, isPrDependencyCondition, THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
+  validateDependencyCreate, type DependencyThreadSnapshot, type EndedCiPrerequisites, type ThreadDependencyUnreadablePr,
 } from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
@@ -15189,8 +15189,8 @@ class DesktopAppServerService {
         canonicalizePrUrl: (url) => this.prRepositoryAliases.canonicalizeUrl(url),
         resolvePrUrl: async (url) => await this.resolveCurrentPullRequestUrl(url),
         submit: async (request) => await this.submitDependencyWakeup(request),
-        stackHold: async (dependency) => {
-          const hold = await this.dependencyCiHold(dependency);
+        stackHold: async (dependency, endedCi) => {
+          const hold = await this.dependencyCiHold(dependency, endedCi);
           if (hold) appServerLog.debug("Continue After CI held", { threadId: dependency.threadId, reason: hold });
           return hold;
         },
@@ -15459,9 +15459,9 @@ class DesktopAppServerService {
     return { githubEnterpriseHosts: getDesktopSettingsService().resolveGithubEnterpriseHosts() };
   }
 
-  private async dependencyCiHold(dependency: ThreadDependency): Promise<string | undefined> {
+  private async dependencyCiHold(dependency: ThreadDependency, endedCi: EndedCiPrerequisites): Promise<string | undefined> {
     const state = dependency.outcome === "success" ? "satisfied" : "failed";
-    for (const entry of dependency.evidence) {
+    for (const [index, entry] of dependency.evidence.entries()) {
       if (entry.state !== state) continue;
       const { condition } = entry;
       if (condition.when === "ci_run" && condition.ciRun && entry.ciRun?.headSha) {
@@ -15478,13 +15478,24 @@ class DesktopAppServerService {
       } else if ((condition.when === "ci_passed" || condition.when === "merge_build") && entry.prUrl) {
         const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(entry.prUrl));
         const fresh = ref && this.prStatusRegistry.get(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }));
-        if (!fresh) return "Waiting for fresh CI status for the prerequisite PR";
-        if (entry.headSha !== fresh.pr.headSha) return "Waiting for CI evidence for the prerequisite PR's current head";
-        if (condition.when === "ci_passed") {
-          const current = evaluateCondition(condition, { turns: [], prs: [fresh] }, Date.now(),
-            undefined, (url) => this.prRepositoryAliases.canonicalizeUrl(url));
-          if (current.state !== entry.state || current.reason !== entry.reason) {
-            return "Waiting for fresh CI status for the prerequisite PR";
+        const end = endedCi.get(index);
+        if (end) {
+          // An archived worker no longer polls. Recheck its final decision,
+          // including a failure with no cached PR, against the latest registry.
+          const current = evaluateEndedPr(entry, end, entry.prUrl, fresh, Date.now());
+          if (current?.state !== entry.state || current.reason !== entry.reason || current.headSha !== entry.headSha) {
+            return "Waiting for current CI evidence for the ended prerequisite";
+          }
+          if (!fresh) continue;
+        } else {
+          if (!fresh) return "Waiting for fresh CI status for the prerequisite PR";
+          if (entry.headSha !== fresh.pr.headSha) return "Waiting for CI evidence for the prerequisite PR's current head";
+          if (condition.when === "ci_passed") {
+            const current = evaluateCondition(condition, { turns: [], prs: [fresh] }, Date.now(),
+              undefined, (url) => this.prRepositoryAliases.canonicalizeUrl(url));
+            if (current.state !== entry.state || current.reason !== entry.reason) {
+              return "Waiting for fresh CI status for the prerequisite PR";
+            }
           }
         }
         if (!isTerminalPullRequest(fresh.pr)) {
