@@ -210,31 +210,72 @@ for (const theme of ["dark", "light"] as const) {
   });
 }
 
-test("provider refresh and cancellation stay reachable above the scrolled settings pane", async ({ page }) => {
-  for (const [width, theme] of [[650, "dark"], [960, "light"], [1440, "dark"]] as const) {
+async function expectProviderHeaderToFit(page: Page, platforms: number) {
+  await expect(page.locator(".messaging-status-chip")).toHaveCount(platforms);
+  await waitForSettingsLayout(page);
+  const report = await page.evaluate(() => window.checkProviderHeader());
+  expect(report.violations).toEqual([]);
+  expect(report.checked).toBeGreaterThanOrEqual(platforms ? 2 : 1);
+}
+
+test("provider refresh belongs to the AI Providers page and leaves window controls alone", async ({ page }) => {
+  for (const [width, theme, platforms] of [[650, "dark", 6], [960, "light", 6], [1440, "dark", 0]] as const) {
     await page.setViewportSize({ width, height: 540 });
-    await page.goto(`/settings-nav.html?pane=models&theme=${theme}`);
+    await page.goto(`/settings-nav.html?pane=models&theme=${theme}${platforms ? "&messaging" : ""}`);
+    const pane = page.getByRole("region", { name: "Model settings" });
+    const header = pane.locator(".settings-head").first();
     const refresh = page.getByRole("button", { name: "Refresh all providers" });
     await expect(refresh).toBeEnabled();
-    await waitForSettingsLayout(page);
-    const pane = page.locator(".settings-content");
-    const top = (await refresh.boundingBox())!.y;
-    await pane.evaluate((node) => { node.scrollTop = node.scrollHeight; });
-    await waitForSettingsLayout(page);
-    expect(await pane.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
-    // Check before clicking. Playwright would scroll a buried button into view.
-    expect((await refresh.boundingBox())!.y).toBe(top);
+    expect(await header.getByRole("button", { name: "Refresh all providers" }).count()).toBe(1);
+    await expectProviderHeaderToFit(page, platforms);
     await expect(refresh).toBeInViewport({ ratio: 1 });
+    await header.getByRole("button", { name: "Collapse all" }).click();
+    const refreshBox = await refresh.boundingBox();
     await refresh.click();
-    const titlebar = page.locator(".settings-titlebar");
-    const cancel = titlebar.getByRole("button", { name: "Cancel" });
+    const cancel = header.getByRole("button", { name: "Cancel" });
     await expect(cancel).toBeInViewport({ ratio: 1 });
-    await expect(titlebar.getByRole("status")).toContainText("0 of 1");
-    const audit = await runAxeAudit(page, ".settings-titlebar");
+    await expect(pane.getByRole("status")).toContainText("0 of 1");
+    await expectProviderHeaderToFit(page, platforms);
+    expect(await cancel.boundingBox()).toEqual(refreshBox);
+    const audit = await runAxeAudit(page, ".settings-content .settings-head");
     expect(audit.violations.map((violation) => violation.id)).toEqual([]);
+    const chrome = await runAxeAudit(page, ".settings-titlebar");
+    expect(chrome.violations.map((violation) => violation.id)).toEqual([]);
     await cancel.click();
     await expect(refresh).toBeInViewport({ ratio: 1 });
+    await expect(pane.getByRole("alert")).toHaveCount(0);
   }
+});
+
+for (const [failure, detail] of [
+  ["start", "Cannot start discovery"],
+  ["cancel", "Cannot stop discovery"],
+  ["provider", "Discovery timed out"],
+] as const) {
+  test(`provider refresh shows a ${failure} failure above the provider list`, async ({ page }) => {
+    await page.setViewportSize({ width: 650, height: 540 });
+    await page.goto(`/settings-nav.html?pane=models&messaging&refreshFailure=${failure}`);
+    const pane = page.getByRole("region", { name: "Model settings" });
+    await page.getByRole("button", { name: "Refresh all providers" }).click();
+    if (failure === "cancel") await page.getByRole("button", { name: "Cancel" }).click();
+    const result = pane.getByText(detail);
+    await expect(result).toBeInViewport({ ratio: 1 });
+    await expect(pane.getByRole("alert")).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => window.noticeMessage)).toBeUndefined();
+  });
+}
+
+test("provider refresh sends a notice if the user scrolls away before failure", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 540 });
+  await page.goto("/settings-nav.html?pane=models&refreshFailure=delayed");
+  await page.getByRole("button", { name: "Refresh all providers" }).click();
+  await page.locator(".settings-content").evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  await waitForSettingsLayout(page);
+  await page.evaluate(() => window.finishDiscovery!());
+  const detail = page.getByText("Discovery timed out");
+  await expect(detail).toBeAttached();
+  await expect(detail).not.toBeInViewport();
+  await expect.poll(() => page.evaluate(() => window.noticeMessage)).toContain("Refresh failed for Codex");
 });
 
 // ── Settings search ─────────────────────────────────────────────────────

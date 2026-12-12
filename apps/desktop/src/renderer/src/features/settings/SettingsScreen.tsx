@@ -370,7 +370,6 @@ export function SettingsScreen(props: {
     }
   }, [issueReveal, openRequest, openRoute, props.initialSection, props.initialSubsection]);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const [titlebarActions, setTitlebarActions] = useState<HTMLDivElement | null>(null);
   const scrolledRouteRef = useRef(route);
   // Reset the pane scroll when the route opens a different page. Runs in a
   // layout effect so the stack's own visited-section focus restore (a plain
@@ -954,10 +953,7 @@ export function SettingsScreen(props: {
               </span>
             )}
           </div>
-          <div
-            className="settings-titlebar__spacer"
-            ref={section === "models" ? setTitlebarActions : undefined}
-          />
+          <div className="settings-titlebar__spacer" />
           <MessagingStatusBar
             desktopApi={props.desktopApi}
             onOpenActivity={onOpenActivity}
@@ -1009,7 +1005,6 @@ export function SettingsScreen(props: {
               <GuidedSetupLaunchProvider launch={setGuidedSetup}>
                 <SettingsRevealProvider claim={reveals.claim} request={reveals.request}>
                   <SettingsSectionBody
-                    titlebarActions={titlebarActions}
                     acpAgents={acpCatalog.entries}
                     skillProfileDirectories={props.skillProfileDirectories}
                     skillProfileThreads={props.skillProfileThreads}
@@ -1060,7 +1055,6 @@ export function SettingsScreen(props: {
 }
 
 function SettingsSectionBody(props: {
-  titlebarActions: HTMLDivElement | null;
   skillProfileDirectories?: readonly SkillProfileDirectory[];
   skillProfileThreads?: readonly NavigationThreadSummary[];
   /** The ACP agent catalog the nav already read. */
@@ -1834,7 +1828,7 @@ function SettingsSectionBody(props: {
 
   return (
     <ModelsSettings
-      titlebarActions={props.titlebarActions}
+      onShowNotice={props.onShowNotice}
       cachedBackends={props.cachedBackends}
       claudeSignIn={props.claudeSignIn}
       desktopApi={props.desktopApi}
