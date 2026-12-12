@@ -1,5 +1,6 @@
+import crypto from "node:crypto";
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   validateOutpostModelProxyListenHost,
   type OutpostModelProxyConfig,
@@ -7,6 +8,7 @@ import {
   type OutpostModelProxyStatusCode,
 } from "@pwragent/shared/outpost-model-proxy";
 import {
+  expandOutpostProxyGrants,
   OutpostModelProxyManager,
   type OutpostModelProxyApiKeyLookup,
   type OutpostModelProxyFederationGate,
@@ -636,6 +638,44 @@ describe("OutpostModelProxyManager stateful MBT and async scheduler races", () =
 });
 
 describe("OutpostModelProxyManager deterministic scaling probes", () => {
+  it.each([200, 400, 800])("indexes each of %i shared routes once per reconcile", async (count) => {
+    const peers = Array.from({ length: 50 }, (_, i) => `peer-${i}`);
+    const configs = expandOutpostProxyGrants(Array.from({ length: count / peers.length }, (_, i) => ({
+      id: `provider-${i}`, name: `Provider ${i}`, authorizedPeerId: peers[0]!, additionalPeerIds: peers.slice(1),
+      upstreamUrl: "https://api.invalid/v1", listenPort: 8787,
+    })), []);
+    const placeholders = Object.fromEntries(configs.map(({ id }, i) => [id, `ph_shared_${i}`]));
+    const manager = new OutpostModelProxyManager({
+      readConfigs: () => configs,
+      readPlaceholder: async (id) => ({ value: placeholders[id] }),
+      readPlaceholders: async () => ({ placeholders }),
+      resolveApiKey: async () => ({ status: "ok", keyId: "fixture", value: "fixture-key" }),
+      readFederationGate: () => ({ allowed: true }),
+      authorizePeer: () => ({ authorized: true, role: "contained", connected: true }),
+      createListener: () => ({
+        boundPort: 8787, start: async () => ({ boundPort: 8787 }), updateRoutes: () => {}, stop: async () => {},
+      }),
+    });
+    const hashes = vi.spyOn(crypto, "hash");
+    const comparisons = vi.spyOn(crypto, "timingSafeEqual");
+    try {
+      for (const duplicate of [false, true]) {
+        if (duplicate) for (const config of configs) placeholders[config.id] = "ph_same_token";
+        hashes.mockClear();
+        comparisons.mockClear();
+        const { proxies } = await manager.reconcile();
+        expect(proxies).toHaveLength(count);
+        expect(new Set(proxies.map((proxy) => proxy.code))).toEqual(new Set([duplicate ? "duplicate_placeholder" : "listening"]));
+        expect(hashes).toHaveBeenCalledTimes(count);
+        expect(comparisons).toHaveBeenCalledTimes(duplicate ? count - 1 : 0);
+      }
+    } finally {
+      hashes.mockRestore();
+      comparisons.mockRestore();
+      await manager.stop();
+    }
+  });
+
   it.each([4, 8, 16])("performs O(1) batch placeholder decryptions for %i configured proxies and suppresses redundant status broadcasts", async (proxyCount) => {
     const configs: OutpostModelProxyConfig[] = [];
     const placeholders: Record<string, string> = {};

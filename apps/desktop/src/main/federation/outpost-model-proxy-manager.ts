@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { ProxyDeclaration } from "./outpost-model-sync";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import {
@@ -628,14 +629,25 @@ export class OutpostModelProxyManager {
     const runnableByEndpoint = new Map<string, PendingRoute[]>();
     for (const [key, entries] of pendingByEndpoint) {
       const duplicateIds = new Set<string>();
-      const owners = new Map<string, string>();
+      // Keep one representative per distinct token, even if every grant
+      // repeats it. Only compare bytes within a matching digest bucket.
+      const owners = new Map<string, ActiveOutpostProxyRoute[]>();
       for (const { route } of entries) {
-        const owner = owners.get(route.placeholder);
-        if (owner) {
-          duplicateIds.add(owner);
-          duplicateIds.add(route.id);
+        const token = route.placeholderBuffer;
+        const digest = crypto.hash("sha256", token, "hex");
+        const bucket = owners.get(digest);
+        if (!bucket) {
+          owners.set(digest, [route]);
+          continue;
         }
-        owners.set(route.placeholder, route.id);
+        const owner = bucket.find((candidate) => candidate.placeholderBuffer.length === token.length
+          && crypto.timingSafeEqual(candidate.placeholderBuffer, token));
+        if (owner) {
+          duplicateIds.add(owner.id);
+          duplicateIds.add(route.id);
+        } else {
+          bucket.push(route);
+        }
       }
       const runnable: PendingRoute[] = [];
       for (const entry of entries) {
