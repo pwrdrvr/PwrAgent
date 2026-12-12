@@ -4650,7 +4650,7 @@ function mergeKnownTurnMetadata(params: {
 }
 
 const MAX_TRACKED_TURN_ROOT_IDS = 64;
-const MAX_OBSERVED_SLEEP_ITEMS = 256;
+export const MAX_OBSERVED_SLEEP_ITEMS = 256;
 
 /**
  * Records a Codex sleep item by thread, turn, and item, and reports whether

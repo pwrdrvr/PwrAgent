@@ -1402,6 +1402,12 @@ export function mergeActivityDetails(
         merged[existingIndex] = detail;
         continue;
       }
+      // A cancelled sleep is the renderer's own inference from a start seen
+      // after its turn ended, which a forgotten key can repeat. It never
+      // outranks the completion Codex already reported.
+      if (detail.sleep && detail.status === "cancelled" && existing?.status === "completed") {
+        continue;
+      }
       const existingTerminal = isTerminalActivityStatus(existing?.status);
       const incomingRegressesStatus =
         !options?.allowStatusRegression

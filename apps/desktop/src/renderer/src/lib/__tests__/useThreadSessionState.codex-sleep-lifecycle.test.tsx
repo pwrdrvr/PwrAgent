@@ -10,7 +10,7 @@ import { buildCodexSleepDetail } from "@pwragent/shared/codex-protocol-items";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../desktop-api";
-import { useThreadSessionState } from "../useThreadSessionState";
+import { MAX_OBSERVED_SLEEP_ITEMS, useThreadSessionState } from "../useThreadSessionState";
 
 afterEach(() => {
   cleanup();
@@ -24,7 +24,9 @@ afterEach(() => {
 // turn, since a sleep cannot outlive the turn that called it), no duplicate,
 // redelivered, or late event makes the row read "Sleeping" again or leaves it
 // in progress. A sleep its turn cut short reads "Sleep cancelled": the
-// requested duration is not time slept.
+// requested duration is not time slept. The renderer remembers only the most
+// recent sleep keys, so "evict" delivers enough other sleeps to push this one
+// out: forgetting a key must not forget a recorded completion.
 
 const THREAD_ID = "thread-1";
 const TURN_ID = "turn-1";
@@ -36,7 +38,8 @@ type Step =
   | "started"
   | "completed"
   | "turnCompleted"
-  | "turnInterrupted";
+  | "turnInterrupted"
+  | "evict";
 
 /**
  * What a history read returns after the turn ends: nothing yet (the read
@@ -152,7 +155,23 @@ async function replay(steps: Step[], hydration: Hydration): Promise<void> {
     let sleepEnded = false;
     let sleepCompleted = false;
     for (const step of steps) {
-      if (step === "started" || step === "completed") {
+      if (step === "evict") {
+        act(() => {
+          for (let index = 0; index < MAX_OBSERVED_SLEEP_ITEMS; index += 1) {
+            emit({
+              backend: "codex",
+              notification: {
+                method: "item/completed",
+                params: {
+                  threadId: THREAD_ID,
+                  turnId: TURN_ID,
+                  item: { type: "sleep", id: `other-sleep-${index}`, durationMs: 1_000 },
+                },
+              },
+            } as AgentEvent);
+          }
+        });
+      } else if (step === "started" || step === "completed") {
         send(step === "started" ? "item/started" : "item/completed", {
           threadId: THREAD_ID,
           turnId: TURN_ID,
@@ -204,7 +223,8 @@ async function replay(steps: Step[], hydration: Hydration): Promise<void> {
     } else {
       // Cut short by its turn: no claim about how long it slept.
       expect(detail, context).toMatchObject({ status: "cancelled", label: "Sleep cancelled" });
-      expect(row.summary, context).toBe("Sleep cancelled");
+      // The summary follows the label when the sleep is the row's only detail.
+      if (row.details.length === 1) expect(row.summary, context).toBe("Sleep cancelled");
     }
   } finally {
     unmount();
@@ -225,6 +245,9 @@ const scenarios: Array<[string, Step[]]> = [
   ["a completion after the interrupt", ["started", "turnInterrupted", "completed"]],
   ["a start first seen after the turn completes", ["turnCompleted", "started"]],
   ["a start first seen after the interrupt", ["turnInterrupted", "started"]],
+  ["a completed sleep's start redelivered after its key was evicted", ["started", "completed", "turnCompleted", "evict", "started"]],
+  ["an interrupted sleep's start redelivered after its key was evicted", ["started", "turnInterrupted", "evict", "started"]],
+  ["a lost completion and a late start after eviction", ["started", "turnCompleted", "evict", "started"]],
 ];
 
 it.each(scenarios.flatMap(([name, steps]) =>
