@@ -5,17 +5,29 @@ export class AcpAssistantTextError extends Error {
   readonly sessionMessage = "Antigravity reported an API error.";
 }
 
-// Helpers return the concatenated text and enforce limits on its actual length.
-// Keep the last message boundary separately so a new message can start a warning
-// without a newline, while chunks of the same message still join verbatim.
-export class AcpHelperReply {
+// The final message can start a warning even when padding at a message
+// boundary suppresses the paragraph break in the combined output.
+export class AcpAssistantReply {
   text = "";
   private messageId?: string;
   private messageStart = 0;
-  private lastNonblankStart = 0;
+  private lastNonblankStart?: number;
+  private endsWithWhitespace = false;
 
-  append(update: Record<string, unknown>, chunk: string): void {
-    const id = update.messageId ?? update.message_id;
+  // Helpers preserve literal deltas and count only provider text towards limits.
+  appendHelperChunk(update: Record<string, unknown>, chunk: string): void {
+    this.append(update.messageId ?? update.message_id, chunk);
+  }
+
+  appendTrackedChunk(id: string, chunk: string): void {
+    if (this.messageId && this.messageId !== id && !this.endsWithWhitespace && !/^\s/.test(chunk)) {
+      this.text += "\n\n";
+    }
+    this.append(id, chunk);
+    this.endsWithWhitespace = /\s$/.test(chunk);
+  }
+
+  private append(id: unknown, chunk: string): void {
     if (typeof id === "string" && id && id !== this.messageId) {
       this.messageId = id;
       this.messageStart = this.text.length;
@@ -25,6 +37,17 @@ export class AcpHelperReply {
       this.lastNonblankStart = this.messageStart;
     }
     this.text += chunk;
+  }
+
+  get hasText(): boolean {
+    return this.lastNonblankStart !== undefined;
+  }
+
+  useFallback(text: string): void {
+    if (this.hasText) return;
+    this.text = text;
+    this.lastNonblankStart = /\S/.test(text) ? 0 : undefined;
+    this.endsWithWhitespace = /\s$/.test(text);
   }
 
   get finalMessage(): string {

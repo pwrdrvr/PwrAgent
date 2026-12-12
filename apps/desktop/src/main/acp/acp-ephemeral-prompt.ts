@@ -1,5 +1,5 @@
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
-import { AcpAssistantTextError, AcpHelperReply, acpAssistantTextError } from "./acp-assistant-text-error.js";
+import { AcpAssistantReply, AcpAssistantTextError, acpAssistantTextError } from "./acp-assistant-text-error.js";
 import { readAcpClientInfo } from "./acp-client-info.js";
 import { foldAcpTurnUsage, readAcpUsageEnvelope, type AcpTokenUsage } from "./acp-usage.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
@@ -89,7 +89,7 @@ export async function runAcpEphemeralPrompt(
   let tokenUsage: AcpTokenUsage | undefined;
   let usageModel: string | undefined;
   let collecting = false;
-  const reply = new AcpHelperReply();
+  const reply = new AcpAssistantReply();
   // Set once the race is lost, so a late `session/new` goes no further.
   let abandoned = false;
   let sessionSettled: () => void = () => undefined;
@@ -127,7 +127,7 @@ export async function runAcpEphemeralPrompt(
     if (content?.type !== "text" || typeof content.text !== "string") {
       return;
     }
-    reply.append(update, content.text);
+    reply.appendHelperChunk(update, content.text);
     if (reply.text.length > request.maxOutputChars) {
       fail(new AcpEphemeralPromptError(
         "output_limit",
