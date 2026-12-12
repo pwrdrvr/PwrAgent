@@ -93,6 +93,7 @@ import {
   useDirectorVoiceShortcut,
   useOperatorFocusPublisher,
 } from "../native-voice/DirectorVoice";
+import { factoryDirectorVoiceSettingsOpener } from "../native-voice/director-voice-settings";
 import { isNativeVoiceApi } from "../native-voice/NativeVoice";
 import { useUnsavedSettingsGuard } from "../settings/UnsavedSettingsChanges";
 import {
@@ -309,6 +310,8 @@ export function FactoryWindow() {
   const directorVoiceApi = isNativeVoiceApi(nonNullApi) && nonNullApi.respondToNativeVoice
     ? nonNullApi
     : undefined;
+  // Settings live in the main window; main opens Director voice's section there.
+  const openDirectorVoiceSettings = useMemo(() => factoryDirectorVoiceSettingsOpener(api), [api]);
   const focusPublisherApi = nonNullApi?.publishOperatorFocus
     ? (nonNullApi as unknown as NativeVoiceApi)
     : undefined;
@@ -572,6 +575,7 @@ export function FactoryWindow() {
             api={directorVoiceApi}
             desktopApi={api ?? undefined}
             factoryFocus={factoryFocus.factory}
+            onOpenSettings={openDirectorVoiceSettings}
           />
         ) : null}
       </FactoryLayoutProvider>

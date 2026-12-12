@@ -73,9 +73,11 @@ import {
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { resolveFactoryUiCommand } from "../factory-command-bus";
 import {
+  factoryDestinationSettingsRoute,
   factoryTrackerSettingsRoute,
   parseFactoryConnectTracker,
   parseFactoryReturnState,
+  parseFactorySettingsDestination,
 } from "@pwragent/shared/factory-settings-return";
 import { createFactorySettingsReturnStore } from "../factory-settings-return";
 import { factoryWindowWebContents, showFactoryWindow } from "../factory-window";
@@ -200,6 +202,15 @@ export function registerFactoryIpcHandlers(
   ipcMain.handle(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, (event, request: unknown) => {
     requireFactoryWindow(event);
     const record = request && typeof request === "object" ? request as Record<string, unknown> : {};
+    const destination = parseFactorySettingsDestination(record.destination);
+    if (destination) {
+      // No way back to hold: drop any older Connect detour so Settings does not
+      // show a "Connecting …" bar for a page that is not about that tracker.
+      settingsReturn.dismiss();
+      const route = factoryDestinationSettingsRoute(destination);
+      requestOpenSettings(route.section, route.subsection);
+      return;
+    }
     const tracker = parseFactoryConnectTracker(record.tracker);
     const returnState = parseFactoryReturnState(record.returnState);
     if (!tracker || !returnState) throw new Error("Choose a tracker to connect.");

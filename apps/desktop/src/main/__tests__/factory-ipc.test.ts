@@ -360,3 +360,23 @@ it("I5: Connect opens the tracker's Settings section and Back to Factory restore
   expect(() => invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "slack", returnState })).toThrow();
   expect(mocks.openSettings).toHaveBeenCalledTimes(2);
 });
+
+it("Director voice's Voice settings opens AI Providers → Codex from Factory and drops a held tracker detour", () => {
+  const main = windowFrame(WINDOW_KIND_MAIN);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const returnState = { projectKey: "directory:/repo/aster", view: "backlog" };
+
+  // An older Connect left a way back; the voice page is not about that tracker.
+  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { tracker: "linear", returnState });
+  expect(invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL, main)).toEqual({ ...returnState, tracker: "linear" });
+
+  invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { destination: "director-voice" });
+  expect(mocks.openSettings).toHaveBeenLastCalledWith("models", "codex");
+  expect(invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL, main)).toBeNull();
+  expect(invoke(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, factory)).toBeNull();
+
+  // Only the Factory window may ask, and only for a destination it knows.
+  expect(() => invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, main, { destination: "director-voice" })).toThrow();
+  expect(() => invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, factory, { destination: "billing" })).toThrow();
+  expect(mocks.openSettings).toHaveBeenCalledTimes(2);
+});

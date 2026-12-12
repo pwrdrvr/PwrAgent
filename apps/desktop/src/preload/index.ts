@@ -3285,7 +3285,7 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   openFactoryTrackerSettings: (
-    request: import("@pwragent/shared/factory-settings-return").FactoryOpenTrackerSettingsRequest,
+    request: import("@pwragent/shared/factory-settings-return").FactoryOpenSettingsRequest,
   ): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, request),
   readFactorySettingsReturn: (): Promise<
     import("@pwragent/shared/factory-settings-return").FactoryReturnState | null

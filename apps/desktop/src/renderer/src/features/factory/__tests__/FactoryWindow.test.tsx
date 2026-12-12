@@ -15,6 +15,7 @@ import { factoryRows } from "../factory-board";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
 import { FactoryProjectBrief, projectBriefMessage } from "../FactoryProjectBrief";
+import { DIRECTOR_VOICE_SLOW_CONNECT_MS } from "../../native-voice/DirectorVoice";
 import { FactoryWindow, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS } from "../FactoryWindow";
 
 const projectKey = "directory:/example/aster";
@@ -3798,4 +3799,69 @@ it("I5: coming back from Settings restores the held project and view on mount an
   await waitFor(() => {
     expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
   });
+});
+
+// PWR-549's slow-connect state offers "Voice settings" only when the window
+// passes the panel a way to open them. Factory has no Settings of its own, so
+// it asks main to open Director voice's section in the main window.
+it("Voice settings from a stalled Factory director voice asks main for Director voice's Settings", async () => {
+  const track = { stop: vi.fn(), onended: null, enabled: true };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  const peer = {
+    connectionState: "connected", iceGatheringState: "complete", localDescription: { sdp: "v=0\r\nsample" },
+    addTransceiver: () => ({ sender: { replaceTrack: vi.fn(async () => {}) } }), createDataChannel: vi.fn(),
+    createOffer: vi.fn(async () => ({ type: "offer", sdp: "v=0\r\nsample" })),
+    setLocalDescription: vi.fn(async () => {}), close: vi.fn(), ontrack: null, onconnectionstatechange: null,
+  };
+  const audio = { srcObject: null, pause: vi.fn(), removeAttribute: vi.fn(), autoplay: false };
+  vi.stubGlobal("MediaStream", class MediaStream {});
+  vi.stubGlobal("RTCPeerConnection", class Peer { constructor() { return peer; } });
+  vi.stubGlobal("Audio", class Audio { constructor() { return audio; } });
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia: vi.fn(async () => stream) },
+  });
+  const openFactoryTrackerSettings = vi.fn(async () => {});
+  // Main never answers the start, so the session stays connecting.
+  const startNativeVoice = vi.fn(() => new Promise<void>(() => {}));
+  birchWindowApi({
+    openFactoryTrackerSettings,
+    nativeVoiceCapability: vi.fn(async () => ({ available: true, camera: { available: true } })),
+    respondToNativeVoice: vi.fn(async () => {}),
+    startNativeVoice,
+    stopNativeVoice: vi.fn(async () => {}),
+    sendNativeVoiceText: vi.fn(async () => {}),
+    onNativeVoiceEvent: vi.fn(() => () => {}),
+    onAgentEvent: vi.fn(() => () => {}),
+  });
+  try {
+    render(<FactoryWindow />);
+    const mic = await screen.findByRole("button", { name: /director voice/i });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => {
+        fireEvent.click(mic);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(startNativeVoice).toHaveBeenCalledOnce();
+      const panel = screen.getByRole("region", { name: "Director voice" });
+      await act(async () => { await vi.advanceTimersByTimeAsync(DIRECTOR_VOICE_SLOW_CONNECT_MS - 1); });
+      expect(within(panel).queryByRole("button", { name: "Voice settings" })).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(within(panel).getByTestId("director-voice-slow")).toHaveTextContent("Still connecting.");
+      await act(async () => {
+        fireEvent.click(within(panel).getByRole("button", { name: "Voice settings" }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(openFactoryTrackerSettings).toHaveBeenCalledExactlyOnceWith({ destination: "director-voice" });
+      await act(async () => {
+        fireEvent.click(within(panel).getByRole("button", { name: "Close director voice" }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  } finally {
+    delete (navigator as { mediaDevices?: unknown }).mediaDevices;
+  }
 });

@@ -376,6 +376,7 @@ import {
   useOperatorFocusPublisher,
   useDirectorVoiceShortcut,
 } from "./features/native-voice/DirectorVoice";
+import { directorVoiceSettingsOpener } from "./features/native-voice/director-voice-settings";
 import { AutomationsScreen } from "./features/automations/AutomationsScreen";
 import { useAutomationSchedulingStatus } from "./features/automations/useAutomationSchedulingStatus";
 import {
@@ -1888,6 +1889,10 @@ function DesktopAppShell(props: {
     !readRendererFederationTarget() && isNativeVoiceApi(desktopApi) && desktopApi.respondToNativeVoice
       ? desktopApi
       : undefined;
+  const openDirectorVoiceSettings = useMemo(
+    () => directorVoiceSettingsOpener(openSettingsSection),
+    [openSettingsSection],
+  );
   useDirectorVoiceShortcut(directorVoiceApi);
   useNativeVoiceNotices(
     isNativeVoiceApi(desktopApi) ? desktopApi : undefined,
@@ -5258,6 +5263,7 @@ function DesktopAppShell(props: {
               desktopApi={desktopApi}
               focus={navigation.selectedThread}
               launchpad={navigation.selectedLaunchpad}
+              onOpenSettings={openDirectorVoiceSettings}
             />
           ) : null}
         </div>
