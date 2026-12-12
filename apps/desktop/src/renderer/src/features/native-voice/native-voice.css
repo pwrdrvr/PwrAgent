@@ -265,8 +265,39 @@
 }
 .director-voice-panel__focus {
   flex: none;
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
   color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Connecting has stalled: say so, with the way out beside it. */
+.director-voice-panel__slow {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.director-voice-panel__slow-text {
+  margin-right: auto;
+}
+.director-voice-panel__slow-action {
+  min-height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+/* Docked across a narrow window's bottom, above its pinned action bar. Its
+   place is fixed, so the header is not a drag handle. */
+.director-voice-panel--docked .director-voice-panel__head {
+  cursor: default;
+}
+.director-voice-panel--docked .director-voice-panel__head:active {
+  cursor: default;
 }
 .director-voice-panel__request {
   display: flex;

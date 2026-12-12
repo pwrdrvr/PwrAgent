@@ -9,6 +9,7 @@ import {
 } from "../../icons";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
+import { FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryScanner } from "./FactoryPrimitives";
 import type { FactoryPrActionKind, FactoryPrNextAction } from "./factory-pr-next-action";
 import type { FactoryQueueItem, FactoryQueueRuntimeEntry } from "./factory-queue-model";
@@ -478,42 +479,44 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
             <span>{item.reasonLine || `Autopilot is working on ${hostText}…`}</span>
           </div>
         )}
-        <div className="factory-decision-v3__row">
-          {owned && onResumeRun ? (
-            <button type="button" className="button button--secondary factory-btn--lg" disabled={autopilotBusy} onClick={onResumeRun}>
-              Hand back to Autopilot
-            </button>
-          ) : paused && onResumeRun ? (
-            <button type="button" className="button button--secondary factory-btn--lg" disabled={autopilotBusy} onClick={onResumeRun}>
-              Resume
-            </button>
-          ) : (
-            <>
-              {onTakeOverRun ? (
-                <button
-                  type="button"
-                  className="button button--primary factory-btn--lg"
-                  data-testid="factory-decision-primary"
-                  disabled={autopilotBusy}
-                  onClick={onTakeOverRun}
-                >
-                  Take over
-                </button>
-              ) : null}
-              {onPauseRun ? (
-                <button
-                  type="button"
-                  className="button button--secondary factory-btn--lg"
-                  disabled={autopilotBusy}
-                  onClick={onPauseRun}
-                >
-                  <PauseIcon size={13} />
-                  Pause
-                </button>
-              ) : null}
-            </>
-          )}
-        </div>
+        <FactoryActionBarSlot>
+          <div className="factory-decision-v3__row">
+            {owned && onResumeRun ? (
+              <button type="button" className="button button--secondary factory-btn--lg" disabled={autopilotBusy} onClick={onResumeRun}>
+                Hand back to Autopilot
+              </button>
+            ) : paused && onResumeRun ? (
+              <button type="button" className="button button--secondary factory-btn--lg" disabled={autopilotBusy} onClick={onResumeRun}>
+                Resume
+              </button>
+            ) : (
+              <>
+                {onTakeOverRun ? (
+                  <button
+                    type="button"
+                    className="button button--primary factory-btn--lg"
+                    data-testid="factory-decision-primary"
+                    disabled={autopilotBusy}
+                    onClick={onTakeOverRun}
+                  >
+                    Take over
+                  </button>
+                ) : null}
+                {onPauseRun ? (
+                  <button
+                    type="button"
+                    className="button button--secondary factory-btn--lg"
+                    disabled={autopilotBusy}
+                    onClick={onPauseRun}
+                  >
+                    <PauseIcon size={13} />
+                    Pause
+                  </button>
+                ) : null}
+              </>
+            )}
+          </div>
+        </FactoryActionBarSlot>
         {!owned && !paused ? (
           <EffectStrip
             parts={[
@@ -556,17 +559,19 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
     return (
       <section className="factory-decision-v3" data-kind="spec" aria-label="Decision" data-testid="factory-decision-card">
         <div className="factory-decision-v3__eyebrow">Spec approval · agent waiting</div>
-        <div className="factory-decision-v3__row">
-          <button
-            type="button"
-            className="button button--primary factory-btn--lg"
-            data-testid="factory-decision-primary"
-            disabled={autopilotBusy}
-            onClick={onApproveSpec}
-          >
-            Approve spec <span className="factory-kbd" aria-hidden="true">⏎</span>
-          </button>
-        </div>
+        <FactoryActionBarSlot>
+          <div className="factory-decision-v3__row">
+            <button
+              type="button"
+              className="button button--primary factory-btn--lg"
+              data-testid="factory-decision-primary"
+              disabled={autopilotBusy}
+              onClick={onApproveSpec}
+            >
+              Approve spec <span className="factory-kbd" aria-hidden="true">⏎</span>
+            </button>
+          </div>
+        </FactoryActionBarSlot>
         <EffectStrip
           parts={[
             <>{threadText} on {hostText} starts implementing</>,
@@ -584,18 +589,20 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
     return (
       <section className="factory-decision-v3" data-kind="cant_undo" aria-label="Decision" data-testid="factory-decision-card">
         <div className="factory-decision-v3__eyebrow">Commit approval · human seat required</div>
-        <div className="factory-decision-v3__row">
-          <button
-            type="button"
-            className="button button--primary factory-btn--lg"
-            data-testid="factory-decision-primary"
-            disabled={autopilotBusy}
-            onClick={onApproveCommit}
-          >
-            Approve commit <span className="factory-mono">{run.seats.commitOid.slice(0, 7)}</span>{" "}
-            <span className="factory-kbd" aria-hidden="true">⏎</span>
-          </button>
-        </div>
+        <FactoryActionBarSlot>
+          <div className="factory-decision-v3__row">
+            <button
+              type="button"
+              className="button button--primary factory-btn--lg"
+              data-testid="factory-decision-primary"
+              disabled={autopilotBusy}
+              onClick={onApproveCommit}
+            >
+              Approve commit <span className="factory-mono">{run.seats.commitOid.slice(0, 7)}</span>{" "}
+              <span className="factory-kbd" aria-hidden="true">⏎</span>
+            </button>
+          </div>
+        </FactoryActionBarSlot>
         <EffectStrip
           parts={[
             <>Records operator approval for <span className="factory-mono">{run.seats.commitOid.slice(0, 7)}</span></>,
@@ -655,60 +662,62 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
           </label>
         ) : null}
 
-        <div className="factory-decision-v3__row">
-          <button
-            type="button"
-            className="button button--primary factory-btn--lg"
-            data-testid="factory-decision-primary"
-            disabled={disabled}
-            onClick={onMerge}
-          >
-            <MergeIcon size={14} />
-            {primaryLabel}
-            {!merging ? <span className="factory-kbd" aria-hidden="true">M</span> : null}
-          </button>
-
-          <div className="factory-method-wrap">
+        <FactoryActionBarSlot>
+          <div className="factory-decision-v3__row">
             <button
-              ref={methodTriggerRef}
               type="button"
-              className="factory-method-toggle"
-              aria-haspopup="menu"
-              aria-expanded={methodMenuOpen}
-              disabled={merging}
-              onClick={() => setMethodMenuOpen((open) => !open)}
+              className="button button--primary factory-btn--lg"
+              data-testid="factory-decision-primary"
+              disabled={disabled}
+              onClick={onMerge}
             >
-              {methodMeta.label}
-              <ChevronDownIcon size={12} />
+              <MergeIcon size={14} />
+              {primaryLabel}
+              {!merging ? <span className="factory-kbd" aria-hidden="true">M</span> : null}
             </button>
-            {methodMenuOpen ? (
-              <div
-                ref={methodMenuRef}
-                className="factory-method-menu"
-                data-align={methodMenuAlignEnd ? "end" : "start"}
-                data-placement={methodMenuAbove ? "above" : "below"}
-                role="menu"
-                aria-label="Merge method"
-                tabIndex={-1}
+
+            <div className="factory-method-wrap">
+              <button
+                ref={methodTriggerRef}
+                type="button"
+                className="factory-method-toggle"
+                aria-haspopup="menu"
+                aria-expanded={methodMenuOpen}
+                disabled={merging}
+                onClick={() => setMethodMenuOpen((open) => !open)}
               >
-                {MERGE_METHODS.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={method === option.value}
-                    onClick={() => {
-                      onMethodChange(option.value);
-                      setMethodMenuOpen(false);
-                    }}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-            ) : null}
+                {methodMeta.label}
+                <ChevronDownIcon size={12} />
+              </button>
+              {methodMenuOpen ? (
+                <div
+                  ref={methodMenuRef}
+                  className="factory-method-menu"
+                  data-align={methodMenuAlignEnd ? "end" : "start"}
+                  data-placement={methodMenuAbove ? "above" : "below"}
+                  role="menu"
+                  aria-label="Merge method"
+                  tabIndex={-1}
+                >
+                  {MERGE_METHODS.map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={method === option.value}
+                      onClick={() => {
+                        onMethodChange(option.value);
+                        setMethodMenuOpen(false);
+                      }}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
           </div>
-        </div>
+        </FactoryActionBarSlot>
 
         <EffectStrip
           parts={isCantUndo
@@ -745,17 +754,19 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
     return (
       <section className="factory-decision-v3" data-kind="draft" aria-label="Decision" data-testid="factory-decision-card">
         <div className="factory-decision-v3__eyebrow">Draft · ready to promote</div>
-        <div className="factory-decision-v3__row">
-          <button
-            type="button"
-            className="button button--primary factory-btn--lg"
-            data-testid="factory-decision-primary"
-            disabled={prepBusy}
-            onClick={onMarkReady}
-          >
-            {prepBusy ? "Marking ready…" : "Mark ready for review"} <span className="factory-kbd" aria-hidden="true">⏎</span>
-          </button>
-        </div>
+        <FactoryActionBarSlot>
+          <div className="factory-decision-v3__row">
+            <button
+              type="button"
+              className="button button--primary factory-btn--lg"
+              data-testid="factory-decision-primary"
+              disabled={prepBusy}
+              onClick={onMarkReady}
+            >
+              {prepBusy ? "Marking ready…" : "Mark ready for review"} <span className="factory-kbd" aria-hidden="true">⏎</span>
+            </button>
+          </div>
+        </FactoryActionBarSlot>
         <EffectStrip
           parts={[
             <>Converts #{pr.number} from draft to ready on GitHub</>,
@@ -826,18 +837,20 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
     return (
       <section className="factory-decision-v3" data-kind={action} aria-label="Decision" data-testid="factory-decision-card">
         <div className="factory-decision-v3__eyebrow">{eyebrow}</div>
-        <div className="factory-decision-v3__row">
-          <button
-            type="button"
-            className="button button--primary factory-btn--lg"
-            data-testid="factory-decision-primary"
-            aria-describedby={effectId}
-            disabled={prepBusy}
-            onClick={() => onDispatchNext(action)}
-          >
-            {prepBusy ? "Sending…" : buttonLabel} <span className="factory-kbd" aria-hidden="true">{keyHint}</span>
-          </button>
-        </div>
+        <FactoryActionBarSlot>
+          <div className="factory-decision-v3__row">
+            <button
+              type="button"
+              className="button button--primary factory-btn--lg"
+              data-testid="factory-decision-primary"
+              aria-describedby={effectId}
+              disabled={prepBusy}
+              onClick={() => onDispatchNext(action)}
+            >
+              {prepBusy ? "Sending…" : buttonLabel} <span className="factory-kbd" aria-hidden="true">{keyHint}</span>
+            </button>
+          </div>
+        </FactoryActionBarSlot>
         <EffectStrip id={effectId} parts={effect} />
         {secondaryRow}
         {autopilotOffHint}

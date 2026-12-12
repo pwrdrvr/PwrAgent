@@ -470,7 +470,10 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.mouse.click(width - 10, 12);
         await expect(page.locator(".factory-method-menu")).toHaveCount(0);
 
-        // 3. Drafts popover in Queue rail footer
+        // 3. Drafts popover in Queue rail footer. A narrow window shows the
+        // Queue and the decision one at a time, so return to the Queue first.
+        const narrowBack = page.getByTestId("factory-narrow-back");
+        if (await narrowBack.isVisible()) await narrowBack.click();
         const draftsTrigger = page.getByTestId("factory-drafts");
         await draftsTrigger.scrollIntoViewIfNeeded();
         await draftsTrigger.click();

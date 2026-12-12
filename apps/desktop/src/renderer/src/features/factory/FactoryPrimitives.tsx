@@ -2,6 +2,7 @@ import { useRef, type KeyboardEvent, type ReactNode } from "react";
 import type { FederationConnectionState } from "@pwragent/shared/contracts/federation";
 import { isRawFactoryIdentifier } from "@pwragent/shared/factory-projection";
 import { BanIcon, CheckIcon, ClockIcon, CloseIcon } from "../../icons";
+import { nextRovingIndex } from "../../lib/roving-index";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
 
 export type FactoryChipTone = "success" | "danger" | "warning" | "info" | "accent" | "quiet";
@@ -184,12 +185,9 @@ export function FactoryTabs<T extends string>(props: FactoryTabsProps<T>) {
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const { tabs, value, onChange } = props;
     const index = tabs.findIndex((tab) => tab.value === value);
-    if (index < 0 || tabs.length === 0) return;
-    let next: FactoryTabItem<T> | undefined;
-    if (event.key === "ArrowRight") next = tabs[(index + 1) % tabs.length];
-    else if (event.key === "ArrowLeft") next = tabs[(index - 1 + tabs.length) % tabs.length];
-    else if (event.key === "Home") next = tabs[0];
-    else if (event.key === "End") next = tabs[tabs.length - 1];
+    if (index < 0) return;
+    const nextIndex = nextRovingIndex(index, tabs.length, event.key);
+    const next = nextIndex === undefined ? undefined : tabs[nextIndex];
     if (next) {
       event.preventDefault();
       onChange(next.value);

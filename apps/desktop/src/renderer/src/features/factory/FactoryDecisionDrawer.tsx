@@ -81,6 +81,7 @@ import {
   type FactoryPrThreadState,
 } from "./factory-pr-next-action";
 import { factoryPrSummary } from "./factory-pr-summary";
+import { FactoryActionBarHost, FactoryActionBarScope } from "./FactoryActionBar";
 import { FactoryPrChip } from "./FactoryPrChip";
 import { FactoryDecisionCard } from "./FactoryDecisionCard";
 import { FactoryProofStrip } from "./FactoryProofStrip";
@@ -106,7 +107,19 @@ const DRAWER_ID_PREFIX = "factory-drawer";
 type PrepReceipt = { label: string; threadRef: string; error?: string };
 type DrawerStep = { action: FactoryPrActionKind; label: string };
 
-export function FactoryDecisionDrawer(props: {
+/**
+ * At 760px or less the drawer is a full-width sheet: its decision row pins to
+ * an action bar below the scroller (FactoryActionBar).
+ */
+export function FactoryDecisionDrawer(props: Parameters<typeof FactoryDecisionDrawerSheet>[0]) {
+  return (
+    <FactoryActionBarScope label="Decision actions">
+      <FactoryDecisionDrawerSheet {...props} />
+    </FactoryActionBarScope>
+  );
+}
+
+function FactoryDecisionDrawerSheet(props: {
   row: FactoryRow;
   evidence?: FactoryEvidenceSnapshot;
   /** The selected PR's changed files, read with its evidence. */
@@ -930,6 +943,7 @@ export function FactoryDecisionDrawer(props: {
           />
         </div>
       </div>
+      <FactoryActionBarHost />
     </aside>
   );
 }

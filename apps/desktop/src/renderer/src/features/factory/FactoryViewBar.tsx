@@ -17,6 +17,7 @@ import {
   PlusIcon,
   SearchIcon,
 } from "../../icons";
+import { nextRovingIndex } from "../../lib/roving-index";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import type { FactoryHomeView } from "./factory-view-preferences";
@@ -92,6 +93,9 @@ export function sortAndFilterFactoryScopeProjects(params: {
 
   return filtered;
 }
+
+/** The views in tab order. */
+const FACTORY_HOME_VIEWS: readonly FactoryHomeView[] = ["queue", "board", "backlog"];
 
 export interface FactoryViewBarProps {
   scope: "all" | string;
@@ -186,6 +190,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
+  const viewTabRefs = useRef<Partial<Record<FactoryHomeView, HTMLButtonElement | null>>>({});
   const [filterQuery, setFilterQuery] = useState("");
 
   const closeScopeMenu = useCallback(() => onToggleScopeMenu(false), [onToggleScopeMenu]);
@@ -668,11 +673,22 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
         role="tablist"
         aria-label="View"
         data-testid="factory-views"
+        onKeyDown={(event) => {
+          // Roving tabs: the arrows, Home and End move to a view and open it.
+          const next = nextRovingIndex(FACTORY_HOME_VIEWS.indexOf(homeView), FACTORY_HOME_VIEWS.length, event.key);
+          const view = next === undefined ? undefined : FACTORY_HOME_VIEWS[next];
+          if (!view) return;
+          event.preventDefault();
+          onSelectHomeView(view);
+          viewTabRefs.current[view]?.focus();
+        }}
       >
         <button
+          ref={(element) => { viewTabRefs.current.queue = element; }}
           type="button"
           role="tab"
           aria-selected={homeView === "queue"}
+          tabIndex={homeView === "queue" ? 0 : -1}
           onClick={() => onSelectHomeView("queue")}
         >
           Queue{" "}
@@ -684,17 +700,21 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           </span>
         </button>
         <button
+          ref={(element) => { viewTabRefs.current.board = element; }}
           type="button"
           role="tab"
           aria-selected={homeView === "board"}
+          tabIndex={homeView === "board" ? 0 : -1}
           onClick={() => onSelectHomeView("board")}
         >
           Board
         </button>
         <button
+          ref={(element) => { viewTabRefs.current.backlog = element; }}
           type="button"
           role="tab"
           aria-selected={homeView === "backlog"}
+          tabIndex={homeView === "backlog" ? 0 : -1}
           onClick={() => onSelectHomeView("backlog")}
         >
           Backlog{" "}

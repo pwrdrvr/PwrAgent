@@ -1,5 +1,5 @@
 import { FactoryWarmWorktreePool } from "./FactoryWarmWorktreePool";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type {
   FactoryAutopilotProjectSnapshot,
   FactoryLocalProjectPolicy,
@@ -35,6 +35,7 @@ import {
   type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { Select, type SelectOption } from "../../components/Select";
+import { nextRovingIndex } from "../../lib/roving-index";
 import { OutpostHostPolicy, OutpostHostPolicyRead } from "../../components/OutpostHostPolicy";
 import { FactoryPrImportControl } from "./FactoryRemotePrs";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -49,11 +50,23 @@ import {
   type PlacementHostUiOption,
 } from "./FactoryPlacementControls";
 
-const AUTOPILOT_MODE_HELP: Record<"off" | "observe" | "semi_auto", string> = {
-  off: "Shows project status.",
-  observe: "Agents propose fixes and reviews in the Observe ledger. Nothing is pushed.",
-  semi_auto: "Agents fix CI, start reviews and push to their own branches. Merging always stays with you.",
-};
+type AutopilotRung = "off" | "observe" | "semi_auto" | "enforce";
+
+/**
+ * The Autopilot ladder, lowest authority first. Each rung says what it adds to
+ * the one below, so the operator can see what a step up changes before taking
+ * it. Enforce is the repository's to grant (.pwragent/FACTORY.md); the panel
+ * shows it but never sets it.
+ */
+const AUTOPILOT_RUNGS: readonly { mode: AutopilotRung; label: string; change: string }[] = [
+  { mode: "off", label: "Off", change: "Factory reads PRs, checks and intake. It plans nothing." },
+  { mode: "observe", label: "Observe", change: "Adds planning: agents propose fixes and reviews in the Observe ledger. Nothing is pushed." },
+  { mode: "semi_auto", label: "Semi-auto", change: "Agents also fix CI, start reviews and push to their own branches. Merging stays with you." },
+  { mode: "enforce", label: "Enforce", change: "Agents also address review findings and queue passing PRs to merge. Set only in .pwragent/FACTORY.md." },
+];
+
+/** The rungs this panel can set; Enforce comes from repository policy. */
+const SETTABLE_AUTOPILOT_RUNGS: readonly Exclude<AutopilotRung, "enforce">[] = ["off", "observe", "semi_auto"];
 
 type ReviewPolicyPreset = "every" | "risky" | "github";
 
@@ -223,6 +236,9 @@ export function FactoryLocalAutopilotPanel(props: {
     document.getElementById(`factory-ap-sec-${initialSection}`)?.scrollIntoView?.({ block: "start" });
   }, [initialSection, selectedProject.key]);
   const modeDisabledReasonId = useId();
+  const modeRungIdPrefix = useId();
+  const authorityId = useId();
+  const modeRungRefs = useRef<Partial<Record<AutopilotRung, HTMLButtonElement | null>>>({});
 
   const projectOptions = useMemo<SelectOption<string>[]>(
     () => projects.map((project) => ({ value: project.key, label: project.label })),
@@ -518,6 +534,26 @@ export function FactoryLocalAutopilotPanel(props: {
   const applyPatch = (patch: FactoryLocalProjectPolicy): Promise<unknown> | void =>
     onUpdateLocalPolicy(selectedProject.key, patch);
 
+  // The checked rung is the stored mode itself, Enforce included.
+  const checkedRung: AutopilotRung = rawMode === "enforce" ? "enforce" : effectiveMode;
+  // A radiogroup holds one tab stop; the arrows move it and select as they go.
+  const onModeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (controlsDisabled) return;
+    const current = SETTABLE_AUTOPILOT_RUNGS.indexOf(effectiveMode);
+    const next = nextRovingIndex(current, SETTABLE_AUTOPILOT_RUNGS.length, event.key, "both");
+    const mode = next === undefined ? undefined : SETTABLE_AUTOPILOT_RUNGS[next];
+    if (!mode) return;
+    event.preventDefault();
+    if (mode !== effectiveMode) void applyPatch({ autopilotMode: mode });
+    modeRungRefs.current[mode]?.focus();
+  };
+  // The grant table answers what each rung allows; take the operator there.
+  const showAuthority = () => {
+    const authority = document.getElementById(authorityId);
+    authority?.scrollIntoView?.({ block: "start" });
+    authority?.focus();
+  };
+
   if (libraryOpen && workflowLibrary && onSaveWorkflowLibrary) {
     return (
       <div className="factory-ap-local" data-testid="factory-workflow-library-wrap">
@@ -541,10 +577,12 @@ export function FactoryLocalAutopilotPanel(props: {
     <div className="factory-ap-local" data-testid="factory-local-autopilot">
       {error ? <p className="factory-banner factory-ap-error" role="alert">{error}</p> : null}
 
-      <FactoryAuthoritySummary
-        summary={authoritySummary}
-        onAction={(actionId) => handleAuthorityAction(actionId)}
-      />
+      <div id={authorityId} tabIndex={-1}>
+        <FactoryAuthoritySummary
+          summary={authoritySummary}
+          onAction={(actionId) => handleAuthorityAction(actionId)}
+        />
+      </div>
 
       <FactoryGateSummary gates={landingGates} />
 
@@ -632,38 +670,55 @@ export function FactoryLocalAutopilotPanel(props: {
       ) : null}
 
       <div id="factory-ap-sec-mode" className="factory-ap-field">
-        <span className="factory-ap-field__label">Mode</span>
+        <div className="factory-ap-field__head">
+          <span className="factory-ap-field__label">Mode</span>
+          <button type="button" className="factory-link-btn" onClick={showAuthority}>
+            What Factory may do
+          </button>
+        </div>
         <div
-          className="factory-segmented factory-segmented--wide"
+          className="factory-ap-rungs"
           role="radiogroup"
           aria-label="Autopilot mode"
           aria-disabled={isRemoteOnly ? "true" : undefined}
-          aria-describedby={isRemoteOnly ? modeDisabledReasonId : undefined}
+          aria-describedby={isRemoteOnly || rawMode === "enforce" ? modeDisabledReasonId : undefined}
+          onKeyDown={onModeKeyDown}
         >
-          {([
-            ["off", "Off"],
-            ["observe", "Observe"],
-            ["semi_auto", "Semi-auto"],
-          ] as const).map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              role="radio"
-              aria-checked={effectiveMode === value}
-              disabled={controlsDisabled}
-              onClick={() => applyPatch({ autopilotMode: value })}
-            >
-              {label}
-            </button>
-          ))}
+          {AUTOPILOT_RUNGS.map(({ mode, label, change }) => {
+            const checked = checkedRung === mode;
+            // aria-disabled, not disabled: a save sets busy, and a disabled
+            // radio would drop the operator's focus mid-arrow.
+            const locked = mode === "enforce" || controlsDisabled;
+            return (
+              <button
+                key={mode}
+                ref={(element) => { modeRungRefs.current[mode] = element; }}
+                type="button"
+                role="radio"
+                className="factory-ap-rung"
+                aria-checked={checked}
+                aria-describedby={`${modeRungIdPrefix}-${mode}`}
+                aria-disabled={locked ? "true" : undefined}
+                tabIndex={checked ? 0 : -1}
+                onClick={() => {
+                  if (!locked && mode !== checkedRung) void applyPatch({ autopilotMode: mode });
+                }}
+              >
+                <span className="factory-ap-rung__label">{label}</span>
+                <span id={`${modeRungIdPrefix}-${mode}`} className="factory-ap-rung__change" aria-hidden="true">
+                  {change}
+                </span>
+              </button>
+            );
+          })}
         </div>
-        <div id={modeDisabledReasonId} className="factory-ap-help">
-          {isRemoteOnly
-            ? `Disabled while owned by ${remoteOwnerRef?.label ?? "a remote peer"}. ${remoteOwnerRef?.online ? "Configure peer policy below." : "Changes apply on its next heartbeat."}`
-            : rawMode === "enforce"
-              ? "Enforce mode is active via .pwragent/FACTORY.md."
-              : AUTOPILOT_MODE_HELP[effectiveMode]}
-        </div>
+        {isRemoteOnly || rawMode === "enforce" ? (
+          <div id={modeDisabledReasonId} className="factory-ap-help">
+            {isRemoteOnly
+              ? `Disabled while owned by ${remoteOwnerRef?.label ?? "a remote peer"}. ${remoteOwnerRef?.online ? "Configure peer policy below." : "Changes apply on its next heartbeat."}`
+              : "Enforce mode is active via .pwragent/FACTORY.md."}
+          </div>
+        ) : null}
       </div>
 
       {effectiveMode === "semi_auto" || autoContinueAfterMerge ? (

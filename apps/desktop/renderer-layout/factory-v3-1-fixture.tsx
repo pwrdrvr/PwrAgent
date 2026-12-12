@@ -19,8 +19,11 @@ import {
   checkInteractiveHitTests,
   checkLayoutBoxPreserved,
   checkNoHorizontalOverflow,
+  checkNoTextOverlap,
+  checkNoUnmarkedTextClipping,
   checkPaneContentInsets,
   checkPopoverViewportBounds,
+  checkPrimaryActionInViewport,
   checkStackedSectionGaps,
   describeElement,
   rectSnapshot,
@@ -53,6 +56,12 @@ const selectedAtlassianScope = new Map<string, { site: string | null; project: s
 const errorBanner = params.get("errorBanner") === "1";
 const withLocalItem = params.get("local") === "1";
 const withSpecRun = params.get("spec") === "1";
+// The local item's agent is running but has not reported for a long time: a Stuck problem.
+const stalledLocalItem = params.get("stall") === "1";
+// A failed action receipt from earlier in this window's session.
+const failedReceipt = params.get("receipt") === "failed";
+// Director voice is available, but the call never connects.
+const voiceConnecting = params.get("voice") === "connecting";
 document.documentElement.setAttribute("data-theme", theme);
 document.documentElement.setAttribute("data-platform", "darwin");
 window.localStorage.clear();
@@ -551,7 +560,7 @@ const localItems: FactoryLocalItem[] = [
     detached: true,
     baseBranch: "main",
     headOid: HEAD_OID(77),
-    agentRunning: false,
+    agentRunning: stalledLocalItem,
     lastActivityAt: NOW - 42 * MIN,
     git: {
       dirtyFiles: 0,
@@ -607,6 +616,17 @@ const api: Partial<DesktopApi> = {
     return makeProjection(req.projectKey);
   },
   openFactoryThread: async () => undefined,
+  ...(voiceConnecting
+    ? {
+      nativeVoiceCapability: async () => ({ available: true }),
+      // The call never answers, so the panel stays on "Connecting".
+      startNativeVoice: () => new Promise<never>(() => undefined),
+      stopNativeVoice: async () => undefined,
+      sendNativeVoiceText: async () => undefined,
+      respondToNativeVoice: async () => undefined,
+      onNativeVoiceEvent: () => () => undefined,
+    } as unknown as Partial<DesktopApi>
+    : {}),
   ...(withLocalItem
     ? {
       readFactoryLocalItems: async (req) => localItems.filter((item) => req.projectKeys.includes(item.projectKey)),
@@ -898,6 +918,16 @@ export interface FactoryInvariantsHandle {
     violations: InvariantViolation[];
   };
   checkBodyLayoutPreserved: () => InvariantViolation[];
+  checkDecisionSheet: (options: {
+    surface: string;
+    root: string;
+    primary: string;
+    scroller?: string;
+    ignoreTextSelector?: string;
+  }) => {
+    violations: InvariantViolation[];
+    stats: { textRuns: number; scrolled: boolean };
+  };
   checkDetailPanes: () => {
     panes: Array<{
       label: string;
@@ -913,7 +943,8 @@ export interface FactoryInvariantsHandle {
 }
 
 /** Pane edges may only be touched by the bands that own the pane's padding. */
-const DETAIL_PANE_FULL_BLEED = ".factory-drawer-v3__head, .factory-drawer-v3__scroll";
+// The pinned action bar is a band of the pane like its head; its controls are still measured.
+const DETAIL_PANE_FULL_BLEED = ".factory-drawer-v3__head, .factory-drawer-v3__scroll, .factory-drawer__actionbar";
 const DETAIL_PANE_MIN_INSET = 16;
 const DETAIL_PANE_MAX_INSET = 32;
 const DETAIL_PANE_MIN_TOP_INSET = 10;
@@ -939,6 +970,37 @@ const FAULT_CSS: Record<Exclude<FactoryFaultInjectionKind, "none">, string> = {
   "detail-pane-double-padding": ".factory-drawer { padding-inline: 24px !important; }",
   "rail-mark-gap-collapsed": ".factory-rail-row__branch-mark, .factory-rail-row__num, .factory-rail-row__title-wrap .factory-spec-chip { margin-right: 0 !important; }",
 };
+
+if (failedReceipt) {
+  const at = Date.now() - 4 * MIN;
+  window.sessionStorage.setItem("pwragent.factory.actionReceipts.v1", JSON.stringify([{
+    id: "receipt-fixture-2",
+    actionKey: "start:thr-local-checksum",
+    attempt: 2,
+    verb: "Start next step",
+    itemTitle: "Stream checksum validation for snapshot uploads",
+    itemId: "thread:codex:thr-local-checksum",
+    state: "failed",
+    failedAt: 1,
+    failure: {
+      code: "timeout",
+      reason: "The owner did not acknowledge the request within 30 seconds.",
+      createdNothing: true,
+    },
+    diagnostics: {
+      code: "timeout",
+      lines: [
+        "09:41:02 request sent to this Mac",
+        "09:41:32 no acknowledgement after 30 s",
+      ],
+    },
+    replaces: { attempt: 1, summary: "timed out before the owner answered" },
+    requestedAt: at,
+    updatedAt: at + 30_000,
+  }]));
+} else {
+  window.sessionStorage.removeItem("pwragent.factory.actionReceipts.v1");
+}
 
 const reactRoot = createRoot(document.getElementById("root")!);
 let mountGeneration = 0;
@@ -1057,6 +1119,47 @@ host.factoryInvariants = {
       { surface: "factory-window", selector: ".factory-viewbar", minWidth: 280, minHeight: 32 },
       { surface: "factory-window", selector: ".factory-v3-body", minWidth: 280, minHeight: 160 },
     ]);
+  },
+  checkDecisionSheet(options) {
+    const { surface } = options;
+    const root = document.querySelector<HTMLElement>(options.root);
+    if (!root) {
+      return {
+        violations: [{
+          invariant: "layout-box-preserved",
+          surface,
+          target: options.root,
+          detail: `Expected ${options.root} to be mounted`,
+        }],
+        stats: { textRuns: 0, scrolled: false },
+      };
+    }
+    const overflow = checkNoHorizontalOverflow(root, { surface });
+    const overlap = checkNoTextOverlap(root, { surface, ignoreSelector: options.ignoreTextSelector });
+    const clipping = checkNoUnmarkedTextClipping(root, { surface, ignoreSelector: options.ignoreTextSelector });
+    const violations = [
+      ...overflow.violations,
+      ...overlap.violations,
+      ...clipping.violations,
+      ...checkPrimaryActionInViewport(root.ownerDocument.querySelector(options.primary), {
+        surface: `${surface} (top)`,
+        target: options.primary,
+      }),
+    ];
+    // The decision stays in reach after reading the details below it.
+    const scroller = options.scroller ? root.ownerDocument.querySelector<HTMLElement>(options.scroller) : null;
+    let scrolled = false;
+    if (scroller && scroller.scrollHeight > scroller.clientHeight + 1) {
+      const before = scroller.scrollTop;
+      scroller.scrollTop = scroller.scrollHeight;
+      scrolled = true;
+      violations.push(...checkPrimaryActionInViewport(root.ownerDocument.querySelector(options.primary), {
+        surface: `${surface} (scrolled to end)`,
+        target: options.primary,
+      }));
+      scroller.scrollTop = before;
+    }
+    return { violations, stats: { textRuns: overlap.checkedRuns, scrolled } };
   },
   checkDetailPanes() {
     const violations: InvariantViolation[] = [];

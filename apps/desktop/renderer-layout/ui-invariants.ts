@@ -33,7 +33,10 @@ export type InvariantViolation = {
     | "inline-icon-gap"
     | "select-browser-chrome"
     | "control-overlap"
-    | "control-outside-bounds";
+    | "control-outside-bounds"
+    | "text-overlap"
+    | "text-clipped"
+    | "primary-action-viewport";
   surface: string;
   target: string;
   detail: string;
@@ -1258,4 +1261,203 @@ function prefixRect(prefix: string, rect: DOMRect): Record<string, number> {
     [`${prefix}Top`]: Number(rect.top.toFixed(2)),
     [`${prefix}Bottom`]: Number(rect.bottom.toFixed(2)),
   };
+}
+
+type PaintedTextRun = { node: Text; owner: Element; rect: DOMRect };
+
+/**
+ * Text runs the operator can actually see: one rect per line box, kept when
+ * the run's own element is hit at its centre with nothing opaque painted
+ * above it. A transparent sibling above it, such as another label drawn over
+ * it, does not hide its glyphs, so both runs stay and the pair is compared.
+ * Runs under an opaque overlay, outside the viewport or scrolled out of a
+ * clipped lane (hit-testing respects the clip) drop out.
+ */
+function paintedTextRuns(root: Element, ignoreSelector?: string): PaintedTextRun[] {
+  const runs: PaintedTextRun[] = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    if (!node.data.trim()) continue;
+    const owner = node.parentElement;
+    if (!owner || !isElementVisible(owner)) continue;
+    if (ignoreSelector && owner.closest(ignoreSelector)) continue;
+    range.selectNodeContents(node);
+    for (const rect of range.getClientRects()) {
+      if (rect.width < 1 || rect.height < 1) continue;
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) continue;
+      if (!paintedAt(owner, x, y)) continue;
+      runs.push({ node, owner, rect });
+    }
+  }
+  return runs;
+}
+
+/**
+ * Walks the hit-test stack at a point from the top: reaching the owner's own
+ * layer (itself, a descendant, or an ancestor when it takes no pointer
+ * events) means its text is painted; an unrelated opaque element first means
+ * it is covered.
+ */
+function paintedAt(owner: Element, x: number, y: number): boolean {
+  for (const hit of document.elementsFromPoint(x, y)) {
+    if (hit === owner || owner.contains(hit) || hit.contains(owner)) return true;
+    if (occludes(hit)) return false;
+  }
+  return false;
+}
+
+/** Whether an element paints over what lies beneath it at a point. */
+function occludes(element: Element): boolean {
+  if (
+    element instanceof HTMLImageElement
+    || element instanceof HTMLCanvasElement
+    || element instanceof HTMLVideoElement
+  ) {
+    return true;
+  }
+  const style = getComputedStyle(element);
+  if (Number(style.opacity) < 0.5) return false;
+  return style.backgroundImage !== "none" || colorAlpha(style.backgroundColor) >= 0.5;
+}
+
+/** The alpha of a computed color: rgb()/rgba() commas or the modern `/ alpha` form. */
+function colorAlpha(color: string): number {
+  if (color === "transparent") return 0;
+  const slash = /\/\s*([\d.]+)(%?)\s*\)$/.exec(color);
+  if (slash) return slash[2] ? Number(slash[1]) / 100 : Number(slash[1]);
+  const rgba = /^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)$/.exec(color);
+  return rgba ? Number(rgba[1]) : 1;
+}
+
+function describeRun(run: PaintedTextRun): string {
+  return `${describeElement(run.owner)} "${run.node.data.replace(/\s+/g, " ").trim().slice(0, 32)}"`;
+}
+
+/** No two painted text runs draw over each other. */
+export function checkNoTextOverlap(
+  root: Element,
+  options: { surface: string; tolerancePx?: number; ignoreSelector?: string },
+): { violations: InvariantViolation[]; checkedRuns: number } {
+  const tolerance = options.tolerancePx ?? 2;
+  const runs = paintedTextRuns(root, options.ignoreSelector);
+  const violations: InvariantViolation[] = [];
+  for (let i = 0; i < runs.length; i += 1) {
+    for (let j = i + 1; j < runs.length; j += 1) {
+      const a = runs[i]!;
+      const b = runs[j]!;
+      if (a.node === b.node) continue;
+      const overlapX = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+      const overlapY = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+      if (overlapX > tolerance && overlapY > tolerance) {
+        violations.push({
+          invariant: "text-overlap",
+          surface: options.surface,
+          target: `${describeRun(a)} × ${describeRun(b)}`,
+          detail: `Text overlaps by ${overlapX.toFixed(1)}×${overlapY.toFixed(1)}px`,
+          measured: { ...prefixRect("a", a.rect), ...prefixRect("b", b.rect), overlapX, overlapY },
+        });
+      }
+    }
+  }
+  return { violations, checkedRuns: runs.length };
+}
+
+/**
+ * Text cut off by a clipping ancestor must say so with an ellipsis. Scroll
+ * lanes are exempt: the operator can scroll them (the overflow check owns
+ * those).
+ */
+export function checkNoUnmarkedTextClipping(
+  root: Element,
+  options: { surface: string; tolerancePx?: number; ignoreSelector?: string },
+): { violations: InvariantViolation[]; checkedRuns: number } {
+  const tolerance = options.tolerancePx ?? 1;
+  const violations: InvariantViolation[] = [];
+  const range = document.createRange();
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let checkedRuns = 0;
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    if (!node.data.trim()) continue;
+    const owner = node.parentElement;
+    if (!owner || !isElementVisible(owner)) continue;
+    if (options.ignoreSelector && owner.closest(options.ignoreSelector)) continue;
+    range.selectNodeContents(node);
+    const rects = [...range.getClientRects()].filter((rect) => rect.width >= 1 && rect.height >= 1);
+    if (!rects.length) continue;
+    checkedRuns += 1;
+    const left = Math.min(...rects.map((rect) => rect.left));
+    const right = Math.max(...rects.map((rect) => rect.right));
+    let marked = false;
+    for (let el: Element | null = owner; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (style.textOverflow === "ellipsis") marked = true;
+      if (style.overflowX === "auto" || style.overflowX === "scroll") break;
+      if (style.overflowX === "hidden" || style.overflowX === "clip") {
+        const box = el.getBoundingClientRect();
+        // A 1px clipped box is the screen-reader-only pattern: never painted.
+        if (box.width <= 1 && box.height <= 1) break;
+        const clipLeft = box.left + el.clientLeft;
+        const clipRight = clipLeft + el.clientWidth;
+        const cut = Math.max(right - clipRight, clipLeft - left);
+        if (cut > tolerance && !marked) {
+          violations.push({
+            invariant: "text-clipped",
+            surface: options.surface,
+            target: `${describeElement(owner)} "${node.data.replace(/\s+/g, " ").trim().slice(0, 32)}"`,
+            detail: `${describeElement(el)} cuts ${cut.toFixed(1)}px of text without an ellipsis`,
+            measured: { textLeft: left, textRight: right, clipLeft, clipRight, cut },
+          });
+        }
+        break;
+      }
+      if (el === root) break;
+    }
+  }
+  return { violations, checkedRuns };
+}
+
+/**
+ * The surface's one primary action sits wholly inside the viewport and is
+ * the topmost element where the operator would click it.
+ */
+export function checkPrimaryActionInViewport(
+  primary: Element | null,
+  options: { surface: string; target: string; tolerancePx?: number },
+): InvariantViolation[] {
+  if (!primary || !isElementVisible(primary)) {
+    return [{
+      invariant: "primary-action-viewport",
+      surface: options.surface,
+      target: options.target,
+      detail: `Expected a visible primary action ${options.target}`,
+    }];
+  }
+  const tolerance = options.tolerancePx ?? 0.5;
+  const rect = primary.getBoundingClientRect();
+  const violations: InvariantViolation[] = [];
+  if (rect.left < -tolerance || rect.top < -tolerance
+    || rect.right > window.innerWidth + tolerance || rect.bottom > window.innerHeight + tolerance) {
+    violations.push({
+      invariant: "primary-action-viewport",
+      surface: options.surface,
+      target: describeElement(primary),
+      detail: `Primary action leaves the ${window.innerWidth}×${window.innerHeight} viewport`,
+      measured: { ...prefixRect("primary", rect) },
+    });
+    return violations;
+  }
+  const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  if (!hit || !primary.contains(hit)) {
+    violations.push({
+      invariant: "primary-action-viewport",
+      surface: options.surface,
+      target: describeElement(primary),
+      detail: `Primary action is covered by ${describeElement(hit)}`,
+      measured: { ...prefixRect("primary", rect) },
+    });
+  }
+  return violations;
 }

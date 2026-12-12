@@ -428,12 +428,14 @@ test("warm worktree purge is keyboard reachable and restores focus on cancel", a
   await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&theme=dark&poolDialog=1");
   const slideover = page.getByRole("dialog", { name: "Factory" });
   const pool = page.getByTestId("factory-worktree-pool-section");
-  const purge = pool.getByRole("button", { name: "Purge…", exact: true });
-  await purge.click();
+  const menu = pool.getByRole("button", { name: "Worktree pool actions", exact: true });
+  await menu.focus();
+  await page.keyboard.press("Enter");
+  await pool.getByRole("menuitem", { name: "Purge…", exact: true }).click();
   await expect(pool.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(slideover).toBeVisible();
-  await expect(purge).toBeFocused();
+  await expect(menu).toBeFocused();
   await expect(pool.getByRole("list", { name: "Warm worktree slots" }).getByRole("listitem")).toHaveCount(4);
   await page.keyboard.press("Escape");
   await expect(slideover).toHaveCount(0);
@@ -452,7 +454,8 @@ test("a rejected pool purge keeps keyboard focus in the confirmation", async ({ 
   await page.setViewportSize({ width: 520, height: 810 });
   await page.goto("/factory-guided-setup.html?scene=policy-warm-worktrees&failPool=1&poolDialog=1");
   const pool = page.getByTestId("factory-worktree-pool-section");
-  await pool.getByRole("button", { name: "Purge…", exact: true }).click();
+  await pool.getByRole("button", { name: "Worktree pool actions", exact: true }).click();
+  await pool.getByRole("menuitem", { name: "Purge…", exact: true }).click();
   const cancel = pool.getByRole("button", { name: "Cancel", exact: true });
   const purge = pool.getByRole("button", { name: "Purge worktrees", exact: true });
   await expect(cancel).toBeFocused();
