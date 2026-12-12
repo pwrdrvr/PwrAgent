@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -116,7 +117,7 @@ describe("Jira intake on a machine without Atlassian Rovo MCP", () => {
 });
 
 describe("Jira intake on a configured machine", () => {
-  it("shows the scope and PRD badge in the Backlog delivery loop card", () => {
+  it("shows the Jira scope and a Confluence PRD source row in the Trackers card", () => {
     render(
       <FactoryBacklogView
         scope={PROJECT.key}
@@ -132,7 +133,42 @@ describe("Jira intake on a configured machine", () => {
     const scope = screen.getByRole("group", { name: "Jira intake scope" });
     expect(within(scope).getByRole("textbox", { name: "Atlassian site" })).toHaveValue("acme.atlassian.net");
     expect(within(scope).getByRole("textbox", { name: "Jira project" })).toHaveValue("ACME");
-    expect(screen.getByText("Confluence PRD · 2 pages · space PRD")).toBeVisible();
+    const trackers = screen.getByTestId("factory-trackers");
+    const prd = trackers.querySelector<HTMLElement>('[data-tracker-source="confluence"]');
+    expect(prd).not.toBeNull();
+    expect(within(prd!).getByText("Confluence PRD")).toBeVisible();
+    expect(within(prd!).getByText(/^2 pages in space PRD/)).toBeVisible();
+  });
+
+  it("reaches the PRD popover and each page's Open action from the keyboard, and returns focus on Escape", async () => {
+    const user = userEvent.setup();
+    render(
+      <FactoryBacklogView
+        scope={PROJECT.key}
+        projects={[PROJECT]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={PROJECT}
+        deliveryLoopSnapshot={snapshot({ atlassian: true })}
+        onDeliveryLoopCommand={vi.fn()}
+        onOpenThread={() => undefined}
+      />,
+    );
+    const trackers = screen.getByTestId("factory-trackers");
+    const details = within(trackers).getByRole("button", { name: "Confluence PRD details" });
+    expect(details).toHaveAttribute("aria-expanded", "false");
+    details.focus();
+    await user.keyboard("{Enter}");
+    const popover = screen.getByRole("dialog", { name: "Confluence PRD" });
+    expect(details).toHaveAttribute("aria-expanded", "true");
+    expect(within(popover).getAllByText("Space PRD")).toHaveLength(2);
+    await user.tab();
+    expect(within(popover).getByRole("button", { name: "Open Page 333" })).toHaveFocus();
+    await user.tab();
+    expect(within(popover).getByRole("button", { name: "Open Page 444" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Confluence PRD" })).toBeNull();
+    expect(details).toHaveFocus();
   });
 
   it("lists Jira rows under a Jira tab in the Backlog", async () => {
@@ -173,7 +209,7 @@ describe("Jira intake on a configured machine", () => {
     await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "Jira" })); });
     expect(screen.getByRole("heading", { name: "Connected to Jira ACME" })).toBeVisible();
     expect(screen.getByLabelText("Jira issue counts")).toHaveTextContent("0 issues in To Do (4 in Backlog, 2 In Progress)");
-    expect(screen.getByText("Confluence PRD · 2 pages · space PRD", { selector: ".factory-backlog__empty *" })).toBeVisible();
+    expect(screen.getByText("2 pages in space PRD", { selector: ".factory-backlog__empty *" })).toBeVisible();
   });
 
   it("reports a failed Jira read only on a configured machine", async () => {

@@ -4,7 +4,7 @@ import type {
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
-import { ChevronDownIcon, HandoffIcon, JumpToIcon, LightningIcon, ThreadIcon } from "../../icons";
+import { HandoffIcon, JumpToIcon, LightningIcon, ThreadIcon } from "../../icons";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { FactoryChip } from "./FactoryPrimitives";
@@ -41,7 +41,35 @@ function IssueKey({ issueKey, issue }: { issueKey: string; issue?: FactoryDelive
   );
 }
 
-export function FactoryExternalThreads(props: {
+function externalGroups(snapshots: readonly FactoryDeliveryLoopSnapshot[]) {
+  return snapshots.map((snapshot) => {
+    const issuesByKey = new Map(snapshot.issues.map((issue) => [issue.key.toUpperCase(), issue]));
+    const issuesWithoutThreads = snapshot.issues.filter((issue) => {
+      const hold = snapshot.dispatchHoldsByIssueId?.[issue.id];
+      return hold?.kind === "tracker_in_progress" || hold?.kind === "open_pr";
+    });
+    return { snapshot, issuesByKey, issuesWithoutThreads };
+  });
+}
+
+/** Rows the Backlog's External filter lists: outside threads, then issues held by a tracker or an open PR. */
+export function countFactoryExternalRows(snapshots: readonly FactoryDeliveryLoopSnapshot[]): number {
+  return externalGroups(snapshots).reduce(
+    (count, { snapshot, issuesWithoutThreads }) => count + (snapshot.externalThreads?.length ?? 0) + issuesWithoutThreads.length,
+    0,
+  );
+}
+
+function ExternalChip() {
+  return <FactoryChip className="factory-brow__external-chip">External</FactoryChip>;
+}
+
+/**
+ * Work managed outside Factory, as Backlog list items: each row is dimmed and
+ * carries an External chip. Factory does not dispatch these; adopting an
+ * outside thread's issues lets Factory continue in that thread.
+ */
+export function FactoryExternalRows(props: {
   snapshots: readonly FactoryDeliveryLoopSnapshot[];
   projectLabels: ReadonlyMap<string, string>;
   disabled?: boolean;
@@ -50,115 +78,84 @@ export function FactoryExternalThreads(props: {
   onJumpToPr?: (prNumber: number, projectKey: string, prUrl?: string) => void;
 }) {
   const { snapshots, projectLabels, disabled, onOpenThread, onAdopt, onJumpToPr } = props;
-  const headingId = useId();
-  const listId = useId();
-  const [collapsed, setCollapsed] = useState(false);
-  const groups = snapshots.map((snapshot) => {
-    const issuesByKey = new Map(snapshot.issues.map((issue) => [issue.key.toUpperCase(), issue]));
-    const issuesWithoutThreads = snapshot.issues.filter((issue) => {
-      const hold = snapshot.dispatchHoldsByIssueId?.[issue.id];
-      return hold?.kind === "tracker_in_progress" || hold?.kind === "open_pr";
-    });
-    return { snapshot, issuesByKey, issuesWithoutThreads };
-  });
-  const threadCount = groups.reduce((count, { snapshot }) => count + (snapshot.externalThreads?.length ?? 0), 0);
-  const issueCount = groups.reduce((count, { snapshot }) => count + snapshot.issues.filter((issue) => {
-    const hold = snapshot.dispatchHoldsByIssueId?.[issue.id];
-    return hold && hold.kind !== "adopted_thread";
-  }).length, 0);
-  if (!threadCount && !issueCount) return null;
-
-  return (
-    <section className="factory-outside" aria-labelledby={headingId} data-collapsed={collapsed}>
-      <div className="factory-backlog__intake-head factory-outside__head">
-        <div className="factory-backlog__intake-title">
-          <button
-            type="button"
-            className="button button--ghost factory-outside__toggle"
-            aria-label="Managed outside Factory"
-            aria-expanded={!collapsed}
-            aria-controls={listId}
-            onClick={() => setCollapsed((value) => !value)}
-          >
-            <ChevronDownIcon size={13} />
-          </button>
-          <h2 id={headingId}>Managed outside Factory</h2>
-          <span className="factory-num">
-            {threadCount} {threadCount === 1 ? "thread" : "threads"} · {issueCount} {issueCount === 1 ? "issue" : "issues"}
-          </span>
-        </div>
-        <span className="factory-outside__aside">Adopt issues to track them in their existing thread and checkout.</span>
-      </div>
-      <div id={listId} className="factory-backlog__list" role="list" hidden={collapsed}>
-        {groups.flatMap(({ snapshot, issuesByKey, issuesWithoutThreads }) => {
-          const label = snapshots.length > 1 ? projectLabels.get(snapshot.projectKey) : undefined;
-          return [
-            ...(snapshot.externalThreads ?? []).map((thread) => (
-              <div key={`${snapshot.projectKey}:${thread.threadRef}`} className="factory-brow factory-brow--outside" role="listitem">
-                <div className="factory-brow__main">
-                  <div className="factory-brow__meta">
-                    <span className="factory-brow__origin"><ThreadIcon size={12} /> {thread.issueKeys.length > 1 ? "Coordinator" : "Thread"}</span>
-                    {label ? <FactoryChip>{label}</FactoryChip> : null}
-                    <ThreadStatus thread={thread} />
-                  </div>
-                  <div className="factory-brow__title">{thread.title}</div>
-                  {thread.issueKeys.length > 0 ? (
-                    <div className="factory-outside__issues">
-                      <span className="factory-outside__issues-label">Owns</span>
-                      {thread.issueKeys.map((key) => <IssueKey key={key} issueKey={key} issue={issuesByKey.get(key)} />)}
-                    </div>
-                  ) : null}
-                </div>
-                <div className="factory-brow__act">
-                  <button type="button" className="button button--secondary factory-btn--sm" onClick={() => onOpenThread(thread.threadRef)}>
-                    <JumpToIcon size={12} /> Open thread
-                  </button>
-                  {onAdopt && thread.adoptableIssueKeys.length > 0 ? (
-                    <button
-                      type="button"
-                      className="button button--secondary factory-btn--sm"
-                      disabled={disabled}
-                      onClick={() => onAdopt({ projectKey: snapshot.projectKey, threadRef: thread.threadRef })}
-                    >
-                      <HandoffIcon size={12} /> {thread.adoptableIssueKeys.length > 1 ? `Adopt ${thread.adoptableIssueKeys.length}…` : "Adopt…"}
-                    </button>
-                  ) : null}
-                </div>
+  return <>{externalGroups(snapshots).flatMap(({ snapshot, issuesByKey, issuesWithoutThreads }) => {
+    const label = snapshots.length > 1 ? projectLabels.get(snapshot.projectKey) : undefined;
+    return [
+      ...(snapshot.externalThreads ?? []).map((thread) => (
+        <div
+          key={`${snapshot.projectKey}:${thread.threadRef}`}
+          className="factory-brow factory-brow--outside"
+          role="listitem"
+          data-external="true"
+        >
+          <div className="factory-brow__main">
+            <div className="factory-brow__meta">
+              <span className="factory-brow__origin"><ThreadIcon size={12} /> {thread.issueKeys.length > 1 ? "Coordinator" : "Thread"}</span>
+              <ExternalChip />
+              {label ? <FactoryChip>{label}</FactoryChip> : null}
+              <ThreadStatus thread={thread} />
+            </div>
+            <div className="factory-brow__title">{thread.title}</div>
+            {thread.issueKeys.length > 0 ? (
+              <div className="factory-outside__issues">
+                <span className="factory-outside__issues-label">Owns</span>
+                {thread.issueKeys.map((key) => <IssueKey key={key} issueKey={key} issue={issuesByKey.get(key)} />)}
               </div>
-            )),
-            ...issuesWithoutThreads.map((issue) => {
-              const hold = snapshot.dispatchHoldsByIssueId?.[issue.id];
-              return (
-                <div key={`${snapshot.projectKey}:${issue.id}`} className="factory-brow factory-brow--outside" role="listitem">
-                  <div className="factory-brow__main">
-                    <div className="factory-brow__meta">
-                      <span className="factory-brow__origin">
-                        <LightningIcon size={12} /> {issue.source === "github" ? "GitHub" : "Tracker"}
-                      </span>
-                      {label ? <FactoryChip>{label}</FactoryChip> : null}
-                      <IssueKey issueKey={issue.key} issue={issue} />
-                    </div>
-                    <div className="factory-brow__title">{issue.title}</div>
-                    <div className="factory-brow__owner"><HandoffIcon size={12} /> <span>{hold?.reason}</span></div>
-                  </div>
-                  {hold?.kind === "open_pr" && (onJumpToPr || hold.prUrl) ? (
-                    <div className="factory-brow__act">
-                      <button type="button" className="button button--secondary factory-btn--sm" onClick={() => {
-                        if (onJumpToPr) onJumpToPr(hold.prNumber, snapshot.projectKey, hold.prUrl);
-                        else if (hold.prUrl) openExternalUrl(hold.prUrl);
-                      }}>
-                        <JumpToIcon size={12} /> Open PR
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            }),
-          ];
-        })}
-      </div>
-    </section>
-  );
+            ) : null}
+          </div>
+          <div className="factory-brow__act">
+            <button type="button" className="button button--secondary factory-btn--sm" onClick={() => onOpenThread(thread.threadRef)}>
+              <JumpToIcon size={12} /> Open thread
+            </button>
+            {onAdopt && thread.adoptableIssueKeys.length > 0 ? (
+              <button
+                type="button"
+                className="button button--secondary factory-btn--sm"
+                disabled={disabled}
+                onClick={() => onAdopt({ projectKey: snapshot.projectKey, threadRef: thread.threadRef })}
+              >
+                <HandoffIcon size={12} /> {thread.adoptableIssueKeys.length > 1 ? `Adopt ${thread.adoptableIssueKeys.length}…` : "Adopt…"}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )),
+      ...issuesWithoutThreads.map((issue) => {
+        const hold = snapshot.dispatchHoldsByIssueId?.[issue.id];
+        return (
+          <div
+            key={`${snapshot.projectKey}:${issue.id}`}
+            className="factory-brow factory-brow--outside"
+            role="listitem"
+            data-external="true"
+          >
+            <div className="factory-brow__main">
+              <div className="factory-brow__meta">
+                <span className="factory-brow__origin">
+                  <LightningIcon size={12} /> {issue.source === "github" ? "GitHub" : "Tracker"}
+                </span>
+                <ExternalChip />
+                {label ? <FactoryChip>{label}</FactoryChip> : null}
+                <IssueKey issueKey={issue.key} issue={issue} />
+              </div>
+              <div className="factory-brow__title">{issue.title}</div>
+              <div className="factory-brow__owner"><HandoffIcon size={12} /> <span>{hold?.reason}</span></div>
+            </div>
+            {hold?.kind === "open_pr" && (onJumpToPr || hold.prUrl) ? (
+              <div className="factory-brow__act">
+                <button type="button" className="button button--secondary factory-btn--sm" onClick={() => {
+                  if (onJumpToPr) onJumpToPr(hold.prNumber, snapshot.projectKey, hold.prUrl);
+                  else if (hold.prUrl) openExternalUrl(hold.prUrl);
+                }}>
+                  <JumpToIcon size={12} /> Open PR
+                </button>
+              </div>
+            ) : null}
+          </div>
+        );
+      }),
+    ];
+  })}</>;
 }
 
 export function FactoryAdoptThreadDialog(props: {

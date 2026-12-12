@@ -4,6 +4,7 @@ import {
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopSnapshot,
+  type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type { FactoryPlacementHostSummary } from "@pwragent/shared/factory-placement";
@@ -19,6 +20,8 @@ import {
 } from "./ui-invariants";
 import "../src/renderer/src/styles/app.css";
 import "../src/renderer/src/features/factory/factory.css";
+// FactoryWindow loads this sheet in the app; the Backlog's Who acts summary needs it.
+import "../src/renderer/src/features/factory/factory-guided-setup.css";
 
 declare global {
   interface Window {
@@ -79,6 +82,9 @@ const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const surface = params.get("surface") === "policy" ? "policy" : "backlog";
 const variant = params.get("variant") === "fail-closed" ? "fail-closed" : "healthy";
+// The busiest Backlog the aside can hold: Linear, GitHub and Jira watched with a
+// PRD scope, plus threads managed outside Factory.
+const crowded = params.get("crowded") === "1";
 
 document.documentElement.dataset.theme = theme;
 document.documentElement.dataset.themePreset = "tangerine";
@@ -251,6 +257,11 @@ function buildSnapshots() {
       ...baseConfig,
       enrolled: true,
       mode: "live",
+      ...(crowded ? {
+        enabledTrackers: ["local", "github", "linear", "atlassian"] satisfies FactoryTrackerKind[],
+        atlassianSite: "acme.atlassian.net",
+        atlassianProjectKey: "ACME",
+      } : {}),
       placement: {
         executionTarget: variant === "fail-closed" ? "outpost_contained" : "any",
         requireOutpostForExternalPrs: true,
@@ -379,7 +390,48 @@ function buildSnapshots() {
         attempts: createEmptyDeliveryLoopAttempts(),
         placementOverride: { executionTarget: "outpost_contained" },
       },
+      ...(crowded ? [{
+        id: "iss-9",
+        key: "ACM-409",
+        title: "Rotate the gateway TLS root bundle",
+        source: "linear" as const,
+        state: "todo" as const,
+        labels: ["factory"],
+        updatedAt: NOW - 25_000,
+        blockedBy: [],
+        preflightStatus: "posted" as const,
+        attempts: createEmptyDeliveryLoopAttempts(),
+      }] : []),
     ],
+    ...(crowded ? {
+      atlassianConnected: true,
+      availableTrackers: { local: true, github: true, linear: true, atlassian: true },
+      linearIssueCounts: { todo: 2, otherStatuses: [{ name: "Backlog", count: 6 }], truncated: false },
+      atlassianIssueCounts: { todo: 0, otherStatuses: [{ name: "Backlog", count: 4 }], truncated: false },
+      atlassianPrdScope: { confluenceSpace: "PRD", prdPages: ["327681", "327702"] },
+      externalThreads: [{
+        title: "Coordinate the gateway TLS rollout",
+        threadRef: "pwragent://thread/tls-rollout?backend=codex",
+        hostLabel: "Build Mac",
+        status: "active" as const,
+        issueKeys: ["ACM-409"],
+        adoptableIssueKeys: ["ACM-409"],
+      }, {
+        title: "Audit release notes",
+        threadRef: "pwragent://thread/release-notes?backend=claude",
+        hostLabel: "Build Mac",
+        status: "idle" as const,
+        issueKeys: [],
+        adoptableIssueKeys: [],
+      }],
+      dispatchHoldsByIssueId: {
+        "iss-9": {
+          kind: "external_thread" as const,
+          reason: "Active in thread Coordinate the gateway TLS rollout (managed outside Factory)",
+          threadRef: "pwragent://thread/tls-rollout?backend=codex",
+        },
+      },
+    } : {}),
     placementHosts: hosts,
     lastReclaim: {
       dryRun: true,

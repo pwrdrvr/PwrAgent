@@ -13,6 +13,7 @@ import {
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
   FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LANDING_CHANNEL,
@@ -22,12 +23,14 @@ import {
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
+  FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
@@ -35,6 +38,7 @@ import {
   FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL,
   FACTORY_SET_REFINERY_HOST_CHANNEL,
   FACTORY_SNOOZE_PR_CHANNEL,
+  FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
   FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_UNSNOOZE_PR_CHANNEL,
 } from "../../shared/ipc";
@@ -65,6 +69,14 @@ const ipcMocks = vi.hoisted(() => ({
   primary: vi.fn(),
   route: vi.fn(),
   showFactory: vi.fn(),
+  openSettings: vi.fn(),
+  settingsReturn: {
+    begin: vi.fn(),
+    pending: vi.fn(),
+    complete: vi.fn(),
+    takeRestore: vi.fn(),
+    dismiss: vi.fn(),
+  },
   localInstanceId: vi.fn<() => string | undefined>(() => undefined),
 }));
 
@@ -85,6 +97,10 @@ vi.mock("../federation/federation-runtime", () => ({
 vi.mock("../shell/factory-window", () => ({ showFactoryWindow: ipcMocks.showFactory }));
 vi.mock("../shell/primary-main-window", () => ({ primaryMainWindowWebContents: ipcMocks.primary }));
 vi.mock("../shell/window-show-thread", () => ({ requestShowThread: ipcMocks.route }));
+vi.mock("../shell/window-open-settings", () => ({ requestOpenSettings: ipcMocks.openSettings }));
+vi.mock("../shell/factory-settings-return", () => ({
+  createFactorySettingsReturnStore: () => ipcMocks.settingsReturn,
+}));
 
 const REMOTE_TARGET = { scope: "remote" as const, instanceId: "pwr_00000000-0000-4000-a000-000000000099" };
 
@@ -494,7 +510,7 @@ describe("Factory linked-thread read scoping matrix (#5109)", () => {
   });
 });
 
-describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
+describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
   type SenderRole =
     | "localMain"
     | "localFactory"
@@ -598,6 +614,15 @@ describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
   }> = [
     { channel: FACTORY_OPEN_WINDOW_CHANNEL, policy: "local_main_only", spy: () => ipcMocks.showFactory },
     { channel: FACTORY_ADMISSION_CHANNEL, policy: "local_main_only", payload: { action: "status" }, spy: () => admissionCommand },
+    {
+      channel: FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL,
+      policy: "local_factory_only",
+      payload: { tracker: "linear", returnState: { projectKey: "directory:/repo", view: "backlog" } },
+      spy: () => ipcMocks.openSettings,
+    },
+    { channel: FACTORY_READ_SETTINGS_RETURN_CHANNEL, policy: "local_main_only", spy: () => ipcMocks.settingsReturn.pending },
+    { channel: FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, policy: "local_main_only", payload: false, spy: () => ipcMocks.settingsReturn.dismiss },
+    { channel: FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, policy: "local_factory_only", spy: () => ipcMocks.settingsReturn.takeRestore },
     { channel: FACTORY_PROJECTS_CHANNEL, policy: "local_factory_only", spy: () => ownerMocks.listFactoryProjects },
     {
       channel: FACTORY_OPEN_THREAD_CHANNEL,

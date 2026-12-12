@@ -36,11 +36,11 @@ import {
   type FactoryReadSourceStatus,
 } from "@pwragent/shared/factory-guided-setup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import type { FactoryConnectTracker } from "@pwragent/shared/factory-settings-return";
 import { FactoryAuthoritySummary } from "./FactoryAuthoritySummary";
 import {
   atlassianScopeChanges,
   atlassianScopeFromSnapshot,
-  FactoryAtlassianPrdBadge,
   FactoryAtlassianScopeFields,
   FactoryAtlassianStatusCounts,
   isAtlassianConfigured,
@@ -50,7 +50,13 @@ import {
 } from "./FactoryAtlassianScope";
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, FactoryLinearStatusCounts, isWholeTeamScope, resolveLinearProjectOption, uniqueLinearProjectMatch, useLinearScopeDraft, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { FactoryDryRunPlan, FactoryGoLiveConfirm, FactoryPlanChip } from "./FactoryDryRunPlan";
-import { FactoryAdoptThreadDialog, FactoryExternalThreads, type FactoryAdoptTarget } from "./FactoryExternalThreads";
+import { countFactoryExternalRows, FactoryAdoptThreadDialog, FactoryExternalRows, type FactoryAdoptTarget } from "./FactoryExternalThreads";
+import { FactorySafeguardsSummary, FactoryTrackersCard } from "./FactoryBacklogAside";
+import { FactoryConfluencePrdRow } from "./FactoryTrackerRows";
+import {
+  deriveFactoryBacklogWhoActs,
+  FACTORY_BACKLOG_WHO_ACTS_LABELS,
+} from "./factory-backlog-who-acts";
 import {
   CheckIcon,
   GitHubIcon,
@@ -71,7 +77,6 @@ import { StaleTodosTray } from "../thread-todos/StaleTodosTray";
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 
 import type { FactoryDeliveryLoopCommandOutcome } from "./useFactoryDeliveryLoops";
-import { FactoryDeliveryLoopSafeguards } from "./FactoryDeliveryLoopSafeguards";
 import {
   computeProjectDeliveryLoopMeta,
   formatDeliveryLoopClockTime,
@@ -106,7 +111,7 @@ import { formatFactoryError, threadTodoUrl } from "./prepare-for-merge";
 const EMPTY_BACKLOG_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
 const EMPTY_PLACEMENT_HOSTS: readonly PlacementHostUiOption[] = [];
 
-type BacklogSourceFilter = "all" | "todo" | "linear" | "jira" | "github";
+type BacklogSourceFilter = "all" | "todo" | "linear" | "jira" | "github" | "external";
 
 export interface UnifiedBacklogRow {
   id: string;
@@ -305,6 +310,15 @@ export interface FactoryBacklogViewProps {
     dispatchedRows: readonly FactoryDryRunPlanRow[];
     linearTeamKey?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  /** Connect deep-links to the Settings section that connects the tracker. */
+  onConnectTracker?: (tracker: FactoryConnectTracker) => void;
+  /**
+   * A pending request to select the External filter (the Fleet popover's
+   * "Review in Backlog"). The view applies it on mount or change, then reports
+   * it handled so a later remount does not apply it again.
+   */
+  externalFilterRequest?: number;
+  onExternalFilterRequestHandled?: (request: number) => void;
 }
 
 function formatPipelineStage(issue: FactoryDeliveryLoopIssueInput): string {
@@ -353,12 +367,33 @@ const TRACKER_FILTER_LABELS: Record<"linear" | "github", string> = {
   github: "GitHub Issues",
 };
 
-const TRACKER_CHIP_LABELS: Record<FactoryTrackerKind, string> = {
-  local: "To-dos",
-  github: "GitHub Issues",
-  linear: "Linear",
-  atlassian: "Jira",
-};
+/** "Synced 5m ago", "Synced just now", or "Synced Aug 16" past a week. */
+function formatTrackerSync(evaluatedAt: number): string {
+  const relative = formatRelativeTime(evaluatedAt);
+  if (relative === "now") return "Synced just now";
+  return /^\d+[mhd]$/.test(relative) ? `Synced ${relative} ago` : `Synced ${relative}`;
+}
+
+/**
+ * Each tracker's own sync line. The loop's last evaluation counts as a sync
+ * only for a source whose read did not fail on it; a failed Linear or Jira
+ * read says so instead of borrowing the evaluation time.
+ */
+export function factoryTrackerSyncLabels(
+  snapshot: Pick<FactoryDeliveryLoopSnapshot, "lastTick" | "linearReadFailed" | "atlassianReadFailed">,
+): Partial<Record<FactoryTrackerKind, string>> {
+  const evaluatedAt = snapshot.lastTick?.evaluatedAt;
+  const synced = evaluatedAt ? formatTrackerSync(evaluatedAt) : undefined;
+  const labels: Partial<Record<FactoryTrackerKind, string>> = {};
+  for (const kind of FACTORY_TRACKER_KINDS) {
+    const failed = kind === "linear" ? snapshot.linearReadFailed
+      : kind === "atlassian" ? snapshot.atlassianReadFailed
+        : false;
+    const label = failed ? "Last read failed" : synced;
+    if (label) labels[kind] = label;
+  }
+  return labels;
+}
 
 function formatIssueBacklogDetails(
   issue: FactoryDeliveryLoopIssueInput,
@@ -444,6 +479,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     attemptsByItem,
     readHealthBySource,
     onGoLive,
+    onConnectTracker,
+    externalFilterRequest,
+    onExternalFilterRequestHandled,
   } = props;
 
   const [selectedFilter, setFilter] = useState<BacklogSourceFilter>("all");
@@ -453,7 +491,6 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [selectedHostByTodoId, setSelectedHostByTodoId] = useState<Record<string, string>>({});
   const [reclaimExpanded, setReclaimExpanded] = useState(false);
   const [addWorkRequest, setAddWorkRequest] = useState<{ projectKey: string; request: number }>();
-  const [safeguardsExpanded, setSafeguardsExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
   const [adoptTarget, setAdoptTarget] = useState<FactoryAdoptTarget>();
@@ -529,7 +566,20 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   }, [deliveryLoopSnapshot, deliveryLoopSnapshots, scope, selectedProjectKeys]);
   // Jira appears only where a loop reports an Atlassian Rovo MCP connection.
   const jiraVisible = scopedLoopSnapshots.some(isAtlassianConfigured);
-  const filter: BacklogSourceFilter = selectedFilter === "jira" && !jiraVisible ? "all" : selectedFilter;
+  // Threads and issues held outside Factory: a filter of their own, never counted as intake.
+  const externalCount = useMemo(() => countFactoryExternalRows(scopedLoopSnapshots), [scopedLoopSnapshots]);
+  const filter: BacklogSourceFilter = (selectedFilter === "jira" && !jiraVisible)
+    || (selectedFilter === "external" && externalCount === 0)
+    ? "all"
+    : selectedFilter;
+  // The request often arrives with the switch to Backlog, so it applies on mount too.
+  const handleExternalFilterRequestRef = useRef(onExternalFilterRequestHandled);
+  handleExternalFilterRequestRef.current = onExternalFilterRequestHandled;
+  useEffect(() => {
+    if (externalFilterRequest === undefined) return;
+    setFilter("external");
+    handleExternalFilterRequestRef.current?.(externalFilterRequest);
+  }, [externalFilterRequest]);
 
   const snapshotByProject = useMemo(
     () => new Map(scopedLoopSnapshots.map((snap) => [snap.projectKey, snap])),
@@ -877,6 +927,29 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const linearProjectTriggerRef = useRef<HTMLButtonElement>(null);
   const redMainOn = Boolean(activeLoopSnapshot?.config.redMainEnabled);
   const sourceProvenance = activeLoopSnapshot ? formatSourceProvenance(activeLoopSnapshot) : undefined;
+  const trackerScopeLabels = useMemo<Partial<Record<FactoryTrackerKind, string>>>(() => {
+    if (!activeLoopSnapshot) return {};
+    const { config, configSources } = activeLoopSnapshot;
+    const linearProject = resolveLinearProjectOption(config.linearProjectId, linearOptions);
+    const linearLabel = config.linearTeamKey
+      ? [config.linearTeamKey, linearProject?.name ?? (config.linearProjectId ? "1 project" : "whole team")].join(" / ")
+      : "Choose a team";
+    const atlassianLabel = config.atlassianProjectKey
+      ? `${config.atlassianProjectKey}${configSources?.atlassianScope === "repo" ? " · from FACTORY.md" : ""}`
+      : "Choose a project";
+    const origin = activeLoopProject?.origin;
+    return {
+      linear: linearLabel,
+      atlassian: atlassianLabel,
+      github: origin ? `${origin.owner}/${origin.repository}` : activeLoopProject?.label,
+      local: activeLoopProject?.label ? `${activeLoopProject.label} to-dos` : "This project's to-dos",
+    };
+  }, [activeLoopProject, activeLoopSnapshot, linearOptions]);
+  const trackerSyncLabels = useMemo(
+    () => (activeLoopSnapshot ? factoryTrackerSyncLabels(activeLoopSnapshot) : {}),
+    [activeLoopSnapshot],
+  );
+  const hasAside = Boolean(activeLoopSnapshot || loopAuthoritySummary);
   const showMultiRepoPills = scope === "all"
     || (selectedProjectKeys !== undefined && selectedProjectKeys.size > 1)
     || scopedLoopSnapshots.length > 1;
@@ -1365,907 +1438,912 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         />
       ) : null}
 
-      {activeLoopSnapshot ? (
-        <section className="factory-loop-card" aria-label="Delivery loop" data-testid="factory-delivery-loop">
-          <div className="factory-loop-card__head">
-            <h2>
-              Delivery loop
-              {scopedLoopSnapshots.length <= 1 && activeLoopProject ? (
-                <span className="factory-loop-card__proj"> · {activeLoopProject.label}</span>
-              ) : null}
-            </h2>
-            {scopedLoopSnapshots.length > 1 ? (
-              <Select
-                className="factory-loop-card__project-select"
-                aria-label="Delivery loop project"
-                value={activeLoopSnapshot.projectKey}
-                options={loopProjectOptions}
-                disabled={deliveryLoopBusy || goLivePreparing}
-                onChange={(nextProjectKey) => {
-                  setGoLiveTargetProjectKey(undefined);
-                  setGoLivePreviewSnapshot(undefined);
-                  setSelectedLoopProjectKey(nextProjectKey);
-                }}
-              />
-            ) : null}
-            <div className="factory-loop-card__enroll">
-              <button
-                type="button"
-                className="factory-switch"
-                role="switch"
-                aria-checked={loopEnrolled}
-                aria-label="Enrolled"
-                disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                onClick={handleToggleEnrolled}
-              />
-              <span>Enrolled</span>
+      <div className={`factory-backlog__layout${hasAside ? " factory-backlog__layout--aside" : ""}`}>
+        <div className="factory-backlog__main">
+          {adoptReceipt ? <p className="factory-banner" role="status">{adoptReceipt}</p> : null}
+          {adoptTarget && adoptionSnapshot && adoptingThread && onDeliveryLoopCommand ? (
+            <FactoryAdoptThreadDialog
+              key={`${adoptTarget.projectKey}:${adoptTarget.threadRef}:${adoptTarget.issueKey ?? ""}`}
+              thread={adoptingThread}
+              issues={adoptionSnapshot.issues}
+              target={adoptTarget}
+              returnFocus={intakeHeadingRef}
+              onClose={() => setAdoptTarget(undefined)}
+              onAdopt={async (issueKeys) => {
+                setAdoptReceipt("");
+                const result = await onDeliveryLoopCommand({
+                  action: "adopt_thread", projectKey: adoptTarget.projectKey, threadRef: adoptTarget.threadRef, issueKeys,
+                });
+                if (typeof result === "object" && !result.ok) return { ok: false, error: result.error };
+                if (result === false) return { ok: false };
+                setAdoptReceipt(`Adopted ${issueKeys.join(", ")} into Factory.`);
+                return { ok: true };
+              }}
+            />
+          ) : null}
+
+          <div className="factory-backlog__intake-head">
+            <div className="factory-backlog__intake-title">
+              <h2 ref={intakeHeadingRef} tabIndex={-1}>Intake</h2>
+              <span className="factory-num">{filter === "external" ? externalCount : visibleRows.length}</span>
             </div>
-            {activeLoopProject?.tracked || loopEnrolled ? (
-              liveAvailable ? (
-                <div className="factory-view-switch factory-loop-card__mode" role="group" aria-label="Loop mode">
-                  <button
-                    type="button"
-                    className="factory-view-switch__button"
-                    aria-pressed={!loopLive}
-                    disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
-                    onClick={() => handleSetMode("dry_run")}
-                  >
-                    Paused
-                  </button>
-                  <button
-                    type="button"
-                    className="factory-view-switch__button"
-                    aria-pressed={loopLive}
-                    disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
-                    onClick={() => void handleRequestGoLive()}
-                  >
-                    Live
-                  </button>
-                </div>
-              ) : (
-                <span
-                  className="factory-loop-card__mode-note"
-                  title="Live dispatch isn't available on this host, so the loop plans without dispatching."
+            <div className="factory-segmented factory-segmented--sm" role="tablist" aria-label="Backlog source">
+              {([
+                ["all", "All"],
+                ["todo", "To-dos"],
+                ["linear", "Linear"],
+                ...(jiraVisible ? [["jira", "Jira"] as const] : []),
+                ["github", "GitHub"],
+                ...(externalCount > 0 ? [["external", "External"] as const] : []),
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === key}
+                  onClick={() => setFilter(key)}
                 >
-                  Paused
-                </span>
-              )
-            ) : null}
-            {!effectiveStageCaps ? (
-              <div className="factory-loop-card__wip">
-                <span className="factory-loop-card__wip-lbl">WIP cap</span>
-                <div className="factory-stepper" role="group" aria-label="WIP cap">
-                  <button
-                    type="button"
-                    aria-label="Lower WIP cap"
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap <= 1}
-                    onClick={() => handleStepWip(-1)}
-                  >
-                    −
-                  </button>
-                  <span className="factory-num" aria-live="polite">{wipCap}</span>
-                  <button
-                    type="button"
-                    aria-label="Raise WIP cap"
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 200}
-                    onClick={() => handleStepWip(1)}
-                  >
-                    +
-                  </button>
-                </div>
-              </div>
-            ) : null}
-            <span className="factory-loop-card__pipe-count factory-num">
-              {activeLoopSnapshot.lastTick?.wipOccupancy?.active.total ?? totalStageSlotsUsed} of {totalStageSlotsCap ?? wipCap} running
-              {" · "}{activeLoopSnapshot.readyFrontIds?.length
-                ?? activeLoopSnapshot.issues.filter((item) => item.state === "todo").length} ready
-            </span>
-          </div>
-
-          {activeLoopSnapshot?.lastTick?.blockedBy
-            && (loopLive || activeLoopSnapshot.issues.some((item) => item.state === "todo"))
-            && !activeLoopSnapshot.lastTick.dispatchedIssueIds?.length ? (
-              <FactoryDispatchBlocker blocker={activeLoopSnapshot.lastTick.blockedBy} busy={deliveryLoopBusy}
-                onFix={(fix) => {
-                  const projectKey = activeLoopSnapshot.projectKey;
-                  if (fix === "go_live") void handleRequestGoLive();
-                  else if (fix === "take_over") props.onTakeOverOwner?.();
-                  else if (fix === "raise_cap") handleStepWip(1);
-                  else if (fix === "add_work") {
-                    setAddWorkRequest((current) => ({ projectKey, request: (current?.request ?? 0) + 1 }));
-                  } else if (fix === "review_capacity") props.onOpenProjectPolicy?.(projectKey, "capacity");
-                  else if (fix === "retry_sync") void onDeliveryLoopCommand?.({ action: "evaluate_tick", projectKey });
-                  else if (fix === "configure_harness") props.onOpenProjectPolicy?.(projectKey, "backend");
-                  else if (fix === "reconnect") props.onOpenProjectPolicy?.(projectKey);
-                }}
-              />
-            ) : null}
-          {effectiveStageCaps ? (
-            <DeliveryLoopCapacityStrip
-              occupancy={stageOccupancy}
-              caps={effectiveStageCaps}
-              hostCount={onlineHostCount}
-              containedCount={onlineContainedCount}
-            />
-          ) : null}
-
-          {dryRunPlan && loopEnrolled && !loopLive && Boolean(activeLoopSnapshot.lastTick) ? (
-            <>
-              {activeLoopSnapshot.lastTick && activeLoopSnapshot.lastTick.controls.errors.length > 0 ? (
-                <p className="factory-loop-dry-run__warn" role="status">
-                  {activeLoopSnapshot.lastTick.controls.errors[0]}
-                </p>
-              ) : null}
-              <FactoryDryRunPlan
-                plan={dryRunPlan}
-                authority={loopAuthoritySummary}
-                gates={loopLandingGates}
-                verifyCommands={activeAutopilotSnapshot?.policy.verify.commands}
-                localBaseBranch={activeAutopilotSnapshot?.policy.source.ref}
-                variant="backlog"
-                live={loopLive}
-                busy={deliveryLoopBusy}
-                onOpenThread={onOpenThread}
-                onAdoptIssue={onDeliveryLoopCommand ? (issueId) => {
-                  setAdoptTarget(activeAdoptionTargets?.get(issueId));
-                } : undefined}
-                canAdoptIssue={(issueId) => !deliveryLoopBusy && Boolean(activeAdoptionTargets?.has(issueId))}
-                onRerun={onDeliveryLoopCommand
-                  ? () => void handleRunDryRun()
-                  : undefined}
-                onGoLive={liveAvailable && onDeliveryLoopCommand
-                  ? () => void handleRequestGoLive()
-                  : undefined}
-                onPauseLoop={onDeliveryLoopCommand
-                  ? () => handleSetMode("dry_run")
-                  : undefined}
-              />
-            </>
-          ) : null}
-
-          <div className="factory-loop-card__sources">
-            <span className="factory-loop-card__sources-lbl" id="factory-loop-sources-label">Watching</span>
-            <div className="factory-loop-card__source-list" role="group" aria-labelledby="factory-loop-sources-label">
-              {/* A disconnected tracker keeps a chip only while its config explicitly selects it, so it can be turned off. */}
-              {FACTORY_TRACKER_KINDS.filter((kind) => trackerAvailability?.[kind]
-                || activeLoopSnapshot.config.enabledTrackers?.includes(kind)).map((kind) => {
-                const on = kind === "linear" ? selectedTrackers.includes(kind) : watchedTrackers.includes(kind);
-                const lastWatched = watchedTrackers.length === 1 && watchedTrackers.includes(kind);
-                return (
-                  <span key={kind} className="factory-loop-card__source">
-                    <button
-                      type="button"
-                      className="factory-filter"
-                      aria-pressed={on}
-                      disabled={deliveryLoopBusy || !onDeliveryLoopCommand || lastWatched}
-                      title={lastWatched ? "The loop needs at least one source." : undefined}
-                      onClick={() => handleToggleTracker(kind)}
-                    >
-                      {kind === "local" ? (
-                        <TodoIcon size={12} />
-                      ) : kind === "linear" ? (
-                        <LightningIcon size={12} />
-                      ) : kind === "atlassian" ? (
-                        <PlanIcon size={12} />
-                      ) : (
-                        <GitHubIcon size={12} />
-                      )}
-                      {TRACKER_CHIP_LABELS[kind]}
-                    </button>
-                    {kind === "github" && on ? (
-                      <button
-                        type="button"
-                        className="factory-filter"
-                        aria-pressed={redMainOn}
-                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                        title="Failed GitHub Actions runs on the default branch become fix work."
-                        onClick={handleToggleRedMain}
-                      >
-                        Red main CI
-                      </button>
-                    ) : null}
-                    {kind === "linear" && on && showLinearScope ? (
-                      <FactoryLinearScopeFields
-                        key={activeLoopSnapshot.projectKey}
-                        selection={scopeDraft.selection}
-                        awaitingProject={scopeDraft.awaitingProject}
-                        onTeamChange={scopeDraft.changeTeam}
-                        options={linearOptions}
-                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                        teamTriggerRef={(element) => { linearTeamTriggerRef.current = element; }}
-                        projectTriggerRef={linearProjectTriggerRef}
-                        projectWarningId={wholeTeamWarning ? linearScopeWarningId : undefined}
-                        repositoryName={linearScopeRepo}
-                        onChange={scopeDraft.save}
-                      />
-                    ) : null}
-                    {kind === "atlassian" && on ? (
-                      <>
-                        <FactoryAtlassianScopeFields
-                          key={activeLoopSnapshot.projectKey}
-                          selection={atlassianScope}
-                          options={atlassianOptions}
-                          disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                          onChange={saveAtlassianScope}
-                        />
-                        <FactoryAtlassianPrdBadge scope={activeLoopSnapshot.atlassianPrdScope} />
-                      </>
-                    ) : null}
-                  </span>
-                );
-              })}
-            </div>
-            {sourceProvenance ? (
-              <span className="factory-loop-card__provenance-group">
-                <span className="factory-loop-card__provenance" title={sourceProvenance.title}>
-                  {sourceProvenance.label}
-                </span>
-                {activeLoopSnapshot.configSources?.overridesRepo ? (
-                  <button
-                    type="button"
-                    className="button button--ghost factory-btn--sm"
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                    title="Clear the choices saved to this profile and use .pwragent/FACTORY.md."
-                    onClick={handleResetToRepoDefaults}
-                  >
-                    Reset to repo defaults
-                  </button>
-                ) : null}
-                {activeLoopSnapshot.configSources?.linearScopeOverridesPolicy ? (
-                  <button type="button" className="button button--ghost factory-btn--sm"
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                    onClick={() => void onDeliveryLoopCommand?.({
-                      action: "set_linear_scope", projectKey: activeLoopSnapshot.projectKey, usePolicyDefaults: true,
-                    })}>
-                    Reset Linear scope
-                  </button>
-                ) : null}
-                {trackerAvailability?.atlassian && activeLoopSnapshot.configSources?.atlassianScopeOverridesPolicy ? (
-                  <button type="button" className="button button--ghost factory-btn--sm"
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                    onClick={() => void onDeliveryLoopCommand?.({
-                      action: "set_atlassian_scope", projectKey: activeLoopSnapshot.projectKey, usePolicyDefaults: true,
-                    })}>
-                    Reset Jira scope
-                  </button>
-                ) : null}
-              </span>
-            ) : null}
-          </div>
-
-          {wholeTeamWarning && linearScope.linearTeamKey ? (
-            <div className="factory-loop-card__scope-note">
-              <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} id={linearScopeWarningId} />
-              {suggestedLinearProject ? (
-                <button type="button" className="button button--secondary factory-btn--sm"
-                  disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                  onClick={() => saveLinearScope({ ...linearScope, linearProjectId: suggestedLinearProject.id })}>
-                  Use {suggestedLinearProject.name}
+                  {label}
                 </button>
-              ) : null}
-              <button type="button" className="button button--ghost factory-btn--sm"
-                onClick={() => {
-                  linearProjectTriggerRef.current?.focus();
-                  linearProjectTriggerRef.current?.click();
-                }}>
-                Choose project
-              </button>
+              ))}
             </div>
-          ) : null}
+          </div>
 
-          {(!loopLive || Boolean(activeLoopSnapshot.lastReclaim?.dryRun)) && reclaimEntries.length > 0 ? (
-            <ReclaimDisclosure
-              entries={reclaimEntries}
-              expanded={reclaimExpanded}
-              onToggle={() => setReclaimExpanded((prev) => !prev)}
-            />
-          ) : null}
+          {actionError ? <p className="factory-banner" role="alert">{actionError}</p> : null}
 
-          {loopEnrolled ? (
-            <FactoryDeliveryLoopSafeguards
-              key={activeLoopSnapshot.projectKey}
-              snapshot={activeLoopSnapshot}
-              busy={Boolean(deliveryLoopBusy)}
-              expanded={safeguardsExpanded}
-              onToggle={() => setSafeguardsExpanded((prev) => !prev)}
-              onCommand={onDeliveryLoopCommand}
-            />
-          ) : null}
-
-          {loopEnrolled ? (
-            <>
-              {pipelineIssues.length > 0 ? (
-                <div className="factory-loop-pipe" role="list">
-                  {pipelineIssues.map((issue) => {
-                    const blockDisplay = issue.placementBlockedReason
-                      ? formatPlacementBlockDisplay(issue.placementBlockedReason, issue.placementBlockedDetail)
-                      : undefined;
-                    const lease = issue.executionLease;
-                    const hostKind: "local" | "peer" | "outpost" = (
-                      lease?.isContainedOutpost || issue.liveTask?.isContainedOutpost
-                    )
-                      ? "outpost"
-                      : (lease && localInstanceId && lease.hostInstanceId !== localInstanceId && lease.hostInstanceId !== "local")
-                        ? "peer"
-                        : "local";
-                    const hostName = lease?.hostLabel ?? issue.liveTask?.hostLabel ?? lease?.hostInstanceId;
-                    const leaseIndicator = lease
-                      ? deriveIssueLeaseIndicator(lease, {
-                        now: Date.now(),
-                        dryRun: !loopLive,
-                        wouldReclaim: wouldReclaimIssueIds.has(issue.id),
-                      })
-                      : undefined;
-                    return (
-                      <div
-                        key={issue.id}
-                        className="factory-loop-pipe__row"
-                        role="listitem"
-                        data-blocked={blockDisplay ? "true" : undefined}
-                      >
-                        <span className="factory-mono factory-loop-pipe__id">{issue.key}</span>
-                        <span className="factory-loop-pipe__title">{issue.title}</span>
-                        <span className="factory-loop-pipe__meta">
-                          {issue.adoptedThread && issue.owningThreadId ? (
-                            <button
-                              type="button"
-                              className="factory-link-btn"
-                              onClick={() => onOpenThread(issue.owningThreadId!)}
-                            >
-                              <HandoffIcon size={12} /> Adopted · Open thread
+          <div
+            className="factory-backlog__list"
+            role={visibleRows.length > 0 || filter === "external" ? "list" : undefined}
+            aria-label={filter === "external"
+              ? "Held outside Factory"
+              : visibleRows.length > 0 ? "Intake" : undefined}
+          >
+            {filter === "external" ? (
+              <FactoryExternalRows
+                snapshots={scopedLoopSnapshots}
+                projectLabels={projectLabelByKey}
+                disabled={deliveryLoopBusy}
+                onOpenThread={onOpenThread}
+                onAdopt={onDeliveryLoopCommand ? setAdoptTarget : undefined}
+                onJumpToPr={onJumpToPr}
+              />
+            ) : visibleRows.length === 0 ? (
+              <div className="factory-backlog__empty">
+                {(() => {
+                  if (filter === "linear") {
+                    if (scopedLoopSnapshots.length === 0) return <h3>Waiting for Linear intake status</h3>;
+                    const summary = (snapshot: FactoryDeliveryLoopSnapshot) => {
+                      const { linearTeamKey: teamKey, linearProjectId: projectId, enabledTrackers } = snapshot.config;
+                      if (enabledTrackers && !enabledTrackers.includes("linear")) return <h3>Linear intake is disabled</h3>;
+                      if (!resolveFactoryTrackerAvailability(snapshot).linear) return <h3>Linear isn’t connected</h3>;
+                      if (!teamKey) return (
+                        <>
+                          <h3>Linear enabled, but no Team/Project configured</h3>
+                          {snapshot === activeLoopSnapshot && showLinearScope ? (
+                            <button type="button" className="button button--primary factory-btn--sm"
+                              disabled={deliveryLoopBusy || !onDeliveryLoopCommand} onClick={chooseLinearTeam}>
+                              Choose team
                             </button>
                           ) : null}
-                          {blockDisplay ? (
-                            <>
-                              {issue.isExternalContributor || issue.pr?.isCrossRepository
-                                ? <PlacementBadge kind="external" />
-                                : null}
-                              <PlacementBadge kind="blocked" targetLabel={blockDisplay.targetLabel} />
-                            </>
+                        </>
+                      );
+                      const options = snapshot === activeLoopSnapshot && !scopeDraft.awaitingProject ? linearOptions : {};
+                      const matchedProject = resolveLinearProjectOption(projectId, options);
+                      const project = matchedProject?.name ?? projectId;
+                      const scope = <span className="factory-backlog__empty-scope">{teamKey}{project ? ` / ${project}` : ""}</span>;
+                      if (snapshot.linearReadFailed) return (
+                        <>
+                          <h3>Couldn’t read {scope}</h3>
+                          <button type="button" className="button button--secondary factory-btn--sm"
+                            disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                            onClick={() => void onDeliveryLoopCommand?.({ action: "snapshot", projectKey: snapshot.projectKey, refresh: true })}>
+                            Retry
+                          </button>
+                        </>
+                      );
+                      return (
+                        <>
+                          <h3>Connected to {scope}</h3>
+                          {snapshot.linearIssueCounts
+                            ? <FactoryLinearStatusCounts counts={snapshot.linearIssueCounts} />
+                            : <p>{deliveryLoopBusy ? "Checking Linear issues…" : "Waiting for Linear issue counts."}</p>}
+                          {matchedProject?.url ? (
+                            <button type="button" className="button button--ghost factory-btn--sm"
+                              onClick={() => { if (matchedProject.url) void openExternalUrl(matchedProject.url); }}>
+                              Open {matchedProject.name} in Linear
+                            </button>
+                          ) : null}
+                        </>
+                      );
+                    };
+                    return scopedLoopSnapshots.length === 1 ? summary(scopedLoopSnapshots[0]!) : (
+                      <ul className="factory-backlog__scope-rows" aria-label="Linear intake by repository">
+                        {scopedLoopSnapshots.map((snapshot) => (
+                          <li key={snapshot.projectKey} className="factory-backlog__scope-row">
+                            <strong>{projectLabelByKey.get(snapshot.projectKey) ?? snapshot.projectKey}</strong>
+                            <div>{summary(snapshot)}</div>
+                          </li>
+                        ))}
+                      </ul>
+                    );
+                  }
+                  if (filter === "jira") {
+                    const jiraSnapshots = scopedLoopSnapshots.filter(isAtlassianConfigured);
+                    const summary = (snapshot: FactoryDeliveryLoopSnapshot) => {
+                      const { atlassianSite: site, atlassianProjectKey: projectKey, enabledTrackers } = snapshot.config;
+                      if (enabledTrackers && !enabledTrackers.includes("atlassian")) return <h3>Jira intake is off</h3>;
+                      if (!site || !projectKey) return <h3>Choose a Jira site and project to start reading issues</h3>;
+                      const scope = <span className="factory-backlog__empty-scope">{projectKey}</span>;
+                      if (snapshot.atlassianReadFailed) return (
+                        <>
+                          <h3>Couldn’t read Jira {scope}</h3>
+                          <button type="button" className="button button--secondary factory-btn--sm"
+                            disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                            onClick={() => void onDeliveryLoopCommand?.({ action: "snapshot", projectKey: snapshot.projectKey, refresh: true })}>
+                            Retry
+                          </button>
+                        </>
+                      );
+                      return (
+                        <>
+                          <h3>Connected to Jira {scope}</h3>
+                          {snapshot.atlassianIssueCounts
+                            ? <FactoryAtlassianStatusCounts counts={snapshot.atlassianIssueCounts} />
+                            : <p>{deliveryLoopBusy ? "Checking Jira issues…" : "Waiting for Jira issue counts."}</p>}
+                          <FactoryConfluencePrdRow as="div" scope={snapshot.atlassianPrdScope} site={snapshot.config.atlassianSite} />
+                        </>
+                      );
+                    };
+                    return jiraSnapshots.length === 1 ? summary(jiraSnapshots[0]!) : (
+                      <ul className="factory-backlog__scope-rows" aria-label="Jira intake by repository">
+                        {jiraSnapshots.map((snapshot) => (
+                          <li key={snapshot.projectKey} className="factory-backlog__scope-row">
+                            <strong>{projectLabelByKey.get(snapshot.projectKey) ?? snapshot.projectKey}</strong>
+                            <div>{summary(snapshot)}</div>
+                          </li>
+                        ))}
+                      </ul>
+                    );
+                  }
+                  if (filter === "github") {
+                    const label = TRACKER_FILTER_LABELS[filter];
+                    const projectName = scopedLoopSnapshots.length > 1
+                      ? "your tracked projects"
+                      : (activeLoopProject?.label ?? "this project");
+                    const anyAvailable = scopedLoopSnapshots.length > 0
+                      ? scopedLoopSnapshots.some((snap) => resolveFactoryTrackerAvailability(snap)[filter])
+                      : undefined;
+                    const anyWatched = scopedLoopSnapshots.length > 0
+                      ? scopedLoopSnapshots.some((snap) => {
+                        const avail = resolveFactoryTrackerAvailability(snap);
+                        const enabled = snap.config.enabledTrackers ?? FACTORY_TRACKER_KINDS;
+                        return avail[filter] && enabled.includes(filter);
+                      })
+                      : undefined;
+                    if (anyAvailable === false) {
+                      return (
+                        <>
+                          <h3>GitHub isn’t connected</h3>
+                          <p>Connect GitHub in Settings to bring {label} for {projectName} into this Backlog.</p>
+                        </>
+                      );
+                    }
+                    if (anyAvailable === true && anyWatched === false) {
+                      return (
+                        <>
+                          <h3>The loop isn&apos;t watching {label}</h3>
+                          <p>Turn on {label} in Trackers to bring its ready work in.</p>
+                        </>
+                      );
+                    }
+                    return (
+                      <>
+                        <h3>Nothing ready from {label}</h3>
+                        <p>New ready work appears here after the next sync.</p>
+                      </>
+                    );
+                  }
+                  if (filter === "todo") {
+                    return (
+                      <>
+                        <h3>No to-dos waiting</h3>
+                        <p>To-dos you defer from a thread appear here for one-click dispatch.</p>
+                      </>
+                    );
+                  }
+                  return (
+                    <>
+                      <h3>Backlog is clear</h3>
+                      <p>
+                        Deferred to-dos and ready work from the sources the loop watches appear here for one-click dispatch into isolated worktrees.
+                      </p>
+                    </>
+                  );
+                })()}
+              </div>
+            ) : (
+              visibleRows.map((row) => {
+                const dispatched = Boolean(
+                  dispatchedIds[row.id]
+                  || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
+                );
+                const rowMeta = row.projectKey ? loopMetaByProject.get(row.projectKey) : activeLoopMeta;
+                const rowLoopEnrolled = Boolean(rowMeta?.enrolled);
+                const rowLoopLive = Boolean(rowMeta?.live);
+                const rowWipFull = Boolean(rowMeta?.wipFull);
+                const rowPlanned = row.issue ? rowMeta?.plannedByIssueId.get(row.issue.id) : undefined;
+                const nextInLoop = rowLoopLive && !dispatched && rowWipFull && Boolean(row.issue) && row.ready;
+                const planRow = row.issue && row.projectKey
+                  ? planRowByProjectAndKey.get(`${row.projectKey}:${row.issue.id}`)
+                  : undefined;
+                const loopRowNote = row.issue && !dispatched
+                  ? (rowLoopEnrolled && !rowLoopLive && rowPlanned
+                    ? `Dry run: ${rowPlanned.dryRunLabel}`
+                    : rowMeta?.dispatchNote)
+                  : undefined;
+                const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
+                const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
+                const rowSnapshot = (row.projectKey ? snapshotByProject.get(row.projectKey) : undefined) ?? activeLoopSnapshot;
+                const ownerHold = row.issue ? rowSnapshot?.dispatchHoldsByIssueId?.[row.issue.id] : undefined;
+                const rowAdoptTarget = row.issue && rowSnapshot
+                  ? adoptionTargetsByProject.get(rowSnapshot.projectKey)?.get(row.issue.id)
+                  : undefined;
+                const rowPlacementMeta = rowSnapshot ? placementMetaByProject.get(rowSnapshot.projectKey) : undefined;
+                const rowPlacementUiHosts = rowPlacementMeta?.hosts ?? EMPTY_PLACEMENT_HOSTS;
+                const rowOnlineContainedCount = rowPlacementMeta?.onlineContainedCount ?? 0;
+                const rowProjectPlacementTarget = rowPlacementMeta?.projectPlacementTarget ?? "any";
+                const isExternalIssue = Boolean(row.issue?.isExternalContributor || row.issue?.pr?.isCrossRepository);
+                const lockedToOutpost = Boolean(
+                  row.issue && issueRequiresLockedOutpost(row.issue, rowSnapshot?.config.placement),
+                );
+                const rowBlockDisplay = row.issue?.placementBlockedReason
+                  ? formatPlacementBlockDisplay(row.issue.placementBlockedReason, row.issue.placementBlockedDetail)
+                  : (lockedToOutpost && rowPlacementUiHosts.length > 0 && rowOnlineContainedCount === 0
+                    ? formatPlacementBlockDisplay("external_pr_requires_contained_outpost")
+                    : undefined);
+                const lockedTooltip = lockedToOutpost
+                  ? "External contributor · project requires a Contained Outpost"
+                  : undefined;
+                const dispatchBlockedByIsolation = Boolean(rowBlockDisplay);
+                const whoActs = deriveFactoryBacklogWhoActs({
+                  kind: row.todo ? "todo" : "issue",
+                  issueState: row.issue?.state,
+                  ready: row.ready,
+                  dispatched,
+                  loopEnrolled: rowLoopEnrolled,
+                  loopLive: rowLoopLive,
+                  dispatchBlocked: dispatchBlockedByIsolation,
+                  holdKind: ownerHold?.kind,
+                });
+                return (
+                  <div key={row.id} className="factory-brow factory-brow--who" role="listitem" data-who-acts={whoActs}>
+                    <div className="factory-brow__main">
+                      <div className="factory-brow__meta">
+                        <span className="factory-brow__origin">
+                          {row.origin === "todo" ? (
+                            <TodoIcon size={12} />
+                          ) : row.origin === "linear" ? (
+                            <LightningIcon size={12} />
+                          ) : row.origin === "jira" ? (
+                            <PlanIcon size={12} />
                           ) : (
-                            <>
-                              <span>{formatPipelineStage(issue)}</span>
-                              {issue.pr ? (
-                                <>
-                                  <span>·</span>
-                                  {onJumpToPr ? (
-                                    <button
-                                      type="button"
-                                      className="button button--ghost factory-btn--sm factory-mono"
-                                      onClick={() => onJumpToPr(issue.pr!.number, activeLoopSnapshot.projectKey)}
-                                    >
-                                      #{issue.pr.number}
-                                    </button>
-                                  ) : (
-                                    <span className="factory-mono">#{issue.pr.number}</span>
-                                  )}
-                                </>
-                              ) : null}
-                              {hostName ? (
-                                <>
-                                  <span>·</span>
-                                  <span className="factory-loop-pipe__place">
-                                    {lease || issue.liveTask?.isContainedOutpost ? (
-                                      <HostPill label={hostName} kind={hostKind} />
-                                    ) : (
-                                      <span>{hostName}</span>
-                                    )}
-                                    {leaseIndicator ? <LeaseIndicator {...leaseIndicator} /> : null}
-                                  </span>
-                                </>
-                              ) : null}
-                            </>
+                            <GitHubIcon size={12} />
                           )}
+                          {row.originLabel}
                         </span>
-                        {blockDisplay ? (
-                          <span className="factory-loop-pipe__reason">{blockDisplay.message}</span>
+                        {showMultiRepoPills && row.projectLabel ? <FactoryRepoPill label={row.projectLabel} /> : null}
+                        {row.ageMs ? <span className="factory-num">{formatRelativeTime(row.ageMs)}</span> : null}
+                        <span className="factory-brow__dep" data-ready={row.ready && !dispatchBlockedByIsolation && !ownerHold ? "true" : "false"}>
+                          {ownerHold ? (ownerHold.kind === "adopted_thread" ? "Adopted" : "Managed outside Factory") : row.dependencyLabel}
+                        </span>
+                        {isExternalIssue ? <PlacementBadge kind="external" /> : null}
+                        {rowBlockDisplay ? (
+                          <PlacementBadge kind="blocked" targetLabel={rowBlockDisplay.targetLabel} />
+                        ) : null}
+                        {ownerHold ? null : nextInLoop && !dispatchBlockedByIsolation ? (
+                          <span className="factory-brow__wip-note">
+                            Loop picks this up when a WIP slot opens
+                          </span>
+                        ) : rowLoopEnrolled && !rowLoopLive && planRow && !dispatched && !dispatchBlockedByIsolation ? (
+                          <FactoryPlanChip row={planRow} />
+                        ) : rowLoopEnrolled && loopRowNote && !dispatchBlockedByIsolation ? (
+                          <span className="factory-brow__wip-note">{loopRowNote}</span>
                         ) : null}
                       </div>
-                    );
-                  })}
-                </div>
-              ) : loopLive ? (
-                <p className="factory-loop-card__empty">
-                  Live · ready work from these sources starts in new worktrees, up to the WIP cap.
-                </p>
-              ) : null}
-
-              {!loopLive && (!dryRunPlan || !activeLoopSnapshot.lastTick) ? (
-                <div className="factory-loop-dry-run" data-testid="factory-backlog-dry-run-plan">
-                  <div className="factory-loop-dry-run__head">
-                    <div className="factory-loop-dry-run__title">
-                      <strong>Dry-run plan</strong>
-                      <span className="factory-loop-dry-run__meta">
-                        {activeLoopSnapshot.lastTick
-                          ? `Last tick ${formatDeliveryLoopClockTime(activeLoopSnapshot.lastTick.evaluatedAt)} · planned ${activeLoopSnapshot.lastTick.actions.length}, changed nothing`
-                          : "Preview what Live will dispatch without changing external state"}
-                      </span>
+                      <div className="factory-brow__title">{row.title}</div>
+                      <div className="factory-brow__stop">
+                        <HandoffIcon size={12} />
+                        <span>{ownerHold?.reason ?? row.stopLine}</span>
+                      </div>
+                      {rowBlockDisplay ? (
+                        <BacklogBlockedReason rowId={row.id}>{rowBlockDisplay.message}</BacklogBlockedReason>
+                      ) : null}
                     </div>
-                    {onDeliveryLoopCommand ? (
-                      <button
-                        type="button"
-                        className="button button--secondary factory-btn--sm"
-                        data-testid="factory-backlog-run-dry-run"
-                        disabled={deliveryLoopBusy}
-                        onClick={() => void handleRunDryRun()}
-                      >
-                        {deliveryLoopBusy ? "Planning…" : "Run dry-run"}
-                      </button>
-                    ) : null}
-                  </div>
-                  <p className="factory-loop-card__empty">
-                    Dry run · plans each tick from these sources and dispatches nothing. Click Run dry-run to preview.
-                  </p>
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <p className="factory-loop-card__empty">
-              Not enrolled. Turn on Enrolled to have the loop plan from these sources. It starts in dry run.
-            </p>
-          )}
-        </section>
-      ) : null}
-
-      {adoptReceipt ? <p className="factory-banner" role="status">{adoptReceipt}</p> : null}
-      <FactoryExternalThreads
-        snapshots={scopedLoopSnapshots}
-        projectLabels={projectLabelByKey}
-        disabled={deliveryLoopBusy}
-        onOpenThread={onOpenThread}
-        onAdopt={onDeliveryLoopCommand ? setAdoptTarget : undefined}
-        onJumpToPr={onJumpToPr}
-      />
-      {adoptTarget && adoptionSnapshot && adoptingThread && onDeliveryLoopCommand ? (
-        <FactoryAdoptThreadDialog
-          key={`${adoptTarget.projectKey}:${adoptTarget.threadRef}:${adoptTarget.issueKey ?? ""}`}
-          thread={adoptingThread}
-          issues={adoptionSnapshot.issues}
-          target={adoptTarget}
-          returnFocus={intakeHeadingRef}
-          onClose={() => setAdoptTarget(undefined)}
-          onAdopt={async (issueKeys) => {
-            setAdoptReceipt("");
-            const result = await onDeliveryLoopCommand({
-              action: "adopt_thread", projectKey: adoptTarget.projectKey, threadRef: adoptTarget.threadRef, issueKeys,
-            });
-            if (typeof result === "object" && !result.ok) return { ok: false, error: result.error };
-            if (result === false) return { ok: false };
-            setAdoptReceipt(`Adopted ${issueKeys.join(", ")} into Factory.`);
-            return { ok: true };
-          }}
-        />
-      ) : null}
-
-      <div className="factory-backlog__intake-head">
-        <div className="factory-backlog__intake-title">
-          <h2 ref={intakeHeadingRef} tabIndex={-1}>Intake</h2>
-          <span className="factory-num">{visibleRows.length}</span>
-        </div>
-        <div className="factory-segmented factory-segmented--sm" role="tablist" aria-label="Backlog source">
-          {([
-            ["all", "All"],
-            ["todo", "To-dos"],
-            ["linear", "Linear"],
-            ...(jiraVisible ? [["jira", "Jira"] as const] : []),
-            ["github", "GitHub"],
-          ] as const).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              role="tab"
-              aria-selected={filter === key}
-              onClick={() => setFilter(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {actionError ? <p className="factory-banner" role="alert">{actionError}</p> : null}
-
-      <div className="factory-backlog__list" role={visibleRows.length > 0 ? "list" : undefined}>
-        {visibleRows.length === 0 ? (
-          <div className="factory-backlog__empty">
-            {(() => {
-              if (filter === "linear") {
-                if (scopedLoopSnapshots.length === 0) return <h3>Waiting for Linear intake status</h3>;
-                const summary = (snapshot: FactoryDeliveryLoopSnapshot) => {
-                  const { linearTeamKey: teamKey, linearProjectId: projectId, enabledTrackers } = snapshot.config;
-                  if (enabledTrackers && !enabledTrackers.includes("linear")) return <h3>Linear intake is disabled</h3>;
-                  if (!resolveFactoryTrackerAvailability(snapshot).linear) return <h3>Linear isn’t connected</h3>;
-                  if (!teamKey) return (
-                    <>
-                      <h3>Linear enabled, but no Team/Project configured</h3>
-                      {snapshot === activeLoopSnapshot && showLinearScope ? (
-                        <button type="button" className="button button--primary factory-btn--sm"
-                          disabled={deliveryLoopBusy || !onDeliveryLoopCommand} onClick={chooseLinearTeam}>
-                          Choose team
-                        </button>
+                    <div className="factory-brow__who" data-testid="factory-backlog-who-acts">
+                      <span className="factory-sr">Who acts: </span>
+                      <span className="factory-chip" data-who={whoActs}>{FACTORY_BACKLOG_WHO_ACTS_LABELS[whoActs]}</span>
+                    </div>
+                    <div className="factory-brow__act">
+                      {row.issue && rowSnapshot && !dispatched && !ownerHold ? (
+                        <BacklogPlacementSelect
+                          rowId={row.id}
+                          rowTitle={row.title}
+                          override={row.issue.placementOverride}
+                          projectTarget={rowProjectPlacementTarget}
+                          hosts={rowPlacementUiHosts}
+                          lockedReason={lockedTooltip}
+                          disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                          onChange={(nextOverride) => handleSetItemPlacement(rowSnapshot.projectKey, row.issue!.id, nextOverride)}
+                        />
+                      ) : row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
+                        <Select
+                          className="factory-brow__host"
+                          aria-label={`Start host for ${row.title}`}
+                          value={
+                            selectedHostByTodoId[row.todo.id]
+                            && startHostOptions.some((opt) => opt.key === selectedHostByTodoId[row.todo!.id])
+                              ? selectedHostByTodoId[row.todo.id]!
+                              : (startHostOptions.some((opt) => opt.key === todoOwnerKey(row.todo!))
+                                ? todoOwnerKey(row.todo!)
+                                : startHostOptions[0]?.key ?? "")
+                          }
+                          options={startHostOptions.map((opt) => ({ value: opt.key, label: opt.label }))}
+                          onChange={(val) => {
+                            setSelectedHostByTodoId((prev) => ({ ...prev, [row.todo!.id]: val }));
+                          }}
+                        />
                       ) : null}
-                    </>
-                  );
-                  const options = snapshot === activeLoopSnapshot && !scopeDraft.awaitingProject ? linearOptions : {};
-                  const matchedProject = resolveLinearProjectOption(projectId, options);
-                  const project = matchedProject?.name ?? projectId;
-                  const scope = <span className="factory-backlog__empty-scope">{teamKey}{project ? ` / ${project}` : ""}</span>;
-                  if (snapshot.linearReadFailed) return (
-                    <>
-                      <h3>Couldn’t read {scope}</h3>
-                      <button type="button" className="button button--secondary factory-btn--sm"
-                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                        onClick={() => void onDeliveryLoopCommand?.({ action: "snapshot", projectKey: snapshot.projectKey, refresh: true })}>
-                        Retry
-                      </button>
-                    </>
-                  );
-                  return (
-                    <>
-                      <h3>Connected to {scope}</h3>
-                      {snapshot.linearIssueCounts
-                        ? <FactoryLinearStatusCounts counts={snapshot.linearIssueCounts} />
-                        : <p>{deliveryLoopBusy ? "Checking Linear issues…" : "Waiting for Linear issue counts."}</p>}
-                      {matchedProject?.url ? (
-                        <button type="button" className="button button--ghost factory-btn--sm"
-                          onClick={() => { if (matchedProject.url) void openExternalUrl(matchedProject.url); }}>
-                          Open {matchedProject.name} in Linear
-                        </button>
-                      ) : null}
-                    </>
-                  );
-                };
-                return scopedLoopSnapshots.length === 1 ? summary(scopedLoopSnapshots[0]!) : (
-                  <ul className="factory-backlog__scope-rows" aria-label="Linear intake by repository">
-                    {scopedLoopSnapshots.map((snapshot) => (
-                      <li key={snapshot.projectKey} className="factory-backlog__scope-row">
-                        <strong>{projectLabelByKey.get(snapshot.projectKey) ?? snapshot.projectKey}</strong>
-                        <div>{summary(snapshot)}</div>
-                      </li>
-                    ))}
-                  </ul>
-                );
-              }
-              if (filter === "jira") {
-                const jiraSnapshots = scopedLoopSnapshots.filter(isAtlassianConfigured);
-                const summary = (snapshot: FactoryDeliveryLoopSnapshot) => {
-                  const { atlassianSite: site, atlassianProjectKey: projectKey, enabledTrackers } = snapshot.config;
-                  if (enabledTrackers && !enabledTrackers.includes("atlassian")) return <h3>Jira intake is off</h3>;
-                  if (!site || !projectKey) return <h3>Choose a Jira site and project to start reading issues</h3>;
-                  const scope = <span className="factory-backlog__empty-scope">{projectKey}</span>;
-                  if (snapshot.atlassianReadFailed) return (
-                    <>
-                      <h3>Couldn’t read Jira {scope}</h3>
-                      <button type="button" className="button button--secondary factory-btn--sm"
-                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                        onClick={() => void onDeliveryLoopCommand?.({ action: "snapshot", projectKey: snapshot.projectKey, refresh: true })}>
-                        Retry
-                      </button>
-                    </>
-                  );
-                  return (
-                    <>
-                      <h3>Connected to Jira {scope}</h3>
-                      {snapshot.atlassianIssueCounts
-                        ? <FactoryAtlassianStatusCounts counts={snapshot.atlassianIssueCounts} />
-                        : <p>{deliveryLoopBusy ? "Checking Jira issues…" : "Waiting for Jira issue counts."}</p>}
-                      <FactoryAtlassianPrdBadge scope={snapshot.atlassianPrdScope} />
-                    </>
-                  );
-                };
-                return jiraSnapshots.length === 1 ? summary(jiraSnapshots[0]!) : (
-                  <ul className="factory-backlog__scope-rows" aria-label="Jira intake by repository">
-                    {jiraSnapshots.map((snapshot) => (
-                      <li key={snapshot.projectKey} className="factory-backlog__scope-row">
-                        <strong>{projectLabelByKey.get(snapshot.projectKey) ?? snapshot.projectKey}</strong>
-                        <div>{summary(snapshot)}</div>
-                      </li>
-                    ))}
-                  </ul>
-                );
-              }
-              if (filter === "github") {
-                const label = TRACKER_FILTER_LABELS[filter];
-                const projectName = scopedLoopSnapshots.length > 1
-                  ? "your tracked projects"
-                  : (activeLoopProject?.label ?? "this project");
-                const anyAvailable = scopedLoopSnapshots.length > 0
-                  ? scopedLoopSnapshots.some((snap) => resolveFactoryTrackerAvailability(snap)[filter])
-                  : undefined;
-                const anyWatched = scopedLoopSnapshots.length > 0
-                  ? scopedLoopSnapshots.some((snap) => {
-                    const avail = resolveFactoryTrackerAvailability(snap);
-                    const enabled = snap.config.enabledTrackers ?? FACTORY_TRACKER_KINDS;
-                    return avail[filter] && enabled.includes(filter);
-                  })
-                  : undefined;
-                if (anyAvailable === false) {
-                  return (
-                    <>
-                      <h3>GitHub isn’t connected</h3>
-                      <p>Connect GitHub in Settings to bring {label} for {projectName} into this Backlog.</p>
-                    </>
-                  );
-                }
-                if (anyAvailable === true && anyWatched === false) {
-                  return (
-                    <>
-                      <h3>The loop isn&apos;t watching {label}</h3>
-                      <p>Turn on {label} under Watching to bring its ready work in.</p>
-                    </>
-                  );
-                }
-                return (
-                  <>
-                    <h3>Nothing ready from {label}</h3>
-                    <p>New ready work appears here after the next sync.</p>
-                  </>
-                );
-              }
-              if (filter === "todo") {
-                return (
-                  <>
-                    <h3>No to-dos waiting</h3>
-                    <p>To-dos you defer from a thread appear here for one-click dispatch.</p>
-                  </>
-                );
-              }
-              return (
-                <>
-                  <h3>Backlog is clear</h3>
-                  <p>
-                    Deferred to-dos and ready work from the sources the loop watches appear here for one-click dispatch into isolated worktrees.
-                  </p>
-                </>
-              );
-            })()}
-          </div>
-        ) : (
-          visibleRows.map((row) => {
-            const dispatched = Boolean(
-              dispatchedIds[row.id]
-              || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
-            );
-            const rowMeta = row.projectKey ? loopMetaByProject.get(row.projectKey) : activeLoopMeta;
-            const rowLoopEnrolled = Boolean(rowMeta?.enrolled);
-            const rowLoopLive = Boolean(rowMeta?.live);
-            const rowWipFull = Boolean(rowMeta?.wipFull);
-            const rowPlanned = row.issue ? rowMeta?.plannedByIssueId.get(row.issue.id) : undefined;
-            const nextInLoop = rowLoopLive && !dispatched && rowWipFull && Boolean(row.issue) && row.ready;
-            const planRow = row.issue && row.projectKey
-              ? planRowByProjectAndKey.get(`${row.projectKey}:${row.issue.id}`)
-              : undefined;
-            const loopRowNote = row.issue && !dispatched
-              ? (rowLoopEnrolled && !rowLoopLive && rowPlanned
-                ? `Dry run: ${rowPlanned.dryRunLabel}`
-                : rowMeta?.dispatchNote)
-              : undefined;
-            const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
-            const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
-            const rowSnapshot = (row.projectKey ? snapshotByProject.get(row.projectKey) : undefined) ?? activeLoopSnapshot;
-            const ownerHold = row.issue ? rowSnapshot?.dispatchHoldsByIssueId?.[row.issue.id] : undefined;
-            const rowAdoptTarget = row.issue && rowSnapshot
-              ? adoptionTargetsByProject.get(rowSnapshot.projectKey)?.get(row.issue.id)
-              : undefined;
-            const rowPlacementMeta = rowSnapshot ? placementMetaByProject.get(rowSnapshot.projectKey) : undefined;
-            const rowPlacementUiHosts = rowPlacementMeta?.hosts ?? EMPTY_PLACEMENT_HOSTS;
-            const rowOnlineContainedCount = rowPlacementMeta?.onlineContainedCount ?? 0;
-            const rowProjectPlacementTarget = rowPlacementMeta?.projectPlacementTarget ?? "any";
-            const isExternalIssue = Boolean(row.issue?.isExternalContributor || row.issue?.pr?.isCrossRepository);
-            const lockedToOutpost = Boolean(
-              row.issue && issueRequiresLockedOutpost(row.issue, rowSnapshot?.config.placement),
-            );
-            const rowBlockDisplay = row.issue?.placementBlockedReason
-              ? formatPlacementBlockDisplay(row.issue.placementBlockedReason, row.issue.placementBlockedDetail)
-              : (lockedToOutpost && rowPlacementUiHosts.length > 0 && rowOnlineContainedCount === 0
-                ? formatPlacementBlockDisplay("external_pr_requires_contained_outpost")
-                : undefined);
-            const lockedTooltip = lockedToOutpost
-              ? "External contributor · project requires a Contained Outpost"
-              : undefined;
-            const dispatchBlockedByIsolation = Boolean(rowBlockDisplay);
-            return (
-              <div key={row.id} className="factory-brow" role="listitem">
-                <div className="factory-brow__main">
-                  <div className="factory-brow__meta">
-                    <span className="factory-brow__origin">
-                      {row.origin === "todo" ? (
-                        <TodoIcon size={12} />
-                      ) : row.origin === "linear" ? (
-                        <LightningIcon size={12} />
-                      ) : row.origin === "jira" ? (
-                        <PlanIcon size={12} />
+                      {ownerHold?.kind === "external_thread" ? (
+                        <>
+                          <button type="button" className="button button--secondary factory-btn--sm" onClick={() => onOpenThread(ownerHold.threadRef)}>
+                            Open thread
+                          </button>
+                          {onDeliveryLoopCommand && rowAdoptTarget ? (
+                            <button
+                              type="button"
+                              className="button button--secondary factory-btn--sm"
+                              disabled={deliveryLoopBusy}
+                              onClick={() => setAdoptTarget(rowAdoptTarget)}
+                            >
+                              Adopt…
+                            </button>
+                          ) : null}
+                        </>
+                      ) : ownerHold ? null : dispatched ? (
+                        <span className="factory-rail-row__receipt">
+                          <CheckIcon size={13} />
+                          Dispatched · in Board
+                        </span>
+                      ) : row.issue && !rowLoopEnrolled && !dispatchBlockedByIsolation ? (
+                        <span className="factory-brow__loop-note">Enroll the loop to dispatch</span>
+                      ) : row.issue && !rowLoopLive && !dispatchBlockedByIsolation ? null : row.todo && !row.todo.action ? (
+                        desktopApi?.resolveThreadTodo ? (
+                          <button
+                            type="button"
+                            className="button button--secondary factory-btn--sm"
+                            disabled={isBusy || !row.ready}
+                            onClick={() => void resolveTodo(row.todo!, "done")}
+                          >
+                            {isBusy ? "Saving…" : "Mark done"}
+                          </button>
+                        ) : null
                       ) : (
-                        <GitHubIcon size={12} />
-                      )}
-                      {row.originLabel}
-                    </span>
-                    {showMultiRepoPills && row.projectLabel ? <FactoryRepoPill label={row.projectLabel} /> : null}
-                    {row.ageMs ? <span className="factory-num">{formatRelativeTime(row.ageMs)}</span> : null}
-                    <span className="factory-brow__dep" data-ready={row.ready && !dispatchBlockedByIsolation && !ownerHold ? "true" : "false"}>
-                      {ownerHold ? (ownerHold.kind === "adopted_thread" ? "Adopted" : "Managed outside Factory") : row.dependencyLabel}
-                    </span>
-                    {isExternalIssue ? <PlacementBadge kind="external" /> : null}
-                    {rowBlockDisplay ? (
-                      <PlacementBadge kind="blocked" targetLabel={rowBlockDisplay.targetLabel} />
-                    ) : null}
-                    {ownerHold ? null : nextInLoop && !dispatchBlockedByIsolation ? (
-                      <span className="factory-brow__wip-note">
-                        Loop picks this up when a WIP slot opens
-                      </span>
-                    ) : rowLoopEnrolled && !rowLoopLive && planRow && !dispatched && !dispatchBlockedByIsolation ? (
-                      <FactoryPlanChip row={planRow} />
-                    ) : rowLoopEnrolled && loopRowNote && !dispatchBlockedByIsolation ? (
-                      <span className="factory-brow__wip-note">{loopRowNote}</span>
-                    ) : null}
-                  </div>
-                  <div className="factory-brow__title">{row.title}</div>
-                  <div className="factory-brow__stop">
-                    <HandoffIcon size={12} />
-                    <span>{ownerHold?.reason ?? row.stopLine}</span>
-                  </div>
-                  {rowBlockDisplay ? (
-                    <BacklogBlockedReason rowId={row.id}>{rowBlockDisplay.message}</BacklogBlockedReason>
-                  ) : null}
-                </div>
-                <div className="factory-brow__act">
-                  {row.issue && rowSnapshot && !dispatched && !ownerHold ? (
-                    <BacklogPlacementSelect
-                      rowId={row.id}
-                      rowTitle={row.title}
-                      override={row.issue.placementOverride}
-                      projectTarget={rowProjectPlacementTarget}
-                      hosts={rowPlacementUiHosts}
-                      lockedReason={lockedTooltip}
-                      disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
-                      onChange={(nextOverride) => handleSetItemPlacement(rowSnapshot.projectKey, row.issue!.id, nextOverride)}
-                    />
-                  ) : row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
-                    <Select
-                      className="factory-brow__host"
-                      aria-label={`Start host for ${row.title}`}
-                      value={
-                        selectedHostByTodoId[row.todo.id]
-                        && startHostOptions.some((opt) => opt.key === selectedHostByTodoId[row.todo!.id])
-                          ? selectedHostByTodoId[row.todo.id]!
-                          : (startHostOptions.some((opt) => opt.key === todoOwnerKey(row.todo!))
-                            ? todoOwnerKey(row.todo!)
-                            : startHostOptions[0]?.key ?? "")
-                      }
-                      options={startHostOptions.map((opt) => ({ value: opt.key, label: opt.label }))}
-                      onChange={(val) => {
-                        setSelectedHostByTodoId((prev) => ({ ...prev, [row.todo!.id]: val }));
-                      }}
-                    />
-                  ) : null}
-                  {ownerHold?.kind === "external_thread" ? (
-                    <>
-                      <button type="button" className="button button--secondary factory-btn--sm" onClick={() => onOpenThread(ownerHold.threadRef)}>
-                        Open thread
-                      </button>
-                      {onDeliveryLoopCommand && rowAdoptTarget ? (
                         <button
                           type="button"
-                          className="button button--secondary factory-btn--sm"
-                          disabled={deliveryLoopBusy}
-                          onClick={() => setAdoptTarget(rowAdoptTarget)}
+                          className={row.ready && !nextInLoop && !dispatchBlockedByIsolation ? "button button--primary factory-btn--sm" : "button button--secondary factory-btn--sm"}
+                          disabled={isBusy || !row.ready || dispatchBlockedByIsolation || (row.todo ? !desktopApi?.runThreadTodoAction : !onDeliveryLoopCommand)}
+                          onClick={() => {
+                            if (row.todo) void dispatchTodo(row.todo);
+                            else void dispatchLoopIssue(row);
+                          }}
                         >
-                          Adopt…
+                          {isBusy ? "Dispatching…" : dispatchBlockedByIsolation ? "Waiting" : nextInLoop ? "Dispatch now" : row.ready ? "Dispatch" : "Waiting"}
                         </button>
-                      ) : null}
-                    </>
-                  ) : ownerHold ? null : dispatched ? (
-                    <span className="factory-rail-row__receipt">
-                      <CheckIcon size={13} />
-                      Dispatched · in Board
-                    </span>
-                  ) : row.issue && !rowLoopEnrolled && !dispatchBlockedByIsolation ? (
-                    <span className="factory-brow__loop-note">Enroll the loop to dispatch</span>
-                  ) : row.issue && !rowLoopLive && !dispatchBlockedByIsolation ? null : row.todo && !row.todo.action ? (
-                    desktopApi?.resolveThreadTodo ? (
+                      )}
+                      <BacklogRowMenu
+                        row={row}
+                        onPromote={row.todo && onPromoteToBrief ? () => onPromoteToBrief(row.todo!) : undefined}
+                        onDismiss={row.todo && desktopApi?.resolveThreadTodo ? () => void resolveTodo(row.todo!, "dismissed") : undefined}
+                        onOpenThread={sourceThreadUrl ? () => onOpenThread(sourceThreadUrl) : undefined}
+                        onOpenExternal={row.externalUrl ? () => openExternalUrl(row.externalUrl!) : undefined}
+                      />
+                      {!row.todo && !row.externalUrl && !sourceThreadUrl ? <span className="factory-brow__menu-spacer" aria-hidden="true" /> : null}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {stalenessPartition.stale.length > 0 && (filter === "all" || filter === "todo") ? (
+            <StaleTodosTray
+              entries={stalenessPartition.stale}
+              busy={staleBusy}
+              error={staleError}
+              testId="factory-backlog-stale-tray"
+              getThreadTitle={(todo) => todo.threadTitle}
+              onTidyAll={() => {
+                if (!desktopApi?.resolveThreadTodosBatch && !desktopApi?.resolveThreadTodo) return;
+                setStaleBusy(true);
+                setStaleError(undefined);
+                void (async () => {
+                  try {
+                    const items = stalenessPartition.stale.map(({ todo, assessment }) => ({
+                      id: todo.id,
+                      status: assessment.suggestedResolution,
+                      allowOpenItems: true,
+                    }));
+                    if (desktopApi.resolveThreadTodosBatch) {
+                      const res = await desktopApi.resolveThreadTodosBatch({ items });
+                      const succeeded = new Set(res.todos.map((t) => t.id));
+                      if (succeeded.size > 0) {
+                        setDoneIds((prev) => {
+                          const next = { ...prev };
+                          for (const id of succeeded) next[id] = true;
+                          return next;
+                        });
+                      }
+                      if (res.failed?.length) {
+                        setStaleError(`Could not tidy ${res.failed.length} ${res.failed.length === 1 ? "card" : "cards"}: ${res.failed[0]!.error}`);
+                      }
+                    } else {
+                      const succeeded: string[] = [];
+                      for (const item of items) {
+                        const card = stalenessPartition.stale.find((entry) => entry.todo.id === item.id)?.todo;
+                        await desktopApi.resolveThreadTodo!({
+                          id: item.id,
+                          status: item.status,
+                          allowOpenItems: true,
+                          ...(card?.federationTarget?.scope === "remote" ? { federationTarget: card.federationTarget } : {}),
+                        });
+                        succeeded.push(item.id);
+                      }
+                      setDoneIds((prev) => {
+                        const next = { ...prev };
+                        for (const id of succeeded) next[id] = true;
+                        return next;
+                      });
+                    }
+                    onTodosRefresh?.();
+                  } catch (cause) {
+                    setStaleError(formatFactoryError(cause, "Could not tidy stale to-dos."));
+                  } finally {
+                    setStaleBusy(false);
+                  }
+                })();
+              }}
+              onMarkDone={(todo) => void resolveTodo(todo, "done", true)}
+              onDismiss={(todo) => void resolveTodo(todo, "dismissed")}
+              onKeepActive={(todo) => markKeepActive(todo.id)}
+              onOpenThread={(todo) => {
+                const url = threadTodoUrl(todo);
+                if (url) onOpenThread(url);
+              }}
+            />
+          ) : null}
+
+          {activeLoopSnapshot ? (
+            <section className="factory-loop-card" aria-label="Delivery loop" data-testid="factory-delivery-loop">
+              <div className="factory-loop-card__head">
+                <h2>
+                  Delivery loop
+                  {scopedLoopSnapshots.length <= 1 && activeLoopProject ? (
+                    <span className="factory-loop-card__proj"> · {activeLoopProject.label}</span>
+                  ) : null}
+                </h2>
+                {scopedLoopSnapshots.length > 1 ? (
+                  <Select
+                    className="factory-loop-card__project-select"
+                    aria-label="Delivery loop project"
+                    value={activeLoopSnapshot.projectKey}
+                    options={loopProjectOptions}
+                    disabled={deliveryLoopBusy || goLivePreparing}
+                    onChange={(nextProjectKey) => {
+                      setGoLiveTargetProjectKey(undefined);
+                      setGoLivePreviewSnapshot(undefined);
+                      setSelectedLoopProjectKey(nextProjectKey);
+                    }}
+                  />
+                ) : null}
+                <div className="factory-loop-card__enroll">
+                  <button
+                    type="button"
+                    className="factory-switch"
+                    role="switch"
+                    aria-checked={loopEnrolled}
+                    aria-label="Enrolled"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    onClick={handleToggleEnrolled}
+                  />
+                  <span>Enrolled</span>
+                </div>
+                {activeLoopProject?.tracked || loopEnrolled ? (
+                  liveAvailable ? (
+                    <div className="factory-view-switch factory-loop-card__mode" role="group" aria-label="Loop mode">
                       <button
                         type="button"
-                        className="button button--secondary factory-btn--sm"
-                        disabled={isBusy || !row.ready}
-                        onClick={() => void resolveTodo(row.todo!, "done")}
+                        className="factory-view-switch__button"
+                        aria-pressed={!loopLive}
+                        disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
+                        onClick={() => handleSetMode("dry_run")}
                       >
-                        {isBusy ? "Saving…" : "Mark done"}
+                        Paused
                       </button>
-                    ) : null
+                      <button
+                        type="button"
+                        className="factory-view-switch__button"
+                        aria-pressed={loopLive}
+                        disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
+                        onClick={() => void handleRequestGoLive()}
+                      >
+                        Live
+                      </button>
+                    </div>
                   ) : (
-                    <button
-                      type="button"
-                      className={row.ready && !nextInLoop && !dispatchBlockedByIsolation ? "button button--primary factory-btn--sm" : "button button--secondary factory-btn--sm"}
-                      disabled={isBusy || !row.ready || dispatchBlockedByIsolation || (row.todo ? !desktopApi?.runThreadTodoAction : !onDeliveryLoopCommand)}
-                      onClick={() => {
-                        if (row.todo) void dispatchTodo(row.todo);
-                        else void dispatchLoopIssue(row);
-                      }}
+                    <span
+                      className="factory-loop-card__mode-note"
+                      title="Live dispatch isn't available on this host, so the loop plans without dispatching."
                     >
-                      {isBusy ? "Dispatching…" : dispatchBlockedByIsolation ? "Waiting" : nextInLoop ? "Dispatch now" : row.ready ? "Dispatch" : "Waiting"}
-                    </button>
-                  )}
-                  <BacklogRowMenu
-                    row={row}
-                    onPromote={row.todo && onPromoteToBrief ? () => onPromoteToBrief(row.todo!) : undefined}
-                    onDismiss={row.todo && desktopApi?.resolveThreadTodo ? () => void resolveTodo(row.todo!, "dismissed") : undefined}
-                    onOpenThread={sourceThreadUrl ? () => onOpenThread(sourceThreadUrl) : undefined}
-                    onOpenExternal={row.externalUrl ? () => openExternalUrl(row.externalUrl!) : undefined}
-                  />
-                  {!row.todo && !row.externalUrl && !sourceThreadUrl ? <span className="factory-brow__menu-spacer" aria-hidden="true" /> : null}
-                </div>
+                      Paused
+                    </span>
+                  )
+                ) : null}
+                {!effectiveStageCaps ? (
+                  <div className="factory-loop-card__wip">
+                    <span className="factory-loop-card__wip-lbl">WIP cap</span>
+                    <div className="factory-stepper" role="group" aria-label="WIP cap">
+                      <button
+                        type="button"
+                        aria-label="Lower WIP cap"
+                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap <= 1}
+                        onClick={() => handleStepWip(-1)}
+                      >
+                        −
+                      </button>
+                      <span className="factory-num" aria-live="polite">{wipCap}</span>
+                      <button
+                        type="button"
+                        aria-label="Raise WIP cap"
+                        disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 200}
+                        onClick={() => handleStepWip(1)}
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                <span className="factory-loop-card__pipe-count factory-num">
+                  {activeLoopSnapshot.lastTick?.wipOccupancy?.active.total ?? totalStageSlotsUsed} of {totalStageSlotsCap ?? wipCap} running
+                  {" · "}{activeLoopSnapshot.readyFrontIds?.length
+                    ?? activeLoopSnapshot.issues.filter((item) => item.state === "todo").length} ready
+                </span>
               </div>
-            );
-          })
-        )}
-      </div>
 
-      {stalenessPartition.stale.length > 0 && (filter === "all" || filter === "todo") ? (
-        <StaleTodosTray
-          entries={stalenessPartition.stale}
-          busy={staleBusy}
-          error={staleError}
-          testId="factory-backlog-stale-tray"
-          getThreadTitle={(todo) => todo.threadTitle}
-          onTidyAll={() => {
-            if (!desktopApi?.resolveThreadTodosBatch && !desktopApi?.resolveThreadTodo) return;
-            setStaleBusy(true);
-            setStaleError(undefined);
-            void (async () => {
-              try {
-                const items = stalenessPartition.stale.map(({ todo, assessment }) => ({
-                  id: todo.id,
-                  status: assessment.suggestedResolution,
-                  allowOpenItems: true,
-                }));
-                if (desktopApi.resolveThreadTodosBatch) {
-                  const res = await desktopApi.resolveThreadTodosBatch({ items });
-                  const succeeded = new Set(res.todos.map((t) => t.id));
-                  if (succeeded.size > 0) {
-                    setDoneIds((prev) => {
-                      const next = { ...prev };
-                      for (const id of succeeded) next[id] = true;
-                      return next;
-                    });
-                  }
-                  if (res.failed?.length) {
-                    setStaleError(`Could not tidy ${res.failed.length} ${res.failed.length === 1 ? "card" : "cards"}: ${res.failed[0]!.error}`);
-                  }
-                } else {
-                  const succeeded: string[] = [];
-                  for (const item of items) {
-                    const card = stalenessPartition.stale.find((entry) => entry.todo.id === item.id)?.todo;
-                    await desktopApi.resolveThreadTodo!({
-                      id: item.id,
-                      status: item.status,
-                      allowOpenItems: true,
-                      ...(card?.federationTarget?.scope === "remote" ? { federationTarget: card.federationTarget } : {}),
-                    });
-                    succeeded.push(item.id);
-                  }
-                  setDoneIds((prev) => {
-                    const next = { ...prev };
-                    for (const id of succeeded) next[id] = true;
-                    return next;
-                  });
-                }
-                onTodosRefresh?.();
-              } catch (cause) {
-                setStaleError(formatFactoryError(cause, "Could not tidy stale to-dos."));
-              } finally {
-                setStaleBusy(false);
-              }
-            })();
-          }}
-          onMarkDone={(todo) => void resolveTodo(todo, "done", true)}
-          onDismiss={(todo) => void resolveTodo(todo, "dismissed")}
-          onKeepActive={(todo) => markKeepActive(todo.id)}
-          onOpenThread={(todo) => {
-            const url = threadTodoUrl(todo);
-            if (url) onOpenThread(url);
-          }}
-        />
-      ) : null}
+              {activeLoopSnapshot?.lastTick?.blockedBy
+                && (loopLive || activeLoopSnapshot.issues.some((item) => item.state === "todo"))
+                && !activeLoopSnapshot.lastTick.dispatchedIssueIds?.length ? (
+                  <FactoryDispatchBlocker blocker={activeLoopSnapshot.lastTick.blockedBy} busy={deliveryLoopBusy}
+                    onFix={(fix) => {
+                      const projectKey = activeLoopSnapshot.projectKey;
+                      if (fix === "go_live") void handleRequestGoLive();
+                      else if (fix === "take_over") props.onTakeOverOwner?.();
+                      else if (fix === "raise_cap") handleStepWip(1);
+                      else if (fix === "add_work") {
+                        setAddWorkRequest((current) => ({ projectKey, request: (current?.request ?? 0) + 1 }));
+                      } else if (fix === "review_capacity") props.onOpenProjectPolicy?.(projectKey, "capacity");
+                      else if (fix === "retry_sync") void onDeliveryLoopCommand?.({ action: "evaluate_tick", projectKey });
+                      else if (fix === "configure_harness") props.onOpenProjectPolicy?.(projectKey, "backend");
+                      else if (fix === "reconnect") props.onOpenProjectPolicy?.(projectKey);
+                    }}
+                  />
+                ) : null}
+              {effectiveStageCaps ? (
+                <DeliveryLoopCapacityStrip
+                  occupancy={stageOccupancy}
+                  caps={effectiveStageCaps}
+                  hostCount={onlineHostCount}
+                  containedCount={onlineContainedCount}
+                />
+              ) : null}
+
+              {dryRunPlan && loopEnrolled && !loopLive && Boolean(activeLoopSnapshot.lastTick) ? (
+                <>
+                  {activeLoopSnapshot.lastTick && activeLoopSnapshot.lastTick.controls.errors.length > 0 ? (
+                    <p className="factory-loop-dry-run__warn" role="status">
+                      {activeLoopSnapshot.lastTick.controls.errors[0]}
+                    </p>
+                  ) : null}
+                  <FactoryDryRunPlan
+                    plan={dryRunPlan}
+                    authority={loopAuthoritySummary}
+                    gates={loopLandingGates}
+                    verifyCommands={activeAutopilotSnapshot?.policy.verify.commands}
+                    localBaseBranch={activeAutopilotSnapshot?.policy.source.ref}
+                    variant="backlog"
+                    live={loopLive}
+                    busy={deliveryLoopBusy}
+                    onOpenThread={onOpenThread}
+                    onAdoptIssue={onDeliveryLoopCommand ? (issueId) => {
+                      setAdoptTarget(activeAdoptionTargets?.get(issueId));
+                    } : undefined}
+                    canAdoptIssue={(issueId) => !deliveryLoopBusy && Boolean(activeAdoptionTargets?.has(issueId))}
+                    onRerun={onDeliveryLoopCommand
+                      ? () => void handleRunDryRun()
+                      : undefined}
+                    onGoLive={liveAvailable && onDeliveryLoopCommand
+                      ? () => void handleRequestGoLive()
+                      : undefined}
+                    onPauseLoop={onDeliveryLoopCommand
+                      ? () => handleSetMode("dry_run")
+                      : undefined}
+                  />
+                </>
+              ) : null}
+
+              {(!loopLive || Boolean(activeLoopSnapshot.lastReclaim?.dryRun)) && reclaimEntries.length > 0 ? (
+                <ReclaimDisclosure
+                  entries={reclaimEntries}
+                  expanded={reclaimExpanded}
+                  onToggle={() => setReclaimExpanded((prev) => !prev)}
+                />
+              ) : null}
+
+              {loopEnrolled ? (
+                <>
+                  {pipelineIssues.length > 0 ? (
+                    <div className="factory-loop-pipe" role="list">
+                      {pipelineIssues.map((issue) => {
+                        const blockDisplay = issue.placementBlockedReason
+                          ? formatPlacementBlockDisplay(issue.placementBlockedReason, issue.placementBlockedDetail)
+                          : undefined;
+                        const lease = issue.executionLease;
+                        const hostKind: "local" | "peer" | "outpost" = (
+                          lease?.isContainedOutpost || issue.liveTask?.isContainedOutpost
+                        )
+                          ? "outpost"
+                          : (lease && localInstanceId && lease.hostInstanceId !== localInstanceId && lease.hostInstanceId !== "local")
+                            ? "peer"
+                            : "local";
+                        const hostName = lease?.hostLabel ?? issue.liveTask?.hostLabel ?? lease?.hostInstanceId;
+                        const leaseIndicator = lease
+                          ? deriveIssueLeaseIndicator(lease, {
+                            now: Date.now(),
+                            dryRun: !loopLive,
+                            wouldReclaim: wouldReclaimIssueIds.has(issue.id),
+                          })
+                          : undefined;
+                        return (
+                          <div
+                            key={issue.id}
+                            className="factory-loop-pipe__row"
+                            role="listitem"
+                            data-blocked={blockDisplay ? "true" : undefined}
+                          >
+                            <span className="factory-mono factory-loop-pipe__id">{issue.key}</span>
+                            <span className="factory-loop-pipe__title">{issue.title}</span>
+                            <span className="factory-loop-pipe__meta">
+                              {issue.adoptedThread && issue.owningThreadId ? (
+                                <button
+                                  type="button"
+                                  className="factory-link-btn"
+                                  onClick={() => onOpenThread(issue.owningThreadId!)}
+                                >
+                                  <HandoffIcon size={12} /> Adopted · Open thread
+                                </button>
+                              ) : null}
+                              {blockDisplay ? (
+                                <>
+                                  {issue.isExternalContributor || issue.pr?.isCrossRepository
+                                    ? <PlacementBadge kind="external" />
+                                    : null}
+                                  <PlacementBadge kind="blocked" targetLabel={blockDisplay.targetLabel} />
+                                </>
+                              ) : (
+                                <>
+                                  <span>{formatPipelineStage(issue)}</span>
+                                  {issue.pr ? (
+                                    <>
+                                      <span>·</span>
+                                      {onJumpToPr ? (
+                                        <button
+                                          type="button"
+                                          className="button button--ghost factory-btn--sm factory-mono"
+                                          onClick={() => onJumpToPr(issue.pr!.number, activeLoopSnapshot.projectKey)}
+                                        >
+                                          #{issue.pr.number}
+                                        </button>
+                                      ) : (
+                                        <span className="factory-mono">#{issue.pr.number}</span>
+                                      )}
+                                    </>
+                                  ) : null}
+                                  {hostName ? (
+                                    <>
+                                      <span>·</span>
+                                      <span className="factory-loop-pipe__place">
+                                        {lease || issue.liveTask?.isContainedOutpost ? (
+                                          <HostPill label={hostName} kind={hostKind} />
+                                        ) : (
+                                          <span>{hostName}</span>
+                                        )}
+                                        {leaseIndicator ? <LeaseIndicator {...leaseIndicator} /> : null}
+                                      </span>
+                                    </>
+                                  ) : null}
+                                </>
+                              )}
+                            </span>
+                            {blockDisplay ? (
+                              <span className="factory-loop-pipe__reason">{blockDisplay.message}</span>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : loopLive ? (
+                    <p className="factory-loop-card__empty">
+                      Live · ready work from these sources starts in new worktrees, up to the WIP cap.
+                    </p>
+                  ) : null}
+
+                  {!loopLive && (!dryRunPlan || !activeLoopSnapshot.lastTick) ? (
+                    <div className="factory-loop-dry-run" data-testid="factory-backlog-dry-run-plan">
+                      <div className="factory-loop-dry-run__head">
+                        <div className="factory-loop-dry-run__title">
+                          <strong>Dry-run plan</strong>
+                          <span className="factory-loop-dry-run__meta">
+                            {activeLoopSnapshot.lastTick
+                              ? `Last tick ${formatDeliveryLoopClockTime(activeLoopSnapshot.lastTick.evaluatedAt)} · planned ${activeLoopSnapshot.lastTick.actions.length}, changed nothing`
+                              : "Preview what Live will dispatch without changing external state"}
+                          </span>
+                        </div>
+                        {onDeliveryLoopCommand ? (
+                          <button
+                            type="button"
+                            className="button button--secondary factory-btn--sm"
+                            data-testid="factory-backlog-run-dry-run"
+                            disabled={deliveryLoopBusy}
+                            onClick={() => void handleRunDryRun()}
+                          >
+                            {deliveryLoopBusy ? "Planning…" : "Run dry-run"}
+                          </button>
+                        ) : null}
+                      </div>
+                      <p className="factory-loop-card__empty">
+                        Dry run · plans each tick from these sources and dispatches nothing. Click Run dry-run to preview.
+                      </p>
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <p className="factory-loop-card__empty">
+                  Not enrolled. Turn on Enrolled to have the loop plan from these sources. It starts in dry run.
+                </p>
+              )}
+            </section>
+          ) : null}
+
+        </div>
+        {hasAside ? (
+          <aside className="factory-backlog__aside" aria-label="Loop settings">
+            {loopAuthoritySummary ? (
+              <FactoryAuthoritySummary
+                summary={loopAuthoritySummary}
+                compact
+                headingLevel={2}
+                title="Who acts"
+              />
+            ) : null}
+            {activeLoopSnapshot && loopEnrolled ? (
+              <FactorySafeguardsSummary
+                key={`safeguards:${activeLoopSnapshot.projectKey}`}
+                snapshot={activeLoopSnapshot}
+                wipCap={wipCap}
+                busy={Boolean(deliveryLoopBusy)}
+                onCommand={onDeliveryLoopCommand}
+              />
+            ) : null}
+            {activeLoopSnapshot ? (
+              <FactoryTrackersCard
+                snapshot={activeLoopSnapshot}
+                availability={trackerAvailability}
+                selectedTrackers={selectedTrackers}
+                watchedTrackers={watchedTrackers}
+                disabled={Boolean(deliveryLoopBusy) || !onDeliveryLoopCommand}
+                scopeLabels={trackerScopeLabels}
+                syncLabels={trackerSyncLabels}
+                redMainOn={redMainOn}
+                onToggleTracker={handleToggleTracker}
+                onToggleRedMain={handleToggleRedMain}
+                onConnectTracker={onConnectTracker}
+                linearDetail={showLinearScope ? (
+                  <FactoryLinearScopeFields
+                    key={activeLoopSnapshot.projectKey}
+                    selection={scopeDraft.selection}
+                    awaitingProject={scopeDraft.awaitingProject}
+                    onTeamChange={scopeDraft.changeTeam}
+                    options={linearOptions}
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    teamTriggerRef={(element) => { linearTeamTriggerRef.current = element; }}
+                    projectTriggerRef={linearProjectTriggerRef}
+                    projectWarningId={wholeTeamWarning ? linearScopeWarningId : undefined}
+                    repositoryName={linearScopeRepo}
+                    onChange={scopeDraft.save}
+                  />
+                ) : undefined}
+                atlassianDetail={(
+                  <FactoryAtlassianScopeFields
+                    key={activeLoopSnapshot.projectKey}
+                    selection={atlassianScope}
+                    options={atlassianOptions}
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                    onChange={saveAtlassianScope}
+                  />
+                )}
+                footer={sourceProvenance || (wholeTeamWarning && linearScope.linearTeamKey) ? (
+                  <>
+                    {wholeTeamWarning && linearScope.linearTeamKey ? (
+                      <div className="factory-loop-card__scope-note">
+                        <FactoryLinearScopeWarning teamKey={linearScope.linearTeamKey} id={linearScopeWarningId} />
+                        {suggestedLinearProject ? (
+                          <button type="button" className="button button--secondary factory-btn--sm"
+                            disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                            onClick={() => saveLinearScope({ ...linearScope, linearProjectId: suggestedLinearProject.id })}>
+                            Use {suggestedLinearProject.name}
+                          </button>
+                        ) : null}
+                        <button type="button" className="button button--ghost factory-btn--sm"
+                          onClick={() => {
+                            linearProjectTriggerRef.current?.focus();
+                            linearProjectTriggerRef.current?.click();
+                          }}>
+                          Choose project
+                        </button>
+                      </div>
+                    ) : null}
+                    {sourceProvenance ? (
+                      <span className="factory-loop-card__provenance-group">
+                        <span className="factory-loop-card__provenance" title={sourceProvenance.title}>
+                          {sourceProvenance.label}
+                        </span>
+                        {activeLoopSnapshot.configSources?.overridesRepo ? (
+                          <button
+                            type="button"
+                            className="button button--ghost factory-btn--sm"
+                            disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                            title="Clear the choices saved to this profile and use .pwragent/FACTORY.md."
+                            onClick={handleResetToRepoDefaults}
+                          >
+                            Reset to repo defaults
+                          </button>
+                        ) : null}
+                        {activeLoopSnapshot.configSources?.linearScopeOverridesPolicy ? (
+                          <button type="button" className="button button--ghost factory-btn--sm"
+                            disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                            onClick={() => void onDeliveryLoopCommand?.({
+                              action: "set_linear_scope", projectKey: activeLoopSnapshot.projectKey, usePolicyDefaults: true,
+                            })}>
+                            Reset Linear scope
+                          </button>
+                        ) : null}
+                        {trackerAvailability?.atlassian && activeLoopSnapshot.configSources?.atlassianScopeOverridesPolicy ? (
+                          <button type="button" className="button button--ghost factory-btn--sm"
+                            disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                            onClick={() => void onDeliveryLoopCommand?.({
+                              action: "set_atlassian_scope", projectKey: activeLoopSnapshot.projectKey, usePolicyDefaults: true,
+                            })}>
+                            Reset Jira scope
+                          </button>
+                        ) : null}
+                      </span>
+                    ) : null}
+                  </>
+                ) : undefined}
+              />
+            ) : null}
+          </aside>
+        ) : null}
+      </div>
 
       {fullAccessGate.fullAccessRiskDialog}
       {goLiveTargetProjectKey && goLiveTargetPlan && goLiveTargetSnapshot?.lastTick ? (
@@ -2363,14 +2441,6 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               }
             })();
           }}
-        />
-      ) : null}
-      {loopAuthoritySummary ? (
-        <FactoryAuthoritySummary
-          summary={loopAuthoritySummary}
-          compact
-          headingLevel={2}
-          title="Who acts"
         />
       ) : null}
     </div>

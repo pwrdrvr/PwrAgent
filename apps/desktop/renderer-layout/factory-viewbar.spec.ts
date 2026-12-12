@@ -128,6 +128,39 @@ test("Factory top bar passes axe in light and dark on the Board", async ({ page 
 });
 
 /*
+ * Rule: the Fleet pill's headline is working + needs you, and its accessible
+ * name states both counts. The 363 threads managed outside Factory, stale
+ * workers and an offline Refinery are rows in the popover, never in the
+ * headline. The popover opens from the keyboard and returns focus on Escape.
+ */
+test("Fleet pill names working and needs-you counts only, and its popover is keyboard-reachable", async ({ page }) => {
+  for (const theme of ["dark", "light"] as const) {
+    await page.goto(`/factory-viewbar.html?theme=${theme}`);
+    await page.waitForFunction(() => window.factoryViewbar !== undefined);
+    for (const width of [650, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const [fleet, name] of [["busy", "2 working 0 needs you"], ["extreme", "2 working 1 needs you"]] as const) {
+        await page.evaluate((state) => window.factoryViewbar!.render(state), {
+          view: "backlog" as const,
+          mode: "kanban" as const,
+          fleet,
+        });
+        const pill = page.getByTestId("factory-fleet-health");
+        await expect(pill, `${fleet} @${width}px (${theme})`).toHaveAccessibleName(name);
+        await pill.focus();
+        await page.keyboard.press("Enter");
+        const popover = page.getByRole("dialog", { name: "Fleet" });
+        await expect(popover).toBeVisible();
+        await expect(popover.getByRole("region", { name: "Not counted above" })).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(popover).toHaveCount(0);
+        await expect(pill).toBeFocused();
+      }
+    }
+  }
+});
+
+/*
  * Rule: the view bar's layout depends only on what it holds now and how wide
  * it is, never on how it got there. After any sequence of window resizes,
  * fleet changes, view switches, and the pre-PR banner coming and going, the

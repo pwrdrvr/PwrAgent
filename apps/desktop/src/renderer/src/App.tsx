@@ -10,6 +10,7 @@ import { FederationShutdownNotices } from "./features/notifications/FederationSh
 import { AgentThreadRenameNotice } from "./features/notifications/AgentThreadRenameNotice";
 import { CloudflareSignInNotice, CLOUDFLARE_SIGN_IN_NOTICE_ID } from "./features/notifications/CloudflareSignInNotice";
 import { CodexAuthProfileLoginDialog } from "./features/settings/CodexAuthProfileSelect";
+import { FactoryReturnBar } from "./features/settings/FactoryReturnBar";
 import { XrayMode } from "./features/navigation/XrayBadge";
 import { ThreadRowDensityContext } from "./features/navigation/thread-row-density";
 import { navigationIdentityFromThreadKey } from "./lib/navigation-query-state";
@@ -5045,6 +5046,7 @@ function DesktopAppShell(props: {
               <Suspense fallback={null}>
                 <LazySettingsScreen
                   appearanceController={props.appearanceController}
+                  banner={<FactoryReturnBar desktopApi={desktopApi} />}
                   skillProfileDirectories={navigation.directories}
                   skillProfileThreads={navigation.threads}
                   cachedBackends={windowBackendSummaries.backends}

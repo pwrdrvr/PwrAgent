@@ -2883,25 +2883,25 @@ it("resets Delivery loop surface when switching to a non-Linear project and isol
   await click(screen.getByRole("tab", { name: /^Backlog/ }));
   const loopRegion = await screen.findByTestId("factory-delivery-loop");
   expect(within(loopRegion).getByText("Delivery loop")).toBeVisible();
-  expect(within(loopRegion).getByDisplayValue("AST")).toBeVisible();
+  expect(within(screen.getByTestId("factory-trackers")).getByDisplayValue("AST")).toBeVisible();
 
-  // Switch to Cedar: Delivery loop reflects Cedar's team key CDR.
+  // Switch to Cedar: the Linear tracker row reflects Cedar's team key CDR.
   await selectScopeProject(/^Cedar\b/);
   await waitFor(() => {
-    expect(within(screen.getByTestId("factory-delivery-loop")).getByDisplayValue("CDR")).toBeVisible();
+    expect(within(screen.getByTestId("factory-trackers")).getByDisplayValue("CDR")).toBeVisible();
   });
 
   // Switch to non-Linear project (Birch): hides Linear team selector while allowing enrollment against Local to-dos / GitHub.
   await selectScopeProject(/^Birch\b/);
   await waitFor(() => {
-    expect(within(screen.getByTestId("factory-delivery-loop")).queryByDisplayValue("CDR")).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("factory-trackers")).queryByDisplayValue("CDR")).not.toBeInTheDocument();
   });
   const birchLoop = screen.getByTestId("factory-delivery-loop");
-  expect(within(birchLoop).queryByLabelText("Linear team")).not.toBeInTheDocument();
+  const birchSources = screen.getByTestId("factory-trackers");
+  expect(within(birchSources).queryByLabelText("Linear team")).not.toBeInTheDocument();
   expect(within(birchLoop).getByRole("switch", { name: "Enrolled" })).toBeVisible();
-  const birchSources = within(birchLoop).getByRole("group", { name: "Watching" });
-  expect(within(birchSources).getByRole("button", { name: "To-dos" })).toHaveAttribute("aria-pressed", "true");
-  expect(within(birchSources).queryByRole("button", { name: "Linear" })).not.toBeInTheDocument();
+  expect(within(birchSources).getByRole("switch", { name: "Watch To-dos" })).toHaveAttribute("aria-checked", "true");
+  expect(within(birchSources).queryByRole("switch", { name: "Watch Linear" })).not.toBeInTheDocument();
 });
 
 it("updates a pending review-coverage row to covered when the verdict notification arrives, without a manual refresh", async () => {
@@ -3652,4 +3652,123 @@ it("refreshes PR projections and autopilot linked threads when thread PR attachm
   // Coalesced local-items refresh fires at most once per burst, and workflow library is untouched.
   expect(readFactoryLocalItems.mock.calls.length).toBe(initialLocalCalls + 1);
   expect(readFactoryWorkflowLibrary.mock.calls.length).toBe(initialLibraryCalls);
+});
+
+function birchWindowApi(extra: Record<string, unknown>) {
+  const birchKey = "directory:/example/birch";
+  const birch = { key: birchKey, label: "Birch", path: "/example/birch", origin: { owner: "northwind-labs", repository: "Birch" } };
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [birch],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async (req: FactoryProjectReadRequest) => ({ ...list(0), projectKey: req.projectKey })),
+    factoryDeliveryLoop: vi.fn(async () => ({
+      projectKey: birchKey,
+      linearConnected: false,
+      liveExecutionAvailable: false,
+      config: { ...defaultFactoryDeliveryLoopConfig(birchKey), enrolled: true },
+      issues: [],
+    })),
+    ...extra,
+  });
+  return birchKey;
+}
+
+it("I5: Connect opens the tracker's Settings section with the project and view to come back to", async () => {
+  const openFactoryTrackerSettings = vi.fn(async () => {});
+  const birchKey = birchWindowApi({ openFactoryTrackerSettings });
+  render(<FactoryWindow />);
+  await selectScopeProject(/^Birch\b/);
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
+  const trackers = await screen.findByTestId("factory-trackers");
+  await click(within(trackers).getByTestId("factory-connect-linear"));
+  expect(openFactoryTrackerSettings).toHaveBeenCalledExactlyOnceWith({
+    tracker: "linear",
+    returnState: { projectKey: birchKey, projectLabel: "Birch", view: "backlog" },
+  });
+});
+
+it("I5: a raised Factory window restores the held view when main says it is ready, with no focus event", async () => {
+  // Raising a window Chromium already treats as focused fires no "focus"
+  // event, so the raised return must not depend on one.
+  const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+  const ready: Array<() => void> = [];
+  const onFactorySettingsRestoreReady = vi.fn((callback: () => void) => {
+    ready.push(callback);
+    return () => {
+      ready.splice(ready.indexOf(callback), 1);
+    };
+  });
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore, onFactorySettingsRestoreReady });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(ready).toHaveLength(1);
+
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "backlog" });
+  await act(async () => { ready[0]!(); });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(JSON.parse(window.localStorage.getItem("pwragent.factory.viewPreferences")!)).toMatchObject({ scope: birchKey });
+});
+
+it("I5: the restore closes an overlay opened during the Settings detour so the held place is visible", async () => {
+  const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+  const ready: Array<() => void> = [];
+  const onFactorySettingsRestoreReady = vi.fn((callback: () => void) => {
+    ready.push(callback);
+    return () => {
+      ready.splice(ready.indexOf(callback), 1);
+    };
+  });
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore, onFactorySettingsRestoreReady });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+  });
+  await click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+  expect(screen.getByRole("dialog")).toBeVisible();
+
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "backlog" });
+  await act(async () => { ready[0]!(); });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("I5: coming back from Settings restores the held project and view on mount and on window focus", async () => {
+  const takeFactorySettingsRestore = vi.fn(async () => null as unknown);
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore });
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "backlog" });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  await screen.findByTestId("factory-trackers");
+  expect(JSON.parse(window.localStorage.getItem("pwragent.factory.viewPreferences")!)).toMatchObject({ scope: birchKey });
+
+  // A focus with nothing held leaves the view alone.
+  await act(async () => { fireEvent(window, new Event("focus")); });
+  expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+
+  // The native cross-window return raises Factory: focus takes the next place.
+  takeFactorySettingsRestore.mockResolvedValueOnce({ projectKey: birchKey, view: "board" });
+  await act(async () => { fireEvent(window, new Event("focus")); });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
+  });
 });

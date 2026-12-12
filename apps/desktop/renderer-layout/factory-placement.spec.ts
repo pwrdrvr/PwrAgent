@@ -82,3 +82,53 @@ for (const theme of ["dark", "light"] as const) {
     expect(axe.violations).toEqual([]);
   });
 }
+
+/*
+ * I4. Rule: the Backlog's first intake row starts above the fold. Loop settings
+ * (who acts, safeguards and trackers) never push intake below the viewport,
+ * even on the busiest Backlog: three trackers watched with a PRD scope,
+ * threads managed outside Factory, and the safeguards controls open.
+ */
+const FOLD_VIEWPORTS = [
+  { width: 1440, height: 900 },
+  { width: 650, height: 900 },
+] as const;
+
+async function firstIntakeRowTop(page: import("@playwright/test").Page): Promise<number | null> {
+  return page.evaluate(() => {
+    const row = document.querySelector<HTMLElement>(".factory-backlog .factory-brow[role='listitem']");
+    return row ? row.getBoundingClientRect().top : null;
+  });
+}
+
+for (const theme of ["dark", "light"] as const) {
+  test(`I4 first Backlog row starts above the fold on a crowded Backlog (${theme})`, async ({ page }) => {
+    for (const vp of FOLD_VIEWPORTS) {
+      await page.setViewportSize(vp);
+      await page.goto(`/factory-placement.html?surface=backlog&variant=healthy&crowded=1&theme=${theme}`);
+      await expect(page.locator(".factory-backlog .factory-brow[role='listitem']").first()).toBeVisible();
+      const label = `${vp.width}x${vp.height} (${theme})`;
+
+      const top = await firstIntakeRowTop(page);
+      expect(top, `first intake row measured at ${label}`).not.toBeNull();
+      expect(top!, `first intake row top at ${label}`).toBeLessThan(vp.height);
+
+      // Safeguards expanded: the controls open over the Backlog, never above intake.
+      const edit = page.getByRole("button", { name: "Edit safeguards" });
+      await edit.click();
+      await expect(page.getByTestId("factory-safeguards-slideover")).toBeVisible();
+      const expandedTop = await firstIntakeRowTop(page);
+      expect(expandedTop!, `first intake row top with safeguards open at ${label}`).toBeLessThan(vp.height);
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("factory-safeguards-slideover")).toHaveCount(0);
+      await expect(edit).toBeFocused();
+
+      // Non-vacuity: three trackers are connected and outside threads are present.
+      const trackers = page.getByTestId("factory-trackers");
+      for (const name of ["Watch GitHub Issues", "Watch Linear", "Watch Jira"]) {
+        await expect(trackers.getByRole("switch", { name }), `${name} at ${label}`).toBeChecked();
+      }
+      await expect(page.getByRole("tab", { name: "External", exact: true })).toBeVisible();
+    }
+  });
+}
