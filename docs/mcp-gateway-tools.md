@@ -5,10 +5,12 @@ catalog. Both definitions stay registered while the external catalog changes.
 The existing PwrAgent tool search can reveal these deferred definitions in
 Codex. ACP receives them through the existing PwrAgent MCP server.
 
-Antigravity receives a small native PwrAgent catalog. Large catalogs can
-cause Antigravity to omit tools from the model even after a successful
-`tools/list`. Core operations such as `handoff_task` are directly callable.
-For the rest, PwrAgent's `tool_search` returns exact schemas and
+Antigravity, Gemini CLI and Kimi Code receive a small HTTP catalog. Gemini
+and Kimi include every listed schema in model requests. Large catalogs can
+cause Antigravity to omit tools even after a successful `tools/list`.
+The gateway keeps memory, turn source, Token Miser and connection tools
+directly visible when enabled. For other actions such as `handoff_task`,
+PwrAgent's `tool_search` returns exact schemas and
 `call_pwragent_tool` invokes the selected operation under its existing
 permissions. Antigravity can re-list after `notifications/tools/list_changed`
 while its current turn still rejects the newly listed tool as unknown.
@@ -499,8 +501,9 @@ Antigravity keeps managed connections behind PwrAgent's bounded MCP catalog.
 `search_mcp_tools` returns a connection's `contextDiscovery` route when the
 server advertises resources, prompts or the skills extension. Search by the
 connection's name or ID to find servers that publish context without tools.
-On the restricted stdio catalog, call `read_mcp_context` directly. On the HTTP
-catalog use `call_pwragent_tool` with `toolName: "read_mcp_context"` and
+Call `read_mcp_context` directly on managed stdio and on Gemini and Kimi
+HTTP connections. On Antigravity HTTP, use `call_pwragent_tool` with
+`toolName: "read_mcp_context"` and
 `arguments: { connectionId, method, params }`. The deferred definition is
 available through `tool_search` on HTTP.
 Search admits exact tool schemas before adding context routes. A failed tool

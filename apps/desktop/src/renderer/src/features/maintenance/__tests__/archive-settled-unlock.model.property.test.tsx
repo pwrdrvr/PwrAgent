@@ -157,7 +157,7 @@ function Harness(props: {
 }) {
   const navigation = useThreadNavigation(props.api);
   const session = useThreadMaintenanceSession();
-  const settled = useThreadMaintenanceArchiveSettled(session, true, {
+  const settled = useThreadMaintenanceArchiveSettled(session, { canMaintainThreads: true, canArchiveSettled: true }, {
     threads: props.threads,
     directories: [PROJECT],
     archiveThreads: navigation.archiveThreads,

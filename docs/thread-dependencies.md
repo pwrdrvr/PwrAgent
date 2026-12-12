@@ -113,7 +113,7 @@ The guard table is additive and introduces no timer.
 Use `watch_thread_pull_request` for CI or merge notifications on this thread's
 attached PR. Follow `prAutomation.guidance` for Auto-fix PR coordination.
 Use `manage_thread_dependencies` (**Continue After…**) when work should resume
-after another local thread finishes, its CI passes, or its PR merges. Several
+after a local or peer turn ends, or after a local thread’s CI passes or its PR merges. Several
 prerequisite PRs belong in one registration with `mode: "all"`. Start with
 `search_threads` and `contentMode: "metadata"`. Confirm each candidate's PR
 attachment with `get_thread_status`. If an owner is still unconfirmed, repeat
@@ -144,9 +144,44 @@ thread on a connected peer (`target: { scope: "remote", instanceId }`), or
 work outside PwrAgent (`threadId: ""` with a `subject`). It is met only by
 `action: "mark_done"`, from the operator's **Mark Done…** or an agent, with
 an optional note. A finished turn, idle state, or disconnection never marks
-it done; Settle and Archive do (see below). A peer's thread can only be
-`marked_done`; turn and PR milestones stay on the waiting thread's own
-instance.
+it done. Settle and Archive do (see below). PR milestones stay on the
+waiting thread's own instance.
+
+### Waiting for a peer's turn
+
+Use `turn_completed` with an explicit backend, thread ID and
+`target: { scope: "remote", instanceId }` for a turn on a connected peer.
+Supply `turnId` to watch an exact turn. Otherwise registration pins the
+owner's active or latest turn, including a turn that finished before
+registration. Failure, interruption and cancellation follow the same
+failure policy as local turns. The worker has no sign-off step.
+When `send_message_to_thread` returns `queueStatus: "queued"`, its ID
+identifies the queue entry. Wait for the actual provider turn to start
+before registering, or arrange explicit sign-off with `marked_done`.
+
+The waiting owner subscribes to navigation for prerequisite threads and
+their owner-local ancestors before checking the pinned turns again.
+Ancestor settlement therefore reaches even a viewer with no sidebar open.
+Settlements and parent changes recheck only watched threads in the
+affected trays. A refresh retains known ancestor subscriptions if the
+owner read fails. Terminal invalidations, reconnects and gaps in a
+sequenced stream trigger a fresh `read_turn` through
+`backend.manageThreadDependencies`. The owner answers with turn IDs and
+statuses in provider order, the active ID, ancestor identities and any
+settle or archive state. A recent terminal event can precede provider
+replay. For rolling plans the requester supplies prior pins so the owner
+can page back to compare their order.
+
+The waiting owner restores subscriptions from durable waits at startup.
+Catch-up combines queued hints and shares reads of each pin. Hints
+arriving during a read start a new batch because the response may already
+be stale. When a read reveals a new ancestor, only unresolved turns need
+a second read after subscription. Up to four reads run per peer outside
+the local event queue. The coordinator checks the stored wait again before
+delivery. A failed pinned read gets one recovery attempt without polling.
+The prerequisite owner must support `thread_dependency_turns_v1`, Continue
+After, turn control, navigation and event subscriptions. An unavailable
+owner prevents registration. A later disconnect leaves the wait intact.
 
 ### When a prerequisite thread is settled or archived
 
@@ -767,21 +802,27 @@ is never superseded. A different continuation, thread set, PR or delivery is
 an independent wait and is kept.
 
 The coordinator serializes local events and uses a SQLite compare-and-swap
-to claim delivery across instances sharing a profile. Busy consumers retain
-readiness; their terminal turn event retries admission after rechecking the
-prerequisites. CI continuations wait outside the send queue until the owner
-can start them with current evidence.
+to claim delivery across instances sharing a profile. Compatible wakes waiting
+together share one steer into the running turn, or one new turn when the
+provider cannot steer and the thread becomes idle. Each wait keeps its own
+queue entry and receipt. CI wakes recheck their stack and evidence at dispatch.
+If a head moves while queued, the owner withdraws just that member and
+reevaluates its wait. A quiet restart also returns saved CI wakes to the
+coordinator for validation because the queue cannot persist a live check.
 
-A `ci_passed` prerequisite counts only on PR status read in the last
-minute. PRs poll on their own cadences (150 s warm, 300 s cold, four times
+An active worker's open PR counts for `ci_passed` only on status read in
+the last minute. Archive stops polling the worker's PR. Admission rechecks
+the archive decision against the last known status, including a failure if
+the PR never passed. A restored worker again needs fresh status. A settled
+worker's open PR still needs a fresh read to decide the wait.
+PRs poll on their own cadences (150 s warm, 300 s cold, four times
 longer while every window is hidden), so a PR event finds the other PRs'
 reads older than that. When stale CI status is all that holds a wait the
 stored evidence would release, the owner asks the PR poller to read every
 `ci_passed` PR of that wait together, ahead of its cadence and even when
 iceboxed. One evaluation then sees them all fresh. Each wait asks at most
-once a minute, and never while PR watches are held, the owner is starting
-or restarting, or its thread is in a turn; the event that clears that gate
-asks then. Each forced read spends the PR poller's normal token budget. Stack holds follow the PR that supplied
+once a minute. A hold on PR watches, owner startup or restart, or a
+confirmed busy refusal defers that request until the gate clears. Each forced read spends the PR poller's normal token budget. Stack holds follow the PR that supplied
 the evidence, including when another thread owns that PR. A held CI success
 also leaves failure-only waits active. Dependencies leave unrelated manual
 messages alone.
@@ -790,15 +831,14 @@ an active turn is a confirmed busy result, before `turn/start`. It retains the
 wait for an idle event. Transport errors and errors after sending `turn/start`
 remain uncertain and are never automatically retried.
 
-A busy refusal or a started continuation holds the consumer until its own
+A busy refusal holds the consumer until its own
 terminal or idle notification. The registry tracks only turns it started, so
 an active turn started elsewhere can refuse admission and its idle notification
 can be delayed or lost. The owner then confirms idle: the registry holds no
 turn for the thread, the thread is not locked, and the provider's thread read
 shows no turn in progress. The coordinator asks on a prerequisite's thread
 event, on `list` (opening Continue After), and on reconcile. It does not poll.
-After confirmation it evaluates the ready waits and admits at most one; the
-next waits for that turn to end.
+After confirmation it reevaluates ready waits for the same queue.
 
 Watching/ready registrations survive restart and reconcile through the
 provider protocol. Runtime code never reads Codex storage. An admitted turn

@@ -195,6 +195,7 @@ export const FEDERATION_CAPABILITIES = [
    * so an owner that cannot keep the record is never told again and again.
    */
   "thread_dependency_notices_v1",
+  "thread_dependency_turns_v1",
   /**
    * Owner-local Research runs, Harness reads/imports/execution, and live
    * `thread/research/changed` notifications. The owner stays the only writer
