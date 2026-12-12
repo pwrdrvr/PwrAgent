@@ -1695,6 +1695,7 @@ function normalizeFailedTurnCompletedNotification(
   record: Record<string, unknown>,
   metadata: { threadId?: string; turnId?: string },
   guardianDenialLimitMessage?: string,
+  modelCatalog?: readonly BackendModelOption[],
 ): AppServerNotification | undefined {
   if (method !== "turn/completed") {
     return undefined;
@@ -1719,9 +1720,17 @@ function normalizeFailedTurnCompletedNotification(
     return undefined;
   }
 
-  const message = parseCodexTurnErrorMessage(
+  const providerMessage = parseCodexTurnErrorMessage(
     pickStringAllowEmpty(turnError, ["message"]) ?? guardianDenialLimitMessage,
   );
+  // A model listed by this process can still be rejected on an individual
+  // turn. Codex supplies the rejected ID only in the message. Never infer it
+  // from a mutable thread selection or invalidate the catalog for other threads.
+  const listedModelRejected = status === "failed" && turnError?.codexErrorInfo === "modelNotFound"
+    && modelCatalog?.some(({ id }) => providerMessage.startsWith(`The '${id}' model is not supported when using Codex`));
+  const message = listedModelRejected
+    ? `Codex listed this model but rejected it for this turn. Try a new thread or choose another model.\n\n${providerMessage}`
+    : providerMessage;
   const block = detectProviderResponseBlock(turnError);
   // The provider's text is the instruction; the tag only lets the owner offer
   // a fresh Codex sign-in beside it.
@@ -1951,6 +1960,7 @@ function normalizeServerNotification(
   liveToolStarts: Map<string, LiveItemMetadata>,
   holdAgentText: boolean,
   guardianDenialLimitMessage?: string,
+  modelCatalog?: readonly BackendModelOption[],
 ): AppServerNotification {
   const autoReview = normalizeAutoReviewNotification(method, params);
   if (autoReview) return autoReview;
@@ -2019,6 +2029,7 @@ function normalizeServerNotification(
     turnWithSafeItems ? { ...record, turn: turnWithSafeItems } : record,
     metadata,
     guardianDenialLimitMessage,
+    modelCatalog,
   );
   if (failedTurn) {
     return failedTurn;
@@ -9020,6 +9031,8 @@ export class CodexAppServerClient {
   private initializeResult: InitializeResult | null = null;
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
   private modelCatalog: BackendModelOption[] = [];
+  private modelCatalogRequestRevision = 0;
+  private modelCatalogSuccessRevision = 0;
   private readonly realtimeListeners = new Set<(event: NativeVoiceNotification) => void>();
   private readonly realtimeDisconnectListeners = new Set<() => void>();
   /** A `model/list` completed, so an empty catalog really is empty. */
@@ -9371,6 +9384,7 @@ export class CodexAppServerClient {
         this.liveToolStarts,
         this.holdProvisionalAgentText,
         this.takeGuardianDenialLimitMessage(method, params),
+        this.modelCatalog,
       );
       const helperThreadId = extractThreadIdFromNotification(normalized, params);
       const isThreadUnloadedNotice = method === "thread/closed"
@@ -12353,8 +12367,25 @@ export class CodexAppServerClient {
     diagnostics?: JsonRpcObserverDiagnostics,
   ): Promise<BackendModelOption[]> {
     await this.ensureInitialized();
+    return this.requestModelCatalog(diagnostics);
+  }
 
+  /** Background discovery must never wake Codex or reset its idle time. */
+  async listModelsIfRunning(
+    diagnostics?: JsonRpcObserverDiagnostics,
+    sameAccount?: () => boolean,
+  ): Promise<BackendModelOption[] | undefined> {
+    if (!this.initialized || !this.hasAppServerProcess() || this.isAuthenticationRequired()) return undefined;
+    return withCodexRequestActivity({ countsAsActivity: false }, () => this.requestModelCatalog(diagnostics, sameAccount));
+  }
+
+  private async requestModelCatalog(
+    diagnostics?: JsonRpcObserverDiagnostics,
+    sameAccount?: () => boolean,
+  ): Promise<BackendModelOption[]> {
     const startedAt = performance.now();
+    const generation = this.closeGeneration;
+    const revision = ++this.modelCatalogRequestRevision;
     const payload: CodexModelListParams = {};
     const result = await requestWithFallbacks({
       client: this.connection,
@@ -12363,33 +12394,28 @@ export class CodexAppServerClient {
       payloads: [payload],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     });
+    if (generation !== this.closeGeneration || !this.initialized || this.retired) {
+      throw new Error("codex app server changed during model/list");
+    }
 
-    if (usesGeneratedCodexModelListResponse(this.initializeResult?.userAgent)) {
-      const parsedResult = parseConsumedCodexModelListResponse(result, this.host.logger);
-      const models = extractGeneratedModelOptions(parsedResult);
+    const parsed = usesGeneratedCodexModelListResponse(this.initializeResult?.userAgent)
+      ? parseConsumedCodexModelListResponse(result, this.host.logger)
+      : undefined;
+    const models = parsed ? extractGeneratedModelOptions(parsed) : extractModelOptions(result);
+    // A later successful read supersedes this one. A failed overlapping
+    // request must not prevent the last good catalog from reaching helpers.
+    if (revision > this.modelCatalogSuccessRevision && (sameAccount?.() ?? true)) {
+      this.modelCatalogSuccessRevision = revision;
       this.modelCatalog = models;
       this.hasReadModelCatalog = true;
       this.helperModelWarnings.clear();
-      this.host.logger.info("model/list", {
-        durationMs: Math.round(performance.now() - startedAt),
-        normalizedModelIds: models.map((model) => model.id),
-      });
-      this.host.logger.debug("model/list raw models", {
-        rawModels: summarizeGeneratedModelList(parsedResult),
-      });
-      return models;
     }
-
-    const models = extractModelOptions(result);
-    this.modelCatalog = models;
-    this.hasReadModelCatalog = true;
-    this.helperModelWarnings.clear();
     this.host.logger.info("model/list", {
       durationMs: Math.round(performance.now() - startedAt),
       normalizedModelIds: models.map((model) => model.id),
     });
     this.host.logger.debug("model/list raw models", {
-      rawModels: summarizeRawModelList(result),
+      rawModels: parsed ? summarizeGeneratedModelList(parsed) : summarizeRawModelList(result),
     });
 
     return models;

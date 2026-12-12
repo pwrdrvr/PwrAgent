@@ -65,6 +65,8 @@ export type CodexAppServerGenerationPoolOptions = {
   resolveRecycleSettings?: () => CodexAppServerRecycleSettings;
   /** A new generation became current. */
   onGenerationPromoted?: (event: CodexAppServerGenerationPromotion) => void;
+  /** Background work that may only use a running current generation. */
+  onLiveTick?: () => Promise<void>;
   logger?: {
     info(message: string, fields?: Record<string, unknown>): void;
     warn(message: string, fields?: Record<string, unknown>): void;
@@ -634,6 +636,10 @@ export function createCodexAppServerGenerationPool(
       }
       void checkAppServerInstallation();
       if (options.resolveRecycleSettings) void checkAppServerHealth();
+      if (!selecting && !rollover && current.client.hasAppServerProcess?.()) {
+        void options.onLiveTick?.().catch((error) =>
+          options.logger?.warn("Codex live maintenance failed", { error: String(error) }));
+      }
     }, intervalMs);
     timer.unref?.();
   };
