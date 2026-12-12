@@ -4706,14 +4706,28 @@ export class DesktopSettingsService {
 
   // A single serialized map update covers every grant, including upgrades from
   // the old proxy-only slot. Never regenerate a token on a storage read error.
-  async prepareOutpostModelProxyPlaceholders(generate = true, enrolled: readonly string[] = []): Promise<{
+  async prepareOutpostModelProxyPlaceholders(generate = true, enrolled?: readonly string[]): Promise<{
     placeholders: Record<string, string>; error?: string;
   }> {
     const task = this.outpostModelProxyPlaceholderWrites.catch(() => undefined).then(async () => {
       const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
       if (error) return { placeholders: {}, error };
       let changed = false;
-      for (const proxy of this.resolveOutpostModelProxies()) {
+      const proxies = this.resolveOutpostModelProxies();
+      // Only an authoritative enrollment snapshot can retire dynamic grants.
+      // Offline peers remain enrolled. A future enrollment needs a fresh token.
+      if (enrolled) {
+        const roster = new Set(enrolled);
+        const dynamic = new Set(proxies.filter((proxy) => proxy.allOutposts).map((proxy) => proxy.id));
+        for (const slot of Object.keys(placeholders)) {
+          const [id, peer] = slot.replace(/^cleared:/u, "").split(":");
+          if (id && peer && dynamic.has(id) && !roster.has(peer)) {
+            delete placeholders[slot];
+            changed = true;
+          }
+        }
+      }
+      for (const proxy of proxies) {
         if (!proxy.allOutposts && Object.hasOwn(placeholders, proxy.id)) {
           placeholders[outpostProxyGrantId(proxy.id, proxy.authorizedPeerId)] ??= placeholders[proxy.id]!;
           delete placeholders[proxy.id];

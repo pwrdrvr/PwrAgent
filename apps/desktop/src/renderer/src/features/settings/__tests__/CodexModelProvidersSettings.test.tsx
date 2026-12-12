@@ -32,6 +32,7 @@ function renderSettings(
   scan?: CodexModelProviderImportScan,
   backends?: BackendSummary[],
   snapshot?: DesktopSettingsSnapshot,
+  health?: { peers: unknown[]; outpostModelProxies: unknown[] },
 ) {
   const onSave = vi.fn(async (_providers: CodexModelProviderSettings[]) => true);
   const onRefresh = vi.fn(async () => undefined);
@@ -84,7 +85,7 @@ function renderSettings(
   }));
   const scanCodexModelProviderImports = vi.fn(async () => scan ?? { candidates: [], skipped: [] });
   const desktopApi = {
-    readFederationHealth: async () => ({ health: { peers: [
+    readFederationHealth: async () => ({ health: health ?? { peers: [
       { id: "sibling", label: "Relayed runner", canRevoke: false, status: "connected", host: { outpost: { kind: "outpost" } } },
       { id: "outpost", label: "Build runner", canRevoke: true, status: "connected", host: { outpost: { kind: "outpost" } } },
     ] } }),
@@ -145,6 +146,30 @@ it("does not clear a legacy key if sharing fails validation", async () => {
   expect(await screen.findByText(/Select at least one Outpost/)).toBeInTheDocument();
   expect(setCodexModelProviderApiKey).not.toHaveBeenCalled();
   expect(onSave).not.toHaveBeenCalled();
+});
+
+it.each([8, 16, 32])("indexes the roster and provisioning states once for %i enrolled peers", async (size) => {
+  let grantReads = 0;
+  let peerReads = 0;
+  const ids = Array.from({ length: size }, (_, index) => `worker-${index}`);
+  const snapshot = { federation: {
+    memberRole: { value: "full" },
+    outpostModelProxies: [{ id: "shared", codexProviderId: refuseless.id, allOutposts: true }],
+  } } as DesktopSettingsSnapshot;
+  renderSettings([refuseless], undefined, undefined, snapshot, {
+    peers: ids.map((id) => ({
+      get id() { peerReads++; return id; },
+      label: id, canRevoke: true, status: "connected", host: { outpost: { kind: "outpost" } },
+    })),
+    outpostModelProxies: ids.map((authorizedPeerId) => ({
+      get id() { grantReads++; return "shared"; },
+      authorizedPeerId, provisioning: "synced",
+    })),
+  });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+  expect(screen.getAllByText("synced")).toHaveLength(size);
+  expect.soft(grantReads).toBeLessThanOrEqual(size);
+  expect(peerReads).toBeLessThanOrEqual(4 * size);
 });
 
 it("offers only directly enrolled Outposts for automatic sharing", async () => {

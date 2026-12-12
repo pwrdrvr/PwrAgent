@@ -644,6 +644,7 @@ describe("OutpostModelProxyManager deterministic scaling probes", () => {
       id: `provider-${i}`, name: `Provider ${i}`, authorizedPeerId: peers[0]!, additionalPeerIds: peers.slice(1),
       upstreamUrl: "https://api.invalid/v1", listenPort: 8787,
     })), []);
+    const authorizePeer = vi.fn(() => ({ authorized: true, role: "contained" as const, connected: true }));
     const placeholders = Object.fromEntries(configs.map(({ id }, i) => [id, `ph_shared_${i}`]));
     const manager = new OutpostModelProxyManager({
       readConfigs: () => configs,
@@ -651,7 +652,7 @@ describe("OutpostModelProxyManager deterministic scaling probes", () => {
       readPlaceholders: async () => ({ placeholders }),
       resolveApiKey: async () => ({ status: "ok", keyId: "fixture", value: "fixture-key" }),
       readFederationGate: () => ({ allowed: true }),
-      authorizePeer: () => ({ authorized: true, role: "contained", connected: true }),
+      authorizePeer,
       createListener: () => ({
         boundPort: 8787, start: async () => ({ boundPort: 8787 }), updateRoutes: () => {}, stop: async () => {},
       }),
@@ -661,11 +662,13 @@ describe("OutpostModelProxyManager deterministic scaling probes", () => {
     try {
       for (const duplicate of [false, true]) {
         if (duplicate) for (const config of configs) placeholders[config.id] = "ph_same_token";
+        authorizePeer.mockClear();
         hashes.mockClear();
         comparisons.mockClear();
         const { proxies } = await manager.reconcile();
         expect(proxies).toHaveLength(count);
         expect(new Set(proxies.map((proxy) => proxy.code))).toEqual(new Set([duplicate ? "duplicate_placeholder" : "listening"]));
+        expect.soft(authorizePeer).toHaveBeenCalledTimes(peers.length);
         expect(hashes).toHaveBeenCalledTimes(count);
         expect(comparisons).toHaveBeenCalledTimes(duplicate ? count - 1 : 0);
       }

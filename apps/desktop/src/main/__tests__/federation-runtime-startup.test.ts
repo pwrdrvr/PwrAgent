@@ -6,6 +6,8 @@ import {
   type FederationActiveConnection,
   type FederationPeerSummary,
 } from "@pwragent/shared/contracts/federation";
+import { FederationRouter } from "@pwragent/federation/federation-router";
+import { expandOutpostProxyGrants, OutpostModelProxyManager } from "../federation/outpost-model-proxy-manager";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import type { FederationRuntimeConfig } from "../federation/federation-runtime-config";
 import * as memberContainment from "../member-containment";
@@ -583,6 +585,99 @@ describe("Outpost model proxy port blocking and peer-relevance filtering", () =>
       }),
     ).resolves.toMatchObject({ port: 9123, name: "allowed-dev-server" });
     services.dispose();
+  });
+
+  async function replayOutpostConnections(size: number, sequence: readonly number[]) {
+    const peers = Array.from({ length: size }, (_, i) => `peer-${i}`);
+    let peerReads = 0;
+    const additionalPeerIds = new Proxy(peers.slice(1), {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/u.test(key)) peerReads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    Object.freeze(additionalPeerIds);
+    const configs = [{
+      id: "shared", name: "Shared", authorizedPeerId: peers[0]!, additionalPeerIds,
+      upstreamUrl: "https://example.invalid/v1",
+    }];
+    mocks.resolveOutpostModelProxies.mockReturnValue(configs);
+    const runtime = new DesktopFederationRuntime() as unknown as {
+      router: FederationRouter;
+      canProvisionOutpost(peer: string): boolean;
+      outpostModelProxyManager: OutpostModelProxyManager;
+      outpostSync: OutpostModelSync;
+      registerGatewayConnection(connection: unknown): void;
+      unregisterGatewayConnection(connection: unknown): void;
+    };
+    runtime.router = new FederationRouter({ localInstanceId: "gateway" });
+    runtime.canProvisionOutpost = () => true;
+    const rows = expandOutpostProxyGrants(configs, []);
+    let visits = 0;
+    const sent: string[] = [];
+    const manager = new OutpostModelProxyManager({
+      readConfigs: () => rows,
+      readPlaceholder: async (id) => {
+        visits++;
+        return { value: `ph_fixture_${id.replace(":", "_")}` };
+      },
+      readFederationGate: () => ({ allowed: true }),
+      authorizePeer: () => ({ authorized: true, connected: true }),
+      resolveApiKey: async () => ({ status: "ok", keyId: "fixture", value: "fixture-key" }),
+      createListener: () => ({
+        boundPort: 8787, start: async () => ({ boundPort: 8787 }), updateRoutes: () => {}, stop: async () => {},
+      }),
+      sync: (byPeer) => { sent.push(...byPeer.keys()); },
+    });
+    runtime.outpostModelProxyManager = manager;
+    vi.spyOn(runtime.outpostSync, "update").mockImplementation((id, declarations) => {
+      if (Array.isArray(declarations)) {
+        expect(declarations).toEqual([expect.objectContaining({ id: "shared", placeholder: `ph_fixture_shared_${id}` })]);
+        sent.push(id);
+      }
+    });
+    await manager.reconcile();
+    sent.length = 0;
+    visits = 0;
+    peerReads = 0;
+    const expected: string[] = [];
+    const connections = new Map<string, { peerId: string; capabilities: string[]; sessionId: string; sendEnvelope(): void; close(): void }>();
+    try {
+      for (const [step, index] of sequence.entries()) {
+        const id = peers[Math.abs(index)]!;
+        const previous = connections.get(id);
+        if (index < 0) {
+          if (!previous) continue;
+          runtime.unregisterGatewayConnection(previous);
+          connections.delete(id);
+        } else {
+          const connection = { peerId: id, capabilities: ["outpost_model_sync_v1"],
+            sessionId: String(step), sendEnvelope: () => {}, close: () => {} };
+          runtime.registerGatewayConnection(connection);
+          connections.set(id, connection);
+          expected.push(id);
+          if (previous) runtime.unregisterGatewayConnection(previous);
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(sent).toEqual(expected);
+        expect(visits).toBe(0);
+      }
+      expect(peerReads).toBeLessThanOrEqual(size);
+    } finally {
+      await manager.stop();
+    }
+  }
+
+  it.each([4, 8, 16])("replays only the reconnecting Outpost in a fleet of %i", async (size) => {
+    await replayOutpostConnections(size, Array.from({ length: size }, (_, i) => i));
+  });
+
+  it("isolates replacements and disconnects across shared routes", async () => {
+    await replayOutpostConnections(4, [1, 2, 1, -2, 2, -1, 1]);
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.integer({ min: -3, max: 3 }), { minLength: 2, maxLength: 12, size: "max" }),
+      (sequence) => replayOutpostConnections(4, sequence),
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });
 
   it("classifies indirect grants as manual and keeps offline direct enrollments pending", ({ onTestFinished }) => {

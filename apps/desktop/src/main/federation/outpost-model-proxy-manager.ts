@@ -202,6 +202,8 @@ export class OutpostModelProxyManager {
   private orderedIds: string[] = [];
   private readonly pendingTasks: PendingManagerTask[] = [];
   private pumpRunning = false;
+  private listeningByPeer?: ReadonlyMap<string, ProxyDeclaration[]>;
+  private readonly selectedPeers = new WeakMap<readonly string[], ReadonlySet<string>>();
   private generation = 0;
   private stopped = false;
 
@@ -245,10 +247,61 @@ export class OutpostModelProxyManager {
     return { proxies };
   }
 
+  private includesPeer(ids: readonly string[], peerId: string): boolean {
+    // DesktopConfigStore freezes each snapshot. Never cache a mutable roster.
+    if (!Object.isFrozen(ids)) return ids.includes(peerId);
+    let selected = this.selectedPeers.get(ids);
+    if (!selected) {
+      selected = new Set(ids);
+      this.selectedPeers.set(ids, selected);
+    }
+    return selected.has(peerId);
+  }
+
+  // A transport change alone does not change the listening routes. Replay
+  // only this peer's declarations, falling back to a full reconcile for a
+  // new enrollment, a degraded grant or a concurrent settings change.
+  refreshPeerConnection(peerId: string, connected: boolean, proxies: readonly OutpostModelProxyConfig[]): ProxyDeclaration[] | undefined {
+    if (this.pumpRunning || !this.listeningByPeer || !this.deps.readFederationGate().allowed) return undefined;
+    const rows = this.listeningByPeer.get(peerId) ?? [];
+    const expected = new Set(proxies.filter((proxy) => proxy.enabled !== false
+      && (proxy.allOutposts || proxy.authorizedPeerId === peerId
+        || (proxy.additionalPeerIds && this.includesPeer(proxy.additionalPeerIds, peerId))))
+      .map((proxy) => proxy.id));
+    if (expected.size !== rows.length || rows.some((row) => !expected.has(row.id))) return undefined;
+    const peer = this.deps.authorizePeer(peerId);
+    if (!peer.authorized) return undefined;
+    for (const row of rows) {
+      const entry = this.statusByProxyId.get(outpostProxyGrantId(row.id, peerId));
+      if (entry) {
+        entry.authorizedPeerConnected = connected;
+        entry.authorizedPeerLabel = peer.label;
+        entry.authorizedPeerRole = peer.role;
+      }
+    }
+    return rows;
+  }
+
+  // A single pass may contain many providers for the same peer. Never share
+  // this cache across passes or with the live request authorization callback.
+  private peerChecksForPass() {
+    const peers = new Map<string, OutpostModelProxyPeerCheck>();
+    return (id: string) => {
+      let peer = peers.get(id);
+      if (!peer) {
+        peer = this.deps.authorizePeer(id);
+        peers.set(id, peer);
+      }
+      return peer;
+    };
+  }
+
   reconcile(): Promise<OutpostModelProxyRuntimeSnapshot> {
+    this.listeningByPeer = undefined;
     // Cut revoked streams synchronously, even when the pump is waiting for
     // Secure Storage or another endpoint to bind.
     if (this.listeners.size) {
+      const checkPeer = this.peerChecksForPass();
       const allowed = new Map(this.deps.readConfigs().filter((config) => config.enabled !== false)
         .map((config) => [config.id, config]));
       const open = this.deps.readFederationGate().allowed;
@@ -256,7 +309,7 @@ export class OutpostModelProxyManager {
         listener.retainRoutes?.((route) => {
           const config = allowed.get(route.id);
           return open && config?.authorizedPeerId === route.authorizedPeerId
-            && config.upstreamUrl === route.upstreamUrl && this.deps.authorizePeer(route.authorizedPeerId).authorized;
+            && config.upstreamUrl === route.upstreamUrl && checkPeer(route.authorizedPeerId).authorized;
         });
       }
     }
@@ -286,6 +339,7 @@ export class OutpostModelProxyManager {
   }
 
   stop(): Promise<void> {
+    this.listeningByPeer = undefined;
     this.stopped = true;
     this.generation += 1;
     const superseded: Array<(snapshot: OutpostModelProxyRuntimeSnapshot) => void> = [];
@@ -390,6 +444,7 @@ export class OutpostModelProxyManager {
       return this.snapshot();
     }
 
+    const checkPeer = this.peerChecksForPass();
     const previousOrderedIds = this.orderedIds;
     const previousStatus = this.statusByProxyId;
     const configs = this.deps.readConfigs();
@@ -453,7 +508,7 @@ export class OutpostModelProxyManager {
           // Keep raw string for display while stopped/degraded.
         }
         const listenPort = config.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
-        const peer = this.deps.authorizePeer(config.authorizedPeerId);
+        const peer = checkPeer(config.authorizedPeerId);
         if (config.enabled === false) {
           nextStatus.set(config.id, makeStatus(config, listenHost, listenPort, peer, {
             state: "stopped",
@@ -489,9 +544,20 @@ export class OutpostModelProxyManager {
     const keys = new Map<string, OutpostModelProxyApiKeyLookup>();
     let batchPlaceholders: { placeholders: Record<string, string>; error?: string } | undefined;
 
+    const readBatch = this.deps.readPlaceholders?.bind(this.deps);
+    const preparePlaceholders = readBatch && (() => readBatch().catch(() => ({
+      placeholders: {}, error: "Could not prepare proxy placeholders in Secure Storage.",
+    })));
+    // When a grant disappears, retire its token even if every remaining
+    // route is disabled or unauthorized and skips the lazy read below.
+    if (preparePlaceholders && previousOrderedIds.some((id) => !validIds.has(id))) {
+      batchPlaceholders = await preparePlaceholders();
+      if (runGeneration !== this.generation) return this.snapshot();
+    }
+
     for (const config of configs) {
       const listenPort = config.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
-      const peer = this.deps.authorizePeer(config.authorizedPeerId);
+      const peer = checkPeer(config.authorizedPeerId);
       let listenHost: string;
       try {
         listenHost = validateOutpostModelProxyListenHost(config.listenHost);
@@ -531,11 +597,9 @@ export class OutpostModelProxyManager {
       }
 
       let placeholderResult: { value?: string; error?: string };
-      if (this.deps.readPlaceholders) {
+      if (preparePlaceholders) {
         if (!batchPlaceholders) {
-          batchPlaceholders = await this.deps.readPlaceholders().catch(() => ({
-            placeholders: {}, error: "Could not prepare proxy placeholders in Secure Storage.",
-          }));
+          batchPlaceholders = await preparePlaceholders();
           if (runGeneration !== this.generation) {
             return this.snapshot();
           }
@@ -799,6 +863,7 @@ export class OutpostModelProxyManager {
           byPeer.set(route.authorizedPeerId, rows);
         }
       }
+      this.listeningByPeer = byPeer;
       this.deps.sync(byPeer);
     }
     const snapshot = this.snapshot();

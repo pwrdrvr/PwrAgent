@@ -6590,7 +6590,13 @@ export class DesktopFederationRuntime {
     }
     this.declareMemberRole(connection.peerId, connection.capabilities);
     if (connection.capabilities.includes(OUTPOST_SYNC_CAPABILITY) && this.canProvisionOutpost(connection.peerId)) {
-      void this.reconcileOutpostModelProxies().catch(() => log.warn("Outpost model sync failed"));
+      const rows = this.outpostModelProxyManager.refreshPeerConnection(connection.peerId, true,
+        getDesktopSettingsService().resolveOutpostModelProxies());
+      if (rows) {
+        this.outpostSync.update(connection.peerId, rows, this.router?.getConnection(connection.peerId));
+      } else {
+        void this.reconcileOutpostModelProxies().catch(() => log.warn("Outpost model sync failed"));
+      }
     } else {
       this.scheduleOutpostModelProxyReconcileIfConfigured([connection.peerId]);
     }
@@ -6601,6 +6607,7 @@ export class DesktopFederationRuntime {
     if (activeConnection?.sendEnvelope !== connection.sendEnvelope) {
       return;
     }
+    const provisioned = connection.capabilities.includes(OUTPOST_SYNC_CAPABILITY) && this.canProvisionOutpost(connection.peerId);
     this.unregisterPeer(connection.peerId);
     this.publishPeerStatus(
       connection.peerId,
@@ -6608,6 +6615,8 @@ export class DesktopFederationRuntime {
       "Federation peer connection closed.",
     );
     this.broadcastPeerDirectory();
+    if (provisioned && this.outpostModelProxyManager.refreshPeerConnection(connection.peerId, false,
+      getDesktopSettingsService().resolveOutpostModelProxies())) return;
     this.scheduleOutpostModelProxyReconcileIfConfigured([connection.peerId]);
   }
 

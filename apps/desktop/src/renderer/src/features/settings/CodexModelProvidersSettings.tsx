@@ -517,8 +517,13 @@ function ProviderOutposts(props: {
     return () => { active = false; };
   }, [api]);
   const { mode, ids } = props.sharing;
-  const peers = selectableOutposts(health?.peers ?? [], health?.clientEnrollment?.gatewayInstanceId);
-  const listed = [...new Set([...peers.map((peer) => peer.id), ...(mode === "selected" ? ids : [])])];
+  const peers = new Map(selectableOutposts(health?.peers ?? [], health?.clientEnrollment?.gatewayInstanceId)
+    .map((peer) => [peer.id, peer]));
+  const grants = new Map(health?.outpostModelProxies
+    ?.filter((grant) => grant.id === props.proxy?.id)
+    .map((grant) => [grant.authorizedPeerId, grant]));
+  const selected = new Set(mode === "selected" ? ids : []);
+  const listed = [...new Set([...peers.keys(), ...selected])];
   return (
     <>
       <p className="codex-provider-editor__group">Outposts</p>
@@ -532,14 +537,14 @@ function ProviderOutposts(props: {
       />
       {mode === "selected" && !listed.length ? <p className="settings-field__help">Enroll an Outpost in Federation first.</p> : null}
       {mode !== "off" && listed.map((id) => {
-        const peer = peers.find((item) => item.id === id);
+        const peer = peers.get(id);
         const label = peer ? formatFederationPeerDisplayLabel(peer) : id;
-        const grant = health?.outpostModelProxies?.find((item) => item.id === props.proxy?.id && item.authorizedPeerId === id);
+        const grant = grants.get(id);
         return (
           <SettingsField key={id} layout="trailing" label={label}
             help={grant?.provisioningError ?? (grant?.state === "degraded" ? grant.actionableMessage : grant?.provisioning ?? peer?.status)}
             control={(
-              <SettingsSwitch label={label} disabled={mode === "all"} checked={mode === "all" || ids.includes(id)}
+              <SettingsSwitch label={label} disabled={mode === "all"} checked={mode === "all" || selected.has(id)}
                 onChange={(checked) => props.onChange({ mode, ids: checked ? [...ids, id] : ids.filter((value) => value !== id) })} />
             )}
           />

@@ -234,6 +234,39 @@ describe("durable host-owned Outpost model proxy lifecycle", () => {
     }
   });
 
+  it("retires all-enrolled tokens on roster removal, including the last peer", async ({ onTestFinished }) => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const peer = { label: "Docker", role: "contained" as const };
+    const peers = new Map([[AUTHORIZED_OUTPOST_ID, peer], [OTHER_OUTPOST_ID, peer]]);
+    let wire = new Map<string, ProxyDeclaration[]>();
+    const host = openHostProfile({ profileDir: path.join(rootDir, "roster"), peers, sync: (rows) => { wire = rows; } });
+    const provider = { id: "linked", name: "Linked", baseUrl: upstreamUrl };
+    await host.settings.setCodexModelProviderApiKey(provider.id, REAL_UPSTREAM_KEY);
+    await host.settings.writeConfigPatchTargeted({ models: { codex: { providers: [provider] } } });
+    await host.settings.writeConfigPatchTargeted({ federation: { outpostModelProxies: [{
+      id: "shared", name: "Shared", allOutposts: true, authorizedPeerId: "",
+      codexProviderId: provider.id, upstreamUrl: "", listenPort: await allocateFreePort(),
+    }, {
+      id: "paused", name: "Paused", enabled: false, authorizedPeerId: AUTHORIZED_OUTPOST_ID, upstreamUrl,
+    }] } });
+    await host.manager.reconcile();
+    const first = wire.get(AUTHORIZED_OUTPOST_ID)![0]!.placeholder;
+    const second = wire.get(OTHER_OUTPOST_ID)![0]!.placeholder;
+    peers.delete(AUTHORIZED_OUTPOST_ID);
+    const removed = await measureSqliteWrites(() => host.manager.reconcile());
+    expect(wire.get(OTHER_OUTPOST_ID)![0]!.placeholder).toBe(second);
+    peers.clear();
+    const last = await measureSqliteWrites(() => host.manager.reconcile());
+    expectSqliteWriteBudget({ scenario: "outpost-grant-retire", note: "Retire one dynamic grant", writes: removed.writes });
+    expectSqliteWriteBudget({ scenario: "outpost-grant-retire-last", note: "Retire the final dynamic grant", writes: last.writes });
+    peers.set(AUTHORIZED_OUTPOST_ID, peer);
+    peers.set(OTHER_OUTPOST_ID, peer);
+    await host.manager.reconcile();
+    expect(wire.get(AUTHORIZED_OUTPOST_ID)![0]!.placeholder === first).toBe(false);
+    expect(wire.get(OTHER_OUTPOST_ID)![0]!.placeholder === second).toBe(false);
+  });
+
   it("shares a linked provider, persists isolated grants, refreshes only managed rows and revokes one peer", async () => {
     const a = AUTHORIZED_OUTPOST_ID;
     const b = OTHER_OUTPOST_ID;
