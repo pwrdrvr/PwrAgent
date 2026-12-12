@@ -65,6 +65,7 @@ import {
 } from "@pwragent/shared/contracts/agent";
 import { type ThreadMaintenanceRules } from "@pwragent/shared/thread-maintenance";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import { messagingSourceDenialMessage } from "../agent-tools/app-management-authorization";
 import type {
   PwrAgentFederatedThreadInspectionResult,
   PwrAgentFederatedThreadMutationHandler,
@@ -1648,7 +1649,7 @@ export class ThreadInspectionTools {
           tool: "mutate_thread",
           arguments: { ...args, includeRemote: true },
         });
-        if (denied) return threadInspectionFailure("forbidden", `Missing permission: ${denied}.`);
+        if (denied) return threadInspectionFailure("forbidden", messagingSourceDenialMessage(denied) ?? `Missing permission: ${denied}.`);
       }
       try {
         remoteOwner = await this.federatedThreadMutationHandler({
@@ -2866,7 +2867,7 @@ export class ThreadInspectionTools {
             threadId: target.threadId,
             status: "failed",
             code: "forbidden",
-            reason: `Missing permission: ${implicitRemoteDenied}.`,
+            reason: messagingSourceDenialMessage(implicitRemoteDenied) ?? `Missing permission: ${implicitRemoteDenied}.`,
           };
           continue;
         }
