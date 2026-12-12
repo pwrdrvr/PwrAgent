@@ -9,7 +9,7 @@ import {
   ArchiveSettledMenu,
   SidebarArchiveSettledOverlays,
   useSidebarArchiveSettled,
-} from "../../features/navigation/ArchiveSettledDialog";
+} from "../../features/navigation/ArchiveSettledMenu";
 import { ReactionPicker } from "../../features/navigation/ReactionPicker";
 import { SidebarSearchPopup } from "../../features/navigation/SidebarSearchPopup";
 import { SidebarViewMenu } from "../../features/navigation/SidebarViewMenu";
@@ -428,12 +428,7 @@ describe("Sidebar & navigation UI interaction invariants", () => {
           >
             Settled
           </div>
-          <SidebarArchiveSettledOverlays
-            controller={controller}
-            loadedThreads={[]}
-            canArchive={() => true}
-            archive={async () => 0}
-          />
+          <SidebarArchiveSettledOverlays controller={controller} />
         </div>
       );
     }

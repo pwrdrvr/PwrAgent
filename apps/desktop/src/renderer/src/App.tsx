@@ -122,10 +122,10 @@ import { useThreadHandoffTransfers } from "./features/federation/useThreadHandof
 import { flyBetween } from "./lib/fly-between";
 import { ContinueAfterDialog } from "./features/thread-dependencies/ContinueAfterDialog";
 import { ThreadMaintenanceDialog } from "./features/maintenance/ThreadMaintenanceDialog";
-import { ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
+import { ArchiveSettledLauncherContext, ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
 import { ThreadMaintenanceMinimizedNotice } from "./features/maintenance/ThreadMaintenanceMinimizedNotice";
 import { useThreadMaintenanceSession } from "./features/maintenance/thread-maintenance-session";
-import { useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
+import { threadMaintenanceAccess, useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
 import {
   ThreadDependencyIndicatorsContext,
   useThreadDependencyIndicators,
@@ -3135,11 +3135,13 @@ function DesktopAppShell(props: {
   // the dialog's Close or the notice's Discard ends it.
   const threadMaintenance = useThreadMaintenanceSession();
   const launchThreadMaintenance = threadMaintenance.launch;
-  const canMaintainThreads = Boolean(desktopApi?.scanThreadMaintenance) && !readRendererFederationTarget();
+  // A remote window runs the sidebar's Archive Settled alone, on the peer.
+  const maintenanceAccess = threadMaintenanceAccess(Boolean(desktopApi?.scanThreadMaintenance));
+  const { canMaintainThreads } = maintenanceAccess;
   // Archive Settled runs as part of Thread Maintenance. Its run lives in
   // App, so closing, minimizing or changing tabs never drops one still archiving.
   const settledRun = useThreadMaintenanceArchiveSettled(
-    threadMaintenance, canMaintainThreads, navigation, windowBackendSummaries.backends, remoteSidebarBackends);
+    threadMaintenance, maintenanceAccess, navigation, windowBackendSummaries.backends, remoteSidebarBackends);
   const { openThreadMaintenance } = settledRun;
   useEffect(() => {
     if (!canMaintainThreads || !desktopApi?.onOpenThreadMaintenanceRequested) return;
@@ -4453,6 +4455,7 @@ function DesktopAppShell(props: {
       <ThreadProviderCatalogsContext.Provider value={threadProviderCatalogs}>
       <ThreadHandoffBandContext.Provider value={threadHandoffBand}>
       <ThreadMaintenanceLauncherContext.Provider value={canMaintainThreads ? openThreadMaintenance : undefined}>
+      <ArchiveSettledLauncherContext.Provider value={settledRun.openArchiveSettled}>
       <TranscriptLinkProvider
         localInstanceId={liveFederationHealth?.instanceId}
         activeThread={navigation.selectedThread}
@@ -4523,6 +4526,7 @@ function DesktopAppShell(props: {
             hibernationPolicy={settings.snapshot?.worktrees?.hibernate}
             {...(threadMaintenance.session.projectKey ? { projectKey: threadMaintenance.session.projectKey } : {})}
             settled={settledRun.dialogSettled}
+            settledOnly={settledRun.settledOnly}
             minimized={threadMaintenance.session.minimized}
             onMinimize={threadMaintenance.minimize}
             onStatus={threadMaintenance.report}
@@ -5261,6 +5265,7 @@ function DesktopAppShell(props: {
 
         {todoFullAccessRiskDialog}
       </TranscriptLinkProvider>
+      </ArchiveSettledLauncherContext.Provider>
       </ThreadMaintenanceLauncherContext.Provider>
       </ThreadHandoffBandContext.Provider>
       </ThreadProviderCatalogsContext.Provider>

@@ -511,20 +511,28 @@ export async function discoverArchiveSettledPlan(params: {
 }
 
 /**
- * Whether a local window may archive a thread, by the sidebar's own rule:
- * the thread's backend is available and can archive, and a peer's thread
- * needs a connected peer that grants turn control. Thread Maintenance runs
- * only in a local window, so there is no window target to compare.
+ * Whether a window may archive a thread, by the sidebar's own rule: the
+ * thread's backend is available and can archive, and a peer's thread needs a
+ * connected peer that grants turn control.
+ *
+ * A window fronting a peer (`windowInstanceId`) is that peer's sidebar: its
+ * own threads use `backends`, which are the peer's, and `remoteBackends`
+ * never lists the peer. As in the sidebar's archive menu there, no thread
+ * waits on a turn-control grant.
  */
 export function settledThreadArchivable(
   backends: readonly BackendSummary[],
   remoteBackends?: ReadonlyMap<string, readonly BackendSummary[]>,
+  windowInstanceId?: string,
 ): (thread: NavigationThreadSummary) => boolean {
   return (thread) => {
     const target = thread.federation?.ref.target;
-    const owned = target?.scope === "remote" ? remoteBackends?.get(target.instanceId) ?? [] : backends;
+    const owned = target?.scope === "remote" && target.instanceId !== windowInstanceId
+      ? remoteBackends?.get(target.instanceId) ?? []
+      : backends;
     const archivable = owned.some((backend) =>
       backend.kind === thread.source && backend.available && backend.capabilities.archiveThread === true);
+    if (windowInstanceId !== undefined) return archivable;
     return archivable && (!thread.federation
       || (thread.federation.peerStatus === "connected" && thread.federation.capabilities?.includes("turn_control") === true));
   };
