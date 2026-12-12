@@ -1,6 +1,5 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
-import fc from "fast-check";
 import { useState, type ReactElement } from "react";
 import { afterEach, expect, it } from "vitest";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
@@ -21,6 +20,11 @@ import { FactoryViewBar } from "../FactoryViewBar";
  * components one key per act(), with each key delivered to whatever element
  * holds DOM focus, the way a browser delivers it. The assertions read
  * document.activeElement, not :focus-visible.
+ *
+ * Generated key sequences run on the pure core, nextRovingIndex, in
+ * lib/__tests__/roving-index.property.test.ts; mounting a tree per generated
+ * run is too slow for CI. These fixed sequences check that each component
+ * wires that core to focus, tab stops and selection.
  */
 
 afterEach(cleanup);
@@ -39,8 +43,6 @@ interface Widget {
 }
 
 type Command = { kind: "key"; key: string } | { kind: "click"; index: number };
-
-const KEYS = ["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown", "Home", "End", "a", "Enter"] as const;
 
 /** The reference model: where selection and focus go for one key. */
 function modelKey(orientation: Orientation, count: number, current: number, key: string): number {
@@ -230,22 +232,7 @@ const WIDGETS: readonly Widget[] = [
   },
 ];
 
-const commandArb: fc.Arbitrary<Command> = fc.oneof(
-  { weight: 5, arbitrary: fc.record({ kind: fc.constant("key" as const), key: fc.constantFrom(...KEYS) }) },
-  { weight: 1, arbitrary: fc.record({ kind: fc.constant("click" as const), index: fc.nat({ max: 5 }) }) },
-);
-
 for (const widget of WIDGETS) {
-  it(`${widget.name} follow the roving model for every key sequence`, () => {
-    fc.assert(
-      fc.property(fc.array(commandArb, { minLength: 1, maxLength: 16 }), (commands) => {
-        cleanup();
-        replay(widget, commands);
-      }),
-      { numRuns: 5 },
-    );
-  });
-
   // Committed counterexample: on the pre-fix bar the first Right Arrow left
   // focus and selection on the first member (no arrow handling at all).
   it(`${widget.name} wrap both ends and jump with Home and End`, () => {
@@ -258,6 +245,20 @@ for (const widget of WIDGETS) {
       { kind: "key", key: "ArrowLeft" },
       { kind: "key", key: "ArrowDown" },
       { kind: "key", key: "a" },
+    ]);
+  });
+
+  // A pointer pick moves the tab stop too, so the next key roves from the
+  // clicked member rather than from the last key's.
+  it(`${widget.name} rove from a clicked member`, () => {
+    replay(widget, [
+      { kind: "click", index: widget.count - 1 },
+      { kind: "key", key: "ArrowRight" },
+      { kind: "click", index: 1 },
+      { kind: "key", key: "ArrowLeft" },
+      { kind: "key", key: "Enter" },
+      { kind: "key", key: "End" },
+      { kind: "key", key: "ArrowUp" },
     ]);
   });
 }

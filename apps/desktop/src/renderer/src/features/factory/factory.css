@@ -6032,6 +6032,12 @@
   outline: none;
 }
 
+/* A narrow-window detail pane takes focus when the Queue opens it, like the
+   drawer title above; it is a landing point, not a control. */
+.factory-split > .factory-drawer[tabindex="-1"]:focus {
+  outline: none;
+}
+
 .factory-drawer-v3__tools {
   margin-left: auto;
   display: flex;

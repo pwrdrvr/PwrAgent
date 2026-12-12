@@ -2912,6 +2912,35 @@ function FactoryWorkspace(props: {
     ? "list"
     : narrowPane ?? (queueIsEmpty && activeSetupStepPane !== undefined ? "detail" : "list");
 
+  // At ≤760px the Queue and the detail take turns in one column, and the
+  // hidden side is display:none, so it cannot keep focus. Opening a detail
+  // from the Queue focuses the detail; going back returns focus to the Queue
+  // control that opened it, or to the selected row.
+  const splitRef = useRef<HTMLDivElement>(null);
+  const detailPaneRef = useRef<HTMLElement>(null);
+  const railFocusRef = useRef<HTMLElement | null>(null);
+  const shownNarrowPane = narrow && homeView === "queue" ? effectiveNarrowPane : undefined;
+  const prevShownNarrowPaneRef = useRef(shownNarrowPane);
+  useLayoutEffect(() => {
+    const previous = prevShownNarrowPaneRef.current;
+    prevShownNarrowPaneRef.current = shownNarrowPane;
+    const split = splitRef.current;
+    if (!split || shownNarrowPane === undefined || previous === shownNarrowPane) return;
+    const rail = split.querySelector<HTMLElement>("[data-testid='factory-queue-rail']");
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body;
+    if (shownNarrowPane === "detail") {
+      if (!focusLost && !(rail && rail.contains(active))) return;
+      (detailPaneRef.current ?? titleRef.current)?.focus({ preventScroll: true });
+      return;
+    }
+    if (!focusLost && !(split.contains(active) && !(rail && rail.contains(active)))) return;
+    const origin = railFocusRef.current;
+    const selectedRow = activeQueueItem ? rowRefs.current[activeQueueItem.id] : undefined;
+    const target = origin?.isConnected && rail?.contains(origin) ? origin : selectedRow;
+    target?.focus({ preventScroll: true });
+  }, [activeQueueItem, shownNarrowPane]);
+
   const handleSelectScope = useCallback((nextScope: "all" | string) => {
     const picked = props.pickerProjects.find((p) => p.key === nextScope);
     if (picked?.requiresRegistration && !picked.tracked) {
@@ -4156,7 +4185,16 @@ function FactoryWorkspace(props: {
 
         <div className="factory-v3-body">
           {homeView === "queue" ? (
-            <div className="factory-split" data-narrow-pane={narrow ? effectiveNarrowPane : undefined}>
+            <div
+              ref={splitRef}
+              className="factory-split"
+              data-narrow-pane={narrow ? effectiveNarrowPane : undefined}
+              onFocus={(event) => {
+                // The Queue control the operator last stood on, to return to.
+                const target = event.target as HTMLElement;
+                if (target.closest("[data-testid='factory-queue-rail']")) railFocusRef.current = target;
+              }}
+            >
               <FactoryQueueRail
                 partition={partition}
                 showRepo={hasMultipleVisibleRepos}
@@ -4276,7 +4314,7 @@ function FactoryWorkspace(props: {
                 />
               ) : null}
               {activeSelectedReceipt ? (
-                <section className="factory-drawer" aria-label="Action progress">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Action progress" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <div className="factory-setup-step">
                       <header className="factory-setup-step__head">
@@ -4321,7 +4359,7 @@ function FactoryWorkspace(props: {
                   </div>
                 </section>
               ) : activeSelectedProblem ? (
-                <section className="factory-drawer" aria-label="Problem details">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Problem details" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <FactoryProblemDetail
                       problem={activeSelectedProblem}
@@ -4397,7 +4435,7 @@ function FactoryWorkspace(props: {
                   </div>
                 </section>
               ) : activeSetupStepPane && primaryProject && guided.setupReceipt && guided.setupPlan ? (
-                <section className="factory-drawer" aria-label="Factory setup">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Factory setup" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <FactorySetupStepPane
                       key={primaryProject.key}

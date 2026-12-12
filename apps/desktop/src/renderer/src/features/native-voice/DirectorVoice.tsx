@@ -348,6 +348,10 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
   const { controller, view } = useNativeVoice(props.api);
   const [shown, setShown] = useState<ShownDirectorVoice>();
   const closing = useRef(false);
+  // A Retry waits for main to acknowledge the stuck session's stop before it
+  // starts again. Close, or the panel going away, cancels that start.
+  const pendingRetry = useRef<object | undefined>(undefined);
+  useEffect(() => () => { pendingRetry.current = undefined; }, []);
   useEffect(() => controller.subscribe((next) => {
     const live = next.mode === "director" && isVoiceActive(next) && next.sessionId !== undefined;
     if (live) {
@@ -381,6 +385,7 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
       // Another session (thread voice) is open: starting again would be refused.
       otherVoiceActive={isVoiceActive(view)}
       onClose={() => {
+        pendingRetry.current = undefined;
         if (shown.endedAt !== undefined) {
           setShown(undefined);
           return;
@@ -390,6 +395,18 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
       }}
       onEnd={() => {
         if (view.status !== "stopping") void controller.stop("end-button");
+      }}
+      onRetry={() => {
+        const retry = {};
+        pendingRetry.current = retry;
+        void controller.stop("retry-button").then(() => {
+          // Closed meanwhile, or a newer Retry owns the restart; and never
+          // toggle off a session something else started in the meantime.
+          if (pendingRetry.current !== retry) return;
+          pendingRetry.current = undefined;
+          if (isVoiceActive(controller.getView())) return;
+          return toggleDirectorVoice(props.api, controller);
+        });
       }}
       sessionId={shown.view.sessionId}
       view={shown.endedAt === undefined ? shown.view : { ...shown.view, status: "idle", muted: false }}
@@ -444,13 +461,15 @@ function DirectorVoiceState({ action, controller, ended, view }: {
 const PANEL_TOOLTIP_CLASS = "viewport-tooltip director-voice-panel__tooltip";
 
 function OpenDirectorVoicePanel({
-  api, controller, desktopApi, dock, endedAt, factoryFocus, focus, launchpad, onClose, onEnd, onOpenSettings, otherVoiceActive, sessionId, view,
+  api, controller, desktopApi, dock, endedAt, factoryFocus, focus, launchpad, onClose, onEnd, onOpenSettings, onRetry, otherVoiceActive, sessionId, view,
 }: DirectorVoicePanelProps & {
   controller: NativeVoiceController;
   endedAt?: number;
   onClose: () => void;
   /** Ends the session and keeps the panel, with its transcript. */
   onEnd: () => void;
+  /** Ends a stuck session and starts a fresh one, unless the panel closes first. */
+  onRetry: () => void;
   otherVoiceActive: boolean;
   sessionId: string;
   view: VoiceView;
@@ -596,7 +615,7 @@ function OpenDirectorVoicePanel({
             type="button"
             onClick={(event) => {
               retryHadFocus.current = event.currentTarget === document.activeElement;
-              void controller.stop("retry-button").then(() => toggleDirectorVoice(api, controller));
+              onRetry();
             }}
           >
             Retry

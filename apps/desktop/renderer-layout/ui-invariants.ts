@@ -1266,10 +1266,12 @@ function prefixRect(prefix: string, rect: DOMRect): Record<string, number> {
 type PaintedTextRun = { node: Text; owner: Element; rect: DOMRect };
 
 /**
- * Text runs the operator can actually see: one rect per line box, kept only
- * when the topmost element at its centre is the run's own element. Runs
- * hidden under an overlay, outside the viewport or scrolled out of a clipped
- * lane drop out, so two runs that both survive are painted in the same layer.
+ * Text runs the operator can actually see: one rect per line box, kept when
+ * the run's own element is hit at its centre with nothing opaque painted
+ * above it. A transparent sibling above it, such as another label drawn over
+ * it, does not hide its glyphs, so both runs stay and the pair is compared.
+ * Runs under an opaque overlay, outside the viewport or scrolled out of a
+ * clipped lane (hit-testing respects the clip) drop out.
  */
 function paintedTextRuns(root: Element, ignoreSelector?: string): PaintedTextRun[] {
   const runs: PaintedTextRun[] = [];
@@ -1286,12 +1288,48 @@ function paintedTextRuns(root: Element, ignoreSelector?: string): PaintedTextRun
       const x = rect.left + rect.width / 2;
       const y = rect.top + rect.height / 2;
       if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) continue;
-      const hit = document.elementFromPoint(x, y);
-      if (!hit || !(hit === owner || owner.contains(hit) || hit.contains(owner))) continue;
+      if (!paintedAt(owner, x, y)) continue;
       runs.push({ node, owner, rect });
     }
   }
   return runs;
+}
+
+/**
+ * Walks the hit-test stack at a point from the top: reaching the owner's own
+ * layer (itself, a descendant, or an ancestor when it takes no pointer
+ * events) means its text is painted; an unrelated opaque element first means
+ * it is covered.
+ */
+function paintedAt(owner: Element, x: number, y: number): boolean {
+  for (const hit of document.elementsFromPoint(x, y)) {
+    if (hit === owner || owner.contains(hit) || hit.contains(owner)) return true;
+    if (occludes(hit)) return false;
+  }
+  return false;
+}
+
+/** Whether an element paints over what lies beneath it at a point. */
+function occludes(element: Element): boolean {
+  if (
+    element instanceof HTMLImageElement
+    || element instanceof HTMLCanvasElement
+    || element instanceof HTMLVideoElement
+  ) {
+    return true;
+  }
+  const style = getComputedStyle(element);
+  if (Number(style.opacity) < 0.5) return false;
+  return style.backgroundImage !== "none" || colorAlpha(style.backgroundColor) >= 0.5;
+}
+
+/** The alpha of a computed color: rgb()/rgba() commas or the modern `/ alpha` form. */
+function colorAlpha(color: string): number {
+  if (color === "transparent") return 0;
+  const slash = /\/\s*([\d.]+)(%?)\s*\)$/.exec(color);
+  if (slash) return slash[2] ? Number(slash[1]) / 100 : Number(slash[1]);
+  const rgba = /^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)$/.exec(color);
+  return rgba ? Number(rgba[1]) : 1;
 }
 
 function describeRun(run: PaintedTextRun): string {

@@ -767,3 +767,38 @@ it("offers Retry and Voice settings once director voice has been connecting for 
     vi.useRealTimers();
   }
 });
+
+// Rule (PWR-549 P2-10): Close is final. Closing the panel while a Retry is
+// still waiting for main to acknowledge the stuck session's stop cancels the
+// Retry: no fresh session starts and the panel stays closed.
+it("cancels a pending Retry when the panel is closed before the stop is acknowledged", async () => {
+  const f = voiceFixture();
+  vi.mocked(f.api.startNativeVoice).mockImplementationOnce(() => new Promise(() => {}));
+  let acknowledgeStop!: () => void;
+  vi.mocked(f.api.stopNativeVoice).mockImplementationOnce(() => new Promise<void>((resolve) => { acknowledgeStop = resolve; }));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    render(<DirectorVoicePanel api={f.api} />);
+    await act(async () => {
+      void toggleDirectorVoice(f.api, f.owner);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(DIRECTOR_VOICE_SLOW_CONNECT_MS); });
+    const panel = directorPanel()!;
+    await act(async () => {
+      fireEvent.click(within(panel).getByRole("button", { name: "Retry" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(f.api.stopNativeVoice).toHaveBeenCalledOnce();
+    fireEvent.click(within(panel).getByRole("button", { name: "Close director voice" }));
+    await act(async () => {
+      acknowledgeStop();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(f.api.startNativeVoice).toHaveBeenCalledOnce();
+    expect(directorPanel()).toBeNull();
+    expect(f.owner.getView().status).toBe("idle");
+  } finally {
+    vi.useRealTimers();
+  }
+});

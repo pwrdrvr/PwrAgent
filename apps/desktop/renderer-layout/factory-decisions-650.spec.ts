@@ -138,6 +138,27 @@ test.describe("Factory decision surfaces at 650px", () => {
     await expectNoAxeViolations(page, "action-receipt");
   });
 
+  // Rule: at 650px the Queue and the detail take turns, and the hidden side
+  // is display:none. Opening a detail from the Queue moves focus into it, and
+  // Back returns focus to the Queue row that opened it, never to <body>.
+  test("the narrow Queue hands focus to the detail it opens and takes it back on Back", async ({ page }) => {
+    await open(page, "&local=1&stall=1");
+    const back = page.getByTestId("factory-narrow-back");
+    if (await back.isVisible()) await back.click();
+    const row = page.getByTestId("factory-problem-row").first();
+    await row.focus();
+    await page.keyboard.press("Enter");
+    await settle(page);
+    await expect(page.getByTestId("factory-problem-detail")).toBeVisible();
+    await expect(page.getByTestId("factory-queue-rail")).toBeHidden();
+    await expect(page.locator("section.factory-drawer[aria-label='Problem details']")).toBeFocused();
+    await back.focus();
+    await page.keyboard.press("Enter");
+    await settle(page);
+    await expect(page.getByTestId("factory-queue-rail")).toBeVisible();
+    await expect(row).toBeFocused();
+  });
+
   test("batch preparation is a bounded list with a count and a pinned confirm", async ({ page }) => {
     await open(page, "&local=1&spec=1");
     await page.locator("[data-testid='factory-views'] [role='tab']", { hasText: "Board" }).click();
@@ -209,5 +230,48 @@ test.describe("Factory decision surfaces at 650px", () => {
       primary: "section[aria-label='Director voice'] button[aria-label='End director voice']",
     });
     await expectNoAxeViolations(page, "docked-voice");
+  });
+
+  // Kill power for the text-overlap oracle: two transparent sibling labels
+  // drawn over each other must fail it, though the upper one is the topmost
+  // element at both centres. An opaque cover between them hides the lower
+  // label, so that pair is not a collision.
+  test("the text-overlap oracle catches sibling labels painted over each other", async ({ page }) => {
+    await open(page, "");
+    await page.locator(".factory-rail-row:has(.factory-rail-row__num) .factory-rail-row__select").first().click();
+    await settle(page);
+    await expect(page.getByTestId("factory-decision-drawer")).toBeVisible();
+    const probe = async (covered: boolean) => {
+      await page.evaluate((withCover) => {
+        document.getElementById("overlap-probe")?.remove();
+        const wrapper = document.createElement("div");
+        wrapper.id = "overlap-probe";
+        wrapper.style.cssText = "position: fixed; top: 240px; left: 40px; z-index: 9999;";
+        const label = (text: string) => {
+          const span = document.createElement("span");
+          span.textContent = text;
+          span.style.cssText = "position: absolute; top: 0; left: 0; white-space: nowrap;";
+          return span;
+        };
+        wrapper.append(label("Overlap probe lower"));
+        if (withCover) {
+          const cover = document.createElement("div");
+          cover.style.cssText = "position: absolute; top: -4px; left: -4px; width: 320px; height: 32px; background: rgb(255, 255, 255);";
+          wrapper.append(cover);
+        }
+        wrapper.append(label("Overlap probe upper"));
+        document.querySelector("[data-testid='factory-decision-drawer']")!.append(wrapper);
+      }, covered);
+      const result = await page.evaluate(() => window.factoryInvariants!.checkDecisionSheet({
+        surface: "overlap-probe",
+        root: "[data-testid='factory-decision-drawer']",
+        primary: "[data-testid='factory-decision-drawer'] .button--primary",
+      }));
+      return result.violations.filter((violation) => violation.invariant === "text-overlap"
+        && violation.target.includes("Overlap probe lower")
+        && violation.target.includes("Overlap probe upper"));
+    };
+    expect(await probe(false), "overlapping sibling labels").toHaveLength(1);
+    expect(await probe(true), "a label hidden under an opaque cover").toEqual([]);
   });
 });
