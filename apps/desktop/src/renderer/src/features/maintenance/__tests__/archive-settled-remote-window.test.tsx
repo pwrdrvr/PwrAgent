@@ -1,4 +1,4 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationCapability, FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
@@ -8,7 +8,12 @@ import type { DesktopApi } from "../../../lib/desktop-api";
 import { useThreadNavigation } from "../../../lib/useThreadNavigation";
 import { ARCHIVE_SETTLED_AGE_OPTIONS } from "../../navigation/archive-settled";
 import { archiveSettledStatus } from "../ArchiveSettledView";
-import { useThreadMaintenanceSession } from "../thread-maintenance-session";
+import {
+  useThreadMaintenanceSession,
+  type ThreadMaintenanceSessionController,
+  type ThreadMaintenanceSessionStatus,
+} from "../thread-maintenance-session";
+import { ThreadMaintenanceMinimizedNotice } from "../ThreadMaintenanceMinimizedNotice";
 import { threadMaintenanceAccess, useThreadMaintenanceArchiveSettled } from "../useArchiveSettledRun";
 
 /**
@@ -158,5 +163,34 @@ describe("Archive Settled session in a peer's window", () => {
     expect(hook.result.current.session.session).toBeDefined();
     act(() => hook.result.current.session.restore());
     expect(hook.result.current.session.session?.minimized).toBe(false);
+  });
+});
+
+// A peer's window has no File → Thread Maintenance…, and a sidebar launch
+// reopens a session only while it scans or runs. Otherwise it starts a new
+// search, so the hidden notice must not promise to come back.
+describe("Archive Settled notice in a peer's window", () => {
+  function controller(status: ThreadMaintenanceSessionStatus): ThreadMaintenanceSessionController {
+    return {
+      session: { id: 1, minimized: true, noticeHidden: false, settled: { compact: true } },
+      status,
+      report: () => {}, launch: () => {}, expand: () => {}, minimize: () => {},
+      restore: () => {}, hideNotice: () => {}, discard: () => {},
+    };
+  }
+
+  it.each<[ThreadMaintenanceSessionStatus["phase"], string]>([
+    ["scanning", "Hide this notice; Archive Settled in the sidebar reopens the session"],
+    ["running", "Hide this notice; Archive Settled in the sidebar reopens the session"],
+    ["threads", "Hide this notice; Archive Settled in the sidebar starts a new search"],
+    ["finished", "Hide this notice; Archive Settled in the sidebar starts a new search"],
+  ])("labels hiding a %s session by what the sidebar will do", (phase, label) => {
+    render(<ThreadMaintenanceMinimizedNotice controller={controller({ phase, settled: true })} settledOnly />);
+    expect(screen.getByRole("button", { name: label })).toBeTruthy();
+  });
+
+  it("keeps the local window's File menu promise", () => {
+    render(<ThreadMaintenanceMinimizedNotice controller={controller({ phase: "finished", settled: true })} />);
+    expect(screen.getByRole("button", { name: "Hide this notice; File → Thread Maintenance… reopens the session" })).toBeTruthy();
   });
 });
