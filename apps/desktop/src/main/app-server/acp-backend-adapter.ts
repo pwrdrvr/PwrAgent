@@ -73,7 +73,6 @@ import { pwragentToolSkipsAgentApproval } from "./acp-host-tool-approval";
 import { CALL_PWRAGENT_TOOL, readPwrAgentCallTarget } from "../agent-tools/antigravity-mcp-catalog";
 import { PlanLimitStore } from "./plan-limit-store";
 import { antigravityModelPool, quotaDeadlineForPool } from "@pwragent/shared/acp-quota";
-import { acpAssistantTextError } from "../acp/acp-assistant-text-error";
 import { AcpQuotaHolds, acpQuotaDelayMs, antigravityLimitPool, recoveredAntigravityQuotaPools, type AcpPromptQuotaObserver, type AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
 import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
 import {
@@ -4138,6 +4137,7 @@ export class AcpBackendAdapter {
       if (this.closed) throw new Error("ACP backend adapter is closed");
       const result = await runAcpEphemeralPrompt(run.transport, {
         ...request,
+        backend,
         allowPrompt: (model) => {
           this.assertQuotaAvailable(backend, undefined, model);
           if (request.allowPrompt?.() === false) return false;
@@ -4145,8 +4145,6 @@ export class AcpBackendAdapter {
           return true;
         },
       });
-      const error = acpAssistantTextError(backend, result.text);
-      if (error) throw error;
       const until = observeQuota?.({ text: result.text });
       if (until !== undefined) throw new Error(`Provider quota exhausted. Try again at ${new Date(until).toISOString()}.`);
       return result;

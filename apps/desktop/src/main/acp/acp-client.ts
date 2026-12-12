@@ -115,7 +115,7 @@ import { AcpClientRequestHandler } from "./acp-client-request-handler.js";
 import { AcpClientTerminalHost } from "./acp-client-terminals.js";
 import type { AcpMcpBridge } from "./acp-mcp-bridge.js";
 import { isAntigravitySteerableVersion } from "./acp-agent-capabilities.js";
-import { acpAssistantTextError } from "./acp-assistant-text-error.js";
+import { AcpAssistantTextError, AcpHelperReply, acpAssistantTextError } from "./acp-assistant-text-error.js";
 import type { AcpPromptQuotaObserver } from "./acp-quota-holds.js";
 import {
   normalizeGrokBillingStatus,
@@ -517,7 +517,7 @@ type AcpSessionMetadataUpdateOptions = {
 
 type AcpSuppressedControlPrompt = {
   fallbackOutputText?: string;
-  finalTextChunks: string[];
+  reply: AcpHelperReply;
   model?: string;
   tokenUsage?: AcpTokenUsage;
 };
@@ -3451,7 +3451,7 @@ export class AcpAgentClient {
         ?.acpRuntime,
     );
     const suppression: AcpSuppressedControlPrompt = {
-      finalTextChunks: [],
+      reply: new AcpHelperReply(),
       ...(selectedModel ? { model: selectedModel } : {}),
     };
     this.suppressedControlPromptSessions.set(protocolSessionId, suppression);
@@ -3475,9 +3475,9 @@ export class AcpAgentClient {
         );
         suppression.model = promptUsage.model ?? suppression.model;
       }
-      const text = suppression.finalTextChunks.join("").trim() || suppression.fallbackOutputText?.trim() || "";
+      const text = suppression.reply.text.trim() || suppression.fallbackOutputText?.trim() || "";
       if (!promptWasCancelled(result)) {
-        const error = acpAssistantTextError(this.options.backendId, text);
+        const error = acpAssistantTextError(this.options.backendId, suppression.reply.finalMessage || text);
         if (error) throw error;
         observeQuota?.({ text });
       }
@@ -3947,11 +3947,11 @@ export class AcpAgentClient {
       if (updateKind === "agent_message_chunk") {
         const text = readUpdateText(update);
         if (text) {
-          suppressedControlPrompt.finalTextChunks.push(text);
+          suppressedControlPrompt.reply.append(update, text);
         }
       } else if (
         updateKind === "turn_finished" &&
-        suppressedControlPrompt.finalTextChunks.length === 0
+        !suppressedControlPrompt.reply.text
       ) {
         const text = readUpdateText(update);
         if (text) {
@@ -6622,7 +6622,7 @@ export class AcpAgentClient {
     if (metadata) {
       this.options.store.upsertSession({
         ...metadata,
-        lastError: message,
+        lastError: error instanceof AcpAssistantTextError ? error.sessionMessage : message,
         status: "idle",
         updatedAt: Math.max(metadata.updatedAt, receivedAt),
       });

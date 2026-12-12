@@ -1204,14 +1204,14 @@ describe("AcpBackendAdapter", () => {
     });
   });
 
-  function antigravityErrorFixture(version: string) {
+  function antigravityErrorFixture(version: string, boundary: "newline" | "message" | "chunk" = "newline") {
     const backend = "acp:antigravity" as const;
     const agent = buildAntigravityQuotaAgent("/fixture/agy");
     const root = mkdtempSync(path.join(os.tmpdir(), "agy-error-"));
     onTestFinished(() => rm(root, { recursive: true, force: true }));
     const sessions = new Map<string, AcpSessionMetadata>();
     const prompt = "Inspect the changes";
-    const partial = "I checked the first file.\n";
+    const partial = boundary === "newline" ? "I checked the first file.\n" : "I checked the first file.";
     const warning = "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
     const terminals: AgentEvent["notification"][] = [];
     const terminal = Promise.withResolvers<void>();
@@ -1231,9 +1231,15 @@ describe("AcpBackendAdapter", () => {
             sessionUpdate: "user_message_chunk", content: { type: "text", text: prompt },
           });
         }
-        for (const text of [partial, warning.slice(0, 10), warning.slice(10)]) {
+        for (const [index, text] of [partial, warning.slice(0, 10), warning.slice(10)].entries()) {
           transport.emitSessionUpdate("session-1", {
+            messageId: boundary === "message" && index > 0 ? "diagnostic" : "reply",
             sessionUpdate: "agent_message_chunk", content: { type: "text", text },
+          });
+        }
+        if (boundary === "message") {
+          transport.emitSessionUpdate("session-1", {
+            sessionUpdate: "agent_message_chunk", messageId: "trailing", content: { type: "text", text: "\n" },
           });
         }
         return method === "session/prompt" ? { stopReason: "end_turn" } : {};
@@ -1262,18 +1268,27 @@ describe("AcpBackendAdapter", () => {
     return { backend, root, prompt, partial, warning, makeAdapter, sessions, terminals, settled: terminal.promise };
   }
 
-  it.each(["control", "ephemeral"])("rejects an Antigravity inline API error from a %s prompt", async (kind) => {
-    const { backend, root, prompt, warning, makeAdapter } = antigravityErrorFixture("1.5.20");
+  it.each([
+    ["control", "newline"], ["control", "message"], ["control", "chunk"],
+    ["ephemeral", "newline"], ["ephemeral", "message"], ["ephemeral", "chunk"],
+  ] as const)("classifies Antigravity %s errors at a %s boundary", async (kind, boundary) => {
+    const { backend, root, prompt, partial, warning, makeAdapter } = antigravityErrorFixture("1.5.20", boundary);
     const adapter = makeAdapter();
     try {
-      if (kind === "ephemeral") {
-        await expect(adapter.runEphemeralPrompt(backend, {
-          cwd: root, prompt, timeoutMs: 5_000, maxOutputChars: 1_000,
-        })).rejects.toThrow(warning);
-      } else {
+      const run = async () => {
+        if (kind === "ephemeral") {
+          return adapter.runEphemeralPrompt(backend, {
+            cwd: root, prompt, timeoutMs: 5_000, maxOutputChars: 1_000,
+          });
+        }
         const client = await adapter.getClient(backend);
         const { sessionId } = await client.startSession({ cwd: root, executionMode: "default" });
-        await expect(client.sendControlPrompt!({ sessionId, prompt })).rejects.toThrow(warning);
+        return client.sendControlPrompt!({ sessionId, prompt });
+      };
+      if (boundary === "chunk") {
+        await expect(run()).resolves.toMatchObject({ text: partial + warning });
+      } else {
+        await expect(run()).rejects.toThrow(warning);
       }
     } finally {
       await adapter.close();
@@ -1300,6 +1315,7 @@ describe("AcpBackendAdapter", () => {
         params: { turnId, turn: { status: "failed", error: { message: warning } } },
       }]);
       expect(client.readReplay(sessionId).entries.filter(entry => entry.type === "message")).toMatchObject(expected);
+      expect(sessions.get(sessionId)?.lastError).toBe("Antigravity reported an API error.");
     } finally {
       await adapter.close();
     }

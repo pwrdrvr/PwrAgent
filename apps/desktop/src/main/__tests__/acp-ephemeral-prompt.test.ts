@@ -4,7 +4,6 @@ import type { AcpJsonRpcTransport } from "../acp/acp-client";
 import {
   AcpEphemeralPromptError,
   runAcpEphemeralPrompt,
-  type AcpEphemeralPromptRequest,
 } from "../acp/acp-ephemeral-prompt";
 
 type Handler = (params: Record<string, unknown>, agent: ScriptedAgent) => unknown;
@@ -96,7 +95,8 @@ const DEFAULT_HANDLERS: Record<string, Handler> = {
   },
 };
 
-const request: AcpEphemeralPromptRequest = {
+const request: Parameters<typeof runAcpEphemeralPrompt>[1] = {
+  backend: "acp:grok",
   cwd: "/profile/state/acp-helper-workspace",
   prompt: "Analyze.",
   sessionMeta: { agentProfile: { tools: ["read_file"], disallowedTools: ["read_file"] } },
