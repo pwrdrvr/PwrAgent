@@ -768,7 +768,16 @@ export function OutpostModelProxiesSettings(props: {
           const status = statusById.get(entry.id);
           const listenAddress = `${entry.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST}:${status?.boundPort ?? entry.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT}`;
           const editing = draft?.existingId === entry.id;
-          const result = generatedSnippet?.proxyId === entry.id ? generatedSnippet : undefined;
+          // The token comes from the save that generated it; the name and port
+          // come from the proxy as it is now, so a later rename or port change
+          // under Keep stored doesn't leave the Outpost a stale entry.
+          const result = generatedSnippet?.proxyId === entry.id
+            ? {
+                ...generatedSnippet,
+                proxyName: entry.name,
+                listenPort: entry.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT,
+              }
+            : undefined;
           const row = (
             <SettingsPathRow
               title={entry.name}
