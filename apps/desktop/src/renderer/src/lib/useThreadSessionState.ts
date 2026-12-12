@@ -123,6 +123,7 @@ import {
   isTerminalActivityStatus,
   mergeActivityDetails,
   mergeCoalescedActivityDetails,
+  preserveLiveSleepOutcomes,
   reconcileActivityOutputFiles,
   parseFileChangeOutput,
   readRendererSequence,
@@ -2602,6 +2603,18 @@ function hasMatchingReplayActivity(
   }
   matches.set(optimistic, matched);
   return matched;
+}
+
+// Only Codex records sleeps, so another backend's read is not scanned.
+function withLiveSleepOutcomes(
+  response: AppServerReadThreadResponse,
+  liveEntries: readonly AppServerThreadEntry[],
+): AppServerReadThreadResponse {
+  if (response.backend !== "codex") return response;
+  const entries = preserveLiveSleepOutcomes(response.replay.entries, liveEntries);
+  return entries === response.replay.entries
+    ? response
+    : { ...response, replay: { ...response.replay, entries } };
 }
 
 function pruneOptimisticEntries(
@@ -8507,7 +8520,7 @@ export function useThreadSessionState(params: {
             liveTranscriptSources
           );
           const orderedResponse = carryForwardTranscriptEntryOrder(
-            response,
+            withLiveSleepOutcomes(response, transcriptOrderSources),
             transcriptOrderSources,
             liveTranscriptSources
           );

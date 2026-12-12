@@ -2,13 +2,17 @@ import {
   buildCodexSleepDetail,
   CODEX_SLEEP_CANCELLED_LABEL,
 } from "@pwragent/shared/codex-protocol-items";
-import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  AppServerThreadActivityDetail,
+  AppServerThreadEntry,
+} from "@pwragent/shared/contracts/normalized-app-server";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   buildLiveToolDetails,
   cancelUnfinishedActivityDetail,
   mergeActivityDetails,
+  preserveLiveSleepOutcomes,
   summarizeLiveActivity,
   truncateActivityText,
 } from "../live-transcript-activity";
@@ -124,6 +128,61 @@ describe("Codex sleep display", () => {
         [2_500, ["item/started", "turnEnd", "item/started"]],
         [2_500, ["item/started", "turnEnd", "item/completed"]],
         [undefined, ["item/completed", "item/started"]],
+      ],
+    });
+  });
+
+  it("keeps how a sleep ended, seen live, over a replayed sleep", () => {
+    // A replayed sleep says only what was requested ("Sleep requested for").
+    // Whichever way the two meet, merged in either order or carried onto a
+    // history read, the live end or cancellation stays.
+    fc.assert(fc.property(
+      fc.option(fc.integer({ min: 0, max: 3_600_000 }), { nil: undefined }),
+      fc.array(fc.constantFrom<SleepEvent>("item/started", "item/completed", "turnEnd"), {
+        minLength: 1,
+        maxLength: 6,
+      }),
+      (durationMs, events) => {
+        const item = { type: "sleep", id: "sleep-1", ...(durationMs === undefined ? {} : { durationMs }) };
+        const live = fold(item, events);
+        const replayed = buildCodexSleepDetail(item);
+        const liveDetail = live[0];
+        const liveEnded = liveDetail !== undefined && liveDetail.status !== "in_progress";
+        const expected = liveEnded ? liveDetail : replayed;
+        const merged = [
+          mergeActivityDetails([replayed], live)[0],
+          mergeActivityDetails(live.length ? live : [replayed], [replayed])[0],
+        ];
+        for (const detail of merged) {
+          expect(detail).toMatchObject({ label: expected.label, status: expected.status, sleep: expected.sleep });
+        }
+        const turn = { id: "turn-1" };
+        const replayRow = (turnId: string): AppServerThreadEntry => ({
+          type: "activity",
+          id: `activity-sleep-${turnId}`,
+          turn: { id: turnId },
+          summary: replayed.label,
+          status: "completed",
+          details: [replayed],
+        });
+        const liveRows: AppServerThreadEntry[] = live.length
+          ? [{ type: "activity", id: "live-tools-1", turn, summary: "", status: "completed", details: live }]
+          : [];
+        // The same item id in a later turn keeps its own, replayed, outcome.
+        const [row, laterTurnRow] = preserveLiveSleepOutcomes([replayRow("turn-1"), replayRow("turn-2")], liveRows);
+        expect(row).toMatchObject({
+          summary: expected.label,
+          status: expected.status,
+          details: [{ label: expected.label, status: expected.status, sleep: expected.sleep }],
+        });
+        expect(laterTurnRow).toEqual(replayRow("turn-2"));
+      },
+    ), {
+      numRuns: 5,
+      examples: [
+        [2_500, ["item/started", "turnEnd"]],
+        [2_500, ["item/started", "item/completed"]],
+        [2_500, ["item/started"]],
       ],
     });
   });

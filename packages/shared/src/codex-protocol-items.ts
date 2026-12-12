@@ -7,8 +7,8 @@ import type {
   AppServerThreadImageGenerationDetail,
   AppServerThreadImagePart,
   AppServerThreadReasoningEntry,
+  AppServerThreadSleepDetail,
   AppServerThreadTurnMetadata,
-  AppServerThreadTurnStatus,
 } from "./contracts/normalized-app-server";
 
 const BASE64_IMAGE_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -270,33 +270,44 @@ export function buildCodexImageGenerationDetail(
 /**
  * Shared live + replay normalizer for Codex `sleep` (`clock.sleep`) items.
  *
- * Live rows come from a notification. Replay has no item lifecycle, only the
- * turn's status: a turn completes after its tools return, so a completed turn
- * proves the sleep ran its full duration. Under any other turn the row
- * records only what the agent asked for ("Sleep requested for X").
+ * No signal proves how long a sleep ran. Codex completes a sleep early when
+ * new input arrives, and the turn can then complete too, so item/completed
+ * reads "Sleep ended · X requested". Replay has no item lifecycle and reads
+ * "Sleep requested for X"; its marker says it was replayed, so what the
+ * renderer saw live outranks it.
  */
 export function buildCodexSleepDetail(
   item: Record<string, unknown>,
-  options: {
-    notificationMethod?: "item/started" | "item/completed";
-    turnStatus?: AppServerThreadTurnStatus;
-  } = {},
+  options: { notificationMethod?: "item/started" | "item/completed" } = {},
 ): AppServerThreadActivityDetail {
   const itemId = readString(item, ["id", "itemId", "item_id"]) ?? "sleep";
   const durationMs = readNumber(item, ["durationMs", "duration_ms"]);
-  const status: AppServerThreadActivityStatus =
-    options.notificationMethod === "item/started" ? "in_progress" : "completed";
-  const sleptFully = options.notificationMethod === "item/completed" || options.turnStatus === "completed";
-  const verb = status === "in_progress" ? "Sleeping" : sleptFully ? "Slept" : "Sleep requested";
   const durationText = durationMs !== undefined ? formatDurationCompact(durationMs) : undefined;
-  const label = durationText ? `${verb} for ${durationText}` : verb;
-
+  const requested: AppServerThreadSleepDetail = durationMs !== undefined ? { requestedDurationMs: durationMs } : {};
+  if (options.notificationMethod === "item/started") {
+    return {
+      id: itemId,
+      kind: "command",
+      label: durationText ? `Sleeping for ${durationText}` : "Sleeping",
+      status: "in_progress",
+      sleep: requested,
+    };
+  }
+  if (options.notificationMethod === "item/completed") {
+    return {
+      id: itemId,
+      kind: "command",
+      label: durationText ? `Sleep ended · ${durationText} requested` : "Sleep ended",
+      status: "completed",
+      sleep: requested,
+    };
+  }
   return {
     id: itemId,
     kind: "command",
-    label,
-    status,
-    sleep: durationMs !== undefined ? { requestedDurationMs: durationMs } : {},
+    label: durationText ? `Sleep requested for ${durationText}` : "Sleep requested",
+    status: "completed",
+    sleep: { ...requested, replayed: true },
   };
 }
 

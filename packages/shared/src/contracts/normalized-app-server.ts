@@ -1298,6 +1298,12 @@ export type AppServerThreadOutputFile =
  */
 export type AppServerThreadSleepDetail = {
   requestedDurationMs?: number;
+  /**
+   * Built from a history read, which has no item lifecycle: it shows the
+   * sleep was requested, not how it ended. A live start, end, or
+   * cancellation outranks it.
+   */
+  replayed?: true;
 };
 
 export type AppServerThreadActivityDetail = AppServerItemTimes & {

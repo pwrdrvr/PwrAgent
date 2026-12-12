@@ -116,7 +116,7 @@ async function measureLateStarts(earlierRows: number) {
       turn: { id: TURN_ID, status: "completed", startedAt: STARTED_AT, completedAt: STARTED_AT + 5_000 },
     });
     const settled = findDetail(result.current.entries, "sleep-1");
-    expect(settled).toMatchObject({ status: "completed", label: "Slept for 2.5s" });
+    expect(settled).toMatchObject({ status: "completed", label: "Sleep ended · 2.5s requested" });
 
     const repeated = measure(() => sendItem("item/started", sleep));
     expect(findDetail(result.current.entries, "sleep-1")).toEqual(settled);

@@ -624,19 +624,20 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
     expect(allDetails).toContainEqual(
       expect.objectContaining({
         id: "sleep-1",
-        label: "Slept for 1.5s",
+        label: "Sleep requested for 1.5s",
         status: "completed",
-        sleep: { requestedDurationMs: 1_500 },
+        sleep: { requestedDurationMs: 1_500, replayed: true },
       }),
     );
-    // Its turn was interrupted, so replay cannot say the sleep ran its full
-    // duration; it records only what the agent asked for.
+    // Replay cannot say how long either sleep ran: new input can end a sleep
+    // early and its turn still completes. Each records only what the agent
+    // asked for, marked as replayed so live evidence outranks it.
     expect(allDetails).toContainEqual(
       expect.objectContaining({
         id: "sleep-2",
         label: "Sleep requested for 5m",
         status: "completed",
-        sleep: { requestedDurationMs: 300_000 },
+        sleep: { requestedDurationMs: 300_000, replayed: true },
       }),
     );
     expect(allDetails).toContainEqual(

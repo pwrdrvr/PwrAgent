@@ -24,9 +24,13 @@ afterEach(() => {
 // turn, since a sleep cannot outlive the turn that called it), no duplicate,
 // redelivered, or late event makes the row read "Sleeping" again or leaves it
 // in progress. A sleep its turn cut short reads "Sleep cancelled": the
-// requested duration is not time slept. The renderer remembers only the most
-// recent sleep keys, so "evict" delivers enough other sleeps to push this one
-// out: forgetting a key must not forget a recorded completion.
+// requested duration is not time slept. Codex also completes a sleep early
+// when new input steers the turn, and the turn can then complete, so neither
+// completion proves the duration: a completed sleep reads "Sleep ended". A
+// history read is neutral ("Sleep requested for"), so it never replaces what
+// the renderer saw live. The renderer remembers only the most recent sleep
+// keys, so "evict" delivers enough other sleeps to push this one out:
+// forgetting a key must not forget a recorded completion.
 
 const THREAD_ID = "thread-1";
 const TURN_ID = "turn-1";
@@ -37,6 +41,7 @@ const SLEEP_ITEM = { type: "sleep", id: SLEEP_ID, durationMs: 2_500 };
 type Step =
   | "started"
   | "completed"
+  | "steer"
   | "turnCompleted"
   | "turnInterrupted"
   | "evict";
@@ -44,8 +49,7 @@ type Step =
 /**
  * What a history read returns after the turn ends: nothing yet (the read
  * stays in flight), or the owner's replay. Replay has no item lifecycle, so
- * it says "Slept for 2.5s" only when the turn completed (a turn completes
- * after its tools return) and "Sleep requested for 2.5s" otherwise.
+ * it says "Sleep requested for 2.5s" whatever the turn's status.
  */
 type Hydration = "inFlight" | "replay";
 
@@ -86,7 +90,7 @@ function replayAfterTurn(status: "completed" | "interrupted"): AppServerReadThre
     startedAt: STARTED_AT,
     completedAt: STARTED_AT + 5_000,
   };
-  const detail = buildCodexSleepDetail(SLEEP_ITEM, { turnStatus: status });
+  const detail = buildCodexSleepDetail(SLEEP_ITEM);
   return readResponse(
     [
       {
@@ -152,10 +156,22 @@ async function replay(steps: Step[], hydration: Hydration): Promise<void> {
       turn: { id: TURN_ID, status: "inProgress", startedAt: STARTED_AT },
     });
 
+    let sleepSeen = false;
     let sleepEnded = false;
     let sleepCompleted = false;
     for (const step of steps) {
-      if (step === "evict") {
+      if (step === "steer") {
+        // New input mid-turn: Codex ends the sleep early and keeps the turn.
+        send("item/completed", {
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          item: {
+            type: "userMessage",
+            id: "user-steer",
+            content: [{ type: "text", text: "Check the build now" }],
+          },
+        });
+      } else if (step === "evict") {
         act(() => {
           for (let index = 0; index < MAX_OBSERVED_SLEEP_ITEMS; index += 1) {
             emit({
@@ -177,6 +193,7 @@ async function replay(steps: Step[], hydration: Hydration): Promise<void> {
           turnId: TURN_ID,
           item: SLEEP_ITEM,
         });
+        sleepSeen = true;
         if (step === "completed") {
           sleepEnded = true;
           sleepCompleted = true;
@@ -203,6 +220,10 @@ async function replay(steps: Step[], hydration: Hydration): Promise<void> {
 
     const rows = sleepRows(result.current.entries);
     const context = `steps=${steps.join(",")} hydration=${hydration}\n${JSON.stringify(rows, null, 1)}`;
+    if (!sleepSeen && hydration === "inFlight") {
+      expect(rows, context).toHaveLength(0);
+      return;
+    }
     expect(rows, context).toHaveLength(1);
     const row = rows[0]!;
     const detail = row.details.find((candidate) => candidate.id === SLEEP_ID)!;
@@ -213,13 +234,15 @@ async function replay(steps: Step[], hydration: Hydration): Promise<void> {
     expect(detail.status, context).not.toBe("in_progress");
     expect(detail.label, context).not.toMatch(/sleeping/i);
     expect(row.summary, context).not.toMatch(/sleeping/i);
-    if (hydration === "replay") {
-      expect(detail, context).toMatchObject({
-        status: "completed",
-        label: turnEnd === "completed" ? "Slept for 2.5s" : "Sleep requested for 2.5s",
-      });
+    // No signal proves how long a sleep ran.
+    expect(detail.label, context).not.toMatch(/slept/i);
+    expect(row.summary, context).not.toMatch(/slept/i);
+    if (!sleepSeen) {
+      // Known only from history: what the agent asked for.
+      expect(detail, context).toMatchObject({ status: "completed", label: "Sleep requested for 2.5s" });
     } else if (sleepCompleted) {
-      expect(detail, context).toMatchObject({ status: "completed", label: "Slept for 2.5s" });
+      // Codex reported its end, on time or early; replay does not replace it.
+      expect(detail, context).toMatchObject({ status: "completed", label: "Sleep ended · 2.5s requested" });
     } else {
       // Cut short by its turn: no claim about how long it slept.
       expect(detail, context).toMatchObject({ status: "cancelled", label: "Sleep cancelled" });
@@ -234,6 +257,8 @@ async function replay(steps: Step[], hydration: Hydration): Promise<void> {
 const scenarios: Array<[string, Step[]]> = [
   ["a running sleep", ["started"]],
   ["a completed sleep", ["started", "completed", "turnCompleted"]],
+  ["a sleep that new input ended early", ["started", "steer", "completed", "turnCompleted"]],
+  ["a sleep known only from history", ["turnCompleted"]],
   ["a redelivered start after completion", ["started", "completed", "started", "turnCompleted"]],
   ["a duplicate completion", ["started", "completed", "completed", "turnCompleted"]],
   ["a completion that overtakes its start", ["completed", "started", "turnCompleted"]],

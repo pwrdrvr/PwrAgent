@@ -12,8 +12,13 @@ import {
 } from "../codex-protocol-items";
 import type {
   AppServerThreadReasoningEntry,
-  AppServerThreadTurnStatus,
 } from "../contracts/normalized-app-server";
+
+// The duration a sleep row shows, read from its in-progress label.
+function compactDuration(durationMs: number): string {
+  return buildCodexSleepDetail({ id: "sleep", durationMs }, { notificationMethod: "item/started" })
+    .label.replace(/^Sleeping for /, "");
+}
 
 describe("codex-protocol-items properties", () => {
   it("keeps live streaming reasoning deltas in exact parity with completed replay items", () => {
@@ -176,6 +181,8 @@ describe("codex-protocol-items properties", () => {
   });
 
   it("formats sleep items cleanly for both live started and completed notifications", () => {
+    // Codex completes a sleep early when new input arrives, then may complete
+    // the turn too, so item/completed proves only that the sleep ended.
     fc.assert(
       fc.property(
         fc.option(fc.integer({ min: 0, max: 3_600_000 }), { nil: undefined }),
@@ -188,9 +195,15 @@ describe("codex-protocol-items properties", () => {
             },
             { notificationMethod: method },
           );
+          const duration = durationMs !== undefined ? compactDuration(durationMs) : undefined;
           expect(detail.id).toBe("sleep-1");
           expect(detail.status).toBe(method === "item/started" ? "in_progress" : "completed");
-          expect(detail.label.startsWith(method === "item/started" ? "Sleeping" : "Slept")).toBe(true);
+          expect(detail.label).toBe(
+            method === "item/started"
+              ? (duration ? `Sleeping for ${duration}` : "Sleeping")
+              : (duration ? `Sleep ended · ${duration} requested` : "Sleep ended"),
+          );
+          expect(detail.label).not.toMatch(/slept/i);
           // The marker carries what the agent asked for, never a measurement.
           expect(detail.sleep).toEqual(durationMs !== undefined ? { requestedDurationMs: durationMs } : {});
           // Cut short, it claims no duration at all.
@@ -201,45 +214,32 @@ describe("codex-protocol-items properties", () => {
           });
         },
       ),
-      { numRuns: 5, examples: [[43_200_000, "item/started"], [undefined, "item/completed"]] },
+      { numRuns: 5, examples: [[43_200_000, "item/started"], [2_500, "item/completed"], [undefined, "item/completed"]] },
     );
   });
 
-  it("claims time slept on replay only when the sleep's turn completed", () => {
-    // Replay has no item lifecycle. A turn completes only after its tools
-    // return, so only a completed turn proves the sleep ran its full
-    // duration; any other turn records just what the agent asked for.
+  it("records only the requested duration for a replayed sleep", () => {
+    // Replay has no item lifecycle, and neither a completed item nor a
+    // completed turn proves how long the sleep ran: new input can end it
+    // early and the turn still completes. The row says what was asked for and
+    // is marked as replayed, so live evidence outranks it.
     fc.assert(
       fc.property(
         fc.option(fc.integer({ min: 0, max: 3_600_000 }), { nil: undefined }),
-        fc.constantFrom<AppServerThreadTurnStatus | undefined>(
-          undefined,
-          "in_progress",
-          "completed",
-          "failed",
-          "cancelled",
-          "interrupted",
-        ),
-        (durationMs, turnStatus) => {
+        (durationMs) => {
           const item = { id: "sleep-1", ...(durationMs !== undefined ? { durationMs } : {}) };
-          const detail = buildCodexSleepDetail(item, { turnStatus });
-          const duration = buildCodexSleepDetail(item, { notificationMethod: "item/completed" })
-            .label.replace(/^Slept/, "");
+          const detail = buildCodexSleepDetail(item);
           expect(detail).toEqual({
             id: "sleep-1",
             kind: "command",
-            label: turnStatus === "completed" ? `Slept${duration}` : `Sleep requested${duration}`,
+            label: durationMs !== undefined ? `Sleep requested for ${compactDuration(durationMs)}` : "Sleep requested",
             status: "completed",
-            sleep: durationMs !== undefined ? { requestedDurationMs: durationMs } : {},
+            sleep: { ...(durationMs !== undefined ? { requestedDurationMs: durationMs } : {}), replayed: true },
           });
-          expect(detail.label).not.toMatch(/sleeping/i);
-          // A live notification is direct evidence; the turn status does not
-          // override it.
-          expect(buildCodexSleepDetail(item, { notificationMethod: "item/started", turnStatus }).status)
-            .toBe("in_progress");
+          expect(detail.label).not.toMatch(/sleeping|slept/i);
         },
       ),
-      { numRuns: 5, examples: [[300_000, "interrupted"], [2_500, "completed"], [undefined, undefined]] },
+      { numRuns: 5, examples: [[2_500], [300_000], [undefined]] },
     );
   });
 
