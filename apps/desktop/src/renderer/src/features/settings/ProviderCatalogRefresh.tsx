@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type {
   ProviderCatalogRefreshProviderState,
   ProviderCatalogRefreshState,
 } from "@pwragent/shared/contracts/backend";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
+import { RefreshIcon } from "../../icons/RefreshIcon";
 import { PendingSpinner } from "../../components/PendingSpinner";
 
-export type ProviderCatalogRefreshController = {
+type ProviderCatalogRefreshController = {
   available: boolean;
   running: boolean;
   state?: ProviderCatalogRefreshState;
@@ -111,6 +113,8 @@ export function useProviderCatalogRefresh(
  * left a provider without an answer, one row per provider.
  */
 export function ProviderCatalogRefreshControl(props: {
+  titlebarActions?: HTMLDivElement | null;
+  catalogError?: string;
   controller: ProviderCatalogRefreshController;
   disabled: boolean;
 }) {
@@ -131,34 +135,40 @@ export function ProviderCatalogRefreshControl(props: {
       )),
   );
 
+  // Keep the action in the fixed title bar and give the results the full
+  // width of the pane, independent of the collapsible defaults section.
+  const actions = (
+    <div className="provider-refresh-actions">
+      {running ? (
+        <span className="settings-pending" role="status">
+          <PendingSpinner pairing="paired" size="sm" />
+          {`Refreshing… ${answered} of ${total} done`}
+        </span>
+      ) : null}
+      <button
+        className="button button--secondary"
+        disabled={!running && (props.disabled || !controller.available)}
+        type="button"
+        onClick={running ? controller.cancel : controller.start}
+      >
+        {running ? "Cancel" : (
+          <>
+            <RefreshIcon size={14} />
+            Refresh all providers
+          </>
+        )}
+      </button>
+    </div>
+  );
+
   return (
     <>
-      <div className="settings-inline-actions">
-        {running ? (
-          <>
-            <span className="settings-pending" role="status">
-              <PendingSpinner pairing="paired" size="sm" />
-              {`Refreshing… ${answered} of ${total} done`}
-            </span>
-            <button
-              className="button button--secondary"
-              type="button"
-              onClick={controller.cancel}
-            >
-              Cancel
-            </button>
-          </>
-        ) : (
-          <button
-            className="button button--secondary"
-            disabled={props.disabled || !controller.available}
-            type="button"
-            onClick={controller.start}
-          >
-            Refresh all providers
-          </button>
-        )}
-      </div>
+      {props.titlebarActions ? createPortal(actions, props.titlebarActions) : actions}
+      {props.catalogError ? (
+        <p className="settings-row__error" role="alert">
+          Last refresh failed: {props.catalogError}
+        </p>
+      ) : null}
       {state && showProviders ? (
         <ul className="provider-refresh" aria-label="Provider refresh">
           {running && state.phase ? (
@@ -174,10 +184,10 @@ export function ProviderCatalogRefreshControl(props: {
         </ul>
       ) : null}
       {state && !running && !showProviders ? (
-        <p className="settings-field__help">{summarize(state)}</p>
+        <p className="settings-field__help" role="status">{summarize(state)}</p>
       ) : null}
       {controller.error ? (
-        <p className="settings-field__help settings-field__value--warn">
+        <p className="settings-field__help settings-field__value--warn" role="alert">
           {controller.error}
         </p>
       ) : null}

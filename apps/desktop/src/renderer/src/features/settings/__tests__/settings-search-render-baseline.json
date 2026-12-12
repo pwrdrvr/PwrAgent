@@ -114,7 +114,6 @@
     "Telegram connections"
   ],
   "models": [
-    "Model catalog",
     "Profile decisions",
     "Provider overrides"
   ],

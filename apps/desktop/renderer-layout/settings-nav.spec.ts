@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
 
 // The real Settings nav (settings-nav-fixture.tsx), measured in Chromium.
 // jsdom has no layout, so these are the geometry rules the nav's density
@@ -208,6 +209,33 @@ for (const theme of ["dark", "light"] as const) {
     }))).toEqual([]);
   });
 }
+
+test("provider refresh and cancellation stay reachable above the scrolled settings pane", async ({ page }) => {
+  for (const [width, theme] of [[650, "dark"], [960, "light"], [1440, "dark"]] as const) {
+    await page.setViewportSize({ width, height: 540 });
+    await page.goto(`/settings-nav.html?pane=models&theme=${theme}`);
+    const refresh = page.getByRole("button", { name: "Refresh all providers" });
+    await expect(refresh).toBeEnabled();
+    await waitForSettingsLayout(page);
+    const pane = page.locator(".settings-content");
+    const top = (await refresh.boundingBox())!.y;
+    await pane.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+    await waitForSettingsLayout(page);
+    expect(await pane.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+    // Check before clicking. Playwright would scroll a buried button into view.
+    expect((await refresh.boundingBox())!.y).toBe(top);
+    await expect(refresh).toBeInViewport({ ratio: 1 });
+    await refresh.click();
+    const titlebar = page.locator(".settings-titlebar");
+    const cancel = titlebar.getByRole("button", { name: "Cancel" });
+    await expect(cancel).toBeInViewport({ ratio: 1 });
+    await expect(titlebar.getByRole("status")).toContainText("0 of 1");
+    const audit = await runAxeAudit(page, ".settings-titlebar");
+    expect(audit.violations.map((violation) => violation.id)).toEqual([]);
+    await cancel.click();
+    await expect(refresh).toBeInViewport({ ratio: 1 });
+  }
+});
 
 // ── Settings search ─────────────────────────────────────────────────────
 // The results take the section list's place in the same lane, so the lane is
