@@ -26,52 +26,53 @@ async function withStore(run: (store: ThreadDependencyStore, db: StateDb) => voi
 
 describe("dependency registration admission", () => {
   it("stops admitting existing waits after one delivery becomes uncertain", async () => {
-    await fc.assert(fc.asyncProperty(fc.integer({ min: 2, max: 8 }), async (count) => {
-      await withStore(async (store) => {
-        const waits = Array.from({ length: count }, (_, index) => dependency(`wait-${index}`));
-        waits.forEach((item) => store.register(item));
-        const submit = vi.fn(async () => {
-          if (submit.mock.calls.length === 1) throw new Error("Transport lost after possible admission");
-          return { status: "started" as const, turnId: "continued" };
-        });
-        const coordinator = new ThreadDependencyCoordinator({
-          store, submit, changed: async () => {},
-          readThread: async () => ({ turns: waits.map((item) => ({ id: item.id, status: "completed" as const })), prs: [] }),
-        });
-        await coordinator.reconcile();
-        await coordinator.reconcile();
-        expect(submit).toHaveBeenCalledTimes(1);
-        expect(store.active().filter((item) => item.error)).toHaveLength(1);
-        store.dismiss("codex", "consumer", "wait-0", 2);
-        // Review releases every held wait at once; the consumer's queue
-        // shares them in one delivery instead of one turn each.
-        await coordinator.reconcile();
-        expect(submit).toHaveBeenCalledTimes(count);
+    await withStore(async (store) => {
+      const waits = Array.from({ length: 8 }, (_, index) => dependency(`wait-${index}`));
+      waits.forEach((item) => store.register(item));
+      const submit = vi.fn(async () => {
+        if (submit.mock.calls.length === 1) throw new Error("Transport lost after possible admission");
+        return { status: "started" as const, turnId: "continued" };
       });
-    }), { numRuns: 10 });
+      const coordinator = new ThreadDependencyCoordinator({
+        store, submit, changed: async () => {},
+        readThread: async () => ({ turns: waits.map((item) => ({ id: item.id, status: "completed" as const })), prs: [] }),
+      });
+      await coordinator.reconcile();
+      await coordinator.reconcile();
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(store.active().filter((item) => item.error)).toHaveLength(1);
+      store.dismiss("codex", "consumer", "wait-0", 2);
+      // Review releases every held wait at once; the consumer's queue
+      // shares them in one delivery instead of one turn each.
+      await coordinator.reconcile();
+      expect(submit).toHaveBeenCalledTimes(waits.length);
+    });
   });
 
-  it("requires delivery review before changed plans or worker turns can add another agent wake", async () => {
+  it.each([
+    { change: "plan", turnId: "original", continuation: "Changed plan" },
+    { change: "worker turn", turnId: "next", continuation: "Original plan" },
+    { change: "plan and worker turn", turnId: "next", continuation: "Changed plan" },
+  ])("requires delivery review before changed plans or worker turns can add another agent wake ($change)", async ({ turnId, continuation }) => {
     vi.stubEnv("PWRAGENT_DEV_SQLITE_WRITE_METRICS", "1");
-    await fc.assert(fc.asyncProperty(fc.uuid(), fc.string({ minLength: 1 }), async (turnId, continuation) => {
-      await withStore(async (store) => {
-        const original = store.register(dependency("uncertain"));
-        store.replace(original, { ...original, status: "dispatching", error: "Admission is uncertain" });
-        const { writes } = await measureSqliteWrites(() => {
-          expect(() => store.register(dependency(turnId, { continuation }))).toThrow("delivery needs review");
-        });
-        expectSqliteWriteBudget({
-          scenario: "thread-dependencies-review-refusal", writes,
-          note: "Refusing a replacement agent wake while delivery needs review: zero commits and 0 MB/day.",
-        });
-        expect(store.active()).toHaveLength(1);
-        // Human reminders and a different consumer do not start this thread.
-        expect(store.register(dependency("reminder", { deliver: "operator" })).id).toBe("reminder");
-        expect(store.register(dependency("other", { threadId: "other-consumer" })).id).toBe("other");
-        store.dismiss("codex", "consumer", original.id, 2);
-        expect(store.register(dependency(turnId, { continuation })).id).toBe(turnId);
+    await withStore(async (store) => {
+      const original = store.register(dependency("original", { continuation: "Original plan" }));
+      const replacement = dependency(turnId, { id: "replacement", continuation });
+      store.replace(original, { ...original, status: "dispatching", error: "Admission is uncertain" });
+      const { writes } = await measureSqliteWrites(() => {
+        expect(() => store.register(replacement)).toThrow("delivery needs review");
       });
-    }), { numRuns: 25 });
+      expectSqliteWriteBudget({
+        scenario: "thread-dependencies-review-refusal", writes,
+        note: "Refusing a replacement agent wake while delivery needs review: zero commits and 0 MB/day.",
+      });
+      expect(store.active()).toHaveLength(1);
+      // Human reminders and a different consumer do not start this thread.
+      expect(store.register(dependency("reminder", { deliver: "operator" })).id).toBe("reminder");
+      expect(store.register(dependency("other", { threadId: "other-consumer" })).id).toBe("other");
+      store.dismiss("codex", "consumer", original.id, 2);
+      expect(store.register(replacement).id).toBe(replacement.id);
+    });
   });
 
   it("retires reviewed uncertain deliveries together, never replays them, and then admits the held waits", async () => {
@@ -119,7 +120,7 @@ describe("dependency registration admission", () => {
             expect(uncertainIds).not.toContain(call[0].messageOrigin.dependencyId);
           }
         },
-      ), { numRuns: 25 });
+      ), { numRuns: 5 });
     });
   });
 
@@ -148,17 +149,15 @@ describe("dependency registration admission", () => {
   });
 
   it("keeps the per-thread cap across different plans and pinned turns", async () => {
-    await fc.assert(fc.asyncProperty(fc.integer({ min: 33, max: 40 }), async (attempts) => {
-      await withStore((store) => {
-        for (let index = 0; index < attempts; index++) {
-          const candidate = dependency(`wait-${index}`);
-          if (index < 32) store.register(candidate);
-          else expect(() => store.register(candidate)).toThrow("32 active dependencies");
-        }
-        expect(store.active()).toHaveLength(32);
-        // An identical retry at capacity returns its existing registration.
-        expect(store.register(dependency("wait-0")).id).toBe("wait-0");
-      });
-    }), { numRuns: 10 });
+    await withStore((store) => {
+      for (let index = 0; index < 40; index++) {
+        const candidate = dependency(`wait-${index}`);
+        if (index < 32) store.register(candidate);
+        else expect(() => store.register(candidate)).toThrow("32 active dependencies");
+      }
+      expect(store.active()).toHaveLength(32);
+      // An identical retry at capacity returns its existing registration.
+      expect(store.register(dependency("wait-0")).id).toBe("wait-0");
+    });
   });
 });

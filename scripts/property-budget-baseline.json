@@ -852,9 +852,6 @@
     "apps/desktop/src/main/__tests__/thread-dependency-merge-builds.property.test.ts": {
       "heavyFixture": 4
     },
-    "apps/desktop/src/main/__tests__/thread-dependency-registration.property.test.ts": {
-      "heavyFixture": 4
-    },
     "apps/desktop/src/main/__tests__/thread-dependency-rolling-workers.property.test.ts": {
       "heavyFixture": 1
     },
