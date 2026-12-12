@@ -543,7 +543,7 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       });
     }
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Enable Semi-auto/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^Save:.*Autopilot Semi-auto/i }));
       await Promise.resolve();
     });
 
@@ -585,7 +585,7 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(saveFactoryWorkflowLibrary).toHaveBeenCalledOnce();
     expect(factoryDeliveryLoop).not.toHaveBeenCalledWith(expect.objectContaining({ action: "set_trackers" }));
     expect(workflow).toBeVisible();
-    expect(screen.getByRole("button", { name: /Setup 1\/4/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /Setup 1\/5/ })).toBeVisible();
   });
 
   it("requires a new dry-run approval after a saved workflow or intake scope changes", () => {
@@ -1015,9 +1015,9 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       attemptsByItem: {},
     }));
 
-    // Parity: Authority summary land row, Merge gate, and Fleet health refinery MUST ALL agree online remote Refinery is active!
+    // An active Refinery coordinates the work. The authority summary and merge gate leave landing with the operator.
     expect(result.current.setupAuthority?.rows.find((r) => r.id === "land")?.health).toBe("ok");
-    expect(result.current.setupGates.find((g) => g.id === "merge")?.autonomousMerge).toBe("on");
+    expect(result.current.setupGates.find((g) => g.id === "merge")?.autonomousMerge).toBe("none");
     expect(result.current.fleetHealth.refinery.state).toBe("active");
 
     // Project isolation: PR #88 in /other-repo MUST NOT match Project A's run #88!

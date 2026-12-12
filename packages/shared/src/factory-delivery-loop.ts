@@ -329,6 +329,7 @@ export interface FactoryDeliveryLoopConfig {
   projectKey: string;
   /** Completion receipt from the last successful guided workflow and intake save. */
   workflowSavedAt?: number;
+  authoritySaved?: boolean;
   worktreePoolSize?: number;
   enrolled: boolean;
   mode: FactoryDeliveryLoopMode;
@@ -759,8 +760,25 @@ export interface FactoryDeliveryLoopTickControls {
   errors: string[];
 }
 
+export const FACTORY_DELIVERY_LOOP_CHECKS = [
+  { id: "paused", label: "Delivery loop" },
+  { id: "owner", label: "Factory owner" },
+  { id: "sync", label: "Trackers in sync" },
+  { id: "refinery", label: "Refinery authority" },
+  { id: "harness", label: "Harness available" },
+  { id: "ready", label: "Ready work" },
+  { id: "capacity", label: "Capacity" },
+] as const;
+
+export interface FactoryDeliveryLoopBlocker {
+  check: typeof FACTORY_DELIVERY_LOOP_CHECKS[number]["id"];
+  detail: string;
+  fix: "go_live" | "take_over" | "retry_sync" | "reconnect" | "configure_harness" | "add_work" | "raise_cap" | "review_capacity";
+}
+
 export interface FactoryDeliveryLoopTickResult {
   dryRun: boolean;
+  blockedBy?: FactoryDeliveryLoopBlocker;
   evaluatedAt: number;
   controls: FactoryDeliveryLoopTickControls;
   actions: FactoryDeliveryLoopPlannedAction[];
@@ -891,6 +909,7 @@ export type FactoryDeliveryLoopCommand =
     /** When true, performs a read-only tracker sync (0 SQLite commits) to hydrate live Backlog intake. */
     refresh?: boolean;
     inspectWorktreePool?: boolean;
+    cached?: boolean;
   }
   | { action: "set_worktree_pool_size"; projectKey: string; worktreePoolSize: number }
   | { action: "purge_worktree_pool"; projectKey: string }
@@ -948,6 +967,7 @@ export type FactoryDeliveryLoopCommand =
   }
   | {
     action: "set_mode";
+    completeAuthoritySetup?: boolean;
     projectKey: string;
     mode: FactoryDeliveryLoopMode;
   }

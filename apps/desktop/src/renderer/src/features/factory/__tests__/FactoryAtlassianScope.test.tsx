@@ -111,6 +111,7 @@ describe("Jira intake on a machine without Atlassian Rovo MCP", () => {
     expect(screen.queryByRole("tab", { name: "Jira" })).toBeNull();
     expect(screen.queryByText("Jira work item 1")).toBeNull();
     expectNoAtlassianChrome(container);
+    expect(screen.getByRole("row", { name: /Open a pull request/ }).textContent).toContain("Asks you first");
   });
 });
 

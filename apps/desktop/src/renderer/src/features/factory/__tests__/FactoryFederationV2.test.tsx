@@ -194,7 +194,7 @@ describe("Federated Factory v2 UI", () => {
     // Change Singleton Refinery host to Disabled via the custom Select component.
     const selectTrigger = getByRole("combobox", { name: "Singleton Refinery host" });
     fireEvent.click(selectTrigger);
-    const disabledOption = getByRole("option", { name: /Disabled \(no autonomous merges\)/i });
+    const disabledOption = getByRole("option", { name: "Disabled" });
     fireEvent.click(disabledOption);
     expect(onSetRefineryHost).toHaveBeenCalledWith({
       repositoryKey: "github.com/pwrdrvr/outpost-app",

@@ -82,6 +82,7 @@ import {
   type FactoryDeliveryLoopSubtaskProposal,
   type FactoryDeliveryLoopTaskRole,
   type FactoryDeliveryLoopTickResult,
+  type FactoryDeliveryLoopBlocker,
   type FactoryDeliveryLoopTrackerAvailability,
   type FactoryExecutionLease,
   type FactoryGitHubAuthorAssociation,
@@ -1399,6 +1400,7 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
         linearTeamKey: optionalText(input.linearTeamKey, 64),
         ...(typeof input.refresh === "boolean" ? { refresh: input.refresh } : {}),
         ...(input.inspectWorktreePool === true ? { inspectWorktreePool: true } : {}),
+        ...(input.cached === true ? { cached: true } : {}),
       };
     case "set_worktree_pool_size":
       if (!isFactoryWorktreePoolSize(input.worktreePoolSize)) throw new Error("Factory worktree pool size must be an integer between 0 and 8.");
@@ -1494,7 +1496,10 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       }
       return { action: "set_enrolled", projectKey, enrolled: input.enrolled };
     case "set_mode":
-      return { action: "set_mode", projectKey, mode: parseMode(input.mode) };
+      return {
+        action: "set_mode", projectKey, mode: parseMode(input.mode),
+        ...(input.completeAuthoritySetup === true ? { completeAuthoritySetup: true } : {}),
+      };
     case "set_preflight":
       if (typeof input.enabled !== "boolean") {
         throw new Error("set_preflight requires a boolean 'enabled' field.");
@@ -2174,6 +2179,13 @@ function applyPlannedActionToIssue(
   };
 }
 
+const PAUSED_BLOCKER = {
+  check: "paused", detail: "The delivery loop is paused.", fix: "go_live",
+} as const satisfies FactoryDeliveryLoopBlocker;
+const OWNER_BLOCKER = {
+  check: "owner", detail: "This instance does not hold the Factory owner lease.", fix: "take_over",
+} as const satisfies FactoryDeliveryLoopBlocker;
+
 export function createFactoryDeliveryLoopRuntime(
   options: FactoryDeliveryLoopRuntimeOptions,
 ): FactoryDeliveryLoopRuntime {
@@ -2223,7 +2235,7 @@ export function createFactoryDeliveryLoopRuntime(
     }
   });
 
-  async function resolveConfig(projectKey: string, linearTeamKeyHint?: string): Promise<{
+  interface ResolvedConfig {
     config: FactoryDeliveryLoopConfig;
     stored?: FactoryDeliveryLoopConfig;
     configSources: FactoryDeliveryLoopConfigSources;
@@ -2232,8 +2244,17 @@ export function createFactoryDeliveryLoopRuntime(
     availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
     policy?: FactoryPolicy;
     policyTeamKey?: string;
-  }> {
+  }
+
+  const lastResolvedConfigByProject = new Map<string, ResolvedConfig>();
+
+  async function resolveConfig(projectKey: string, linearTeamKeyHint?: string, cached = false): Promise<ResolvedConfig> {
     const stored = store.readConfig(projectKey);
+    const previous = cached ? lastResolvedConfigByProject.get(projectKey) : undefined;
+    if (previous) {
+      const policyTeamKey = linearTeamKeyHint ?? previous.policyTeamKey;
+      return { ...previous, ...mergeStoredConfig(projectKey, stored, previous.policy, policyTeamKey), stored };
+    }
     const parsedPolicy = await options.readRepoPolicy?.(projectKey);
     const policy = parsedPolicy?.policy;
     const prdPages = policy?.intake.atlassianPrdPages ?? [];
@@ -2250,34 +2271,22 @@ export function createFactoryDeliveryLoopRuntime(
       ?? await options.readLinearTeamKey?.(projectKey);
     const { config, configSources } = mergeStoredConfig(projectKey, stored, policy, policyTeamKey);
     const effectiveTeamKey = config.linearTeamKey;
-    if (options.checkTrackerAvailability) {
-      const availableTrackers = await options.checkTrackerAvailability({
-        projectKey,
-        config,
-        signal: abortController.signal,
-      });
-      return {
-        config,
-        ...(stored ? { stored } : {}),
-        configSources,
-        linearConnected: availableTrackers.linear,
-        githubConnected: availableTrackers.github,
-        availableTrackers,
-        ...(policy ? { policy } : {}),
-        ...(policyTeamKey ? { policyTeamKey } : {}),
-      };
-    }
-    return {
+    const availableTrackers = await options.checkTrackerAvailability?.({
+      projectKey, config, signal: abortController.signal,
+    });
+    const resolved: ResolvedConfig = {
       config,
       ...(stored ? { stored } : {}),
       configSources,
-      linearConnected: Boolean(effectiveTeamKey || stored?.enrolled),
+      linearConnected: availableTrackers?.linear ?? Boolean(effectiveTeamKey || stored?.enrolled),
+      ...(availableTrackers ? { githubConnected: availableTrackers.github, availableTrackers } : {}),
       ...(policy ? { policy } : {}),
       ...(policyTeamKey ? { policyTeamKey } : {}),
     };
+    lastResolvedConfigByProject.set(projectKey, resolved);
+    return resolved;
   }
 
-  /** Merges policy defaults into the stored config. Synchronous, so a caller can merge a fresh read. */
   function mergeStoredConfig(
     projectKey: string,
     stored: FactoryDeliveryLoopConfig | undefined,
@@ -2508,7 +2517,11 @@ export function createFactoryDeliveryLoopRuntime(
         externalThreads: trackerMeta.ownership.threads,
         dispatchHoldsByIssueId: Object.fromEntries(trackerMeta.ownership.holds),
       } : {}),
-      ...(tick ? { lastTick: tick } : {}),
+      ...(tick ? {
+        lastTick: config.mode === "dry_run"
+          ? { ...tick, blockedBy: PAUSED_BLOCKER }
+          : !options.leaseHeld() ? { ...tick, blockedBy: OWNER_BLOCKER } : tick,
+      } : {}),
       ...(effectiveReclaim ? { lastReclaim: effectiveReclaim } : {}),
       ...(trackerMeta?.placementHosts ? { placementHosts: trackerMeta.placementHosts } : {}),
       ...(readyFrontIds ? { readyFrontIds: readyFrontIds.filter((id) => !trackerMeta?.ownership?.holds.has(id)) } : {}),
@@ -2592,7 +2605,13 @@ export function createFactoryDeliveryLoopRuntime(
         ...(initialResolved.policy ? { policy: initialResolved.policy } : {}),
         signal: runSignal,
         persistToDag: false,
-      }, scopeRevision);
+      }, scopeRevision).catch((error: unknown): FactoryDeliveryLoopSyncResult => {
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        return {
+          issues: persistedIssues ?? [],
+          warnings: [error instanceof Error ? error.message : String(error)],
+        };
+      });
       syncResult = synced;
       currentIssues = [...synced.issues];
       syncWarnings = synced.warnings ? [...synced.warnings] : [];
@@ -2658,11 +2677,7 @@ export function createFactoryDeliveryLoopRuntime(
       atlassianReadFailed: observation?.atlassianFailed,
       ownership,
     };
-    const effectiveDryRunOverride = input.dryRunOverride ?? (
-      hydratedFromSync && (!config.enrolled || config.mode === "dry_run")
-        ? true
-        : undefined
-    );
+    const effectiveDryRunOverride = input.dryRunOverride === true || !config.enrolled || config.mode === "dry_run";
 
     const evaluatedAt = now();
     // Extend execution leases strictly in-memory ONLY for turns freshly observed
@@ -2699,7 +2714,7 @@ export function createFactoryDeliveryLoopRuntime(
     );
     let eligibleIssues = scopedCandidates();
     const rawTick = evaluateDeliveryLoopTick({
-      config,
+      config: input.dryRunOverride ? { ...config, enrolled: true } : config,
       issues: eligibleIssues,
       wipIssues: currentIssues,
       now: evaluatedAt,
@@ -2719,10 +2734,27 @@ export function createFactoryDeliveryLoopRuntime(
       }
       : rawTick;
 
+    const finishBlocked = (blockedBy: FactoryDeliveryLoopBlocker) => {
+      if (hydratedFromSync && syncWarnings.length === 0 && !scopeChanged()) {
+        lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
+      }
+      const blockedTick: FactoryDeliveryLoopTickResult = {
+        ...tick, blockedBy,
+        controls: { ...tick.controls, ok: false, errors: [...new Set([...tick.controls.errors, blockedBy.detail])] },
+      };
+      lastTickByProject.set(input.projectKey, blockedTick);
+      return {
+        snapshot: buildSnapshot(input.projectKey, config, linearConnected, eligibleIssues, blockedTick, syncedReadyFrontIds, trackerMeta),
+        tick: blockedTick,
+      };
+    };
+
     // Dry run: zero side effects and zero SQLite commits.
     if (tick.dryRun) {
-      requireLease();
-      lastTickByProject.set(input.projectKey, tick);
+      if (config.mode === "dry_run") {
+        tick = { ...tick, blockedBy: PAUSED_BLOCKER };
+        lastTickByProject.set(input.projectKey, tick);
+      }
       if (hydratedFromSync && syncWarnings.length === 0) {
         lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
       }
@@ -2742,21 +2774,12 @@ export function createFactoryDeliveryLoopRuntime(
       };
     }
 
-    // Live mode: require wired live ports and active owner lease BEFORE caching,
-    // executing side effects, or persisting state.
-    if (!liveExecutionAvailable) {
-      throw new Error("Live delivery loop execution is not yet wired for this host; dry run is available.");
-    }
+    if (!options.leaseHeld()) return finishBlocked(OWNER_BLOCKER);
     requireLease();
 
-    // Fail closed in live mode when Linear/GitHub sync or task-status polling degraded:
-    // never execute live side effects or persist mutations from stale snapshots.
+    // Fail closed if tracker or task-status reads degraded.
     if (syncWarnings.length > 0) {
-      lastTickByProject.set(input.projectKey, tick);
-      return {
-        snapshot: buildSnapshot(input.projectKey, config, linearConnected, eligibleIssues, tick, syncedReadyFrontIds, trackerMeta),
-        tick,
-      };
+      return finishBlocked({ check: "sync", detail: syncWarnings[0]!, fix: "retry_sync" });
     }
 
     // Refinery authority gate: automatic delivery-loop placement runs strictly on
@@ -2769,31 +2792,15 @@ export function createFactoryDeliveryLoopRuntime(
         // Clear reconciled epoch on authority loss so re-acquiring Refinery authority
         // (even at the same epoch) always reconciles active leases before admission.
         lastReconciledRefineryEpochByProject.delete(input.projectKey);
-        const blockedTick: FactoryDeliveryLoopTickResult = {
-          ...tick,
-          controls: {
-            ...tick.controls,
-            ok: false,
-            errors: [
-              ...tick.controls.errors,
-              `Singleton Refinery authority not held (${refineryDecision.reason}): ${refineryDecision.detail}`,
-            ],
-          },
-        };
-        lastTickByProject.set(input.projectKey, blockedTick);
-        return {
-          snapshot: buildSnapshot(
-            input.projectKey,
-            config,
-            linearConnected,
-            currentIssues,
-            blockedTick,
-            syncedReadyFrontIds,
-            trackerMeta,
-          ),
-          tick: blockedTick,
-        };
+        const detail = `Singleton Refinery authority not held (${refineryDecision.reason}): ${refineryDecision.detail}`;
+        tick = { ...tick, controls: { ...tick.controls, ok: false, errors: [...tick.controls.errors, detail] } };
+        return finishBlocked({ check: "refinery", detail, fix: "reconnect" });
       }
+    }
+
+    if (!liveExecutionAvailable || (!options.ports?.dispatchTask && tick.actions.some((action) => action.action.startsWith("dispatch_")))) {
+      const detail = "No Factory delivery harness is available on this host.";
+      return finishBlocked({ check: "harness", detail, fix: "configure_harness" });
     }
 
     // Singleton Refinery handoff reconciliation: on Refinery epoch bump, reconcile
@@ -2840,14 +2847,16 @@ export function createFactoryDeliveryLoopRuntime(
             store.saveIssuesBatch(input.projectKey, [...preTickLeaseMutations.values()]);
             lastSyncedIssuesByProject.delete(input.projectKey);
           }
+          const detail = `Refinery handoff (epoch ${currentRefineryEpoch}) is holding admission fail-closed until ${handoff.heldUncertainCount} active remote lease(s) are reconciled.`;
           const reconcilingTick: FactoryDeliveryLoopTickResult = {
             ...tick,
+            blockedBy: { check: "refinery", detail, fix: "retry_sync" },
             controls: {
               ...tick.controls,
               ok: false,
               errors: [
                 ...tick.controls.errors,
-                `Refinery handoff (epoch ${currentRefineryEpoch}) is holding admission fail-closed until ${handoff.heldUncertainCount} active remote lease(s) are reconciled.`,
+                detail,
               ],
             },
           };
@@ -2978,6 +2987,7 @@ export function createFactoryDeliveryLoopRuntime(
       mutatedIssuesById.set(item.id, item);
     };
     let firstPortError: unknown;
+    let dispatchFailure: FactoryDeliveryLoopBlocker | undefined;
     let portsCompletedCleanly = false;
     let finishDispatch: (() => void) | undefined;
     const reserveDispatch = () => {
@@ -3231,14 +3241,24 @@ export function createFactoryDeliveryLoopRuntime(
                 // fail-closed placement block, or provider error never pollutes Linear
                 // state without a running turn.
                 assertCurrentScope();
-                const result = await ports.dispatchTask({
-                  projectKey: input.projectKey,
-                  action: planned,
-                  issue,
-                  reserveDispatch,
-                  ...(policy ? { policy } : {}),
-                  config,
-                });
+                let result: FactoryDeliveryLoopDispatchResult | void;
+                try {
+                  result = await ports.dispatchTask({
+                    projectKey: input.projectKey,
+                    action: planned,
+                    issue,
+                    reserveDispatch,
+                    ...(policy ? { policy } : {}),
+                    config,
+                  });
+                } catch (error) {
+                  dispatchFailure ??= {
+                    check: "harness",
+                    detail: error instanceof Error ? error.message : String(error),
+                    fix: "configure_harness",
+                  };
+                  throw error;
+                }
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
                   if (result.placed === false) {
@@ -3470,6 +3490,13 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     if (firstPortError !== undefined) {
+      if (dispatchFailure && dispatchedIssueIds.length === 0) {
+        lastTickByProject.set(input.projectKey, {
+          ...tick,
+          blockedBy: dispatchFailure,
+          controls: { ...tick.controls, ok: false, errors: [...tick.controls.errors, dispatchFailure.detail] },
+        });
+      }
       throw firstPortError;
     }
     requireLease();
@@ -3502,6 +3529,28 @@ export function createFactoryDeliveryLoopRuntime(
       };
     }
     tick = { ...tick, dispatchedIssueIds };
+    if (dispatchedIssueIds.length === 0) {
+      const deferred = tick.actions.find((action) => action.deferredByTickCap);
+      const placement = tick.actions.find((action) => action.placementBlockedReason);
+      const placementItem = placement ? appliedByIssueId.get(placement.issueId) : undefined;
+      const waitingItem = tick.actions.find((action) => action.state === "todo" && action.action === "hold");
+      const hadDispatchPlan = tick.actions.some((action) => action.action.startsWith("dispatch_"));
+      const blockedBy: FactoryDeliveryLoopBlocker | undefined = placement
+        ? {
+          check: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "capacity" : "harness",
+          detail: placementItem?.placementBlockedDetail ?? "No eligible Factory host can start this item.",
+          fix: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "retry_sync" : "reconnect",
+        }
+        : deferred ? {
+          check: "capacity",
+          detail: deferred.reason,
+          fix: !config.caps.stageWip && deferred.deferredByWipCap && deferred.wipStage === "implement"
+            ? "raise_cap" : "review_capacity",
+        }
+        : !hadDispatchPlan ? { check: "ready", detail: waitingItem?.reason ?? "No items are ready to start.", fix: "add_work" }
+        : undefined;
+      if (blockedBy) tick = { ...tick, blockedBy };
+    }
 
     lastTickByProject.set(input.projectKey, tick);
     lastSyncedIssuesByProject.delete(input.projectKey);
@@ -3624,7 +3673,6 @@ export function createFactoryDeliveryLoopRuntime(
   }
 
   async function evaluateTick(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0]) {
-    requireLease();
     if (inFlightByProject.has(input.projectKey)) {
       throw new Error(`A delivery loop tick is already running for project '${input.projectKey}'.`);
     }
@@ -3746,16 +3794,16 @@ export function createFactoryDeliveryLoopRuntime(
         configSources,
         policy,
         policyTeamKey,
-      } = await resolveConfig(cmd.projectKey, cmd.linearTeamKey);
+      } = await resolveConfig(cmd.projectKey, cmd.linearTeamKey, cmd.cached);
       const storedIssues = store.listIssues(cmd.projectKey);
       const scope = linearScopeKey(config);
       let observed = lastLinearObservationByProject.get(cmd.projectKey);
       if (observed?.scope !== scope) observed = undefined;
-      let baseIssues = config.mode === "dry_run"
+      let baseIssues = cmd.cached || config.mode === "dry_run"
         ? (lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues)
         : storedIssues;
       let readyFrontIdsOverride: string[] | undefined;
-      if (cmd.refresh && options.syncProjectIssues && (!inFlightByProject.has(cmd.projectKey) || !observed)) {
+      if (!cmd.cached && cmd.refresh && options.syncProjectIssues && (!inFlightByProject.has(cmd.projectKey) || !observed)) {
         try {
           // Share an overlapping tick's read for the same scope. Refresh stays read-only.
           const synced = await readProjectTrackers({
@@ -3787,12 +3835,12 @@ export function createFactoryDeliveryLoopRuntime(
       const projected = readyFrontIdsOverride !== undefined
         ? { issues: scoped, readyFrontIds: readyFrontIdsOverride }
         : projectIssuesWithDag(cmd.projectKey, scoped);
-      const threads = await observeRepoThreads(cmd.projectKey);
+      const threads = cmd.cached ? lastRepoThreadsByProject.get(cmd.projectKey) ?? [] : await observeRepoThreads(cmd.projectKey);
       const ownership = projectOwnership(cmd.projectKey, projected.issues, threads);
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
-        config.enrolled && projected.issues.length > 0
+        projected.issues.length > 0
           ? evaluateDeliveryLoopTick({
-            config,
+            config: { ...config, enrolled: true },
             issues: projected.issues,
             wipIssues: baseIssues,
             now: now(),
@@ -3802,7 +3850,7 @@ export function createFactoryDeliveryLoopRuntime(
           })
           : undefined
       );
-      const placementHosts = options.listPlacementHosts
+      const placementHosts = !cmd.cached && options.listPlacementHosts
         ? await options.listPlacementHosts(cmd.projectKey).catch(() => undefined)
         : undefined;
       const snapshot = buildSnapshot(
@@ -3930,6 +3978,7 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     if (cmd.action === "evaluate_tick") {
+      requireLease();
       // The renderer may hold a stale Todo row. Resolve selections from fresh
       // owner data instead of letting caller-supplied states override the tracker.
       const selection = cmd.issueIds ?? cmd.issues?.map((issue) => issue.id);
@@ -4069,7 +4118,10 @@ export function createFactoryDeliveryLoopRuntime(
         if (!current.enrolled && cmd.mode === "live") {
           throw new Error("Enroll the project in dry run before switching to live mode.");
         }
-        nextConfig = { ...current, mode: cmd.mode, updatedAt };
+        nextConfig = {
+          ...current, mode: cmd.mode, updatedAt,
+          ...(cmd.completeAuthoritySetup ? { authoritySaved: true } : {}),
+        };
         break;
       case "set_preflight":
         nextConfig = { ...current, preflightEnabled: cmd.enabled, updatedAt };
@@ -4391,9 +4443,9 @@ export function createFactoryDeliveryLoopRuntime(
       nextConfig, baseIssues, observed?.scope === linearScopeKey(nextConfig) ? observed.ids : undefined,
     ));
     const ownership = projectOwnership(cmd.projectKey, projected.issues, lastRepoThreadsByProject.get(cmd.projectKey) ?? []);
-    const tick = nextConfig.enrolled && projected.issues.length > 0
+    const tick = projected.issues.length > 0
       ? evaluateDeliveryLoopTick({
-        config: nextConfig,
+        config: { ...nextConfig, enrolled: true },
         issues: projected.issues,
         now: updatedAt,
         dryRunOverride: true,

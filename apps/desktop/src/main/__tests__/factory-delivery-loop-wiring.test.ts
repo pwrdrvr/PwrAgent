@@ -745,6 +745,7 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
         disarmAutoMerge: async () => undefined,
         armAutoMerge: async () => undefined,
       },
+      resolveOpenPrAuthority: async () => "ask",
       dispatchThread: async ({ workMode, prompt }) => {
         dispatchedThreads.push({ workMode, prompt });
         return { threadId: "codex-thread-1", hostLabel: "mac-studio" };
@@ -799,6 +800,8 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(await runtime.runScheduledSweep()).toBe(1);
     expect(dispatchedThreads).toHaveLength(1);
     expect(dispatchedThreads[0]?.workMode).toBe("worktree");
+    expect(dispatchedThreads[0]?.prompt).toContain("The operator opens new pull requests");
+    expect(dispatchedThreads[0]?.prompt).not.toContain("open or update a pull request");
     expect(linearTransitions).toEqual([{ issueId: "iss-1", nextState: "in_progress" }]);
     const storedAfterLive = store.listIssues(projectKey);
     expect(storedAfterLive[0]?.liveTask?.taskId).toBe("codex-thread-1");

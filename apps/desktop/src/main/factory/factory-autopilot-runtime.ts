@@ -1241,7 +1241,7 @@ function mapMergeState(state: string | undefined): FactoryPrMergeableState | und
 export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOptions): FactoryAutopilotRuntime {
   const store = options.store ?? createFactoryAutopilotStorage();
   const now = options.now ?? Date.now;
-  const engine = new FactoryAutopilotEngine(store, { now });
+  const engine = new FactoryAutopilotEngine(store, { now, operatorLandingOnly: true });
   const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
   const resolveProjectRepository = options.resolveProjectRepository ?? (async (projectKey: string) => {
     const remoteRepo = parseRemoteFactoryProjectKey(projectKey);

@@ -340,7 +340,7 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     );
 
     const loopCard = screen.getByTestId("factory-delivery-loop");
-    expect(within(loopCard).getByText("1 of 6 slots in use")).toBeVisible();
+    expect(within(loopCard).getByText(/1 of 6 running/)).toBeVisible();
     expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/Builders/);
     expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/\(1 reserved\)/);
     expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/2 hosts · 1 Contained/);
@@ -554,7 +554,7 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     fireEvent.click(projectSelect);
     fireEvent.click(screen.getByRole("option", { name: "Docs" }));
     expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/1 host/);
-    expect(within(loopCard).getByText("0 of 4 slots in use")).toBeVisible();
+    expect(within(loopCard).getByText(/0 of 4 running/)).toBeVisible();
   });
 });
 

@@ -8,6 +8,8 @@ import { FACTORY_OPEN_PR_AUTHORITY_LABELS, type FactoryOpenPrAuthority } from "@
 import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import { FactoryOpenPrAuthorityField, OPEN_PR_HELP } from "./FactoryOpenPrAuthorityField";
 import {
+  deriveFactoryAuthorityGrants,
+  formatFactoryAuthoritySaveLabel,
   formatFactoryAgeCompact,
   formatFactoryClockTime,
   type FactoryAuthoritySummary as FactoryAuthoritySummaryModel,
@@ -29,9 +31,11 @@ import {
 import {
   FactoryAuthoritySummary,
   FactoryDiagnostics,
+  FactoryGrantTable,
   FactoryOwnerChip,
   FactoryStatusMark,
 } from "./FactoryAuthoritySummary";
+import type { ReactNode } from "react";
 import { FactoryDryRunPlan } from "./FactoryDryRunPlan";
 
 const STEP_META: Record<FactorySetupStepId, { title: string; currentHint: string; todoHint: string; localHint?: string }> = {
@@ -52,6 +56,7 @@ const STEP_META: Record<FactorySetupStepId, { title: string; currentHint: string
     currentHint: "Nothing runs",
     todoHint: "Nothing runs",
   },
+  "first-work": { title: "First work", currentHint: "Start the first item", todoHint: "Start the first item" },
   authority: {
     title: "Enable scoped authority",
     currentHint: "Off, Observe or Semi-auto",
@@ -408,7 +413,6 @@ export interface FactorySetupIntakeOption {
 export interface FactorySetupStepPaneProps {
   stepId: FactorySetupStepId;
   projectName: string;
-  repoSlug: string;
   ownerLabel: string;
   receipt: FactorySetupReceiptModel;
   prTiming: "early" | "late";
@@ -435,7 +439,9 @@ export interface FactorySetupStepPaneProps {
   autopilotMode: FactoryAutopilotMode;
   loopLive: boolean;
   wipCap: number;
-  inFlightCount: number;
+  stageWipCap?: number;
+  authority?: FactoryAuthoritySummaryModel;
+  firstWork?: ReactNode;
   now?: number;
   onAdvanceStep: (next: FactorySetupStepId) => void;
   onUseAnotherCheckout?: () => void;
@@ -450,7 +456,7 @@ export interface FactorySetupStepPaneProps {
   onEditWorkflow?: () => void;
   onRerunPlan?: () => void;
   onApprovePlan: () => void;
-  onSaveAuthority: (params: { mode: "off" | "observe" | "semi_auto"; loopLive: boolean; openPrAuthority?: FactoryOpenPrAuthority }) => void;
+  onSaveAuthority: (params: { wipCap: number; mode: "off" | "observe" | "semi_auto"; loopLive: boolean; openPrAuthority?: FactoryOpenPrAuthority }) => void;
   onCopyDiagnostics?: (text: string) => void;
   onOpenFullLog?: (logRef?: string) => void;
 }
@@ -469,7 +475,6 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const {
     stepId,
     projectName,
-    repoSlug,
     ownerLabel,
     receipt,
     intakeSources,
@@ -478,7 +483,6 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     planBusy,
     saving = false,
     wipCap,
-    inFlightCount,
     now,
     onAdvanceStep,
     onUseAnotherCheckout,
@@ -510,12 +514,12 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   const [selectedMode, setSelectedMode] = useState<"off" | "observe" | "semi_auto">(
     props.autopilotMode === "enforce" ? "semi_auto" : props.autopilotMode,
   );
+  const [wipCapDraft, setWipCapDraft] = useState<number>();
   const [loopLive, setLoopLive] = useState<boolean>(props.loopLive);
   const [openPrDraft, setOpenPrDraft] = useState<FactoryOpenPrAuthority>();
   const openPrCeiling = openPrDraft ?? props.openPrCeiling ?? "ask";
   const effectiveOpenPr = openPrDraft === undefined ? props.openPrAuthority ?? "ask"
     : props.resolveOpenPrAuthority?.(openPrDraft) ?? openPrDraft;
-  const grantsTitleId = useId();
   const openPrHelpId = useId();
 
   // Keep form controls synchronized when async policy/loop snapshots resolve or project changes.
@@ -536,29 +540,29 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   }, [props.loopLive]);
 
   const handleLadderKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const idx = LADDER_RUNGS.findIndex((r) => r.id === selectedMode);
-    if (idx < 0) return;
-    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
-      event.preventDefault();
-      const next = LADDER_RUNGS[(idx + 1) % LADDER_RUNGS.length]!;
-      setSelectedMode(next.id);
-    } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
-      event.preventDefault();
-      const prev = LADDER_RUNGS[(idx - 1 + LADDER_RUNGS.length) % LADDER_RUNGS.length]!;
-      setSelectedMode(prev.id);
-    }
+    const index = LADDER_RUNGS.findIndex((rung) => rung.id === selectedMode);
+    const last = LADDER_RUNGS.length - 1;
+    const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? last
+      : event.key === "ArrowDown" || event.key === "ArrowRight" ? (index + 1) % LADDER_RUNGS.length
+      : event.key === "ArrowUp" || event.key === "ArrowLeft" ? (index + last) % LADDER_RUNGS.length
+      : undefined;
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    setSelectedMode(LADDER_RUNGS[nextIndex]!.id);
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]?.focus();
   };
+
 
   if (stepId === "track") {
     return (
       <div className="factory-setup-step" data-testid="factory-setup-step-track">
         <header className="factory-setup-step__head">
-          <span className="factory-eyebrow">Step 1 of 4</span>
+          <span className="factory-eyebrow">Step 1 of 5</span>
           <h2>Track repo</h2>
           <p className="factory-setup-step__lede">
             {receipt.remote
-              ? `Factory read this checkout through ${receipt.owner.label}. Nothing runs until step 4.`
-              : "Factory read this checkout. Nothing runs until step 4."}
+              ? `Factory read this checkout through ${receipt.owner.label}. Tracking reads repository status.`
+              : "Factory read this checkout. Tracking reads repository status."}
           </p>
         </header>
         <FactorySetupReceipt
@@ -594,7 +598,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     return (
       <div className="factory-setup-step" data-testid="factory-setup-step-workflow">
         <header className="factory-setup-step__head">
-          <span className="factory-eyebrow">Step 2 of 4</span>
+          <span className="factory-eyebrow">Step 2 of 5</span>
           <h2>Choose workflow and intake</h2>
           <p className="factory-setup-step__lede">
             {props.localOnly ? "Choose where Factory finds work for this checkout." : "Pick when a pull request opens, then where Factory finds work."}
@@ -769,7 +773,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     return (
       <div className="factory-setup-step factory-setup-step--wide" data-testid="factory-setup-step-dry-run">
         <header className="factory-setup-step__head">
-          <span className="factory-eyebrow">Step 3 of 4</span>
+          <span className="factory-eyebrow">Step 3 of 5</span>
           <h2>Review a dry-run plan</h2>
           <p className="factory-setup-step__lede">
             This is what the loop would do right now. Nothing was dispatched.
@@ -778,6 +782,9 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         <FactoryDryRunPlan
           plan={plan}
           gates={gates}
+          authority={props.authority}
+          verifyCommands={props.verifyCommands}
+          localBaseBranch={baseBranchLabel(props.localBaseBranch)}
           variant="setup"
           busy={planBusy}
           now={now}
@@ -806,17 +813,23 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     );
   }
 
-  // Step 4: Enable scoped authority
-  const freeSlots = Math.max(0, wipCap - inFlightCount);
-  const chosenRung = LADDER_RUNGS.find((r) => r.id === selectedMode) ?? LADDER_RUNGS[0]!;
-  const ctaLabel = selectedMode === "off"
-    ? `Keep Autopilot off`
-    : `Enable ${chosenRung.label} for ${projectName}`;
+  if (stepId === "first-work") {
+    return (
+      <div className="factory-setup-step" data-testid="factory-setup-step-first-work">
+        {props.firstWork}
+      </div>
+    );
+  }
+
+  const controls = {
+    live: loopLive, wipCap: props.stageWipCap ?? wipCapDraft ?? wipCap, autopilotMode: selectedMode,
+    openPrAuthority: props.localOnly || receipt.remote ? undefined : effectiveOpenPr,
+  };
 
   return (
-    <div className="factory-setup-step" data-testid="factory-setup-step-authority">
+    <div className="factory-setup-step factory-setup-step--authority" data-testid="factory-setup-step-authority">
       <header className="factory-setup-step__head">
-        <span className="factory-eyebrow">Step 4 of 4</span>
+        <span className="factory-eyebrow">Step 4 of 5</span>
         <h2>Enable scoped authority</h2>
         <p className="factory-setup-step__lede">
           Grant only what this repo needs. You can step down any time.
@@ -844,11 +857,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
             </span>
             <span className="factory-ap-ladder__text">
               <b>{rung.label}</b>
-              <span>{rung.id === "semi_auto" ? props.localOnly
-                ? `Runs the next step on this Mac. Landing into ${baseBranchLabel(props.localBaseBranch)} stays with you.`
-                : `Runs the next step on this Mac. ${effectiveOpenPr === "ask" ? "Asks before opening a PR."
-                  : effectiveOpenPr === "auto_draft" ? "Opens draft PRs." : "Opens PRs ready for review."}`
-                : rung.line}</span>
+              <span>{rung.line}</span>
             </span>
             <span className="factory-ap-radio" aria-hidden="true" />
           </button>
@@ -858,7 +867,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
       <div className="factory-toggle-row">
         <span className="factory-toggle-row__text">
           <b>Delivery loop: Live</b>
-          <span>Dispatch from Backlog up to the WIP cap ({wipCap}). Off keeps it a dry run.</span>
+          <span>Start ready items from Backlog.</span>
         </span>
         <button
           type="button"
@@ -870,40 +879,24 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         />
       </div>
 
-      <section className="factory-ap-grants" aria-labelledby={grantsTitleId}>
-        <h3 id={grantsTitleId}>What this authorizes</h3>
-        <ul>
-          <GrantRow
-            on={selectedMode !== "off"}
-            text={props.localOnly ? `Read local branches and intake for ${repoSlug}` : `Read pull requests, CI and intake for ${repoSlug}`}
-          />
-          <GrantRow
-            on={selectedMode === "semi_auto"}
-            text={props.localOnly ? `Verify and run /review in Factory worktrees on ${ownerLabel}`
-              : `Commit, push and run /review in Factory worktrees on ${ownerLabel}`}
-          />
-          <GrantRow
-            on={selectedMode === "semi_auto" && loopLive}
-            text={loopLive
-              ? `Start up to ${freeSlots} new items now (WIP ${wipCap}, ${inFlightCount} in flight)`
-              : "Start new items from Backlog (loop is a dry run)"}
-          />
-          {!props.localOnly && <GrantRow on={selectedMode === "semi_auto" && effectiveOpenPr !== "ask"}
-            ask={effectiveOpenPr === "ask"} text="Open a pull request" note={effectiveOpenPr === "ask" ? "Asks you first"
-              : effectiveOpenPr === "auto_draft" ? "Draft, automatically" : "Ready, automatically"} />}
-          {props.localOnly && <GrantRow on={selectedMode === "semi_auto"} text={`Rebase finished branches onto ${baseBranchLabel(props.localBaseBranch)}`} />}
-          <GrantRow on={false} text={props.localOnly ? `Land into ${baseBranchLabel(props.localBaseBranch)}` : "Merge or land"} note="Always you" />
-        </ul>
-      </section>
+      {!receipt.remote ? (
+        <label className="factory-setup-wip">
+          <span>{props.stageWipCap === undefined ? "WIP cap" : "Starts per tick"}</span>
+          <input type="number" min={1} max={200} value={wipCapDraft ?? wipCap} disabled={saving}
+            onChange={(event) => {
+              const value = event.currentTarget.valueAsNumber;
+              if (Number.isInteger(value) && value >= 1 && value <= 200) setWipCapDraft(value);
+            }} />
+        </label>
+      ) : null}
 
       {!props.localOnly && props.resolveOpenPrAuthority ? (
         <div className="factory-field">
           <span className="factory-field__label">Open PR</span>
-          <FactoryOpenPrAuthorityField value={openPrCeiling} disabled={saving || selectedMode !== "semi_auto"}
+          <FactoryOpenPrAuthorityField value={openPrCeiling} disabled={saving}
             describedBy={openPrHelpId} onChange={setOpenPrDraft} />
-          <p id={openPrHelpId} className="factory-field__help">{selectedMode === "semi_auto" ? OPEN_PR_HELP[openPrCeiling]
-            : `Applies in Semi-auto. Saved as ${FACTORY_OPEN_PR_AUTHORITY_LABELS[openPrCeiling]}.`}</p>
-          {selectedMode === "semi_auto" && props.openPrRequest && props.openPrRequest !== openPrCeiling && (
+          <p id={openPrHelpId} className="factory-field__help">{OPEN_PR_HELP[openPrCeiling]}</p>
+          {props.openPrRequest && props.openPrRequest !== openPrCeiling && (
             <p className="factory-field__help" role="note"><b>Effective {FACTORY_OPEN_PR_AUTHORITY_LABELS[effectiveOpenPr]}.</b>{" "}
               FACTORY.md asks for {FACTORY_OPEN_PR_AUTHORITY_LABELS[props.openPrRequest]}. This profile allows up to {FACTORY_OPEN_PR_AUTHORITY_LABELS[openPrCeiling]}.
             </p>
@@ -911,31 +904,20 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
         </div>
       ) : null}
 
-      <div className="factory-setup-step__actions">
+      <FactoryGrantTable grants={deriveFactoryAuthorityGrants(controls)} />
+
+      <div className="factory-setup-step__actions factory-setup-step__actions--pinned">
         <button
           type="button"
           className="button button--primary"
           disabled={saving}
-          onClick={() => onSaveAuthority({ mode: selectedMode, loopLive, ...(openPrDraft ? { openPrAuthority: openPrDraft } : {}) })}
+          onClick={() => onSaveAuthority({ mode: selectedMode, loopLive, wipCap: wipCapDraft ?? wipCap, ...(openPrDraft ? { openPrAuthority: openPrDraft } : {}) })}
         >
-          {saving ? "Saving…" : ctaLabel}
+          {saving ? "Saving…" : formatFactoryAuthoritySaveLabel(controls)}
         </button>
         <span className="factory-setup-step__hint">Scope: this repo, {ownerLabel}.</span>
       </div>
     </div>
-  );
-}
-
-function GrantRow(props: { on: boolean; ask?: boolean; text: string; note?: string }) {
-  const { on, ask, text, note } = props;
-  return (
-    <li className="factory-ap-grant" data-on={on ? "true" : ask ? "ask" : "false"}>
-      <FactoryStatusMark tone={on ? "done" : ask ? "paused" : "todo"} />
-      <span className="factory-ap-grant__text">{text}</span>
-      <span className="factory-ap-grant__note">
-        {note ?? (on ? "Allowed" : "Not allowed")}
-      </span>
-    </li>
   );
 }
 

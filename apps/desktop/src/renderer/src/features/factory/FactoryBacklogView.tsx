@@ -1,3 +1,7 @@
+import { FactoryFirstWork } from "./FactoryFirstWork";
+import { FactoryDispatchBlocker } from "./FactoryDispatchBlocker";
+import type { FactoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
+import type { FactoryAuthoritySummary as FactoryAuthoritySummaryModel } from "@pwragent/shared/factory-guided-setup";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   threadTodoBlockingItems,
@@ -289,6 +293,11 @@ export interface FactoryBacklogViewProps {
   federationPoliciesByRepo?: Readonly<Record<string, FactoryFederationRepositoryPolicySummary | undefined>>;
   attemptsByItem?: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
   readHealthBySource?: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
+  authority?: FactoryAuthoritySummaryModel;
+  onTakeOverOwner?: () => void;
+  onActiveProjectChange?: (key: string | undefined) => void;
+  openPrAuthorityForProject?: (key: string) => FactoryOpenPrAuthority | undefined;
+  onOpenProjectPolicy?: (key: string, section?: "capacity" | "backend") => void;
   onGoLive?: (params: {
     projectKey: string;
     projectLabel?: string;
@@ -443,6 +452,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [doneIds, setDoneIds] = useState<Record<string, boolean>>({});
   const [selectedHostByTodoId, setSelectedHostByTodoId] = useState<Record<string, string>>({});
   const [reclaimExpanded, setReclaimExpanded] = useState(false);
+  const [addWorkRequest, setAddWorkRequest] = useState<{ projectKey: string; request: number }>();
   const [safeguardsExpanded, setSafeguardsExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
@@ -571,6 +581,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const activeLoopProject = activeLoopSnapshot
     ? (projectByKey.get(activeLoopSnapshot.projectKey) ?? deliveryLoopProject)
     : deliveryLoopProject;
+  const onActiveProjectChange = props.onActiveProjectChange;
+  useEffect(() => {
+    onActiveProjectChange?.(activeLoopSnapshot?.projectKey);
+  }, [activeLoopSnapshot?.projectKey, onActiveProjectChange]);
   const adoptionTargetsByProject = useMemo(() => {
     const byProject = new Map<string, Map<string, FactoryAdoptTarget>>();
     for (const snapshot of scopedLoopSnapshots) {
@@ -676,6 +690,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
         deriveFactoryDryRunPlan({
           projectKey: snap.projectKey,
           snapshot: snap,
+          localOnly: Boolean(projectByKey.get(snap.projectKey)?.isGitRepository && !projectByKey.get(snap.projectKey)?.origin),
           ownerLabel: ownerHost.label,
           wipCap: meta?.wipCap ?? 2,
           attemptsByItemKey: attemptsByItem,
@@ -685,7 +700,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       );
     }
     return map;
-  }, [attemptsByItem, loopMetaByProject, readHealthBySource, resolveProjectOwnerHost, scopedLoopSnapshots]);
+  }, [attemptsByItem, loopMetaByProject, readHealthBySource, resolveProjectOwnerHost, scopedLoopSnapshots, projectByKey]);
 
   const dryRunPlan = activeLoopSnapshot ? dryRunPlanByProject.get(activeLoopSnapshot.projectKey) : undefined;
 
@@ -709,26 +724,24 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
   const loopAuthoritySummary = useMemo(() => {
     if (!activeLoopSnapshot) return undefined;
-    const summary = deriveFactoryAuthoritySummary({
+    if (props.authority?.projectKey === activeLoopSnapshot.projectKey) return props.authority;
+    return deriveFactoryAuthoritySummary({
       projectKey: activeLoopSnapshot.projectKey,
       localHost: localHostRef,
       ...(activeOwnerHost.local ? {} : { remoteOwner: activeOwnerHost }),
       autopilotMode: activeAutopilotSnapshot?.policy.autopilot.mode ?? "off",
+      openPrAuthority: props.openPrAuthorityForProject?.(activeLoopSnapshot.projectKey)
+        ?? (activeLoopProject?.origin && !activeLoopProject.remoteOnly ? "ask" : undefined),
       deliveryLoop: {
         enrolled: loopEnrolled,
         live: loopLive,
-        wipCap,
+        wipCap: activeLoopSnapshot.config.caps.stageWip?.implement ?? wipCap,
         lastEvaluatedAt: activeLoopSnapshot.lastTick?.evaluatedAt,
       },
       federationPolicy: activeFederationPolicy,
       now: Date.now(),
     });
-    // Compact Backlog view shows Autopilot, Delivery loop, and Landing ("Who acts").
-    return {
-      ...summary,
-      rows: summary.rows.filter((r) => r.id === "mode" || r.id === "loop" || r.id === "land" || r.id === "owner"),
-    };
-  }, [activeAutopilotSnapshot?.policy.autopilot.mode, activeFederationPolicy, activeLoopSnapshot, activeOwnerHost, localHostRef, loopEnrolled, loopLive, wipCap]);
+  }, [activeAutopilotSnapshot?.policy.autopilot.mode, activeFederationPolicy, activeLoopProject, activeLoopSnapshot, activeOwnerHost, localHostRef, loopEnrolled, loopLive, props.authority, props.openPrAuthorityForProject, wipCap]);
 
   const deriveLandingGatesForSnapshot = useCallback((snapshot: FactoryDeliveryLoopSnapshot) => {
     const ap = resolveProjectAutopilotSnapshot(snapshot.projectKey);
@@ -1193,7 +1206,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
   const handleStepWip = (delta: -1 | 1) => {
     if (!onDeliveryLoopCommand || !activeLoopSnapshot || deliveryLoopBusy) return;
-    const nextWip = Math.max(1, Math.min(9, wipCap + delta));
+    const nextWip = Math.max(1, Math.min(200, wipCap + delta));
     if (nextWip === wipCap) return;
     void onDeliveryLoopCommand({
       action: "update_caps",
@@ -1337,14 +1350,21 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
   return (
     <div className="factory-backlog factory-backlog--v31" data-testid="factory-backlog">
-      {loopAuthoritySummary ? (
-        <FactoryAuthoritySummary
-          summary={loopAuthoritySummary}
-          compact
-          headingLevel={2}
-          title="Who acts"
+      {activeLoopProject?.tracked && !activeLoopProject.remoteOnly && onDeliveryLoopCommand ? (
+        <FactoryFirstWork
+          key={activeLoopProject.key}
+          projectKey={activeLoopProject.key}
+          projectLabel={activeLoopProject.label}
+          snapshot={activeLoopSnapshot}
+          busy={deliveryLoopBusy}
+          runCommand={onDeliveryLoopCommand}
+          localOnly={Boolean(activeLoopProject.isGitRepository && !activeLoopProject.origin)}
+          onReviewDispatch={() => void handleRequestGoLive()}
+          addWorkRequest={addWorkRequest?.projectKey === activeLoopProject.key ? addWorkRequest.request : undefined}
+          onOpenThread={onOpenThread}
         />
       ) : null}
+
       {activeLoopSnapshot ? (
         <section className="factory-loop-card" aria-label="Delivery loop" data-testid="factory-delivery-loop">
           <div className="factory-loop-card__head">
@@ -1380,7 +1400,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               />
               <span>Enrolled</span>
             </div>
-            {loopEnrolled ? (
+            {activeLoopProject?.tracked || loopEnrolled ? (
               liveAvailable ? (
                 <div className="factory-view-switch factory-loop-card__mode" role="group" aria-label="Loop mode">
                   <button
@@ -1390,7 +1410,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     disabled={deliveryLoopBusy || goLivePreparing || !onDeliveryLoopCommand}
                     onClick={() => handleSetMode("dry_run")}
                   >
-                    Dry run
+                    Paused
                   </button>
                   <button
                     type="button"
@@ -1407,7 +1427,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   className="factory-loop-card__mode-note"
                   title="Live dispatch isn't available on this host, so the loop plans without dispatching."
                 >
-                  Dry run
+                  Paused
                 </span>
               )
             ) : null}
@@ -1427,7 +1447,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   <button
                     type="button"
                     aria-label="Raise WIP cap"
-                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 9}
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 200}
                     onClick={() => handleStepWip(1)}
                   >
                     +
@@ -1436,12 +1456,30 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               </div>
             ) : null}
             <span className="factory-loop-card__pipe-count factory-num">
-              {totalStageSlotsCap !== undefined
-                ? `${totalStageSlotsUsed} of ${totalStageSlotsCap} slots in use`
-                : `${pipelineIssues.length} of ${wipCap} in pipeline`}
+              {activeLoopSnapshot.lastTick?.wipOccupancy?.active.total ?? totalStageSlotsUsed} of {totalStageSlotsCap ?? wipCap} running
+              {" · "}{activeLoopSnapshot.readyFrontIds?.length
+                ?? activeLoopSnapshot.issues.filter((item) => item.state === "todo").length} ready
             </span>
           </div>
 
+          {activeLoopSnapshot?.lastTick?.blockedBy
+            && (loopLive || activeLoopSnapshot.issues.some((item) => item.state === "todo"))
+            && !activeLoopSnapshot.lastTick.dispatchedIssueIds?.length ? (
+              <FactoryDispatchBlocker blocker={activeLoopSnapshot.lastTick.blockedBy} busy={deliveryLoopBusy}
+                onFix={(fix) => {
+                  const projectKey = activeLoopSnapshot.projectKey;
+                  if (fix === "go_live") void handleRequestGoLive();
+                  else if (fix === "take_over") props.onTakeOverOwner?.();
+                  else if (fix === "raise_cap") handleStepWip(1);
+                  else if (fix === "add_work") {
+                    setAddWorkRequest((current) => ({ projectKey, request: (current?.request ?? 0) + 1 }));
+                  } else if (fix === "review_capacity") props.onOpenProjectPolicy?.(projectKey, "capacity");
+                  else if (fix === "retry_sync") void onDeliveryLoopCommand?.({ action: "evaluate_tick", projectKey });
+                  else if (fix === "configure_harness") props.onOpenProjectPolicy?.(projectKey, "backend");
+                  else if (fix === "reconnect") props.onOpenProjectPolicy?.(projectKey);
+                }}
+              />
+            ) : null}
           {effectiveStageCaps ? (
             <DeliveryLoopCapacityStrip
               occupancy={stageOccupancy}
@@ -1460,7 +1498,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               ) : null}
               <FactoryDryRunPlan
                 plan={dryRunPlan}
+                authority={loopAuthoritySummary}
                 gates={loopLandingGates}
+                verifyCommands={activeAutopilotSnapshot?.policy.verify.commands}
+                localBaseBranch={activeAutopilotSnapshot?.policy.source.ref}
                 variant="backlog"
                 live={loopLive}
                 busy={deliveryLoopBusy}
@@ -2322,6 +2363,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               }
             })();
           }}
+        />
+      ) : null}
+      {loopAuthoritySummary ? (
+        <FactoryAuthoritySummary
+          summary={loopAuthoritySummary}
+          compact
+          headingLevel={2}
+          title="Who acts"
         />
       ) : null}
     </div>

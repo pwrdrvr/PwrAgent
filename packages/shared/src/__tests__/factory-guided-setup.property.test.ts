@@ -14,6 +14,7 @@ import {
   deriveFactorySetupReceipt,
   FACTORY_HEALTH_THRESHOLDS_MS,
   formatFailureReasonWithSafety,
+  formatFactoryAuthoritySaveLabel,
   primaryActionForFailure,
   resolveFactoryQueueSelection,
   selectGoLiveDispatchRows,
@@ -51,6 +52,9 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
           firstReadSucceeded: fc.boolean(),
           firstReadError: fc.option(fc.constant("Timed out reading repo"), { nil: undefined }),
           workflowConfigured: fc.boolean(),
+          localOnly: fc.boolean(),
+          authoritySaved: fc.boolean(),
+          firstWorkStarted: fc.boolean(),
           enabledIntakeCount: fc.integer({ min: 0, max: 4 }),
           workflowSavedAt: fc.option(fc.integer({ min: 1000, max: 5000 }), { nil: undefined }),
           workflowAttentionReason: fc.option(fc.constant("Linear disconnected"), { nil: undefined }),
@@ -68,15 +72,18 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
 
           // Independent oracle from DESIGN_SPEC Â§3.2
           const step1Done = input.tracked && input.firstReadSucceeded && !input.firstReadError;
-          const step2Done = input.workflowConfigured && input.enabledIntakeCount >= 1 && !input.workflowAttentionReason;
+          const step2Done = input.workflowConfigured && (input.localOnly || input.enabledIntakeCount >= 1) && !input.workflowAttentionReason;
           const step3Done = Boolean(
             step2Done
             && input.planReviewedAt !== undefined
             && input.planComputedAt !== undefined
             && (input.workflowSavedAt === undefined || input.planReviewedAt >= input.workflowSavedAt),
           );
-          const step4Done = input.autopilotMode !== "off";
-          const expectedDone = [step1Done, step2Done, step3Done, step4Done].filter(Boolean).length;
+          const step4Done = input.authoritySaved || input.autopilotMode !== "off";
+          const completed = Boolean(step1Done && input.firstWorkStarted);
+          const expectedDone = completed ? 5 : [step1Done, step2Done, step3Done, step4Done].filter(Boolean).length;
+          expect(result.steps.at(-1)).toMatchObject({ id: "first-work" });
+          expect(result.steps.at(-1)?.state === "done").toBe(completed);
 
           expect(result.doneCount).toBe(expectedDone);
           expect(result.steps.filter((s) => s.state === "done")).toHaveLength(expectedDone);
@@ -84,7 +91,7 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
           const hasAttention = result.steps.some((s) => s.state === "attention");
           const regressed = hasAttention
             || (input.previousDoneCount !== undefined && expectedDone < input.previousDoneCount);
-          if (regressed || expectedDone === 4) {
+          if (regressed || expectedDone === 5) {
             expect(result.dismissedAt).toBeUndefined();
           } else {
             expect(result.dismissedAt).toBe(input.dismissedAt);
@@ -95,6 +102,22 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
         },
       ),
     );
+  });
+
+  it("finishes remote-only setup when the four supported steps are done", () => {
+    const progress = deriveFactorySetupProgress({
+      projectKey: "remote:outpost:github.com/example/dormer",
+      remoteOnly: true,
+      tracked: true,
+      firstReadSucceeded: true,
+      workflowConfigured: true,
+      enabledIntakeCount: 1,
+      planComputedAt: NOW - 1000,
+      planReviewedAt: NOW,
+      autopilotMode: "semi_auto",
+    });
+    expect(progress.steps.map((step) => step.id)).toEqual(["track", "workflow", "dry-run", "authority"]);
+    expect(progress.doneCount).toBe(progress.steps.length);
   });
 
   it("selection never silently hijacks to rail[0] (model-based over select, action, ack, materialize, reorder, readFail)", () => {
@@ -466,6 +489,41 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
     );
   });
 
+  it("grants status reads and live delivery independently of the Autopilot rung", () => {
+    fc.assert(fc.property(
+      fc.boolean(),
+      fc.integer({ min: 1, max: 50 }),
+      fc.constantFrom("off", "observe", "semi_auto", "enforce"),
+      fc.constantFrom("ask", "auto_draft", "auto_ready"),
+      (live, cap, autopilotMode, openPrAuthority) => {
+        const summary = deriveFactoryAuthoritySummary({
+          projectKey: "local",
+          localHost: { hostId: "mac", label: "Mac", local: true, online: true },
+          autopilotMode, openPrAuthority,
+          deliveryLoop: { enrolled: true, live, wipCap: cap },
+          now: NOW,
+        });
+        expect(summary).toMatchObject({
+          grants: [
+            { id: "read", answer: "Yes, every 5 minutes" },
+            { id: "start", answer: live ? `Up to ${cap} at a time` : "No" },
+            { id: "maintain", answer: live ? "Yes, in the item's thread" : "No" },
+            { id: "plan", answer: autopilotMode === "off" ? "No" : "Yes" },
+            { id: "open-pr", answer: openPrAuthority === "ask" ? "Asks you first"
+              : openPrAuthority === "auto_draft" ? "Yes, as a draft" : "Yes, ready for review" },
+            { id: "land", answer: "Always you" },
+          ],
+        });
+      },
+    ));
+  });
+
+  it("names the saved loop mode, start cap and Open PR authority", () => {
+    expect(formatFactoryAuthoritySaveLabel({
+      live: true, wipCap: 2, autopilotMode: "off", openPrAuthority: "ask",
+    })).toBe("Save: Live, 2 at a time, asks before PRs Â· Autopilot Off");
+  });
+
   it("authority summary has unique capabilities and puts checkout owner first when remote-only", () => {
     fc.assert(
       fc.property(
@@ -629,9 +687,9 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
       policySource: "factory-md",
       refinery: { enabled: true, hostLabel: "Lab Outpost", online: false },
     });
-    expect(remoteGates[2]!.state).toBe("paused");
-    expect(remoteGates[2]!.autonomousMerge).toBe("paused");
-    expect(remoteGates[2]!.badge).toBe("Autonomous merge paused");
+    expect(remoteGates[2]!.state).toBe("human");
+    expect(remoteGates[2]!.autonomousMerge).toBe("none");
+    expect(remoteGates[2]!.badge).toBe("No autonomous merge");
 
     const receipt = deriveFactorySetupReceipt({
       projectKey: "directory:/repo",
@@ -655,11 +713,11 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
     expect(receipt.intake[1]!.state).toBe("missing");
   });
 
-  it("authority summary Landing row reflects offline remote Refinery host health even when local checkout is online", () => {
+  it("landing stays with the operator and Refinery reports host health separately", () => {
     fc.assert(
       fc.property(
         fc.boolean(),
-        fc.constantFrom("off" as const, "observe" as const, "semi_auto" as const),
+        fc.constantFrom("off", "observe", "semi_auto", "enforce"),
         (refOnline, autopilotMode) => {
           const summary = deriveFactoryAuthoritySummary({
             projectKey: "directory:/repo",
@@ -713,11 +771,10 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
           });
           const landRow = summary.rows.find((r) => r.id === "land");
           expect(landRow).toBeDefined();
-          expect(landRow!.owner?.hostId).toBe("peer-mini");
-          expect(landRow!.health).toBe(refOnline ? "ok" : "paused");
-          if (!refOnline) {
-            expect(landRow!.note).toContain("Paused");
-          }
+          expect(landRow).toMatchObject({ value: "Always you", owner: { hostId: "local" }, health: "ok" });
+          expect(summary.rows.find((row) => row.id === "refinery")).toMatchObject({
+            owner: { hostId: "peer-mini" }, health: refOnline ? "ok" : "paused",
+          });
         },
       ),
       { numRuns: 20 },

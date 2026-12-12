@@ -1,3 +1,4 @@
+import { factoryFirstWorkItem } from "./FactoryFirstWork";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
@@ -215,6 +216,7 @@ export function useFactoryGuidedWorkspace(
     if (!primaryProject) return undefined;
     return deriveFactoryDryRunPlan({
       projectKey: primaryProject.key,
+      localOnly,
       snapshot: deliveryLoopSnapshot,
       ownerLabel: actingOwner.label,
       wipCap: deliveryLoopSnapshot?.config.caps.perTick.implement ?? 2,
@@ -222,7 +224,7 @@ export function useFactoryGuidedWorkspace(
       readHealthBySource,
       now: deliveryLoopSnapshot?.lastTick?.evaluatedAt ?? Date.now(),
     });
-  }, [actingOwner.label, attemptsByItem, deliveryLoopSnapshot, primaryProject, readHealthBySource]);
+  }, [actingOwner.label, attemptsByItem, deliveryLoopSnapshot, localOnly, primaryProject, readHealthBySource]);
 
   const setupGates = useMemo<FactoryLandingGate[]>(() => {
     const refineryDesc = resolveFactoryRefineryDescriptor(federationPolicy, actingOwner);
@@ -252,7 +254,7 @@ export function useFactoryGuidedWorkspace(
         ? {
           enrolled: deliveryLoopSnapshot.config.enrolled,
           live: deliveryLoopSnapshot.config.mode === "live",
-          wipCap: deliveryLoopSnapshot.config.caps.perTick.implement,
+          wipCap: deliveryLoopSnapshot.config.caps.stageWip?.implement ?? deliveryLoopSnapshot.config.caps.perTick.implement,
           lastEvaluatedAt: deliveryLoopSnapshot.lastTick?.evaluatedAt,
         }
         : undefined,
@@ -286,6 +288,10 @@ export function useFactoryGuidedWorkspace(
         ? `${repoSlug} · ${actingOwner.label}`
         : `${repoSlug} · main`,
       workflowConfigured,
+      localOnly,
+      authoritySaved: config?.authoritySaved,
+      firstWorkStarted: Boolean(factoryFirstWorkItem(deliveryLoopSnapshot)),
+      remoteOnly: primaryProject.remoteOnly,
       workflowSummary: `${timingLabel} · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
       enabledIntakeCount: enabledCount,
       planComputedAt: setupPlan?.computedAt,
@@ -302,6 +308,8 @@ export function useFactoryGuidedWorkspace(
     autopilotSnapshot?.policy.autopilot.mode,
     autopilotSnapshot?.repoPolicyFound,
     config?.enrolled,
+    config?.authoritySaved,
+    deliveryLoopSnapshot,
     config?.workflowSavedAt,
     fleetEntry?.error,
     fleetEntry?.inventory,

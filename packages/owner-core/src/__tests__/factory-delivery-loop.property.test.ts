@@ -1868,6 +1868,53 @@ describe("factory-delivery-loop property and MBT invariants", () => {
     );
   });
 
+  it("honors a per-tick start budget and a larger concurrent stage limit over multiple ticks", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 1, max: 3 }), fc.integer({ min: 2, max: 3 }),
+      (perTick, ticksToFill) => {
+        const stageLimit = perTick * ticksToFill;
+        const config = makeConfig();
+        config.caps.perTick.implement = perTick;
+        config.caps.stageWip = { implement: stageLimit, fix: 2, review: 2, preflight: 1, reservedReviewSlots: 0 };
+        let issues = Array.from({ length: stageLimit + 1 }, (_, index) => makeIssue({
+          id: `issue-${index}`, key: `AST-${index}`,
+        }));
+        for (let index = 0; index <= ticksToFill; index += 1) {
+          const now = 1_790_010_000_000 + index * 120_000;
+          const tick = evaluateDeliveryLoopTick({ config, issues, now });
+          const started = new Set(tick.actions.filter((action) => action.action === "dispatch_implement").map((action) => action.issueId));
+          expect(started.size).toBe(index === ticksToFill ? 0 : perTick);
+          issues = issues.map((issue) => started.has(issue.id) ? {
+            ...issue, state: "in_progress",
+            liveTask: { taskId: issue.id, role: "builder", category: "implement", status: "running", startedAt: now, lastUpdatedAt: now },
+          } : issue);
+        }
+      },
+    ));
+  });
+
+  it("leaves landing to the operator even when all exact-head gates pass", () => {
+    const headOid = "a".repeat(40);
+    const now = 1_790_010_000_000;
+    const config = makeConfig({ mode: "live", ownerLogins: ["owner-alice"] });
+    const issue = makeIssue({
+      state: "approved",
+      agentReviewedHeadOid: headOid,
+      agentReviewVerdict: "approve",
+      pr: makePr({
+        headOid,
+        reviews: [{
+          id: "approved-head", authorLogin: "owner-alice", authorAssociation: "OWNER",
+          state: "APPROVED", commitOid: headOid, body: "LGTM", submittedAt: now - 10_000,
+        }],
+      }),
+    });
+    const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+    expect(tick.actions).toContainEqual(expect.objectContaining({
+      action: "wait", nextState: "approved", reason: expect.stringContaining("Ready for you to land"),
+    }));
+  });
+
   it("never arms or retains auto-merge in approved state while open blockers exist", () => {
     const headOid = "a".repeat(40);
     fc.assert(

@@ -1,7 +1,9 @@
+import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import { useEffect, useId, useMemo, useRef } from "react";
 import {
   formatFactoryAgeCompact,
   selectGoLiveDispatchRows,
+  type FactoryAuthoritySummary,
   type FactoryDryRunCoverageItem,
   type FactoryDryRunPlan as FactoryDryRunPlanModel,
   type FactoryDryRunPlanRow,
@@ -22,17 +24,8 @@ import {
 } from "../../icons";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { FactoryChip, type FactoryChipTone } from "./FactoryPrimitives";
-import { FactoryGateLine, FactoryStatusMark } from "./FactoryAuthoritySummary";
+import { FactoryGateLine, FactoryGrantTable, FactoryStatusMark } from "./FactoryAuthoritySummary";
 
-function ordinal(n: number): string {
-  const mod100 = n % 100;
-  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
-  const mod10 = n % 10;
-  if (mod10 === 1) return `${n}st`;
-  if (mod10 === 2) return `${n}nd`;
-  if (mod10 === 3) return `${n}rd`;
-  return `${n}th`;
-}
 
 function SourceGlyph({ source }: { source: FactoryDryRunPlanRow["source"] }) {
   if (source === "linear") return <LightningIcon size={12} />;
@@ -55,10 +48,10 @@ export function FactoryPlanChip(props: {
   const label = row.dispatchHold && row.dispatchHold.kind !== "adopted_thread"
     ? "Skipped"
     : row.decision === "dispatch"
-    ? `Dispatch ${ordinal(row.order ?? 1)}`
+    ? "Would start"
     : row.decision === "blocked"
       ? "Blocked"
-      : "Held";
+      : "Would wait";
   const icon = row.dispatchHold && row.dispatchHold.kind !== "adopted_thread"
     ? <HandoffIcon size={11} />
     : row.decision === "dispatch"
@@ -124,6 +117,9 @@ export function FactoryPlanCoverage(props: {
 export interface FactoryDryRunPlanProps {
   plan: FactoryDryRunPlanModel;
   gates?: readonly FactoryLandingGate[];
+  authority?: FactoryAuthoritySummary;
+  localBaseBranch?: string;
+  verifyCommands?: readonly string[];
   variant?: "backlog" | "setup";
   live?: boolean;
   busy?: boolean;
@@ -178,7 +174,7 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
           {live ? "Next tick" : "Dry-run plan"}
         </h3>
         <span className="factory-plan__when">
-          computed {computedAgo} from {plan.sourceCount} intake {plan.sourceCount === 1 ? "row" : "rows"}
+          {plan.localOnly ? "Local only · no tracker · " : ""}Computed {computedAgo} from {plan.sourceCount} intake {plan.sourceCount === 1 ? "row" : "rows"}
           {plan.changedSinceLast ? (
             <span className="factory-plan__diff"> · {plan.changedSinceLast}</span>
           ) : null}
@@ -196,6 +192,7 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
         ) : null}
       </header>
 
+      {props.authority ? <FactoryGrantTable grants={props.authority.grants} /> : null}
       <div className="factory-plan__summary">
         <span className="factory-plan__stat" data-tone="success">
           <b>{dispatchRows.length}</b> would dispatch
@@ -232,8 +229,8 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
               <tr>
                 <th scope="col">Item</th>
                 <th scope="col">Decision</th>
-                {narrow ? null : <th scope="col">Runs on</th>}
-                {narrow ? null : <th scope="col">Stops at</th>}
+                {narrow ? null : <th scope="col" className="factory-plan__wide-cell">Runs on</th>}
+                {narrow ? null : <th scope="col" className="factory-plan__wide-cell">Stops at</th>}
                 <th scope="col">Why</th>
               </tr>
             </thead>
@@ -252,8 +249,8 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
                   <td>
                     <FactoryPlanChip row={row} />
                   </td>
-                  {narrow ? null : <td className="factory-plan__muted">{row.runsOn ?? "—"}</td>}
-                  {narrow ? null : <td className="factory-plan__muted">{row.stopsAt ?? "—"}</td>}
+                  {narrow ? null : <td className="factory-plan__muted factory-plan__wide-cell">{row.runsOn ?? "—"}</td>}
+                  {narrow ? null : <td className="factory-plan__muted factory-plan__wide-cell">{row.stopsAt ?? "—"}</td>}
                   <td className="factory-plan__why">
                     <span>{row.why}</span>
                     {threadRef ? (
@@ -285,7 +282,14 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
         </div>
       )}
 
-      {gates && gates.length > 0 ? (
+      {plan.localOnly ? (
+        <dl className="factory-plan__local-gates">
+          <dt>Verify</dt>
+          <dd>{props.verifyCommands?.length ? props.verifyCommands.join(" · ") : "No Verify commands configured"}</dd>
+          <dt>Review</dt><dd>Independent /review at the head commit</dd>
+          <dt>Land</dt><dd>You rebase onto {(props.localBaseBranch && formatLocalBranchRef(props.localBaseBranch)) || "main"} and land</dd>
+        </dl>
+      ) : gates && gates.length > 0 ? (
         <div className="factory-plan__gates">
           <FactoryGateLine gates={gates} label="To land" />
         </div>

@@ -1,3 +1,4 @@
+import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
 import { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
@@ -49,7 +50,6 @@ import { resolveGitHubRepoForDirectory } from "./pr-status/git-remote";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import {
   createFactoryAutopilotLanding,
-  enqueueAutopilotPullRequest,
   evaluateProjectAutopilotGuards,
   evaluateProjectAutopilotGuardsBatch,
 } from "./factory/factory-autopilot-landing";
@@ -1419,15 +1419,6 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         prUrl: run.prUrl,
         threadId: parseThreadUrl(run.threads.builder ?? run.threads.steward ?? "")?.threadId,
       }),
-      enqueuePullRequest: async ({ run, prNumber, headOid }) =>
-        await enqueueAutopilotPullRequest({
-          run,
-          prNumber,
-          headOid,
-          githubEnabled: () => settings.isForgeEnabled("github"),
-          github: (...args) => service.getForgeCiClient().requestGithub(...args),
-          fetcher: new GithubPrFetcher(),
-        }),
       onError: (message, details) => mainLog.warn(message, details),
     });
     const reviewTriageGit = createGitReviewTriagePort();
@@ -2666,6 +2657,12 @@ wireOwnerRendererEvents();
           specNeededThreshold,
           ...(context ? { context } : {}),
         }),
+      resolveOpenPrAuthority: async (projectKey, policy) => {
+        if (!await service.resolveFactoryDeliveryRemoteName(projectKey)) return "local";
+        const library = await service.readFactoryWorkflowLibrary();
+        const workflow = resolveEffectiveProjectWorkflow(projectKey, library, policy?.workflow);
+        return factoryOpenPrAuthority(workflow.steps.find((step) => step.kind === "open_pr"));
+      },
       dispatchThread: deliveryLoopPlacement.dispatchThread,
       interruptThread: deliveryLoopPlacement.interruptThread,
       cleanupThreadWorktree: deliveryLoopPlacement.cleanupThreadWorktree,
