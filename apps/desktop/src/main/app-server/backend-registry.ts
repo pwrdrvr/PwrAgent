@@ -1460,6 +1460,7 @@ export class DesktopBackendRegistry {
   private missingCodexThreadEvaluation?: Promise<void>;
   /** Visible Codex thread count from the full list, for the operator notice. */
   private codexVisibleThreadCount = 0;
+  private readonly codexSettingsObservationLocks = new PerKeyAsyncLock();
   private readonly observedCodexSettingsByThread = new Map<string, ObservedCodexSettings>();
   /**
    * Codex reverts in flight, and whether Codex has already announced the
@@ -21996,7 +21997,12 @@ export class DesktopBackendRegistry {
             backend === "codex" &&
             notification.method === "thread/codexSettings/observed"
           ) {
-            await this.recordObservedCodexSettings(notification);
+            // Notifications are partial patches. Apply each read, write and
+            // update event in wire order without blocking unrelated threads.
+            await this.codexSettingsObservationLocks.run(
+              notification.params.threadId,
+              () => this.recordObservedCodexSettings(notification),
+            );
           }
           if (this.shouldInvalidateThreadListCacheForNotification(notification) && !this.navigationDirectoryScope.knownCodexStart(backend, notification)) {
             this.invalidateThreadListCache(backend);
@@ -22109,6 +22115,7 @@ export class DesktopBackendRegistry {
       return;
     }
     const observed = {
+      ...this.observedCodexSettingsByThread.get(params.threadId),
       ...(typeof params.fastMode === "boolean" ? { fastMode: params.fastMode } : {}),
       ...(typeof params.serviceTier === "string" || params.serviceTier === null
         ? { serviceTier: params.serviceTier }
@@ -22127,8 +22134,6 @@ export class DesktopBackendRegistry {
         backend: "codex",
         threadId: params.threadId,
       });
-      // A newer observation may have arrived during the overlay read.
-      if (this.observedCodexSettingsByThread.get(params.threadId) !== observed) return;
       const modelSettings = {
         model: observedModel ?? current?.model,
         reasoningEffort: observedReasoningEffort ?? current?.reasoningEffort,

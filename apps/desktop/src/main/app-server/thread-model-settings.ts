@@ -93,7 +93,7 @@ export class ThreadModelSettings {
     // Older or externally created threads may lack a PwrAgent model overlay.
     // An effort-only edit still needs the model against which to validate it.
     const needsProviderSettings = current?.model === undefined
-      ? !hasExplicitEffort || (params.backend === "codex" && requestedModel === undefined)
+      ? !hasExplicitEffort || requestedModel === undefined
       : !hasExplicitEffort && requestedModel !== undefined && requestedModel !== current.model
         && current.reasoningEffort === undefined;
     const liveCodexSettings = needsProviderSettings && params.backend === "codex"
