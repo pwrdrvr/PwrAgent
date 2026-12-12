@@ -1,6 +1,6 @@
 import { createContext } from "react";
 import type { ArchiveSettledAgeOption } from "../navigation/archive-settled";
-import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
+import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledMenu";
 import type { ThreadMaintenanceLaunchRequest } from "./thread-maintenance-session";
 
 /** Opens the Thread maintenance dialog. App provides it; a surface with no

@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import { buildThreadIdentityKey, type NavigationDirectorySummary, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -7,9 +8,11 @@ import { THREAD_SETTLE_FEDERATION_CAPABILITY } from "@pwragent/shared/contracts/
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { tabEscapes } from "../../../test/tab-walk";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import type { ArchiveThreadOptions, ArchivedThreadRef } from "../../../lib/useThreadNavigation";
+import { ThreadMaintenanceDialog } from "../../maintenance/ThreadMaintenanceDialog";
 import { ArchiveSettledLauncherContext } from "../../maintenance/thread-maintenance-launcher";
-import { ARCHIVE_SETTLED_AGE_OPTIONS } from "../archive-settled";
-import { ArchiveSettledDialog } from "../ArchiveSettledDialog";
+import { useThreadMaintenanceSession } from "../../maintenance/thread-maintenance-session";
+import { threadMaintenanceAccess, useThreadMaintenanceArchiveSettled } from "../../maintenance/useArchiveSettledRun";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 import { buildLargeDirectoryFixture } from "./fixtures/directory-performance";
 
@@ -40,7 +43,67 @@ function mockSidebarLayout(): void {
   });
 }
 
-describe("Archive Settled menu and confirmation dialog", () => {
+type ArchiveThreads = (threads: NavigationThreadSummary[], options?: ArchiveThreadOptions) => Promise<ArchivedThreadRef[]>;
+
+/**
+ * The sidebar with App's Archive Settled wiring: the launcher, the session
+ * and its compact dialog, so a menu choice runs as it does in the app.
+ */
+function SidebarWithArchiveSettled(props: {
+  directories: NavigationDirectorySummary[];
+  threads: NavigationThreadSummary[];
+  archiveThreads?: ArchiveThreads;
+}) {
+  const session = useThreadMaintenanceSession();
+  const settled = useThreadMaintenanceArchiveSettled(session, threadMaintenanceAccess(true), {
+    threads: props.threads,
+    directories: props.directories,
+    ...(props.archiveThreads ? { archiveThreads: props.archiveThreads } : {}),
+  }, [CODEX_BACKEND]);
+  const sidebar: ComponentProps<typeof Sidebar> = {
+    backends: [CODEX_BACKEND],
+    browseMode: "directories",
+    directories: props.directories,
+    loading: false,
+    selectedItemKey: buildThreadIdentityKey(props.threads[0]!.source, props.threads[0]!.id),
+    snoozeClockNow: BASE_NOW,
+    threads: props.threads,
+    onArchiveThread: async () => undefined,
+    onBrowseModeChange: () => undefined,
+    onCreateThread: async () => undefined,
+    onOpenLaunchpad: async () => undefined,
+    onSelectThread: () => undefined,
+    onSetDirectorySettledCollapsed: async () => undefined,
+  };
+  return (
+    <ArchiveSettledLauncherContext.Provider value={settled.openArchiveSettled}>
+      <Sidebar {...sidebar} />
+      {session.session ? (
+        <ThreadMaintenanceDialog key={session.session.id} settled={settled.dialogSettled} settledOnly={settled.settledOnly}
+          minimized={session.session.minimized} onMinimize={session.minimize} onStatus={session.report}
+          onClose={session.discard} />
+      ) : null}
+    </ArchiveSettledLauncherContext.Provider>
+  );
+}
+
+/** Archives each thread in order and reports it to the run. */
+function recordingArchive(order: string[]): ArchiveThreads {
+  return async (threads, options) => {
+    for (const thread of threads) {
+      order.push(thread.id);
+      options?.reporter?.archived(thread, { key: threadSummaryIdentityKey(thread), cleanup: [], cleanupPending: false });
+    }
+    return threads.map((thread) => ({ backend: thread.source, threadId: thread.id, remote: false }));
+  };
+}
+
+function chooseAge(project: string, age: string): void {
+  fireEvent.click(screen.getByRole("button", { name: `Archive Settled in ${project}` }));
+  fireEvent.click(screen.getByRole("menuitem", { name: age }));
+}
+
+describe("Archive Settled menu and session", () => {
   it("opens Archive Settled ▸ from the Settled header, navigates with keyboard, confirms, and archives descendant-first", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(BASE_NOW);
@@ -63,28 +126,8 @@ describe("Archive Settled menu and confirmation dialog", () => {
     recentSettled.title = "Recent settled thread";
 
     const archivedOrder: string[] = [];
-    const onArchiveThreads = vi.fn(async (threads: NavigationThreadSummary[]) => {
-      for (const thread of threads) archivedOrder.push(thread.id);
-      return threads.map((thread) => ({ backend: thread.source, threadId: thread.id, remote: false }));
-    });
-
-    render(
-      <Sidebar
-        backends={[CODEX_BACKEND]}
-        browseMode="directories"
-        directories={fixture.directories}
-        loading={false}
-        selectedItemKey={buildThreadIdentityKey(fixture.threads[0]!.source, fixture.threads[0]!.id)}
-        snoozeClockNow={BASE_NOW}
-        threads={fixture.threads}
-        onArchiveThreads={onArchiveThreads}
-        onBrowseModeChange={() => undefined}
-        onCreateThread={async () => undefined}
-        onOpenLaunchpad={async () => undefined}
-        onSelectThread={() => undefined}
-        onSetDirectorySettledCollapsed={async () => undefined}
-      />,
-    );
+    render(<SidebarWithArchiveSettled directories={fixture.directories} threads={fixture.threads}
+      archiveThreads={recordingArchive(archivedOrder)} />);
 
     const trigger = screen.getByRole("button", { name: "Archive Settled in Project 1" });
     expect(trigger).toHaveAttribute("aria-haspopup", "menu");
@@ -122,43 +165,29 @@ describe("Archive Settled menu and confirmation dialog", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Older than 7 days…" }));
 
     const dialog = await screen.findByRole("dialog");
-    await vi.waitFor(() => {
-      expect(within(dialog).getByRole("heading", { name: "Archive 2 threads in Project 1?" })).toBeInTheDocument();
-    });
+    const archive = await within(dialog).findByRole("button", { name: "Archive 2 threads" });
     expect(within(dialog).getByText("Old settled parent")).toBeInTheDocument();
     expect(within(dialog).queryByText("Recent settled thread")).toBeNull();
     expect(within(dialog).getByText(/Includes 1 sub-thread inside settled trays/)).toBeInTheDocument();
     expect(tabEscapes(dialog)).toEqual({ forward: [], backward: [] });
 
     await act(async () => {
-      fireEvent.click(within(dialog).getByRole("button", { name: "Archive 2 threads" }));
+      fireEvent.click(archive);
     });
-    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-    expect(onArchiveThreads).toHaveBeenCalledTimes(1);
-    expect(onArchiveThreads).toHaveBeenCalledWith(
-      expect.any(Array),
-      expect.objectContaining({ includeSubthreads: false, sequential: true }),
-    );
     // Child archives strictly before its settled parent.
     expect(archivedOrder).toEqual([oldChild.id, oldParent.id]);
+    await vi.waitFor(() => expect(within(dialog).getByRole("heading", { name: "Archived 2 settled threads" })).toBeInTheDocument());
   });
 
-  it("closes while archiving, and a finished batch never closes the dialog opened after it", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(BASE_NOW);
+  // Without the app's session there is nothing to run the choice, so the
+  // sidebar offers no menu rather than a dialog that drops its run on close.
+  it("offers no Archive Settled menu without the app's session", () => {
     const fixture = buildLargeDirectoryFixture({
       pinnedThreadsPerDirectory: 1,
-      unpinnedThreadsPerDirectory: 3,
+      unpinnedThreadsPerDirectory: 2,
       directoryThreadsCollapsed: false,
     });
     fixture.threads[2]!.settledAt = BASE_NOW - 20 * DAY_MS;
-    let finish!: () => void;
-    const onArchiveThreads = vi.fn((threads: NavigationThreadSummary[]) => new Promise<ReturnType<typeof refsOf>>((resolve) => {
-      finish = () => resolve(refsOf(threads));
-    }));
-    const refsOf = (threads: NavigationThreadSummary[]) =>
-      threads.map((thread) => ({ backend: thread.source, threadId: thread.id, remote: false }));
     render(
       <Sidebar
         backends={[CODEX_BACKEND]}
@@ -168,7 +197,7 @@ describe("Archive Settled menu and confirmation dialog", () => {
         selectedItemKey={buildThreadIdentityKey(fixture.threads[0]!.source, fixture.threads[0]!.id)}
         snoozeClockNow={BASE_NOW}
         threads={fixture.threads}
-        onArchiveThreads={onArchiveThreads}
+        onArchiveThread={async () => undefined}
         onBrowseModeChange={() => undefined}
         onCreateThread={async () => undefined}
         onOpenLaunchpad={async () => undefined}
@@ -176,67 +205,11 @@ describe("Archive Settled menu and confirmation dialog", () => {
         onSetDirectorySettledCollapsed={async () => undefined}
       />,
     );
-    const open = async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Archive Settled in Project 1" }));
-      fireEvent.click(screen.getByRole("menuitem", { name: "Older than 7 days…" }));
-      const dialog = await screen.findByRole("dialog");
-      await vi.waitFor(() => expect(within(dialog).getByRole("button", { name: "Archive 1 thread" })).toBeInTheDocument());
-      return dialog;
-    };
-    const first = await open();
-    await act(async () => { fireEvent.click(within(first).getByRole("button", { name: "Archive 1 thread" })); });
-    // Archiving never holds the operator here: Close is enabled and closes.
-    fireEvent.click(within(first).getByRole("button", { name: "Close" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    const second = await open();
-    await act(async () => { finish(); });
-    expect(second).toBeInTheDocument();
-    expect(screen.getByRole("dialog")).toBe(second);
-  });
-
-  it("makes no age claim after losing the directory between pages", async () => {
-    const getNavigationQueryPage = vi.fn().mockResolvedValueOnce({
-      protocol: 2, generation: "g1", ownerEpoch: "e1", coverage: { state: "complete" },
-      entries: [{ row: { id: "a", source: "codex", settledAt: BASE_NOW - 60 * DAY_MS } }],
-      complete: false, nextCursor: "next",
-    }).mockRejectedValueOnce(new Error("Federation peer peer disconnected."));
-    vi.stubGlobal("pwragent", { getNavigationQueryPage });
-    try {
-      render(<ArchiveSettledDialog directory={{ key: "project", label: "Project 1" }}
-        option={ARCHIVE_SETTLED_AGE_OPTIONS[1]!} now={BASE_NOW} loadedThreads={[]} canArchive={() => true}
-        archive={vi.fn()} onClose={vi.fn()} />);
-      const dialog = within(screen.getByRole("dialog"));
-      expect(await dialog.findByText("No settled threads to archive in Project 1.")).toBeInTheDocument();
-      expect(getNavigationQueryPage).toHaveBeenCalledTimes(2);
-      expect(dialog.queryByRole("alert")).toBeNull();
-      expect(dialog.queryByRole("button", { name: /^Archive / })).toBeNull();
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("does not claim a thread stayed when the archive reply was lost", async () => {
-    const fixture = buildLargeDirectoryFixture({
-      pinnedThreadsPerDirectory: 1, unpinnedThreadsPerDirectory: 2, directoryThreadsCollapsed: false,
-    });
-    const thread = fixture.threads[2]!;
-    thread.settledAt = BASE_NOW - 60 * DAY_MS;
-    render(<ArchiveSettledDialog directory={fixture.directories[0]!}
-      option={ARCHIVE_SETTLED_AGE_OPTIONS[1]!} now={BASE_NOW} loadedThreads={[thread]} canArchive={() => true}
-      archive={async ([row], _, reporter) => {
-        reporter.failed(row!, "Federation peer peer disconnected.");
-        return 0;
-      }} onClose={vi.fn()} />);
-    const dialog = within(screen.getByRole("dialog"));
-    fireEvent.click(await dialog.findByRole("button", { name: "Archive 1 thread" }));
-    expect(await dialog.findByText(/unconfirmed/i)).toBeInTheDocument();
-    expect(dialog.queryByText(/remains? in Settled/)).toBeNull();
-    expect(dialog.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Archive Settled in Project 1" })).toBeNull();
   });
 
   // App provides the launcher in every window, a peer's included, so the
-  // choice runs in the session that minimizes to a notice, not in this
-  // dialog, whose run is gone once it closes.
+  // choice runs in the session that minimizes to a notice.
   it("hands the chosen age to the Archive Settled session when the app provides one", () => {
     const fixture = buildLargeDirectoryFixture({
       pinnedThreadsPerDirectory: 1,
@@ -266,8 +239,7 @@ describe("Archive Settled menu and confirmation dialog", () => {
       </ArchiveSettledLauncherContext.Provider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Archive Settled in Project 1" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Older than 7 days…" }));
+    chooseAge("Project 1", "Older than 7 days…");
 
     expect(openArchiveSettled).toHaveBeenCalledTimes(1);
     expect(openArchiveSettled).toHaveBeenCalledWith(
@@ -289,32 +261,42 @@ describe("Archive Settled menu and confirmation dialog", () => {
     });
     fixture.threads[2]!.settledAt = BASE_NOW - 2 * DAY_MS;
 
-    render(
-      <Sidebar
-        backends={[CODEX_BACKEND]}
-        browseMode="directories"
-        directories={fixture.directories}
-        loading={false}
-        selectedItemKey={buildThreadIdentityKey(fixture.threads[0]!.source, fixture.threads[0]!.id)}
-        snoozeClockNow={BASE_NOW}
-        threads={fixture.threads}
-        onArchiveThread={async () => undefined}
-        onBrowseModeChange={() => undefined}
-        onCreateThread={async () => undefined}
-        onOpenLaunchpad={async () => undefined}
-        onSelectThread={() => undefined}
-        onSetDirectorySettledCollapsed={async () => undefined}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Archive Settled in Project 1" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Older than 30 days…" }));
+    render(<SidebarWithArchiveSettled directories={fixture.directories} threads={fixture.threads} />);
+    chooseAge("Project 1", "Older than 30 days…");
 
     const dialog = await screen.findByRole("dialog");
-    await vi.waitFor(() => {
-      expect(within(dialog).getByText("No settled threads to archive in Project 1.")).toBeInTheDocument();
+    expect(await within(dialog).findByText("No settled threads to archive in Project 1.")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Archive" })).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("makes no age claim after losing the directory between pages", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE_NOW);
+    const fixture = buildLargeDirectoryFixture({
+      pinnedThreadsPerDirectory: 1,
+      unpinnedThreadsPerDirectory: 2,
+      directoryThreadsCollapsed: false,
     });
-    expect(within(dialog).queryByRole("button", { name: /^Archive / })).toBeNull();
+    // The sidebar shows Settled, but the owner's listing is what is read.
+    fixture.threads[2]!.settledAt = BASE_NOW - 60 * DAY_MS;
+    const getNavigationQueryPage = vi.fn().mockResolvedValueOnce({
+      protocol: 2, generation: "g1", ownerEpoch: "e1", coverage: { state: "complete" },
+      entries: [{ row: { id: "a", source: "codex", settledAt: BASE_NOW - 60 * DAY_MS } }],
+      complete: false, nextCursor: "next",
+    }).mockRejectedValueOnce(new Error("Federation peer peer disconnected."));
+    vi.stubGlobal("pwragent", { getNavigationQueryPage });
+    try {
+      render(<SidebarWithArchiveSettled directories={fixture.directories} threads={fixture.threads} />);
+      chooseAge("Project 1", "Older than 3 days…");
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(await dialog.findByText("No settled threads to archive in Project 1.")).toBeInTheDocument();
+      expect(getNavigationQueryPage).toHaveBeenCalledTimes(2);
+      expect(dialog.queryByRole("alert")).toBeNull();
+      expect(dialog.getByRole("button", { name: "Archive" })).toHaveAttribute("aria-disabled", "true");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("shows discovery failure without false empty-list summary text when paged discovery fails", async () => {
@@ -328,9 +310,7 @@ describe("Archive Settled menu and confirmation dialog", () => {
     });
     fixture.threads[2]!.settledAt = BASE_NOW - 10 * DAY_MS;
 
-    const windowWithApi = window as Window & { pwragent?: unknown };
-    const previousDesktopApi = windowWithApi.pwragent;
-    windowWithApi.pwragent = {
+    vi.stubGlobal("pwragent", {
       getNavigationQueryPage: vi.fn(async () => ({
         protocol: 2 as const,
         generation: "g1",
@@ -341,39 +321,17 @@ describe("Archive Settled menu and confirmation dialog", () => {
         entries: [],
       })),
       releaseNavigationQuery: vi.fn(async () => undefined),
-    };
-
+    });
     try {
-      render(
-        <Sidebar
-          backends={[CODEX_BACKEND]}
-          browseMode="directories"
-          directories={fixture.directories}
-          loading={false}
-          selectedItemKey={buildThreadIdentityKey(fixture.threads[0]!.source, fixture.threads[0]!.id)}
-          snoozeClockNow={BASE_NOW}
-          threads={fixture.threads}
-          onArchiveThread={async () => undefined}
-          onBrowseModeChange={() => undefined}
-          onCreateThread={async () => undefined}
-          onOpenLaunchpad={async () => undefined}
-          onSelectThread={() => undefined}
-          onSetDirectorySettledCollapsed={async () => undefined}
-        />,
-      );
-
-      fireEvent.click(screen.getByRole("button", { name: "Archive Settled in Project 1" }));
-      fireEvent.click(screen.getByRole("menuitem", { name: "Older than 7 days…" }));
+      render(<SidebarWithArchiveSettled directories={fixture.directories} threads={fixture.threads} />);
+      chooseAge("Project 1", "Older than 7 days…");
 
       const dialog = await screen.findByRole("dialog");
-      await vi.waitFor(() => {
-        expect(within(dialog).getByRole("alert")).toHaveTextContent(/provider did not list its threads/i);
-      });
-      expect(within(dialog).getByText("Could not read settled threads. No threads were archived.")).toBeInTheDocument();
-      expect(within(dialog).queryByText(/No settled threads in Project 1/i)).toBeNull();
-      expect(within(dialog).queryByRole("button", { name: /^Archive / })).toBeNull();
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(/provider did not list its threads/i);
+      expect(within(dialog).queryByText(/No settled threads/i)).toBeNull();
+      expect(within(dialog).getByRole("button", { name: "Archive" })).toHaveAttribute("aria-disabled", "true");
     } finally {
-      windowWithApi.pwragent = previousDesktopApi;
+      vi.unstubAllGlobals();
     }
   });
 });

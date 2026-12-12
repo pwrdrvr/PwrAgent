@@ -13650,33 +13650,6 @@ button.stack-display__thread,
   opacity: 0.85;
 }
 
-.archive-settled-dialog__list {
-  list-style: none;
-  padding-left: 0;
-}
-
-.archive-settled-dialog__item {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.archive-settled-dialog__item-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.archive-settled-dialog__item-meta {
-  flex: 0 0 auto;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
 /* The Directories lens draws rows as stacked cards: title line, then chips.
    The starting rows waiting above the projects are the same cards. Without
    this they kept the side-by-side compact layout, and a long title ran off

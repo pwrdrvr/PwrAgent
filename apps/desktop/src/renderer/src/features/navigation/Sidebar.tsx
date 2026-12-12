@@ -218,7 +218,7 @@ import { applyDirectoryDrop, type DirectoryDrop } from "./directory-pin-drop";
 import { ProjectIndex, type ProjectIndexEntry } from "./ProjectIndex";
 import { projectTurnMarks } from "./project-index";
 import { ForgeAutomationDialog } from "../forge-automation/ForgeAutomationDialog";
-import { SidebarArchiveSettledOverlays, useSidebarArchiveSettled } from "./ArchiveSettledDialog";
+import { SidebarArchiveSettledOverlays, useSidebarArchiveSettled } from "./ArchiveSettledMenu";
 import { SettleUnpinnedDialog } from "./SettleUnpinnedDialog";
 import { SidebarSnoozeCustomDialog, SnoozeMenuCascade } from "./SnoozeCustomTimeDialog";
 import { buildThreadCardSettleAction } from "./thread-card-settle";
@@ -5004,7 +5004,10 @@ function SidebarContent(props: SidebarProps) {
                   hoverReleasedListHandlers.setDirectorySettledCollapsed
                 }
                 onOpenArchiveSettledMenu={
-                  (props.onArchiveThreads || props.onArchiveThread)
+                  // The app's Archive Settled session runs the choice; a host
+                  // without one offers no menu.
+                  openArchiveSettled
+                  && (props.onArchiveThreads || props.onArchiveThread)
                   && (!federationTarget || props.federationOwnerSettle === true)
                     ? archiveSettled.openMenu
                     : undefined
@@ -6409,21 +6412,7 @@ function SidebarContent(props: SidebarProps) {
           />
         ) : null}
 
-        <SidebarArchiveSettledOverlays
-          controller={archiveSettled}
-          loadedThreads={navigationThreads}
-          canArchive={(thread) => canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")}
-          archive={(threads, prerequisiteKeysByThreadKey, reporter) =>
-            revealHoverStableSnapshot(() =>
-              archiveThreads(threads, {
-                includeSubthreads: false,
-                sequential: true,
-                prerequisiteKeysByThreadKey,
-                reporter,
-              }),
-            )
-          }
-        />
+        <SidebarArchiveSettledOverlays controller={archiveSettled} />
 
         <SidebarSnoozeCustomDialog
           targets={snoozeCustomTargets}

@@ -14,7 +14,7 @@ import {
   type ArchiveSettledAgeOption,
   type ArchiveSettledSelection,
 } from "../navigation/archive-settled";
-import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
+import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledMenu";
 import type { ArchiveCleanupProgress } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadMaintenanceRunItem } from "@pwragent/shared/thread-maintenance";
 import type { ArchiveCleanupSlots } from "../../lib/archive-cleanup-notice";

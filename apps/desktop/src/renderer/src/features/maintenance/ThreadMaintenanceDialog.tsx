@@ -84,7 +84,7 @@ import {
 } from "./thread-maintenance-run-items";
 import type { ThreadMaintenanceSessionStatus } from "./thread-maintenance-session";
 import { ArchiveSettledFrame, type ArchiveSettledCleanup } from "./ArchiveSettledView";
-import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
+import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledMenu";
 import { archiveSettledArchiving, archiveSettledBusy, type ArchiveSettledController } from "./useArchiveSettledRun";
 import { groupKeptCheckouts, keptGuidance, pullRequestHref, spaceOf, type KeptGroup } from "./thread-maintenance-kept";
 

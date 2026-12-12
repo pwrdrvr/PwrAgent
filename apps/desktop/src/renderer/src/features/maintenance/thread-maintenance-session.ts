@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useReducer } from "react";
 import type { ArchiveSettledAgeOptionId } from "../navigation/archive-settled";
-import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
+import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledMenu";
 import type { ThreadMaintenancePhase } from "./thread-maintenance-run-state";
 
 /** Archive Settled from the sidebar: one project and an age. */
