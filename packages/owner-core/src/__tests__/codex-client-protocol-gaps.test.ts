@@ -610,6 +610,7 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
         id: "sleep-1",
         label: "Slept for 1.5s",
         status: "completed",
+        sleep: { requestedDurationMs: 1_500 },
       }),
     );
     expect(allDetails).toContainEqual(

@@ -5,6 +5,8 @@ import {
   buildCodexImageGenerationDetail,
   buildCodexReasoningEntry,
   buildCodexSleepDetail,
+  cancelCodexSleepDetail,
+  CODEX_SLEEP_CANCELLED_LABEL,
   hasReasoningEntryText,
   type CodexReasoningDeltaNotification,
 } from "../codex-protocol-items";
@@ -186,8 +188,17 @@ describe("codex-protocol-items properties", () => {
           expect(detail.id).toBe("sleep-1");
           expect(detail.status).toBe(method === "item/started" ? "in_progress" : "completed");
           expect(detail.label.startsWith(method === "item/started" ? "Sleeping" : "Slept")).toBe(true);
+          // The marker carries what the agent asked for, never a measurement.
+          expect(detail.sleep).toEqual(durationMs !== undefined ? { requestedDurationMs: durationMs } : {});
+          // Cut short, it claims no duration at all.
+          expect(cancelCodexSleepDetail(detail)).toEqual({
+            ...detail,
+            label: CODEX_SLEEP_CANCELLED_LABEL,
+            status: "cancelled",
+          });
         },
       ),
+      { numRuns: 5, examples: [[43_200_000, "item/started"], [undefined, "item/completed"]] },
     );
   });
 

@@ -289,7 +289,20 @@ export function buildCodexSleepDetail(
     kind: "command",
     label,
     status,
+    sleep: durationMs !== undefined ? { requestedDurationMs: durationMs } : {},
   };
+}
+
+export const CODEX_SLEEP_CANCELLED_LABEL = "Sleep cancelled";
+
+/**
+ * A sleep that ends with its turn, before Codex completed it, was cut short:
+ * no claim about how long it slept.
+ */
+export function cancelCodexSleepDetail(
+  detail: AppServerThreadActivityDetail,
+): AppServerThreadActivityDetail {
+  return { ...detail, label: CODEX_SLEEP_CANCELLED_LABEL, status: "cancelled" };
 }
 
 const REASONING_PREVIEW_MAX_LENGTH = 96;

@@ -48,6 +48,7 @@ import {
   codexItemTimes,
   buildCodexImageGenerationDetail,
   buildCodexSleepDetail,
+  cancelCodexSleepDetail,
 } from "@pwragent/shared/codex-protocol-items";
 import {
   extractCodexBrowserUseDetail,
@@ -993,6 +994,19 @@ export function isTerminalActivityStatus(
   status: AppServerThreadActivityDetail["status"],
 ): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+/**
+ * Settle an unfinished detail as cancelled at the end of its turn. A Codex
+ * sleep that ends with its turn was cut short, so it no longer names the
+ * duration it asked for.
+ */
+export function cancelUnfinishedActivityDetail(
+  detail: AppServerThreadActivityDetail,
+): AppServerThreadActivityDetail {
+  return detail.sleep
+    ? cancelCodexSleepDetail(detail)
+    : { ...detail, status: "cancelled" };
 }
 
 export function summarizeActivityStatus(

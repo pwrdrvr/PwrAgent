@@ -1292,6 +1292,14 @@ export type AppServerThreadOutputFile =
   | (AppServerResourceOwner & { kind: "resource"; uri: string; name: string; mimeType?: string; title?: string })
   | { kind: "projectDocument"; documentId: string; name: string };
 
+/**
+ * Marks a Codex `sleep` item. The duration is what the agent asked for, not
+ * time measured on a clock: an interrupted sleep ends before it.
+ */
+export type AppServerThreadSleepDetail = {
+  requestedDurationMs?: number;
+};
+
 export type AppServerThreadActivityDetail = AppServerItemTimes & {
   hookRunId?: string;
   id: string;
@@ -1309,6 +1317,7 @@ export type AppServerThreadActivityDetail = AppServerItemTimes & {
   guardianReview?: AppServerThreadGuardianReviewDetail;
   imageGeneration?: AppServerThreadImageGenerationDetail;
   artifact?: AppServerThreadArtifactDetail;
+  sleep?: AppServerThreadSleepDetail;
   /** Origin of Claude output metadata, retained for task notifications after a resume. */
   outputSource?: AppServerResourceOwner | "project_write";
   outputFiles?: AppServerThreadOutputFile[];
