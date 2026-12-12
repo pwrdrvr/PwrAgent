@@ -9010,6 +9010,7 @@ export class CodexAppServerClient {
   private hasReadModelCatalog = false;
   /** Concurrent turns share the first catalog request for this app-server. */
   private initialModelCatalogRead: Promise<unknown> | null = null;
+  private admittedCatalogRead?: Promise<BackendModelOption[]>;
   /** Skipped helper models already logged since the last catalog read. */
   private readonly helperModelWarnings = new Set<string>();
   private readonly notificationListeners = new Set<
@@ -9201,9 +9202,18 @@ export class CodexAppServerClient {
           })
           : params;
         // Recheck at dispatch, including settings replay after process recovery.
-        const effective = method === "turn/start" || method === "thread/settings/update"
-          ? this.withSupportedPersistentEffort(prepared)
-          : prepared;
+        let effective = prepared;
+        if ((method === "turn/start" || method === "thread/settings/update")
+          && asRecord(prepared)?.effort === "persistent") {
+          if (!this.hasReadModelCatalog) {
+            const generation = this.closeGeneration;
+            await this.loadAdmittedModelCatalog();
+            if (this.pendingCloses > 0 || generation !== this.closeGeneration) {
+              throw new Error("codex app server client closed");
+            }
+          }
+          effective = this.withSupportedPersistentEffort(prepared);
+        }
         const result = await requestBeforeSubscriptionTracking(method, effective, timeoutMs, diagnostics);
         this.observeThreadSubscription(method, prepared, result);
         return result;
@@ -10366,6 +10376,7 @@ export class CodexAppServerClient {
     this.holdProvisionalAgentText = true;
     this.threadGoalSupport = "unknown";
     this.modelCatalog = [];
+    this.admittedCatalogRead = undefined;
     this.hasReadModelCatalog = false;
     this.warnedHelperGlobalInstructionSource = false;
     this.rejectHelperTurnWaiters(helperTurnError);
@@ -12330,6 +12341,19 @@ export class CodexAppServerClient {
     await this.initialModelCatalogRead;
   }
 
+  private async loadAdmittedModelCatalog(): Promise<void> {
+    // Already inside the operation's admission. Re-entering the lifecycle
+    // barrier could wait on a recovery that is itself draining this RPC.
+    const read = this.admittedCatalogRead ??= this.requestModelCatalog(
+      undefined, undefined, this.rawConnection,
+    );
+    try {
+      await read;
+    } finally {
+      if (this.admittedCatalogRead === read) this.admittedCatalogRead = undefined;
+    }
+  }
+
   private withSupportedPersistentEffort(params: unknown): unknown {
     const request = asRecord(params);
     if (request?.effort !== "persistent") return params;
@@ -12389,13 +12413,14 @@ export class CodexAppServerClient {
   private async requestModelCatalog(
     diagnostics?: JsonRpcObserverDiagnostics,
     sameAccount?: () => boolean,
+    client: Pick<JsonRpcConnection, "request"> = this.connection,
   ): Promise<BackendModelOption[]> {
     const startedAt = performance.now();
     const generation = this.closeGeneration;
     const revision = ++this.modelCatalogRequestRevision;
     const payload: CodexModelListParams = {};
     const result = await requestWithFallbacks({
-      client: this.connection,
+      client,
       diagnostics,
       methods: ["model/list"],
       payloads: [payload],
@@ -13153,7 +13178,6 @@ export class CodexAppServerClient {
       || !isDeepStrictEqual(fresh.runtime, params.codexEnvironmentRuntime)
       || fresh.defaultModeRequestUserInput !== params.defaultModeRequestUserInput) return false;
 
-    if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
     // thread/start has no effort field. Even an unchanged overlay can require
     // an effort update; await all effective settings, including permissions,
     // before automatic realtime handoffs can run a coding turn.
@@ -13218,7 +13242,6 @@ export class CodexAppServerClient {
     // Rejoining a loaded thread preserves its model/effort. Automatic voice
     // handoffs have no turn/start settings override, so update the live thread
     // explicitly and await acknowledgement before admitting realtime.
-    if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
     const settings = buildThreadSettingsUpdatePayload(params);
     if (settings || params.approvalPolicy || params.approvalsReviewer || params.sandbox) {
       const payload: CodexThreadSettingsUpdateParams = {
@@ -13866,10 +13889,7 @@ export class CodexAppServerClient {
       },
       this.getProtocolCompatibility(),
     );
-    if (payload.effort === "persistent") {
-      await this.ensureModelCatalog();
-      payload.model ??= resumedModel;
-    }
+    if (payload.effort === "persistent") payload.model ??= resumedModel;
     const codexInput = await prepareCodexUserInput({
       supportsAudio: await this.supportsTurnAudio(params.input, payload.model ?? resumedModel),
       input: params.input,
@@ -14453,7 +14473,6 @@ export class CodexAppServerClient {
       }
     }
 
-    if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
     const settingsPayload = buildThreadSettingsUpdatePayload({
       threadId: params.threadId,
       model: params.model,
@@ -14542,7 +14561,6 @@ export class CodexAppServerClient {
     // loaded thread directly, preserving the selected reviewer before that turn.
     if (this.pendingFirstTurnThreadResults.has(params.threadId)
       && this.getProtocolCompatibility().supportsAutoReview) {
-      if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
       const [permissions] = buildThreadResumePayloads(params, this.getProtocolCompatibility());
       const payload: CodexThreadSettingsUpdateParams = {
         threadId: params.threadId,
@@ -14824,7 +14842,6 @@ export class CodexAppServerClient {
 
     // Rejoining a loaded thread can preserve its previous model. Compaction
     // has no turn/start override, so apply the selection and await acceptance.
-    if (params.reasoningEffort?.trim() === "persistent") await this.ensureModelCatalog();
     const settings = buildThreadSettingsUpdatePayload(params);
     if (settings) {
       await requestWithFallbacks({
