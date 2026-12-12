@@ -713,15 +713,12 @@ export class MessagingThreadSettings {
       return;
     }
     const speedPatch = codexSpeedSettings(nextCodexSpeed(speeds, currentSettings));
-    const updatedBinding = await this.context.bindingService.updateBindingPreferences(binding, speedPatch);
+    await this.context.bindingService.updateBindingPreferences(binding, speedPatch);
     await this.context.backend.setThreadModelSettings?.({
       backend: binding.backend,
       federationTarget: federationTargetForBinding(binding),
       threadId: binding.threadId,
       ...speedPatch,
-      model: updatedBinding.preferences?.model,
-      reasoningEffort: updatedBinding.preferences?.reasoningEffort,
-      serviceTier: updatedBinding.preferences?.serviceTier,
     });
     // Refresh handled by the thread-state update bus.
   }

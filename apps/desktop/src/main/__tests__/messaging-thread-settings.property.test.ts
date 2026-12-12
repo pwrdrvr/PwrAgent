@@ -163,3 +163,23 @@ it("does not save Persistent after a rejected effort change", async () => {
   }))).rejects.toThrow("model unavailable");
   expect(f.effects).toEqual([]);
 });
+
+it("a speed toggle cannot restore a binding's stale Persistent selection", async () => {
+  const f = fixture();
+  const settings = new MessagingThreadSettings({
+    ...f.context,
+    backend: {
+      async setThreadModelSettings(request) {
+        f.effects.push("owner");
+        expect(request).not.toHaveProperty("reasoningEffort");
+        expect(request).not.toHaveProperty("model");
+        return request;
+      },
+    },
+  });
+  await settings.toggleFastMode({
+    ...binding,
+    preferences: { updatedAt: 1, model: "previous-model", reasoningEffort: "persistent" },
+  }, callback("status:fast", {}));
+  expect(f.effects).toContain("owner");
+});
