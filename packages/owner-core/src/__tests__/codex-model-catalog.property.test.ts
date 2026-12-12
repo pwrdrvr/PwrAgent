@@ -55,13 +55,14 @@ describe("Codex model catalog compatibility", () => {
   const familyCatalog = [
     "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna",
     "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-sol", "gpt-5.6-luna", "future-model",
+    "gpt-6.3-astra", "gpt-6.10-astra", "gpt-7-astra", "gpt-7.1-astra", "gpt-6.4-astra",
   ];
   const familyMenu = {
     primary: [
-      "gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol",
-      "gpt-6.1-terra", "gpt-6-luna", "future-model",
+      "gpt-7.1-astra", "gpt-7-astra", "gpt-6.10-astra", "gpt-6.4-astra", "gpt-6.3-astra",
+      "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "future-model",
     ],
-    other: ["gpt-6-sol", "gpt-5.6-luna"],
+    other: ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-luna"],
   };
 
   async function readFamilyMenu(ids: string[], version?: string) {
@@ -78,13 +79,31 @@ describe("Codex model catalog compatibility", () => {
     }
   }
 
-  it("places GPT-6.2 beside its Astra and Sol siblings while keeping 6.1 primary", async () => {
-    expect(await readFamilyMenu(familyCatalog)).toEqual(familyMenu);
+  it("puts 6.3 Astra first and keeps superseded Astra and Sol models selectable", async () => {
+    expect(await readFamilyMenu([
+      "gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol",
+      "gpt-6.1-terra", "gpt-6-luna", "gpt-6.3-astra", "gpt-daybreak-blue-latest",
+    ])).toEqual({
+      primary: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-daybreak-blue-latest"],
+      other: ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"],
+    });
+  });
+
+  it("ranks numeric versions within families and preserves ties and unknown provider order", async () => {
+    expect(await readFamilyMenu([
+      "preview-z", "gpt-6.10-sol", "gpt-7.0-astra", "gpt-6.9-sol", "gpt-7-astra",
+      "gpt-6.3-astra-preview", "GPT-7.1-Astra", "preview-a",
+    ])).toEqual({
+      primary: [
+        "GPT-7.1-Astra", "gpt-7.0-astra", "gpt-7-astra", "gpt-6.10-sol", "gpt-6.9-sol",
+        "preview-z", "gpt-6.3-astra-preview", "preview-a",
+      ],
+      other: [],
+    });
   });
 
   it.each(["0.143.0", "0.169.0"])("keeps family order regardless of catalog order on Codex %s", async (version) => {
-    // Rule: newest Astra and Sol variants precede their siblings, independent
-    // of provider ordering. Keep 6.1 primary during the 6.2 evaluation period.
+    // Both protocol shapes must deliver the same newest-first families to the picker.
     await fc.assert(fc.asyncProperty(
       fc.shuffledSubarray(familyCatalog, { minLength: familyCatalog.length, maxLength: familyCatalog.length }),
       async (ids) => {
