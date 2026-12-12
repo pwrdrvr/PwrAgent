@@ -786,7 +786,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         if (parsed?.backend && parsed.threadId) {
           if (target.instanceId) {
             if (target.peerStatus && target.peerStatus !== "connected") {
-              throw new Error(`Owning peer ${target.instanceLabel ?? target.instanceId} is ${target.peerStatus}.`);
+              throw new Error(`${target.instanceLabel ?? "The owning peer"} is ${target.peerStatus}.`);
             }
             const response = await federationRuntime
               .remoteBackend({ scope: "remote", instanceId: target.instanceId })

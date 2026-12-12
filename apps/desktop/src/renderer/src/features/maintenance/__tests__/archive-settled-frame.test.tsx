@@ -59,6 +59,16 @@ function frame(state: ArchiveSettledState) {
   return { onClose, onMinimize, dialog: within(view.getByRole("dialog")) };
 }
 
+it("does not claim an ineligible age match is too young or running", () => {
+  const { dialog } = frame({
+    phase: "review", scope: { option: ARCHIVE_SETTLED_AGE_OPTIONS[1]!, directories: [PROJECT], project: PROJECT },
+    projects: [{ directory: PROJECT, plan: {
+      archiveOrder: [], matchedRoots: [], prerequisiteKeysByThreadKey: new Map(), totalCount: 0, descendantCount: 0, skippedCount: 1,
+    } }], selected: new Set(),
+  });
+  expect(dialog.getByText(/1 settled thread/)).not.toHaveTextContent(/running or queued|are older than/);
+});
+
 it("never traps the operator while it archives: Close minimizes and nothing is disabled", () => {
   const { onClose, onMinimize, dialog } = frame(running(false));
   expect(dialog.getByRole("heading").textContent).toBe("Archiving settled threads");

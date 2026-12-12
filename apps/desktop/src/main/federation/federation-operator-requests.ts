@@ -18,6 +18,7 @@ export class FederatedOperatorRequestService {
     localMarkSeen: (keys: string[]) => void;
     remote: <K extends OperatorQuestionOperation>(target: FederationRemoteTarget, operation: K,
       request: OperatorQuestionOperationRequest<K>) => Promise<OperatorQuestionOperationResponse<K>>;
+    peerLabel?: (instanceId: string) => string;
     mountedThreads: () => Promise<Array<{ target: FederationRemoteTarget; backend: AppServerBackendKind; threadId: string }>>;
     onUnavailable?: (error: unknown) => void;
   }) {}
@@ -54,7 +55,7 @@ export class FederatedOperatorRequestService {
         return await this.list({ backend: mount.backend, threadId: mount.threadId, federationTarget: mount.target });
       } catch (error) {
         this.options.onUnavailable?.(error);
-        (response.errors ??= []).push(`${mount.target.instanceId}: ${error instanceof Error ? error.message : String(error)}`);
+        (response.errors ??= []).push(`${this.options.peerLabel?.(mount.target.instanceId) ?? "Unknown peer"}: ${error instanceof Error ? error.message : String(error)}`);
         return undefined;
       }
     }));

@@ -26,6 +26,13 @@ const plans = fc.uniqueArray(fc.nat({ max: 40 }), { minLength: 1, maxLength: 20 
   }))));
 
 describe("ArchiveSettledLedger", () => {
+  it("counts a peer lost after confirmation as staying, without a failure group", () => {
+    const ledger = new ArchiveSettledLedger(1);
+    ledger.failed("remote:peer:codex:a", { id: "a", source: "codex", title: "A" }, "Federation peer peer disconnected.");
+    ledger.finishArchiving();
+    expect(ledger.view()).toMatchObject({ failed: 0, notArchived: 1, groups: [] });
+  });
+
   it("counts each thread once however its reports interleave or repeat", () => {
     fc.assert(fc.property(plans.chain((threads) => {
       const events = threads.flatMap((plan): { plan: Plan; kind: "reply" | "completion" | "failure" }[] => plan.archived

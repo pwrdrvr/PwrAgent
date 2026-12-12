@@ -2258,7 +2258,7 @@ export class ThreadInspectionTools {
             instanceId: target.instanceId,
             status: "failed",
             code: "not_found",
-            reason: `Thread ${target.backend}:${target.threadId} was not found on peer ${target.instanceId}.`,
+            reason: `Thread ${target.backend}:${target.threadId} was not found on the selected peer.`,
           };
         }
         continue;

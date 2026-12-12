@@ -887,7 +887,7 @@ describe("federation agent tools service", () => {
 
     expect(response).toMatchObject({
       ok: false,
-      error: { code: "not_found" },
+      error: { code: "not_found", message: expect.not.stringContaining("pwr_ghost") },
     });
   });
 
@@ -902,6 +902,7 @@ describe("federation agent tools service", () => {
               {
                 id: "pwr_rack",
                 label: "Rack Mini",
+                shortLabel: "Mini",
                 role: "client",
                 status: "disconnected",
                 capabilities: [],
@@ -919,7 +920,7 @@ describe("federation agent tools service", () => {
 
     expect(response).toMatchObject({
       ok: false,
-      error: { code: "peer_unavailable" },
+      error: { code: "peer_unavailable", message: "Federation instance Mini is disconnected." },
     });
   });
 

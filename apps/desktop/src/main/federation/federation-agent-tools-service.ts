@@ -53,6 +53,7 @@ import {
   buildFederatedThreadRef,
   federationAssignedRoleMismatch,
   formatFederationPeerDisplayLabel,
+  formatFederationPeerShortDisplayLabel,
   isRemoteFederationTarget,
 } from "@pwragent/shared/contracts/federation";
 import {
@@ -1241,7 +1242,7 @@ async function resolveInstance(
       ok: false,
       response: failure(
         "not_found",
-        `No federation instance with id ${instanceId}. Use list_federation_instances for the current instance list.`,
+        "Unknown federation instance. Use list_federation_instances for the current instance list.",
       ),
     };
   }
@@ -1250,7 +1251,7 @@ async function resolveInstance(
       ok: false,
       response: failure(
         "peer_unavailable",
-        `Federation instance ${formatFederationPeerDisplayLabel(peer)} is ${peer.status}.`,
+        `Federation instance ${formatFederationPeerShortDisplayLabel(peer)} is ${peer.status}.`,
       ),
     };
   }

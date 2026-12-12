@@ -7,6 +7,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { useFederationErrorText } from "../../lib/federation-display-label";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
@@ -187,6 +188,7 @@ function formatSubthreads(count: number): string {
  */
 export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
   const { directory, option, loadedThreads, canArchive, archive, onClose } = props;
+  const errorText = useFederationErrorText();
   const [state, setState] = useState<DialogState>({ kind: "loading" });
   const cancelRef = useRef<HTMLButtonElement>(null);
   const busy = state.kind === "archiving";
@@ -346,7 +348,7 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
           </ul>
         ) : null}
         {state.kind === "failed" ? (
-          <p className="settle-unpinned-dialog__error" role="alert">{state.message}</p>
+          <p className="settle-unpinned-dialog__error" role="alert">{errorText(state.message)}</p>
         ) : null}
         <div className="pr-detach-warning-dialog__actions">
           <button

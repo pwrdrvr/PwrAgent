@@ -242,6 +242,107 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
     || (thread.federation.peerStatus === "connected"
       && thread.federation.capabilities?.includes("turn_control") === true);
 
+  // The viewer may still list a child after its owner disconnects. A tray is
+  // indivisible, but its failure must not veto unrelated settled roots.
+  const peerId = "pwr_00000000-0000-4000-8000-000000000001";
+  type Owner = "connected" | "offline" | "lost" | "denied" | "busy" | "rootQueued" | "missing" | "broken";
+  async function replay(owners: Owner[]) {
+    const root = (id: string, index: number) => makeThread(id, {
+      linkedDirectories: LINKED, settledAt: NOW - (30 - index) * DAY_MS,
+    });
+    const local = [...owners.map((_, index) => root(`root-${index}`, index)), root("independent", owners.length)];
+    const children = owners.map((owner, index) => makeThread(`child-${index}`, {
+      parentThreadId: local[index]!.id, parentThreadBackend: "codex", parentThreadInstanceId: "local-id",
+      linkedDirectories: LINKED,
+      federation: {
+        instanceLabel: "Studio", peerStatus: owner === "offline" ? "disconnected" : "connected",
+        capabilities: owner === "denied" ? [] : ["turn_control"],
+        ref: { backend: "codex", threadId: `child-${index}`, target: { scope: "remote", instanceId: peerId } },
+      },
+    }));
+    const released: string[] = [];
+    const getNavigationQueryPage = async (request: NavigationQueryRequest) => {
+      const query = request.query;
+      const remote = request.federationTarget?.scope === "remote";
+      const owner = remote && query.kind === "group-members"
+        ? owners[children.findIndex((child) => child.id === query.roots[0]?.threadId)] : undefined;
+      if (owner === "offline") throw new Error(`Federation peer ${peerId} is not connected.`);
+      if (owner === "lost") throw new Error(`Error invoking remote method 'navigation:get-query-page': FederationPeerUnavailableError: Federation peer ${peerId} disconnected.`);
+      if (owner === "broken") throw new Error(`Invalid page quoting Federation peer ${peerId} is not connected.`);
+      const threads = request.inventory === "viewer" ? [...local, ...children]
+        : !remote ? local : owner === "missing" ? [] : children;
+      const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads }, { now: NOW });
+      if (query.kind === "directory") return {
+        ...page, entries: page.entries.map((entry) => entry.row.id.startsWith("root-")
+          ? { ...entry, row: { ...entry.row, viewerChildCount: 1 } } : entry),
+      };
+      if (!remote && request.inventory === "owner") return {
+        ...page, entries: page.entries.map((entry) =>
+          owners[local.findIndex((row) => row.id === entry.row.id)] === "rootQueued"
+            ? { ...entry, row: { ...entry.row, queueCount: 1 } } : entry),
+      };
+      if (owner === "busy") return { ...page, entries: page.entries.map((entry) => ({
+        ...entry, row: { ...entry.row, queueCount: 1 },
+      })) };
+      return page;
+    };
+    const plan = await discoverArchiveSettledPlan({
+      api: {
+        getNavigationQueryPage,
+        releaseNavigationQuery: async (token) => { released.push(token); },
+        readFederationHealth: async () => ({
+          health: { instanceId: "local-id", enabled: true, role: "gateway", status: "connected", peers: [] },
+        }),
+      },
+      directoryKey: PROJECT_KEY, option: optionById("7d"), now: NOW, loadedThreads: [], canArchive: remoteCapable,
+    });
+    expect(plan.archiveOrder.map((row) => row.id)).toEqual([
+      ...owners.flatMap((owner, index) => owner === "connected" ? [`child-${index}`, `root-${index}`] : []),
+      "independent",
+    ]);
+    expect(plan.skippedCount).toBe(owners.filter((owner) => owner === "busy" || owner === "denied" || owner === "rootQueued").length);
+    expect(new Set(released).size).toBe(owners.length + 1);
+  }
+
+  it("honors a new queue on the owner root after directory discovery", () => replay(["rootQueued"]));
+  it("silently omits a disconnected tray and keeps the rest of the project", () => replay(["offline"]));
+  it("keeps independent roots when an owner disconnects during group discovery", () => replay(["lost"]));
+  it("leaves a tray without turn control in Settled", () => replay(["denied"]));
+  it("never archives a parent with a missing owner row for its child", () => replay(["missing"]));
+  it("preserves unexpected errors quoting an offline message", async () => {
+    await expect(replay(["broken"])).rejects.toThrow("Invalid page");
+  });
+  it("only offers complete controllable idle trays across changing owner responses", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(
+      fc.constantFrom<Owner>("connected", "offline", "lost", "denied", "busy", "rootQueued", "missing"),
+      { minLength: 1, maxLength: 6, size: "max" },
+    ), replay), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  });
+
+  it("keeps connected trays after a tray loses permission", () => replay(["denied", "connected"]));
+
+  it("treats a typed offline directory read as an empty search", async () => {
+    const plan = await discoverArchiveSettledPlan({
+      api: { getNavigationQueryPage: async () => {
+        throw Object.assign(new Error("Connection closed."), { code: "FEDERATION_PEER_UNAVAILABLE", instanceId: peerId });
+      } },
+      directoryKey: PROJECT_KEY, option: optionById("3d"), now: NOW, loadedThreads: [], canArchive: remoteCapable,
+    });
+    expect(plan).toMatchObject({ totalCount: 0, skippedCount: 0 });
+  });
+
+  it("does not report offline roots as busy", () => {
+    const root = makeThread("remote", {
+      settledAt: NOW - 20 * DAY_MS,
+      federation: {
+        instanceLabel: "Studio", peerStatus: "disconnected",
+        ref: { backend: "codex", threadId: "remote", target: { scope: "remote", instanceId: peerId } },
+      },
+    });
+    const plan = selectArchiveSettledCandidates({ roots: [root], now: NOW, option: optionById("3d"), canArchive: remoteCapable });
+    expect(plan).toMatchObject({ totalCount: 0, skippedCount: 0 });
+  });
+
   it("preserves unloaded tray descendant running/queued status and remote federation capabilities", async () => {
     const idleParent = makeThread("idle-parent", {
       settledAt: NOW - 20 * DAY_MS,

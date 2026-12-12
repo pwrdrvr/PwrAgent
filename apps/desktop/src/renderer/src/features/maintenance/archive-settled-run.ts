@@ -2,6 +2,7 @@ import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { ArchiveThreadCleanupResult } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadMaintenanceRunItem } from "@pwragent/shared/thread-maintenance";
 import { archiveCleanupProblemReason, archiveCleanupProblems } from "../../lib/archive-cleanup-notice";
+import { offlinePeerFailure } from "../../lib/federation-error";
 import { outcomeText } from "./thread-maintenance-run-items";
 
 /** A thread the run could not finish cleanly. `kept`: archived, but its
@@ -63,8 +64,8 @@ export type ArchiveSettledRunView = {
   stopRequested: boolean;
   /** Archiving is done and every pending cleanup has reported. */
   finished: boolean;
-  /** Left unarchived once archiving is done: a stop, or a tray whose
-   * sub-thread failed. Zero while archiving. */
+  /** Left unarchived once archiving is done: a stop, a lost owner,
+   * or a tray whose sub-thread failed. Zero while archiving. */
   notArchived: number;
   /** Archived threads whose worktree stayed on disk. */
   kept: number;
@@ -177,6 +178,8 @@ export class ArchiveSettledLedger {
     // A thread the owner already archived stays archived; a later step
     // failing (a viewer pin, a refresh) is not a failed archive.
     if (this.archivedKeys.has(key) || this.failedKeys.has(key)) return;
+    // A disconnected owner counts toward "stayed in Settled" at finish.
+    if (offlinePeerFailure(message)) return;
     this.failedKeys.add(key);
     this.record({ key, kind: "failed", title: thread.title || thread.id, backend: thread.source, threadId: thread.id, reason: message });
   }

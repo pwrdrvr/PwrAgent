@@ -1508,9 +1508,9 @@ describe("app server ipc", () => {
     const target = { scope: "remote" as const, instanceId: "pwr_laptop" };
     const cause = "Owner state changed during the directory check (codex, thread/status/changed, thread busy-thread).";
     federationMock.runtime.remoteMarkNavigationDirectorySeen.mockRejectedValueOnce(new Error(cause));
-    federationMock.runtime.navigationActionOwnerLabel.mockReturnValueOnce("Fixture Laptop (pwr_laptop)");
+    federationMock.runtime.navigationActionOwnerLabel.mockReturnValueOnce("Fixture Laptop");
     await expect(appServerService.markNavigationDirectorySeen({ directoryKey: "workspace:/scratch", federationTarget: target }))
-      .rejects.toThrow(`Could not mark workspace:/scratch read on Fixture Laptop (pwr_laptop): ${cause}`);
+      .rejects.toThrow(`Could not mark workspace:/scratch read on Fixture Laptop: ${cause}`);
     expect(federationMock.runtime.navigationActionOwnerLabel).toHaveBeenLastCalledWith(target);
   });
 

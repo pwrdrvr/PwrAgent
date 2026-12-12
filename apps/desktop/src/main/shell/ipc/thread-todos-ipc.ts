@@ -109,6 +109,7 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
       snapshot: (target) => runtime.requestThreadTodoOperation(target, "snapshotFeed", {}),
       list: (target, request) => runtime.requestThreadTodoOperation(target, "listTodos", request),
     },
+    peerLabel: (id) => runtime.peerErrorLabel(id),
     mountedThreads,
     hasViewers: hasThreadTodoViewers,
     send: sendThreadTodoDelta,
@@ -125,6 +126,7 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
   const service = new FederatedThreadTodoService({
     local: localThreadTodoOperations,
     remote: (target, operation, request) => runtime.requestThreadTodoOperation(target, operation, request),
+    peerLabel: (id) => runtime.peerErrorLabel(id),
     mountedThreads,
     federationPeers: () => runtime.listVisiblePeers(),
     onUnavailable,

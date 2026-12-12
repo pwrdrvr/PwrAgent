@@ -39,6 +39,7 @@ export type ThreadTodoViewHubOptions = {
     /** `threadTodos.list`: owner-local ids; a quiet footnote when unavailable. */
     list: (target: FederationRemoteTarget, request: ListThreadTodosRequest) => Promise<ListThreadTodosResponse>;
   };
+  peerLabel?: (instanceId: string) => string;
   /** Remote threads pinned into the main window. */
   mountedThreads: () => Promise<Mount[]>;
   /** Whether a window shows this view: none for the local view, else its owner. */
@@ -515,7 +516,7 @@ export class ThreadTodoViewHub {
       }
       this.options.onUnavailable?.(error);
       view.replaceSource(source, []);
-      view.setStatus(source, [`${mount.target.instanceId}: ${errorMessage(error)}`]);
+      view.setStatus(source, [`${this.options.peerLabel?.(mount.target.instanceId) ?? "Unknown peer"}: ${errorMessage(error)}`]);
     }
   }
 }
