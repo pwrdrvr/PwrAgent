@@ -288,6 +288,7 @@ export function UpdatesSettings(props: {
       >
         <div className="settings-fields">
           <SettingsField
+            layout="stacked"
             label="Follow this build"
             sub="Two trains, two tracks. Stable is the smoke-checked feed; Beta follows main. Latest is smoke-checked within its train; Prerelease is newer and may not install."
             help={
@@ -330,6 +331,7 @@ export function UpdatesSettings(props: {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Check now"
             sub="PwrAgent also checks on its own. A build older than the one you are running only installs when you ask for it here."
             help={

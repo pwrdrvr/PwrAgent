@@ -485,6 +485,7 @@ export function GitSettings(props: {
             }}
           />
           <SettingsField
+            layout="stacked"
             label="Enable Auto-fix PR for existing threads"
             sub={
               automationAvailable
@@ -611,6 +612,7 @@ export function GitSettings(props: {
             const access = agentTools.access[group];
             return (
               <SettingsField
+                layout="trailing"
                 key={group}
                 label={FORGE_AGENT_TOOL_GROUP_LABELS[group]}
                 sub={FORGE_TOOL_GROUP_SUBS[group]}
@@ -701,6 +703,7 @@ function BudgetNumberField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       source={props.source}
@@ -729,7 +732,7 @@ function BudgetNumberField(props: {
             }}
             onChange={(event) => setValue(event.currentTarget.value)}
           />
-          <span className="settings-source">{props.suffix}</span>
+          <span className="settings-number__unit">{props.suffix}</span>
         </span>
       }
     />

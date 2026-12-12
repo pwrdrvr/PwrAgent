@@ -382,11 +382,6 @@
      section; `menu-text-size-contract.test.ts` lists the families. */
   --menu-text-offset: 0px;
   --menu-row-offset: 0px;
-  /* Settings field rows: the label column every `.settings-field` lays its
-     control beside. Shared so a row that is not a field (the Appearance
-     editor preview) keeps its sample under the controls. */
-  --settings-field-label-column: 220px;
-
   /* The two body weights a rule names outright. They are tokens, not
      numbers, because the interface weight (Settings → General → Appearance)
      has to reach every rule that holds its own regular or medium text —
@@ -19329,6 +19324,7 @@ button.stack-display__thread,
 
 .agent-preset-editor .settings-field,
 .agent-preset-dialog .settings-field {
+  display: grid;
   grid-template-columns: minmax(80px, 1fr) minmax(0, 3fr);
   padding: 8px 0;
   gap: 8px;
@@ -19486,21 +19482,31 @@ button.stack-display__thread,
   margin-inline-start: 4px;
 }
 
-/* Field row — 220px label column, label + sub-line stack on left,
-   control + help stack on right. For controls that fill their column
-   (inputs, selects, paths); compact controls use `--trailing` below. */
+/* Field row. Label and description fill the row; the control ends it
+   (`--trailing`, `--value`) or goes under the text at the row's width
+   (`--stacked`). There is no label column: a 220px one left a select, a
+   number or a value 238px in with the rest of the row empty.
+   Flex rather than grid so a control too wide to sit beside 18rem of label
+   wraps under it with no breakpoint, tracking the card's width rather than
+   the window's; a lone wrapped item starts at the left, under the label.
+   The description keeps a reading measure. Help, actions and errors take
+   their own line underneath. */
 .settings-field {
-  display: grid;
-  grid-template-columns: var(--settings-field-label-column) minmax(0, 1fr);
-  align-items: start;
-  gap: 6px 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
   padding: 14px 18px;
   border-top: 1px solid var(--border-subtle);
 }
 
 /* Contradiction state: the setting says on, the runtime says it never loaded.
    Semantic warning, not the accent — this reports health, not emphasis. */
-.settings-field__value--warn {
+/* Paired with `.settings-field__value` too: that rule sets the primary text
+   color later in this file and would otherwise win. */
+.settings-field__value--warn,
+.settings-field__value.settings-field__value--warn {
   color: var(--status-warning-text);
 }
 
@@ -19546,16 +19552,31 @@ button.stack-display__thread,
 
 .settings-field__label {
   display: flex;
+  flex: 1 1 18rem;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 650;
   line-height: 1.3;
 }
 
+/* The label and, when the value was set somewhere, its source chip. */
+.settings-field__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.settings-field__title > .settings-source {
+  align-self: center;
+}
+
 .settings-field__sub {
   display: block;
+  max-width: 70ch;
   color: var(--text-muted);
   font-size: 12px;
   font-weight: var(--font-weight-regular);
@@ -19573,17 +19594,66 @@ button.stack-display__thread,
   border-radius: 3px;
 }
 
+/* Short facts under a status row's description: a command's Path and
+   Version. They describe the row's state; the pill and its action end it. */
+.settings-field__facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: var(--font-weight-regular);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  /* `.app-shell` sets `user-select: none`; a path here is one to copy. */
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* The value after each name ("Path:", "Version:") reads a step brighter. */
+.settings-field__facts :is(code, strong) {
+  color: var(--text-secondary);
+  font: inherit;
+}
+
 .settings-field__control {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 /* A lone button keeps its own width. The column's default `stretch` drew
    it as a bar across the whole control column. */
 .settings-field__control > :is(.button, .settings-button) {
   align-self: flex-start;
+}
+
+/* A text input or select at a row's end takes a fixed slot instead of the
+   row: 280px holds a host, a model name or a short path. A number holds a
+   few digits. */
+.settings-field--trailing > .settings-field__control > :is(.settings-input, .select-trigger, .settings-select),
+.settings-field--trailing > .settings-field__control > .settings-control-row > :is(.settings-input, .select-trigger, .settings-select) {
+  width: 280px;
+  max-width: 100%;
+}
+
+.settings-number > .settings-input,
+.settings-field--trailing > .settings-field__control > input.settings-input[type="number"] {
+  width: 96px;
+}
+
+/* A number's unit is plain text, not a chip: it names the value, it does
+   not report where it came from. Its slot keeps the numbers in a group of
+   rows lined up. */
+.settings-number__unit {
+  min-width: 60px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
 }
 
 .settings-field__help {
@@ -19595,54 +19665,58 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
-/* Trailing row: a compact control (switch, segmented group) pinned to the
-   row's end, with the label and description filling the row in front of it.
-   Flex rather than grid so a control too wide to sit beside 18rem of label
-   wraps under it with no breakpoint, tracking the card's width rather than
-   the window's; a lone wrapped item starts at the left, under the label.
-   The description keeps a reading measure instead of the label column's
-   220px strip. Help, actions and errors take their own line underneath. */
-.settings-field.settings-field--trailing {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 24px;
-}
-
-.settings-field--trailing > .settings-field__label {
-  flex: 1 1 18rem;
-  min-width: 0;
-}
-
-.settings-field--trailing .settings-field__sub,
-.settings-field--trailing > .settings-field__details {
-  max-width: 70ch;
-}
-
-.settings-field--trailing > .settings-field__control {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-}
-
 /* The indicator lands before a trailing control, so the control keeps its
-   place at the row's end while a write is out. */
-.settings-field--trailing .settings-control-row {
+   place at the row's end while a write is out. Only the pending wrapper: a
+   row's own control group (a select and its button) keeps its order. */
+.settings-field--trailing .settings-control-row--pending {
   flex-direction: row-reverse;
 }
 
-.settings-field--trailing > .settings-field__details {
+.settings-field > .settings-field__details {
   display: flex;
   flex: 1 0 100%;
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
+  max-width: 70ch;
   min-width: 0;
 }
 
-.settings-field--trailing > .settings-field__details > .settings-field__help {
+.settings-field > .settings-field__details > .settings-field__help {
   margin-top: 0;
+}
+
+/* Value row: a read-only value ends the row, as a property sheet reads. */
+.settings-field--value > .settings-field__control {
+  align-items: flex-end;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.settings-field--value > .settings-field__control :is(code, .settings-field__value) {
+  font: inherit;
+}
+
+/* A warning value (a setting on that never loaded) keeps its warning color. */
+.settings-field--value > .settings-field__control :is(code, .settings-field__value):not(.settings-field__value--warn) {
+  color: inherit;
+}
+
+/* Stacked row: a control wider than the end of a row goes under the text,
+   at the row's width. */
+.settings-field.settings-field--stacked {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.settings-field--stacked > :is(.settings-field__label, .settings-field__control, .settings-field__details) {
+  flex: none;
 }
 
 /* Settings -> Federation -> Capabilities -> Incoming files folder.
@@ -20076,10 +20150,8 @@ button.stack-display__thread,
 
 /* A field inside a step is already inset by the rail; its row padding and
    divider would indent and box it a second time. The step explains the
-   value, so the row carries only its label and status, and a narrow label
-   column leaves the box and its buttons one line. */
+   value, so the row carries only its label and status. */
 .slack-setup .automation-stage__body > .settings-field {
-  grid-template-columns: 120px minmax(0, 1fr);
   padding: 0;
   border-top: 0;
 }
@@ -20178,13 +20250,6 @@ button.stack-display__thread,
   min-width: 0;
   gap: 2px;
   overflow-wrap: anywhere;
-}
-
-@media (max-width: 760px) {
-  .settings-field:has(> .settings-field__control > .settings-update-notices) {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-  }
 }
 
 .settings-update-channel {
@@ -21490,13 +21555,12 @@ button.stack-display__thread,
 
 /* Settings → General → Appearance: the editor sample. The editor is not on
    screen in Settings, so the sample reads the composer's own tokens and
-   draws exactly what the reply box would. It sits on the field grid, the
-   caption in the label column and the sample under the controls. */
+   draws exactly what the reply box would. It reads as a stacked field row:
+   the caption, then the sample at the row's width. */
 .font-preview {
-  display: grid;
-  grid-template-columns: var(--settings-field-label-column) minmax(0, 1fr);
-  align-items: start;
-  gap: 6px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   margin: 0;
   padding: 14px 18px;
   border-top: 1px solid var(--border-subtle);
@@ -22761,6 +22825,12 @@ button.stack-display__thread,
 /* When a paths list is the body of a settings card (not nested inside
    a SettingsField), give it the design's standard card-body padding. */
 .settings-section__body > .settings-paths {
+  padding: 14px 18px;
+}
+
+/* A hub index (AI Providers, Messaging Platforms) as a card's whole body
+   keeps the row inset, so its bordered rows do not touch the card edge. */
+.settings-section__body > .settings-index {
   padding: 14px 18px;
 }
 
@@ -32455,9 +32525,6 @@ button.stack-display__thread,
 }
 
 @media (max-width: 720px) {
-  .tailscale-setup-panel .settings-field {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .tailscale-route__url-kind {
     flex-basis: 48px;
   }
@@ -32564,6 +32631,14 @@ button.stack-display__thread,
   flex-direction: column;
   gap: 6px;
   padding: 0;
+}
+
+/* A status row's control: the state pill and its one action (Re-check).
+   What the check found goes on the row's facts line. */
+.settings-status-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* The status reason is prose, not a path: it carries the remediation

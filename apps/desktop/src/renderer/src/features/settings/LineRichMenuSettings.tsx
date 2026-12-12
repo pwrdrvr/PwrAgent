@@ -60,6 +60,7 @@ export function LineRichMenuSettings({ configured, disabled = false, setup }: {
   if (!setup) return null;
   return (
     <SettingsField
+      layout="stacked"
       label="Rich menu"
       sub="Add an account-wide default menu with PwrAgent commands. Rich menus appear only in the LINE mobile app."
       control={configured ? (

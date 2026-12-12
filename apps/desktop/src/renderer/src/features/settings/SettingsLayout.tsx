@@ -52,7 +52,7 @@ export type SettingsSearchProps = {
  * `docs/design/pwragent-v2/project/settings.jsx` and `styles.css`):
  * - 22-px pane head (eyebrow + title + helper paragraph)
  * - cards with eyebrow + title + optional chip in head
- * - field rows with 220-px label column, label + sub stack on left
+ * - field rows in one of three layouts (see `SettingsField`)
  * - composer-options as a vertical list with custom radio bullets
  */
 
@@ -70,6 +70,24 @@ export type SettingsSearchProps = {
  * - `warn`: accent-tinted (env override active, attention needed).
  */
 export type SettingsChipTone = "default" | "muted" | "ok" | "err" | "warn";
+
+/**
+ * A source chip that says `default` says nothing the row does not: a value
+ * with no chip is the default. Rows and card headers draw a chip only for
+ * a value set somewhere (`config`, `env`, `auto`, `bundled`, …).
+ */
+export function isDefaultSource(source: ReactNode): boolean {
+  return source === "default";
+}
+
+/** A header drops an eyebrow that a label above it already says: the pane
+ *  head's, or the group's around a grouped card. */
+function cardEyebrow(
+  eyebrow: string | undefined,
+  eyebrowsAbove: readonly string[] | undefined,
+): string | undefined {
+  return eyebrow && !eyebrowsAbove?.includes(eyebrow.toLowerCase()) ? eyebrow : undefined;
+}
 
 export function settingsChipClassName(kind?: SettingsChipTone): string {
   return kind && kind !== "default" && kind !== "muted"
@@ -102,6 +120,11 @@ type SettingsSectionPaneContextValue = {
   /** `focusSection` for a search result: not recorded as a nav request. */
   revealSection: (slug: string) => boolean;
   paneId: string;
+  /** Lowercased eyebrows that already label this stack's cards: an
+   *  enclosing stack's, the group's that owns this stack, and this pane
+   *  head's. A card whose own eyebrow repeats one drops it. */
+  eyebrowsAbove: readonly string[];
+  setPaneEyebrow: (eyebrow: string | undefined) => void;
   registerSection: (section: SettingsSectionRegistration) => () => void;
   registeredSections: SettingsSectionRegistration[];
   rememberSectionVisit: (sectionId: string) => void;
@@ -130,6 +153,9 @@ export function SettingsSectionStack(props: {
   "aria-label": string;
   children: ReactNode;
   paneId: string;
+  /** The eyebrow of the container that owns this stack (a group's), which
+   *  its cards should not repeat. */
+  eyebrow?: string;
   /** Section slug the nav wants brought into view (see `SettingsSection`'s
    *  `sectionId`). Scrolls, expands if collapsed, and focuses its header.
    *  Re-honored whenever the value changes, so clicking the same nav child
@@ -142,6 +168,14 @@ export function SettingsSectionStack(props: {
   const [collapsedSections, setCollapsedSections] = useState<
     Record<string, boolean>
   >(() => savedCollapsedSectionsByPane.get(props.paneId) ?? {});
+  const [paneEyebrow, setPaneEyebrow] = useState<string | undefined>();
+  const outerEyebrows = useContext(SettingsSectionPaneContext)?.eyebrowsAbove;
+  const eyebrowsAbove = useMemo(
+    () => [...(outerEyebrows ?? []), props.eyebrow, paneEyebrow]
+      .filter((label): label is string => Boolean(label))
+      .map((label) => label.toLowerCase()),
+    [outerEyebrows, paneEyebrow, props.eyebrow],
+  );
   const didRestoreFocusRef = useRef(false);
   const requestedFocusRef = useRef<string | undefined>(undefined);
   const stackRef = useRef<HTMLElement | null>(null);
@@ -376,6 +410,8 @@ export function SettingsSectionStack(props: {
       expandSection,
       focusSection,
       paneId: props.paneId,
+      eyebrowsAbove,
+      setPaneEyebrow,
       revealSection,
       registerSection,
       registeredSections,
@@ -390,6 +426,7 @@ export function SettingsSectionStack(props: {
       expandAll,
       expandSection,
       focusSection,
+      eyebrowsAbove,
       props.paneId,
       revealSection,
       registerSection,
@@ -421,6 +458,13 @@ export function SettingsPanelHead(props: {
   action?: ReactNode;
 }) {
   const pane = useContext(SettingsSectionPaneContext);
+  const setPaneEyebrow = pane?.setPaneEyebrow;
+  // Before paint, so a card never draws the eyebrow for a frame first.
+  useLayoutEffect(() => {
+    if (!setPaneEyebrow) return;
+    setPaneEyebrow(props.eyebrow);
+    return () => setPaneEyebrow(undefined);
+  }, [props.eyebrow, setPaneEyebrow]);
   const bulkControls = pane?.registeredSections.length ? (
     <SettingsSectionBulkControls />
   ) : null;
@@ -497,6 +541,11 @@ export function SettingsSection(props: {
   const collapsed = pane?.collapsedSections[sectionId] === true;
 
   const chipClass = settingsChipClassName(props.chipKind);
+  // "Git" over a Git card on the Git pane repeats the pane head. The same
+  // card on another pane (Applications) keeps it: there it says where the
+  // card comes from.
+  const eyebrow = cardEyebrow(props.eyebrow, pane?.eyebrowsAbove);
+  const chip = isDefaultSource(props.chip) ? undefined : props.chip;
 
   const parentScope = useSettingsRevealScope();
   const expandSection = pane?.expandSection;
@@ -616,14 +665,14 @@ export function SettingsSection(props: {
       >
         <span className="settings-section__chevron" aria-hidden="true" />
         <div className="settings-section__header-main">
-          {props.eyebrow ? <p className="eyebrow">{props.eyebrow}</p> : null}
+          {eyebrow ? <p className="eyebrow">{eyebrow}</p> : null}
           <h2 id={headingId}>{props.title}</h2>
           {props.description ? (
             <p className="settings-section__description">{props.description}</p>
           ) : null}
         </div>
         <span className="settings-section__header-actions">
-          {props.chip ? <span className={chipClass}>{props.chip}</span> : null}
+          {chip ? <span className={chipClass}>{chip}</span> : null}
         </span>
       </div>
       <div
@@ -679,6 +728,8 @@ export function SettingsSectionGroup(props: {
   const groupRef = useRef<HTMLElement | null>(null);
   const headerRef = useRef<HTMLDivElement | null>(null);
   const parentScope = useSettingsRevealScope();
+  const eyebrow = cardEyebrow(props.eyebrow, useContext(SettingsSectionPaneContext)?.eyebrowsAbove);
+  const chip = isDefaultSource(props.chip) ? undefined : props.chip;
   const groupId = props.groupId;
   const revealScope = useMemo<SettingsRevealScope>(() => ({
     expand: () => {
@@ -744,14 +795,14 @@ export function SettingsSectionGroup(props: {
       >
         <span className="settings-section__chevron" aria-hidden="true" />
         <div className="settings-section__header-main">
-          {props.eyebrow ? <p className="eyebrow">{props.eyebrow}</p> : null}
+          {eyebrow ? <p className="eyebrow">{eyebrow}</p> : null}
           <h2 id={headingId}>{props.title}</h2>
           {props.description ? (
             <p className="settings-section__description">{props.description}</p>
           ) : null}
         </div>
         <span className="settings-section__header-actions">
-          {props.chip ? <span className={chipClass}>{props.chip}</span> : null}
+          {chip ? <span className={chipClass}>{chip}</span> : null}
         </span>
       </div>
       <div
@@ -764,6 +815,7 @@ export function SettingsSectionGroup(props: {
           <SettingsRevealScopeProvider scope={revealScope}>
             <SettingsSectionStack
               aria-label={props["aria-label"] ?? props.title}
+              eyebrow={props.eyebrow}
               paneId={`${props.groupId}-nested`}
             >
               {props.children}
@@ -781,21 +833,24 @@ export function SettingsGroupLabel(props: { children: ReactNode }) {
 }
 
 /**
- * A settings row, in one of two layouts.
+ * A settings row. Every row is one of three layouts, chosen by its control;
+ * none puts the control in a label column, where a select, a number or a
+ * value started 238px in and left the rest of the row empty.
  *
- * - Label column (the default): a 220px label column, with the control and
- *   its help stacked to its right. For controls that take the row's width:
- *   inputs, selects, path rows, composite editors.
- * - `layout="trailing"`: label and description fill the row and the control
- *   sits at its end, with help, actions and errors on a line underneath. For
- *   compact controls (a switch, a segmented group) that would otherwise float
- *   at the start of an empty column while their description wraps into a
- *   220px strip. A control too wide to sit beside the label wraps under it.
+ * - `"trailing"`: label and description fill the row and a compact control
+ *   ends it: a switch, a segmented group, a select or text input (280px), a
+ *   number, a button or two. A control too wide to sit beside the label wraps
+ *   under it.
+ * - `"value"`: a read-only value ends the row, right-aligned in mono, the way
+ *   a property sheet reads.
+ * - `"stacked"`: a control wider than the end of a row (a path list, a slot
+ *   grid, a text area, an editor) goes under the text at the row's width.
+ *
+ * Help, actions and errors take a line under the row in every layout. A
+ * value that tunes the row above it sits in a `.settings-subfield`.
  */
 export function SettingsField(props: {
-  /** `"trailing"` pins a compact control to the end of the row. Leave unset
-   *  for a control that fills its column. */
-  layout?: "trailing";
+  layout: "trailing" | "value" | "stacked";
   /** Visible label adjacent to the control. Narrowed to `string` so
    *  the accessibility contract is explicit — empty/null/array would
    *  render a malformed label. */
@@ -806,9 +861,13 @@ export function SettingsField(props: {
   fieldId?: string;
   /** 12-px description below the label. Single sentence framing. */
   sub?: ReactNode;
+  /** Short facts under the description (a command's Path and Version), so
+   *  a status row's control stays one pill and one action. */
+  facts?: ReactNode;
   /** 11.5-px hint below the control. */
   help?: ReactNode;
-  /** Optional source / status chip (existing `.settings-source` pill). */
+  /** Where the value comes from (`.settings-source` chip), on the label's
+   *  line. `default` draws nothing: an unmarked value is the default. */
   source?: ReactNode;
   control: ReactNode;
   /** Optional inline error message rendered under the control. */
@@ -836,7 +895,7 @@ export function SettingsField(props: {
     // A div, not a span: `SegmentedField`'s control is a `role="radiogroup"`
     // div, and flow content inside phrasing content is invalid markup that an
     // HTML parser reparents out of the flex row.
-    <div className="settings-control-row">
+    <div className="settings-control-row settings-control-row--pending">
       {props.control}
       <SettingsPendingIndicator
         label={props.pendingLabel}
@@ -844,46 +903,46 @@ export function SettingsField(props: {
       />
     </div>
   );
-
-  const details = (
-    <>
-      {props.actions}
-      {props.help ? (
-        <span className="settings-field__help">{props.help}</span>
-      ) : null}
-      {props.error ? (
-        <p className="settings-row__error" role="alert">
-          {props.error}
-        </p>
-      ) : null}
-    </>
-  );
-  const trailing = props.layout === "trailing";
+  const source = isDefaultSource(props.source) ? undefined : props.source;
   const hasDetails = Boolean(props.actions || props.help || props.error);
 
   return (
     <div
       ref={fieldRef}
-      className={`settings-field${trailing ? " settings-field--trailing" : ""}`}
+      className={`settings-field settings-field--${props.layout}`}
       id={props.fieldId}
     >
       <div className="settings-field__label">
-        <span id={props.labelId}>{props.label}</span>
+        <span className="settings-field__title">
+          <span id={props.labelId}>{props.label}</span>
+          {source ? (
+            <span className="settings-source">{source}</span>
+          ) : null}
+        </span>
         {props.sub ? (
           <span className="settings-field__sub">{props.sub}</span>
         ) : null}
-        {props.source ? (
-          <span className="settings-source">{props.source}</span>
+        {props.facts ? (
+          <span className="settings-field__facts">{props.facts}</span>
         ) : null}
       </div>
       <div className="settings-field__control">
         <InSettingsFieldProvider value={true}>
           {control}
         </InSettingsFieldProvider>
-        {trailing ? null : details}
       </div>
-      {trailing && hasDetails ? (
-        <div className="settings-field__details">{details}</div>
+      {hasDetails ? (
+        <div className="settings-field__details">
+          {props.actions}
+          {props.help ? (
+            <span className="settings-field__help">{props.help}</span>
+          ) : null}
+          {props.error ? (
+            <p className="settings-row__error" role="alert">
+              {props.error}
+            </p>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

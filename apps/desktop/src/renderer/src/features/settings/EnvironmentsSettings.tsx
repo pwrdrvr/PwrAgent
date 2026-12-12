@@ -277,6 +277,7 @@ function EnvironmentList(props: {
         >
           <div className="settings-fields">
             <SettingsField
+              layout="trailing"
               label="Project"
               sub="Projects on this machine."
               help="Environments run on the machine that owns the project, so a peer's projects are edited in PwrAgent there."
@@ -291,6 +292,7 @@ function EnvironmentList(props: {
               }
             />
             <SettingsField
+              layout="stacked"
               label="Environments"
               sub="Open one to edit its setup and actions."
               control={
@@ -706,6 +708,7 @@ function EnvironmentEditor(props: {
       >
         <div className="settings-fields">
           <SettingsField
+            layout="trailing"
             label="Name"
             sub="Shown in the Environment chip."
             error={nameProblem}
@@ -723,6 +726,7 @@ function EnvironmentEditor(props: {
           />
           {props.create ? (
             <SettingsField
+              layout="trailing"
               label="File"
               sub="In .codex/environments. Can't be changed later."
               error={fileError ?? (newFileName ? problemFor("fileName") : undefined)}
@@ -1008,6 +1012,7 @@ function ScriptFields(props: {
       ) : null}
       {value.mode === "shared" ? (
         <SettingsField
+          layout="stacked"
           label="Script"
           sub={shellHelp}
           control={
@@ -1023,6 +1028,7 @@ function ScriptFields(props: {
         />
       ) : (
         <SettingsField
+          layout="stacked"
           label="Script"
           sub={tab === "win32" ? "PowerShell on Windows." : "Your login shell."}
           help={

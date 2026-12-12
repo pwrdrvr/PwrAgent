@@ -260,6 +260,7 @@ export function HelperModelSettings(props: {
     >
       <div className="settings-fields">
         <SettingsField
+          layout="trailing"
           label="Helper model"
           sub="Runs on Codex."
           control={

@@ -402,6 +402,7 @@ export function AgentDispatchDefaultsSettings(props: {
 
         {orderedExceptionProviders.length > 0 ? (
           <SettingsField
+            layout="stacked"
             label="Provider overrides"
             sub="Providers with an explicit override or an active provider policy restriction."
             source={
@@ -599,6 +600,7 @@ export function ProviderAutomationPolicySettings(props: {
   const fields = (
     <>
       <SettingsField
+        layout="trailing"
         label="Agent handoffs"
         sub="Controls whether agent handoffs, cross-thread messages, and steering targeting this provider run directly or create To-do cards. Direct clicks are always allowed."
         source={presentation.badge}
@@ -636,6 +638,7 @@ export function ProviderAutomationPolicySettings(props: {
         }}
       />
       <SettingsField
+        layout="trailing"
         label="Max concurrent turns"
         sub="Limit simultaneous in-flight turns for this provider on this machine. Leave blank for unlimited, or set 0 to hold all new turns. Running threads can always be steered."
         source={concurrencyStatusBadge(props.status, configuredCap)}

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { isDefaultSource } from "./SettingsLayout";
 import { SettingsSwitch } from "./SettingsSwitch";
 import "./mcp-gateway-status.css";
 
@@ -55,7 +56,7 @@ export function McpGatewayStatus(props: {
       <div className="mcp-gateway-status__text">
         <p className="mcp-gateway-status__title">
           <span>{props.enabled ? "Gateway on" : "Gateway off"}</span>
-          {props.source ? (
+          {props.source && !isDefaultSource(props.source) ? (
             <span className="settings-source">{props.source}</span>
           ) : null}
         </p>

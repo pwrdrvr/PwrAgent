@@ -189,6 +189,7 @@ export function AntigravitySetup(props: {
   return (
     <>
       <SettingsField
+        layout="stacked"
         label="Runtime"
         fieldId={ANTIGRAVITY_RUNTIME_FIELD_ID}
         sub="PwrAgent downloads Antigravity from Google, verifies its checksum and ACP startup, and checks for a newer release when you open this page."
@@ -215,6 +216,7 @@ export function AntigravitySetup(props: {
       />
       {props.children}
       <SettingsField
+        layout="stacked"
         label="Google account"
         fieldId={ANTIGRAVITY_ACCOUNT_FIELD_ID}
         sub="Sign in with Google to use Antigravity and discover the models available to your account."
@@ -261,6 +263,7 @@ export function AntigravitySetup(props: {
         }
       />
       <SettingsField
+        layout="stacked"
         label="Terms & privacy"
         sub="Google permits the unmodified Antigravity harness through supported ACP, headless CLI, and cross-harness interfaces."
         control={

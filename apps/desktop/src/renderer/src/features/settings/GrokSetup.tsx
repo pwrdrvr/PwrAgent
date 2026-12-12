@@ -116,6 +116,7 @@ export function GrokSetup(props: {
   return (
     <>
       <SettingsField
+        layout="stacked"
         label="Runtime"
         fieldId={GROK_RUNTIME_FIELD_ID}
         sub="PwrAgent downloads SpaceXAI's official Grok Build from npm, verifies its SHA-512 checksum and version, and checks for a newer release when you open this page."

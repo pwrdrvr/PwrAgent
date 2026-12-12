@@ -540,6 +540,7 @@ function ProviderEditor(props: {
       ) : null}
       <p className="codex-provider-editor__group">Connection</p>
       <SettingsField
+        layout="trailing"
         label="Name"
         sub="Shown in the Provider picker, on thread chips and in model pickers."
         control={
@@ -558,6 +559,7 @@ function ProviderEditor(props: {
         }
       />
       <SettingsField
+        layout="trailing"
         label="ID"
         sub={draft.existingId
           ? "Threads and usage refer to this id, so it cannot change. Remove the provider to use another."
@@ -578,6 +580,7 @@ function ProviderEditor(props: {
         }
       />
       <SettingsField
+        layout="stacked"
         label="Base URL"
         sub="The endpoint's OpenAI API root. Codex calls {base}/responses; the model list comes from {base}/models."
         control={
@@ -593,6 +596,7 @@ function ProviderEditor(props: {
         }
       />
       <SettingsField
+        layout="trailing"
         label="Tool discovery"
         sub="Portable loads tool definitions as needed through ordinary function calls. Test each model before using it. Start a new thread when changing discovery mode."
         control={<Select
@@ -605,6 +609,7 @@ function ProviderEditor(props: {
         />}
       />
       <SettingsField
+        layout="stacked"
         label="API key"
         sub={keyHelp}
         control={
@@ -696,6 +701,7 @@ function ProviderEditor(props: {
         }
       />
       <SettingsField
+        layout="trailing"
         label="Context cap (tokens)"
         sub="Optional budget for this provider. Local servers default to 65,536 tokens; remote models use their advertised limits (272,000 if unknown). A cap never increases a discovered limit. Automatic compaction starts at 75% of this provider's smallest model budget."
         control={

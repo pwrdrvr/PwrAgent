@@ -430,6 +430,7 @@ export function OutpostModelProxiesSettings(props: {
 
       {draft.migrationOpen ? (
         <SettingsField
+          layout="stacked"
           label="Migrate existing proxy"
           help="Paste legacy .env lines (MODEL_PROXY_UPSTREAM, MODEL_PROXY_PLACEHOLDER, MODEL_PROXY_LISTEN) or the Outpost's existing [[models.codex.providers]] base_url. Plaintext API keys in pasted text are ignored."
           control={(
@@ -478,6 +479,7 @@ export function OutpostModelProxiesSettings(props: {
       )}
 
       <SettingsField
+        layout="trailing"
         label="Display name"
         control={(
           <input
@@ -504,6 +506,7 @@ export function OutpostModelProxiesSettings(props: {
 
       {!draft.existingId ? (
         <SettingsField
+          layout="trailing"
           label="Proxy ID"
           help="Lowercase letters, digits, _ or -. Matches the provider id used on the Outpost."
           control={(
@@ -519,6 +522,7 @@ export function OutpostModelProxiesSettings(props: {
       ) : null}
 
       <SettingsField
+        layout="trailing"
         label="Authorized Outpost"
         help="Only this enrolled Federation peer is authorized to use this proxy. Revoking the peer immediately blocks requests."
         control={(
@@ -545,6 +549,7 @@ export function OutpostModelProxiesSettings(props: {
       />
 
       <SettingsField
+        layout="stacked"
         label="Upstream base URL"
         help="OpenAI Responses-compatible endpoint (e.g. https://api.example.com/v1). Never include credentials in the URL."
         control={(
@@ -559,6 +564,7 @@ export function OutpostModelProxiesSettings(props: {
       />
 
       <SettingsField
+        layout="trailing"
         label="Host listen address"
         help="Loopback (127.0.0.1 for Docker Desktop via host.docker.internal) or an explicit Docker bridge IP on Linux. Wildcards (0.0.0.0, ::) are refused."
         control={(
@@ -600,6 +606,7 @@ export function OutpostModelProxiesSettings(props: {
       />
 
       <SettingsField
+        layout="trailing"
         label="Outpost placeholder token"
         help={draft.hasStoredPlaceholder
           ? `Stored in Secure Storage (${draft.storedPlaceholderFingerprint ?? "present"}). Keep it for zero-change Outpost recovery, enter an existing placeholder to migrate, or generate a new one.`
@@ -648,6 +655,7 @@ export function OutpostModelProxiesSettings(props: {
       />
 
       <SettingsField
+        layout="trailing"
         label="Enabled"
         control={(
           <SettingsSwitch

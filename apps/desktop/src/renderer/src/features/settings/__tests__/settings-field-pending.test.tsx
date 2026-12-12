@@ -448,10 +448,12 @@ describe("settings field pending state", () => {
     render(
       <>
         <SettingsField
+          layout="trailing"
           label="Workspace URL"
           control={<input aria-label="Workspace URL" />}
         />
         <SettingsField
+          layout="trailing"
           label="Signing secret"
           pending={false}
           control={<input aria-label="Signing secret" />}

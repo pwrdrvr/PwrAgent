@@ -58,59 +58,69 @@ export function GitHubCliSetup(props: {
         ? "On Ubuntu or Debian, add GitHub's official APT repository. Your distribution's repository may ship an older gh. For other Linux distributions, use the install guide."
         : "Use GitHub's install guide to choose a method for your system.";
 
+  const guide = (
+    <div className="settings-inline-actions">
+      <a
+        className="button button--secondary"
+        href={platform === "linux" ? LINUX_INSTALL_GUIDE : INSTALL_GUIDE}
+        target="_blank"
+        rel="noreferrer"
+      >
+        Open install guide
+      </a>
+      <a
+        className="button button--secondary"
+        href="https://github.com/cli/cli/releases/latest"
+        target="_blank"
+        rel="noreferrer"
+      >
+        Download latest release
+      </a>
+    </div>
+  );
+
   return (
     <SettingsField
+      layout="trailing"
       label={`${props.upgrade ? "Upgrade" : "Install"} GitHub CLI`}
       sub={instructions}
       control={
-        <div className="settings-gh-status">
+        command && platform !== "linux" ? (
+          <SettingsCopyValue value={command} desktopApi={props.desktopApi} label="GitHub CLI setup command" />
+        ) : (
+          guide
+        )
+      }
+      help={
+        <>
+          After installing, enable GitHub checks if they are off, then click Re-check
+          and select the updated path under Available paths.
+          Use Choose… if it is not detected.
+        </>
+      }
+      actions={
+        <>
           {props.upgrade ? (
             <span className="settings-warning" role="status">
               GitHub CLI {props.version} cannot attach images or videos to pull requests
               using --attach. Upgrade to 2.99.0 or newer.
             </span>
           ) : null}
-          {command ? (
-            platform === "linux" ? (
-              <details className="settings-gh-setup__commands">
-                <summary>Ubuntu / Debian commands</summary>
-                <SettingsCopyValue value={command} desktopApi={props.desktopApi} label="GitHub CLI setup commands" />
-              </details>
-            ) : (
-              <SettingsCopyValue value={command} desktopApi={props.desktopApi} label="GitHub CLI setup command" />
-            )
+          {command && platform === "linux" ? (
+            <details className="settings-gh-setup__commands">
+              <summary>Ubuntu / Debian commands</summary>
+              <SettingsCopyValue value={command} desktopApi={props.desktopApi} label="GitHub CLI setup commands" />
+            </details>
           ) : null}
           {platform === "linux" ? (
-            <span className="settings-pathrow__path settings-gh-status__reason">
+            <span className="settings-field__help">
               Without sudo, download the Linux archive for your architecture from the latest
               release, verify it against the release checksums file, and extract its
               <code> bin/gh</code> to <code>~/.local/bin/gh</code>. Select that path below.
             </span>
           ) : null}
-          <span className="settings-pathrow__path settings-gh-status__reason">
-            After installing, enable GitHub checks if they are off, then click Re-check
-            and select the updated path under Available paths.
-            Use Choose… if it is not detected.
-          </span>
-          <div className="settings-inline-actions">
-            <a
-              className="button button--secondary"
-              href={platform === "linux" ? LINUX_INSTALL_GUIDE : INSTALL_GUIDE}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Open install guide
-            </a>
-            <a
-              className="button button--secondary"
-              href="https://github.com/cli/cli/releases/latest"
-              target="_blank"
-              rel="noreferrer"
-            >
-              Download latest release
-            </a>
-          </div>
-        </div>
+          {command && platform !== "linux" ? guide : null}
+        </>
       }
     />
   );

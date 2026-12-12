@@ -348,6 +348,7 @@ export function TroubleshootingSettings(props: {
             }}
           />
           <SettingsField
+            layout="trailing"
             label="Process IDs"
             sub="Attach a debugger or profiler to the right process when several Electron apps are running."
             control={
@@ -380,6 +381,7 @@ export function TroubleshootingSettings(props: {
       >
         <div className="settings-fields">
           <SettingsField
+            layout="trailing"
             label="Diagnostic snippet"
             sub="Start immediately before reproducing an issue, then stop as soon as it occurs. The capture stays local until you choose to share it."
             help="Raw protocol traffic can contain conversation content, file paths, and tool output. Review the file before sharing it."
@@ -424,6 +426,7 @@ export function TroubleshootingSettings(props: {
           />
           {lastProtocolCapture ? (
             <SettingsField
+              layout="trailing"
               label="Last capture"
               sub={[
                 lastProtocolCapture.sizeBytes === undefined
@@ -461,6 +464,7 @@ export function TroubleshootingSettings(props: {
       >
         <div className="settings-fields">
           <SettingsField
+            layout="trailing"
             label="Hot CPU profiling"
             sub={`Samples main and renderer CPU independently every ${captureRules.effective.intervalMs / 1_000} s. Main-process samples also record heap usage.`}
             source={sourceBadge(hotCpuProfilingEnabled)}
@@ -553,6 +557,7 @@ export function TroubleshootingSettings(props: {
             }}
           />
           <SettingsField
+            layout="trailing"
             label="Capture heap snapshot"
             sub="Snapshot both processes right now, without waiting for a CPU spike. Use the delay to stage the scenario first."
             control={

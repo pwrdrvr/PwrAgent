@@ -88,6 +88,7 @@ export function SecretField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label={props.label}
       sub={props.sub}
       help={props.help}

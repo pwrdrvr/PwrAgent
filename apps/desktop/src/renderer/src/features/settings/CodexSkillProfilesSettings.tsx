@@ -236,7 +236,7 @@ function SkillProfileEditor(props: {
   return (
     <form className="settings-fields skill-profile-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
       {deleted ? <p role="status" className="settings-field__help">This profile was deleted in another window. You can save your edits as a new profile.</p> : null}
-      <SettingsField label="Name" labelId="codex-skill-profile-name-label"
+      <SettingsField layout="trailing" label="Name" labelId="codex-skill-profile-name-label"
         error={nameError && draft.dirty ? nameError : undefined}
         control={<input
           className="settings-input"
@@ -259,7 +259,7 @@ function SkillProfileEditor(props: {
         </div>
       ) : (
         <>
-          <SettingsField label="Filter skills" labelId="codex-skill-profile-filter-label"
+          <SettingsField layout="trailing" label="Filter skills" labelId="codex-skill-profile-filter-label"
             control={<input className="settings-input" aria-labelledby="codex-skill-profile-filter-label" type="search" disabled={saving} value={query} onChange={(event) => setQuery(event.target.value)} />}
           />
           <p className="settings-field__help">{hidden.size} hidden · {installed.size} listed</p>

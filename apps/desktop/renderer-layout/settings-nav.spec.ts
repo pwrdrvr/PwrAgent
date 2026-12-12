@@ -365,8 +365,8 @@ async function revealedFocus(page: Page, switchName: RegExp) {
 for (const height of [900, 640]) {
   test(`a result on the open page reveals into a card the operator collapsed, at ${height}px`, async ({ page }) => {
     const field = await openSearch(page, { pane: "general", height });
-    await page.getByRole("button", { name: /Quit confirmation/ }).click();
-    await expect(page.getByRole("button", { name: /Quit confirmation/ })).toHaveAttribute("aria-expanded", "false");
+    await page.getByRole("button", { name: "App", exact: true }).click();
+    await expect(page.getByRole("button", { name: "App", exact: true })).toHaveAttribute("aria-expanded", "false");
     await field.fill("confirm quit");
     await field.press("Enter");
     // The switch takes focus as soon as the card stops being inert, while the
