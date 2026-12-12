@@ -1,4 +1,5 @@
 {
+  "thread-dependency-remote-turn": {"commits": 6, "note": "Two continuations on one peer completion, including an unrelated event and duplicate reconnect. No idle writes.", "observedWalBytes": 49440, "rowsChanged": 6, "statements": 6},
   "outpost-grant-retire-last": {"commits": 1, "note": "Retire the final dynamic grant", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "outpost-grant-retire": {"commits": 1, "note": "Retire one dynamic grant", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "outpost-grant-migrate": {"commits": 1, "note": "Bind one legacy placeholder to its original peer", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

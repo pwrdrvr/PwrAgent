@@ -233,6 +233,107 @@ describe("durable thread dependencies", () => {
     expect(store.active()).toHaveLength(1);
   });
 
+  it.each(["completed", "failed", "cancelled", "interrupted"] as const)(
+    "matches local %s evidence once after reconnect, even with colliding local IDs", async (status) => {
+      const target = { scope: "remote" as const, instanceId: "worker" };
+      const local = condition("foundation", "turn_completed");
+      const peer = { ...local, target };
+      const remote: DependencyThreadSnapshot = { ...snapshots.get("foundation")! };
+      const agent = coordinator(store, undefined, {
+        readRemoteTurn: async () => remote,
+      });
+      await create(agent, [local], { threadId: "security" });
+      await create(agent, [peer]);
+      const pinned = store.list("codex", "dependencies")[0]!;
+      expect(pinned.conditions).toEqual([{ ...peer, turnId: "foundation-turn" }]);
+      const turn = { id: "foundation-turn", status };
+      await agent.handleThreadEvent(local, turn);
+      const expected = store.list("codex", "security")[0]!;
+      expect(expected.outcome).toBe(status === "completed" ? "success" : "failure");
+      expect(submit).toHaveBeenCalledTimes(1);
+      remote.turns = [turn, { id: "later", status: "completed" }];
+      remote.activeTurnId = undefined;
+      await agent.handleRemoteTurnEvent("other");
+      expect(submit).toHaveBeenCalledTimes(1);
+      await agent.handleRemoteTurnEvent("worker");
+      await agent.handleRemoteTurnEvent("worker", local);
+      expect(submit).toHaveBeenCalledTimes(2);
+      expect(store.get("codex", "dependencies", pinned.id)).toMatchObject({
+        status: "delivered", outcome: expected.outcome,
+        evidence: [{ ...expected.evidence[0], condition: pinned.conditions[0] }],
+      });
+    },
+  );
+
+  it("restores peer subscriptions before catch-up and shares one read across matching waits", async () => {
+    const target = { scope: "remote" as const, instanceId: "worker" };
+    const peer = { ...condition("foundation", "turn_completed"), turnId: "foundation-turn", target };
+    const subscribeRemoteTurns = vi.fn();
+    const readRemoteTurn = vi.fn(async () => snapshots.get("foundation")!);
+    const agent = coordinator(store, undefined, { readRemoteTurn });
+    await create(agent, [peer]);
+    await create(agent, [peer], { threadId: "security" });
+    const restarted = coordinator(store, undefined, { readRemoteTurn, subscribeRemoteTurns });
+    readRemoteTurn.mockClear();
+    await restarted.reconcile();
+    expect(subscribeRemoteTurns).toHaveBeenCalledBefore(readRemoteTurn);
+    expect(readRemoteTurn).toHaveBeenCalledTimes(1);
+    const { writes } = await measureSqliteWrites(async () => {
+      await restarted.handleRemoteTurnEvent("worker", condition("another"));
+      await restarted.handlePrEvent();
+      expect(readRemoteTurn).toHaveBeenCalledTimes(1);
+      snapshots.get("foundation")!.turns[0]!.status = "completed";
+      await restarted.handleRemoteTurnEvent("worker", peer);
+      await restarted.handleRemoteTurnEvent("worker");
+    });
+    expect(readRemoteTurn).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(subscribeRemoteTurns).toHaveBeenCalledTimes(2);
+    expect(subscribeRemoteTurns).toHaveBeenLastCalledWith([]);
+    expectSqliteWriteBudget({ scenario: "thread-dependency-remote-turn", writes,
+      note: "Two continuations on one peer completion, including an unrelated event and duplicate reconnect. No idle writes." });
+  });
+
+  it("keeps equal turn IDs on two peers independent and drops demand after cancellation", async () => {
+    const peer = (instanceId: string) => ({
+      ...condition("foundation", "turn_completed"), target: { scope: "remote" as const, instanceId },
+    });
+    const subscribeRemoteTurns = vi.fn();
+    const finished = new Set<string>();
+    const readRemoteTurn = vi.fn(async (request: ThreadDependencyCondition): Promise<DependencyThreadSnapshot> => ({
+      prs: [], turns: [{ id: "same", status: finished.has(request.target!.instanceId) ? "completed" : "in_progress" }],
+    }));
+    const agent = coordinator(store, undefined, { readRemoteTurn, subscribeRemoteTurns });
+    await create(agent, [peer("mini"), peer("max")]);
+    const item = store.active()[0]!;
+    readRemoteTurn.mockClear();
+    finished.add("mini");
+    await agent.handleRemoteTurnEvent("mini", peer("mini"));
+    expect(store.active()[0]?.evidence.map((entry) => entry.state)).toEqual(["satisfied", "waiting"]);
+    expect(readRemoteTurn).toHaveBeenCalledTimes(1);
+    expect(subscribeRemoteTurns).toHaveBeenLastCalledWith([expect.objectContaining({ sourceInstanceId: "max" })]);
+    await agent.manage({ action: "cancel", backend: "codex", threadId: item.threadId, dependencyId: item.id });
+    expect(subscribeRemoteTurns).toHaveBeenLastCalledWith([]);
+    finished.add("max");
+    await agent.handleRemoteTurnEvent("max");
+    expect(readRemoteTurn).toHaveBeenCalledTimes(1);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unavailable peer or missing turn before registration and closes the subscribe race", async () => {
+    const peer = { ...condition("foundation", "turn_completed"), target: { scope: "remote" as const, instanceId: "worker" } };
+    const remote = snapshots.get("foundation")!;
+    const agent = coordinator(store, undefined, {
+      readRemoteTurn: vi.fn(async () => remote).mockRejectedValueOnce(new Error("disconnected")),
+      subscribeRemoteTurns: () => { remote.turns[0]!.status = "completed"; },
+    });
+    await expect(create(agent, [peer])).rejects.toThrow("disconnected");
+    await expect(create(agent, [{ ...peer, turnId: "unknown" }])).rejects.toThrow("not found");
+    expect(store.active()).toEqual([]);
+    await create(agent, [peer]);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it("pins a specific turn, catches an already completed turn, and ignores later unrelated turns", async () => {
     const agent = coordinator();
     await create(agent, [condition("foundation", "turn_completed")]);
@@ -1008,7 +1109,7 @@ describe("marked-done prerequisites", () => {
 
   it("refuses shapes the owner could not keep", async () => {
     const agent = coordinator(store, undefined, { operatorTodos: operatorTodos() });
-    // A peer's thread has no turns or PRs here to watch.
+    // PR milestones still belong to the waiting thread's owner.
     await expect(create(agent, [{ ...peerThread("lab-run"), when: "pr_merged" }], hold())).rejects.toThrow();
     await expect(create(agent, [{ ...outside, when: "ci_passed" }], hold())).rejects.toThrow();
     await expect(create(agent, [outside], { continuation: "x", steps: ["Merge"] })).rejects.toThrow();

@@ -330,12 +330,12 @@ function inputSchemaForOperation(
           title: {
             type: "string",
             description:
-              "Optional short title for the created thread or handoff task.",
+              "Short child title.",
           },
           context: {
             type: "string",
             description:
-              "Optional bounded context the parent Agent wants to include in the created thread's first prompt.",
+              "Bounded context for the child's first prompt.",
           },
           seedMode: {
             type: "string",

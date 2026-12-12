@@ -78,6 +78,27 @@ describe("ThreadWorkspaceService handoff_task continueAfter integration", () => 
     return { service, host, events, startThread, startTurn };
   }
 
+  it("keeps a peer turn pinned to its owner when the child starts", async () => {
+    const threadDependencyToolHandler = vi.fn(async () => ({
+      ok: true as const, data: { threadDependencies: { dependencies: [{ id: "dep-turn", status: "waiting" }] } },
+    }));
+    const { service } = buildHandoffWorkspaceService({ threadDependencyToolHandler });
+    const condition = {
+      backend: "acp:antigravity", threadId: "parent-thread-1", when: "turn_completed",
+      turnId: "peer-turn", target: { scope: "remote", instanceId: "lab" },
+    } as const;
+    const response = await service.handoffTaskToThread({
+      operation: "handoff_task",
+      context: { backend: "acp:antigravity", threadId: "parent-thread-1", turnId: "local-turn" },
+      args: { task: "Wait for the validation result.", workspaceMode: "none",
+        continueAfter: { conditions: [condition], continuation: "Check the result." } },
+    });
+    expect(response.ok).toBe(true);
+    expect(threadDependencyToolHandler).toHaveBeenCalledWith(expect.objectContaining({
+      action: "create", threadId: "child-thread-1", conditions: [condition],
+    }), {}, "agent:acp:antigravity:parent-thread-1");
+  });
+
   it("registers Continue After on the child thread after startTurn and defaults omitted prerequisite to parent", async () => {
     const events: string[] = [];
     const startTurn = vi.fn(async () => {
