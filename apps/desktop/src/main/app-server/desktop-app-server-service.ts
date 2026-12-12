@@ -2049,6 +2049,11 @@ class DesktopAppServerService {
             backend,
             threadId: request.threadId,
           }),
+        resolveRelativeImageLinkBase: async () =>
+          await registry.getThreadTranscriptRelativeLinkBase({
+            backend,
+            threadId: request.threadId,
+          }),
       },
     );
     // Transcript bodies are lossless. Character cuts can split Markdown tables,

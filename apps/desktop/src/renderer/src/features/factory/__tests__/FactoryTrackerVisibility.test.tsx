@@ -127,6 +127,62 @@ describe("unconnected trackers", () => {
   });
 });
 
+describe("tracker sync lines", () => {
+  // Oracle: a source shows "Synced …" only when its own read succeeded on the
+  // evaluation the time comes from; a failed read never borrows that time, and
+  // the Confluence PRD row (no page-read timestamp) never shows one.
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])("a source's sync line follows its own read (linearFailed=%s, atlassianFailed=%s)", async (linearFailed, atlassianFailed) => {
+    stubLinearReads();
+    const project: FactoryProjectOption = { key: "directory:/work/local-only", label: "local-only", path: "/work/local-only", tracked: true };
+    const base = loopSnapshot(true);
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      ...base,
+      availableTrackers: { local: true, github: false, linear: true, atlassian: true },
+      config: { ...base.config, enabledTrackers: ["local", "linear", "atlassian"] },
+      atlassianPrdScope: { prdPages: ["PRD-1"], confluenceSpace: "PRD" },
+      lastTick: {
+        dryRun: true,
+        evaluatedAt: Date.now(),
+        controls: { ok: true, issuesRead: 0, errors: [] },
+        actions: [],
+      } as unknown as FactoryDeliveryLoopSnapshot["lastTick"],
+      linearReadFailed: linearFailed,
+      atlassianReadFailed: atlassianFailed,
+    };
+    const { container } = render(
+      <FactoryBacklogView
+        scope={project.key}
+        projects={[project]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopSnapshot={snapshot}
+        deliveryLoopProject={project}
+        onDeliveryLoopCommand={vi.fn(async () => undefined)}
+        onOpenThread={() => undefined}
+      />,
+    );
+    await settle();
+    const syncOf = (source: string) => {
+      const row = container.querySelector(`[data-tracker-source="${source}"] .factory-tracker__scope`);
+      expect(row).not.toBeNull();
+      return row!.textContent ?? "";
+    };
+    expect(syncOf("local")).toContain("Synced just now");
+    for (const [source, failed] of [["linear", linearFailed], ["atlassian", atlassianFailed]] as const) {
+      expect(syncOf(source).includes("Synced")).toBe(!failed);
+      expect(syncOf(source).includes("Last read failed")).toBe(failed);
+    }
+    const confluence = container.querySelector('[data-tracker-source="confluence"]');
+    expect(confluence).not.toBeNull();
+    expect(confluence!.textContent).not.toContain("Synced");
+  });
+});
+
 describe("branch labels", () => {
   it.each([
     ["refs/heads/main", "main"],

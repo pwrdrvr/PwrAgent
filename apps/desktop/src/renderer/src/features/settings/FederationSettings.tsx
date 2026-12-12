@@ -1927,6 +1927,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         desktopApi={props.desktopApi}
         snapshot={props.snapshot}
         peers={effectiveHealth.peers}
+        gatewayId={effectiveHealth.clientEnrollment?.gatewayInstanceId}
         initialRuntime={outpostProxyInitialRuntime}
         saving={props.saving}
         onWriteConfig={props.onWriteConfig}

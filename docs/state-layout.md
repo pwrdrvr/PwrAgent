@@ -59,6 +59,7 @@ rules.
             ├── state.db                   # sqlite: all persistent state (WAL mode)
             ├── state.db-wal               # sqlite write-ahead log
             ├── state.db-shm               # sqlite shared memory
+            ├── diagnostics/               # temporary performance captures
             └── protocol-captures/         # dev-only: captured protocol sessions
 ```
 
@@ -77,6 +78,14 @@ saved at their defaults are omitted from the file.
 The General > Pasted images setting is stored as
 `pasted_image_max_patches` under `[image_uploads]`. The default is `1536`; use
 `0` to preserve pasted image dimensions before upload.
+
+Startup and hourly maintenance expire completed hot-CPU sessions and completed
+manual heap snapshots in this profile's `state/diagnostics/`. The default is
+24 hours from completion or the last write, whichever is later. Set
+`diagnostic_capture_retention_hours = 4` under `[general]` for a four-hour
+window, or use `0` to disable capture expiry. Copy files elsewhere for durable
+storage. Open hot-CPU sessions keep their captures available to Rearm, and
+manual captures made before completion markers were added have no expiry.
 
 ## sqlite Database (`state.db`)
 

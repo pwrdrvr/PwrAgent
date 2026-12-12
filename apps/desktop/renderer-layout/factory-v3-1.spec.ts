@@ -275,10 +275,11 @@ for (const theme of ["dark", "light"] as const) {
       await page.screenshot({ path: resolve(SCREENSHOT_DIR, `backlog-${theme}.png`) });
     }
 
-    // Expand the Delivery loop card's safeguards.
-    const safeguards = page.getByTestId("factory-delivery-loop-safeguards");
-    await expect(safeguards).toContainText("Pre-flight");
-    await safeguards.getByRole("button", { name: "Safeguards details" }).click();
+    // The aside summarizes safeguards in one line; Edit opens them in a slideover.
+    const summary = page.getByTestId("factory-safeguards-summary");
+    await expect(summary).toContainText("Pre-flight");
+    await summary.getByRole("button", { name: "Edit safeguards" }).click();
+    const safeguards = page.getByTestId("factory-safeguards-slideover").getByTestId("factory-delivery-loop-safeguards");
     await expect(safeguards.getByRole("meter", { name: "CI fixes (failed checks, conflicts)" }))
       .toHaveAttribute("aria-valuetext", "2 of 5, 1 refunded");
     await expect(safeguards.getByRole("button", { name: "Remove trusted reviewer rivera-ops" })).toBeVisible();
@@ -382,17 +383,23 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         expect(backlogCheck.stats.checkedControls, `Backlog controls at ${vp.label}`).toBeGreaterThan(5);
         expect(backlogCheck.violations, `Backlog violations at ${vp.label}`).toEqual([]);
 
-        // Backlog with the Delivery loop card's safeguards expanded
-        const safeguards = page.getByTestId("factory-delivery-loop-safeguards");
-        await safeguards.getByRole("button", { name: "Safeguards details" }).click();
+        // Backlog with the safeguards slideover open
+        const summary = page.getByTestId("factory-safeguards-summary");
+        await summary.getByRole("button", { name: "Edit safeguards" }).click();
+        const slideover = page.getByTestId("factory-safeguards-slideover");
+        const safeguards = slideover.getByTestId("factory-delivery-loop-safeguards");
         await expect(safeguards.getByRole("list", { name: "Failure classification" })).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
         const safeguardsCheck = await page.evaluate(() => window.factoryInvariants!.checkSurface({
           surface: "factory-backlog-safeguards",
+          // The modal slideover covers the window on purpose; check the controls inside it.
+          rootSelector: "[data-testid='factory-safeguards-slideover']",
         }));
         expect(safeguardsCheck.stats.checkedControls, `Safeguards controls at ${vp.label}`).toBeGreaterThan(5);
         expect(safeguardsCheck.violations, `Safeguards violations at ${vp.label}`).toEqual([]);
-        await safeguards.getByRole("button", { name: "Hide safeguards" }).click();
+        await slideover.getByRole("button", { name: "Close" }).click();
+        await expect(slideover).toHaveCount(0);
+        await expect(summary.getByRole("button", { name: "Edit safeguards" })).toBeFocused();
       });
     }
 

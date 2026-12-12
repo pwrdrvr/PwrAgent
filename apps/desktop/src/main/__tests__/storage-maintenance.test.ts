@@ -285,20 +285,23 @@ it("sweeps expiry on the next timer turn even when a small profile skips mainten
   const state = StateDb.open(":memory:");
   const cleanup = vi.spyOn(state, "cleanupExpired");
   const convert = vi.spyOn(state, "ensureIncrementalAutoVacuum");
+  const afterPeriodicCleanup = vi.fn();
   try {
     const bytes = Number(state.raw.pragma("page_count", { simple: true })) * Number(state.raw.pragma("page_size", { simple: true }));
     expect(storageMaintenanceDue({ existingDatabase: true, onboardingCompleted: true, bytes, now: Date.now() })).toBe(false);
     state.raw.prepare("INSERT INTO browse_sessions VALUES (?,NULL,0,0,'{}')").run("expired");
-    state.startDeferredGc(1000);
+    state.startDeferredGc(1000, afterPeriodicCleanup);
     expect(cleanup).not.toHaveBeenCalled();
     expect(convert).not.toHaveBeenCalled();
     vi.advanceTimersByTime(0);
     expect(cleanup).toHaveBeenCalledOnce();
+    expect(afterPeriodicCleanup).not.toHaveBeenCalled();
     expect(state.raw.prepare("SELECT count(*) n FROM browse_sessions").get()).toEqual({ n: 0 });
     expect(convert).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1000);
     expect(cleanup).toHaveBeenCalledTimes(2);
     expect(cleanup).toHaveBeenCalledWith(expect.any(Number), 256);
+    expect(afterPeriodicCleanup).toHaveBeenCalledOnce();
   } finally { state.close(); vi.useRealTimers(); }
 });
 

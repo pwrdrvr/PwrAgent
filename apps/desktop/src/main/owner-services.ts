@@ -146,7 +146,7 @@ import { initializeRuntimeMessagingLeaseCoordinator } from "./runtime-messaging-
 import { installOwnerHostServices } from "./owner-host";
 import { markAgentProjectRead } from "./app-server/agent-project-read";
 import { getDesktopBackendRegistry, getExistingDesktopBackendRegistry } from "./app-server/backend-registry";
-import { interruptStartupStorageMaintenance, runStartupStorageMaintenance } from "./storage-maintenance";
+import { interruptStartupStorageMaintenance, runDiagnosticCaptureMaintenance, runStartupStorageMaintenance } from "./storage-maintenance";
 import { removeRetiredCiArtifactStore } from "./pr-status/forge-artifact-download";
 import { hadExistingAppStateDatabase, initializeDesktopState } from "./storage/desktop-state-lifecycle";
 import { getDesktopStorageMaintenanceStorage } from "./storage/desktop-storage-maintenance";
@@ -552,7 +552,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     ],
   });
   const bootMode = options.bootMode;
-  const state = initializeDesktopState(bootMode);
+  const readDiagnosticRetentionHours = () => getDesktopConfigStore().read("general").settings.diagnosticCaptureRetentionHours;
+  const state = initializeDesktopState(bootMode, bootMode === "active-profile" ? () => {
+    if (!ownerShutdownStarted) void runDiagnosticCaptureMaintenance(readDiagnosticRetentionHours());
+  } : undefined);
   options.onStateInitialized?.(state);
   // The startup maintenance worker serializes rollout replacement with this
   // registration before the ACP registry can accept work for the profile.
@@ -1977,6 +1980,7 @@ wireOwnerRendererEvents();
       storage: getDesktopStorageMaintenanceStorage(),
       existingDatabase: hadExistingAppStateDatabase(),
       onboardingCompleted: getDesktopConfigStore().read("onboarding").completed === true,
+      diagnosticCaptureRetentionHours: readDiagnosticRetentionHours(),
       discover: async () => {
         // Discovery is normally started after the main window appears. This
         // earlier consumer must start it and await only Codex readiness.
@@ -2099,6 +2103,12 @@ wireOwnerRendererEvents();
       });
     },
   ));
+  ownerSubscriptions.add(getDesktopConfigStore().subscribeCodexModelProviders(() => {
+    if (settings.resolveOutpostModelProxies().some((proxy) => proxy.codexProviderId)) {
+      void getExistingDesktopFederationRuntime()?.reconcileOutpostModelProxies()
+        .catch(() => mainLog.warn("Could not refresh linked Outpost proxies"));
+    }
+  }));
   if (typeof settings.onOutpostModelProxySecretsChanged === "function") {
     ownerSubscriptions.add(settings.onOutpostModelProxySecretsChanged(() => {
       void getExistingDesktopFederationRuntime()

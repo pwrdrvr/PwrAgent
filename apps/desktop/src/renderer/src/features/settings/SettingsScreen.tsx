@@ -110,6 +110,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from "react";
 import { BrandLockup } from "../chrome/BrandLockup";
 
@@ -227,6 +228,8 @@ export function SettingsScreen(props: {
   desktopApi?: DesktopApi;
   profiles?: PwrAgentProfilesState;
   settings: DesktopSettingsState;
+  /** Shown full width directly under the title bar, e.g. Factory's way back. */
+  banner?: ReactNode;
   /** Initial section to render. Defaults to Applications. */
   initialSection?: SettingsSection;
   /** Optional sub-screen within the initial section (a provider's
@@ -957,6 +960,7 @@ export function SettingsScreen(props: {
             onOpenSettings={() => openRoute("messaging")}
           />
         </header>
+        {props.banner}
 
         <div className="settings-content" ref={contentRef}>
           {props.settings.loading && !snapshot ? (
@@ -1890,8 +1894,11 @@ function SettingsSectionBody(props: {
       onSaveUsageAccountGroups={async (usageAccountGroups) => {
         return await props.settings.writeConfig({ models: { usageAccountGroups } });
       }}
-      onSaveCodexModelProviders={async (providers) => {
-        return await props.settings.writeConfig({ models: { codex: { providers } } });
+      onSaveCodexModelProviders={async (providers, outpostModelProxies) => {
+        return await props.settings.writeConfig({
+          models: { codex: { providers } },
+          ...(outpostModelProxies ? { federation: { outpostModelProxies } } : {}),
+        });
       }}
       onSaveCodexSkillProfiles={async (skillProfiles) => {
         return await props.settings.writeConfig({ models: { codex: { skillProfiles } } });

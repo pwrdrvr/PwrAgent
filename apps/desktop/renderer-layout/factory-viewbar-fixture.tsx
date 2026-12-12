@@ -71,7 +71,8 @@ function fleetFor(load: FleetLoad): FactoryFleetHealth {
   return {
     workers,
     refinery: { state: load === "busy" ? "active" : "offline", host },
-    needRecovery: 0,
+    // The stuck worker is the one problem the operator must act on.
+    needRecovery: load === "busy" ? 0 : 1,
     observedAt: NOW,
   };
 }

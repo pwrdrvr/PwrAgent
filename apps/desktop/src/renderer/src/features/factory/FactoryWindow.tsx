@@ -104,6 +104,7 @@ import {
   type FactorySetupProgress,
   type FactorySetupStepId,
 } from "@pwragent/shared/factory-guided-setup";
+import type { FactoryConnectTracker, FactoryReturnState } from "@pwragent/shared/factory-settings-return";
 import {
   FactoryLayoutProvider,
   FactoryNarrowDetailBar,
@@ -1464,6 +1465,10 @@ function FactoryWorkspace(props: {
   }, [autopilotSnapshots, props.projects]);
 
   const [activeBacklogProjectKey, setActiveBacklogProjectKey] = useState<string>();
+  // Bumped by the Fleet popover's "Review in Backlog" to open the External filter;
+  // pending until the Backlog view, which may mount with the switch, applies it.
+  const [backlogExternalRequest, setBacklogExternalRequest] = useState(0);
+  const [backlogExternalHandled, setBacklogExternalHandled] = useState(0);
   const deliveryLoopState = useFactoryDeliveryLoops({
     command: props.deliveryLoop,
     projectKeys: deliveryLoopProjectKeys,
@@ -3224,6 +3229,72 @@ function FactoryWorkspace(props: {
     });
   }, []);
 
+  // I5: coming back from a Connect → Settings detour restores the project,
+  // view and setup step Factory held when Connect was pressed. Main hands the
+  // place over once, after the Settings bar's Back to Factory: a reopened
+  // window takes it on mount, a raised one when main says it is ready.
+  const takeSettingsRestore = api?.takeFactorySettingsRestore;
+  const onSettingsRestoreReady = api?.onFactorySettingsRestoreReady;
+  const reopenSetup = guided.reopenSetup;
+  const projectsRef = useRef(props.projects);
+  projectsRef.current = props.projects;
+  // An overlay opened during the Settings detour would cover the restored
+  // place, so the restore closes it through the guarded close path.
+  const restoreOverlayRef = useRef({ overlay: props.overlay, closeOverlay: props.closeOverlay });
+  restoreOverlayRef.current = { overlay: props.overlay, closeOverlay: props.closeOverlay };
+  const applySettingsRestoreRef = useRef((_place: FactoryReturnState) => {});
+  applySettingsRestoreRef.current = (place) => {
+    if (restoreOverlayRef.current.overlay !== null) restoreOverlayRef.current.closeOverlay();
+    if (projectsRef.current.some((project) => project.key === place.projectKey)) {
+      const scope = { include: [place.projectKey], exclude: [] };
+      setScopeFilter(scope);
+      writeFactoryViewPreferences({ scope: place.projectKey, scopeFilter: scope });
+    }
+    handleSelectHomeView(place.view);
+    if (place.step) {
+      reopenSetup(place.projectKey);
+      setSelectedSetupStep(place.step);
+    }
+  };
+  // Main hands a place over only once, so a taken place is applied whenever
+  // the window is still mounted when it arrives, even if the effect that sent
+  // the take has since re-run (a StrictMode remount, a new handler identity).
+  const settingsRestoreMountedRef = useRef(false);
+  useEffect(() => {
+    if (!takeSettingsRestore) return;
+    settingsRestoreMountedRef.current = true;
+    const restore = () => {
+      void takeSettingsRestore().then((place) => {
+        if (place && settingsRestoreMountedRef.current) applySettingsRestoreRef.current(place);
+      }).catch(() => undefined);
+    };
+    restore();
+    const unsubscribe = onSettingsRestoreReady?.(restore);
+    window.addEventListener("focus", restore);
+    return () => {
+      settingsRestoreMountedRef.current = false;
+      unsubscribe?.();
+      window.removeEventListener("focus", restore);
+    };
+  }, [onSettingsRestoreReady, takeSettingsRestore]);
+
+  // I5: Connect opens the tracker's Settings section in the main window and
+  // hands main the place to come back to.
+  const openTrackerSettings = api?.openFactoryTrackerSettings;
+  const handleConnectTracker = useCallback((
+    tracker: FactoryConnectTracker,
+    place: { projectKey: string; projectLabel?: string; step?: FactorySetupStepId },
+  ) => {
+    if (!openTrackerSettings) {
+      showToast("Settings are unavailable in this window.");
+      return;
+    }
+    const returnState: FactoryReturnState = { projectKey: place.projectKey, view: homeViewRef.current };
+    if (place.step) returnState.step = place.step;
+    if (place.projectLabel) returnState.projectLabel = place.projectLabel;
+    void openTrackerSettings({ tracker, returnState }).catch(() => showToast("Couldn't open Settings."));
+  }, [openTrackerSettings, showToast]);
+
   const handleSelectBoardViewMode = useCallback((nextMode: FactoryViewMode) => {
     setBoardViewMode(nextMode);
     writeFactoryViewPreferences({ viewMode: nextMode });
@@ -4137,6 +4208,14 @@ function FactoryWorkspace(props: {
           outsideThreads={[...new Map(scopedDeliveryLoopSnapshots.flatMap((snapshot) =>
             (snapshot.externalThreads ?? []).map((thread) => [thread.threadRef, thread] as const))).values()]}
           onOpenOutsideThread={(threadRef) => void props.openThread(threadRef)}
+          fleetHeldCount={scopedDeliveryLoopSnapshots.reduce(
+            (count, snapshot) => count + Object.keys(snapshot.dispatchHoldsByIssueId ?? {}).length,
+            0,
+          )}
+          onReviewOutside={() => {
+            handleSelectHomeView("backlog");
+            setBacklogExternalRequest((request) => request + 1);
+          }}
           onShowInStuck={() => {
             handleSelectHomeView("queue");
             const firstProblem = guided.problems[0];
@@ -4497,6 +4576,11 @@ function FactoryWorkspace(props: {
                       wipCap={guided.setupPlan.wip.cap}
                       stageWipCap={primaryDeliveryLoopSnapshot?.config.caps.stageWip?.implement}
                       onAdvanceStep={(nextStep) => setSelectedSetupStep(nextStep)}
+                      onConnectTracker={(tracker) => handleConnectTracker(tracker, {
+                        projectKey: primaryProject.key,
+                        projectLabel: primaryProject.label,
+                        step: activeSetupStepPane,
+                      })}
                       onUseAnotherCheckout={props.adding?.add}
                       onRetryFirstRead={handleRefresh}
                       onSaveWorkflowAndIntake={({ prTiming, enabledSourceIds, worktreePoolSize, linearScope, atlassianScope }) => {
@@ -4936,6 +5020,16 @@ function FactoryWorkspace(props: {
               onGoLive={handleGoLive}
               authority={guided.setupAuthority}
               onActiveProjectChange={setActiveBacklogProjectKey}
+              externalFilterRequest={backlogExternalRequest > backlogExternalHandled ? backlogExternalRequest : undefined}
+              onExternalFilterRequestHandled={setBacklogExternalHandled}
+              onConnectTracker={(tracker) => {
+                const projectKey = activeBacklogProjectKey ?? primaryProjectKey;
+                if (!projectKey) return;
+                handleConnectTracker(tracker, {
+                  projectKey,
+                  projectLabel: projectByKey.get(projectKey)?.label,
+                });
+              }}
               openPrAuthorityForProject={(key) => {
                 const project = projectByKey.get(key);
                 if (!project?.origin || project.remoteOnly) return undefined;

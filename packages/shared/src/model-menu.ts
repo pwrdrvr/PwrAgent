@@ -1,3 +1,4 @@
+import { codexModelFamily } from "./codex-model-order";
 import { codexProviderIdOfModel } from "./codex-model-providers";
 
 /**
@@ -43,30 +44,54 @@ export type ModelMenu<T> = {
  * stays selectable, it only moves out of the main list.
  *
  * - Claude marks its own older models with `other`.
- * - Codex: GPT-5.5 and GPT-5.6 once a GPT-6 model is offered, and GPT-6-Sol
- *   once GPT-6.1-Sol or GPT-6.1-Terra is. A catalog without the newer model
- *   keeps the older one in the list.
- * - Models served by a Codex model provider are that provider's own and are
- *   never superseded.
+ * - Codex moves older Astra and Sol releases once that family reaches
+ *   6.3 and 6.2 respectively. Keep the earlier 6.1 Sol/Terra replacement
+ *   for 6-Sol and the GPT-6 replacement for GPT-5.5 and GPT-5.6.
+ * - Models served by a Codex model provider are never superseded.
  */
 export function splitModelMenuOptions<T extends ModelMenuEntry>(
   kind: string | undefined,
   models: readonly T[],
 ): { primary: T[]; other: T[] } {
-  const ownModels = models.filter((model) => !modelMenuEntryProviderId(model, kind));
-  const hasGpt6 = ownModels.some((model) => /^gpt-6(?:[.-]|$)/iu.test(model.id));
-  const hasSolReplacement = ownModels.some((model) => /^gpt-6\.1-(?:sol|terra)$/iu.test(model.id));
   const primary: T[] = [];
   const other: T[] = [];
-  for (const model of models) {
-    const isOther = kind === "claude"
-      ? model.other
-      : kind === "codex" && !modelMenuEntryProviderId(model, kind) && (
-        (hasGpt6 && /^gpt-5\.(?:5|6)(?:-|$)/iu.test(model.id))
-        || (hasSolReplacement && /^gpt-6-sol$/iu.test(model.id))
-      );
-    (isOther ? other : primary).push(model);
+  if (kind !== "codex") {
+    for (const model of models) {
+      (kind === "claude" && model.other ? other : primary).push(model);
+    }
+    return { primary, other };
   }
+
+  // Record each row's replacement rule once. A replacement can appear
+  // anywhere in the catalog, even after the model it supersedes.
+  const offered = { gpt6: false, astra63: false, sol62: false, sol61OrTerra: false };
+  const supersededBy = models.map((model): keyof typeof offered | undefined => {
+    // Qualified @provider/ ids cannot match the anchored OpenAI patterns.
+    if (model.providerId) return undefined;
+    const id = model.id;
+    const version = codexModelFamily(id);
+    if (version || /^gpt-6(?:[.-]|$)/iu.test(id)) offered.gpt6 = true;
+    if (/^gpt-5\.(?:5|6)(?:-|$)/iu.test(id)) return "gpt6";
+    if (!version) return undefined;
+
+    const { family, major, minor } = version;
+    if (family === "astra") {
+      if (major === 6 && minor < 3) return "astra63";
+      offered.astra63 = true;
+    }
+    if (family === "sol") {
+      if (major === 6 && minor === 0) return "sol61OrTerra";
+      offered.sol61OrTerra = true;
+      if (major === 6 && minor === 1) return "sol62";
+      offered.sol62 = true;
+    }
+    if (family === "terra" && major === 6 && minor === 1) offered.sol61OrTerra = true;
+    return undefined;
+  });
+  models.forEach((model, index) => {
+    const replacement = supersededBy[index];
+    (replacement && offered[replacement] ? other : primary).push(model);
+  });
   return { primary, other };
 }
 
@@ -102,10 +127,14 @@ export function buildModelMenu<T extends ModelMenuEntry>(params: {
     const own = models.filter((model) => modelMenuEntryProviderId(model, kind) === provider);
     return { ...splitModelMenuOptions(kind, own), providerGroups: [] };
   }
+  const own: T[] = [];
   const groups = new Map<string, ModelMenuProviderGroup<T>>();
   for (const model of models) {
     const providerId = modelMenuEntryProviderId(model, kind);
-    if (!providerId) continue;
+    if (!providerId) {
+      own.push(model);
+      continue;
+    }
     let group = groups.get(providerId);
     if (!group) {
       group = { providerId, label: model.providerLabel ?? providerId, models: [] };
@@ -114,7 +143,7 @@ export function buildModelMenu<T extends ModelMenuEntry>(params: {
     group.models.push(model);
   }
   return {
-    ...splitModelMenuOptions(kind, models.filter((model) => !modelMenuEntryProviderId(model, kind))),
+    ...splitModelMenuOptions(kind, own),
     providerGroups: [...groups.values()],
   };
 }

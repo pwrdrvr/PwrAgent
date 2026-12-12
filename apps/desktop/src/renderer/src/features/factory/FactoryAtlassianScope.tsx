@@ -8,6 +8,7 @@ import type {
 } from "@pwragent/shared/factory-delivery-loop";
 import { Select } from "../../components/Select";
 import { getDesktopApi } from "../../lib/desktop-api";
+import { FactoryConfluencePrdRow } from "./FactoryTrackerRows";
 
 /**
  * Jira intake renders only on a machine with an Atlassian Rovo MCP
@@ -186,27 +187,6 @@ function ScopeInput({ label, placeholder, value, maxLength, disabled, onCommit }
   );
 }
 
-/** "Confluence PRD · 2 pages · space ENG", or nothing when the repository declares no PRD. */
-export function describeAtlassianPrdScope(scope: FactoryAtlassianPrdScope | undefined): string | undefined {
-  const pages = scope?.prdPages.length ?? 0;
-  const space = scope?.confluenceSpace;
-  if (pages === 0 && !space) return undefined;
-  const parts = ["Confluence PRD"];
-  if (pages > 0) parts.push(`${pages} ${pages === 1 ? "page" : "pages"}`);
-  if (space) parts.push(`space ${space}`);
-  return parts.join(" · ");
-}
-
-export function FactoryAtlassianPrdBadge({ scope }: { scope: FactoryAtlassianPrdScope | undefined }) {
-  const label = describeAtlassianPrdScope(scope);
-  if (!label) return null;
-  return (
-    <span className="factory-atlassian-prd" title="Builders and triage read these pages as reference material.">
-      {label}
-    </span>
-  );
-}
-
 function statusPhrase(count: number, name: string): string {
   return /^in\s/i.test(name) ? `${count} ${name}` : `${count} in ${name}`;
 }
@@ -243,7 +223,7 @@ export function FactoryAtlassianSetupScope(props: {
       <FactoryAtlassianScopeFields selection={props.selection} options={options}
         onChange={props.onChange} disabled={props.disabled} />
       {props.fromRepo ? <span className="factory-context">From .pwragent/FACTORY.md</span> : null}
-      <FactoryAtlassianPrdBadge scope={props.prdScope} />
+      <FactoryConfluencePrdRow as="div" scope={props.prdScope} site={props.selection.atlassianSite} />
     </div>
   );
 }

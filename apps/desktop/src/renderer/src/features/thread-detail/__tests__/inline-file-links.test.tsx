@@ -123,6 +123,31 @@ describe("inline file links", () => {
     expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ references: [reference] }));
   });
 
+  it("opens a relative image link the owner materialized in the lightbox, not the text reader", async () => {
+    // Shipped counterexample: a relative flame-graph link opened as SVG source.
+    const path = "/owner/project/ci/scheduler/target/burst.svg";
+    const reference = "ci/scheduler/target/burst.svg";
+    const imagePart = {
+      type: "image" as const,
+      url: "pwragent-image://local/burst.svg",
+      sourceUrl: `file://${path}`,
+      alt: "Burst flame graph",
+    };
+    const resolveTranscriptFiles = vi.fn(async (request: ResolveTranscriptFilesRequest) => ({
+      files: request.references
+        .filter((candidate) => candidate === reference)
+        .map(() => ({ reference, path, previewable: true })),
+    }));
+    const readMarkdownFile = vi.fn();
+    const onOpenImage = vi.fn();
+    render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles, readMarkdownFile }}
+      imageParts={[imagePart]} onOpenImage={onOpenImage}
+      text={`- [Burst flame graph](${reference})`} />);
+    fireEvent.click(await screen.findByRole("link", { name: "Burst flame graph" }));
+    expect(onOpenImage).toHaveBeenCalledWith(imagePart);
+    expect(readMarkdownFile).not.toHaveBeenCalled();
+  });
+
   it("leaves a relative link as text when the owner answers with a path it cannot open", async () => {
     // An owner must answer with an absolute path. A relative one has no URL,
     // and once rendered the link back into itself without end.

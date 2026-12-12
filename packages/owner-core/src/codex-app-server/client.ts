@@ -71,6 +71,7 @@ import {
   subAgentActivitySummaryParts,
   subAgentTargetLabel,
 } from "@pwragent/shared/subagent-activity";
+import { sortCodexModels } from "@pwragent/shared/codex-model-order";
 import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { formatCodexProviderModelId, parseCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
@@ -399,25 +400,6 @@ const LEGACY_CODEX_THREAD_TITLE_CONFIG: NonNullable<CodexThreadStartParams["conf
 };
 const CODEX_DEFAULT_MODE_REQUEST_USER_INPUT_CONFIG_KEY =
   "features.default_mode_request_user_input";
-// Rank familiar models, but let the server decide which models are available.
-// An allowlist here would silently hide every newly released model on refresh.
-const PREFERRED_CODEX_MODEL_ORDER = [
-  "gpt-6.2-astra",
-  "gpt-6-astra",
-  "gpt-6.2-sol",
-  "gpt-6.1-sol",
-  "gpt-6-sol",
-  "gpt-6.1-terra",
-  "gpt-6-luna",
-  "gpt-5.6-sol",
-  "gpt-5.6-terra",
-  "gpt-5.6-luna",
-  "gpt-5.5",
-  "gpt-5.4",
-  "gpt-5.4-mini",
-  "gpt-5.3-codex-spark",
-  "gpt-5.2",
-] as const;
 const MAX_INLINE_FILE_DIFF_CHARS = 512 * 1024;
 const THREAD_METADATA_READ_RETRY_DELAYS_MS = [50, 150, 300] as const;
 
@@ -7171,18 +7153,6 @@ function formatCodexModelLabel(id: string, displayName?: string): string {
     .join("-");
 
   return suffix ? `GPT-${version}-${suffix}` : `GPT-${version}`;
-}
-
-function sortCodexModels(models: BackendModelOption[]): BackendModelOption[] {
-  const order = new Map<string, number>(
-    PREFERRED_CODEX_MODEL_ORDER.map((id, index) => [id, index]),
-  );
-
-  return [...models].sort((left, right) => {
-    const leftOrder = order.get(left.id.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-    const rightOrder = order.get(right.id.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-    return leftOrder - rightOrder;
-  });
 }
 
 function extractTurnIdFromValue(value: unknown): string | undefined {

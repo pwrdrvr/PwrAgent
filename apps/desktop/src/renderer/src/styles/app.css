@@ -17438,6 +17438,45 @@ button.stack-display__thread,
   color: var(--text-muted);
 }
 
+/* Factory's Connect → Settings detour (I5): the way back sits directly under
+   the title bar, full width, on the warm accent tint. */
+.settings-factory-return {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px 10px 4px 6px;
+  border-bottom: 1px solid var(--accent-border-soft);
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+
+.settings-factory-return__back {
+  flex: 0 0 auto;
+  gap: 6px;
+  color: var(--accent);
+  font-weight: var(--font-weight-medium);
+}
+
+.settings-factory-return__place {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-factory-return__dismiss {
+  flex: 0 0 auto;
+  min-width: 24px;
+  padding: 4px;
+  color: var(--text-muted);
+}
+
+
 .settings-titlebar__eyebrow {
   flex: 0 0 auto;
   color: var(--accent);
@@ -23196,6 +23235,79 @@ button.stack-display__thread,
   border-top: 1px solid var(--border-subtle);
 }
 
+/* An Outpost model proxy at rest: its row, its live status, and the one-time
+   Outpost snippet after a save generates a placeholder, framed as one
+   `.settings-pathrow` box. The accent `.codex-provider-card` is kept for the
+   proxy being edited. */
+.outpost-proxy-entry {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.outpost-proxy-entry > .settings-pathrow {
+  border: 0;
+  background: transparent;
+}
+
+.outpost-proxy-entry__status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0 12px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.outpost-proxy-entry__result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.outpost-proxy-entry__result > p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* A config excerpt grows to its lines, like `.env-excerpt`; a long base_url
+   scrolls sideways inside the block instead of widening the card. */
+.outpost-proxy-snippet {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+/* Host IP and port share the trailing row: the address in the text slot,
+   the port in the 96px number slot other Settings rows use. */
+.settings-field--trailing > .settings-field__control > .outpost-proxy-listen > .settings-input[type="text"] {
+  width: 168px;
+}
+
+.settings-field--trailing > .settings-field__control > .outpost-proxy-listen > .settings-input[type="number"] {
+  width: 96px;
+}
+
+/* The editor's leading action keeps the field rows' 12px inset. */
+.codex-provider-card .codex-provider-editor > .outpost-proxy-editor__import {
+  padding: 12px 12px 0;
+}
+
 /* Inside the card, the form lines up with the row's 12px inset. */
 .codex-provider-card .codex-provider-editor > .settings-field,
 .codex-provider-card .codex-provider-editor > .codex-provider-editor__group,
@@ -23369,7 +23481,7 @@ button.stack-display__thread,
 }
 
 .codex-provider-models__table {
-  min-width: 560px;
+  min-width: 540px;
 }
 
 .codex-provider-models__table tbody tr:where(:not(:first-child)) {

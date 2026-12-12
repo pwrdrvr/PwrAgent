@@ -44,6 +44,7 @@ export const FEDERATION_CAPABILITIES = [
   /** A member declares its own containment; a contained declaration is sticky at the receiver. */
   "member_role_declaration_v1",
   "outpost_host_policy_v1",
+  "outpost_model_sync_v1",
   "contained_messaging_upload_v1",
   "remote_pty",
   "service_forward_v1",
@@ -856,6 +857,7 @@ export type FederationHealthStatus = {
 export type ReadOutpostModelProxiesResponse = OutpostModelProxyRuntimeSnapshot;
 
 export type SetOutpostModelProxyPlaceholderRequest = {
+  peerId?: string;
   proxyId: string;
   mode: "set" | "generate" | "clear";
   /** Required when `mode === "set"`. Stored only in host Secure Storage. */
