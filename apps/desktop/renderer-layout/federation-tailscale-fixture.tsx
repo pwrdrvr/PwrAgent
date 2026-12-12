@@ -43,7 +43,10 @@ export type TailscaleFixtureScenario =
   | "pairing-join-prefill"
   | "outpost-policy"
   | "peer-capabilities"
-  | "sticky-jump";
+  | "sticky-jump"
+  // One host-owned model proxy for a contained Outpost, in a pane that scrolls
+  // like Settings: saving it collapses a tall form above the Activity card.
+  | "outpost-proxies";
 
 export type TailscaleFixtureConfig = {
   theme: "dark" | "light";
@@ -87,6 +90,7 @@ const SETTINGS_CARD_FULL_BLEED = [
 ].join(", ");
 
 const LONG_DNS = "engineering-workstation-01.tail9c1f8a2b.ts.net";
+const OUTPOST_PROXY_PEER_ID = "pwr_33333333-3333-4333-8333-333333333333";
 const LONG_SERVE_URL = `wss://${LONG_DNS}/pwragent-federation`;
 
 function buildScenarioData(scenario: TailscaleFixtureScenario): {
@@ -147,6 +151,25 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
       cloudflareClientPrivateKey: { configured: false, source: "unset", writable: true },
       cloudflareAccessClientId: { configured: false, source: "unset", writable: true },
       cloudflareAccessClientSecret: { configured: false, source: "unset", writable: true },
+      ...(scenario === "outpost-proxies"
+        ? {
+            outpostModelProxies: [
+              {
+                id: "refuseless",
+                name: "Refuseless",
+                enabled: true,
+                authorizedPeerId: OUTPOST_PROXY_PEER_ID,
+                upstreamUrl: "https://api.refuseless.com/v1",
+                listenHost: "127.0.0.1",
+                listenPort: 8787,
+                apiKeyId: "refuseless-key",
+                placeholderFingerprint: "ph_0f1e…e1f0",
+                hasPlaceholder: true,
+                hasApiKey: true,
+              },
+            ],
+          }
+        : {}),
     },
   } as unknown as DesktopSettingsSnapshot;
 
@@ -464,6 +487,11 @@ window.tailscaleAuditFixture = {
               capabilities: ["remote_window"], permissionRole: "full", host: { outpost: {
                 kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
               } } },
+          ] : config.scenario === "outpost-proxies" ? [
+            { id: OUTPOST_PROXY_PEER_ID, label: "Docker smoke outpost", role: "client", status: "connected",
+              capabilities: ["remote_window"], permissionRole: "contained", host: { outpost: {
+                kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+              } } },
           ] : config.scenario === "peer-capabilities" ? [
             // A current Outpost advertises every capability this build knows.
             { id: "pwr_example_outpost", label: "Juniper build runner", role: "client", status: "connected",
@@ -521,6 +549,28 @@ window.tailscaleAuditFixture = {
                 { url: "ws://192.168.1.42:47830", state: "idle" },
               ]
             : [],
+    };
+
+    const proxyRuntime = {
+      proxies: [
+        {
+          id: "refuseless",
+          name: "Refuseless",
+          authorizedPeerId: OUTPOST_PROXY_PEER_ID,
+          authorizedPeerLabel: "Docker smoke outpost",
+          authorizedPeerRole: "contained" as const,
+          authorizedPeerConnected: true,
+          upstreamOrigin: "https://api.refuseless.com",
+          listenHost: "127.0.0.1",
+          listenPort: 8787,
+          boundPort: 8787,
+          state: "listening" as const,
+          code: "listening" as const,
+          actionableMessage: "Listening on 127.0.0.1:8787 for Docker smoke outpost.",
+          requestCount: 0,
+          rejectedCount: 0,
+        },
+      ],
     };
 
     let failPolicyRead = config.failFirstPolicyRead;
@@ -601,6 +651,13 @@ window.tailscaleAuditFixture = {
         checkedAt: new Date().toISOString(),
         results: routeResults ?? [],
       }),
+      readOutpostModelProxies: async () => proxyRuntime,
+      reconcileOutpostModelProxies: async () => proxyRuntime,
+      setOutpostModelProxyPlaceholder: async () => ({
+        runtime: proxyRuntime,
+        generatedPlaceholder: "ph_0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        fingerprint: "ph_0f1e…e1f0",
+      }),
       onFederationPairingEvent: () => () => undefined,
       onFederationPairingClaimProgress: () => () => undefined,
     } as unknown as DesktopApi;
@@ -620,7 +677,8 @@ window.tailscaleAuditFixture = {
       root.unmount();
     }
     root = createRoot(container);
-    const isSticky = config.scenario === "sticky-jump";
+    // Both scenarios scroll inside `.settings-content`, as Settings does.
+    const isSticky = config.scenario === "sticky-jump" || config.scenario === "outpost-proxies";
     root.render(
       <GuidedSetupLaunchProvider launch={() => undefined}>
         <div
@@ -653,7 +711,7 @@ window.tailscaleAuditFixture = {
             >
               <FederationSettings
                 desktopApi={desktopApi}
-                focusSectionId={isSticky ? "tailscale" : undefined}
+                focusSectionId={config.scenario === "sticky-jump" ? "tailscale" : undefined}
                 saving={false}
                 snapshot={snapshot}
                 onClearSecret={async () => true}
