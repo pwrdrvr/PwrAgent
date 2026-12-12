@@ -152,7 +152,9 @@ export function factoryDestinationSettingsRoute(
 export function parseFactorySettingsDestination(
   value: unknown,
 ): FactorySettingsDestination | undefined {
-  return value === "director-voice" ? value : undefined;
+  return typeof value === "string" && Object.hasOwn(FACTORY_DESTINATION_SETTINGS_ROUTES, value)
+    ? value as FactorySettingsDestination
+    : undefined;
 }
 
 /** Factory window → main: open `destination`'s Settings with no way back bar. */

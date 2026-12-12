@@ -100,7 +100,9 @@ it("opens AI Providers → Codex from the main window's stalled director voice",
     });
     expect(api.startNativeVoice).toHaveBeenCalledOnce();
     const panel = screen.getByRole("region", { name: "Director voice" });
-    await act(async () => { await vi.advanceTimersByTimeAsync(DIRECTOR_VOICE_SLOW_CONNECT_MS); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(DIRECTOR_VOICE_SLOW_CONNECT_MS - 1); });
+    expect(within(panel).queryByRole("button", { name: "Voice settings" })).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(within(panel).getByTestId("director-voice-slow")).toHaveTextContent("Still connecting.");
     await act(async () => {
       fireEvent.click(within(panel).getByRole("button", { name: "Voice settings" }));
