@@ -19,6 +19,7 @@ import {
   isWindowsFilesystemPath,
 } from "@pwragent/shared/path-display";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { splitFileLineSuffix } from "@pwragent/shared/transcript-file-reference";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerBackendKind,
@@ -2448,32 +2449,27 @@ function localImageLinkPath(destination: string): string | undefined {
 }
 
 /**
- * A relative file destination such as `target/burst.svg` or `./a b.png`.
- * URLs, fragments, and rooted, home, UNC, or drive paths are not relative;
- * `localImageLinkPath` owns the rooted forms. The resolved file still passes
- * the same approved-root and content checks as an absolute link.
+ * A relative file destination such as `target/burst.svg` or `./a b.png`,
+ * read the way the renderer reads a relative file link so both name the
+ * same file: `burst.svg:12` and `burst.svg#L5` carry a line suffix, not a
+ * scheme or fragment, and any other `#` is part of the name. URLs and
+ * rooted, home, UNC, or drive paths are not relative; `localImageLinkPath`
+ * owns the rooted forms. The resolved file still passes the same
+ * approved-root and content checks as an absolute link.
  */
 function relativeImageLinkPath(destination: string): string | undefined {
-  const trimmed = destination.trim();
+  const decoded = safelyDecodeUriComponent(destination.trim());
+  const withoutLine = decoded.replace(/:\d+(?:[-:]\d+)?$/, "");
   if (
-    !trimmed
-    || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)
-    || /^[\\/~#?]/.test(trimmed)
-  ) {
-    return undefined;
-  }
-  const withoutSuffix = trimmed.replace(/[?#].*$/s, "");
-  const decoded = stripOptionalFileLineSuffix(safelyDecodeUriComponent(withoutSuffix));
-  if (
-    !decoded
+    !withoutLine
     || decoded.includes("\0")
-    || /^[\\/~]/.test(decoded)
-    || /^[a-z]:/i.test(decoded)
-    || path.isAbsolute(decoded)
+    || /^(?:[a-z][a-z\d+.-]*:|[\\/~#?])/i.test(withoutLine)
+    || path.isAbsolute(withoutLine)
   ) {
     return undefined;
   }
-  return decoded;
+  const filePath = splitFileLineSuffix(decoded).path;
+  return filePath && !path.isAbsolute(filePath) ? filePath : undefined;
 }
 
 function safelyDecodeUriComponent(value: string): string {
