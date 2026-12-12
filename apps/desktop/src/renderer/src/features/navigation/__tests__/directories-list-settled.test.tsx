@@ -125,6 +125,84 @@ it.each([true, false])("keeps Unpinned reachable after settling the last pin (fo
   expect(Boolean(list().queryByText(unpinned!.title))).toBe(folded);
 });
 
+function renderUnpinnedOnlyProject(collapsed: boolean | undefined) {
+  const { directories, threads } = buildLargeDirectoryFixture({
+    pinnedThreadsPerDirectory: 0,
+    unpinnedThreadsPerDirectory: 2,
+    directoryThreadsCollapsed: false,
+  });
+  const setCollapsed = vi.fn(async () => undefined);
+  const project = (folded: boolean | undefined) => (
+    <DirectoriesList
+      directories={directories.map(({ directoryThreadsCollapsed: _saved, ...directory }) => (
+        folded === undefined ? directory : { ...directory, directoryThreadsCollapsed: folded }))}
+      threads={threads}
+      onOpenLaunchpad={async () => undefined}
+      onOpenThreadContextMenu={() => undefined}
+      onSelectThread={() => undefined}
+      onSetDirectoryThreadsCollapsed={setCollapsed}
+    />
+  );
+  const view = render(project(collapsed));
+  fireEvent.click(screen.getByRole("button", { name: "Project 1" }));
+  const list = () => within(screen.getByRole("list", { name: "Threads in Project 1" }));
+  return { view, project, list, setCollapsed, directories, threads };
+}
+
+// A saved open fold outlives the pins and sections that made the divider
+// useful, and it rides to remote viewers with the owner's summary.
+it.each([false, undefined])("draws no Unpinned divider when nothing needs separating (saved fold: %s)", (collapsed) => {
+  const { list, threads } = renderUnpinnedOnlyProject(collapsed);
+  expect(list().getByText(threads[0]!.title)).toBeInTheDocument();
+  expect(list().queryByRole("button", { name: /unpinned threads/i })).toBeNull();
+});
+
+it("keeps a folded Unpinned divider, and keeps it after opening from it until the list remounts", () => {
+  const { view, project, list, setCollapsed, directories, threads } = renderUnpinnedOnlyProject(true);
+  const disclosure = list().getByRole("button", { name: "Show unpinned threads for Project 1" });
+  expect(list().queryByText(threads[0]!.title)).toBeNull();
+
+  act(() => disclosure.focus());
+  fireEvent.click(disclosure);
+  expect(setCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: directories[0]!.key }), false);
+  view.rerender(project(false));
+  expect(list().getByText(threads[0]!.title)).toBeInTheDocument();
+  expect(list().getByRole("button", { name: "Hide unpinned threads for Project 1" })).toBe(disclosure);
+  expect(disclosure).toHaveFocus();
+
+  view.unmount();
+  const remounted = renderUnpinnedOnlyProject(false);
+  expect(remounted.list().queryByRole("button", { name: /unpinned threads/i })).toBeNull();
+});
+
+it("keeps the divider when revealing a selected thread opens a folded Unpinned", async () => {
+  const { directories, threads } = buildLargeDirectoryFixture({
+    pinnedThreadsPerDirectory: 0,
+    unpinnedThreadsPerDirectory: 2,
+    directoryThreadsCollapsed: true,
+  });
+  const target = threads[0]!;
+  const setCollapsed = vi.fn(async () => undefined);
+  const project = (folded: boolean) => (
+    <DirectoriesList
+      directories={directories.map((directory) => ({ ...directory, directoryThreadsCollapsed: folded }))}
+      threads={threads}
+      revealSelectedThreadRequest={1}
+      selectedItemKey={threadSummaryIdentityKey(target)}
+      onOpenLaunchpad={async () => undefined}
+      onOpenThreadContextMenu={() => undefined}
+      onSelectThread={() => undefined}
+      onSetDirectoryThreadsCollapsed={setCollapsed}
+    />
+  );
+  const view = render(project(true));
+  await vi.waitFor(() => expect(setCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: directories[0]!.key }), false));
+  view.rerender(project(false));
+  const list = within(screen.getByRole("list", { name: "Threads in Project 1" }));
+  expect(list.getByText(target.title)).toBeInTheDocument();
+  expect(list.getByRole("button", { name: "Hide unpinned threads for Project 1" })).toBeInTheDocument();
+});
+
 it("leaves unlinked threads visible without an unsavable Unpinned toggle", () => {
   const { directories: [directory], threads } = buildLargeDirectoryFixture({
     pinnedThreadsPerDirectory: 0,
