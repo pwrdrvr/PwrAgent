@@ -27,6 +27,7 @@ vi.mock("../acp/acp-instance-discovery", () => ({
   discoverLocalAcpAgentRecords: vi.fn(async () => []),
 }));
 
+const astra = "gpt-6.3-astra";
 const terra = "gpt-6.1-terra";
 const sol = "gpt-6.2-sol";
 const plain = "gpt-6.0-plain";
@@ -57,6 +58,7 @@ async function setup(options?: { directoryPath?: string }) {
   const codexClient = new MockBackendClient({
     models: [
       ...[terra, sol].map((id) => ({ id, reasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" })),
+      { id: astra, reasoningEfforts: ["high", "persistent"], defaultReasoningEffort: "high" },
       { id: plain, supportsReasoning: false, reasoningEfforts: [] },
     ],
   });
@@ -219,4 +221,16 @@ it("clears stale reasoningEffort in owner defaults when a peer launches a non-re
   const ownerProject = await store.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey });
   expect(ownerProject?.model).toBe(plain);
   expect(ownerProject?.reasoningEffort).toBeUndefined();
+});
+
+it("round-trips Persistent and a fixed effort through the owner's catalog and stored defaults", async () => {
+  const { start, read, edit, submit, viewerStore } = await setup();
+  const before = await viewerStore.getLaunchpadDefaults();
+  for (const effort of ["persistent", "high"]) {
+    const selection = pick(astra, effort);
+    await submit(await edit(selection));
+    expect(start).toHaveBeenLastCalledWith(expect.objectContaining(selection));
+    expect(await read()).toMatchObject(selection);
+  }
+  expect(await viewerStore.getLaunchpadDefaults()).toEqual(before);
 });

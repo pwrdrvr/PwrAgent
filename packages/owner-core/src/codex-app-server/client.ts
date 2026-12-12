@@ -2081,9 +2081,11 @@ function normalizeThreadSettingsUpdatedNotification(
 ): AppServerNotification {
   const record = asRecord(params) ?? {};
   const settings = asRecord(record.threadSettings) ?? asRecord(record.thread_settings) ?? {};
-  const rawServiceTier =
-    readNullableString(settings, ["serviceTier", "service_tier"]) ??
-    readNullableString(record, ["serviceTier", "service_tier"]);
+  // Null explicitly resets Fast. Only an absent field admits the legacy fallback.
+  const tier = readNullableString(settings, ["serviceTier", "service_tier"]);
+  const rawServiceTier = tier === undefined
+    ? readNullableString(record, ["serviceTier", "service_tier"])
+    : tier;
   const normalizedServiceTier = normalizeObservedCodexServiceTier(rawServiceTier);
   const threadId =
     pickString(record, ["threadId", "thread_id"]) ??
@@ -7733,7 +7735,8 @@ function normalizeCodexReasoningEffort(
     normalized === "high" ||
     normalized === "xhigh" ||
     normalized === "max" ||
-    normalized === "ultra"
+    normalized === "ultra" ||
+    normalized === "persistent"
   ) {
     return normalized as CodexReasoningEffort;
   }
@@ -8441,7 +8444,7 @@ function buildTurnStartPayload(params: {
     collaborationMode: params.collaborationMode,
     fallbackModel: params.collaborationFallbackModel ?? params.model,
     fallbackReasoningEffort:
-      params.collaborationFallbackReasoningEffort ?? params.reasoningEffort,
+      reasoningEffort ?? params.collaborationFallbackReasoningEffort,
   });
   if (collaborationOverrides) {
     base.model = collaborationOverrides.model;
@@ -9001,6 +9004,7 @@ export class CodexAppServerClient {
   private initializeResult: InitializeResult | null = null;
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
   private modelCatalog: BackendModelOption[] = [];
+  private persistentCatalogIndex?: Map<string, BackendModelOption>;
   private modelCatalogRequestRevision = 0;
   private modelCatalogSuccessRevision = 0;
   private readonly realtimeListeners = new Set<(event: NativeVoiceNotification) => void>();
@@ -9009,6 +9013,7 @@ export class CodexAppServerClient {
   private hasReadModelCatalog = false;
   /** Concurrent turns share the first catalog request for this app-server. */
   private initialModelCatalogRead: Promise<unknown> | null = null;
+  private admittedCatalogRead?: Promise<BackendModelOption[]>;
   /** Skipped helper models already logged since the last catalog read. */
   private readonly helperModelWarnings = new Set<string>();
   private readonly notificationListeners = new Set<
@@ -9199,7 +9204,20 @@ export class CodexAppServerClient {
             }),
           })
           : params;
-        const result = await requestBeforeSubscriptionTracking(method, prepared, timeoutMs, diagnostics);
+        // Recheck at dispatch, including settings replay after process recovery.
+        let effective = prepared;
+        if ((method === "turn/start" || method === "thread/settings/update")
+          && asRecord(prepared)?.effort === "persistent") {
+          if (!this.hasReadModelCatalog) {
+            const generation = this.closeGeneration;
+            await this.loadAdmittedModelCatalog();
+            if (this.pendingCloses > 0 || generation !== this.closeGeneration) {
+              throw new Error("codex app server client closed");
+            }
+          }
+          effective = this.withSupportedPersistentEffort(prepared);
+        }
+        const result = await requestBeforeSubscriptionTracking(method, effective, timeoutMs, diagnostics);
         this.observeThreadSubscription(method, prepared, result);
         return result;
       } catch (error) {
@@ -10361,6 +10379,8 @@ export class CodexAppServerClient {
     this.holdProvisionalAgentText = true;
     this.threadGoalSupport = "unknown";
     this.modelCatalog = [];
+    this.persistentCatalogIndex = undefined;
+    this.admittedCatalogRead = undefined;
     this.hasReadModelCatalog = false;
     this.warnedHelperGlobalInstructionSource = false;
     this.rejectHelperTurnWaiters(helperTurnError);
@@ -12325,6 +12345,61 @@ export class CodexAppServerClient {
     await this.initialModelCatalogRead;
   }
 
+  private async loadAdmittedModelCatalog(): Promise<void> {
+    // Already inside the operation's admission. Re-entering the lifecycle
+    // barrier could wait on a recovery that is itself draining this RPC.
+    const read = this.admittedCatalogRead ??= this.requestModelCatalog(
+      undefined, undefined, this.rawConnection,
+    );
+    try {
+      await read;
+    } finally {
+      if (this.admittedCatalogRead === read) this.admittedCatalogRead = undefined;
+    }
+  }
+
+  private withSupportedPersistentEffort(params: unknown): unknown {
+    const request = asRecord(params);
+    if (request?.effort !== "persistent") return params;
+    const threadId = pickString(request, ["threadId"]);
+    const provider = threadId && this.reportedModelProviderForThread(threadId);
+    const id = pickString(request, ["model"]);
+    // Build once on first Persistent dispatch per accepted catalog. Keep
+    // the first listing for duplicate ids, as the ordered picker does.
+    if (!this.persistentCatalogIndex) {
+      const index = new Map<string, BackendModelOption>();
+      for (const entry of this.modelCatalog) {
+        const key = entry.id;
+        if (!index.has(key)) index.set(key, entry);
+      }
+      this.persistentCatalogIndex = index;
+    }
+    const model = id ? this.persistentCatalogIndex.get(id) : undefined;
+    if (!this.getProtocolCompatibility().supportsPersistentEffort
+      || (provider && provider !== "openai") || !id || parseCodexProviderModelId(id).providerId
+      || !model?.reasoningEfforts?.length) {
+      throw new Error("Persistent requires Codex 0.151.0 or later and a supported model on the active provider.");
+    }
+    if (model.reasoningEfforts.includes("persistent")) return params;
+
+    // A saved selection can outlive a catalog refresh. Match Codex's
+    // model_catalog_settings fallback in both fields, since a collaboration
+    // mode replaces the entire top-level model/effort pair.
+    const effort = normalizeCodexReasoningEffort(model.defaultReasoningEffort);
+    if (!effort || !model.reasoningEfforts.includes(effort)) {
+      throw new Error("Persistent is unavailable for this model. Choose a supported effort.");
+    }
+    const mode = asRecord(request.collaborationMode);
+    return {
+      ...request,
+      effort,
+      ...(mode ? { collaborationMode: {
+        ...mode,
+        settings: { ...asRecord(mode.settings), reasoning_effort: effort },
+      } } : {}),
+    };
+  }
+
   private async supportsTurnAudio(input: AppServerTurnInputItem[], model: string | undefined): Promise<boolean> {
     if (!model || !input.some((item) => (item.type === "file" || item.type === "localFile")
       && audioMimeForTurnInput(item))) return false;
@@ -12352,13 +12427,14 @@ export class CodexAppServerClient {
   private async requestModelCatalog(
     diagnostics?: JsonRpcObserverDiagnostics,
     sameAccount?: () => boolean,
+    client: Pick<JsonRpcConnection, "request"> = this.connection,
   ): Promise<BackendModelOption[]> {
     const startedAt = performance.now();
     const generation = this.closeGeneration;
     const revision = ++this.modelCatalogRequestRevision;
     const payload: CodexModelListParams = {};
     const result = await requestWithFallbacks({
-      client: this.connection,
+      client,
       diagnostics,
       methods: ["model/list"],
       payloads: [payload],
@@ -12372,11 +12448,23 @@ export class CodexAppServerClient {
       ? parseConsumedCodexModelListResponse(result, this.host.logger)
       : undefined;
     const models = parsed ? extractGeneratedModelOptions(parsed) : extractModelOptions(result);
+    // Older servers can advertise arbitrary strings without implementing the
+    // native Persistent turn budget. Never offer that as a selectable mode.
+    if (!this.getProtocolCompatibility().supportsPersistentEffort) {
+      for (const model of models) {
+        if (model.reasoningEfforts?.includes("persistent")) {
+          model.reasoningEfforts = model.reasoningEfforts.filter((effort) => effort !== "persistent");
+          model.supportsReasoning = model.reasoningEfforts.length > 0;
+        }
+        if (model.defaultReasoningEffort === "persistent") delete model.defaultReasoningEffort;
+      }
+    }
     // A later successful read supersedes this one. A failed overlapping
     // request must not prevent the last good catalog from reaching helpers.
     if (revision > this.modelCatalogSuccessRevision && (sameAccount?.() ?? true)) {
       this.modelCatalogSuccessRevision = revision;
       this.modelCatalog = models;
+      this.persistentCatalogIndex = undefined;
       this.hasReadModelCatalog = true;
       this.helperModelWarnings.clear();
     }
@@ -13816,6 +13904,7 @@ export class CodexAppServerClient {
       },
       this.getProtocolCompatibility(),
     );
+    if (payload.effort === "persistent") payload.model ??= resumedModel;
     const codexInput = await prepareCodexUserInput({
       supportsAudio: await this.supportsTurnAudio(params.input, payload.model ?? resumedModel),
       input: params.input,

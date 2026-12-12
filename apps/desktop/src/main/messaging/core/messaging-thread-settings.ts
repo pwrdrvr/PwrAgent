@@ -552,21 +552,21 @@ export class MessagingThreadSettings {
       return;
     }
 
-    const updatedBinding = await this.context.bindingService.updateBindingPreferences(binding, {
-      reasoningEffort,
-    });
-    await this.context.backend.setThreadModelSettings?.({
+    // Only change effort. Binding-local model and speed preferences can be
+    // older than the owner's settings by the time a picker callback arrives.
+    const applied = await this.context.backend.setThreadModelSettings?.({
       backend: binding.backend,
       federationTarget: federationTargetForBinding(binding),
       threadId: binding.threadId,
-      fastMode: updatedBinding.preferences?.fastMode,
-      model: updatedBinding.preferences?.model,
       reasoningEffort,
-      serviceTier: updatedBinding.preferences?.serviceTier,
+    });
+    const effectiveEffort = applied ? applied.reasoningEffort : reasoningEffort;
+    const updatedBinding = await this.context.bindingService.updateBindingPreferences(binding, {
+      reasoningEffort: effectiveEffort,
     });
     const optimisticNavigation: MessagingThreadContext = {
       ...navigation,
-      thread: { ...navigation.thread, reasoningEffort },
+      thread: { ...navigation.thread, reasoningEffort: effectiveEffort },
     };
     await this.context.bindingService.clearActiveBindingSubmodeIntent(event, updatedBinding);
     await this.context.bindingService.renderBindingStatus(updatedBinding, event, optimisticNavigation);
@@ -713,15 +713,12 @@ export class MessagingThreadSettings {
       return;
     }
     const speedPatch = codexSpeedSettings(nextCodexSpeed(speeds, currentSettings));
-    const updatedBinding = await this.context.bindingService.updateBindingPreferences(binding, speedPatch);
+    await this.context.bindingService.updateBindingPreferences(binding, speedPatch);
     await this.context.backend.setThreadModelSettings?.({
       backend: binding.backend,
       federationTarget: federationTargetForBinding(binding),
       threadId: binding.threadId,
       ...speedPatch,
-      model: updatedBinding.preferences?.model,
-      reasoningEffort: updatedBinding.preferences?.reasoningEffort,
-      serviceTier: updatedBinding.preferences?.serviceTier,
     });
     // Refresh handled by the thread-state update bus.
   }

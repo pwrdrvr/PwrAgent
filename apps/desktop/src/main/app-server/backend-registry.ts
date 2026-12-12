@@ -22031,7 +22031,12 @@ export class DesktopBackendRegistry {
             backend === "codex" &&
             notification.method === "thread/codexSettings/observed"
           ) {
-            await this.recordObservedCodexSettings(notification);
+            // Notifications are partial patches. Apply each read, write and
+            // update event in wire order without blocking unrelated threads.
+            await this.threadModelSettings.runCodexSettingsObservation(
+              notification.params.threadId,
+              () => this.recordObservedCodexSettings(notification),
+            );
           }
           if (this.shouldInvalidateThreadListCacheForNotification(notification) && !this.navigationDirectoryScope.knownCodexStart(backend, notification)) {
             this.invalidateThreadListCache(backend);
@@ -22144,6 +22149,7 @@ export class DesktopBackendRegistry {
       return;
     }
     const observed = {
+      ...this.observedCodexSettingsByThread.get(params.threadId),
       ...(typeof params.fastMode === "boolean" ? { fastMode: params.fastMode } : {}),
       ...(typeof params.serviceTier === "string" || params.serviceTier === null
         ? { serviceTier: params.serviceTier }
@@ -22168,6 +22174,7 @@ export class DesktopBackendRegistry {
         serviceTier: current?.serviceTier,
         fastMode: current?.fastMode,
       };
+      if (current?.model === modelSettings.model && current?.reasoningEffort === modelSettings.reasoningEffort) return;
       await this.overlayStore.setThreadModelSettings({
         backend: "codex",
         threadId: params.threadId,

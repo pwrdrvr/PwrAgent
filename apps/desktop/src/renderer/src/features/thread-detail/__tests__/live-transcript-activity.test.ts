@@ -1257,6 +1257,7 @@ it("builds live details for Codex imageGeneration, sleep, Guardian review, and f
       kind: "command",
       label: "Sleeping for 2.5s",
       status: "in_progress",
+      sleep: { requestedDurationMs: 2_500 },
     },
   ]);
 

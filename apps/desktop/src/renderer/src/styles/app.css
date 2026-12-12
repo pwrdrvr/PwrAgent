@@ -62189,6 +62189,13 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-primary);
 }
 
+/* Persistent has no meter to light, so its name carries the accent. */
+.model-settings__pill-effort.is-persistent,
+.model-settings__pill:hover:not(:disabled) .model-settings__pill-effort.is-persistent,
+.model-settings--open .model-settings__pill-effort.is-persistent {
+  color: var(--accent-bright);
+}
+
 .model-settings__pill-bolt {
   display: inline-flex;
   flex: none;
@@ -62671,6 +62678,87 @@ button.composer__subthread-source-parent:hover {
 .model-settings__effort-default:disabled {
   cursor: default;
   opacity: 0.55;
+}
+
+/* Persistent is a way of working, not a level: its own row under the bar. */
+.model-settings__persistent {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 10px 8px;
+}
+
+.model-settings__persistent-toggle {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 7px;
+  height: 22px;
+  padding: 0 9px 0 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+}
+
+.model-settings__persistent-toggle:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.model-settings__persistent-toggle.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.model-settings__persistent-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.model-settings__persistent-toggle:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.model-settings__persistent-switch {
+  position: relative;
+  width: 20px;
+  height: 12px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.model-settings__persistent-switch::before {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bg-panel);
+  content: "";
+  transition: transform 120ms ease;
+}
+
+.model-settings__persistent-toggle.is-on .model-settings__persistent-switch {
+  background: var(--accent);
+}
+
+.model-settings__persistent-toggle.is-on .model-settings__persistent-switch::before {
+  transform: translateX(8px);
+}
+
+.model-settings__persistent-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .model-settings__effort-bar {

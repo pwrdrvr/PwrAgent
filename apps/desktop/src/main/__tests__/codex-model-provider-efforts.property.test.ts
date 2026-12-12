@@ -121,3 +121,21 @@ describe("Codex's backend-wide effort list", () => {
     }), { numRuns: 60 });
   });
 });
+
+it("never offers Astra Persistent through the backend fallback for a model without its own list", () => {
+  const options = buildLaunchpadOptions("codex", [
+    { id: "gpt-6.3-astra", label: "Astra", supportsReasoning: true, reasoningEfforts: ["high", "persistent"] },
+    { id: "other", label: "Other", supportsReasoning: true },
+  ]);
+  expect(options?.reasoningEfforts).toEqual(["high"]);
+  expect(options?.models?.find((model) => model.id === "gpt-6.3-astra")?.reasoningEfforts).toContain("persistent");
+});
+
+it("does not treat a custom provider effort string as native Persistent support", async () => {
+  const catalog = new CodexModelProviderCatalog({
+    resolveProviders: () => [mathos],
+    resolveKeys: async () => ({}),
+    fetch: serving([{ id: "astra", supported_reasoning_efforts: ["high", "persistent"] }]),
+  });
+  expect((await catalog.listModelOptions())[0]?.reasoningEfforts).toEqual(["high"]);
+});

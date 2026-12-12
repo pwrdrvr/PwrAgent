@@ -242,6 +242,9 @@ function descriptionForOperation(
   }
 }
 
+const reasoningEffortDescription =
+  "Use a model-supported effort. Codex persistent can use far more tokens.";
+
 function inputSchemaForOperation(
   operation: PwrAgentThreadOrchestrationOperationName,
 ): Record<string, unknown> {
@@ -374,9 +377,12 @@ function inputSchemaForOperation(
           model: {
             type: "string",
             description:
-              "Exact model ID for the selected backend. Match the requested UI label in list_instance_projects backends[].modelOptions and pass its id. IDs may be aliases. backends[].models also lists the exact IDs.",
+              "Match the UI label in list_instance_projects backends[].modelOptions and pass its exact id, including aliases.",
           },
-          reasoningEffort: { type: "string" },
+          reasoningEffort: {
+            type: "string",
+            description: reasoningEffortDescription,
+          },
           serviceTier: { type: "string" },
           fastMode: { type: "boolean" },
           executionMode: { type: "string" },
@@ -466,11 +472,11 @@ function inputSchemaForOperation(
           backend: {
             type: "string",
             description:
-              "Backend type for the target thread. PwrAgent resolves its owning instance automatically.",
+              "Target backend. PwrAgent resolves the owner.",
           },
           threadId: {
             type: "string",
-            description: "Existing target thread id that should receive the prompt.",
+            description: "Target thread id.",
           },
           instanceId: {
             type: "string",
@@ -480,7 +486,7 @@ function inputSchemaForOperation(
           includeRemote: {
             type: "boolean",
             description:
-              "Defaults to true. Set false to restrict resolution to the local instance.",
+              "Set false for local lookup only. Defaults to true.",
           },
           replaceQueueEntryId: {
             type: "string",
@@ -497,7 +503,10 @@ function inputSchemaForOperation(
               "The guidance to deliver to the target thread.",
           },
           model: { type: "string" },
-          reasoningEffort: { type: "string" },
+          reasoningEffort: {
+            type: "string",
+            description: reasoningEffortDescription,
+          },
           serviceTier: { type: "string" },
           fastMode: { type: "boolean" },
           executionMode: { type: "string" },

@@ -39,6 +39,7 @@ import {
 } from "./safety-buffering-session";
 import { applyThreadUsageDisplay, readThreadUsageDisplay, useThreadUsageDisplay } from "./useThreadUsageDisplay";
 import { backgroundThinkingRecheckAt, hasPendingInteraction, ThreadSessionCache } from "./thread-session-cache";
+import { staleSleepStartWork } from "./stale-sleep-start-work";
 import { transcriptMergeWork } from "./transcript-merge-work";
 import {
   anchorTurnUsageEntries,
@@ -116,11 +117,13 @@ import {
   buildMcpProgressDetail,
   buildTaskMonitorUsageActivityEntry,
   buildTokenUsageActivityEntry,
+  cancelUnfinishedActivityDetail,
   formatChangedFileSummary,
   getNotificationItem,
   isTerminalActivityStatus,
   mergeActivityDetails,
   mergeCoalescedActivityDetails,
+  preserveLiveSleepOutcomes,
   reconcileActivityOutputFiles,
   parseFileChangeOutput,
   readRendererSequence,
@@ -2602,6 +2605,18 @@ function hasMatchingReplayActivity(
   return matched;
 }
 
+// Only Codex records sleeps, so another backend's read is not scanned.
+function withLiveSleepOutcomes(
+  response: AppServerReadThreadResponse,
+  liveEntries: readonly AppServerThreadEntry[],
+): AppServerReadThreadResponse {
+  if (response.backend !== "codex") return response;
+  const entries = preserveLiveSleepOutcomes(response.replay.entries, liveEntries);
+  return entries === response.replay.entries
+    ? response
+    : { ...response, replay: { ...response.replay, entries } };
+}
+
 function pruneOptimisticEntries(
   optimisticEntries: AppServerThreadEntry[],
   response: AppServerReadThreadResponse | undefined,
@@ -4648,6 +4663,34 @@ function mergeKnownTurnMetadata(params: {
 }
 
 const MAX_TRACKED_TURN_ROOT_IDS = 64;
+export const MAX_OBSERVED_SLEEP_ITEMS = 256;
+
+/**
+ * Records a Codex sleep item by thread, turn, and item, and reports whether
+ * the renderer had already shown it. One set lookup, whatever the transcript
+ * length; the oldest keys are dropped past MAX_OBSERVED_SLEEP_ITEMS.
+ */
+function observeCodexSleepItem(
+  observed: Set<string>,
+  threadKey: string,
+  turnId: string | undefined,
+  itemId: string,
+): boolean {
+  staleSleepStartWork.lookups += 1;
+  if (!turnId) {
+    return false;
+  }
+  const key = `${threadKey}\u0000${turnId}\u0000${itemId}`;
+  if (observed.has(key)) {
+    return true;
+  }
+  observed.add(key);
+  if (observed.size > MAX_OBSERVED_SLEEP_ITEMS) {
+    const oldest = observed.values().next().value;
+    if (oldest !== undefined) observed.delete(oldest);
+  }
+  return false;
+}
 
 function rememberTurnRootId(
   current: ReadonlyMap<string, string> | undefined,
@@ -4911,6 +4954,7 @@ function settleTurnActivity(
     ? mergeCoalescedActivityDetails(entry.details, matchedLiveUpdates)
     : entry.details;
   let needsLifecycle = entry.status === "in_progress" || Boolean(matchedLiveUpdates);
+  let summary = entry.summary;
   const details = baseDetails.map((detail) => {
     if (detail.status !== "in_progress") {
       return detail;
@@ -4924,11 +4968,15 @@ function settleTurnActivity(
       );
     if (stillRunningLive) return detail;
     needsLifecycle = true;
-    return { ...detail, status: "cancelled" as const };
+    const cancelled = cancelUnfinishedActivityDetail(detail);
+    // A summary that only repeats the detail label follows its relabel.
+    if (summary === detail.label) summary = cancelled.label;
+    return cancelled;
   });
   const lifecycle = needsLifecycle && details.length ? summarizeActivityLifecycle(details) : undefined;
   return {
     ...entry,
+    summary,
     turn: nextTurn,
     details,
     ...lifecycle,
@@ -8051,6 +8099,7 @@ export function useThreadSessionState(params: {
   // items not yet covered by an adopted read are kept.
   const liveItemVersionsRef = useRef(new Map<string, Map<string, number>>());
   const consumedOptimisticActiveTurnKeysRef = useRef<Set<string>>(new Set());
+  const observedSleepItemKeysRef = useRef<Set<string>>(new Set());
   const launchpadMessageCandidateRef = useRef<{
     candidate: LaunchpadMessageCandidate;
     threadKey: string;
@@ -8471,7 +8520,7 @@ export function useThreadSessionState(params: {
             liveTranscriptSources
           );
           const orderedResponse = carryForwardTranscriptEntryOrder(
-            response,
+            withLiveSleepOutcomes(response, transcriptOrderSources),
             transcriptOrderSources,
             liveTranscriptSources
           );
@@ -9377,11 +9426,20 @@ export function useThreadSessionState(params: {
       const targetThreadKey = agentEventThreadIdentityKey(event, notificationThreadId);
       const isUnfocusedThread = targetThreadKey !== selectedThreadKeyRef.current;
       const isRetainedRemoteThread = retainedRemoteThreadsRef.current.some((item) => threadSummaryIdentityKey(item) === targetThreadKey);
+      let sleepItemAlreadyObserved = false;
       if (event.backend === "codex") {
         const method = event.notification.method;
         if (method === "item/started" || method === "item/completed") {
           const item = getNotificationItem(event.notification.params);
           const detail = item ? buildLiveToolDetails(item, undefined, method)[0] : undefined;
+          if (detail?.sleep) {
+            sleepItemAlreadyObserved = observeCodexSleepItem(
+              observedSleepItemKeysRef.current,
+              targetThreadKey,
+              readNotificationTurnId(event.notification),
+              detail.id,
+            );
+          }
           if (detail) {
             const currentItems = liveToolItemsRef.current[targetThreadKey] ?? {};
             if (method === "item/started" && (
@@ -10106,9 +10164,23 @@ export function useThreadSessionState(params: {
               turn,
             });
           }
-          const details = item ? normalizeCommandDetailIds(
+          const startedDetails = item ? normalizeCommandDetailIds(
             event.backend, buildLiveToolDetails(item, undefined, event.notification.method),
           ) : [];
+          if (startedDetails.length === 0) {
+            return sessionForStartedItem;
+          }
+          // A Codex sleep cannot outlive its turn. After the turn ended, a
+          // repeated start adds nothing to the row the turn's end settled, and
+          // one first seen then settles the same way. Other items, such as
+          // background commands, keep their own lifecycle.
+          const details = isConsumedItemTurn
+            ? startedDetails.flatMap((detail) => {
+              if (!detail.sleep) return [detail];
+              if (sleepItemAlreadyObserved) return [];
+              return [detail.status === "in_progress" ? cancelUnfinishedActivityDetail(detail) : detail];
+            })
+            : startedDetails;
           if (details.length === 0) {
             return sessionForStartedItem;
           }

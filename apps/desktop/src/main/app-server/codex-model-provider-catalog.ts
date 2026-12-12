@@ -41,7 +41,8 @@ function providerModelOptions(
   const ids = [...new Set([...(provider.models ?? []), ...discovered.map((model) => model.id)])];
   return ids.map((model): BackendModelOption => {
     const found = byId.get(model);
-    const efforts = found?.reasoningEfforts ?? [];
+    // A custom /models effort string is not native Codex model/list support.
+    const efforts = found?.reasoningEfforts?.filter((effort) => effort !== "persistent") ?? [];
     return {
       id: formatCodexProviderModelId(provider.id, model),
       label: found?.label || (provider.compatibility === "bonsai" && model === BONSAI_2_27B_MODEL_ID
@@ -55,7 +56,7 @@ function providerModelOptions(
       // the endpoint's default.
       supportsReasoning: efforts.length > 0,
       ...(efforts.length ? { reasoningEfforts: [...efforts] } : {}),
-      ...(found?.defaultReasoningEffort ? { defaultReasoningEffort: found.defaultReasoningEffort } : {}),
+      ...(found?.defaultReasoningEffort && efforts.includes(found.defaultReasoningEffort) ? { defaultReasoningEffort: found.defaultReasoningEffort } : {}),
       ...(found?.supportsAudio ? { supportsAudio: true } : {}),
       ...(found?.supportsImage === undefined ? {} : { supportsImage: found.supportsImage }),
       supportsFast: false,

@@ -106,7 +106,7 @@ it("persists approved mode changes before the owning backend call and leaves ref
 });
 
 it("waits for the backend model response before storing its reasoning and refreshing", async () => {
-  await fc.assert(fc.asyncProperty(fc.constantFrom("medium", "high"), async reasoningEffort => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom("medium", "high", "persistent"), async reasoningEffort => {
     const f = fixture();
     const reported = Promise.withResolvers<SetThreadModelSettingsResponse>();
     const started = Promise.withResolvers<void>();
@@ -131,4 +131,55 @@ it("waits for the backend model response before storing its reasoning and refres
     expect(before).toEqual(["persist:selected-model", "backend"]);
     expect(f.effects.slice(before.length)).toEqual([`persist:${reasoningEffort}`, "clear-picker", "render"]);
   }), { numRuns: 20 });
+});
+
+it.each(["persistent", "medium", undefined])("stores the owner's applied effort %s after a Persistent request", async (applied) => {
+  const f = fixture();
+  const context: Context = {
+    ...f.context,
+    backend: {
+      async setThreadModelSettings(request) {
+        f.effects.push("owner");
+        expect(request).toEqual({ backend: "codex", threadId: "thread", reasoningEffort: "persistent" });
+        return { ...request, reasoningEffort: applied };
+      },
+    },
+  };
+  await new MessagingThreadSettings(context).setBindingReasoning({
+    ...binding,
+    preferences: { updatedAt: 1, model: "previous-model", serviceTier: "priority", fastMode: true },
+  }, callback("status:set-reasoning", { reasoningEffort: "persistent" }));
+  expect(f.effects).toEqual(["owner", `persist:${applied}`, "clear-picker", "render"]);
+});
+
+it("does not save Persistent after a rejected effort change", async () => {
+  const f = fixture();
+  const settings = new MessagingThreadSettings({
+    ...f.context,
+    backend: { async setThreadModelSettings() { throw new Error("model unavailable"); } },
+  });
+  await expect(settings.setBindingReasoning(binding, callback("status:set-reasoning", {
+    reasoningEffort: "persistent",
+  }))).rejects.toThrow("model unavailable");
+  expect(f.effects).toEqual([]);
+});
+
+it("a speed toggle cannot restore a binding's stale Persistent selection", async () => {
+  const f = fixture();
+  const settings = new MessagingThreadSettings({
+    ...f.context,
+    backend: {
+      async setThreadModelSettings(request) {
+        f.effects.push("owner");
+        expect(request).not.toHaveProperty("reasoningEffort");
+        expect(request).not.toHaveProperty("model");
+        return request;
+      },
+    },
+  });
+  await settings.toggleFastMode({
+    ...binding,
+    preferences: { updatedAt: 1, model: "previous-model", reasoningEffort: "persistent" },
+  }, callback("status:fast", {}));
+  expect(f.effects).toContain("owner");
 });
