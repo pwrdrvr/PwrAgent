@@ -324,6 +324,9 @@ describe("Codex catalog dynamic tool dispatch", () => {
         { name: "get_thread_status", args: {}, permission: "tools.thread_inspection" },
         { name: "attach_thread_pull_request", args: { url }, permission: "tools.thread_orchestration" },
         { name: "watch_thread_pull_request", args: { url, notifyOn: ["success", "failure"] }, permission: "tools.thread_inspection" },
+        { name: "watch_thread_pull_request", args: { action: "watch", url }, permission: "tools.thread_inspection" },
+        { name: "watch_thread_pull_request", args: { action: "cancel", watchId: "fixture-watch" }, permission: "tools.thread_inspection" },
+        { name: "watch_thread_pull_request", args: { action: "list" }, permission: "tools.thread_inspection" },
         { name: "steer_thread", args: { backend: "codex", threadId: "fixture-thread", prompt: "Completed", requestId: "report-once" }, permission: "tools.thread_orchestration" },
         { name: "send_messaging_file", args: { path: "/fixture/attachment.txt" }, permission: "message.reply" },
       ] as const;
@@ -354,6 +357,12 @@ describe("Codex catalog dynamic tool dispatch", () => {
       // grants no PR or thread control, and PR control does not depend on reply.
       fixture.policy.named = new Set(["message.reply"]);
       await checkTools(({ permission }) => permission === "message.reply" ? undefined : permission);
+      fixture.policy.named = new Set(["thread.control.schedule"]);
+      await checkTools(({ permission }) => permission);
+      fixture.policy.named = new Set(["tools.thread_inspection"]);
+      await checkTools(({ permission }) => permission === "tools.thread_inspection" ? undefined : permission);
+      fixture.policy.named.add("thread.control.schedule");
+      await checkTools(({ permission }) => permission === "tools.thread_inspection" ? undefined : permission);
       fixture.policy.named = new Set(["tools.thread_inspection", "tools.thread_orchestration"]);
       await checkTools(({ permission }) => permission === "message.reply" ? permission : undefined);
       await startOrigin(direct);
