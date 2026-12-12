@@ -125,6 +125,7 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
       listenHost: { value: listenHost, source: "config" },
       listenPort: { value: listenPort, source: "config" },
       compressionEnabled: { value: true, source: "default" },
+      resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },

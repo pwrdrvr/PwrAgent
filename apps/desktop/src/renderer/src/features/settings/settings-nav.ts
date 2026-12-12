@@ -158,6 +158,7 @@ export const FEDERATION_NAV_SECTIONS: ReadonlyArray<{ sub: string; label: string
   { sub: "configuration", label: "Configuration" },
   { sub: "tailscale", label: "Tailscale" },
   { sub: "capabilities", label: "Capabilities" },
+  { sub: "resource-checkouts", label: "Resource checkouts" },
   { sub: "encryption", label: "Encryption" },
   { sub: "connection", label: "Connection" },
   { sub: "instances", label: "Instances" },

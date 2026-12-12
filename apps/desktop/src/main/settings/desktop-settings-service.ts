@@ -1517,10 +1517,6 @@ export class DesktopSettingsService {
           false,
         ),
         fileOutlineEnabled: this.resolveConfigBoolean(config.experimental?.fileOutlineEnabled, false),
-        resourceCheckoutsEnabled: this.resolveConfigBoolean(
-          config.experimental?.resourceCheckoutsEnabled,
-          false,
-        ),
         codexDefaultModeRequestUserInput: this.resolveConfigBoolean(
           config.experimental?.codexDefaultModeRequestUserInput,
           false,
@@ -2841,9 +2837,13 @@ export class DesktopSettingsService {
     return this.readExperimentalConfig().researchEnabled === true;
   }
 
-  /** Federation and local resource checkout tools for agents. Disabled by default. */
+  /** Federation and local resource checkout tools for agents. On by default. */
   resolveResourceCheckoutsEnabled(): boolean {
-    return this.readExperimentalConfig().resourceCheckoutsEnabled === true;
+    return this.resolveResourceCheckoutSetting(this.readFederationConfig()).value;
+  }
+
+  private resolveResourceCheckoutSetting(federation: DesktopSettingsConfig["federation"]): DesktopSettingsValue<boolean> {
+    return this.resolveConfigBoolean(federation?.resourceCheckoutsEnabled, true);
   }
 
   resolveManagedReviewEnabled(): boolean {
@@ -5887,6 +5887,7 @@ export class DesktopSettingsService {
         federation?.compressionEnabled,
         true,
       ),
+      resourceCheckoutsEnabled: this.resolveResourceCheckoutSetting(federation),
       allowRemoteShells: this.resolveConfigBoolean(federation?.allowRemoteShells, true),
       allowPortForwarding: this.resolveConfigBoolean(federation?.allowPortForwarding, false),
       allowFilePush: this.resolveConfigBoolean(federation?.allowFilePush, false),

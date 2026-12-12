@@ -14,7 +14,9 @@ export function applyFederationConfigPatch(
 ): Promise<void> {
   const keys = Object.keys(patch);
   const needsFullRestart = keys.some(
-    (key) => key !== "cloudflareGatewayEnabled" && key !== "outpostModelProxies",
+    (key) => key !== "cloudflareGatewayEnabled"
+      && key !== "outpostModelProxies"
+      && key !== "resourceCheckoutsEnabled",
   );
   if (needsFullRestart) {
     return runtime.restart();
@@ -39,16 +41,19 @@ export function subscribeFederationConfig(
     const {
       cloudflareGatewayEnabled: beforeEnabled,
       outpostModelProxies: beforeProxies,
+      resourceCheckoutsEnabled: _beforeCheckouts,
       ...before
     } = previous;
     const {
       cloudflareGatewayEnabled: afterEnabled,
       outpostModelProxies: afterProxies,
+      resourceCheckoutsEnabled: _afterCheckouts,
       ...after
     } = values.federation;
     previous = values.federation;
     // Restarting destroys every peer's remote terminals. Changes scoped to the
     // live Cloudflare ingress switch or Outpost model proxies reconcile in place.
+    // Resource checkout tools read their setting live.
     if (!isDeepStrictEqual(before, after)) {
       void runtime.restart().catch(onError);
       return;

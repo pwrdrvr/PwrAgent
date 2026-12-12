@@ -48,6 +48,7 @@ function makeSnapshot(overrides?: Partial<DesktopSettingsSnapshot["federation"]>
       listenHost: { value: "127.0.0.1", source: "default" },
       listenPort: { value: 47830, source: "default" },
       compressionEnabled: { value: true, source: "default" },
+      resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },

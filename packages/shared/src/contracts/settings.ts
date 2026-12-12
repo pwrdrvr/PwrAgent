@@ -1671,6 +1671,8 @@ export type DesktopFederationSettingsSnapshot = {
   listenHost: DesktopSettingsValue<string>;
   listenPort: DesktopSettingsValue<number>;
   compressionEnabled: DesktopSettingsValue<boolean>;
+  /** Federation and local resource checkout tools for agents. Defaults to on. */
+  resourceCheckoutsEnabled: DesktopSettingsValue<boolean>;
   allowRemoteShells: DesktopSettingsValue<boolean>;
   allowPortForwarding: DesktopSettingsValue<boolean>;
   allowFilePush: DesktopSettingsValue<boolean>;
@@ -1875,8 +1877,6 @@ export type DesktopSettingsSnapshot = {
     codexAgentToolsMcp?: DesktopSettingsValue<boolean>;
     /** Opt-in native research UI and tools. Defaults to off. */
     researchEnabled?: DesktopSettingsValue<boolean>;
-    /** Opt-in Federation and local resource checkout tools for agents. Defaults to off. */
-    resourceCheckoutsEnabled?: DesktopSettingsValue<boolean>;
     fileOutlineEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in focused questions over retained output; independent of ordinary gating. */
     tokenMiserFocusedSummariesEnabled?: DesktopSettingsValue<boolean>;
@@ -2334,7 +2334,6 @@ export type DesktopSettingsConfigPatch = {
     tokenMiserDefaultEnabled?: boolean;
     codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
-    resourceCheckoutsEnabled?: boolean;
     fileOutlineEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
     tokenMiserPollingReviewsEnabled?: boolean;
@@ -2393,6 +2392,7 @@ export type DesktopSettingsConfigPatch = {
     listenHost?: string;
     listenPort?: number;
     compressionEnabled?: boolean;
+    resourceCheckoutsEnabled?: boolean;
     allowRemoteShells?: boolean;
     allowPortForwarding?: boolean;
     allowFilePush?: boolean;
