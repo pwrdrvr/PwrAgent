@@ -2051,9 +2051,11 @@ function FactoryWorkspace(props: {
     && needsGroups.quietNeeds.length === 0
     && needsGroups.botNeedsCount === 0
     && partition.prePr.length === 0;
-  const autoSetupStep = queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount < guided.setupProgress.steps.length
-    ? (selectedSetupStep ?? guided.setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track")
-    : selectedSetupStep;
+  const setupIncomplete = guided.setupProgress && guided.setupProgress.doneCount < guided.setupProgress.steps.length;
+  const visibleSetupStep = selectedSetupStep === "first-work" && !setupIncomplete ? undefined : selectedSetupStep;
+  const autoSetupStep = queueIsEmpty && setupIncomplete
+    ? (visibleSetupStep ?? guided.setupProgress?.steps.find((step) => step.state !== "done")?.id ?? "track")
+    : visibleSetupStep;
   useEffect(() => {
     if (autoSetupStep !== "workflow") return;
     const refreshSetup = () => setAutopilotRefreshNonce((n) => n + 1);

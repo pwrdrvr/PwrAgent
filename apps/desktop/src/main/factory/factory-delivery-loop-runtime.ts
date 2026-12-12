@@ -2984,6 +2984,7 @@ export function createFactoryDeliveryLoopRuntime(
       mutatedIssuesById.set(item.id, item);
     };
     let firstPortError: unknown;
+    let dispatchFailure: FactoryDeliveryLoopBlocker | undefined;
     let portsCompletedCleanly = false;
     let finishDispatch: (() => void) | undefined;
     const reserveDispatch = () => {
@@ -3244,6 +3245,13 @@ export function createFactoryDeliveryLoopRuntime(
                   reserveDispatch,
                   ...(policy ? { policy } : {}),
                   config,
+                }).catch((error: unknown) => {
+                  dispatchFailure ??= {
+                    check: "harness",
+                    detail: error instanceof Error ? error.message : String(error),
+                    fix: "configure_harness",
+                  };
+                  throw error;
                 });
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
@@ -3476,6 +3484,13 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     if (firstPortError !== undefined) {
+      if (dispatchFailure && dispatchedIssueIds.length === 0) {
+        lastTickByProject.set(input.projectKey, {
+          ...tick,
+          blockedBy: dispatchFailure,
+          controls: { ...tick.controls, ok: false, errors: [...tick.controls.errors, dispatchFailure.detail] },
+        });
+      }
       throw firstPortError;
     }
     requireLease();
