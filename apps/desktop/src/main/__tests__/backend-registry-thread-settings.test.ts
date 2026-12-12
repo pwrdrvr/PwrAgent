@@ -2318,6 +2318,37 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it("an effort-only mutation keeps an external Codex thread on its actual model", async () => {
+    const model = "gpt-6.3-astra";
+    const other = "gpt-6.1-terra";
+    const thread = { backend: "codex" as const, threadId: "external" };
+    const overlayStore = createOverlayStoreMock();
+    const codexClient = new MockBackendClient({
+      models: [
+        { id: other, current: true, reasoningEfforts: ["medium"], supportsReasoning: true },
+        { id: model, reasoningEfforts: ["high", "persistent"], supportsReasoning: true },
+      ],
+    });
+    const read = vi.fn(async () => ({ model, reasoningEffort: "high" }));
+    Object.assign(codexClient, { readThreadModelSettings: read });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    try {
+      await expect(registry.setThreadModelSettings({ ...thread, reasoningEffort: "persistent" }))
+        .resolves.toMatchObject({ model, reasoningEffort: "persistent" });
+      await expect(registry.setThreadModelSettings({ ...thread, model: other }))
+        .resolves.toMatchObject({ model: other, reasoningEffort: "medium" });
+      await expect(registry.setThreadModelSettings({ ...thread, model }))
+        .resolves.toMatchObject({ model, reasoningEffort: "persistent" });
+      await expect(registry.setThreadModelSettings({ ...thread, reasoningEffort: "high" }))
+        .resolves.toMatchObject({ model, reasoningEffort: "high" });
+      expect(read).toHaveBeenCalledOnce();
+      expect((await overlayStore.getThreadOverlayState(thread))?.reasoningEffortsByModel)
+        .toMatchObject({ [model]: "high", [other]: "medium" });
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("restores thread reasoning when switching back to a model", async () => {
     const overlayStore = createOverlayStoreMock();
     const registry = createDesktopBackendRegistry({
