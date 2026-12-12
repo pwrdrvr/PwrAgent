@@ -1695,6 +1695,7 @@ function normalizeFailedTurnCompletedNotification(
   record: Record<string, unknown>,
   metadata: { threadId?: string; turnId?: string },
   guardianDenialLimitMessage?: string,
+  modelCatalog?: readonly BackendModelOption[],
 ): AppServerNotification | undefined {
   if (method !== "turn/completed") {
     return undefined;
@@ -1719,9 +1720,17 @@ function normalizeFailedTurnCompletedNotification(
     return undefined;
   }
 
-  const message = parseCodexTurnErrorMessage(
+  const providerMessage = parseCodexTurnErrorMessage(
     pickStringAllowEmpty(turnError, ["message"]) ?? guardianDenialLimitMessage,
   );
+  // A model listed by this process can still be rejected on an individual
+  // turn. Codex supplies the rejected ID only in the message. Never infer it
+  // from a mutable thread selection or invalidate the catalog for other threads.
+  const listedModelRejected = status === "failed" && turnError?.codexErrorInfo === "modelNotFound"
+    && modelCatalog?.some(({ id }) => providerMessage.startsWith(`The '${id}' model is not supported when using Codex`));
+  const message = listedModelRejected
+    ? `Codex listed this model but rejected it for this turn. Try a new thread or choose another model.\n\n${providerMessage}`
+    : providerMessage;
   const block = detectProviderResponseBlock(turnError);
   // The provider's text is the instruction; the tag only lets the owner offer
   // a fresh Codex sign-in beside it.
@@ -1951,6 +1960,7 @@ function normalizeServerNotification(
   liveToolStarts: Map<string, LiveItemMetadata>,
   holdAgentText: boolean,
   guardianDenialLimitMessage?: string,
+  modelCatalog?: readonly BackendModelOption[],
 ): AppServerNotification {
   const autoReview = normalizeAutoReviewNotification(method, params);
   if (autoReview) return autoReview;
@@ -2019,6 +2029,7 @@ function normalizeServerNotification(
     turnWithSafeItems ? { ...record, turn: turnWithSafeItems } : record,
     metadata,
     guardianDenialLimitMessage,
+    modelCatalog,
   );
   if (failedTurn) {
     return failedTurn;
@@ -9373,6 +9384,7 @@ export class CodexAppServerClient {
         this.liveToolStarts,
         this.holdProvisionalAgentText,
         this.takeGuardianDenialLimitMessage(method, params),
+        this.modelCatalog,
       );
       const helperThreadId = extractThreadIdFromNotification(normalized, params);
       const isThreadUnloadedNotice = method === "thread/closed"

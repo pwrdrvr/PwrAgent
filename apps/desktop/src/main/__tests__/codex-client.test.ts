@@ -11883,6 +11883,48 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it.each([
+    { listed: true, code: "modelNotFound", explain: true },
+    { listed: false, code: "modelNotFound", explain: false },
+    { listed: true, code: "other", explain: false },
+  ])("explains only a listed model rejected by Codex (listed=$listed, code=$code)", async ({ listed, code, explain }) => {
+    MockTransport.serverVersion = "0.177.1";
+    MockTransport.modelListResult = createModelListResponse([
+      createCodexModel({ id: listed ? "gpt-6.3-astra" : "gpt-6.3-astra-preview" }),
+    ]);
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      await client.listModels();
+      const transport = MockTransport.instances.at(-1)!;
+      const sent = transport.sentMessages.length;
+      const notifications: unknown[] = [];
+      client.onNotification((notification) => { notifications.push(notification); });
+      const message = "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.";
+      transport.emitInbound({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: {
+          threadId: "existing-thread",
+          turn: { id: "turn-1", status: "failed", items: [], error: { message, codexErrorInfo: code } },
+        },
+      });
+      await vi.waitFor(() => expect(notifications).toHaveLength(1));
+      expect(notifications).toMatchObject([{
+        method: "turn/failed",
+        params: { turn: { error: {
+          codexErrorInfo: code,
+          message: explain
+            ? `Codex listed this model but rejected it for this turn. Try a new thread or choose another model.\n\n${message}`
+            : message,
+        } } },
+      }]);
+      expect(transport.sentMessages).toHaveLength(sent);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("remaps a failed turn/completed into turn/failed with a readable error", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
 
