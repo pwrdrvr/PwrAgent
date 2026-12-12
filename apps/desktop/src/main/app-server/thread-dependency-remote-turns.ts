@@ -4,6 +4,10 @@ import type { FederationEventSubscription } from "@pwragent/shared/contracts/fed
 import type { ThreadDependency, ThreadDependencyCondition } from "@pwragent/shared/contracts/thread-dependencies";
 
 type Thread = Pick<ThreadDependency, "backend" | "threadId">;
+/** Terminal events name one worker. Settlement and reparenting affect entire trays. */
+export type RemoteTurnSelection = Thread | { roots: Thread[] };
+/** A missing selected set means full peer catch-up. Expand each tray at most once per batch. */
+export type RemoteTurnBatch = { selected: Set<string> | undefined; expanded: Set<string> };
 type Registration = Thread & Pick<ThreadDependency, "id">;
 type Links = { consumer: string; threads: Map<string, { instance: string; thread: Thread }> };
 type Watch = { thread: Thread; ancestors?: Thread[]; registrations: Map<string, Registration> };
@@ -13,7 +17,7 @@ export const turnKey = (condition: ThreadDependencyCondition) =>
   JSON.stringify([condition.target?.instanceId, condition.backend, condition.threadId, condition.turnId]);
 
 /** The receiving runtime stamps the owner. Never trust IDs in the event payload for routing. */
-export function remoteTurnHint(event: AgentEvent): { instanceId: string; thread?: Thread } | undefined {
+export function remoteTurnHint(event: AgentEvent): { instanceId: string; selection?: RemoteTurnSelection } | undefined {
   const target = event.federationTarget;
   if (target?.scope !== "remote") return undefined;
   const { instanceId } = target;
@@ -23,17 +27,26 @@ export function remoteTurnHint(event: AgentEvent): { instanceId: string; thread?
   }
   if (notification.method !== "navigation/invalidated") return undefined;
   const { sourceMethod, threadId } = notification.params;
-  // Settle can end a whole tray. The owner resolves membership.
-  if (sourceMethod === "thread/settled/updated" || sourceMethod === "navigation/providerThreads/refreshed"
-    || sourceMethod === "thread/parent/set" || sourceMethod === "thread/parent/cleared") return { instanceId };
+  if (sourceMethod === "navigation/providerThreads/refreshed") return { instanceId };
+  if (sourceMethod === "thread/settled/updated" || sourceMethod === "thread/parent/set" || sourceMethod === "thread/parent/cleared") {
+    const ids = new Set<string>();
+    if (threadId) ids.add(threadId);
+    if (Array.isArray(notification.params.threadIds)) {
+      for (const id of notification.params.threadIds) if (typeof id === "string" && id) ids.add(id);
+    }
+    // Older peers may send a threadless invalidation. Keep full catch-up for that case.
+    const roots = [...ids].map((id) => ({ backend: event.backend, threadId: id }));
+    return roots.length ? { instanceId, selection: { roots } } : { instanceId };
+  }
   if (sourceMethod !== "turn/completed" && sourceMethod !== "turn/failed"
     && sourceMethod !== "turn/cancelled" && sourceMethod !== "thread/archived") return undefined;
-  return { instanceId, ...(threadId ? { thread: { backend: event.backend, threadId } } : {}) };
+  return { instanceId, ...(threadId ? { selection: { backend: event.backend, threadId } } : {}) };
 }
 
 /** Index only unresolved turns. A reconnect visits one peer, a live event one thread. */
 export class RemoteTurnWatches {
   private readonly peers = new Map<string, Map<string, Watch>>();
+  private readonly descendants = new Map<string, Map<string, Set<string>>>();
   private readonly byRegistration = new Map<string, Links>();
   private dirty = false;
 
@@ -41,9 +54,14 @@ export class RemoteTurnWatches {
 
   restore(active: ThreadDependency[]): void {
     this.dirty ||= this.peers.size > 0;
+    const previous = new Map(this.peers);
     this.peers.clear();
     this.byRegistration.clear();
     for (const item of active) this.update(item);
+    // Rebuilding from storage must not drop known parents during a failed read.
+    for (const [instance, watches] of this.peers) {
+      for (const [id, watch] of watches) watch.ancestors = previous.get(instance)?.get(id)?.ancestors;
+    }
     this.flush();
   }
 
@@ -119,34 +137,60 @@ export class RemoteTurnWatches {
     return true;
   }
 
-  has(instance: string, thread?: Thread): boolean {
+  /** Add affected workers to the next read. Ignore other sidebar traffic. */
+  collect(instance: string, selection?: RemoteTurnSelection, queued?: RemoteTurnBatch): RemoteTurnBatch | undefined {
     const watches = this.peers.get(instance);
-    return Boolean(thread ? watches?.has(key(thread)) : watches);
+    if (!watches) return undefined;
+    const batch = queued ?? { selected: new Set<string>(), expanded: new Set<string>() };
+    if (!selection) {
+      batch.selected = undefined;
+      return batch;
+    }
+    if (!batch.selected) return batch;
+    for (const root of "roots" in selection ? selection.roots : [selection]) {
+      const id = key(root);
+      if (watches.has(id)) batch.selected.add(id);
+      if ("roots" in selection && !batch.expanded.has(id)) {
+        const children = this.descendants.get(instance)?.get(id);
+        if (!children) continue;
+        batch.expanded.add(id);
+        for (const child of children) batch.selected.add(child);
+      }
+    }
+    return batch.selected.size ? batch : undefined;
   }
 
-  registrations(instance: string, thread?: Thread): Registration[] {
+  registrations(instance: string, selected?: ReadonlySet<string>): Registration[] {
     const watches = this.peers.get(instance);
     if (!watches) return [];
-    if (thread) return [...watches.get(key(thread))?.registrations.values() ?? []];
     const unique = new Map<string, Registration>();
-    for (const watch of watches.values()) {
-      for (const [id, registration] of watch.registrations) unique.set(id, registration);
+    for (const id of selected ?? watches.keys()) {
+      for (const [registrationId, ref] of watches.get(id)?.registrations ?? []) unique.set(registrationId, ref);
     }
     return [...unique.values()];
   }
 
-  /** One replacement for the whole batch. Never subscribe to transcript deltas. */
+  /** Build the reverse index alongside the sparse navigation subscription. */
   flush(): void {
     if (!this.dirty) return;
-    this.publish?.([...this.peers].map(([sourceInstanceId, watches]) => {
+    this.descendants.clear();
+    const subscriptions = [...this.peers].map(([sourceInstanceId, watches]): FederationEventSubscription => {
       const threads = new Map<string, Thread>();
-      for (const { thread, ancestors } of watches.values()) {
-        threads.set(key(thread), thread);
-        for (const ancestor of ancestors ?? []) threads.set(key(ancestor), ancestor);
+      const children = new Map<string, Set<string>>();
+      this.descendants.set(sourceInstanceId, children);
+      for (const [id, { thread, ancestors }] of watches) {
+        threads.set(id, thread);
+        for (const ancestor of ancestors ?? []) {
+          const parent = key(ancestor);
+          threads.set(parent, ancestor);
+          const members = children.get(parent) ?? new Set<string>();
+          children.set(parent, members.add(id));
+        }
       }
       return { sourceInstanceId, eventClasses: ["navigation"],
         threadSelection: { kind: "threads", threads: [...threads.values()] } };
-    }));
+    });
+    this.publish?.(subscriptions);
     this.dirty = false;
   }
 }

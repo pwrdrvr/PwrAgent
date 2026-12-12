@@ -28,7 +28,7 @@ import {
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { ThreadPendingWakesCache } from "../app-server/thread-pending-wakes-cache";
 import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thread-archive-policy";
-import { remoteTurnHint } from "./thread-dependency-remote-turns";
+import { remoteTurnHint, type RemoteTurnSelection } from "./thread-dependency-remote-turns";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
   appendPeerDependents, collectPeerActiveDependencies, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
@@ -16090,15 +16090,15 @@ class DesktopAppServerService {
     }
   }
 
-  async catchUpPeerTurns(instanceId: string, thread?: Pick<ThreadDependency, "backend" | "threadId">): Promise<void> {
+  async catchUpPeerTurns(instanceId: string, selection?: RemoteTurnSelection): Promise<void> {
     if (!getAppStateMode()) return;
-    await this.threadDependencyCoordinator?.handleRemoteTurnEvent(instanceId, thread)
+    await this.threadDependencyCoordinator?.handleRemoteTurnEvent(instanceId, selection)
       .catch((error) => appServerLog.warn("Continue After peer turn catch-up failed", { instanceId, error: String(error) }));
   }
 
   async handlePeerEventForDependencies(event: AgentEvent): Promise<void> {
     const hint = remoteTurnHint(event);
-    if (hint) await this.catchUpPeerTurns(hint.instanceId, hint.thread);
+    if (hint) await this.catchUpPeerTurns(hint.instanceId, hint.selection);
   }
 
   handleAgentEventForDependencies(event: AgentEvent): void {

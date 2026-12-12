@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { RemoteTurnWatches, turnKey } from "./thread-dependency-remote-turns";
+import { RemoteTurnWatches, turnKey, type RemoteTurnBatch, type RemoteTurnSelection } from "./thread-dependency-remote-turns";
 import type {
   AppServerBackendKind,
   AppServerNotification,
@@ -294,7 +294,7 @@ export class ThreadDependencyCoordinator {
   private readonly freshCiRequestedAt = new Map<string, Map<string, number>>();
 
   private readonly remoteTurns: RemoteTurnWatches;
-  private readonly peerWork = new Map<string, Promise<void>>();
+  private readonly peerWork = new Map<string, { work: Promise<void>; queued?: RemoteTurnBatch }>();
 
   constructor(private readonly options: Options) {
     this.remoteTurns = new RemoteTurnWatches(options.subscribeRemoteTurns);
@@ -324,17 +324,21 @@ export class ThreadDependencyCoordinator {
     return undefined;
   }
 
-  /** Never hold the local event queue across peer catch-up. Overlapping hints
-   * for one owner share the same concurrency limit, even across reconnects. */
-  handleRemoteTurnEvent(instanceId: string, thread?: Pick<ThreadDependency, "backend" | "threadId">): Promise<void> {
-    if (!this.remoteTurns.has(instanceId, thread)) return Promise.resolve();
-    const previous = this.peerWork.get(instanceId) ?? Promise.resolve();
-    const work = previous.catch(() => undefined).then(async () => {
-      const refs = this.remoteTurns.registrations(instanceId, thread);
+  /** Combine hints waiting for the same peer. Once a read starts, new hints
+   * need a fresh batch because that read can predate the terminal event. */
+  handleRemoteTurnEvent(instanceId: string, selection?: RemoteTurnSelection): Promise<void> {
+    const previous = this.peerWork.get(instanceId);
+    const batch = this.remoteTurns.collect(instanceId, selection, previous?.queued);
+    if (!batch) return Promise.resolve();
+    if (previous?.queued) return previous.work;
+    const work = (previous?.work ?? Promise.resolve()).catch(() => undefined).then(async () => {
+      const peer = this.peerWork.get(instanceId)!;
+      peer.queued = undefined;
+      const refs = this.remoteTurns.registrations(instanceId, batch.selected);
       const items = refs.flatMap((ref) => this.currentWatch(ref) ?? []);
       this.remoteTurns.flush();
       if (!items.length) return;
-      const remote = await this.readWatchedTurns(items, instanceId, thread);
+      const remote = await this.readWatchedTurns(items, instanceId, batch.selected);
       await this.serialize(async () => {
         const latched = refs.filter((ref) => this.busyConsumers.has(identity(ref)));
         for (const ref of refs) {
@@ -345,20 +349,20 @@ export class ThreadDependencyCoordinator {
         if (latched.length) await this.recoverIdleConsumers(latched);
       });
     }).finally(() => {
-      if (this.peerWork.get(instanceId) === work) this.peerWork.delete(instanceId);
+      if (this.peerWork.get(instanceId)?.work === work) this.peerWork.delete(instanceId);
     });
-    this.peerWork.set(instanceId, work);
+    this.peerWork.set(instanceId, { work, queued: batch });
     return work;
   }
 
   private async readWatchedTurns(items: ThreadDependency[], instance?: string,
-    thread?: Pick<ThreadDependency, "backend" | "threadId">): Promise<RemoteTurnReads> {
+    selected?: ReadonlySet<string>): Promise<RemoteTurnReads> {
     const pins = new Map<string, ThreadDependencyCondition>();
     for (const item of items) {
       for (const condition of item.conditions) {
         if (condition.when !== "turn_completed" || !condition.target
           || (instance && condition.target.instanceId !== instance)
-          || (thread && identity(thread) !== identity(condition))) continue;
+          || (selected && !selected.has(identity(condition)))) continue;
         const previous = evidenceFor(item, condition);
         if (!previous || previous.state === "waiting") pins.set(turnKey(condition), condition);
       }
@@ -384,15 +388,19 @@ export class ThreadDependencyCoordinator {
     // On startup and reparenting, subscribe to all newly discovered ancestors
     // in one replacement, then close the subscription gap for affected pins.
     const changed = new Set<string>();
+    const unresolved = new Map<string, ThreadDependencyCondition>();
     for (const [key, condition] of pins) {
       const snapshot = snapshots.get(key);
-      if (snapshot && !(snapshot instanceof Error) && this.remoteTurns.setAncestors(condition, snapshot.ancestors)) {
-        changed.add(prerequisiteIdentity(condition));
-      }
+      if (!snapshot || snapshot instanceof Error || snapshot.ended) continue;
+      const status = snapshot.turns.find((turn) => turn.id === condition.turnId)?.status;
+      // A terminal result is final even if the peer disconnects before the next read.
+      if (status && status !== "in_progress") continue;
+      unresolved.set(key, condition);
+      if (this.remoteTurns.setAncestors(condition, snapshot.ancestors)) changed.add(prerequisiteIdentity(condition));
     }
     if (changed.size) {
       this.remoteTurns.flush();
-      await readBatch(new Map([...pins].filter(([, condition]) => changed.has(prerequisiteIdentity(condition)))));
+      await readBatch(new Map([...unresolved].filter(([, condition]) => changed.has(prerequisiteIdentity(condition)))));
     }
     return snapshots;
   }

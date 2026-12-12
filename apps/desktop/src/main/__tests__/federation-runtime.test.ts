@@ -2135,7 +2135,7 @@ describe("DesktopFederationRuntime", () => {
       const hints: unknown[] = [];
       viewer.onRemoteBackendEvent((event) => {
         const hint = remoteTurnHint(event);
-        if (hint && watches.has(hint.instanceId, hint.thread)) hints.push(hint);
+        if (hint && watches.collect(hint.instanceId, hint.selection)) hints.push(hint);
       });
       for (const method of ["turn/completed", "turn/failed", "turn/cancelled"] as const) {
         for (const threadId of ["another", thread.threadId]) {
@@ -2148,7 +2148,7 @@ describe("DesktopFederationRuntime", () => {
           owner.forwardLocalBackendEvent({ backend: thread.backend, notification });
         }
       }
-      expect(hints).toEqual(Array(3).fill({ instanceId: target.instanceId, thread }));
+      expect(hints).toEqual(Array(3).fill({ instanceId: target.instanceId, selection: thread }));
       const parent = { ...thread, threadId: "tray" };
       watches.setAncestors(wait.conditions[0]!, [parent]);
       watches.flush();
@@ -2158,7 +2158,7 @@ describe("DesktopFederationRuntime", () => {
           method: "thread/settled/updated", params: { threadId, settledAt: 42 },
         } });
       }
-      expect(hints).toEqual([{ instanceId: target.instanceId }]);
+      expect(hints).toEqual([{ instanceId: target.instanceId, selection: { roots: [parent] } }]);
     },
   );
 
