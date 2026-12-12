@@ -4792,12 +4792,13 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it("keeps helper model admission on the newer foreground catalog after an overlapping background reply", async () => {
+  it.each(["succeeds", "fails"] as const)("keeps the newest successful helper catalog when an overlapping foreground read %s", async (outcome) => {
     MockTransport.serverVersion = "0.177.0";
+    MockTransport.modelListResult = createModelListResponse([createCodexModel({ id: "gpt-6.2-sol" })]);
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient({ command: "codex" });
     try {
-      await client.getInitializeResult();
+      await client.listModels();
       const transport = MockTransport.instances.at(-1)!;
       const sent = new Promise<string>((resolve) => {
         vi.spyOn(transport, "send").mockImplementationOnce(resolve);
@@ -4805,13 +4806,18 @@ describe("CodexAppServerClient", () => {
       const background = client.listModelsIfRunning();
       const delayed = JSON.parse(await sent);
       expect(delayed.method).toBe("model/list");
-      MockTransport.modelListResult = createModelListResponse([
-        createCodexModel({ id: "gpt-6.3-astra" }),
-      ]);
-      await client.listModels();
+      if (outcome === "succeeds") {
+        MockTransport.modelListResult = createModelListResponse([createCodexModel({ id: "gpt-6.3-astra" })]);
+        await client.listModels();
+      } else {
+        MockTransport.modelListResult = { data: [{ malformed: true }], nextCursor: null };
+        await expect(client.listModels()).rejects.toThrow("no usable models");
+      }
       transport.emitInbound({
         id: delayed.id,
-        result: createModelListResponse([createCodexModel({ id: "gpt-6.2-sol" })]),
+        result: createModelListResponse([createCodexModel({
+          id: outcome === "succeeds" ? "gpt-6.2-sol" : "gpt-6.3-astra",
+        })]),
       });
       await background;
       await expect(client.resolveHelperModelSelection({ helper: "thread_titles", model: "gpt-6.3-astra" }))

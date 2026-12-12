@@ -9021,6 +9021,7 @@ export class CodexAppServerClient {
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
   private modelCatalog: BackendModelOption[] = [];
   private modelCatalogRequestRevision = 0;
+  private modelCatalogSuccessRevision = 0;
   private readonly realtimeListeners = new Set<(event: NativeVoiceNotification) => void>();
   private readonly realtimeDisconnectListeners = new Set<() => void>();
   /** A `model/list` completed, so an empty catalog really is empty. */
@@ -12383,8 +12384,10 @@ export class CodexAppServerClient {
       ? parseConsumedCodexModelListResponse(result, this.host.logger)
       : undefined;
     const models = parsed ? extractGeneratedModelOptions(parsed) : extractModelOptions(result);
-    // An explicit read can supersede a background read in the same process.
-    if (revision === this.modelCatalogRequestRevision) {
+    // A later successful read supersedes this one. A failed overlapping
+    // request must not prevent the last good catalog from reaching helpers.
+    if (revision > this.modelCatalogSuccessRevision) {
+      this.modelCatalogSuccessRevision = revision;
       this.modelCatalog = models;
       this.hasReadModelCatalog = true;
       this.helperModelWarnings.clear();
