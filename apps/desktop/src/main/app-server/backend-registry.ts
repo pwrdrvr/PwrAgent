@@ -1744,7 +1744,7 @@ export class DesktopBackendRegistry {
   /** The origin bound to this turn, else the thread's origin still awaiting its turn id. */
   private findStartingTurnOrigin(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): StartingTurnOrigin | undefined {
     let unbound: StartingTurnOrigin | undefined;
-    for (const entry of this.context.turnState.startingOrigins()) {
+    for (const entry of this.context.turnState.startingOriginsForThread(context)) {
       if (entry.backend !== context.backend || entry.threadId !== context.threadId) continue;
       if (entry.turnId === undefined) unbound = entry;
       else if (entry.turnId === context.turnId) return entry;
@@ -25705,14 +25705,15 @@ export class DesktopBackendRegistry {
         ? await service.authorizeRetainedTool?.({ backend, ...call, ...causalContext }, permissionCheck)
           ?? { allowed: false, denialReason: "unverified_messaging_source" }
         : service.checkDynamicToolPermission(permissionCheck));
+    if (causalContext.causalMessagingSource && !causalContext.causalMessagingAmbiguous) {
+      // A steer can invalidate a provider decision in flight. Neither grant
+      // access nor attribute a missing grant to the previous request.
+      const current = await this.readCausalMessagingContext(caller);
+      if (current.causalMessagingAmbiguous) return "ambiguous_messaging_source";
+      if (!sameRetainedMessagingRequest(causalContext, current)) return "unverified_messaging_source";
+    }
     if (result.allowed) {
       if (needsLiveActor && result.federationPlacementAuthorized !== true) return "the original messaging actor";
-      if (causalContext.causalMessagingSource) {
-        // Provider authorization can await while a steer changes the source.
-        const current = await this.readCausalMessagingContext(caller);
-        if (current.causalMessagingAmbiguous) return "ambiguous_messaging_source";
-        if (!sameRetainedMessagingRequest(causalContext, current)) return "unverified_messaging_source";
-      }
       return null;
     }
     backendRegistryLog.warn("denying dynamic tool call: messaging RBAC", {

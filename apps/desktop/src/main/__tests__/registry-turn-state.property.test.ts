@@ -86,6 +86,35 @@ it("retains immutable early-terminal receipts only while an awaiting request nee
   expect(state.codex("thread").operations).toEqual([]);
 });
 
+it("looks up and releases a rebound messaging source without visiting unrelated threads", async () => {
+  const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock() });
+  const state = registryModules(registry).turnState;
+  const source = { ownerId: "profile", requestId: "request" };
+  try {
+    state.addStartingOrigin({ backend: "codex", threadId: "unrelated" });
+    const unrelated = state.codex("unrelated");
+    const origins = unrelated.origins;
+    const read = vi.fn(() => origins);
+    Object.defineProperty(unrelated, "origins", { get: read });
+    for (const backend of ["codex", "claude", "acp:grok"] as const) {
+      const owner = { backend, threadId: "original", origin: { kind: "agent" as const, causalMessagingSource: source } };
+      const before = { backend, threadId: "original", turnId: "turn" };
+      const after = { ...before, threadId: "bound" };
+      state.addStartingOrigin(owner);
+      expect(await registry.readCausalMessagingContext(before)).toEqual({ causalMessagingSource: source });
+      state.bindStartingOrigin(owner, after);
+      expect(await registry.readCausalMessagingContext(before)).toEqual({});
+      expect(await registry.readCausalMessagingContext(after)).toEqual({ causalMessagingSource: source });
+      expect(state.startingOrigin(owner)).toMatchObject(after);
+      state.removeStartingOrigin(owner);
+      expect(await registry.readCausalMessagingContext(after)).toEqual({});
+    }
+    expect(read).not.toHaveBeenCalled();
+  } finally {
+    await registry.close();
+  }
+});
+
 it("binds causal origins through immutable request ownership until persistence releases them", () => {
   fc.assert(fc.property(fc.constantFrom<AppServerBackendKind>("codex", "claude", "acp:grok"), backend => {
     const state = new RegistryTurnState();

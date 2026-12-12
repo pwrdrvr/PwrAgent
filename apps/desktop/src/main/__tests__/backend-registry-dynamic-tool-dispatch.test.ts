@@ -282,6 +282,34 @@ describe("Codex catalog dynamic tool dispatch", () => {
     expect(dispatch).toHaveBeenCalledWith({ backend: "codex", call: expect.objectContaining({ namespace: "pwragent", tool }) });
   });
 
+  it.each([
+    ["mixed", /single authorization source.*fresh turn/],
+    ["replaced", /verify the messaging authorization.*fresh turn/],
+    ["unchanged", /lacks permission.*tools.thread_inspection/],
+  ] as const)("reports the current source when a grant check returns a denial: %s", async (change, expected) => {
+    const turn = { backend: "codex" as const, threadId: "thread-1", turnId: "turn-1" };
+    const source = { ownerId: "profile", requestId: "initial", surfaceSelector: "topic" };
+    await overlay.upsertThreadMessageOrigin({ ...turn, messageId: buildTurnUserMessageOriginId(turn.turnId),
+      origin: { kind: "agent", causalMessagingSource: source } });
+    registry.setMessagingAgentToolService({
+      handlePwrAgentMessagingRequest: vi.fn(),
+      checkDynamicToolPermission: vi.fn(),
+      authorizeRetainedTool: async () => {
+        // A steer can commit while the provider is answering for the earlier request.
+        if (change !== "unchanged") {
+          await overlay.upsertThreadMessageOrigin({ ...turn, messageId: buildTurnCausalMessagingContextId(turn.turnId),
+            origin: change === "mixed" ? { kind: "messaging", causalMessagingAmbiguous: true }
+              : { kind: "messaging", causalMessagingSource: { ...source, requestId: "new" } } });
+        }
+        return { allowed: false, permission: "tools.thread_inspection" };
+      },
+    });
+    const dispatch = vi.spyOn(AgentToolRouter.prototype, "handleDynamicToolCall");
+    const response = await internals.performServerRequest("codex", request("pwragent", "get_thread_status"));
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(response).toMatchObject({ success: false, contentItems: [{ text: expect.stringMatching(expected) }] });
+  });
+
   it("distinguishes messaging origin failures from per-tool grants at the agent gateway", async () => {
     const fixture = await messagingAccessHarness("telegram", true);
     vi.spyOn(federationMessagingTools, "setFederationMessagingDestinationHandler").mockImplementation(() => {});
