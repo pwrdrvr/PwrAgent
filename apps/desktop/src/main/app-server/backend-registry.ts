@@ -1232,6 +1232,8 @@ export class DesktopBackendRegistry {
     providerMayHaveStarted: boolean;
   }>();
   readonly context: RegistryContext;
+  /** Native search may narrow the declarations Codex received, never add a checkout tool mid-turn. */
+  private readonly codexCheckoutDeclarations = new Map<string, readonly string[]>();
   private readonly jobMonitorCreationDeferredTurns = new Set<string>();
   /** The PR and forge domain: forge tools, PR bindings and PR attachment. Importers use the facade below. */
   private readonly forgeToolBridge: ForgeToolBridge;
@@ -2356,6 +2358,7 @@ export class DesktopBackendRegistry {
     this.context = dependencies.context;
     this.context.turnState.onTurnUnregistered((key) => {
       this.jobMonitorCreationDeferredTurns.delete(key);
+      this.codexCheckoutDeclarations.delete(key);
       this.blockingCheckoutTurns.get(key)?.abort();
       this.blockingCheckoutTurns.delete(key);
     });
@@ -15388,6 +15391,11 @@ export class DesktopBackendRegistry {
           );
           const agentMemoryContext = await this.readAgentMemoryContext(params);
           const generalOrientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools);
+          const declared = dynamicTools ? codexCapabilityToolNames(dynamicTools) : overlay?.codexCapabilityToolNames;
+          if (declared && !overlay?.codexAgentToolsMcp) {
+            this.codexCheckoutDeclarations.set(buildActiveTurnKey("codex", params.threadId, syntheticStartedTurnId),
+              declared.filter((name) => name.startsWith("resource_checkout_")));
+          }
           const orientation = placementRegistration
             ? [generalOrientation, "For work on another machine, call the PwrAgent MCP tools list_federation_instances, list_instance_projects and create_instance_thread. Report refusals in this thread."].filter(Boolean).join(" ")
             : generalOrientation;
@@ -15484,7 +15492,7 @@ export class DesktopBackendRegistry {
     const result = submitted.turn;
     const retryTerminalObserved = () => Boolean(retryableCodexTurnStart
       && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
-    if (!retryTerminalObserved()) this.bindDeferredJobMonitorCreation(result.threadId, result.turnId);
+    if (!retryTerminalObserved()) this.bindCodexTurnToolAvailability(result.threadId, result.turnId);
     return await this.threadStarts.finalizeCodex({
       identity: params, turn: result, settings: turnParams, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
@@ -20997,11 +21005,17 @@ export class DesktopBackendRegistry {
       ?? (this.context.turnState.hasRegisteredTurn({ ...identity, turnId: pendingId }) ? pendingId : undefined);
   }
 
-  private bindDeferredJobMonitorCreation(threadId: string, turnId: string): void {
+  private bindCodexTurnToolAvailability(threadId: string, turnId: string): void {
     const pendingId = buildPendingTurnId(threadId);
-    if (turnId !== pendingId && this.jobMonitorCreationDeferredTurns.delete(buildActiveTurnKey("codex", threadId, pendingId))) {
-      this.jobMonitorCreationDeferredTurns.add(buildActiveTurnKey("codex", threadId, turnId));
+    if (turnId === pendingId) return;
+    const pending = buildActiveTurnKey("codex", threadId, pendingId);
+    const active = buildActiveTurnKey("codex", threadId, turnId);
+    const declared = this.codexCheckoutDeclarations.get(pending);
+    if (declared) {
+      this.codexCheckoutDeclarations.delete(pending);
+      this.codexCheckoutDeclarations.set(active, declared);
     }
+    if (this.jobMonitorCreationDeferredTurns.delete(pending)) this.jobMonitorCreationDeferredTurns.add(active);
   }
 
   private async isJobMonitorCreationEnabled(
@@ -25146,10 +25160,14 @@ export class DesktopBackendRegistry {
       }
       const tokenMiserEnabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
       const useManagedDelivery = tokenMiserEnabled && await supportsManagedOwnerDelivery();
+      const catalog = await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
+        caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
+      });
+      const declared = this.codexCheckoutDeclarations.get(buildActiveTurnKey(backend, hostToolCall.threadId, hostToolCall.turnId!.trim()));
       const router = new AgentToolRouter([buildPwrAgentToolSearchDefinition(
-        await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
-          caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
-        }),
+        declared ? catalog.map((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
+          ? { ...entry, tools: entry.tools.filter(({ name }) => !name.startsWith("resource_checkout_") || declared.includes(name)) }
+          : entry) : catalog,
         useManagedDelivery ? this.tokenMiserStore : undefined,
       )]);
       return await router.handleDynamicToolCall({ backend, call: hostToolCall });
@@ -28693,7 +28711,7 @@ export class DesktopBackendRegistry {
           if (pendingSource !== undefined && !pendingReviewFix && !this.isReviewFixTurn(turn)) {
             this.managedReviewService.observeOperatorReviewInput(turn, pendingSource);
           }
-          this.bindDeferredJobMonitorCreation(threadId, turnId);
+          this.bindCodexTurnToolAvailability(threadId, turnId);
         }
         const collaborationMode = canTransferPending ? this.context.turnState.collaborationMode(pendingActiveKey) : undefined;
         const pendingMode = collaborationMode ? this.context.turnState.executionMode(pendingModeKey) : undefined;
@@ -29294,6 +29312,7 @@ function codexCapabilityToolNames(
       ORIENTED_PWRAGENT_TOOLS.has(name)
       || name === PWRAGENT_TOOL_SEARCH
       || name === "research_start"
+      || name.startsWith("resource_checkout_")
       || Boolean(extraTrackedTools?.has(name))
     ) && isAgentToolAdvertisedLocally(name))
       .map(({ name }) => name)

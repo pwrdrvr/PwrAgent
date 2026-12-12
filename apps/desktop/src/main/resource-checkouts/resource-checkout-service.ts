@@ -3,7 +3,7 @@ import { createPwrSuiteLabCheckoutAdapter, type ApprovedLabCheckout } from "./pw
 import { isEnvironmentGroupGone } from "./checkout-machine-evidence";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  CheckoutDefinitionConflictError, ResourceCheckoutAuthority, MAX_CHECKOUT_HOLD_MS, rejectCheckout, type CheckoutStatus, type CheckoutToken,
+  CheckoutDefinitionConflictError, CheckoutRevisionConflictError, ResourceCheckoutAuthority, MAX_CHECKOUT_HOLD_MS, rejectCheckout, type CheckoutStatus, type CheckoutToken,
   type FactoryCpuRequest, type FactoryCpuStatus,
 } from "@pwragent/owner-core/resource-checkout-authority";
 import type {
@@ -17,7 +17,7 @@ import {
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { parseCheckoutAction, parseCheckoutToken, object, text } from "./checkout-input";
-import { FACTORY_CPU_MACHINE_ID, type ExternalBinding, type FactoryCpuBinding } from "./checkout-configuration";
+import { FACTORY_CPU_MACHINE_ID, MAX_EXTERNAL_DOMAINS, type ExternalBinding, type FactoryCpuBinding } from "./checkout-configuration";
 import { labelResourceThreads, projectCheckoutDomain, UNEXPLAINED_OWNERSHIP_CONFLICT } from "./checkout-projection";
 import { misboundAuthorityConflict, OWNERSHIP_CONFLICTS } from "./checkout-ownership";
 import type { MachineCpuBudgetPublisher } from "./machine-cpu-budget-file";
@@ -44,6 +44,8 @@ type Options = {
   adoptMachineStore?: () => { store: Store; adopted: boolean };
   machineCpuCount?: number;
   externalStore?: Store;
+  readBindings?: () => ExternalBinding[];
+  openExternalStore?: () => Store;
   /** Why no Federation store was passed, for the operator. */
   externalUnresolved?: ResourceOwnershipConflict;
   bindings: ExternalBinding[];
@@ -80,7 +82,8 @@ export class DesktopResourceCheckoutService {
   private machine?: ResourceCheckoutAuthority;
   private machineStore?: Store;
   private readonly machineDefinition: CheckoutDefinition;
-  private readonly external?: ResourceCheckoutAuthority;
+  private external?: ResourceCheckoutAuthority;
+  private externalStore?: Store;
   private readonly hosted = new Set<string>();
   /** Hosted definitions whose saved record conflicts with the configuration. */
   private readonly changedDefinitions = new Set<string>();
@@ -160,6 +163,7 @@ export class DesktopResourceCheckoutService {
       this.machineConflict = true;
       this.machineConflictExplanation = options.machineUnresolved ?? OWNERSHIP_CONFLICTS.machineStoreUnavailable;
     }
+    this.externalStore = externalStore;
     if (externalStore) {
       this.external = new ResourceCheckoutAuthority(externalStore, this.now, randomUUID);
       for (const binding of bindings) {
@@ -400,7 +404,8 @@ export class DesktopResourceCheckoutService {
       // file never supplies an actionable route, and a connected owner replaces it entirely.
       const peers = this.readPeerRoster(this.legacyClientBindings.map((binding) => binding.authorityInstanceId));
       for (const binding of this.legacyClientBindings) {
-        if (!remotes.has(binding.definition.resourceId) && peers.get(binding.authorityInstanceId) === "disconnected") {
+        if (!this.localBindings.has(binding.definition.resourceId) && !remotes.has(binding.definition.resourceId)
+          && peers.get(binding.authorityInstanceId) === "disconnected") {
           external.push(this.externalView(binding, actor));
         }
       }
@@ -563,6 +568,67 @@ export class DesktopResourceCheckoutService {
     const result = this.machine?.status(actor, key, resourceId);
     if (result?.state === "granted") this.poll();
     return result;
+  }
+
+  /**
+   * Local control plane only. The operator's file authorizes exactly the named
+   * definition. Never merge tool input or unpublished draft text into it.
+   */
+  publishDefinition(resourceId: string, revision: number): ResourceCheckoutActionResult {
+    if (this.closing || this.closed) return rejectCheckout("authority_unreachable", "The checkout authority is shutting down.");
+    const { readBindings, openExternalStore } = this.options;
+    if (!readBindings) return rejectCheckout("not_applicable", "This host cannot read operator checkout bindings.");
+    let binding: ExternalBinding | undefined;
+    try {
+      binding = readBindings().find((entry) => entry.definition.resourceId === resourceId);
+    } catch (error) {
+      this.options.warn(error);
+      const reason = error instanceof SyntaxError ? "Invalid JSON." : error instanceof Error && !("code" in error)
+        ? error.message : "Check file permissions.";
+      return rejectCheckout("policy", `Correct resource-checkout-authorities.json and retry. ${reason}`);
+    }
+    if (!binding) {
+      return rejectCheckout("not_authorized", "Ask the operator to add this key to domains in resource-checkout-authorities.json on the owner. "
+        + "Include canonicalKey, displayName, kindLabel, authorityInstanceId, authorityMachineId, epoch, revision, updatedAt, capacity and maxHoldMs.");
+    }
+    if (!this.isLocalAuthority(binding)) return rejectCheckout("not_authorized", "Run publication on the configured authority instance and machine.");
+    if (binding.definition.revision !== revision) return rejectCheckout("conflict", "Check the saved definition revision and retry with that revision.");
+    if (!this.localBindings.has(resourceId) && this.localBindings.size >= MAX_EXTERNAL_DOMAINS) {
+      return rejectCheckout("policy", "The running owner has reached its checkout domain limit.");
+    }
+    if (this.catalog.hasClaim(resourceId)) return rejectCheckout("conflict", "Another Federation owner advertises this key. Resolve ownership first.");
+    if (!this.external) {
+      if (!openExternalStore) return rejectCheckout("ownership_unresolved", "Verify this owner's machine ID and host evidence before publishing.");
+      try {
+        this.externalStore = openExternalStore();
+        this.external = new ResourceCheckoutAuthority(this.externalStore, this.now, randomUUID);
+      } catch (error) {
+        this.options.warn(error);
+        return rejectCheckout("ownership_unresolved", "Cannot open the Federation store. Verify its machine identity and access in the owner log.");
+      }
+    }
+    try {
+      this.external.ensure(binding.definition, { livePublication: true });
+    } catch (error) {
+      if (error instanceof CheckoutDefinitionConflictError) {
+        return rejectCheckout("ownership_unresolved", "Restore the saved authority, epoch and capacity. Only the operator can resolve ownership changes in Resources.");
+      }
+      if (error instanceof CheckoutRevisionConflictError) return rejectCheckout("conflict", error.message);
+      this.options.warn(error);
+      return rejectCheckout("authority_unreachable", "Check the owner log and retry publication with the same revision.");
+    }
+    const previous = this.localBindings.get(resourceId);
+    if (!this.hosted.has(resourceId) || previous?.definition.revision !== revision) {
+      this.localBindings.set(resourceId, binding);
+      this.changedDefinitions.delete(resourceId);
+      this.hosted.add(resourceId);
+      const index = this.publications.findIndex((entry) => entry.definition.resourceId === resourceId);
+      if (index < 0) this.publications.push(binding);
+      else this.publications[index] = binding;
+      this.catalogGeneration = randomUUID();
+      this.poll();
+    }
+    return { outcome: "accepted", revision, message: `Published ${resourceId}. Use resource_checkout_discover to check availability.` };
   }
 
   async perform(value: unknown, actor = this.operator, handoff = false): Promise<ResourceCheckoutActionResult> {
@@ -972,6 +1038,6 @@ export class DesktopResourceCheckoutService {
     this.closed = true;
     this.options.machineCpuBudgetPublisher?.clear();
     this.machineStore?.close();
-    this.options.externalStore?.close();
+    this.externalStore?.close();
   }
 }

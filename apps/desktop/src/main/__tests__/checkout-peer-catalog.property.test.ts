@@ -50,9 +50,13 @@ it("discards a response that arrives after revocation and rejects competing owne
   expect(catalog.current().size).toBe(0);
   await catalog.refresh();
   expect(catalog.current().get("lab:one")?.owner).toBe("two");
+  expect(catalog.hasClaim("lab:one")).toBe(true);
   peers.set("one", "connected");
   await catalog.refresh();
   expect(catalog.current().size).toBe(0);
+  expect(catalog.hasClaim("lab:one")).toBe(true);
+  peers.clear();
+  expect(catalog.hasClaim("lab:one")).toBe(false);
 });
 
 it("fetches each owner in bounded pages, and caches a confirmed empty catalog", async () => {

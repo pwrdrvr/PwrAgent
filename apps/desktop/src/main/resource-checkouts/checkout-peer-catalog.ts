@@ -128,7 +128,7 @@ export class CheckoutPeerCatalog {
     const answered = new Set<Owner>();
     const now = this.now();
     const pending = [...this.owners].filter(([, owner]) => owner.connected
-      && (scope === "all" || owner.needsOperatorRead) && owner.emptyUntil <= now);
+      && (scope === "all" || owner.needsOperatorRead) && (subject !== undefined || owner.emptyUntil <= now));
     const entries = pending.values();
     await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
       for (const [id, owner] of entries) {
@@ -178,6 +178,12 @@ export class CheckoutPeerCatalog {
   current(): Map<string, CheckoutRoute> {
     this.reconcile();
     return this.routeIndex().operator;
+  }
+
+  hasClaim(key: string): boolean {
+    this.reconcile();
+    // A conflict between multiple owners has no route but still blocks publication.
+    return [...this.owners.values()].some((owner) => owner.destinations.has(key));
   }
 
   destination(key: string): Destination | undefined {

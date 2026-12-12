@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -12,6 +12,8 @@ import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import type { AgentToolHttpMcpServerConfig } from "../agent-tools/agent-tool-mcp-server";
 import { createResourceCheckoutToolHandler } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import * as machineEvidence from "../resource-checkouts/checkout-machine-evidence";
+import { disposeResourceCheckouts, initializeResourceCheckouts } from "../resource-checkouts/checkout-runtime";
 import { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
 import {
   createAcpAgentStoreMock,
@@ -29,6 +31,7 @@ const RESOURCE_CHECKOUT_TOOLS = [
   "resource_checkout_wait",
   "resource_checkout_handoff",
   "resource_checkout_execute",
+  "resource_checkout_publish",
 ] as const;
 
 const CHECKOUT_CLEANUP_TOOLS = ["resource_checkout_action", "resource_checkout_status"];
@@ -219,6 +222,43 @@ describe("resource checkout experimental gate", () => {
     ), { numRuns: 25, examples: [["release", "00000000-0000-4000-8000-000000000000"]] });
   });
 
+  it.each([
+    { refresh: false, initial: false, atTurn: false },
+    { refresh: false, initial: true, atTurn: true },
+    { refresh: false, initial: false, atTurn: true },
+    { refresh: true, initial: false, atTurn: false },
+    { refresh: true, initial: false, atTurn: true },
+  ])("limits Codex search to delivered checkout tools ($refresh, $initial, $atTurn)", async ({ refresh, initial, atTurn }) => {
+    let enabled = initial;
+    const codexClient = new MockBackendClient({
+      threads: [],
+      serverCapabilities: refresh
+        ? { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } }
+        : {},
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    registry.setResourceCheckoutHandler(async () => ({}), undefined, () => enabled);
+    const { threadId } = await registry.startThread({ backend: "codex", cwd: os.tmpdir() });
+    enabled = atTurn;
+    const { turnId } = await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Render" }] });
+    await registry.publishLocalEvent({
+      backend: "codex", notification: { method: "turn/started", params: { threadId, turnId, turn: { id: turnId } } },
+    });
+    const delivered = codexClient.lastStartTurnParams?.dynamicTools ?? codexClient.lastStartThreadParams?.dynamicTools;
+    enabled = true;
+    const query = "resource_checkout_discover resource_checkout_publish";
+    const response = await codexClient.emitRequest({
+      method: "item/tool/call",
+      params: { threadId, turnId, callId: "find", requestId: "find", namespace: "pwragent", tool: "tool_search", arguments: { query } },
+    } as AppServerPendingRequestNotification) as { contentItems: Array<{ text: string }> };
+    const found = JSON.parse(response.contentItems[0].text).tools as Array<{ name: string; codeModeName: string }>;
+    const received = flattenTools(delivered as DynamicToolSpec[]).map((tool) => tool.name);
+    for (const tool of query.split(" ")) {
+      expect(found.some(({ codeModeName }) => codeModeName === `pwragent__${tool}`)).toBe(received.includes(tool));
+    }
+  });
+
   it("keeps a held checkout discoverable and releasable by its owner after a tool refresh", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-checkout-gate-"));
     const service = new DesktopResourceCheckoutService({
@@ -302,6 +342,73 @@ describe("resource checkout experimental gate", () => {
     });
     expect(await service.status(service.threadActor("codex", holder), resourceId, "request"))
       .toMatchObject({ state: "ended" });
+  });
+
+  it("publishes and checks out a new resource through the running Codex thread's HTTP MCP registration", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "checkout-mcp-"));
+    const machineId = "mach_00000000-0000-4000-8000-000000000001";
+    vi.stubEnv("PWRAGENT_HOME", root);
+    vi.stubEnv("PWRAGENT_PROFILE", "studio");
+    const evidence = vi.spyOn(machineEvidence, "readMachineCheckoutEvidence").mockResolvedValue({ hostBinding: "fixture" });
+    writeFileSync(path.join(root, "machine-id"), machineId);
+    const client = new McpClient({ name: "codex-checkout-fixture", version: "1.0.0" });
+    const codexClient = new MockBackendClient({ threads: [] });
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(), resolveCodexAgentToolsMcp: () => true,
+    });
+    onTestFinished(async () => {
+      await client.close();
+      await registry.close();
+      await disposeResourceCheckouts();
+      evidence.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const service = await initializeResourceCheckouts({
+      resourceCheckoutInstanceId: () => "studio", resourceCheckoutPeers: () => new Map(),
+      setResourceCheckoutHandler() {}, setFactoryCpuHandler() {}, onPeerStatusChanged: () => () => {},
+    } as unknown as Parameters<typeof initializeResourceCheckouts>[0], undefined, false);
+    let enabled = true;
+    registry.setResourceCheckoutHandler(createResourceCheckoutToolHandler(service), undefined, () => enabled);
+    const { threadId } = await registry.startThread({ backend: "codex", cwd: root });
+    const { turnId } = await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Render" }] });
+    await registry.publishLocalEvent({
+      backend: "codex", notification: { method: "turn/started", params: { threadId, turnId, turn: { id: turnId } } },
+    });
+    const servers = codexClient.lastStartTurnParams?.config?.mcp_servers as Record<string, unknown>;
+    const name = Object.keys(servers).find((id) => id.startsWith("pwragent_apps_"))!;
+    const server = servers[name] as { url: string; http_headers: Record<string, string> };
+    await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: server.http_headers } }));
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toContain("resource_checkout_publish");
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const result = await client.callTool({ name, arguments: args, _meta: { threadId } });
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      return JSON.parse((result.content as Array<{ text: string }>)[0].text);
+    };
+    const resourceId = "gpu:m5-max-metal";
+    const store = path.join(root, "federation-resource-checkouts.db");
+    expect(existsSync(store)).toBe(false);
+    expect(JSON.stringify(await call("resource_checkout_discover", {}))).not.toContain(resourceId);
+    writeFileSync(path.join(root, "resource-checkout-authorities.json"), JSON.stringify({
+      version: 1, allowAgentDrafts: false, domains: [{
+        canonicalKey: resourceId, authorityMachineId: machineId, authorityInstanceId: "studio",
+        displayName: "M5 Max Metal", kindLabel: "GPU", capacity: 1, epoch: 1, revision: 2, updatedAt: 2,
+        maxHoldMs: 14_400_000, queueOrder: "fifo",
+      }],
+    }));
+    const args = { resourceId, revision: 2 };
+    const publish = (caller: string) => client.callTool({ name: "resource_checkout_publish", arguments: args, _meta: { threadId: caller } });
+    expect((await publish("unbound")).isError).toBe(true);
+    enabled = false;
+    expect((await publish(threadId)).isError).toBe(true);
+    expect(existsSync(store)).toBe(false);
+    enabled = true;
+    expect(await call("resource_checkout_publish", args)).toMatchObject({ outcome: "accepted" });
+    expect(existsSync(store)).toBe(true);
+    expect(JSON.stringify(await call("resource_checkout_discover", {}))).toContain(resourceId);
+    const grant = await call("resource_checkout_acquire", { resourceId, purpose: "Render", expectedDurationMs: 60_000 });
+    expect(grant.outcome).toBe("granted");
+    expect(await call("resource_checkout_action", { action: grant.releaseAction })).toMatchObject({ outcome: "accepted" });
   });
 
   it("gates the MCP registration delivered to ACP across flag and checkout changes", async () => {
