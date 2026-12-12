@@ -64,7 +64,7 @@ vi.mock("../acp/acp-rollout-compaction", () => ({
 vi.mock("../log", () => ({ getMainLogger: () => ({ info: vi.fn(), warn: fixture.warn, error: vi.fn() }) }));
 vi.mock("../settings/appearance-bootstrap", () => ({ readBootstrapAppearance: () => ({ theme: "dark" }), themedWindowAdditionalArguments: () => [] }));
 vi.mock("../shell/native-appearance", () => ({ themedWindowBackgroundColor: () => "black", themedTitleBarOverlay: () => ({}) }));
-import { runStartupStorageMaintenance, STORAGE_WINDOW_LOAD_TIMEOUT_MS } from "../storage-maintenance";
+import { runDiagnosticCaptureMaintenance, runStartupStorageMaintenance, STORAGE_WINDOW_LOAD_TIMEOUT_MS } from "../storage-maintenance";
 
 const write = vi.fn((_key: string, value: string) => { fixture.record = JSON.parse(value); });
 const storage: StorageMaintenanceStorage = {
@@ -91,7 +91,8 @@ beforeEach(() => {
     forkWorker: (path) => utilityProcess.fork(path, [], { stdio: "ignore", serviceName: "PwrAgent storage maintenance" }),
   };
 });
-afterEach(() => {
+afterEach(async () => {
+  await runDiagnosticCaptureMaintenance();
   for (const window of fixture.windows) window.close();
   fixture.windows.length = 0; fixture.workers.length = 0; fixture.handlers.clear();
   fixture.otherInstance = false; fixture.record = { historyEnabled: true }; write.mockClear(); vi.restoreAllMocks(); vi.useRealTimers();
@@ -130,9 +131,44 @@ it("expires completed diagnostics at startup regardless of database maintenance 
   vi.spyOn(storage, "readBytes").mockReturnValueOnce(1024);
   await run();
 
-  await expect(fs.readdir(outputRoot)).resolves.toEqual([]);
+  await vi.waitFor(async () => expect(await fs.readdir(outputRoot)).toEqual([]));
   expect(fixture.windows).toHaveLength(0);
   expect(write).not.toHaveBeenCalled();
+});
+
+it("registers quit handling before diagnostic expiry settles", async () => {
+  const temp = await createTemporaryTestDirectory();
+  onTestFinished(temp.cleanup);
+  fixture.profilePath = temp.path;
+  const outputRoot = path.join(temp.path, "state", "diagnostics");
+  await fs.mkdir(outputRoot, { recursive: true });
+  fixture.load = () => new Promise(() => {});
+  let signalSweepStarted!: () => void;
+  let releaseSweep!: () => void;
+  const sweepStarted = new Promise<void>((resolve) => { signalSweepStarted = resolve; });
+  const sweepBlocked = new Promise<void>((resolve) => { releaseSweep = resolve; });
+  const lstat = fs.lstat;
+  vi.spyOn(fs, "lstat").mockImplementation((async (file: string) => {
+    if (file === outputRoot) {
+      signalSweepStarted();
+      await sweepBlocked;
+    }
+    return await lstat(file);
+  }) as typeof fs.lstat);
+
+  const startup = run();
+  const sweep = runDiagnosticCaptureMaintenance();
+  await sweepStarted;
+  const windowsAtQuit = fixture.windows.length;
+  app.emit("before-quit", {});
+  releaseSweep();
+  await sweep;
+  // Release any window opened by the old ordering before checking the result.
+  app.emit("before-quit", {});
+  await startup;
+
+  expect(fixture.windows).toHaveLength(windowsAtQuit);
+  expect(fixture.workers).toHaveLength(0);
 });
 
 it.each(["small database", "manual database"])("starts lossless rollout maintenance independently of SQLite (%s)", async (database) => {

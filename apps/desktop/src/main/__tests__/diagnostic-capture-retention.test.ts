@@ -171,6 +171,51 @@ it("skips unreadable capture metadata and still expires unrelated completed capt
   await expect(fs.readdir(outputRoot)).resolves.toEqual([inaccessible.directoryName]);
 });
 
+it("resumes expiry after a temporary file lock while preserving files added after admission", async () => {
+  const { outputRoot } = await fixture();
+  const session = await hotCapture(outputRoot, OLD, "complete");
+  const before = await fs.readdir(session.directoryPath);
+  const rm = fs.rm;
+  let attempts = 0;
+  const remove = vi.spyOn(fs, "rm").mockImplementation(async (file, options) => {
+    if (typeof file === "string" && path.dirname(file) === session.directoryPath && ++attempts === 2) {
+      throw Object.assign(new Error("fixture file temporarily locked"), { code: "EBUSY" });
+    }
+    return await rm(file, options);
+  });
+  onTestFinished(() => { remove.mockRestore(); });
+
+  await expect(pruneDiagnosticCaptures(outputRoot, 4, NOW)).resolves.toBe(0);
+  expect(attempts).toBe(2);
+  expect(await fs.readdir(session.directoryPath)).toHaveLength(before.length - 1);
+  remove.mockRestore();
+
+  const notes = path.join(session.directoryPath, "operator-notes.txt");
+  await fs.writeFile(notes, "keep me");
+  await expect(pruneDiagnosticCaptures(outputRoot, 4, NOW)).resolves.toBe(0);
+  await expect(fs.readFile(notes, "utf8")).resolves.toBe("keep me");
+  await fs.unlink(notes);
+
+  await expect(pruneDiagnosticCaptures(outputRoot, 4, NOW)).resolves.toBe(1);
+  await expect(fs.readdir(outputRoot)).resolves.toEqual([]);
+});
+
+it.each([false, true])("expires a completed CPU capture only if a failed optional trace left no partial file (%s)", async (leftPartialTrace) => {
+  const { outputRoot } = await fixture();
+  const session = await hotCapture(outputRoot, OLD, "complete");
+  const filename = "renderer-hot-0001.trace.json";
+  const events = await fs.readFile(session.eventsPath, "utf8");
+  const traceFailure = JSON.stringify({ capturedAt: OLD.toISOString(), type: "chromium-trace-failed", detail: { filename } });
+  const lines = events.trimEnd().split("\n");
+  lines.splice(-2, 0, traceFailure);
+  await fs.writeFile(session.eventsPath, lines.join("\n") + "\n");
+  if (leftPartialTrace) await fs.writeFile(path.join(session.directoryPath, filename), "partial trace fixture");
+  await ageCapture(session.directoryPath, OLD);
+
+  await expect(pruneDiagnosticCaptures(outputRoot, 4, NOW)).resolves.toBe(leftPartialTrace ? 0 : 1);
+  await expect(fs.readdir(outputRoot)).resolves.toEqual(leftPartialTrace ? [session.directoryName] : []);
+});
+
 it("keeps active rearm sessions, partial captures, and captures whose evidence is ambiguous", async () => {
   const { outputRoot } = await fixture();
   const active = await hotCapture(outputRoot, OLD, "active");

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -7,6 +9,9 @@ const HOUR_MS = 60 * 60 * 1_000;
 const DEFAULT_RETENTION_HOURS = 24;
 const SESSION_NAME = /^(hot-cpu|heap)-\d{4}-\d{2}-\d{2}-\d{4}-([0-9a-f]{6})$/;
 const METADATA_LIMIT_BYTES = 1024 * 1024;
+const EXPIRY_PLAN_LIMIT_BYTES = 8 * METADATA_LIMIT_BYTES;
+const EXPIRY_PLAN_NAME = /^\.(.+)\.expiry\.json$/;
+const HOT_CPU_ARTIFACT_NAME = /^(?:main|renderer)-hot-\d{4,}(?:\.(?:cpuprofile|diagnostics\.json|trace\.json)|-(?:start|mid|stop)\.heapsnapshot)$/;
 const EVENT_TAIL_BYTES = 4096;
 const log = getMainLogger("pwragent:diagnostic-retention");
 export const HEAP_CAPTURE_COMPLETION_FILE = "capture-complete.json";
@@ -23,10 +28,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-async function readMetadata(directory: string, filename: string): Promise<string> {
+async function readMetadata(directory: string, filename: string, sizeLimit = METADATA_LIMIT_BYTES): Promise<string> {
   const file = path.join(directory, filename);
   const stat = await fs.lstat(file);
-  if (!stat.isFile() || stat.size > METADATA_LIMIT_BYTES) return "";
+  if (!stat.isFile() || stat.size > sizeLimit) return "";
   return await fs.readFile(file, "utf8");
 }
 
@@ -73,11 +78,11 @@ async function isExpiredHotCpuCapture(
       || !(captureTime(manifest.createdAt) <= completedAt)) return false;
     const target = manifest.target;
     if (target !== "main" && target !== "renderer") return false;
-    const artifactPattern = new RegExp(`^${target}-hot-\\d{4,}\\.(?:cpuprofile|diagnostics\\.json|trace\\.json)$|^${target}-hot-\\d{4,}-(?:start|mid|stop)\\.heapsnapshot$`);
     const artifacts = new Set<unknown>(manifest.artifacts);
     const inventory = new Set(entries);
     if (artifacts.size !== manifest.artifacts.length
-      || [...artifacts].some((entry) => typeof entry !== "string" || !artifactPattern.test(entry) || !inventory.has(entry))
+      || [...artifacts].some((entry) => typeof entry !== "string" || !entry.startsWith(`${target}-`)
+        || !HOT_CPU_ARTIFACT_NAME.test(entry) || !inventory.has(entry))
       || entries.some((entry) => !artifacts.has(entry) && entry !== "session.json" && entry !== "events.ndjson" && entry !== "samples.ndjson")) return false;
 
     const input = eventsFile.createReadStream({ start: 0, end: offset + boundary, autoClose: false });
@@ -118,8 +123,15 @@ async function completeHotCpuEventHistory(
       case "profile-start-failed":
       case "profile-stop-failed":
       case "heap-snapshot-failed":
-      case "chromium-trace-failed":
         return false;
+      case "chromium-trace-failed": {
+        // The V8 profile can finish even when optional trace export fails.
+        // The manifest comparison already rejects any leftover unregistered file.
+        const filename = detail?.filename;
+        if (typeof filename !== "string" || !filename.startsWith(`${target}-`)
+          || !HOT_CPU_ARTIFACT_NAME.test(filename) || !filename.endsWith(".trace.json") || artifacts.has(filename)) return false;
+        break;
+      }
       case "profile-started": {
         const index = detail?.index;
         if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 1) return false;
@@ -144,11 +156,67 @@ async function completeHotCpuEventHistory(
   return started && pendingProfiles.size === 0 && unconfirmedCaptures.size === 0;
 }
 
-async function captureFilesAreExpired(directory: string, entries: readonly string[], cutoff: number): Promise<boolean> {
+function directoryIdentity(stat: Stats): string {
+  return `${stat.dev}:${stat.ino}`;
+}
+
+function fileIdentity(stat: Stats): string {
+  return `${directoryIdentity(stat)}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+async function expiredFileIdentities(directory: string, entries: readonly string[], cutoff: number): Promise<Record<string, string> | undefined> {
+  const identities: Record<string, string> = {};
   for (const filename of entries) {
     const file = await fs.lstat(path.join(directory, filename));
-    if (!file.isFile() || file.size === 0 || file.mtimeMs > cutoff) return false;
+    if (!file.isFile() || file.size === 0 || file.mtimeMs > cutoff) return undefined;
+    identities[filename] = fileIdentity(file);
   }
+  return identities;
+}
+
+type ExpiryPlan = { directory: string; identity: string; files: Record<string, unknown> };
+
+async function writeExpiryPlan(destination: string, plan: ExpiryPlan): Promise<boolean> {
+  const text = JSON.stringify({ version: 1, ...plan });
+  if (Buffer.byteLength(text) > EXPIRY_PLAN_LIMIT_BYTES) return false;
+  const pending = `${destination}.${randomUUID()}.tmp`;
+  try {
+    // Publish the entire inventory before deleting the first artifact. A
+    // retry can then distinguish its own partial deletion from a partial capture.
+    await fs.writeFile(pending, text, { flag: "wx", flush: true });
+    await fs.rename(pending, destination);
+    return true;
+  } finally {
+    await fs.rm(pending, { force: true });
+  }
+}
+
+async function loadExpiryPlan(outputRoot: string, filename: string, directory: string): Promise<ExpiryPlan | undefined> {
+  const data = record(JSON.parse(await readMetadata(outputRoot, filename, EXPIRY_PLAN_LIMIT_BYTES)));
+  const files = record(data?.files);
+  return data?.version === 1 && data.directory === directory && typeof data.identity === "string" && files
+    ? { directory, identity: data.identity, files } : undefined;
+}
+
+function isOwnedCaptureFile(sessionKind: string, filename: string): boolean {
+  return sessionKind === "hot-cpu"
+    ? filename === "session.json" || filename === "events.ndjson" || filename === "samples.ndjson" || HOT_CPU_ARTIFACT_NAME.test(filename)
+    : filename === HEAP_CAPTURE_COMPLETION_FILE || filename === "main.heapsnapshot" || filename === "renderer.heapsnapshot";
+}
+
+async function finishExpiry(directory: string, sessionKind: string, stat: Stats, plan: ExpiryPlan): Promise<boolean> {
+  if (directoryIdentity(stat) !== plan.identity) return false;
+  const files = await fs.readdir(directory, { withFileTypes: true });
+  for (const file of files) {
+    if (!file.isFile() || !isOwnedCaptureFile(sessionKind, file.name) || !Object.hasOwn(plan.files, file.name)) return false;
+    const info = await fs.lstat(path.join(directory, file.name));
+    if (!info.isFile() || fileIdentity(info) !== plan.files[file.name]) return false;
+  }
+  const latest = await fs.lstat(directory);
+  if (!latest.isDirectory() || directoryIdentity(latest) !== plan.identity || latest.mtimeMs !== stat.mtimeMs) return false;
+  // Only remove files present in both the approved and the current inventory.
+  for (const file of files) await fs.rm(path.join(directory, file.name), { force: true });
+  await fs.rmdir(directory);
   return true;
 }
 
@@ -173,13 +241,36 @@ export async function pruneDiagnosticCaptures(
   }
 
   let removed = 0;
-  for (const entry of await fs.readdir(outputRoot, { withFileTypes: true })) {
-    const session = SESSION_NAME.exec(entry.name);
-    if (!entry.isDirectory() || !session) continue;
-    const directory = path.join(outputRoot, entry.name);
+  const rootEntries = new Map((await fs.readdir(outputRoot, { withFileTypes: true })).map((entry) => [entry.name, entry]));
+  const sessionNames = new Set([...rootEntries.keys()].map((name) => EXPIRY_PLAN_NAME.exec(name)?.[1] ?? name));
+  for (const name of sessionNames) {
+    const session = SESSION_NAME.exec(name);
+    if (!session) continue;
+    const directory = path.join(outputRoot, name);
+    const planFilename = `.${name}.expiry.json`;
+    const planPath = path.join(outputRoot, planFilename);
     try {
-      const stat = await fs.lstat(directory);
-      if (!stat.isDirectory() || stat.mtimeMs > cutoff) continue;
+      const planEntry = rootEntries.get(planFilename);
+      if (planEntry && !planEntry.isFile()) continue;
+      const plan = planEntry && await loadExpiryPlan(outputRoot, planFilename, directory);
+      if (planEntry && !plan) continue;
+      const stat = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!stat) {
+        if (plan) await fs.rm(planPath, { force: true });
+        continue;
+      }
+      if (!stat.isDirectory()) continue;
+      if (plan) {
+        if (await finishExpiry(directory, session[1], stat, plan)) {
+          await fs.rm(planPath, { force: true });
+          removed += 1;
+        }
+        continue;
+      }
+      if (stat.mtimeMs > cutoff) continue;
       const files = await fs.readdir(directory, { withFileTypes: true });
       const entries = files.map((file) => file.name);
       if (files.some((file) => !file.isFile())) continue;
@@ -189,19 +280,19 @@ export async function pruneDiagnosticCaptures(
           record(JSON.parse(await readMetadata(directory, HEAP_CAPTURE_COMPLETION_FILE))), entries, cutoff,
         );
       if (!expired) continue;
-      if (!await captureFilesAreExpired(directory, entries, cutoff)) continue;
-      const latest = await fs.lstat(directory);
-      if (!latest.isDirectory() || latest.ino !== stat.ino || latest.mtimeMs !== stat.mtimeMs) continue;
-      // Unlink only validated files. Never recursively delete anything placed
-      // in this directory after the inspection, even if another sweep races us.
-      for (const filename of entries) await fs.rm(path.join(directory, filename), { force: true });
-      await fs.rmdir(directory);
-      removed += 1;
+      const identities = await expiredFileIdentities(directory, entries, cutoff);
+      if (!identities) continue;
+      const approved = { directory, identity: directoryIdentity(stat), files: identities };
+      if (!await writeExpiryPlan(planPath, approved)) continue;
+      if (await finishExpiry(directory, session[1], stat, approved)) {
+        await fs.rm(planPath, { force: true });
+        removed += 1;
+      }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (error instanceof SyntaxError || code === "ENOENT" || code === "ENOTEMPTY") continue;
       if (code !== "EACCES" && code !== "EPERM" && code !== "EBUSY" && code !== "EISDIR" && code !== "ENOTDIR") throw error;
-      log.warn("diagnostic capture skipped", { directory: entry.name, code });
+      log.warn("diagnostic capture skipped", { directory: name, code });
     }
   }
   return removed;
