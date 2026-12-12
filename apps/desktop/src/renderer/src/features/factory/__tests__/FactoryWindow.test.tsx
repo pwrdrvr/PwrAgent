@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
@@ -3744,6 +3745,32 @@ it("I5: the restore closes an overlay opened during the Settings detour so the h
     expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
   });
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("I5: a StrictMode remount still applies the place main handed over on the first take", async () => {
+  // Main's takeRestore is one-shot: the first take gets the place, later ones
+  // get nothing. React runs the mount effect twice in development, so the
+  // first take's reply arrives after its effect was cleaned up; dropping it
+  // there lost the return for good.
+  let held: unknown = { projectKey: "directory:/example/birch", view: "backlog" };
+  const takeFactorySettingsRestore = vi.fn(async () => {
+    const place = held;
+    held = null;
+    return place;
+  });
+  const birchKey = birchWindowApi({ takeFactorySettingsRestore });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<StrictMode><FactoryWindow /></StrictMode>);
+  await waitFor(() => {
+    expect(takeFactorySettingsRestore.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+  await waitFor(() => {
+    expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
+  });
+  expect(JSON.parse(window.localStorage.getItem("pwragent.factory.viewPreferences")!)).toMatchObject({ scope: birchKey });
 });
 
 it("I5: coming back from Settings restores the held project and view on mount and on window focus", async () => {

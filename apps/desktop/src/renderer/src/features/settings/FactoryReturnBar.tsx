@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   describeFactoryReturn,
   FACTORY_CONNECT_TRACKER_LABELS,
@@ -22,10 +22,17 @@ export function FactoryReturnBar(props: { desktopApi?: FactoryReturnApi }) {
   const readReturn = api?.readFactorySettingsReturn;
   const onOpenSettingsRequested = api?.onOpenSettingsRequested;
   const [place, setPlace] = useState<FactoryReturnState>();
+  // Only the newest read may set the bar. Back and Stay also advance it, so a
+  // read already in flight when the place is handed back cannot restore it.
+  const readGeneration = useRef(0);
 
   const refresh = useCallback(() => {
     if (!readReturn) return;
-    void readReturn().then((next) => setPlace(next ?? undefined)).catch(() => setPlace(undefined));
+    const generation = ++readGeneration.current;
+    const apply = (next: FactoryReturnState | undefined) => {
+      if (generation === readGeneration.current) setPlace(next);
+    };
+    void readReturn().then((next) => apply(next ?? undefined)).catch(() => apply(undefined));
   }, [readReturn]);
 
   useEffect(() => {
@@ -40,7 +47,11 @@ export function FactoryReturnBar(props: { desktopApi?: FactoryReturnApi }) {
   }, [onOpenSettingsRequested, refresh]);
 
   if (!place || !api?.completeFactorySettingsReturn) return null;
-  const complete = api.completeFactorySettingsReturn;
+  const complete = (returnToFactory: boolean) => {
+    readGeneration.current += 1;
+    setPlace(undefined);
+    void api.completeFactorySettingsReturn?.(returnToFactory);
+  };
   const destination = place.step ? "Back to Factory setup" : "Back to Factory";
   const tracker = place.tracker ? FACTORY_CONNECT_TRACKER_LABELS[place.tracker] : undefined;
   return (
@@ -48,10 +59,7 @@ export function FactoryReturnBar(props: { desktopApi?: FactoryReturnApi }) {
       <button
         type="button"
         className="button button--ghost settings-factory-return__back"
-        onClick={() => {
-          setPlace(undefined);
-          void complete(true);
-        }}
+        onClick={() => complete(true)}
       >
         <ChevronLeftIcon size={14} />
         {destination}
@@ -64,10 +72,7 @@ export function FactoryReturnBar(props: { desktopApi?: FactoryReturnApi }) {
         type="button"
         className="button button--ghost settings-factory-return__dismiss"
         aria-label="Stay in Settings"
-        onClick={() => {
-          setPlace(undefined);
-          void complete(false);
-        }}
+        onClick={() => complete(false)}
       >
         <CloseIcon size={14} />
       </button>

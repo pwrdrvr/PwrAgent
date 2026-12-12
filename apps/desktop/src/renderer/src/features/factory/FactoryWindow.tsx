@@ -3242,34 +3242,41 @@ function FactoryWorkspace(props: {
   // place, so the restore closes it through the guarded close path.
   const restoreOverlayRef = useRef({ overlay: props.overlay, closeOverlay: props.closeOverlay });
   restoreOverlayRef.current = { overlay: props.overlay, closeOverlay: props.closeOverlay };
+  const applySettingsRestoreRef = useRef((_place: FactoryReturnState) => {});
+  applySettingsRestoreRef.current = (place) => {
+    if (restoreOverlayRef.current.overlay !== null) restoreOverlayRef.current.closeOverlay();
+    if (projectsRef.current.some((project) => project.key === place.projectKey)) {
+      const scope = { include: [place.projectKey], exclude: [] };
+      setScopeFilter(scope);
+      writeFactoryViewPreferences({ scope: place.projectKey, scopeFilter: scope });
+    }
+    handleSelectHomeView(place.view);
+    if (place.step) {
+      reopenSetup(place.projectKey);
+      setSelectedSetupStep(place.step);
+    }
+  };
+  // Main hands a place over only once, so a taken place is applied whenever
+  // the window is still mounted when it arrives, even if the effect that sent
+  // the take has since re-run (a StrictMode remount, a new handler identity).
+  const settingsRestoreMountedRef = useRef(false);
   useEffect(() => {
     if (!takeSettingsRestore) return;
-    let active = true;
+    settingsRestoreMountedRef.current = true;
     const restore = () => {
       void takeSettingsRestore().then((place) => {
-        if (!active || !place) return;
-        if (restoreOverlayRef.current.overlay !== null) restoreOverlayRef.current.closeOverlay();
-        if (projectsRef.current.some((project) => project.key === place.projectKey)) {
-          const scope = { include: [place.projectKey], exclude: [] };
-          setScopeFilter(scope);
-          writeFactoryViewPreferences({ scope: place.projectKey, scopeFilter: scope });
-        }
-        handleSelectHomeView(place.view);
-        if (place.step) {
-          reopenSetup(place.projectKey);
-          setSelectedSetupStep(place.step);
-        }
+        if (place && settingsRestoreMountedRef.current) applySettingsRestoreRef.current(place);
       }).catch(() => undefined);
     };
     restore();
     const unsubscribe = onSettingsRestoreReady?.(restore);
     window.addEventListener("focus", restore);
     return () => {
-      active = false;
+      settingsRestoreMountedRef.current = false;
       unsubscribe?.();
       window.removeEventListener("focus", restore);
     };
-  }, [handleSelectHomeView, onSettingsRestoreReady, reopenSetup, takeSettingsRestore]);
+  }, [onSettingsRestoreReady, takeSettingsRestore]);
 
   // I5: Connect opens the tracker's Settings section in the main window and
   // hands main the place to come back to.
