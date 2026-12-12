@@ -730,7 +730,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       localHost: localHostRef,
       ...(activeOwnerHost.local ? {} : { remoteOwner: activeOwnerHost }),
       autopilotMode: activeAutopilotSnapshot?.policy.autopilot.mode ?? "off",
-      openPrAuthority: props.openPrAuthorityForProject?.(activeLoopSnapshot.projectKey),
+      openPrAuthority: props.openPrAuthorityForProject?.(activeLoopSnapshot.projectKey)
+        ?? (activeLoopProject?.origin && !activeLoopProject.remoteOnly ? "ask" : undefined),
       deliveryLoop: {
         enrolled: loopEnrolled,
         live: loopLive,
@@ -740,7 +741,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       federationPolicy: activeFederationPolicy,
       now: Date.now(),
     });
-  }, [activeAutopilotSnapshot?.policy.autopilot.mode, activeFederationPolicy, activeLoopSnapshot, activeOwnerHost, localHostRef, loopEnrolled, loopLive, props.authority, props.openPrAuthorityForProject, wipCap]);
+  }, [activeAutopilotSnapshot?.policy.autopilot.mode, activeFederationPolicy, activeLoopProject, activeLoopSnapshot, activeOwnerHost, localHostRef, loopEnrolled, loopLive, props.authority, props.openPrAuthorityForProject, wipCap]);
 
   const deriveLandingGatesForSnapshot = useCallback((snapshot: FactoryDeliveryLoopSnapshot) => {
     const ap = resolveProjectAutopilotSnapshot(snapshot.projectKey);

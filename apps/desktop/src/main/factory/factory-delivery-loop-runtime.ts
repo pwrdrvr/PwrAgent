@@ -3978,6 +3978,7 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     if (cmd.action === "evaluate_tick") {
+      requireLease();
       // The renderer may hold a stale Todo row. Resolve selections from fresh
       // owner data instead of letting caller-supplied states override the tracker.
       const selection = cmd.issueIds ?? cmd.issues?.map((issue) => issue.id);

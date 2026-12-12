@@ -2549,7 +2549,7 @@
 
 .factory-grant-table th {
   width: 56%;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .factory-grant-table small {
