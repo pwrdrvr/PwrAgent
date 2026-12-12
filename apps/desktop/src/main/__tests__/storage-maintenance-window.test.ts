@@ -1,12 +1,15 @@
 import fc from "fast-check";
 import type { EventEmitter } from "node:events";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { StorageMaintenanceStorage } from "@pwragent/owner-core/storage-maintenance-storage";
 import type { StorageMaintenanceCommand, StorageMaintenanceStatus } from "../../shared/storage-maintenance";
 import { STORAGE_MAINTENANCE_CHANNEL } from "../../shared/storage-maintenance";
 import { app, utilityProcess } from "electron";
 import { getOwnerHostServices } from "../owner-host";
 import { createStorageMaintenanceView } from "../shell/storage-maintenance-window";
+import { createTemporaryTestDirectory } from "../shell/testing/test-harness";
 import * as storagePolicy from "@pwragent/owner-core/storage-maintenance-storage";
 
 type FakeWindow = EventEmitter & {
@@ -20,6 +23,7 @@ const fixture = vi.hoisted(() => ({
   handlers: new Map<string, (event: { sender: unknown }, command: StorageMaintenanceCommand) => Promise<StorageMaintenanceStatus>>(),
   otherInstance: false,
   hasAntigravityRollouts: false,
+  profilePath: undefined as string | undefined,
   record: { historyEnabled: true } as Record<string, unknown>,
   load: (): Promise<void> => Promise.resolve(),
   warn: vi.fn(),
@@ -52,7 +56,7 @@ vi.mock("electron", async () => {
 vi.mock("../profile", () => ({
   findLiveProfileRuntimeMarkers: () => fixture.otherInstance ? [{ processId: -1 }] : [],
   resolveActiveProfileName: () => "fixture",
-  resolveActiveProfilePath: () => "/synthetic/state.db",
+  resolveActiveProfilePath: (segment: string) => fixture.profilePath ? path.join(fixture.profilePath, segment) : "/synthetic/state.db",
 }));
 vi.mock("../acp/acp-rollout-compaction", () => ({
   hasAntigravityRolloutDirectory: () => fixture.hasAntigravityRollouts,
@@ -92,7 +96,43 @@ afterEach(() => {
   fixture.windows.length = 0; fixture.workers.length = 0; fixture.handlers.clear();
   fixture.otherInstance = false; fixture.record = { historyEnabled: true }; write.mockClear(); vi.restoreAllMocks(); vi.useRealTimers();
   fixture.hasAntigravityRollouts = false;
+  fixture.profilePath = undefined;
   fixture.load = () => Promise.resolve(); fixture.warn.mockClear();
+});
+
+it("expires completed diagnostics at startup regardless of database maintenance admission", async () => {
+  const temp = await createTemporaryTestDirectory();
+  onTestFinished(temp.cleanup);
+  fixture.profilePath = temp.path;
+  const outputRoot = path.join(temp.path, "state", "diagnostics");
+  const directoryName = "hot-cpu-2026-01-01-1200-abcdef";
+  const directory = path.join(outputRoot, directoryName);
+  const createdAt = new Date("2026-01-01T12:00:00.000Z");
+  const profileName = "renderer-hot-0001.cpuprofile";
+  const entries = {
+    "session.json": JSON.stringify({ directoryName, createdAt, outputRoot, id: "abcdef", target: "renderer", artifacts: [profileName] }),
+    "events.ndjson": [
+      { capturedAt: createdAt, type: "monitor-started" },
+      { capturedAt: createdAt, type: "profile-started", detail: { index: 1 } },
+      { capturedAt: createdAt, type: "profile-written", detail: { filename: profileName } },
+      { capturedAt: createdAt, type: "monitor-stopped" },
+    ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+    [profileName]: "fixture CPU profile",
+  };
+  await fs.mkdir(directory, { recursive: true });
+  for (const [name, data] of Object.entries(entries)) {
+    const filePath = path.join(directory, name);
+    await fs.writeFile(filePath, data);
+    await fs.utimes(filePath, createdAt, createdAt);
+  }
+  await fs.utimes(directory, createdAt, createdAt);
+
+  vi.spyOn(storage, "readBytes").mockReturnValueOnce(1024);
+  await run();
+
+  await expect(fs.readdir(outputRoot)).resolves.toEqual([]);
+  expect(fixture.windows).toHaveLength(0);
+  expect(write).not.toHaveBeenCalled();
 });
 
 it.each(["small database", "manual database"])("starts lossless rollout maintenance independently of SQLite (%s)", async (database) => {

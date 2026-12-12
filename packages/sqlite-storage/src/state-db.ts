@@ -2618,14 +2618,17 @@ export class StateDb {
   }
 
   /** Ordinary expiry is independent of optional compaction admission. */
-  startDeferredGc(intervalMs = 60 * 60 * 1000): void {
+  startDeferredGc(intervalMs = 60 * 60 * 1000, onPeriodicCleanup?: () => void): void {
     this.stopGc();
     this.initialGcTimer = setTimeout(() => {
       this.initialGcTimer = null;
       this.cleanupExpired(Date.now(), 256);
     }, 0);
     this.initialGcTimer.unref?.();
-    this.gcTimer = setInterval(() => this.cleanupExpired(Date.now(), 256), intervalMs);
+    this.gcTimer = setInterval(() => {
+      this.cleanupExpired(Date.now(), 256);
+      onPeriodicCleanup?.();
+    }, intervalMs);
     this.gcTimer.unref?.();
   }
 

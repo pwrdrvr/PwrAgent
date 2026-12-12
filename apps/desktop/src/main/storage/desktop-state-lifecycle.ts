@@ -13,9 +13,9 @@ export {
 export { SQLITE_WRITE_METRICS_ENV, SQLITE_WRITE_METRICS_FILE_ENV } from "../state/sqlite-write-metrics";
 
 /** Main owns initialization/shutdown; callers receive no store or database. */
-export function initializeDesktopState(mode: AppStateMode = "active-profile"): {
+export function initializeDesktopState(mode: AppStateMode = "active-profile", onPeriodicCleanup?: () => void): {
   autoVacuum: AutoVacuumConversion | null;
 } {
-  const { autoVacuum } = initializeAppState(mode);
+  const { autoVacuum } = initializeAppState(mode, onPeriodicCleanup);
   return { autoVacuum };
 }

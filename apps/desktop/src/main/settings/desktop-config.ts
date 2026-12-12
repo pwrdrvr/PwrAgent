@@ -261,6 +261,7 @@ export type DesktopSettingsConfig = {
     hotCpuProfilingCaptureChromiumTrace?: boolean;
     hotCpuProfilingCaptureHeapSnapshot?: boolean;
     hotCpuProfilingHeapSnapshotLimit?: number;
+    diagnosticCaptureRetentionHours?: number;
     notificationsEnabled?: boolean;
     /** Legacy location used by Token Miser development builds. */
     tokenMiserEnabled?: boolean;
@@ -2964,6 +2965,7 @@ function normalizeDesktopConfig(
       hotCpuProfilingHeapSnapshotLimit: readNumber(
         general?.hot_cpu_profiling_heap_snapshot_limit,
       ),
+      diagnosticCaptureRetentionHours: readNumber(general?.diagnostic_capture_retention_hours),
       notificationsEnabled: readBoolean(general?.notifications_enabled),
       toolOutputAlerts: {
         outputCapHitsEnabled: readBoolean(
@@ -3688,6 +3690,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     config.general?.hotCpuProfilingCaptureHeapSnapshot;
   const hotCpuProfilingHeapSnapshotLimit =
     config.general?.hotCpuProfilingHeapSnapshotLimit;
+  const diagnosticCaptureRetentionHours = config.general?.diagnosticCaptureRetentionHours;
   const confirmQuitWithInProgressThreads =
     config.general?.confirmQuitWithInProgressThreads;
   const attentionPromoteOnTurnEnd = config.general?.attentionPromoteOnTurnEnd;
@@ -3724,6 +3727,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     hotCpuProfilingCaptureChromiumTrace !== undefined ||
     hotCpuProfilingCaptureHeapSnapshot !== undefined ||
     hotCpuProfilingHeapSnapshotLimit !== undefined ||
+    diagnosticCaptureRetentionHours !== undefined ||
     confirmQuitWithInProgressThreads !== undefined ||
     attentionPromoteOnTurnEnd !== undefined ||
     pinnedThreadsOnTop !== undefined ||
@@ -3773,6 +3777,9 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     if (hotCpuProfilingHeapSnapshotLimit !== undefined) {
       pruned.general.hotCpuProfilingHeapSnapshotLimit =
         hotCpuProfilingHeapSnapshotLimit;
+    }
+    if (diagnosticCaptureRetentionHours !== undefined) {
+      pruned.general.diagnosticCaptureRetentionHours = diagnosticCaptureRetentionHours;
     }
     if (confirmQuitWithInProgressThreads !== undefined) {
       pruned.general.confirmQuitWithInProgressThreads =
