@@ -261,8 +261,82 @@ function checkProviderHeader() {
   return { checked, violations };
 }
 
+/**
+ * The open pane's heading: its help text keeps at least `minHelpWidth` (or
+ * the whole heading, when that is narrower) however many buttons the action
+ * slot carries; no button covers the title or the help text, overflows, or
+ * is hidden; and the buttons drop below the text only when they do not fit
+ * beside it.
+ */
+function checkSettingsHeading(minHelpWidth: number) {
+  const head = document.querySelector<HTMLElement>(".settings-content .settings-head");
+  if (!head) throw new Error("Settings page heading not found");
+  const text = head.querySelector<HTMLElement>(".settings-head__text")!;
+  const help = head.querySelector<HTMLElement>(".settings-head__help");
+  const action = head.querySelector<HTMLElement>(".settings-head__action");
+  const overflow = checkNoHorizontalOverflow(head, { surface: "settings-head" });
+  const hits = checkInteractiveHitTests(head, { surface: "settings-head", clipElement: head, probeCorners: true });
+  const violations: Array<InvariantViolation | { invariant: "help-readable" | "action-covers-text" | "needless-wrap"; surface: string; target: string; detail: string }> = [
+    ...overflow.violations,
+    ...hits.violations,
+  ];
+  const headWidth = head.clientWidth;
+  const helpWidth = help?.getBoundingClientRect().width ?? 0;
+  const helpMax = help ? parseFloat(getComputedStyle(help).maxWidth) : 0;
+  if (help && helpWidth + 1 < Math.min(minHelpWidth, headWidth, helpMax)) {
+    violations.push({
+      invariant: "help-readable",
+      surface: "settings-head",
+      target: describeElement(help),
+      detail: `help text is ${helpWidth.toFixed(1)}px wide in a ${headWidth}px heading`,
+    });
+  }
+  const buttons = action ? [...action.querySelectorAll<HTMLElement>("button")] : [];
+  const textParts = [...text.children] as HTMLElement[];
+  for (const button of buttons) {
+    const b = button.getBoundingClientRect();
+    for (const part of textParts) {
+      const t = part.getBoundingClientRect();
+      if (b.left < t.right && t.left < b.right && b.top < t.bottom && t.top < b.bottom) {
+        violations.push({
+          invariant: "action-covers-text",
+          surface: "settings-head",
+          target: describeElement(button),
+          detail: `button covers ${describeElement(part)}`,
+        });
+      }
+    }
+  }
+  // The buttons' one-line width, from their own boxes and the slot's gaps.
+  const wrapped = action ? action.getBoundingClientRect().top >= text.getBoundingClientRect().bottom - 1 : false;
+  if (action && wrapped) {
+    const gap = parseFloat(getComputedStyle(head).columnGap) || 0;
+    const actionGap = parseFloat(getComputedStyle(action).columnGap) || 0;
+    const oneLine = buttons.reduce((sum, button) => sum + button.getBoundingClientRect().width, 0)
+      + actionGap * Math.max(0, buttons.length - 1);
+    if (minHelpWidth + gap + oneLine + 1 < headWidth) {
+      violations.push({
+        invariant: "needless-wrap",
+        surface: "settings-head",
+        target: describeElement(action),
+        detail: `${oneLine.toFixed(1)}px of buttons dropped below the text in a ${headWidth}px heading`,
+      });
+    }
+  }
+  return {
+    violations,
+    buttons: buttons.length,
+    headWidth,
+    helpWidth,
+    hitTested: hits.checked,
+    title: head.querySelector(".settings-head__title")?.textContent ?? "",
+    wrapped,
+  };
+}
+
 declare global {
   interface Window {
+    checkSettingsHeading: typeof checkSettingsHeading;
     finishDiscovery?: () => void;
     finishRead?: () => void;
     noticeMessage?: string;
@@ -273,6 +347,7 @@ declare global {
 }
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
 window.checkProviderHeader = checkProviderHeader;
+window.checkSettingsHeading = checkSettingsHeading;
 
 // `?appearance=1`: General draws its Appearance card, which needs a live
 // appearance controller. The setters change nothing; the card is under test.
