@@ -466,9 +466,7 @@ export class ManagedReviewService {
     };
     delivery.lifecycleTurnId = lifecycleTurnId;
     if ((terminal.backend === "claude" || delivery.deliveryOrder === "ordered") && terminal.method === "turn/completed"
-      && this.context.turnState.reviewAdmissionsForThread(terminal).some(candidate =>
-        candidate.status === "scheduled"
-        && (candidate.invokingTurnId === terminal.turnId || candidate.awaitingTurnBoundary === true))) {
+      && this.context.turnState.reviewQueue.hasWaiting(terminal, terminal.turnId)) {
       // A managed review awaits its synthetic parent start, which an ordered
       // terminal holds behind itself. Claude can also rejoin the consumer
       // awaiting this terminal. Hold the FIFO until the drain can take over.
@@ -546,7 +544,7 @@ export class ManagedReviewService {
   /** Threads whose review start is preparing before backend reservation. */
   private readonly activeReviewStartThreads = new Map<string, object>();
   /** Requests already guarded by an in-progress scheduled review drain. */
-  private readonly guardedDrainReviewRequests = new WeakSet<StartReviewRequest>();
+  private readonly guardedDrainReviewRequests = new WeakMap<StartReviewRequest, { terminal?: ReviewTerminal["method"] }>();
   /** Threads currently draining deferred scheduled reviews. */
   private readonly drainingDeferredReviews = new Set<string>();
   /** Threads whose deferred drain was requested while a start or drain was in flight. */
@@ -720,6 +718,16 @@ export class ManagedReviewService {
           threadId: params.threadId,
           turnId: response.turnId,
         });
+        // A provider can finish before acknowledging the start. The original
+        // terminal ran before the rest of the FIFO knew which turn to follow.
+        const terminal = this.context.turnState.reviewStartTerminal(terminals, buildReviewSubAgentKey(
+          params.reviewBackend ?? params.backend, response.reviewThreadId, response.turnId,
+        ));
+        if (terminal) {
+          const drain = this.guardedDrainReviewRequests.get(params);
+          if (drain) drain.terminal = terminal.method;
+          else await this.releaseEarlyReviewWaiters(params, response.turnId, terminal.method);
+        }
       }
       return response;
     } catch (error) {
@@ -1752,9 +1760,7 @@ export class ManagedReviewService {
     { pendingReviewId: string; reason: string } | undefined {
     // An agent can request a review before its finding update returns. A
     // review queued separately by the operator still runs after this turn.
-    const pending = this.context.turnState.reviewAdmissionsForThread(turn).find((candidate) =>
-      candidate.invokingTurnId === turn.turnId && candidate.agentRequestKey !== undefined && candidate.status === "scheduled",
-    );
+    const pending = this.context.turnState.reviewQueue.firstScheduled(turn, turn.turnId, true);
     if (!pending) return undefined;
     void this.cancelScheduledReview(pending, REPAIR_REVIEW_REFUSAL).catch((error: unknown) => {
       backendRegistryLog.warn("Could not publish cancelled agent review", { threadId: turn.threadId, error: String(error) });
@@ -1792,12 +1798,10 @@ export class ManagedReviewService {
     // Operator reviews must own a separate receipt so a repair can cancel
     // the agent's request without dropping the operator's request too.
     const requestedByAgent = params.agentRequestKey !== undefined;
-    const existing = this.context.turnState.reviewAdmissionsForThread(params.request).find((candidate) =>
-      (candidate.agentRequestKey !== undefined) === requestedByAgent
-      && (params.idempotencyKey
-        ? candidate.idempotencyKey === params.idempotencyKey
-        : candidate.invokingTurnId === params.invokingTurnId && candidate.status === "scheduled"),
-    );
+    const queue = this.context.turnState.reviewQueue;
+    const existing = params.idempotencyKey
+      ? queue.findRequest(params.request, params.idempotencyKey, requestedByAgent)
+      : queue.firstScheduled(params.request, params.invokingTurnId, requestedByAgent);
     if (existing) return existing;
 
     const now = Date.now();
@@ -1827,21 +1831,7 @@ export class ManagedReviewService {
     turnId: string;
   }): void {
     const isRealTurn = Boolean(params.turnId) && !isPendingTurnId(params.threadId, params.turnId);
-    for (const candidate of this.context.turnState.reviewAdmissionsForThread(params)) {
-      if (candidate.status !== "scheduled") continue;
-      if (
-        candidate.invokingTurnId !== params.pendingTurnId
-        && !(isRealTurn && candidate.awaitingTurnBoundary === true)
-      ) {
-        continue;
-      }
-      const { awaitingTurnBoundary: _cleared, ...rest } = candidate;
-      this.context.turnState.setReviewAdmission({
-        ...rest,
-        invokingTurnId: params.turnId,
-        updatedAt: Date.now(),
-      });
-    }
+    this.context.turnState.reviewQueue.rebind(params, params.pendingTurnId, params.turnId, isRealTurn);
   }
 
   rebindDeferredReviewStartsForStartedTurn(params: {
@@ -1850,20 +1840,7 @@ export class ManagedReviewService {
     turnId: string;
   }): void {
     if (!params.turnId || isPendingTurnId(params.threadId, params.turnId)) return;
-    for (const candidate of this.context.turnState.reviewAdmissionsForThread(params)) {
-      if (
-        candidate.status !== "scheduled"
-        || (candidate.awaitingTurnBoundary !== true && !isPendingTurnId(params.threadId, candidate.invokingTurnId))
-      ) {
-        continue;
-      }
-      const { awaitingTurnBoundary: _cleared, ...rest } = candidate;
-      this.context.turnState.setReviewAdmission({
-        ...rest,
-        invokingTurnId: params.turnId,
-        updatedAt: Date.now(),
-      });
-    }
+    this.context.turnState.reviewQueue.rebind(params, buildPendingTurnId(params.threadId), params.turnId, true);
   }
 
   private isShuttingDownForReviewDrain(): boolean {
@@ -1905,10 +1882,7 @@ export class ManagedReviewService {
       this.pendingDeferredReviewDrains.add(key);
       return;
     }
-    const hasDeferred = this.context.turnState.reviewAdmissionsForThread(thread).some(
-      (candidate) => candidate.status === "scheduled" && candidate.awaitingTurnBoundary === true,
-    );
-    if (!hasDeferred) return;
+    if (!this.context.turnState.reviewQueue.hasWaiting(thread)) return;
     if (this.isThreadBusyOrDeferredForReviewStart(thread)) {
       const activeTurnId = this.activeRealTurnIdForThread(thread);
       if (activeTurnId) {
@@ -1931,11 +1905,7 @@ export class ManagedReviewService {
     key: string,
   ): Promise<void> {
     try {
-      const pending = this.context.turnState.reviewAdmissionsForThread(thread).filter(
-        (candidate) => candidate.status === "scheduled" && candidate.awaitingTurnBoundary === true,
-      );
-      if (pending.length === 0) return;
-      await this.drainEligibleScheduledReviews(thread, pending);
+      await this.drainEligibleScheduledReviews(thread);
     } finally {
       this.drainingDeferredReviews.delete(key);
       this.flushPendingDeferredReviewDrain(thread, key);
@@ -1944,33 +1914,10 @@ export class ManagedReviewService {
 
   private deferScheduledReviews(
     thread: { backend: AppServerBackendKind; threadId: string },
-    candidates: readonly PendingReviewStartRecord[],
     ignoringTurnId?: string,
   ): void {
     const activeTurnId = this.activeRealTurnIdForThread(thread, ignoringTurnId);
-    const now = Date.now();
-    for (const candidate of candidates) {
-      const current = this.context.turnState.reviewAdmissionsForThread(thread).find(
-        (admission) => admission.pendingReviewId === candidate.pendingReviewId,
-      );
-      if (!current || (current.status !== "scheduled" && current.status !== "starting")) continue;
-      if (activeTurnId) {
-        const { awaitingTurnBoundary: _cleared, ...rest } = current;
-        this.context.turnState.setReviewAdmission({
-          ...rest,
-          status: "scheduled",
-          invokingTurnId: activeTurnId,
-          updatedAt: now,
-        });
-      } else {
-        this.context.turnState.setReviewAdmission({
-          ...current,
-          status: "scheduled",
-          awaitingTurnBoundary: true,
-          updatedAt: now,
-        });
-      }
-    }
+    this.context.turnState.reviewQueue.rebind(thread, ignoringTurnId, activeTurnId, true);
   }
 
   async drainPendingReviewStartsForTerminalTurn(params: {
@@ -2001,14 +1948,8 @@ export class ManagedReviewService {
     method: "turn/completed" | "turn/failed" | "turn/cancelled";
   }): Promise<void> {
     if (params.method !== "turn/completed") {
-      const pending = this.context.turnState.reviewAdmissionsForThread(params).filter(
-        (candidate) => candidate.invokingTurnId === params.turnId && candidate.status === "scheduled",
-      );
-      for (const candidate of pending) {
-        const current = this.context.turnState.reviewAdmissionsForThread(params).find(
-          (admission) => admission.pendingReviewId === candidate.pendingReviewId,
-        );
-        if (current?.status !== "scheduled" || current.invokingTurnId !== params.turnId) continue;
+      for (const current of this.context.turnState.reviewQueue.scheduled(params)) {
+        if (current.invokingTurnId !== params.turnId) continue;
         await this.cancelScheduledReview(
           current,
           "The active turn did not complete successfully, so the queued review was cancelled.",
@@ -2019,27 +1960,35 @@ export class ManagedReviewService {
       );
       return;
     }
-    const pending = this.context.turnState.reviewAdmissionsForThread(params).filter(
-      (candidate) => candidate.status === "scheduled"
-        && (candidate.invokingTurnId === params.turnId || candidate.awaitingTurnBoundary === true),
-    );
-    if (pending.length === 0) {
+    if (!this.context.turnState.reviewQueue.hasWaiting(params, params.turnId)) {
       this.reviewStartFailureNotices.delete(
         buildThreadIdentityKey(params.backend, params.threadId),
       );
       return;
     }
-    await this.drainEligibleScheduledReviews(params, pending, params.turnId);
+    await this.drainEligibleScheduledReviews(params, params.turnId);
+  }
+
+  private async releaseEarlyReviewWaiters(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    turnId: string,
+    method: ReviewTerminal["method"],
+  ): Promise<void> {
+    if (method !== "turn/completed") {
+      await this.drainReviewStarts({ ...thread, turnId, method });
+    } else if (this.context.turnState.reviewQueue.hasWaiting(thread, turnId)) {
+      this.deferScheduledReviews(thread, turnId);
+      this.pendingDeferredReviewDrains.add(buildThreadIdentityKey(thread.backend, thread.threadId));
+    }
   }
 
   private async drainEligibleScheduledReviews(
     thread: { backend: AppServerBackendKind; threadId: string },
-    pending: readonly PendingReviewStartRecord[],
     drainedTurnId?: string,
   ): Promise<void> {
     if (this.isShuttingDownForReviewDrain()) return;
     if (this.isThreadBusyOrDeferredForReviewStart(thread, drainedTurnId)) {
-      this.deferScheduledReviews(thread, pending, drainedTurnId);
+      this.deferScheduledReviews(thread, drainedTurnId);
       return;
     }
     const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
@@ -2052,23 +2001,17 @@ export class ManagedReviewService {
     let deferredForBusy = false;
     try {
       try {
-        for (let index = 0; index < pending.length; index++) {
-          const candidate = pending[index]!;
-          const current = this.context.turnState.reviewAdmissionsForThread(thread).find(
-            (admission) => admission.pendingReviewId === candidate.pendingReviewId,
-          );
-          const matchesDrain = drainedTurnId !== undefined
-            ? current?.invokingTurnId === drainedTurnId || current?.awaitingTurnBoundary === true
-            : current?.awaitingTurnBoundary === true;
-          if (current?.status !== "scheduled" || !matchesDrain) continue;
+        for (const candidate of this.context.turnState.reviewQueue.scheduled(thread)) {
+          if (candidate.invokingTurnId !== drainedTurnId && !candidate.awaitingTurnBoundary) continue;
           const starting: PendingReviewStartRecord = {
-            ...current,
+            ...candidate,
             status: "starting",
             updatedAt: Date.now(),
           };
           this.context.turnState.setReviewAdmission(starting);
           let response: StartReviewResponse;
-          this.guardedDrainReviewRequests.add(starting.request);
+          const drain: { terminal?: ReviewTerminal["method"] } = {};
+          this.guardedDrainReviewRequests.set(starting.request, drain);
           try {
             response = await this.startReview(
               starting.request,
@@ -2078,7 +2021,8 @@ export class ManagedReviewService {
             );
           } catch (error) {
             if (error instanceof ThreadAlreadyActiveError) {
-              this.deferScheduledReviews(thread, [starting, ...pending.slice(index + 1)], drainedTurnId);
+              this.context.turnState.setReviewAdmission({ ...candidate, updatedAt: Date.now() });
+              this.deferScheduledReviews(thread, drainedTurnId);
               deferredForBusy = true;
               break;
             }
@@ -2151,7 +2095,7 @@ export class ManagedReviewService {
               },
             },
           });
-          // The remaining reviews wait for this review to finish.
+          if (drain.terminal) await this.releaseEarlyReviewWaiters(thread, response.turnId, drain.terminal);
           break;
         }
       } finally {
@@ -3221,9 +3165,7 @@ export class ManagedReviewService {
           return this.agentReviewRefused("review_fix_turn");
         }
         this.observeOperatorReviewInput(turn, this.host().currentTurnInputSource(turn));
-        const previous = this.context.turnState.reviewAdmissionsForThread(turn).find(
-          (item) => item.agentRequestKey !== undefined && item.idempotencyKey === idempotencyKey,
-        );
+        const previous = this.context.turnState.reviewQueue.findRequest(turn, idempotencyKey, true);
         if (previous) {
           if (previous.agentRequestKey === requestKey && previous.status === "scheduled") {
             return this.scheduledAgentReviewResult(previous);

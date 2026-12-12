@@ -465,6 +465,44 @@ describe("review Auto-fix handoff", () => {
     },
   );
 
+  it.each(["completed", "cancelled"] as const)("settles the next review when its predecessor is %s before start acknowledgement", async (outcome) => {
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "review/start"] },
+      startTurnResults: [{ threadId: thread.threadId, turnId: "author" }],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    const notices: unknown[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "thread/reviewStart/updated") notices.push(notification.params.status);
+    });
+    const starts = vi.spyOn(client, "startReview").mockImplementationOnce(async () => {
+      await client.emit(outcome === "completed" ? completed("first") : {
+        method: "turn/cancelled",
+        params: { threadId: thread.threadId, turnId: "first", turn: { id: "first", status: "cancelled" } },
+      });
+      return { threadId: thread.threadId, reviewThreadId: thread.threadId, turnId: "first" };
+    }).mockResolvedValueOnce({ threadId: thread.threadId, reviewThreadId: thread.threadId, turnId: "second" });
+    try {
+      await registry.submitTurn({ ...thread, input: [{ type: "text", text: "Author" }] });
+      for (const key of ["first", "second"]) {
+        expect(await registry.submitReview({
+          ...thread, idempotencyKey: key, target: { type: "uncommittedChanges" },
+        })).toMatchObject({ status: "scheduled" });
+      }
+      await client.emit(completed("author"));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(notices).toEqual(["started", outcome === "completed" ? "started" : "cancelled"]);
+      expect(starts).toHaveBeenCalledTimes(outcome === "completed" ? 2 : 1);
+      if (outcome === "completed") await client.emit(completed("second"));
+      expect(registry.isThreadTurnOccupied(thread)).toBe(false);
+    } finally {
+      resetReviewAutoFixArmingForTests();
+      await registry.close();
+    }
+  });
+
   it("releases a scheduled managed review, Auto-fix and the FIFO after ordered command cleanup", async () => {
     const temp = createTempStateDb("pwragent-review-cleanup-");
     db = StateDb.open(temp.dbPath);
