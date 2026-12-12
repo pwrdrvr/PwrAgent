@@ -309,9 +309,11 @@ export function FactoryPreparation(props: {
   const failedSelected = selected.filter((item) => Boolean(item.entry?.error));
   const allDefaultSelected = defaultBatch.length > 0 && defaultBatch.every((item) => Boolean(item.entry?.selected));
   const allEligibleSelected = eligible.length > 0 && selected.length === eligible.length;
-  const batchCopy = factoryBatchDispatchCopy(selected.flatMap((item) => item.next.type === "dispatch"
+  const selectedDispatches = selected.flatMap((item) => item.next.type === "dispatch"
     ? [{ action: item.next.action, target: dispatchTargetOf(item) }]
-    : []));
+    : []);
+  const selectedSteps = selectedDispatches.length;
+  const batchCopy = factoryBatchDispatchCopy(selectedDispatches);
   const batchEffectsId = useId();
 
   function update(key: string, patch: Entry) {
@@ -528,17 +530,6 @@ export function FactoryPreparation(props: {
               Select all {eligible.length}
             </button>
           ) : null}
-          <button
-            className="button button--primary"
-            type="button"
-            disabled={!selected.length}
-            aria-describedby={batchEffectsId}
-            onClick={() => void dispatch()}
-          >
-            {busy
-              ? progress ? `Sending ${progress.done} of ${progress.total}…` : "Sending…"
-              : selected.length ? batchCopy.label : "Send next steps"}
-          </button>
           {skippedDefault.length > 0 && recommended.length > 0 ? (
             <span className="factory-context factory-preparation-hint">
               Select eligible skips {skippedDefault.length} ({[...new Set(skippedDefault.map((item) => item.defaultSkipReason))].join(", ")})
@@ -653,6 +644,24 @@ export function FactoryPreparation(props: {
               </div>
             );
           })}
+        </div>
+        {/* Pinned to the bottom of the sheet: the count and the one confirm stay in reach of a long list. */}
+        <div className="factory-preparation-confirm" data-testid="factory-prepare-confirm">
+          <span className="factory-preparation-confirm__count">
+            {selected.length} of {eligible.length} {eligible.length === 1 ? "pull request" : "pull requests"} selected
+            {" · "}{selectedSteps} {selectedSteps === 1 ? "step" : "steps"} to send
+          </span>
+          <button
+            className="button button--primary"
+            type="button"
+            disabled={!selected.length}
+            aria-describedby={batchEffectsId}
+            onClick={() => void dispatch()}
+          >
+            {busy
+              ? progress ? `Sending ${progress.done} of ${progress.total}…` : "Sending…"
+              : selected.length ? batchCopy.label : "Send next steps"}
+          </button>
         </div>
       </fieldset>
     </section>

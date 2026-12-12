@@ -1,0 +1,213 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test, type Page } from "@playwright/test";
+
+/*
+ * The Factory window at 650px: every decision surface keeps its words
+ * readable and its one primary action in reach (PWR-549, P1-08 … P2-10).
+ *
+ * Oracle, per surface, measured in Chromium:
+ * - no two painted text runs draw over each other;
+ * - no text is cut off without an ellipsis;
+ * - nothing scrolls sideways;
+ * - the primary action sits inside the viewport and is the topmost element
+ *   where the operator clicks it, at the top of the details and again after
+ *   scrolling them to the end.
+ * Then axe finds no WCAG A/AA violation in the Factory window.
+ */
+
+const WIDTH = 650;
+const HEIGHT = 800;
+const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+
+async function open(page: Page, query: string) {
+  await page.setViewportSize({ width: WIDTH, height: HEIGHT });
+  await page.goto(`/factory-v3-1.html?theme=light${query}`);
+  await page.evaluate(() => window.factoryInvariants!.waitSettled());
+}
+
+async function settle(page: Page) {
+  await page.evaluate(() => window.factoryInvariants!.waitSettled());
+}
+
+/** At 650px the Queue and the detail share one column; go back to the list first. */
+async function selectRailRow(page: Page, title: string | RegExp) {
+  const back = page.getByTestId("factory-narrow-back");
+  if (await back.isVisible()) await back.click();
+  await page.locator(".factory-rail-row", { hasText: title }).first().click();
+  await settle(page);
+}
+
+async function expectSheet(page: Page, options: {
+  surface: string;
+  root: string;
+  primary: string;
+  scroller?: string;
+  ignoreTextSelector?: string;
+}) {
+  const result = await page.evaluate((opts) => window.factoryInvariants!.checkDecisionSheet(opts), options);
+  expect(result.violations, `${options.surface}: ${JSON.stringify(result.violations, null, 2)}`).toEqual([]);
+  expect(result.stats.textRuns, `${options.surface} painted no text`).toBeGreaterThan(3);
+  return result;
+}
+
+async function expectNoAxeViolations(page: Page, surface: string) {
+  const results = await new AxeBuilder({ page })
+    .include("[data-testid='factory-window']")
+    .withTags(WCAG_TAGS)
+    .analyze();
+  const violations = results.violations.map((violation) => ({
+    id: violation.id,
+    help: violation.help,
+    targets: violation.nodes.slice(0, 4).map((node) => node.target.join(" ")),
+  }));
+  expect(violations, `${surface}: ${JSON.stringify(violations, null, 2)}`).toEqual([]);
+}
+
+test.describe("Factory decision surfaces at 650px", () => {
+  test("the PR decision drawer fills the window and keeps its action pinned", async ({ page }) => {
+    await open(page, "");
+    // The narrow Factory opens on the Queue; choosing a PR opens its decision.
+    await expect(page.getByTestId("factory-queue-rail")).toBeVisible();
+    await page.locator(".factory-rail-row:has(.factory-rail-row__num) .factory-rail-row__select").first().click();
+    await settle(page);
+    const drawer = page.getByTestId("factory-decision-drawer");
+    await expect(drawer).toBeVisible();
+    await expect(page.getByTestId("factory-queue-rail")).toBeHidden();
+    // Master/detail: the detail takes the whole width, not a band under the Queue.
+    const box = await drawer.boundingBox();
+    expect(box!.width).toBeGreaterThan(WIDTH - 24);
+    await expectSheet(page, {
+      surface: "pr-decision-drawer",
+      root: "[data-testid='factory-decision-drawer']",
+      primary: "[data-testid='factory-decision-drawer'] .button--primary",
+      scroller: "[data-testid='factory-decision-drawer'] .factory-drawer-v3__scroll",
+    });
+    await expectNoAxeViolations(page, "pr-decision-drawer");
+  });
+
+  test("the Local drawer is a full-width sheet with a pinned action bar", async ({ page }) => {
+    await open(page, "&local=1");
+    await selectRailRow(page, "Stream checksum validation");
+    const drawer = page.getByTestId("factory-local-drawer");
+    await expect(drawer).toBeVisible();
+    expect((await drawer.boundingBox())!.width).toBeGreaterThan(WIDTH - 24);
+    await expectSheet(page, {
+      surface: "local-drawer",
+      root: "[data-testid='factory-local-drawer']",
+      primary: "[data-testid='factory-local-drawer'] .button--primary",
+      scroller: "[data-testid='factory-local-drawer'] .factory-drawer-v3__scroll",
+    });
+    // Back returns to the Queue, and the Queue can step to the next item.
+    await page.getByTestId("factory-narrow-back").click();
+    await expect(page.locator(".factory-rail-row").first()).toBeVisible();
+    await expect(drawer).toBeHidden();
+    await expectNoAxeViolations(page, "local-drawer");
+  });
+
+  test("stall recovery is one column with its recovery action in reach", async ({ page }) => {
+    await open(page, "&local=1&stall=1");
+    const back = page.getByTestId("factory-narrow-back");
+    if (await back.isVisible()) await back.click();
+    await page.getByTestId("factory-problem-row").first().click();
+    await settle(page);
+    await expect(page.getByTestId("factory-problem-detail")).toBeVisible();
+    await expectSheet(page, {
+      surface: "stall-recovery",
+      root: "section.factory-drawer[aria-label='Problem details']",
+      primary: "section.factory-drawer[aria-label='Problem details'] .button--primary",
+      scroller: "section.factory-drawer[aria-label='Problem details'] .factory-drawer-v3__scroll",
+    });
+    await expectNoAxeViolations(page, "stall-recovery");
+  });
+
+  test("an action receipt keeps one primary follow-up in reach", async ({ page }) => {
+    await open(page, "&local=1&receipt=failed");
+    const back = page.getByTestId("factory-narrow-back");
+    if (await back.isVisible()) await back.click();
+    await page.getByTestId("factory-receipt-card").first().click();
+    await settle(page);
+    const pane = page.getByTestId("factory-receipt-pane");
+    await expect(pane).toBeVisible();
+    await expect(page.locator("section.factory-drawer[aria-label='Action progress'] .button--primary")).toHaveCount(1);
+    await expectSheet(page, {
+      surface: "action-receipt",
+      root: "section.factory-drawer[aria-label='Action progress']",
+      primary: "section.factory-drawer[aria-label='Action progress'] .button--primary",
+      scroller: "section.factory-drawer[aria-label='Action progress'] .factory-drawer-v3__scroll",
+    });
+    await expectNoAxeViolations(page, "action-receipt");
+  });
+
+  test("batch preparation is a bounded list with a count and a pinned confirm", async ({ page }) => {
+    await open(page, "&local=1&spec=1");
+    await page.locator("[data-testid='factory-views'] [role='tab']", { hasText: "Board" }).click();
+    await settle(page);
+    await page.getByTestId("factory-board-batch").click();
+    await settle(page);
+    const sheet = page.getByTestId("factory-prepare-sheet");
+    await expect(sheet).toBeVisible();
+    await expectSheet(page, {
+      surface: "batch-preparation",
+      root: "[data-testid='factory-prepare-sheet']",
+      primary: "[data-testid='factory-prepare-sheet'] .button--primary",
+      scroller: "[data-testid='factory-prepare-sheet'] .factory-prepare-sheet__body",
+    });
+    // The pinned confirm says how much it will do before the operator commits.
+    await expect(sheet.getByTestId("factory-prepare-confirm")).toContainText(/\d+ (action|step)/);
+    await expectNoAxeViolations(page, "batch-preparation");
+  });
+
+  test("brief completion offers one primary action and a real Board link", async ({ page }) => {
+    await open(page, "");
+    await page.getByTestId("factory-new-brief").click();
+    const brief = page.getByTestId("factory-brief");
+    await brief.getByRole("textbox", { name: /What should .* deliver\?/ }).fill(
+      "Validate snapshot upload checksums while streaming, with a resumable retry.",
+    );
+    await brief.getByRole("button", { name: "Draft specification" }).click();
+    await expect(brief.getByRole("status").filter({ hasText: "Brief delivered" })).toBeVisible();
+    await settle(page);
+    await expect(brief.locator(".button--primary")).toHaveCount(1);
+    await expect(brief.locator(".button--primary")).toHaveText("Open planning thread");
+    await expect(brief.getByRole("button", { name: "View on Board" })).toBeVisible();
+    await expectSheet(page, {
+      surface: "brief-completion",
+      root: "[data-testid='factory-brief']",
+      primary: "[data-testid='factory-brief'] .button--primary",
+    });
+    await expectNoAxeViolations(page, "brief-completion");
+  });
+
+  test("director voice docks above the action bar and offers Retry while connecting", async ({ page }) => {
+    await page.clock.install();
+    await open(page, "&local=1&voice=connecting");
+    await selectRailRow(page, "Stream checksum validation");
+    await page.getByRole("button", { name: /Director voice/ }).first().click();
+    const panel = page.getByRole("region", { name: "Director voice" });
+    await expect(panel).toBeVisible();
+    await expect(panel.getByRole("button", { name: "Retry" })).toHaveCount(0);
+    await page.clock.fastForward(8_500);
+    await expect(panel.getByRole("button", { name: "Retry" })).toBeVisible();
+    await settle(page);
+    const geometry = await page.evaluate(() => {
+      const voice = document.querySelector("section[aria-label='Director voice']")!.getBoundingClientRect();
+      const bar = document.querySelector("[data-testid='factory-local-drawer'] [data-testid='factory-action-bar']")?.getBoundingClientRect();
+      return { voiceBottom: voice.bottom, voiceLeft: voice.left, voiceRight: voice.right, barTop: bar?.top ?? null };
+    });
+    expect(geometry.barTop, "action bar is mounted").not.toBeNull();
+    expect(geometry.voiceBottom).toBeLessThanOrEqual(geometry.barTop! + 0.5);
+    expect(geometry.voiceLeft).toBeGreaterThanOrEqual(0);
+    expect(geometry.voiceRight).toBeLessThanOrEqual(WIDTH);
+    await expectSheet(page, {
+      surface: "local-drawer-with-voice",
+      root: "[data-testid='factory-local-drawer']",
+      primary: "[data-testid='factory-local-drawer'] .button--primary",
+    });
+    await expectSheet(page, {
+      surface: "docked-voice",
+      root: "section[aria-label='Director voice']",
+      primary: "section[aria-label='Director voice'] button[aria-label='End director voice']",
+    });
+    await expectNoAxeViolations(page, "docked-voice");
+  });
+});

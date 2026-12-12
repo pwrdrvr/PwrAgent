@@ -1,5 +1,9 @@
+import { useRef, type KeyboardEvent } from "react";
 import { LightningIcon } from "../../icons";
+import { nextRovingIndex } from "../../lib/roving-index";
 import type { FactoryViewMode } from "./factory-view-preferences";
+
+const BOARD_LAYOUTS: readonly FactoryViewMode[] = ["kanban", "timeline"];
 
 export interface FactoryBoardBarProps {
   viewMode: FactoryViewMode;
@@ -23,6 +27,16 @@ export interface FactoryBoardBarProps {
  */
 export function FactoryBoardBar(props: FactoryBoardBarProps) {
   const { viewMode, onSelectViewMode, summary, repositorySlug, batchLabel, onOpenBatch } = props;
+  const tabRefs = useRef<Partial<Record<FactoryViewMode, HTMLButtonElement | null>>>({});
+  // A tablist holds one tab stop; the arrow keys, Home and End move it.
+  const onTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const next = nextRovingIndex(BOARD_LAYOUTS.indexOf(viewMode), BOARD_LAYOUTS.length, event.key);
+    const layout = next === undefined ? undefined : BOARD_LAYOUTS[next];
+    if (!layout) return;
+    event.preventDefault();
+    onSelectViewMode(layout);
+    tabRefs.current[layout]?.focus();
+  };
   return (
     <div className="factory-board-v3__bar">
       <div
@@ -30,11 +44,14 @@ export function FactoryBoardBar(props: FactoryBoardBarProps) {
         role="tablist"
         aria-label="Board layout"
         data-testid="factory-board-mode"
+        onKeyDown={onTabKeyDown}
       >
         <button
           type="button"
           role="tab"
+          ref={(element) => { tabRefs.current.kanban = element; }}
           aria-selected={viewMode === "kanban"}
+          tabIndex={viewMode === "kanban" ? 0 : -1}
           onClick={() => onSelectViewMode("kanban")}
         >
           Kanban
@@ -42,7 +59,9 @@ export function FactoryBoardBar(props: FactoryBoardBarProps) {
         <button
           type="button"
           role="tab"
+          ref={(element) => { tabRefs.current.timeline = element; }}
           aria-selected={viewMode === "timeline"}
+          tabIndex={viewMode === "timeline" ? 0 : -1}
           onClick={() => onSelectViewMode("timeline")}
         >
           Timeline

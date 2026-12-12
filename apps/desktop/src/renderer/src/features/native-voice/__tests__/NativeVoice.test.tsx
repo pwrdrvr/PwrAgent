@@ -7,7 +7,8 @@ import { useCallback, useState, type FormEvent } from "react";
 import type { NativeVoiceApi, NativeVoiceCapability } from "../../../../../shared/native-voice";
 import { NativeVoiceBar, NativeVoiceToggle, threadVoiceTarget, useNativeVoiceNotices } from "../NativeVoice";
 import {
-  DirectorVoiceButton, DirectorVoiceComposerToggle, DirectorVoicePanel, operatorFocusFor, toggleDirectorVoice, useDirectorVoiceShortcut,
+  DIRECTOR_VOICE_SLOW_CONNECT_MS, DirectorVoiceButton, DirectorVoiceComposerToggle, DirectorVoicePanel, operatorFocusFor, toggleDirectorVoice,
+  useDirectorVoiceShortcut,
 } from "../DirectorVoice";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { AppNoticeToast, type AppNoticeToastNotice } from "../../notifications/AppNoticeToast";
@@ -728,4 +729,41 @@ it.each([false, true])("keeps approval actionable during an audio failure (reque
     await act(async () => retire());
   }
   expect(screen.getByRole("button", { name: "Start again" })).toBeVisible();
+});
+
+// Rule (PWR-549 P2-10): a director session still connecting after 8s offers
+// Retry and Voice settings instead of an empty panel; Retry ends the stuck
+// session as "retry-button" and starts a fresh one.
+it("offers Retry and Voice settings once director voice has been connecting for 8s", async () => {
+  const f = voiceFixture();
+  // Main never answers the first start, so the session stays connecting.
+  vi.mocked(f.api.startNativeVoice).mockImplementationOnce(() => new Promise(() => {}));
+  const onOpenSettings = vi.fn();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    render(<DirectorVoicePanel api={f.api} onOpenSettings={onOpenSettings} />);
+    await act(async () => {
+      void toggleDirectorVoice(f.api, f.owner);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(["checking", "connecting"]).toContain(f.owner.getView().status);
+    const panel = directorPanel()!;
+    await act(async () => { await vi.advanceTimersByTimeAsync(DIRECTOR_VOICE_SLOW_CONNECT_MS - 1); });
+    expect(within(panel).queryByRole("button", { name: "Retry" })).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(within(panel).getByTestId("director-voice-slow")).toHaveTextContent("Still connecting.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Voice settings" }));
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+
+    const stuck = vi.mocked(f.api.startNativeVoice).mock.calls[0][0].sessionId;
+    await act(async () => {
+      fireEvent.click(within(panel).getByRole("button", { name: "Retry" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(f.api.stopNativeVoice).toHaveBeenCalledWith({ sessionId: stuck, cause: "retry-button" });
+    expect(f.api.startNativeVoice).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(f.api.startNativeVoice).mock.calls[1][0].sessionId).not.toBe(stuck);
+  } finally {
+    vi.useRealTimers();
+  }
 });

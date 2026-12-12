@@ -7037,7 +7037,12 @@
 
 .factory-prepare-sheet__body {
   overflow: auto;
-  padding: 14px 18px 18px;
+  padding: 14px 18px 0;
+}
+
+/* The pinned confirm is the sheet's last edge, so nothing scrolls under it. */
+.factory-prepare-sheet__body > .factory-preparation {
+  padding-bottom: 0;
 }
 
 .factory-ledger-summary {
@@ -7095,11 +7100,77 @@
   }
 }
 
+/* A split nobody measures stacks the Queue above the selected item. */
 @container (max-width: 760px) {
-  .factory-split {
+  .factory-split:not([data-narrow-pane]) {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 46% minmax(0, 1fr);
   }
+}
+
+/*
+ * At 760px or less the Queue and the selected item take turns in one column
+ * (master/detail): a band under the Queue left the detail too short to reach
+ * its decision. FactoryWindow sets data-narrow-pane from its measured width.
+ */
+.factory-split[data-narrow-pane] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.factory-split[data-narrow-pane="list"] > .factory-rail {
+  grid-row: 1 / -1;
+  border-right: 0;
+}
+
+.factory-split[data-narrow-pane="list"] > :not(.factory-rail),
+.factory-split[data-narrow-pane="detail"] > .factory-rail {
+  display: none;
+}
+
+.factory-narrow-detail-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+
+.factory-narrow-detail-bar__step {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.factory-narrow-detail-bar__position {
+  margin-right: 4px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A narrow decision surface pins its primary action row below the scroller. */
+.factory-drawer__actionbar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-app);
+}
+
+.factory-drawer__actionbar:empty {
+  display: none;
+}
+
+.factory-drawer__actionbar > * {
+  min-width: 0;
 }
 
 @container (max-width: 640px) {
@@ -7838,6 +7909,79 @@
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.4;
+}
+
+/* The Autopilot ladder: one row per rung, each saying what it adds. */
+.factory-ap-rungs {
+  display: grid;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-overlay-soft);
+}
+
+.factory-ap-rung {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 2px;
+  align-items: baseline;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.factory-ap-rung::before {
+  grid-row: 1;
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  margin-inline-start: 2px;
+  border-radius: 50%;
+  content: "";
+}
+
+.factory-ap-rung__label {
+  grid-column: 2;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.factory-ap-rung__change {
+  grid-column: 2;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.factory-ap-rung:hover:not([aria-checked="true"]):not([aria-disabled="true"]) {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.factory-ap-rung[aria-checked="true"] {
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+.factory-ap-rung[aria-checked="true"]::before {
+  background: var(--accent);
+}
+
+.factory-ap-rung[aria-disabled="true"] {
+  cursor: default;
+}
+
+.factory-ap-rung[aria-disabled="true"][aria-checked="true"]::before {
+  background: var(--text-secondary);
 }
 
 .factory-ap-inline-action {
