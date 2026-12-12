@@ -5,9 +5,11 @@ import type {
 } from "@pwragent/shared/contracts/backend";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
+import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
+import { RefreshIcon } from "../../icons/RefreshIcon";
 import { PendingSpinner } from "../../components/PendingSpinner";
 
-export type ProviderCatalogRefreshController = {
+type ProviderCatalogRefreshController = {
   available: boolean;
   running: boolean;
   state?: ProviderCatalogRefreshState;
@@ -38,6 +40,9 @@ export function useProviderCatalogRefresh(
     }
     stateRef.current = next;
     setState(next);
+    if (current?.runId !== next.runId || next.status !== "running") {
+      setError(undefined);
+    }
     if (
       current?.runId === next.runId
       && current.status === "running"
@@ -92,7 +97,12 @@ export function useProviderCatalogRefresh(
           accept(response.state);
         }
       },
-      (cancelError: unknown) => setError(errorMessage(cancelError)),
+      (cancelError: unknown) => {
+        const current = stateRef.current;
+        if (current?.runId === runId && current.status === "running") {
+          setError(errorMessage(cancelError));
+        }
+      },
     );
   }, [accept, desktopApi]);
 
@@ -106,59 +116,104 @@ export function useProviderCatalogRefresh(
   };
 }
 
-/**
- * The Refresh / Cancel control plus, while a run is out or after one that
- * left a provider without an answer, one row per provider.
- */
-export function ProviderCatalogRefreshControl(props: {
+function ProviderCatalogRefreshControl(props: {
   controller: ProviderCatalogRefreshController;
   disabled: boolean;
 }) {
   const { controller } = props;
-  const state = controller.state;
-  const running = controller.running;
+  return (
+    <button
+      className="button button--secondary provider-refresh-button"
+      disabled={!controller.running && (props.disabled || !controller.available)}
+      type="button"
+      onClick={controller.running ? controller.cancel : controller.start}
+    >
+      <span aria-hidden={controller.running}>
+        <RefreshIcon size={14} />
+        Refresh all providers
+      </span>
+      {controller.running ? <span>Cancel refresh</span> : null}
+    </button>
+  );
+}
+
+const IDLE_HINT = "Re-read every provider's models after you install or upgrade a CLI.";
+
+/**
+ * The model catalog bar at the top of the AI Providers page's Providers
+ * list: what the last refresh did, the Refresh all providers button, and,
+ * under them, the running count, failures and per-provider results. It sits
+ * with the providers it refreshes, so the page heading and the defaults
+ * sections above it carry no buttons.
+ */
+export function ProviderCatalogRefreshPanel(props: {
+  controller: ProviderCatalogRefreshController;
+  disabled: boolean;
+  catalogError?: string;
+  onShowNotice?: (notice: AppNoticeToastNotice) => void;
+}) {
+  const { controller, onShowNotice } = props;
+  const { state, running } = controller;
   const now = useNow(running);
   const answered = state?.providers.filter((provider) =>
     isFinished(provider.status),
   ).length ?? 0;
-  const total = state?.providers.length ?? 0;
-  const showProviders = Boolean(
-    state
-    && (running
-      || state.providers.some(
-        (provider) =>
-          provider.status === "failed" || provider.status === "cancelled",
-      )),
-  );
+  const failed = state?.providers.filter((provider) => provider.status === "failed");
+  const showProviders = running || Boolean(failed?.length)
+    || state?.providers.some((provider) => provider.status === "cancelled");
+  const failure = controller.error
+    ?? (props.catalogError ? `Could not read the model catalog: ${props.catalogError}` : undefined)
+    ?? (failed?.length ? `Refresh failed for ${failed.map((provider) => provider.label).join(", ")}.` : undefined);
+  const localError = controller.error;
+  const alertRef = useRef<HTMLParagraphElement>(null);
+  const watchedRunRef = useRef(false);
+
+  // A run can finish while the user is reading another part of the page.
+  // Only a failure this view caused or watched a run end in earns a notice:
+  // one it read on mount, from main or the catalog, waits on the page. The
+  // catalog re-read that follows a run fails a render after the run ends,
+  // so a watched run stays watched until a failure has been handled.
+  useEffect(() => {
+    if (running) {
+      watchedRunRef.current = true;
+      if (!localError) return;
+    }
+    const alert = alertRef.current;
+    const pane = alert?.closest(".settings-content");
+    if (!failure || !alert || !pane || !onShowNotice) return;
+    if (!localError && !watchedRunRef.current) return;
+    if (!running) watchedRunRef.current = false;
+    const shown = alert.getBoundingClientRect();
+    const view = pane.getBoundingClientRect();
+    if (shown.top >= view.top && shown.bottom <= view.bottom) return;
+    onShowNotice({
+      id: "provider-refresh-failure",
+      title: "Provider refresh",
+      message: failure,
+      tone: "error",
+      autoDismiss: true,
+    });
+  }, [failure, localError, onShowNotice, running]);
 
   return (
-    <>
-      <div className="settings-inline-actions">
-        {running ? (
-          <>
-            <span className="settings-pending" role="status">
+    <div className="provider-catalog">
+      <div className="provider-catalog__bar">
+        <p className="provider-catalog__status" role="status">
+          {running ? (
+            <>
               <PendingSpinner pairing="paired" size="sm" />
-              {`Refreshing… ${answered} of ${total} done`}
-            </span>
-            <button
-              className="button button--secondary"
-              type="button"
-              onClick={controller.cancel}
-            >
-              Cancel
-            </button>
-          </>
-        ) : (
-          <button
-            className="button button--secondary"
-            disabled={props.disabled || !controller.available}
-            type="button"
-            onClick={controller.start}
-          >
-            Refresh all providers
-          </button>
-        )}
+              {`Refreshing… ${answered} of ${state?.providers.length ?? 0} done`}
+            </>
+          ) : state ? summarize(state) : IDLE_HINT}
+        </p>
+        <ProviderCatalogRefreshControl
+          controller={controller}
+          disabled={props.disabled}
+        />
       </div>
+      {failure ? (
+        <p className="settings-row__error" role="alert" ref={alertRef}>{failure}</p>
+      ) : null}
       {state && showProviders ? (
         <ul className="provider-refresh" aria-label="Provider refresh">
           {running && state.phase ? (
@@ -173,15 +228,7 @@ export function ProviderCatalogRefreshControl(props: {
           ))}
         </ul>
       ) : null}
-      {state && !running && !showProviders ? (
-        <p className="settings-field__help">{summarize(state)}</p>
-      ) : null}
-      {controller.error ? (
-        <p className="settings-field__help settings-field__value--warn">
-          {controller.error}
-        </p>
-      ) : null}
-    </>
+    </div>
   );
 }
 

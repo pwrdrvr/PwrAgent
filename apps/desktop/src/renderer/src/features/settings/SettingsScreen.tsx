@@ -1827,6 +1827,7 @@ function SettingsSectionBody(props: {
 
   return (
     <ModelsSettings
+      onShowNotice={props.onShowNotice}
       cachedBackends={props.cachedBackends}
       claudeSignIn={props.claudeSignIn}
       desktopApi={props.desktopApi}

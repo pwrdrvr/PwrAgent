@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
+import type { ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
@@ -84,8 +85,66 @@ const managedRows: McpConnectionStatus[] = [
 const connections: McpConnectionStatus[] = params.get("mcp") === "rows"
   ? managedRows
   : params.get("linear") === "1" ? [linear] : [];
+const refreshFailure = params.get("refreshFailure");
+function failedRun(revision: number): ProviderCatalogRefreshState {
+  return {
+    runId: 1, revision, status: "completed", startedAt: Date.now(), finishedAt: Date.now(),
+    providers: [{ id: "codex", label: "Codex", status: "failed", error: "Discovery timed out" }],
+  };
+}
+function succeededRun(revision: number): ProviderCatalogRefreshState {
+  return {
+    runId: 1, revision, status: "completed", startedAt: Date.now(), finishedAt: Date.now(),
+    providers: [{ id: "codex", label: "Codex", status: "succeeded", modelCount: 3 }],
+  };
+}
+const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line"] as const;
 const desktopApi: DesktopApi = {
   platform: "darwin",
+  listBackends: async () => {
+    if (window.catalogFails) throw new Error("Catalog read failed");
+    return { fetchedAt: 1000, backends: [] };
+  },
+  ...(params.has("messaging") ? {
+    getMessagingPlatformStatuses: async () => platforms.map((platform) => ({
+      platform, health: "enabled", changedAt: 1000,
+    })),
+    onMessagingPlatformStatusEvent: () => () => undefined,
+  } : {}),
+  // `delayed`: main reports the failure in a broadcast once the test calls
+  // `finishDiscovery`. `persisted`: the mount read returns an earlier failed
+  // run once the test calls `finishRead`. `catalog`: the run succeeds, and the
+  // catalog re-read after it fails once the test sets `catalogFails`.
+  onProviderCatalogRefresh: (listener: (state: ProviderCatalogRefreshState) => void) => {
+    window.finishDiscovery = () => listener(
+      refreshFailure === "catalog" ? succeededRun(2) : failedRun(2),
+    );
+    return () => undefined;
+  },
+  ...(refreshFailure === "persisted" ? {
+    readProviderCatalogRefresh: async () => {
+      await new Promise<void>((resolve) => { window.finishRead = resolve; });
+      return { state: failedRun(1) };
+    },
+  } : {}),
+  startProviderCatalogRefresh: async () => {
+    if (refreshFailure === "start") throw new Error("Cannot start discovery");
+    const run = { runId: 1, revision: 1, startedAt: Date.now() };
+    if (refreshFailure === "provider") return failedRun(1);
+    return {
+      ...run, status: "running",
+      providers: [{ id: "codex", label: "Codex", status: "running" }],
+    };
+  },
+  cancelProviderCatalogRefresh: async () => {
+    if (refreshFailure === "cancel") throw new Error("Cannot stop discovery");
+    return {
+      state: {
+        runId: 1, revision: 2, status: "cancelled", startedAt: Date.now(),
+        providers: [{ id: "codex", label: "Codex", status: "cancelled" }],
+      },
+    };
+  },
   listMcpConnections: async () => ({ connections, linearPasteImages: true }),
   listMcpConnectionTools: async (request: { connectionId: string }) => ({
     connectionId: request.connectionId,
@@ -201,13 +260,129 @@ function checkMcpGatewayInvariants() {
   };
 }
 
+/**
+ * The window title bar and the Providers list's model catalog bar: nothing
+ * overflows, every control is the topmost element at its corners, and the
+ * Refresh button never covers the status line beside it.
+ */
+function checkProviderCatalog() {
+  const violations: Array<InvariantViolation | { invariant: "action-covers-text"; surface: string; target: string; detail: string }> = [];
+  let checked = 0;
+  for (const surface of [".settings-titlebar", ".settings-content .provider-catalog__bar"]) {
+    const root = document.querySelector<HTMLElement>(surface);
+    if (!root) throw new Error(`${surface} not found`);
+    const overflow = checkNoHorizontalOverflow(root, { surface });
+    const hits = checkInteractiveHitTests(root, { surface, clipElement: root, probeCorners: true });
+    violations.push(...overflow.violations, ...hits.violations);
+    checked += hits.checked;
+  }
+  const status = document.querySelector<HTMLElement>(".provider-catalog__status")!;
+  const button = document.querySelector<HTMLElement>(".provider-catalog__bar > button")!;
+  const s = status.getBoundingClientRect();
+  const b = button.getBoundingClientRect();
+  if (b.left < s.right && s.left < b.right && b.top < s.bottom && s.top < b.bottom) {
+    violations.push({
+      invariant: "action-covers-text",
+      surface: "provider-catalog__bar",
+      target: describeElement(button),
+      detail: `button covers ${describeElement(status)}`,
+    });
+  }
+  return { checked, violations };
+}
+
+/**
+ * The open pane's heading: its help text keeps at least `minHelpWidth` (or
+ * the whole heading, when that is narrower) however many buttons the action
+ * slot carries; no button covers the title or the help text, overflows, or
+ * is hidden; and the buttons drop below the text only when they do not fit
+ * beside it.
+ */
+function checkSettingsHeading(minHelpWidth: number) {
+  const head = document.querySelector<HTMLElement>(".settings-content .settings-head");
+  if (!head) throw new Error("Settings page heading not found");
+  const text = head.querySelector<HTMLElement>(".settings-head__text")!;
+  const help = head.querySelector<HTMLElement>(".settings-head__help");
+  const action = head.querySelector<HTMLElement>(".settings-head__action");
+  const overflow = checkNoHorizontalOverflow(head, { surface: "settings-head" });
+  const hits = checkInteractiveHitTests(head, { surface: "settings-head", clipElement: head, probeCorners: true });
+  const violations: Array<InvariantViolation | { invariant: "help-readable" | "action-covers-text" | "needless-wrap"; surface: string; target: string; detail: string }> = [
+    ...overflow.violations,
+    ...hits.violations,
+  ];
+  const headWidth = head.clientWidth;
+  const helpWidth = help?.getBoundingClientRect().width ?? 0;
+  // `max-width: none` parses as NaN, which would pass every width.
+  const helpMaxValue = help ? parseFloat(getComputedStyle(help).maxWidth) : 0;
+  const helpMax = Number.isFinite(helpMaxValue) ? helpMaxValue : Infinity;
+  if (help && helpWidth + 1 < Math.min(minHelpWidth, headWidth, helpMax)) {
+    violations.push({
+      invariant: "help-readable",
+      surface: "settings-head",
+      target: describeElement(help),
+      detail: `help text is ${helpWidth.toFixed(1)}px wide in a ${headWidth}px heading`,
+    });
+  }
+  const buttons = action ? [...action.querySelectorAll<HTMLElement>("button")] : [];
+  const textParts = [...text.children] as HTMLElement[];
+  for (const button of buttons) {
+    const b = button.getBoundingClientRect();
+    for (const part of textParts) {
+      const t = part.getBoundingClientRect();
+      if (b.left < t.right && t.left < b.right && b.top < t.bottom && t.top < b.bottom) {
+        violations.push({
+          invariant: "action-covers-text",
+          surface: "settings-head",
+          target: describeElement(button),
+          detail: `button covers ${describeElement(part)}`,
+        });
+      }
+    }
+  }
+  // The slot's one-line width, from its items' own boxes and its gaps. An
+  // item can be a wrapper around buttons, so count items, not buttons.
+  const wrapped = action ? action.getBoundingClientRect().top >= text.getBoundingClientRect().bottom - 1 : false;
+  if (action && wrapped) {
+    const gap = parseFloat(getComputedStyle(head).columnGap) || 0;
+    const actionGap = parseFloat(getComputedStyle(action).columnGap) || 0;
+    const items = [...action.children] as HTMLElement[];
+    const oneLine = items.reduce((sum, item) => sum + item.getBoundingClientRect().width, 0)
+      + actionGap * Math.max(0, items.length - 1);
+    if (minHelpWidth + gap + oneLine + 1 < headWidth) {
+      violations.push({
+        invariant: "needless-wrap",
+        surface: "settings-head",
+        target: describeElement(action),
+        detail: `${oneLine.toFixed(1)}px of actions dropped below the text in a ${headWidth}px heading`,
+      });
+    }
+  }
+  return {
+    violations,
+    buttons: buttons.length,
+    headWidth,
+    helpWidth,
+    hitTested: hits.checked,
+    title: head.querySelector(".settings-head__title")?.textContent ?? "",
+    wrapped,
+  };
+}
+
 declare global {
   interface Window {
+    checkSettingsHeading: typeof checkSettingsHeading;
+    catalogFails?: boolean;
+    finishDiscovery?: () => void;
+    finishRead?: () => void;
+    noticeMessage?: string;
+    checkProviderCatalog: typeof checkProviderCatalog;
     mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
     settingsNavFixture?: { selectSection: (section: SettingsSection) => void };
   }
 }
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
+window.checkProviderCatalog = checkProviderCatalog;
+window.checkSettingsHeading = checkSettingsHeading;
 
 // `?appearance=1`: General draws its Appearance card, which needs a live
 // appearance controller. The setters change nothing; the card is under test.
@@ -241,6 +416,7 @@ function renderSection(section: SettingsSection | null) {
       desktopApi={section ? desktopApi : undefined}
       initialSection={section ?? undefined}
       settings={settings}
+      onShowNotice={(notice) => { window.noticeMessage = notice.message; }}
       onClose={() => undefined}
     />,
   );
