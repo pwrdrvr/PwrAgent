@@ -387,6 +387,93 @@ describe("resource checkout experimental gate", () => {
       .toMatchObject({ state: "ended" });
   });
 
+  it.each(["native", "mcp"] as const)("enables checkout on the next turn of an already running stock %s thread", async (transport) => {
+    let enabled = false;
+    const codexClient = new MockBackendClient({ threads: [], serverCapabilities: {} });
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(), resolveCodexAgentToolsMcp: () => transport === "mcp",
+    });
+    const clients: McpClient[] = [];
+    onTestFinished(async () => {
+      for (const client of clients) await client.close();
+      await registry.close();
+    });
+    const handler = vi.fn(async () => [{ resourceId: "machine:fixture:cpu" }]);
+    registry.setResourceCheckoutHandler(handler, undefined, () => enabled);
+    const identity = await registry.startThread({ backend: "codex", cwd: os.tmpdir() });
+    const { threadId } = identity;
+    const start = async () => {
+      const { turnId } = await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Render" }] });
+      await registry.publishLocalEvent({
+        backend: "codex", notification: { method: "turn/started", params: { threadId, turnId, turn: { id: turnId } } },
+      });
+      return turnId;
+    };
+    const connect = async () => {
+      const servers = (codexClient.lastStartTurnParams?.config?.mcp_servers ?? {}) as Record<string, unknown>;
+      const name = Object.keys(servers).find(id => id.startsWith("pwragent_apps_"));
+      expect(name).toBeDefined();
+      const server = servers[name!] as { url: string; http_headers: Record<string, string> };
+      const client = new McpClient({ name: "codex-toggle", version: "1.0.0" });
+      clients.push(client);
+      await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: server.http_headers } }));
+      return client;
+    };
+    const first = await start();
+    if (transport === "mcp") {
+      const client = await connect();
+      expect((await client.listTools()).tools.some(tool => tool.name.startsWith("resource_checkout_"))).toBe(false);
+    } else {
+      const delivered = flattenTools(codexClient.lastStartThreadParams?.dynamicTools as DynamicToolSpec[]);
+      expect(delivered.some(tool => tool.name.startsWith("resource_checkout_"))).toBe(false);
+      expect(codexClient.lastStartTurnParams?.config?.mcp_servers).toBeUndefined();
+    }
+    await emitCompletedTurn(registry, "codex", threadId, first);
+    enabled = true;
+    const second = await start();
+    // A subscribed stock session ignores overrides until it is unloaded and resumed.
+    expect(codexClient.lastStartTurnParams?.reloadThreadForMcpConfig).toBe("if_supported");
+    expect(codexClient.lastStartTurnParams?.dynamicTools).toBeUndefined();
+    const client = await connect();
+    const tools = (await client.listTools()).tools.map(tool => tool.name);
+    expect(tools.filter(name => name.startsWith("resource_checkout_")).sort()).toEqual([...RESOURCE_CHECKOUT_TOOLS].sort());
+    const invoke = (name: string) => client.callTool({ name, arguments: {}, _meta: { threadId } });
+    if (transport === "native") {
+      expect(tools).toHaveLength(RESOURCE_CHECKOUT_TOOLS.length);
+      expect((await invoke("list_reviews")).isError).toBe(true);
+      expect(codexClient.lastStartTurnParams?.additionalContext?.pwragent_capabilities?.value).toContain("resource_checkout_discover");
+    }
+    expect((await invoke("resource_checkout_discover")).isError).not.toBe(true);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await emitCompletedTurn(registry, "codex", threadId, second);
+    await start();
+    expect(codexClient.lastStartTurnParams?.reloadThreadForMcpConfig).toBeUndefined();
+    enabled = false;
+    expect((await invoke("resource_checkout_discover")).isError).toBe(true);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect((await client.listTools()).tools.some(tool => tool.name.startsWith("resource_checkout_"))).toBe(false);
+  });
+
+  it("defers a supplemental checkout catalog until the stock thread can resume", async () => {
+    const client = new MockBackendClient({ threads: [], serverCapabilities: {} });
+    let pending = true;
+    Object.assign(client, { hasPendingFirstTurn: () => pending });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    let enabled = false;
+    registry.setResourceCheckoutHandler(async () => [], undefined, () => enabled);
+    const { threadId } = await registry.startThread({ backend: "codex", cwd: os.tmpdir() });
+    enabled = true;
+    const start = () => registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Render" }] });
+    const first = await start();
+    expect(client.lastStartTurnParams?.reloadThreadForMcpConfig).toBeUndefined();
+    expect(client.lastStartTurnParams?.config?.mcp_servers).toBeUndefined();
+    await emitCompletedTurn(registry, "codex", threadId, first.turnId);
+    pending = false;
+    await start();
+    expect(client.lastStartTurnParams?.reloadThreadForMcpConfig).toBe("if_supported");
+  });
+
   it("publishes and checks out a new resource through the running Codex thread's HTTP MCP registration", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "checkout-mcp-"));
     const machineId = "mach_00000000-0000-4000-8000-000000000001";
@@ -407,11 +494,11 @@ describe("resource checkout experimental gate", () => {
       vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });
     });
+    let enabled = false;
     const service = await initializeResourceCheckouts({
       resourceCheckoutInstanceId: () => "studio", resourceCheckoutPeers: () => new Map(),
       setResourceCheckoutHandler() {}, setFactoryCpuHandler() {}, onPeerStatusChanged: () => () => {},
-    } as unknown as Parameters<typeof initializeResourceCheckouts>[0], undefined, false);
-    let enabled = true;
+    } as unknown as Parameters<typeof initializeResourceCheckouts>[0], undefined, false, undefined, () => enabled);
     registry.setResourceCheckoutHandler(createResourceCheckoutToolHandler(service), undefined, () => enabled);
     const { threadId } = await registry.startThread({ backend: "codex", cwd: root });
     const { turnId } = await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Render" }] });
@@ -422,6 +509,8 @@ describe("resource checkout experimental gate", () => {
     const name = Object.keys(servers).find((id) => id.startsWith("pwragent_apps_"))!;
     const server = servers[name] as { url: string; http_headers: Record<string, string> };
     await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: server.http_headers } }));
+    expect((await client.listTools()).tools.map((tool) => tool.name)).not.toContain("resource_checkout_publish");
+    enabled = true;
     expect((await client.listTools()).tools.map((tool) => tool.name)).toContain("resource_checkout_publish");
     const call = async (name: string, args: Record<string, unknown>) => {
       const result = await client.callTool({ name, arguments: args, _meta: { threadId } });

@@ -6449,6 +6449,7 @@ describe("DesktopSettingsService", () => {
     expect(service.resolveResourceCheckoutsEnabled()).toBe(false);
     for (const enabled of [true, false, true]) {
       await service.writeConfigPatchTargeted({ experimental: { resourceCheckoutsEnabled: enabled } });
+      expect(service.resolveResourceCheckoutsEnabled()).toBe(enabled);
       const reopened = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
       expect((await reopened.readSettingsProjection()).experimental.resourceCheckoutsEnabled).toEqual({
         value: enabled,

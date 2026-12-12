@@ -1909,6 +1909,7 @@ export class MockBackendClient {
     config?: CodexThreadForkParams["config"];
   };
   lastStartTurnParams?: {
+    reloadThreadForMcpConfig?: true | "if_supported";
     additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
     rootTurnId?: string;

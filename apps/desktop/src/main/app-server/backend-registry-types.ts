@@ -227,6 +227,7 @@ export type BackendClient = {
   close(): Promise<void>;
   getInitializeResult(): Promise<InitializeResult>;
   readServerCapabilities?(): Promise<CodexServerCapabilities>;
+  hasPendingFirstTurn?: CodexAppServerClient["hasPendingFirstTurn"];
   readThreadGoal?: CodexAppServerClient["readThreadGoal"];
   setThreadGoal?: CodexAppServerClient["setThreadGoal"];
   clearThreadGoal?: CodexAppServerClient["clearThreadGoal"];
@@ -434,7 +435,7 @@ export type BackendClient = {
     defaultModeRequestUserInput?: boolean;
     dynamicTools?: CodexDynamicToolSpec[];
     requireThreadResume?: boolean;
-    reloadThreadForMcpConfig?: true;
+    reloadThreadForMcpConfig?: true | "if_supported";
     pwrdrvrTokenMiser?: CodexPwrdrvrTokenMiserActivation | null;
   }): Promise<{
     threadId: string;

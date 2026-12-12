@@ -28,6 +28,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   readAppServerExecutable: "primary",
   hasAppServerProcess: "primary",
   threadDependsOnAppServer: "primary",
+  hasPendingFirstTurn: "primary",
   releaseThread: "primary",
   retireAppServerWhenIdle: "primary",
   inspectAppServerSilentWatchdog: "primary",
@@ -352,6 +353,11 @@ export function createProviderRuntimeClient(
         || typeof Reflect.get(target, property, target) !== "function") return Reflect.get(target, property, target);
       const method = property as Method;
       const route = ROUTES[method];
+      if (method === "hasPendingFirstTurn") return (threadId: string) => {
+        const provider = providerForThread(threadId);
+        const runtime = provider ? runtimes.get(provider) : primary;
+        return runtime?.hasPendingFirstTurn(threadId) ?? false;
+      };
       if (method === "isDirectorWorker") return (threadId: string) =>
         primary.isDirectorWorker(threadId) || [...runtimes.values()].some((client) => client.isDirectorWorker(threadId));
       if (route === "provider") return providerForThread;

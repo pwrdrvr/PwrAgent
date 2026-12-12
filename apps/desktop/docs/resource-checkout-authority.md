@@ -185,8 +185,17 @@ Codex keeps the transport selected at thread creation. With **PwrAgent Tools
 via MCP**, use the thread's registered `pwragent_apps_…` server and its
 actual tool names. In Code Mode, inspect the host's tool declarations before
 invoking a name. Native dynamic-tool search returns `pwragent__…` names.
-Changing the MCP preference does not migrate older threads. If an older
-client cannot refresh declarations, start a new thread on the owner.
+Changing the MCP preference does not migrate older threads.
+
+Enable **Federation resources** on the thread owner. For a mounted thread,
+the viewer's setting controls only its own local threads. The running MCP
+server honors the change on the next tool listing. If Codex cached an older
+list, send a new turn once the thread is idle. PwrAgent refreshes that
+session when Codex can resume it. Stock Codex cannot resume a new thread
+before its first turn. A frozen native thread can receive a supplemental
+checkout-only MCP registration with the same owner policy. Its native
+search still reports only the native catalog. If the server cannot reload an
+idle session, a new thread gets the current tools. No profile restart is needed.
 
 ### Storage and peer visibility
 

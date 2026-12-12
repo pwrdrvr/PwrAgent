@@ -745,7 +745,8 @@ export function createCodexAppServerGenerationPool(
       };
       if (method === "getSubscribedThreadCount") return () =>
         serving().reduce((total, generation) => total + generation.client.getSubscribedThreadCount(), 0);
-      if (route === "provider" || route === "reportedProvider" || method === "threadDependsOnAppServer") {
+      if (route === "provider" || route === "reportedProvider" || method === "threadDependsOnAppServer"
+        || method === "hasPendingFirstTurn") {
         return (threadId: string) => {
           const owner = owners.get(threadId);
           return invoke((owner && owner.state !== "exited" ? owner : current).client, method, [threadId]);

@@ -235,12 +235,14 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
     try {
       if (origin === "fork") await client.forkThread({ threadId: "source" });
       else await client.startThread({ cwd: thread.cwd });
+      expect(client.hasPendingFirstTurn(thread.id)).toBe(true);
       const config = { "hooks.state": { owned: { enabled: true } } };
       if (action === "review") {
         await client.startReview({ threadId: thread.id, target: { type: "uncommittedChanges" }, config });
       } else {
         await client.startTurn({ threadId: thread.id, input: [{ type: "text", text: "Continue" }], config });
       }
+      if (action === "reply") expect(client.hasPendingFirstTurn(thread.id)).toBe(false);
       const work = action === "review" ? "review/start" : "turn/start";
       const lifecycle = requests.filter(({ method }) => ["hooks/list", "thread/unsubscribe", "thread/resume", work].includes(method));
       if (origin === "fork") {
@@ -252,6 +254,22 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it("keeps an ordinary turn usable if Codex cannot refresh optional checkout tools", async () => {
+    const thread = { id: "stock", cwd: "/repo", status: { type: "idle" } };
+    const { client, requests } = createFakeCodexClient((method) => {
+      if (method === "thread/unsubscribe") throw { code: -32601, message: "Method not found" };
+      if (method === "thread/resume") return { thread };
+      if (method === "turn/start") return { turn: { id: "ordinary" } };
+      return {};
+    });
+    try {
+      await expect(client.startTurn({
+        threadId: thread.id, input: [{ type: "text", text: "Continue" }], reloadThreadForMcpConfig: "if_supported",
+      })).resolves.toMatchObject({ turnId: "ordinary" });
+      expect(requests.filter(({ method }) => method === "turn/start")).toHaveLength(1);
+    } finally { await client.close(); }
   });
 
   it.each(["unsubscribed", "notLoaded", "notSubscribed", "unsupported"])("requires unload evidence for a required MCP reload (%s)", async (release) => {
