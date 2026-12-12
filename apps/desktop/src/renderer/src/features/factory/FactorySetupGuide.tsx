@@ -1,6 +1,7 @@
 import { WorktreePoolSizeStepper } from "./FactoryWarmWorktreePool";
 import { FactoryAtlassianSetupScope, type AtlassianScopeSelection } from "./FactoryAtlassianScope";
 import type { FactoryAtlassianPrdScope } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryConnectTracker } from "@pwragent/shared/factory-settings-return";
 import { FactoryLinearScopeFields, FactoryLinearScopeWarning, isWholeTeamScope, useLinearScopeOptions, type LinearScopeSelection } from "./FactoryLinearScope";
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
@@ -459,6 +460,15 @@ export interface FactorySetupStepPaneProps {
   onSaveAuthority: (params: { wipCap: number; mode: "off" | "observe" | "semi_auto"; loopLive: boolean; openPrAuthority?: FactoryOpenPrAuthority }) => void;
   onCopyDiagnostics?: (text: string) => void;
   onOpenFullLog?: (logRef?: string) => void;
+  /** Opens the Settings section that connects `tracker`, with a way back here. */
+  onConnectTracker?: (tracker: FactoryConnectTracker) => void;
+}
+
+/** The tracker a Connect button sets up for an intake option, if it has one. */
+function connectTrackerFor(kind: FactorySetupIntakeOption["kind"]): FactoryConnectTracker | undefined {
+  if (kind === "linear" || kind === "atlassian") return kind;
+  if (kind === "github") return "github";
+  return undefined;
 }
 
 const LADDER_RUNGS: readonly {
@@ -739,9 +749,30 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
             </ul>
           ) : null}
           {unconnectedIntake.length ? (
-            <p className="factory-field__help" data-testid="factory-intake-unconnected">
-              {formatUnconnectedIntake(unconnectedIntake)} Connect a tracker in Settings to pull its work here.
-            </p>
+            <div className="factory-intake-unconnected">
+              <p className="factory-field__help" data-testid="factory-intake-unconnected">
+                {formatUnconnectedIntake(unconnectedIntake)} Connect a tracker in Settings to pull its work here.
+              </p>
+              {props.onConnectTracker ? (
+                <div className="factory-intake-unconnected__actions">
+                  {unconnectedIntake.flatMap((source) => {
+                    const tracker = connectTrackerFor(source.kind);
+                    if (!tracker) return [];
+                    return [
+                      <button
+                        key={source.id}
+                        type="button"
+                        className="button button--secondary"
+                        data-testid={`factory-connect-${tracker}`}
+                        onClick={() => props.onConnectTracker?.(tracker)}
+                      >
+                        Connect {source.label}
+                      </button>,
+                    ];
+                  })}
+                </div>
+              ) : null}
+            </div>
           ) : null}
         </div>
 

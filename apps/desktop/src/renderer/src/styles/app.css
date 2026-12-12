@@ -17438,6 +17438,45 @@ button.stack-display__thread,
   color: var(--text-muted);
 }
 
+/* Factory's Connect → Settings detour (I5): the way back sits directly under
+   the title bar, full width, on the warm accent tint. */
+.settings-factory-return {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px 10px 4px 6px;
+  border-bottom: 1px solid var(--accent-border-soft);
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+
+.settings-factory-return__back {
+  flex: 0 0 auto;
+  gap: 6px;
+  color: var(--accent);
+  font-weight: var(--font-weight-medium);
+}
+
+.settings-factory-return__place {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-factory-return__dismiss {
+  flex: 0 0 auto;
+  min-width: 24px;
+  padding: 4px;
+  color: var(--text-muted);
+}
+
+
 .settings-titlebar__eyebrow {
   flex: 0 0 auto;
   color: var(--accent);

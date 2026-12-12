@@ -238,25 +238,13 @@
   color: var(--success-text);
 }
 
-.factory-fleet-health__seg[data-state="stale"] svg,
-.factory-fleet-health__seg[data-state="stale"] .factory-fleet-health__n {
+.factory-fleet-health__seg[data-state="needs-you"] svg,
+.factory-fleet-health__seg[data-state="needs-you"] .factory-fleet-health__n {
   color: var(--status-warning-text);
 }
 
-.factory-fleet-health__seg[data-state="stuck"] svg,
-.factory-fleet-health__seg[data-state="stuck"] .factory-fleet-health__n,
-.factory-fleet-health__seg[data-state="refinery"] svg {
-  color: var(--danger-text);
-}
-
-.factory-fleet-health__seg[data-state="refinery-paused"] svg {
-  color: var(--status-warning-text);
-}
-
-.factory-fleet-health__seg[data-state="refinery"] .factory-fleet-health__w,
-.factory-fleet-health__seg[data-state="refinery-paused"] .factory-fleet-health__w {
-  color: var(--text-primary);
-  font-weight: 600;
+.factory-fleet-health__seg[data-state="needs-you-none"] svg {
+  color: var(--text-muted);
 }
 
 /* Shared toolbar popover shell */
@@ -303,8 +291,7 @@
   list-style: none;
 }
 
-.factory-fleet-health__list li,
-.factory-fleet-health__refinery {
+.factory-fleet-health__list li {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) 64px;
   align-items: start;
@@ -318,17 +305,8 @@
   background: var(--surface-overlay-soft);
 }
 
-.factory-fleet-health__list .factory-mark,
-.factory-fleet-health__refinery .factory-mark {
+.factory-fleet-health__list .factory-mark {
   margin-top: 3px;
-}
-
-.factory-fleet-health__refinery {
-  grid-template-columns: 16px minmax(0, 1fr);
-  margin-top: 6px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border-subtle);
-  border-radius: 0;
 }
 
 .factory-fleet-health__who {
@@ -396,6 +374,61 @@
   gap: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
+}
+
+.factory-fleet-health__phead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.factory-fleet-health__ptitle {
+  display: grid;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.factory-fleet-health__summary {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.factory-fleet-health__section {
+  padding-top: 8px;
+}
+
+.factory-fleet-health__list li.factory-fleet-health__more {
+  display: block;
+  min-height: 0;
+  padding: 2px 8px 2px 32px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.factory-fleet-health__list li[data-state="held"] {
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  background: var(--surface-overlay-soft);
+}
+
+.factory-fleet-health__list li.factory-fleet-health__recovery,
+.factory-fleet-health__list li[data-state="watching"] {
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.factory-fleet-health__list--secondary li:not(.factory-fleet-health__more) {
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  min-height: 36px;
+}
+
+.factory-fleet-health__note {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 /* ---------------------------------------------------------------- read health */
@@ -833,6 +866,17 @@
 .factory-field__help code {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.factory-intake-unconnected {
+  display: grid;
+  gap: 8px;
+}
+
+.factory-intake-unconnected__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .factory-intake-sources {
@@ -2396,12 +2440,15 @@
     background: var(--warning-surface);
   }
 
-  .factory-fleet-health[data-problems="true"] .factory-fleet-health__seg[data-state="working"] {
-    display: none;
-  }
-
-  .factory-fleet-health:not([data-problems="true"]) .factory-fleet-health__seg[data-state="working"] .factory-fleet-health__w {
-    display: none;
+  /* Keep both counts; the words stay in the accessible name but leave the pill. */
+  .factory-fleet-health .factory-fleet-health__w {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 

@@ -238,8 +238,15 @@ export function FactoryDeliveryLoopSafeguards(props: {
   expanded: boolean;
   onToggle: () => void;
   onCommand?: (command: FactoryDeliveryLoopCommand) => Promise<DeliveryLoopCommandResult>;
+  /**
+   * `panel` renders inside the Backlog's safeguards slideover: always open,
+   * without its own disclosure button (the slideover owns open and close).
+   */
+  presentation?: "inline" | "panel";
 }) {
-  const { snapshot, onCommand, expanded, onToggle } = props;
+  const { snapshot, onCommand, onToggle } = props;
+  const panel = props.presentation === "panel";
+  const expanded = panel || props.expanded;
   const { config, lastTick } = snapshot;
   const disabled = props.busy || !onCommand;
   const bodyId = useId();
@@ -365,9 +372,13 @@ export function FactoryDeliveryLoopSafeguards(props: {
   }
 
   return (
-    <div className="factory-loop-guard" data-testid="factory-delivery-loop-safeguards">
+    <div
+      className="factory-loop-guard"
+      data-testid="factory-delivery-loop-safeguards"
+      data-presentation={panel ? "panel" : undefined}
+    >
       <div className="factory-loop-guard__head">
-        <h3>Safeguards</h3>
+        {panel ? null : <h3>Safeguards</h3>}
         <span>
           Pre-flight {config.preflightEnabled ? "on" : "off"} · {trustSummary}
         </span>
@@ -383,16 +394,18 @@ export function FactoryDeliveryLoopSafeguards(props: {
             <span className="factory-dl-chip__text">{disarmedCount} auto-merge disarmed</span>
           </span>
         ) : null}
-        <button
-          type="button"
-          className="button button--ghost factory-btn--sm"
-          aria-expanded={expanded}
-          aria-controls={bodyId}
-          aria-label={expanded ? "Hide safeguards" : "Safeguards details"}
-          onClick={toggleExpanded}
-        >
-          {expanded ? "Hide" : "Details"}
-        </button>
+        {panel ? null : (
+          <button
+            type="button"
+            className="button button--ghost factory-btn--sm"
+            aria-expanded={expanded}
+            aria-controls={bodyId}
+            aria-label={expanded ? "Hide safeguards" : "Safeguards details"}
+            onClick={toggleExpanded}
+          >
+            {expanded ? "Hide" : "Details"}
+          </button>
+        )}
       </div>
 
       {expanded ? (

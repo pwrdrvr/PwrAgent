@@ -174,6 +174,8 @@ import {
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
+  FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
@@ -3282,6 +3284,26 @@ const desktopApi = Object.freeze({
   ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
     ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
+  openFactoryTrackerSettings: (
+    request: import("@pwragent/shared/factory-settings-return").FactoryOpenTrackerSettingsRequest,
+  ): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL, request),
+  readFactorySettingsReturn: (): Promise<
+    import("@pwragent/shared/factory-settings-return").FactoryReturnState | null
+  > => ipcRenderer.invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL),
+  completeFactorySettingsReturn: (returnToFactory: boolean): Promise<void> =>
+    ipcRenderer.invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, returnToFactory),
+  takeFactorySettingsRestore: (): Promise<
+    import("@pwragent/shared/factory-settings-return").FactoryReturnState | null
+  > => ipcRenderer.invoke(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL),
+  onFactorySettingsRestoreReady: (callback: () => void): (() => void) => {
+    const listener = (): void => {
+      callback();
+    };
+    ipcRenderer.on(FACTORY_SETTINGS_RESTORE_READY_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FACTORY_SETTINGS_RESTORE_READY_CHANNEL, listener);
+    };
+  },
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
   onFactoryUiCommand: (

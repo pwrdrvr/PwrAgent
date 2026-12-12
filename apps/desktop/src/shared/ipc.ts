@@ -1209,6 +1209,16 @@ export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch"
 export const FACTORY_REMOTE_PR_SEARCH_CHANNEL = "factory:searchRemotePullRequests";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
+/** Factory window → main: open the Settings section that connects a tracker, holding Factory's place. */
+export const FACTORY_OPEN_TRACKER_SETTINGS_CHANNEL = "factory:openTrackerSettings";
+/** Main window → main: the Factory place the Settings "Back to Factory" bar returns to, if any. */
+export const FACTORY_READ_SETTINGS_RETURN_CHANNEL = "factory:readSettingsReturn";
+/** Main window → main: return to Factory (`true`) or forget the way back (`false`). */
+export const FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL = "factory:completeSettingsReturn";
+/** Factory window → main: the place to restore after a Settings detour, exactly once. */
+export const FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL = "factory:takeSettingsRestore";
+/** Main → an already-open Factory window: a Settings place is ready to take (raising a window fires no focus event). */
+export const FACTORY_SETTINGS_RESTORE_READY_CHANNEL = "factory:settingsRestoreReady";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
 export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
 export const FACTORY_UI_COMMAND_CHANNEL = "factory:uiCommand";
