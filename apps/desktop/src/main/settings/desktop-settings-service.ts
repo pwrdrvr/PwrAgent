@@ -1595,49 +1595,7 @@ export class DesktopSettingsService {
         },
       },
       federation: {
-        mode: this.resolveFederationMode(config.federation?.mode),
-        memberRole: this.resolveFederationMemberRole(config.federation?.memberRole),
-        instanceLabel: this.resolveConfigString(config.federation?.instanceLabel),
-        instanceNotes: this.resolveConfigString(config.federation?.instanceNotes),
-        listenHost: this.resolveConfigStringWithDefault(
-          config.federation?.listenHost,
-          "127.0.0.1",
-        ),
-        listenPort: this.resolveConfigNumber(config.federation?.listenPort, 47830),
-        compressionEnabled: this.resolveConfigBoolean(
-          config.federation?.compressionEnabled,
-          true,
-        ),
-        allowRemoteShells: this.resolveConfigBoolean(config.federation?.allowRemoteShells, true),
-        allowPortForwarding: this.resolveConfigBoolean(config.federation?.allowPortForwarding, false),
-        allowFilePush: this.resolveConfigBoolean(config.federation?.allowFilePush, false),
-        allowFilePull: this.resolveConfigBoolean(config.federation?.allowFilePull, false),
-        allowFilePullOutsideThreadDirectories: this.resolveConfigBoolean(config.federation?.allowFilePullOutsideThreadDirectories, false),
-        filePushDirectory: this.resolveConfigString(config.federation?.filePushDirectory),
-        publicUrl: this.resolveConfigString(config.federation?.publicUrl),
-        gatewayUrl: this.resolveConfigString(config.federation?.gatewayUrl),
-        gatewayEndpoints: this.resolveFederationEndpointList(
-          config.federation?.gatewayEndpoints,
-          config.federation?.gatewayUrl,
-        ),
-        advertisedEndpoints: this.resolveFederationEndpointList(
-          config.federation?.advertisedEndpoints,
-        ),
-        cloudflareEndpoint: this.resolveConfigString(
-          config.federation?.cloudflareEndpoint,
-        ),
-        cloudflareMtlsEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareMtlsEnabled,
-          false,
-        ),
-        cloudflareAccessServiceAuthEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareAccessServiceAuthEnabled,
-          false,
-        ),
-        cloudflareAccessOAuthEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareAccessOAuthEnabled,
-          false,
-        ),
+        ...this.resolveFederationSettings(config.federation),
         instancePrivateKey: federationInstancePrivateKey,
         noiseStaticPrivateKey: federationNoiseStaticPrivateKey,
         cloudflareClientCertificate: federationCloudflareClientCertificate,
@@ -5897,6 +5855,54 @@ export class DesktopSettingsService {
     return {
       value: configValue ?? DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
       source: configValue === undefined ? "default" : "config",
+    };
+  }
+
+  private resolveFederationSettings(federation: DesktopSettingsConfig["federation"]) {
+    return {
+      mode: this.resolveFederationMode(federation?.mode),
+      memberRole: this.resolveFederationMemberRole(federation?.memberRole),
+      instanceLabel: this.resolveConfigString(federation?.instanceLabel),
+      instanceNotes: this.resolveConfigString(federation?.instanceNotes),
+      listenHost: this.resolveConfigStringWithDefault(
+        federation?.listenHost,
+        "127.0.0.1",
+      ),
+      listenPort: this.resolveConfigNumber(federation?.listenPort, 47830),
+      compressionEnabled: this.resolveConfigBoolean(
+        federation?.compressionEnabled,
+        true,
+      ),
+      allowRemoteShells: this.resolveConfigBoolean(federation?.allowRemoteShells, true),
+      allowPortForwarding: this.resolveConfigBoolean(federation?.allowPortForwarding, false),
+      allowFilePush: this.resolveConfigBoolean(federation?.allowFilePush, false),
+      allowFilePull: this.resolveConfigBoolean(federation?.allowFilePull, false),
+      allowFilePullOutsideThreadDirectories: this.resolveConfigBoolean(federation?.allowFilePullOutsideThreadDirectories, false),
+      filePushDirectory: this.resolveConfigString(federation?.filePushDirectory),
+      publicUrl: this.resolveConfigString(federation?.publicUrl),
+      gatewayUrl: this.resolveConfigString(federation?.gatewayUrl),
+      gatewayEndpoints: this.resolveFederationEndpointList(
+        federation?.gatewayEndpoints,
+        federation?.gatewayUrl,
+      ),
+      advertisedEndpoints: this.resolveFederationEndpointList(
+        federation?.advertisedEndpoints,
+      ),
+      cloudflareEndpoint: this.resolveConfigString(
+        federation?.cloudflareEndpoint,
+      ),
+      cloudflareMtlsEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareMtlsEnabled,
+        false,
+      ),
+      cloudflareAccessServiceAuthEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareAccessServiceAuthEnabled,
+        false,
+      ),
+      cloudflareAccessOAuthEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareAccessOAuthEnabled,
+        false,
+      ),
     };
   }
 
