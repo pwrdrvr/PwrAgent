@@ -53,7 +53,7 @@ export function computeProjectDeliveryLoopMeta(
   snapshot: FactoryDeliveryLoopSnapshot,
 ): ProjectDeliveryLoopMeta {
   const enrolled = Boolean(snapshot.config.enrolled);
-  const wipCap = Math.max(1, Math.min(9, snapshot.config.caps.perTick.implement ?? 2));
+  const wipCap = Math.max(1, snapshot.config.caps.perTick.implement ?? 2);
   const pipelineIssues = enrolled
     ? snapshot.issues.filter((issue) => {
       if (issue.adoptedThread && issue.state === "todo") return true;

@@ -278,7 +278,7 @@ describe("Factory Guided Setup, Authority, Fleet Health & Stall Recovery UI", ()
       </div>,
     );
 
-    expect(screen.getByTestId("factory-setup-pill")).toHaveTextContent("Setup 1/4");
+    expect(screen.getByTestId("factory-setup-pill")).toHaveTextContent("Setup 1/5");
     expect(screen.getByTestId("factory-setup-checklist")).toBeVisible();
     expect(screen.getByTestId("factory-setup-collapsed")).toHaveTextContent("Next: Choose workflow and intake");
     expect(screen.getByTestId("factory-setup-receipt")).toHaveTextContent("Tracking pwrdrvr/PwrAgnt");

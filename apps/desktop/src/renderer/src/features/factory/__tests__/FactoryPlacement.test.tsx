@@ -554,7 +554,7 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     fireEvent.click(projectSelect);
     fireEvent.click(screen.getByRole("option", { name: "Docs" }));
     expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/1 host/);
-    expect(within(loopCard).getByText("0 of 4 slots in use")).toBeVisible();
+    expect(within(loopCard).getByText(/0 of 4 running/)).toBeVisible();
   });
 });
 

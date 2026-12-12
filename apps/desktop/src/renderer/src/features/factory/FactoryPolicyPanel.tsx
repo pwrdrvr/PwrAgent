@@ -50,7 +50,7 @@ import {
 } from "./FactoryPlacementControls";
 
 const AUTOPILOT_MODE_HELP: Record<"off" | "observe" | "semi_auto", string> = {
-  off: "Factory only shows proof. Nothing runs without you.",
+  off: "Shows project status.",
   observe: "Agents propose fixes and reviews in the Observe ledger. Nothing is pushed.",
   semi_auto: "Agents fix CI, start reviews and push to their own branches. Merging always stays with you.",
 };

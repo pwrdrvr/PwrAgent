@@ -55,7 +55,7 @@ export interface FactoryHostRef {
 // Guided setup (§3, §8)
 // ---------------------------------------------------------------------------
 
-export type FactorySetupStepId = "track" | "workflow" | "dry-run" | "authority";
+export type FactorySetupStepId = "track" | "workflow" | "dry-run" | "authority" | "first-work";
 export type FactorySetupStepState = "done" | "current" | "todo" | "attention";
 
 export interface FactorySetupStep {
@@ -90,6 +90,9 @@ export interface FactorySetupProgressInput {
   dryRunSummary?: string;
   autopilotMode: FactoryAutopilotMode;
   authoritySummary?: string;
+  authoritySaved?: boolean;
+  localOnly?: boolean;
+  firstWorkStarted?: boolean;
   dismissedAt?: number;
   previousDoneCount?: number;
 }
@@ -161,7 +164,15 @@ export interface FactoryAuthoritySummary {
   projectKey: string;
   remoteOnly?: { ownerHostId: string; ownerLabel: string; ownerOnline: boolean; offlineSince?: number };
   rows: FactoryAuthorityRow[];
+  grants: FactoryAuthorityGrant[];
   observedAt: number;
+}
+
+export interface FactoryAuthorityGrant {
+  id: "read" | "start" | "maintain" | "plan" | "open-pr" | "land";
+  capability: string;
+  answer: string;
+  source: string;
 }
 
 export type FactoryGateState = "on" | "human" | "paused" | "off";
@@ -211,6 +222,7 @@ export interface FactoryDryRunPlan {
   projectKey: string;
   computedAt: number;
   sourceCount: number;
+  localOnly?: boolean;
   changedSinceLast?: string;
   wip: { cap: number; inFlight: number; afterDispatch: number };
   rows: FactoryDryRunPlanRow[];
@@ -422,7 +434,7 @@ export function deriveFactorySetupProgress(input: FactorySetupProgressInput): Fa
   const step1Done = input.tracked && input.firstReadSucceeded && !input.firstReadError;
   const step1Attention = input.tracked && Boolean(input.firstReadError);
 
-  const step2Done = input.workflowConfigured && input.enabledIntakeCount >= 1 && !input.workflowAttentionReason;
+  const step2Done = input.workflowConfigured && (input.localOnly || input.enabledIntakeCount >= 1) && !input.workflowAttentionReason;
   const step2Attention = Boolean(input.workflowAttentionReason);
 
   const step3Done = Boolean(
@@ -432,7 +444,8 @@ export function deriveFactorySetupProgress(input: FactorySetupProgressInput): Fa
     && (input.workflowSavedAt === undefined || input.planReviewedAt >= input.workflowSavedAt),
   );
 
-  const step4Done = input.autopilotMode !== "off";
+  const step4Done = input.authoritySaved || input.autopilotMode !== "off";
+  const firstWorkStarted = Boolean(step1Done && input.firstWorkStarted);
 
   const raw: Array<{
     id: FactorySetupStepId;
@@ -462,6 +475,11 @@ export function deriveFactorySetupProgress(input: FactorySetupProgressInput): Fa
       done: step4Done,
       doneSummary: input.authoritySummary,
     },
+    {
+      id: "first-work",
+      done: firstWorkStarted,
+      doneSummary: "First work started",
+    },
   ];
 
   let assignedCurrent = false;
@@ -473,7 +491,7 @@ export function deriveFactorySetupProgress(input: FactorySetupProgressInput): Fa
         attentionReason: entry.attention,
       };
     }
-    if (entry.done) {
+    if (entry.done || firstWorkStarted) {
       return {
         id: entry.id,
         state: "done",
@@ -496,7 +514,7 @@ export function deriveFactorySetupProgress(input: FactorySetupProgressInput): Fa
     projectKey: input.projectKey,
     steps,
     doneCount,
-    ...(input.dismissedAt !== undefined && !regressed && doneCount < 4
+    ...(input.dismissedAt !== undefined && !regressed && doneCount < steps.length
       ? { dismissedAt: input.dismissedAt }
       : {}),
   };
@@ -696,6 +714,37 @@ const MODE_DISPLAY: Record<FactoryAutopilotMode, string> = {
   enforce: "Enforce",
 };
 
+export interface FactoryAuthorityControls {
+  live: boolean;
+  wipCap: number;
+  autopilotMode: FactoryAutopilotMode;
+  openPrAuthority?: FactoryOpenPrAuthority;
+}
+
+export function formatFactoryAuthoritySaveLabel(controls: FactoryAuthorityControls): string {
+  const pr = controls.openPrAuthority === "auto_ready" ? "opens ready PRs"
+    : controls.openPrAuthority === "auto_draft" ? "opens draft PRs"
+    : controls.openPrAuthority === "ask" ? "asks before PRs" : "local delivery";
+  return `Save: ${controls.live ? "Live" : "Paused"}, ${controls.wipCap} at a time, ${pr} · Autopilot ${MODE_DISPLAY[controls.autopilotMode]}`;
+}
+
+export function deriveFactoryAuthorityGrants(controls: FactoryAuthorityControls): FactoryAuthorityGrant[] {
+  const loop = `Delivery loop · ${controls.live ? "Live" : "Paused"}`;
+  const pr = controls.openPrAuthority;
+  return [
+    { id: "read", capability: "Read PRs, checks and intake", answer: "Yes, every 5 minutes", source: "Always on" },
+    { id: "start", capability: "Start ready items", answer: controls.live ? `Up to ${controls.wipCap} at a time` : "No", source: loop },
+    { id: "maintain", capability: "Fix CI, rebase and settle review in started items",
+      answer: controls.live ? "Yes, in the item's thread" : "No", source: loop },
+    { id: "plan", capability: "Plan and suggest across the backlog", answer: controls.autopilotMode === "off" ? "No" : "Yes",
+      source: `Autopilot · ${MODE_DISPLAY[controls.autopilotMode]}` },
+    { id: "open-pr", capability: "Open a pull request", answer: pr === "auto_ready" ? "Yes, ready for review"
+      : pr === "auto_draft" ? "Yes, as a draft" : pr === "ask" ? "Asks you first" : "Unavailable",
+      source: pr ? "Open PR authority" : "Local delivery" },
+    { id: "land", capability: "Land or merge", answer: "Always you", source: "Fixed" },
+  ];
+}
+
 export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInput): FactoryAuthoritySummary {
   const rows: FactoryAuthorityRow[] = [];
   const remoteOnly = input.remoteOwner;
@@ -722,9 +771,9 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
 
   if (!remoteOnly) {
     const modeNote = input.autopilotMode === "off"
-      ? "Factory only shows status. Nothing runs without you."
+      ? "Autopilot shows status."
       : input.autopilotMode === "observe"
-        ? "Reads and suggests. Nothing runs without you."
+        ? "Autopilot reads and suggests."
         : "Runs authorized steps in Factory worktrees.";
     rows.push({
       id: "mode",
@@ -866,6 +915,12 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       }
       : {}),
     rows,
+    grants: deriveFactoryAuthorityGrants({
+      live: Boolean(loop?.enrolled && loop.live),
+      wipCap: loop?.wipCap ?? 2,
+      autopilotMode: remoteOnly ? activePeer?.effectiveMode ?? input.autopilotMode : input.autopilotMode,
+      openPrAuthority: input.openPrAuthority,
+    }),
     observedAt: input.now,
   };
 }
@@ -965,6 +1020,7 @@ export function deriveFactoryLandingGates(input: FactoryLandingGatesInput): Fact
 // ---------------------------------------------------------------------------
 
 export interface FactoryDryRunPlanInput {
+  localOnly?: boolean;
   projectKey: string;
   snapshot?: FactoryDeliveryLoopSnapshot;
   ownerLabel: string;
@@ -1102,7 +1158,8 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
       sourceCount: 0,
       wip: { cap: 2, inFlight: 0, afterDispatch: 0 },
       rows: [],
-      coverage,
+      localOnly: input.localOnly,
+      coverage: input.localOnly ? [] : coverage,
     };
   }
 
@@ -1259,7 +1316,8 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
       afterDispatch: Math.min(wipCap, inFlightCount + dispatchRows.length),
     },
     rows,
-    coverage,
+    localOnly: input.localOnly,
+    coverage: input.localOnly ? [] : coverage,
   };
 }
 

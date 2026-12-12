@@ -106,6 +106,7 @@ import {
 } from "@pwragent/shared/factory-guided-setup";
 import { FactoryActionReceipt, useFactoryActionReceipts } from "./FactoryActionReceipt";
 import { FactoryAttemptHistory } from "./FactoryAuthoritySummary";
+import { FactoryFirstWork } from "./FactoryFirstWork";
 import { FactoryBacklogView } from "./FactoryBacklogView";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { useFactoryDeliveryLoops } from "./useFactoryDeliveryLoops";
@@ -1429,12 +1430,14 @@ function FactoryWorkspace(props: {
     return record;
   }, [autopilotSnapshots, props.projects]);
 
+  const [activeBacklogProjectKey, setActiveBacklogProjectKey] = useState<string>();
   const deliveryLoopState = useFactoryDeliveryLoops({
     command: props.deliveryLoop,
     projectKeys: deliveryLoopProjectKeys,
     linearTeamByProject,
     refreshNonce: autopilotRefreshNonce,
     refreshOnSync: homeView === "backlog",
+    watchProjectKey: homeView === "backlog" ? activeBacklogProjectKey ?? primaryProjectKey : primaryProjectKey,
     onReadSuccess: (projectKey, observedAt) => {
       const label = projectByKey.get(projectKey)?.label ?? "Delivery loop";
       readHealth.recordSuccess({
@@ -2020,11 +2023,11 @@ function FactoryWorkspace(props: {
     trackingError: props.adding?.error,
   });
 
-  // Keep titlebar Setup X/4 pill in sync with primary project's setup progress (§3.1).
+  // Keep titlebar Setup pill in sync with primary project's setup progress (§3.1).
   const onTitlebarSetupChange = props.onTitlebarSetupChange;
   useEffect(() => {
     if (!onTitlebarSetupChange) return;
-    if (!primaryProject || !guided.setupProgress || guided.setupProgress.doneCount >= 4) {
+    if (!primaryProject || !guided.setupProgress || guided.setupProgress.doneCount >= guided.setupProgress.steps.length) {
       onTitlebarSetupChange(undefined);
       return;
     }
@@ -2048,7 +2051,7 @@ function FactoryWorkspace(props: {
     && needsGroups.quietNeeds.length === 0
     && needsGroups.botNeedsCount === 0
     && partition.prePr.length === 0;
-  const autoSetupStep = queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount < 4
+  const autoSetupStep = queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount < guided.setupProgress.steps.length
     ? (selectedSetupStep ?? guided.setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track")
     : selectedSetupStep;
   useEffect(() => {
@@ -4338,6 +4341,18 @@ function FactoryWorkspace(props: {
                       atlassianPrdScope={primaryDeliveryLoopSnapshot?.atlassianPrdScope}
                       plan={guided.setupPlan}
                       gates={guided.setupGates}
+                      authority={guided.setupAuthority}
+                      firstWork={!primaryProject.remoteOnly && props.deliveryLoop ? (
+                        <FactoryFirstWork
+                          key={primaryProject.key}
+                          snapshot={primaryDeliveryLoopSnapshot}
+                          projectKey={primaryProject.key}
+                          projectLabel={primaryProject.label}
+                          busy={deliveryLoopState.busy}
+                          runCommand={deliveryLoopState.runCommandResult}
+                          onOpenThread={(ref) => void props.openThread(ref)}
+                        />
+                      ) : undefined}
                       planBusy={deliveryLoopState.busy}
                       saving={setupSaving}
                       autopilotMode={autopilotSnapshots[primaryProject.key]?.policy.autopilot.mode ?? "off"}
@@ -4443,6 +4458,7 @@ function FactoryWorkspace(props: {
                         ? () => {
                           void deliveryLoopState.runCommand({
                             action: "evaluate_tick",
+                            dryRunOverride: true,
                             projectKey: primaryProject.key,
                           });
                         }
@@ -4452,7 +4468,7 @@ function FactoryWorkspace(props: {
                           guided.markPlanReviewed(primaryProject.key, guided.setupPlan.computedAt);
                         }
                       }}
-                      onSaveAuthority={({ mode, loopLive, openPrAuthority }) => {
+                      onSaveAuthority={({ mode, loopLive, wipCap, openPrAuthority }) => {
                         if (setupSaving) return;
                         setSetupSaving(true);
                         void (async () => {
@@ -4488,48 +4504,39 @@ function FactoryWorkspace(props: {
                               return;
                             }
                             if (props.deliveryLoop) {
-                              const currentlyEnrolled = Boolean(primaryDeliveryLoopSnapshot?.config.enrolled);
-                              const currentlyLive = Boolean(currentlyEnrolled && primaryDeliveryLoopSnapshot?.config.mode === "live");
-                              if (loopLive) {
-                                if (!currentlyEnrolled) {
-                                  const enrollRes = await deliveryLoopState.runCommandResult({
-                                    action: "enroll",
-                                    projectKey: primaryProject.key,
-                                  });
-                                  if (!enrollRes.ok) {
-                                    showToast(enrollRes.error || "Could not enroll the delivery loop.");
-                                    return;
-                                  }
-                                }
-                                const liveRes = await deliveryLoopState.runCommandResult({
-                                  action: "set_mode",
-                                  projectKey: primaryProject.key,
-                                  mode: "live",
+                              if (wipCap !== guided.setupPlan?.wip.cap) {
+                                const savedCap = await deliveryLoopState.runCommandResult({
+                                  action: "update_caps", projectKey: primaryProject.key, caps: { perTick: { implement: wipCap } },
                                 });
-                                if (!liveRes.ok) {
-                                  showToast(liveRes.error || "Could not switch delivery loop to Live.");
-                                  return;
-                                }
-                              } else if (currentlyLive) {
-                                const dryRes = await deliveryLoopState.runCommandResult({
-                                  action: "set_mode",
-                                  projectKey: primaryProject.key,
-                                  mode: "dry_run",
-                                });
-                                if (!dryRes.ok) {
-                                  showToast(dryRes.error || "Could not switch delivery loop to Dry run.");
+                                if (!savedCap.ok) {
+                                  showToast(savedCap.error);
                                   return;
                                 }
                               }
+                              if (loopLive && !primaryDeliveryLoopSnapshot?.config.enrolled) {
+                                const enroll = await deliveryLoopState.runCommandResult({
+                                  action: "enroll", projectKey: primaryProject.key,
+                                });
+                                if (!enroll.ok) {
+                                  showToast(enroll.error);
+                                  return;
+                                }
+                              }
+                              const saved = await deliveryLoopState.runCommandResult({
+                                action: "set_mode",
+                                projectKey: primaryProject.key,
+                                mode: loopLive ? "live" : "dry_run",
+                                completeAuthoritySetup: true,
+                              });
+                              if (!saved.ok) {
+                                showToast(saved.error);
+                                return;
+                              }
                             }
                             if (primaryProjectKeyRef.current === primaryProject.key) {
-                              setSelectedSetupStep(undefined);
+                              setSelectedSetupStep(primaryProject.remoteOnly ? undefined : "first-work");
                             }
-                            if (mode !== "off") {
-                              const modeText = mode === "semi_auto" ? "Semi-auto" : "Observe";
-                              const targetLabel = guided.setupReceipt?.owner.label ?? primaryProject.label;
-                              showToast(`Setup complete · ${modeText} on ${targetLabel}`);
-                            }
+                            showToast("Factory authority saved");
                           } finally {
                             setSetupSaving(false);
                           }
@@ -4558,7 +4565,7 @@ function FactoryWorkspace(props: {
                   onRefresh={handleRefresh}
                   onDismiss={() => setAcceptedActionReceipt(undefined)}
                 />
-              ) : queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount >= 4 && guided.setupAuthority ? (
+              ) : queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount >= guided.setupProgress.steps.length && guided.setupAuthority ? (
                 <section className="factory-drawer" aria-label="Watching">
                   <div className="factory-drawer-v3__scroll">
                     <FactoryWatchingSummary
@@ -4790,6 +4797,21 @@ function FactoryWorkspace(props: {
               attemptsByItem={actionReceipts.attemptsByItem}
               readHealthBySource={readHealth.sourcesById}
               onGoLive={handleGoLive}
+              authority={guided.setupAuthority}
+              onActiveProjectChange={setActiveBacklogProjectKey}
+              openPrAuthorityForProject={(key) => {
+                const project = projectByKey.get(key);
+                if (!project?.origin || project.remoteOnly) return undefined;
+                return factoryOpenPrAuthority(resolveEffectiveProjectWorkflow(
+                  key, projectWorkflowLibrary, autopilotSnapshots[key]?.policy.workflow,
+                ).steps.find((step) => step.kind === "open_pr"));
+              }}
+              onTakeOverOwner={() => {
+                void ownership.takeOver().then((held) => {
+                  if (held) handleRefresh();
+                }, (cause: unknown) => showToast(cause instanceof Error ? cause.message : String(cause)));
+              }}
+              onOpenProjectPolicy={props.openPolicyOverlay}
             />
           )}
         </div>

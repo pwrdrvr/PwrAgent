@@ -543,7 +543,7 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       });
     }
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Enable Semi-auto/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^Save:.*Autopilot Semi-auto/i }));
       await Promise.resolve();
     });
 

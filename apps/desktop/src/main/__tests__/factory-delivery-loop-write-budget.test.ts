@@ -462,11 +462,15 @@ it("commits once per changed local item command without writing unchanged defaul
       item: {
         id: "local-brief-1",
         key: "LOCAL-1",
-        title: "Track local brief",
+        title: "Add Local work",
         source: "local_brief",
-        state: "backlog",
+        state: "todo",
       },
     });
+    const preview = await runtime.evaluateTick({ projectKey, dryRunOverride: true });
+    expect(preview.tick.actions).toContainEqual(expect.objectContaining({
+      issueId: "local-brief-1", action: "dispatch_implement",
+    }));
     // 2. Identical repeat upsert writes nothing (0 commits).
     await runtime.command({
       action: "upsert_local_item",
@@ -474,9 +478,9 @@ it("commits once per changed local item command without writing unchanged defaul
       item: {
         id: "local-brief-1",
         key: "LOCAL-1",
-        title: "Track local brief",
+        title: "Add Local work",
         source: "local_brief",
-        state: "backlog",
+        state: "todo",
       },
     });
     // 3. State transition writes once (1 commit).
@@ -484,14 +488,14 @@ it("commits once per changed local item command without writing unchanged defaul
       action: "transition_local_item",
       projectKey,
       issueId: "local-brief-1",
-      nextState: "todo",
+      nextState: "backlog",
     });
     // 4. Identical repeat transition writes nothing (0 commits).
     await runtime.command({
       action: "transition_local_item",
       projectKey,
       issueId: "local-brief-1",
-      nextState: "todo",
+      nextState: "backlog",
     });
   });
 

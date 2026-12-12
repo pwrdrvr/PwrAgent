@@ -1,6 +1,7 @@
 import { useId } from "react";
 import {
   formatFactoryAgeCompact,
+  type FactoryAuthorityGrant,
   formatFactoryClockTime,
   type FactoryAuthorityRow,
   type FactoryAuthoritySummary as FactoryAuthoritySummaryModel,
@@ -96,6 +97,21 @@ export interface FactoryAuthoritySummaryProps {
   onAction?: (actionId: string, row: FactoryAuthorityRow) => void;
 }
 
+export function FactoryGrantTable({ grants }: { grants: readonly FactoryAuthorityGrant[] }) {
+  return (
+    <table className="factory-grant-table" aria-label="What Factory may do">
+      <tbody>
+        {grants.map((grant) => (
+          <tr key={grant.id} data-grant={grant.id}>
+            <th scope="row">{grant.capability}<small>{grant.source}</small></th>
+            <td>{grant.answer}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 export function FactoryAuthoritySummary(props: FactoryAuthoritySummaryProps) {
   const { summary, compact = false, title = "Authority", headingLevel = 3, now, onAction } = props;
   const titleId = useId();
@@ -137,8 +153,9 @@ export function FactoryAuthoritySummary(props: FactoryAuthoritySummaryProps) {
           </span>
         </div>
       ) : null}
+      <FactoryGrantTable grants={summary.grants} />
       <div className="factory-authority__rows" role="group" aria-label={title}>
-        {summary.rows.map((row) => (
+        {summary.rows.filter((row) => row.id === "owner" || row.id === "peers" || (row.id === "refinery" && row.action && onAction)).map((row) => (
           <div key={row.id} className="factory-authority__row" data-health={row.health}>
             <span className="factory-authority__cap">{row.label}</span>
             <span className="factory-authority__val">

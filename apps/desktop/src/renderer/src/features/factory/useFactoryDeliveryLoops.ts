@@ -16,6 +16,7 @@ export function useFactoryDeliveryLoops(options: {
   linearTeamByProject?: Readonly<Record<string, string | undefined>>;
   refreshNonce: number;
   refreshOnSync?: boolean;
+  watchProjectKey?: string;
   onReadSuccess?: (projectKey: string, observedAt: number) => void;
   onReadFailure?: (projectKey: string, error: string) => void;
 }): {
@@ -212,6 +213,38 @@ export function useFactoryDeliveryLoops(options: {
       }
     }
   }, [command, nextProjectSeq, refreshOnSync]);
+
+  const watchProjectKey = options.watchProjectKey;
+  const watchLive = Boolean(
+    watchProjectKey && snapshotsByProject[watchProjectKey]?.config.enrolled
+    && snapshotsByProject[watchProjectKey]?.config.mode === "live",
+  );
+  useEffect(() => {
+    if (!command || !watchProjectKey || !watchLive) return;
+    let active = true;
+    let refreshing = false;
+    const timer = window.setInterval(() => {
+      if (document.hidden || refreshing || inFlightCommandsRef.current > 0) return;
+      const seq = projectSeqRef.current.get(watchProjectKey);
+      refreshing = true;
+      void command({ action: "snapshot", projectKey: watchProjectKey, cached: true })
+        .then((snapshot) => {
+          if (!active || projectSeqRef.current.get(watchProjectKey) !== seq) return;
+          setSnapshotsByProject((previous) => {
+            const last = previous[watchProjectKey];
+            if (last?.lastTick?.evaluatedAt === snapshot.lastTick?.evaluatedAt
+              && last?.lastTick?.blockedBy?.check === snapshot.lastTick?.blockedBy?.check
+              && last?.config.updatedAt === snapshot.config.updatedAt) return previous;
+            return { ...previous, [watchProjectKey]: { ...last, ...snapshot } };
+          });
+        }, () => undefined)
+        .finally(() => { refreshing = false; });
+    }, 4_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [command, watchLive, watchProjectKey]);
 
   const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
     const result = await runCommandResult(cmd);

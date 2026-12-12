@@ -1731,7 +1731,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       const stage = wipStageForAction(action);
       if (bucket && stage) {
         let wipBlockedReason: string | undefined;
-        if (stageWipCaps) {
+        if (stage === "implement" && plannedWipByStage.implement >= config.caps.perTick.implement) {
+          wipBlockedReason = `Deferred: implementation WIP cap (${plannedWipByStage.implement}/${config.caps.perTick.implement}) reached.`;
+        } else if (stageWipCaps) {
           const stageLimit = stageWipCaps[stage];
           const currentStageActive = plannedWipByStage[stage];
           const totalActive = plannedWipByStage.implement
@@ -2768,20 +2770,13 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       }));
       continue;
     }
-    if (checks.status === "passed" && !pr.autoMergeArmed) {
-      actions.push(finalize({
-        action: "arm_auto_merge",
-        nextState: "approved",
-        reason: `CI passed and exact head ${pr.headOid.slice(0, 7)} is agent- and owner-approved; arming auto-merge.`,
-      }));
-      continue;
-    }
     actions.push(finalize({
       action: "wait",
       nextState: "approved",
       reason: pr.autoMergeArmed
-        ? `Auto-merge armed on ${pr.headOid.slice(0, 7)}; waiting for GitHub to merge.`
-        : `Waiting for required CI checks on ${pr.headOid.slice(0, 7)} before arming auto-merge.`,
+        ? `Auto-merge is already armed on ${pr.headOid.slice(0, 7)}.`
+        : checks.status === "passed" ? "Exact-head checks and reviews passed. Ready for you to land."
+          : "Waiting for required CI checks before you can land.",
     }));
   }
 

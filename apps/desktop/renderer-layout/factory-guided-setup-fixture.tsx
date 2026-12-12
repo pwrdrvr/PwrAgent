@@ -8,7 +8,7 @@ import {
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
-import { deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import { BUILTIN_PR_EARLY_WORKFLOW_ID, deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import {
   deriveFactoryDryRunPlan,
   deriveFactoryFleetHealthAndProblems,
@@ -422,12 +422,22 @@ function GuidedSetupSceneApp() {
   const isRemote = scene === "setup-remote";
   const localDelivery = scene === "setup-local-delivery";
   const authority = scene === "setup-open-pr";
+  const localPreview = scene === "setup-local-preview";
   const workflowStep = scene === "setup-workflow";
   const landingDrawer = useRef<HTMLElement>(null);
   const landingTitle = useRef<HTMLHeadingElement>(null);
   const snap = makeDryRunSnapshot();
+  const authorityMode = params.get("parity") === "1";
+  if (authorityMode && params.get("live") === "1") snap.config.mode = "live";
+  if (scene === "backlog-plan" && params.get("blocked") === "1" && snap.lastTick) {
+    snap.config.mode = "live";
+    snap.lastTick = {
+      ...snap.lastTick, dryRun: false, blockedBy: { check: "sync", detail: "Linear read was unauthorized.", fix: "retry_sync" },
+    };
+  }
   const plan = deriveFactoryDryRunPlan({
     projectKey: sampleProject.key,
+    localOnly: localPreview,
     snapshot: snap,
     ownerLabel: isRemote ? REMOTE_HOST.label : LOCAL_HOST.label,
     wipCap: 2,
@@ -580,6 +590,7 @@ function GuidedSetupSceneApp() {
               startHostOptions={[]}
               deliveryLoopProject={sampleProject}
               deliveryLoopSnapshot={snap}
+              openPrAuthorityForProject={authorityMode ? () => "ask" : undefined}
               attemptsByItem={{
                 "iss-2": [{
                   actionKey: "dispatch:iss-2",
@@ -592,7 +603,7 @@ function GuidedSetupSceneApp() {
               onOpenThread={() => undefined}
               onDeliveryLoopCommand={async () => ({ ok: true as const, snapshot: snap })}
             />
-          ) : scene === "policy-warm-worktrees" || scene === "policy-before-worktrees" ? (
+          ) : scene === "policy-warm-worktrees" || scene === "policy-before-worktrees" || scene === "policy-authority" ? (
             <div style={{ padding: "16px 24px", overflow: "auto", minHeight: 0, maxWidth: 568, width: "100%" }}>
               <FactoryLocalAutopilotPanel
                 projects={[sampleProject]}
@@ -600,6 +611,10 @@ function GuidedSetupSceneApp() {
                 onSelectProject={() => undefined}
                 onUpdateLocalPolicy={() => undefined}
                 onOpenBacklog={() => undefined}
+                workflowLibrary={authorityMode ? {
+                  workflows: [], snippets: [],
+                  assignments: { [sampleProject.key]: { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID, openPrAuthority: "ask" } },
+                } : undefined}
                 deliveryLoopSnapshot={{
                   ...snap,
                   ...(scene === "policy-warm-worktrees" ? {
@@ -736,7 +751,7 @@ function GuidedSetupSceneApp() {
                     </div>
                   ) : (
                     <FactorySetupStepPane
-                      stepId={authority ? "authority" : localDelivery || workflowStep ? "workflow" : "track"}
+                      stepId={authority ? "authority" : localPreview ? "dry-run" : localDelivery || workflowStep ? "workflow" : "track"}
                       projectName={localDelivery ? "Dormer" : isRemote ? "atlas-core" : "atlas"}
                       repoSlug={localDelivery ? "Dormer" : isRemote ? "acme/atlas-core" : "acme/atlas"}
                       ownerLabel={isRemote ? REMOTE_HOST.label : LOCAL_HOST.label}
@@ -752,7 +767,7 @@ function GuidedSetupSceneApp() {
                         }
                         : {})}
                       gates={gates}
-                      autopilotMode={authority ? "semi_auto" : "off"}
+                      autopilotMode={authority && !authorityMode ? "semi_auto" : "off"}
                       localOnly={localDelivery}
                       localBaseBranch={localDelivery ? localBaseRef : "main"}
                       worktreePoolSize={localDelivery ? 0 : undefined}
@@ -761,7 +776,7 @@ function GuidedSetupSceneApp() {
                       openPrCeiling="ask"
                       openPrRequest="auto_ready"
                       resolveOpenPrAuthority={(value) => value}
-                      loopLive={false}
+                      loopLive={authority && params.get("live") === "1"}
                       wipCap={2}
                       inFlightCount={0}
                       now={NOW}

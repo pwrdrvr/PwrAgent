@@ -4,6 +4,7 @@ import type { FactoryDeliveryLoopStore } from "@pwragent/owner-core/factory-deli
 import {
   computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
+  defaultFactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
@@ -39,6 +40,79 @@ function createMemoryStore(): FactoryDeliveryLoopStore {
 }
 
 describe("factory-delivery-loop-runtime", () => {
+  it("reports the first dispatch check that fails", async () => {
+    const checkOrder = ["paused", "owner", "sync", "refinery", "harness", "ready", "capacity"] as const;
+    const projectKey = "directory:/example/aster";
+    const item: FactoryDeliveryLoopIssueInput = {
+      id: "local-first", key: "LOCAL-FIRST", source: "local_brief", title: "Document startup",
+      state: "todo", labels: [], updatedAt: 1, blockedBy: [],
+      preflightStatus: "skipped", attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    const check = async (checksPass: readonly boolean[]) => {
+      const [live, owner, synced, refinery, harness, ready, capacity] = checksPass;
+      const store = createMemoryStore();
+      const config = defaultFactoryDeliveryLoopConfig(projectKey, { now: 1 });
+      store.saveConfig({
+        ...config, enrolled: true, mode: live ? "live" : "dry_run",
+        caps: { ...config.caps, stageWip: { implement: 1, fix: 1, review: 1, preflight: 1, reservedReviewSlots: 0 } },
+      });
+      const issues = [
+        ...(ready ? [item] : []),
+        ...(!capacity ? [{
+          ...item, id: "working", key: "LOCAL-WORKING", state: "in_progress" as const,
+          liveTask: { taskId: "current", status: "running" as const, role: "builder" as const, category: "implement" as const, startedAt: 1, lastUpdatedAt: 1 },
+        }] : []),
+      ];
+      store.saveIssuesBatch(projectKey, issues);
+      const runtime = createFactoryDeliveryLoopRuntime({
+        store, leaseHeld: () => Boolean(owner), now: () => 2,
+        ports: harness ? { dispatchTask: async () => ({ placed: true, taskId: "first-thread" }) } : undefined,
+        syncProjectIssues: async () => ({ issues, warnings: synced ? [] : ["Tracker read timed out"] }),
+        evaluateRefineryAuthority: async () => ({
+          repositoryKey: projectKey, authorized: Boolean(refinery), role: refinery ? "primary" : "standby",
+          reason: refinery ? "standalone_local" : "pinned_remote", mode: "auto", epoch: 0, detail: "Refinery status",
+        }),
+      });
+      const firstFailure = checkOrder[checksPass.indexOf(false)];
+      const result = await runtime.evaluateTick({ projectKey });
+      expect(result.tick.blockedBy?.check).toBe(firstFailure);
+      expect(result.snapshot.lastTick?.blockedBy).toEqual(result.tick.blockedBy);
+      if (firstFailure) expect(result.tick.dispatchedIssueIds ?? []).toEqual([]);
+      else expect(result.tick.dispatchedIssueIds).toContain(item.id);
+    };
+
+    for (let firstFailure = 0; firstFailure <= checkOrder.length; firstFailure += 1) {
+      await check(checkOrder.map((_, index) => index !== firstFailure));
+    }
+    await fc.assert(fc.asyncProperty(fc.tuple(
+      fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(),
+    ), check), { numRuns: 5 });
+  });
+
+  it("keeps an operator-created Local item ready through preview and pause, then starts it on Live", async () => {
+    const projectKey = "directory:/example/aster";
+    const store = createMemoryStore();
+    const dispatch = vi.fn(async () => ({ placed: true as const, taskId: "first-thread" }));
+    const runtime = createFactoryDeliveryLoopRuntime({ store, leaseHeld: () => true, ports: { dispatchTask: dispatch } });
+    const added = await runtime.command({
+      action: "upsert_local_item", projectKey,
+      item: { id: "local-first", title: "Document startup", source: "local_brief", state: "todo" },
+    });
+    expect(added.issues[0]).toMatchObject({ id: "local-first", source: "local_brief", state: "todo" });
+    expect(added.issues[0]?.sourceThreadUrl).toBeUndefined();
+    expect(added.lastTick?.actions).toContainEqual(expect.objectContaining({ action: "dispatch_implement" }));
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    await runtime.command({ action: "set_mode", projectKey, mode: "dry_run" });
+    const paused = await runtime.evaluateTick({ projectKey, dryRunOverride: false });
+    expect(paused.tick.blockedBy?.check).toBe("paused");
+    expect(dispatch).not.toHaveBeenCalled();
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    const live = await runtime.evaluateTick({ projectKey });
+    expect(live.tick.dispatchedIssueIds).toEqual(["local-first"]);
+    expect(live.snapshot.issues[0]?.liveTask?.taskId).toBe("first-thread");
+  });
+
   it("does not dispatch tracker work already owned outside Factory", async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom("title", "branch", "attached", "pull_request", "tracker"),
@@ -401,12 +475,12 @@ describe("factory-delivery-loop-runtime", () => {
     expect(store.listIssues(projectKey)[0]?.pr?.autoMergeArmed).toBe(true);
     expect(store.listIssues(projectKey)[0]?.liveTask).toBeUndefined();
 
-    // When owner lease is not held: live tick rejects WITHOUT poisoning cached lastTick on snapshot.
+    // A live tick without the owner lease reports the blocker and stops before any mutation.
     disarmShouldFail = false;
     held = false;
-    await expect(runtime.evaluateTick({ projectKey })).rejects.toThrow("owner profile lease");
-    const snapWithoutLease = await runtime.command({ action: "snapshot", projectKey });
-    expect(snapWithoutLease.lastTick?.dryRun).toBe(true);
+    const noLease = await runtime.evaluateTick({ projectKey });
+    expect(noLease.tick.blockedBy?.check).toBe("owner");
+    expect(dispatchTask).not.toHaveBeenCalled();
 
     // Malformed evaluate_tick issues payload is rejected at IPC boundary.
     held = true;

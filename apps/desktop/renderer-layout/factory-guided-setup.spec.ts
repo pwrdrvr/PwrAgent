@@ -80,6 +80,74 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
+for (const theme of ["light", "dark"]) {
+  for (const width of [1440, 650]) {
+    test(`keeps the complete authority Save action in view at ${width}px in ${theme}`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(`/factory-guided-setup.html?scene=setup-open-pr&theme=${theme}&live=1`);
+      const pane = page.getByTestId("factory-setup-step-authority");
+      const save = pane.getByRole("button", { name: /^Save: Live, 2 at a time, asks before PRs/ });
+      await expect(save).toBeInViewport({ ratio: 1 });
+      const off = pane.getByRole("radio", { name: /^Off/ });
+      await off.click();
+      await off.press("ArrowRight");
+      await expect(pane.getByRole("radio", { name: /^Observe/ })).toBeFocused();
+      await expect(pane.getByRole("radio", { name: /^Observe/ })).toBeChecked();
+      await off.click();
+      const grants = pane.getByRole("table", { name: "What Factory may do" });
+      await expect(grants.getByRole("row", { name: /Start ready items/ })).toContainText("Up to 2 at a time");
+      await expect(grants.getByRole("row", { name: /Read PRs/ })).toContainText("Yes");
+      await expect(grants.getByRole("row")).toHaveCount(6);
+      expect(await grants.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+      await pane.locator("..").evaluate((node) => { node.scrollTop = node.scrollHeight; });
+      await expect(save).toBeInViewport({ ratio: 1 });
+    });
+  }
+}
+
+for (const live of [false, true]) {
+  test(`shares grant rows across Setup, Policy and Backlog with the loop ${live ? "Live" : "Paused"}`, async ({ page }) => {
+    const grants = async (scene: string, selector: string) => {
+      await page.goto(`/factory-guided-setup.html?scene=${scene}&parity=1&live=${live ? 1 : 0}`);
+      const table = page.getByTestId(selector).getByRole("table", { name: "What Factory may do" });
+      await expect(table.getByRole("row")).toHaveCount(6);
+      return table.getByRole("row").allTextContents();
+    };
+    const setup = await grants("setup-open-pr", "factory-setup-step-authority");
+    expect(await grants("policy-authority", "factory-authority-summary")).toEqual(setup);
+    expect(await grants("backlog-plan", "factory-authority-compact")).toEqual(setup);
+  });
+}
+
+test("renders just the runtime's first blocker and checks in dispatch order", async ({ page }) => {
+  await page.goto("/factory-guided-setup.html?scene=backlog-plan&blocked=1&theme=light");
+  const checks = page.getByRole("region", { name: "Delivery loop checks" });
+  const blocker = checks.getByTestId("factory-dispatch-blocker");
+  await expect(blocker).toHaveCount(1);
+  await expect(blocker).toContainText("Not starting · Trackers in sync");
+  await expect(blocker).toContainText("Linear read was unauthorized.");
+  await expect(blocker.getByRole("button", { name: "Retry sync" })).toBeVisible();
+  await expect(checks.getByRole("listitem")).toHaveText([
+    "Delivery loopPassed", "Factory ownerPassed", "Trackers in syncFailed",
+    "Refinery authorityNot checked yet", "Harness availableNot checked yet",
+    "Ready workNot checked yet", "CapacityNot checked yet",
+  ]);
+});
+
+test("keeps the Local-only dry-run heading and decisions readable at 650px", async ({ page }) => {
+  await page.setViewportSize({ width: 650, height: 900 });
+  await page.goto("/factory-guided-setup.html?scene=setup-local-preview&theme=dark");
+  const plan = page.getByTestId("factory-dry-run-plan");
+  await expect(plan.getByText(/Local only · no tracker/)).toBeVisible();
+  await expect(plan.getByText("Would start", { exact: true }).first()).toBeVisible();
+  await expect(plan.getByText("Independent /review at the head commit")).toBeVisible();
+  expect(await plan.locator("header").evaluate((header) => {
+    const heading = header.querySelector("h3")!.getBoundingClientRect();
+    const metadata = header.querySelector("span")!.getBoundingClientRect();
+    return heading.bottom <= metadata.top && header.scrollWidth <= header.clientWidth;
+  })).toBe(true);
+});
+
 test.describe("Factory Guided Setup, Fleet Health & Stall Recovery renderer-layout", () => {
   test("PWR-377 authority and local delivery fit and remain keyboard accessible", async ({ page }) => {
     for (const theme of ["light", "dark"]) {
