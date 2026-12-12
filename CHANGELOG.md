@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.20 - 2026-12-12
+
+- Federation and Outposts - Share Codex providers with authorized peers and configure federated Outposts from Settings. Federation resource checkouts are enabled by default for new configurations, and saved checkout definitions become available without a restart.
+- Codex - Use Persistent mode with GPT-6.3 Astra when the model advertises it. The model picker groups superseded releases and sorts model families by version.
+- Factory - Review decisions in narrower windows, navigate Factory tabs and Autopilot modes by keyboard, and preview which warm-pool checkouts will be deleted before confirming a purge. Fleet counts focus on actionable work, and spoken Factory reviews go to the thread that owns the work.
+- Continue After - Resume when a turn finishes on a federated peer. Combine CI waits on busy parent threads and deliver results even after a worker is archived.
+- Desktop - Open relative image links in the lightbox, keep Outpost proxy save results visible in Settings, and expire completed diagnostic captures after 24 hours. Gemini CLI and Kimi Code load PwrAgent tool schemas on demand.
+
 ## v1.6.19 - 2026-12-12
 
 - Thread Terminal - Dock the terminal on the right and keep the transcript readable alongside it. Empty reasoning rows stay hidden, and live thinking appears in the pending bar.
