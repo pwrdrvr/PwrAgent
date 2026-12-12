@@ -491,6 +491,7 @@ export async function showQuitConfirmationDialog(
     // bar that otherwise rendered inside the window on Windows (which had stolen
     // ~20px and forced a vertical scrollbar).
     frame: false,
+    ...(process.platform === "linux" ? { roundedCorners: false } : {}),
     // Pre-tint to the themed surface so we don't flash a white window before
     // the data: HTML paints.
     backgroundColor: palette.bg,

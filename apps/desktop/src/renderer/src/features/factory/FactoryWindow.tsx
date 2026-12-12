@@ -87,6 +87,7 @@ import { useDesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 import {
   DirectorVoiceButton,
   DirectorVoicePanel,
@@ -528,6 +529,7 @@ export function FactoryWindow() {
             </div>
           ) : null}
           {directorVoiceApi ? <DirectorVoiceButton api={directorVoiceApi} /> : null}
+          <WindowControls />
         </header>
 
         {!list || !api?.readFactoryProject || !api.openFactoryThread ? (

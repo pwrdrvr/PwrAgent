@@ -11,10 +11,10 @@ import { getDesktopApi } from "./desktop-api";
  * the changes (`window-frame-sync.ts`) and this follows them.
  *
  * One subscription per window, started from `main.tsx` beside the platform
- * stamp, because EVERY window kind needs the attribute — including the
- * auxiliary ones that paint no strip of ours but still get the hairline. The
- * `<html data-window-frame>` attribute is how `app.css` reads it;
- * `subscribeWindowFrame` is how components do.
+ * stamp, because EVERY window kind needs the attribute — both for the edge
+ * hairline and for the maximize/restore glyph in `.app-titlebar` and
+ * `.activity-titlebar`. The `<html data-window-frame>` attribute is how
+ * `app.css` reads it; `subscribeWindowFrame` is how components do.
  *
  * On macOS this also stamps `<html data-macos-corner>`, which tells the
  * hairline how round the window's corner is (see `macosWindowCorner`).

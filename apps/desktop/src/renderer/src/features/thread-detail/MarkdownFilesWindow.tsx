@@ -14,6 +14,7 @@ import { useDesktopApi } from "../../lib/desktop-api";
 import { getHomeDir, tildifyPath } from "../../lib/tildify-path";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { FilePreviewBody, FilePreviewCopyButton } from "./FilePreview";
@@ -214,6 +215,7 @@ export function MarkdownFilesWindow() {
             ))}
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
 
         <main className="markdown-files-window__shell">

@@ -13,6 +13,7 @@ import { useDesktopApi } from "../../lib/desktop-api";
 import { THREAD_HISTORY_PAGE_LIMIT } from "../../lib/thread-history-limits";
 import { TranscriptList } from "./TranscriptList";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 const LIVE_TRANSCRIPT_REFRESH_MS = 2_000;
 
@@ -187,6 +188,7 @@ export function SubAgentTranscriptWindow() {
             <span className="activity-titlebar__current">Transcript</span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
 
         <main className="subagent-transcript-window__content">

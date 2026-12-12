@@ -2670,6 +2670,7 @@ textarea,
    drag hit-testing and none of the three buttons can be clicked. */
 .app-titlebar__controls {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 6px;
   margin-left: 10px;
@@ -4313,6 +4314,16 @@ textarea,
 :root[data-platform="win32"] .activity-titlebar {
   padding-left: 14px;
   padding-right: var(--win-caption-w, 140px);
+  background: var(--bg-sidebar);
+}
+
+/* On Linux the aux windows are frameless too, painting WindowControls as flex
+   children at the right edge of `.activity-titlebar` — drop the macOS
+   stoplight gutter, keep the same 10px right inset and `--bg-sidebar` tone as
+   the main window's `.app-titlebar`. */
+:root[data-platform="linux"] .activity-titlebar {
+  padding-left: 14px;
+  padding-right: 10px;
   background: var(--bg-sidebar);
 }
 
@@ -28664,8 +28675,8 @@ button.stack-display__thread,
    than turning into a window drag).
    The strip owns pointer events in its band: wheel there is lost to the
    map, deliberately, so a press can never start both a window drag and a
-   canvas pan. Not rendered on Windows (painted `.activity-titlebar` above
-   the map) or Linux (OS frame); hidden in fullscreen, which
+   canvas pan. Not rendered on Windows or Linux (painted `.activity-titlebar`
+   above the map); hidden in fullscreen, which
    `star-map-window.ts` forwards to `<html data-fullscreen>`.
 
    Its height is the shared chrome band, because on this window the strip
@@ -30640,16 +30651,21 @@ button.stack-display__thread,
    on the inline accent span only the pointer half matters, since Chromium
    ignores app-region on an inline box.
 
-   darwin-only, matching the glass strip itself: on Windows the band sits
-   below the painted `.activity-titlebar`, over the sky, where a drag rect
-   would eat clicks on canvas content panned beneath the wordmark — and on
-   Linux the OS frame ignores client-area drag regions entirely, so
-   `pointer-events: none` alone would let a wordmark press fall through to
-   the viewport and pan the galaxy. */
+   darwin-only, matching the glass strip itself: on Windows and Linux the band
+   sits below the painted `.activity-titlebar`, over the sky, where a drag rect
+   would eat clicks on canvas content panned beneath the wordmark. */
 :root[data-platform="darwin"] .star-map__chrome .brand-lockup,
 :root[data-platform="darwin"] .star-map__chrome .brand-lockup * {
   -webkit-app-region: drag;
   pointer-events: none;
+}
+
+/* The strip platforms already draw PwrAgent in `.activity-titlebar` above the
+   map; drop the duplicate lockup inside the sky's top band, matching Settings
+   and Automations. */
+:root:is([data-platform="win32"], [data-platform="linux"])
+  .star-map__chrome .brand-lockup {
+  display: none;
 }
 
 /* Left slot: wordmark, the ⌘K Find chip, and the "View" popover (card
@@ -30684,9 +30700,8 @@ button.stack-display__thread,
   padding-left: 0;
 }
 
-/* Windows draws its caption buttons in the AppTitleBar strip above the
-   shell, and Linux uses a normal OS frame, so neither reserves anything
-   here. */
+/* Windows and Linux draw their caption buttons in `.activity-titlebar` above
+   the map, so neither reserves a stoplight gutter here. */
 :root[data-platform]:not([data-platform="darwin"]) .star-map__chrome {
   padding-left: 0;
 }

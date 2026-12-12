@@ -83,6 +83,7 @@ import {
   summarizeIncidents,
 } from "./tool-output-incident-insights";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 const HISTORY_PAGE_LIMIT = 100;
 const DEFAULT_MODEL_VISIBLE_TOOL_OUTPUT_CAP_CHARACTERS = 40_000;
@@ -596,6 +597,7 @@ export function ToolOutputIncidentExplorerWindow() {
             Refresh
           </button>
         </div>
+        <WindowControls />
       </header>
 
       {showSavingsLens ? (

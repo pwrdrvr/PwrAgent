@@ -43,6 +43,7 @@ export function e2eLargerThanScreenOption(
 export function auxiliaryWindowChromeOptions(): Pick<
   BrowserWindowConstructorOptions,
   | "autoHideMenuBar"
+  | "roundedCorners"
   | "titleBarStyle"
   | "trafficLightPosition"
   | "titleBarOverlay"
@@ -79,6 +80,19 @@ export function auxiliaryWindowChromeOptions(): Pick<
       titleBarStyle: "hidden",
       titleBarOverlay: themedTitleBarOverlay(readBootstrapAppearance()),
       autoHideMenuBar: true,
+    };
+  }
+
+  if (process.platform === "linux") {
+    // Frameless, matching the main window (`mainWindowChromeOptions`): Linux
+    // has neither macOS stoplights nor a Window Controls Overlay, so the
+    // native title bar is dropped and each auxiliary window's
+    // `.activity-titlebar` strip paints `WindowControls` at the right edge.
+    // Keep corners square so the renderer's `#root::after` edge hairline is
+    // not clipped on Electron 43+.
+    return {
+      titleBarStyle: "hidden",
+      roundedCorners: false,
     };
   }
 

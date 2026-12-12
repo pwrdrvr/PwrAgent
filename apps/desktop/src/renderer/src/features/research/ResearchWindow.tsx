@@ -7,6 +7,7 @@ import {
 } from "@pwragent/shared/research";
 import { useDesktopApi, type DesktopApi } from "../../lib/desktop-api";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 import { ResearchDecisionsView } from "./ResearchDecisionsView";
 import { ResearchDiscoveryPanel } from "./ResearchDiscoveryPanel";
 import { ResearchItemDetail } from "./ResearchItemDetail";
@@ -76,6 +77,7 @@ export function ResearchWindow({ desktopApi }: { desktopApi?: DesktopApi }) {
           <span className="activity-titlebar__current">{selected.objective}</span></>}</div>
       <div className="activity-titlebar__spacer" />
       {selected && api?.openThreadInMainWindow && <button type="button" className="research-button" onClick={() => openThread(selected.coordinator)}>Open coordinating thread</button>}
+      <WindowControls />
     </header>
     <ResearchThreadOpener.Provider value={api?.openThreadInMainWindow ? openThread : undefined}>
       <div className="research-window__body">

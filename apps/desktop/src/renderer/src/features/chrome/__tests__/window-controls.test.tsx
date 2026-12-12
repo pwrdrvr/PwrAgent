@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +9,9 @@ import {
   __resetWindowFrameForTests,
   startWindowFrameSync,
 } from "../../../lib/window-frame";
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const featuresDir = path.resolve(testDir, "../..");
 
 type Listener = (maximized: boolean) => void;
 
@@ -104,5 +110,66 @@ describe("Linux caption buttons", () => {
     render(<WindowControls />);
 
     expect(() => screen.getByRole("button", { name: "Close" }).click()).not.toThrow();
+  });
+
+  it("omits Maximize when maximizable is false and routes through custom platform/onControl", () => {
+    const onControl = vi.fn(() => Promise.resolve());
+    render(
+      <WindowControls
+        maximizable={false}
+        platform="linux"
+        onControl={onControl}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: /^(Maximize|Restore)$/ })).toBeNull();
+    screen.getByRole("button", { name: "Minimize" }).click();
+    screen.getByRole("button", { name: "Close" }).click();
+    expect(onControl).toHaveBeenNthCalledWith(1, "minimize");
+    expect(onControl).toHaveBeenNthCalledWith(2, "close");
+  });
+
+  it("is mounted inside every auxiliary window activity-titlebar", () => {
+    // Structural contract: Linux auxiliary windows are frameless, so any
+    // `.activity-titlebar` that omits `<WindowControls` (or omits the
+    // `.activity-titlebar__spacer` that pushes controls to the right edge)
+    // leaves the user with no window buttons or misplaced chrome.
+    const missingControls: string[] = [];
+    const missingSpacer: string[] = [];
+    let activityTitlebarCount = 0;
+
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir)) {
+        const full = path.join(dir, entry);
+        if (statSync(full).isDirectory()) {
+          if (entry !== "__tests__") walk(full);
+          continue;
+        }
+        if (!full.endsWith(".tsx") || full.endsWith(".test.tsx")) continue;
+        const source = readFileSync(full, "utf8");
+        if (!source.includes('className="activity-titlebar"')) continue;
+        activityTitlebarCount += 1;
+        const relative = path.relative(featuresDir, full);
+        if (!source.includes("<WindowControls")) {
+          missingControls.push(relative);
+        }
+        if (!source.includes("activity-titlebar__spacer")) {
+          missingSpacer.push(relative);
+        }
+      }
+    };
+
+    walk(featuresDir);
+    expect(activityTitlebarCount).toBeGreaterThanOrEqual(15);
+    expect(missingControls).toEqual([]);
+    expect(missingSpacer).toEqual([]);
+
+    // StarMapWindow gates its `.activity-titlebar` on platform; it must paint
+    // the strip on both strip platforms (`paintsAppTitleBar`), not win32-only.
+    const starMapSource = readFileSync(
+      path.join(featuresDir, "star-map/StarMapWindow.tsx"),
+      "utf8",
+    );
+    expect(starMapSource).toContain("paintsAppTitleBar(");
   });
 });

@@ -20,7 +20,9 @@ export type ControllableWindow = Pick<
   | "maximize"
   | "unmaximize"
   | "close"
->;
+> & {
+  isMaximizable?: () => boolean;
+};
 
 /**
  * Run one control action.
@@ -43,6 +45,9 @@ export function applyWindowControl(
       window.minimize();
       return;
     case "toggle-maximize":
+      if (typeof window.isMaximizable === "function" && !window.isMaximizable()) {
+        return;
+      }
       if (window.isMaximized()) {
         window.unmaximize();
       } else {

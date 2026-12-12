@@ -13,6 +13,7 @@ import { FederationPeerFilter, federationPeerFilterChips } from "./FederationPee
 import { formatTrafficBytes, trafficByteUnit } from "./format-traffic-bytes";
 import { federationRuntimeLabel, useFederationActivity } from "./useFederationActivity";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 type Period = "1m" | "10m" | "1h";
 const PERIODS: Period[] = ["1m", "10m", "1h"];
@@ -367,6 +368,7 @@ export function FederationActivityWindow() {
         <span aria-hidden="true" className="activity-titlebar__separator">›</span>
         <span className="activity-titlebar__current">Activity</span></div>
       <div className="activity-titlebar__spacer" />
+      <WindowControls />
     </header>
     <div className="activity-content federation-activity-content"><FederationActivityScreen desktopApi={desktopApi} /></div>
   </section></div>;

@@ -60,8 +60,8 @@ export type WindowCreatingApp = Pick<App, "on">;
  * The platforms whose windows paint their own edge hairline (`#root::after`
  * in app.css) and so need to know when the window is maximized.
  *
- * - **Linux** gives a frameless window no edge at all, and the auxiliary
- *   windows' GTK border vanishes against our own dark surfaces.
+ * - **Linux** gives frameless windows (both the main shell and the auxiliary
+ *   windows) no border edge at all.
  * - **Windows** draws a 1px DWM border, but with "Show accent color on title
  *   bars and window borders" off (the default) it is a dark grey that
  *   disappears where one of our dark windows overlaps another.
