@@ -297,7 +297,7 @@ export interface FactoryBacklogViewProps {
   onTakeOverOwner?: () => void;
   onActiveProjectChange?: (key: string | undefined) => void;
   openPrAuthorityForProject?: (key: string) => FactoryOpenPrAuthority | undefined;
-  onOpenProjectPolicy?: (key: string) => void;
+  onOpenProjectPolicy?: (key: string, section?: "capacity" | "backend") => void;
   onGoLive?: (params: {
     projectKey: string;
     projectLabel?: string;
@@ -452,6 +452,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [doneIds, setDoneIds] = useState<Record<string, boolean>>({});
   const [selectedHostByTodoId, setSelectedHostByTodoId] = useState<Record<string, string>>({});
   const [reclaimExpanded, setReclaimExpanded] = useState(false);
+  const [addWorkRequest, setAddWorkRequest] = useState<{ projectKey: string; request: number }>();
   const [safeguardsExpanded, setSafeguardsExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
@@ -733,7 +734,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       deliveryLoop: {
         enrolled: loopEnrolled,
         live: loopLive,
-        wipCap,
+        wipCap: activeLoopSnapshot.config.caps.stageWip?.implement ?? wipCap,
         lastEvaluatedAt: activeLoopSnapshot.lastTick?.evaluatedAt,
       },
       federationPolicy: activeFederationPolicy,
@@ -1356,6 +1357,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           snapshot={activeLoopSnapshot}
           busy={deliveryLoopBusy}
           runCommand={onDeliveryLoopCommand}
+          localOnly={Boolean(activeLoopProject.isGitRepository && !activeLoopProject.origin)}
+          onReviewDispatch={() => void handleRequestGoLive()}
+          addWorkRequest={addWorkRequest?.projectKey === activeLoopProject.key ? addWorkRequest.request : undefined}
           onOpenThread={onOpenThread}
         />
       ) : null}
@@ -1458,7 +1462,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           </div>
 
           {activeLoopSnapshot?.lastTick?.blockedBy
-            && activeLoopSnapshot.issues.some((item) => item.state === "todo")
+            && (loopLive || activeLoopSnapshot.issues.some((item) => item.state === "todo"))
             && !activeLoopSnapshot.lastTick.dispatchedIssueIds?.length ? (
               <FactoryDispatchBlocker blocker={activeLoopSnapshot.lastTick.blockedBy} busy={deliveryLoopBusy}
                 onFix={(fix) => {
@@ -1466,8 +1470,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   if (fix === "go_live") void handleRequestGoLive();
                   else if (fix === "take_over") props.onTakeOverOwner?.();
                   else if (fix === "raise_cap") handleStepWip(1);
+                  else if (fix === "add_work") {
+                    setAddWorkRequest((current) => ({ projectKey, request: (current?.request ?? 0) + 1 }));
+                  } else if (fix === "review_capacity") props.onOpenProjectPolicy?.(projectKey, "capacity");
                   else if (fix === "retry_sync") void onDeliveryLoopCommand?.({ action: "evaluate_tick", projectKey });
-                  else if (fix === "reconnect" || fix === "configure_harness") props.onOpenProjectPolicy?.(projectKey);
+                  else if (fix === "configure_harness") props.onOpenProjectPolicy?.(projectKey, "backend");
+                  else if (fix === "reconnect") props.onOpenProjectPolicy?.(projectKey);
                 }}
               />
             ) : null}
@@ -1491,6 +1499,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 plan={dryRunPlan}
                 authority={loopAuthoritySummary}
                 gates={loopLandingGates}
+                verifyCommands={activeAutopilotSnapshot?.policy.verify.commands}
+                localBaseBranch={activeAutopilotSnapshot?.policy.source.ref}
                 variant="backlog"
                 live={loopLive}
                 busy={deliveryLoopBusy}

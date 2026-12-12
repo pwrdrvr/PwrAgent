@@ -1,8 +1,10 @@
-import { useId, useRef, useState, type FormEvent } from "react";
-import type {
-  FactoryDeliveryLoopCommand,
-  FactoryDeliveryLoopSnapshot,
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import {
+  resolveFactoryTrackerAvailability,
+  type FactoryDeliveryLoopCommand,
+  type FactoryDeliveryLoopSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
+import { FactoryDispatchBlocker } from "./FactoryDispatchBlocker";
 import type { FactoryDeliveryLoopCommandOutcome } from "./useFactoryDeliveryLoops";
 
 type RunCommand = (command: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopCommandOutcome | boolean | void>;
@@ -12,7 +14,8 @@ export function factoryFirstWorkItem(snapshot: FactoryDeliveryLoopSnapshot | und
 }
 
 export function FactoryFirstWork({
-  snapshot, projectKey, projectLabel, busy, runCommand, onOpenThread, firstWork = true,
+  snapshot, projectKey, projectLabel, busy, runCommand, onOpenThread, localOnly, onReviewDispatch,
+  addWorkRequest, showBlocker,
 }: {
   snapshot?: FactoryDeliveryLoopSnapshot;
   projectKey: string;
@@ -20,10 +23,16 @@ export function FactoryFirstWork({
   busy?: boolean;
   runCommand: RunCommand;
   onOpenThread: (threadRef: string) => void;
-  firstWork?: boolean;
+  localOnly: boolean;
+  onReviewDispatch: () => void;
+  addWorkRequest?: number;
+  showBlocker?: boolean;
 }) {
   const titleId = useId();
   const [composing, setComposing] = useState(false);
+  useEffect(() => {
+    if (addWorkRequest !== undefined) setComposing(true);
+  }, [addWorkRequest]);
   const [title, setTitle] = useState("");
   const [error, setError] = useState<string>();
   const [pending, setPending] = useState(false);
@@ -35,7 +44,13 @@ export function FactoryFirstWork({
   const firstLocalItem = readyIds.length === 1 && snapshot?.issues.some((item) =>
     item.id === readyIds[0] && item.source === "local_brief" && !item.sourceThreadUrl,
   );
+  const availableTrackers = snapshot && resolveFactoryTrackerAvailability(snapshot);
+  const enabledTrackers = snapshot?.config.enabledTrackers ?? ["local", "linear", "github", "atlassian"] as const;
+  const trackerActive = availableTrackers && enabledTrackers.some((tracker) => tracker !== "local" && availableTrackers[tracker]);
+  const direct = localOnly && firstLocalItem && !trackerActive && !snapshot?.issues.some((issue) => issue.pr);
   const live = snapshot?.config.enrolled && snapshot.config.mode === "live";
+  const blocker = showBlocker && live && !threadRef ? snapshot?.lastTick?.blockedBy : undefined;
+  const canRetry = blocker?.fix === "retry_sync";
   const disabled = busy || pending;
 
   const run = async (command: FactoryDeliveryLoopCommand) => {
@@ -68,7 +83,7 @@ export function FactoryFirstWork({
   };
 
   const goLive = async () => {
-    if (disabled) return;
+    if (disabled || !direct) return;
     setPending(true);
     setError(undefined);
     try {
@@ -82,9 +97,8 @@ export function FactoryFirstWork({
   };
 
   return (
-    <section className="factory-first-work" aria-label={firstWork ? "First work" : "Add project work"}
-      data-testid={firstWork ? "factory-first-work" : undefined}>
-      {firstWork && (threadRef ? (
+    <section className="factory-first-work" aria-label="First work" data-testid="factory-first-work">
+      {threadRef ? (
         <div className="factory-first-work__head">
           <div>
             <h3>First work started</h3>
@@ -99,7 +113,19 @@ export function FactoryFirstWork({
           <h3>First work</h3>
           <p>Setup finishes when the first item starts.</p>
         </div>
-      ))}
+      )}
+      {blocker ? (
+        <FactoryDispatchBlocker blocker={blocker} busy={disabled}
+          actionLabel={blocker.fix === "add_work" ? "Add an item" : canRetry ? undefined : "Open Backlog"}
+          onFix={() => {
+            if (blocker.fix === "add_work") setComposing(true);
+            else if (canRetry) {
+              void run({ action: "evaluate_tick", projectKey }).catch((cause: unknown) => {
+                setError(cause instanceof Error ? cause.message : String(cause));
+              });
+            } else onReviewDispatch();
+          }} />
+      ) : null}
       {composing ? (
         <form className="factory-first-work__composer" onSubmit={(event) => void submit(event)}>
           <label htmlFor={titleId}>Work title</label>
@@ -128,10 +154,11 @@ export function FactoryFirstWork({
             onClick={() => setComposing(true)}>
             Add work
           </button>
-          {firstWork && !threadRef && !live ? (
+          {!threadRef && !live ? (
             <button type="button" className="button button--primary factory-btn--sm"
-              disabled={disabled || !firstLocalItem || snapshot?.liveExecutionAvailable === false} onClick={() => void goLive()}>
-              Go Live
+              disabled={disabled || readyIds.length === 0 || snapshot?.liveExecutionAvailable === false}
+              onClick={() => direct ? void goLive() : onReviewDispatch()}>
+              {direct ? "Go Live" : "Review dispatch plan"}
             </button>
           ) : null}
         </div>

@@ -1,5 +1,5 @@
 import { FactoryWarmWorktreePool } from "./FactoryWarmWorktreePool";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import type {
   FactoryAutopilotProjectSnapshot,
   FactoryLocalProjectPolicy,
@@ -179,6 +179,7 @@ export function FactoryLocalAutopilotPanel(props: {
   federationPolicyBusy?: boolean;
   desktopApi?: DesktopApi;
   deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
+  initialSection?: "capacity" | "backend";
   onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<unknown> | void;
   onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
   onReconnectPeer?: (hostId: string) => void;
@@ -215,6 +216,12 @@ export function FactoryLocalAutopilotPanel(props: {
   const [showLedger, setShowLedger] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [activeNavSection, setActiveNavSection] = useState("mode");
+  const initialSection = props.initialSection;
+  useEffect(() => {
+    if (!initialSection) return;
+    setActiveNavSection(initialSection);
+    document.getElementById(`factory-ap-sec-${initialSection}`)?.scrollIntoView?.({ block: "start" });
+  }, [initialSection, selectedProject.key]);
   const modeDisabledReasonId = useId();
 
   const projectOptions = useMemo<SelectOption<string>[]>(
@@ -272,7 +279,7 @@ export function FactoryLocalAutopilotPanel(props: {
         label: `Pin to ${host.instanceLabel} (${suffix})`,
         description: host.isAlwaysOn
           ? "Always-on host — keeps Refinery active even when interactive machines sleep."
-          : "Only this pinned machine executes autonomous merges and unowned-PR triage.",
+          : "Only this pinned machine coordinates delivery and unowned PR triage.",
       });
     }
     const pinnedId = federationPolicySummary?.assignment?.mode === "pinned"
@@ -287,8 +294,8 @@ export function FactoryLocalAutopilotPanel(props: {
     }
     opts.push({
       value: "disabled",
-      label: "Disabled (no autonomous merges)",
-      description: "No host runs repo-level autonomous merges or unowned-PR triage.",
+      label: "Disabled",
+      description: "No host coordinates repository delivery or unowned PR triage.",
     });
     return opts;
   }, [federationPolicySummary, isRemoteOnly]);
@@ -366,7 +373,7 @@ export function FactoryLocalAutopilotPanel(props: {
       ? {
         enrolled: deliveryLoopSnapshot.config.enrolled,
         live: deliveryLoopSnapshot.config.mode === "live",
-        wipCap: deliveryLoopSnapshot.config.caps.perTick.implement,
+        wipCap: deliveryLoopSnapshot.config.caps.stageWip?.implement ?? deliveryLoopSnapshot.config.caps.perTick.implement,
         lastEvaluatedAt: deliveryLoopSnapshot.lastTick?.evaluatedAt,
       }
       : undefined,
@@ -548,6 +555,7 @@ export function FactoryLocalAutopilotPanel(props: {
           ["review", "Review"],
           ["intake", "Intake"],
           ["backend", "Backend"],
+          ...(!isRemoteOnly ? [["capacity", "Capacity"]] as const : []),
           ...(showFederationControls ? [["peers", "Peers"], ["refinery", "Refinery"]] as const : []),
           ["ledger", "Ledger"],
         ] as const).map(([id, label]) => (

@@ -2735,6 +2735,9 @@ export function createFactoryDeliveryLoopRuntime(
       : rawTick;
 
     const finishBlocked = (blockedBy: FactoryDeliveryLoopBlocker) => {
+      if (hydratedFromSync && syncWarnings.length === 0 && !scopeChanged()) {
+        lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
+      }
       const blockedTick: FactoryDeliveryLoopTickResult = {
         ...tick, blockedBy,
         controls: { ...tick.controls, ok: false, errors: [...new Set([...tick.controls.errors, blockedBy.detail])] },
@@ -3530,15 +3533,21 @@ export function createFactoryDeliveryLoopRuntime(
       const deferred = tick.actions.find((action) => action.deferredByTickCap);
       const placement = tick.actions.find((action) => action.placementBlockedReason);
       const placementItem = placement ? appliedByIssueId.get(placement.issueId) : undefined;
-      const ready = eligibleIssues.some((issue) => issue.state === "todo");
+      const waitingItem = tick.actions.find((action) => action.state === "todo" && action.action === "hold");
+      const hadDispatchPlan = tick.actions.some((action) => action.action.startsWith("dispatch_"));
       const blockedBy: FactoryDeliveryLoopBlocker | undefined = placement
         ? {
           check: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "capacity" : "harness",
           detail: placementItem?.placementBlockedDetail ?? "No eligible Factory host can start this item.",
-          fix: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "raise_cap" : "reconnect",
+          fix: placement.placementBlockedReason === "no_eligible_host_with_capacity" ? "retry_sync" : "reconnect",
         }
-        : deferred ? { check: "capacity", detail: deferred.reason, fix: "raise_cap" }
-        : !ready ? { check: "ready", detail: "No items are ready to start.", fix: "add_work" }
+        : deferred ? {
+          check: "capacity",
+          detail: deferred.reason,
+          fix: !config.caps.stageWip && deferred.deferredByWipCap && deferred.wipStage === "implement"
+            ? "raise_cap" : "review_capacity",
+        }
+        : !hadDispatchPlan ? { check: "ready", detail: waitingItem?.reason ?? "No items are ready to start.", fix: "add_work" }
         : undefined;
       if (blockedBy) tick = { ...tick, blockedBy };
     }
@@ -3790,7 +3799,7 @@ export function createFactoryDeliveryLoopRuntime(
       const scope = linearScopeKey(config);
       let observed = lastLinearObservationByProject.get(cmd.projectKey);
       if (observed?.scope !== scope) observed = undefined;
-      let baseIssues = config.mode === "dry_run"
+      let baseIssues = cmd.cached || config.mode === "dry_run"
         ? (lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues)
         : storedIssues;
       let readyFrontIdsOverride: string[] | undefined;

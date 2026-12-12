@@ -11,6 +11,7 @@ import {
 import type { FactoryWorkItemDagStore } from "@pwragent/owner-core/factory-work-item-dag";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
+import type { FactoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
 import type {
   AppServerBackendKind,
   AppServerReadThreadResponse,
@@ -84,14 +85,29 @@ const BUILDER_DISPOSITION_FOOTER = [
   "Include required fields when not opening a PR: `evidence` for `no_change_needed`; `duplicateOf` for `duplicate`; `question` for `blocked_needs_input`; `resumeCondition` for `deferred`; `subtasks` (`[{\"title\": \"...\"}]`) for `split_into_subtasks`; `failureClass` (`\"infra\"` | `\"functional\"`) for `escalated`.",
 ].join("\n");
 
+type DeliveryLoopPublication = FactoryOpenPrAuthority | "local";
+
+const DISPATCH_PUBLICATION_RULE: Record<DeliveryLoopPublication, string> = {
+  local: "Commit and verify in the local worktree. Leave the branch on this machine for the operator to land.",
+  ask: "The operator opens new pull requests. Commit and verify your changes, then ask the operator to use Open PR in Factory. Do not push a branch or create a new pull request. You may update the existing pull request when this work item already has one.",
+  auto_draft: "You may push and open a draft pull request. Leave marking it ready for the operator.",
+  auto_ready: "You may push and open a pull request ready for review.",
+};
+
 export function buildDeliveryLoopDispatchPrompt(input: {
   action: FactoryDeliveryLoopPlannedAction;
   issue: FactoryDeliveryLoopIssueInput;
   policy?: FactoryPolicy;
+  openPrAuthority?: DeliveryLoopPublication;
   /** Sanitized Confluence PRD excerpts from `formatPrdContextBlock`. */
   prdContext?: string;
 }): string {
   const { action, issue, policy } = input;
+  const publication = isWorktreeBackedDeliveryLoopAction(action.action)
+    ? `
+
+Factory publication authority for this turn: ${DISPATCH_PUBLICATION_RULE[input.openPrAuthority ?? "ask"]} The operator lands the change.`
+    : "";
   const continuationNote = action.reuseOwningThreadId
     ? "\nContinue in this existing thread and worktree without creating a new worktree."
     : "";
@@ -109,7 +125,7 @@ export function buildDeliveryLoopDispatchPrompt(input: {
     ? BUILDER_DISPOSITION_FOOTER
     : "";
   if (action.sanitizedPromptBrief) {
-    return `${action.sanitizedPromptBrief}${continuationNote}${operatorReplyBlock}${prdBlock}${verifyCommandsBlock}${repoInstructionsBlock}${dispositionNote}`;
+    return `${action.sanitizedPromptBrief}${continuationNote}${operatorReplyBlock}${prdBlock}${verifyCommandsBlock}${repoInstructionsBlock}${publication}${dispositionNote}`;
   }
 
   const itemNoun = issue.source === "local_todo"
@@ -145,12 +161,13 @@ export function buildDeliveryLoopDispatchPrompt(input: {
     case "dispatch_implement":
       return [
         `Implement ${itemNoun} ${issueHeader}.${branchBlock}${continuationNote}${operatorReplyBlock}`,
-        "Work in your isolated worktree, verify changes with the smallest targeted tests and lint/typecheck, and open or update a pull request whose head branch includes the issue key.",
+        "Work in your isolated worktree, include the issue key in the head branch name, and verify your changes with the smallest targeted tests and lint/typecheck.",
         "If no code change is needed, the issue is a duplicate, blocked on missing operator input, should be deferred, needs splitting into subtasks, or must escalate, report that structured disposition instead of opening a PR.",
         descriptionBlock,
         prdBlock,
         verifyCommandsBlock,
         repoInstructionsBlock,
+        publication,
         BUILDER_DISPOSITION_FOOTER,
       ].join("\n").trim();
     case "dispatch_review":
@@ -169,6 +186,7 @@ export function buildDeliveryLoopDispatchPrompt(input: {
         prdBlock,
         verifyCommandsBlock,
         repoInstructionsBlock,
+        publication,
         dispositionNote,
       ].join("\n").trim();
   }
@@ -675,6 +693,7 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
     signal: AbortSignal;
   }) => Promise<HydratedLocalWorkItem[]>;
+  resolveOpenPrAuthority?: (projectKey: string, policy?: FactoryPolicy) => Promise<DeliveryLoopPublication>;
   dispatchThread: (input: {
     projectKey: string;
     projectDir: string;
@@ -1509,9 +1528,11 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         ...(policy ? { policy } : {}),
         issue,
       });
+      const openPrAuthority = isWorktreeAction ? await deps.resolveOpenPrAuthority?.(projectKey, policy) : undefined;
       const prompt = buildDeliveryLoopDispatchPrompt({
         action,
         issue,
+        openPrAuthority,
         ...(policy ? { policy } : {}),
         ...(prdContext ? { prdContext } : {}),
       });

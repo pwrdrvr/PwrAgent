@@ -8,11 +8,13 @@ const FIX_LABELS: Record<FactoryDeliveryLoopBlocker["fix"], string> = {
   configure_harness: "Configure harness",
   add_work: "Add work",
   raise_cap: "Raise the cap",
+  review_capacity: "Review capacity limits",
 };
 
-export function FactoryDispatchBlocker({ blocker, busy, onFix }: {
+export function FactoryDispatchBlocker({ blocker, busy, onFix, actionLabel }: {
   blocker: FactoryDeliveryLoopBlocker;
   busy?: boolean;
+  actionLabel?: string;
   onFix: (fix: FactoryDeliveryLoopBlocker["fix"]) => void;
 }) {
   const failure = FACTORY_DELIVERY_LOOP_CHECKS.findIndex((check) => check.id === blocker.check);
@@ -24,7 +26,7 @@ export function FactoryDispatchBlocker({ blocker, busy, onFix }: {
           <p>{blocker.detail}</p>
         </div>
         <button type="button" className="button button--primary factory-btn--sm" disabled={busy} onClick={() => onFix(blocker.fix)}>
-          {FIX_LABELS[blocker.fix]}
+          {actionLabel ?? FIX_LABELS[blocker.fix]}
         </button>
       </div>
       <ol>

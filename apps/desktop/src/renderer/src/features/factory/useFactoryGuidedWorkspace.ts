@@ -254,7 +254,7 @@ export function useFactoryGuidedWorkspace(
         ? {
           enrolled: deliveryLoopSnapshot.config.enrolled,
           live: deliveryLoopSnapshot.config.mode === "live",
-          wipCap: deliveryLoopSnapshot.config.caps.perTick.implement,
+          wipCap: deliveryLoopSnapshot.config.caps.stageWip?.implement ?? deliveryLoopSnapshot.config.caps.perTick.implement,
           lastEvaluatedAt: deliveryLoopSnapshot.lastTick?.evaluatedAt,
         }
         : undefined,
@@ -291,6 +291,7 @@ export function useFactoryGuidedWorkspace(
       localOnly,
       authoritySaved: config?.authoritySaved,
       firstWorkStarted: Boolean(factoryFirstWorkItem(deliveryLoopSnapshot)),
+      remoteOnly: primaryProject.remoteOnly,
       workflowSummary: `${timingLabel} · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
       enabledIntakeCount: enabledCount,
       planComputedAt: setupPlan?.computedAt,

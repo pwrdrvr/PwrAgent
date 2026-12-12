@@ -1997,6 +1997,7 @@ function FactoryWorkspace(props: {
   }, [primaryLocalOnly, primaryProjectKey, primaryRepoWorkflow, projectWorkflowLibrary]);
 
   const [setupSaving, setSetupSaving] = useState(false);
+  const [initialPolicySection, setInitialPolicySection] = useState<"capacity" | "backend">();
   const primaryProjectKeyRef = useRef(primaryProjectKey);
   primaryProjectKeyRef.current = primaryProjectKey;
 
@@ -2247,6 +2248,7 @@ function FactoryWorkspace(props: {
       setAutopilotSavedLabel(undefined);
       setAutopilotError(undefined);
     } else if (props.overlay !== "policy" && prevOverlayRef.current === "policy") {
+      setInitialPolicySection(undefined);
       setAutopilotError(undefined);
     }
     prevOverlayRef.current = props.overlay;
@@ -4351,6 +4353,9 @@ function FactoryWorkspace(props: {
                           projectLabel={primaryProject.label}
                           busy={deliveryLoopState.busy}
                           runCommand={deliveryLoopState.runCommandResult}
+                          localOnly={primaryLocalOnly}
+                          showBlocker
+                          onReviewDispatch={() => handleSelectHomeView("backlog")}
                           onOpenThread={(ref) => void props.openThread(ref)}
                         />
                       ) : undefined}
@@ -4359,6 +4364,7 @@ function FactoryWorkspace(props: {
                       autopilotMode={autopilotSnapshots[primaryProject.key]?.policy.autopilot.mode ?? "off"}
                       loopLive={Boolean(primaryDeliveryLoopSnapshot?.config.enrolled && primaryDeliveryLoopSnapshot.config.mode === "live")}
                       wipCap={guided.setupPlan.wip.cap}
+                      stageWipCap={primaryDeliveryLoopSnapshot?.config.caps.stageWip?.implement}
                       onAdvanceStep={(nextStep) => setSelectedSetupStep(nextStep)}
                       onUseAnotherCheckout={props.adding?.add}
                       onRetryFirstRead={handleRefresh}
@@ -4811,7 +4817,10 @@ function FactoryWorkspace(props: {
                   if (held) handleRefresh();
                 }, (cause: unknown) => showToast(cause instanceof Error ? cause.message : String(cause)));
               }}
-              onOpenProjectPolicy={props.openPolicyOverlay}
+              onOpenProjectPolicy={(key, section) => {
+                setInitialPolicySection(section);
+                props.openPolicyOverlay(key);
+              }}
             />
           )}
         </div>
@@ -4913,6 +4922,7 @@ function FactoryWorkspace(props: {
             <FactoryLocalAutopilotPanel
               projects={props.projects}
               selectedProject={effectiveAutopilotProject}
+              initialSection={initialPolicySection}
               selectedPrNumber={activeDrawerItem?.projectKey === effectiveAutopilotProject.key
                 ? activeDrawerItem.row.pr?.number
                 : undefined}

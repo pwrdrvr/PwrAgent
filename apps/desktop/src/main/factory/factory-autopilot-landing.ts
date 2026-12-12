@@ -212,12 +212,12 @@ export async function enqueueAutopilotPullRequest(input: {
 
 export interface FactoryAutopilotLandingPorts {
   /** Enqueues a pull request into GitHub's protected merge queue for exact commit headOid. */
-  enqueuePullRequest(input: {
+  enqueuePullRequest?: (input: {
     run: FactoryRun;
     prNumber: number;
     headOid: string;
     baseOid?: string;
-  }): Promise<{ status: "queued" | "blocked" | "already_queued"; reason?: string }>;
+  }) => Promise<{ status: "queued" | "blocked" | "already_queued"; reason?: string }>;
 
   /** Evaluates hands-off, merge holds, and Forge Automation pause guards before enqueueing. */
   readGuards?: (run: FactoryRun) => Promise<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>
@@ -266,6 +266,8 @@ export function createFactoryAutopilotLanding(
 
   async function handleTransition(transition: FactoryAutopilotTransitionResult): Promise<void> {
     const { run } = transition;
+    const enqueuePullRequest = ports.enqueuePullRequest;
+    if (!enqueuePullRequest) return;
     // Hard safety guard: observe and off modes NEVER enqueue.
     if (run.policy.autopilot.mode !== "enforce") return;
 
@@ -342,7 +344,7 @@ export function createFactoryAutopilotLanding(
       enqueuedHeads.add(key);
 
       try {
-        const result = await ports.enqueuePullRequest({
+        const result = await enqueuePullRequest({
           run,
           prNumber: effect.prNumber,
           headOid: effect.headOid,

@@ -1,3 +1,4 @@
+import { formatLocalBranchRef } from "@pwragent/shared/git-branch-ref";
 import { useEffect, useId, useMemo, useRef } from "react";
 import {
   formatFactoryAgeCompact,
@@ -286,7 +287,7 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
           <dt>Verify</dt>
           <dd>{props.verifyCommands?.length ? props.verifyCommands.join(" · ") : "No Verify commands configured"}</dd>
           <dt>Review</dt><dd>Independent /review at the head commit</dd>
-          <dt>Land</dt><dd>You rebase onto {props.localBaseBranch ?? "main"} and land</dd>
+          <dt>Land</dt><dd>You rebase onto {(props.localBaseBranch && formatLocalBranchRef(props.localBaseBranch)) || "main"} and land</dd>
         </dl>
       ) : gates && gates.length > 0 ? (
         <div className="factory-plan__gates">

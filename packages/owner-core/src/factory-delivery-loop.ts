@@ -1731,7 +1731,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       const stage = wipStageForAction(action);
       if (bucket && stage) {
         let wipBlockedReason: string | undefined;
-        if (stage === "implement" && plannedWipByStage.implement >= config.caps.perTick.implement) {
+        if (!stageWipCaps && stage === "implement" && plannedWipByStage.implement >= config.caps.perTick.implement) {
           wipBlockedReason = `Deferred: implementation WIP cap (${plannedWipByStage.implement}/${config.caps.perTick.implement}) reached.`;
         } else if (stageWipCaps) {
           const stageLimit = stageWipCaps[stage];

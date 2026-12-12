@@ -93,6 +93,7 @@ export interface FactorySetupProgressInput {
   authoritySaved?: boolean;
   localOnly?: boolean;
   firstWorkStarted?: boolean;
+  remoteOnly?: boolean;
   dismissedAt?: number;
   previousDoneCount?: number;
 }
@@ -445,7 +446,7 @@ export function deriveFactorySetupProgress(input: FactorySetupProgressInput): Fa
   );
 
   const step4Done = input.authoritySaved || input.autopilotMode !== "off";
-  const firstWorkStarted = Boolean(step1Done && input.firstWorkStarted);
+  const firstWorkStarted = Boolean(!input.remoteOnly && step1Done && input.firstWorkStarted);
 
   const raw: Array<{
     id: FactorySetupStepId;
@@ -475,11 +476,11 @@ export function deriveFactorySetupProgress(input: FactorySetupProgressInput): Fa
       done: step4Done,
       doneSummary: input.authoritySummary,
     },
-    {
-      id: "first-work",
+    ...(!input.remoteOnly ? [{
+      id: "first-work" as const,
       done: firstWorkStarted,
       doneSummary: "First work started",
-    },
+    }] : []),
   ];
 
   let assignedCurrent = false;
@@ -873,8 +874,8 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       owner: refineryDesc.owner,
       health: refineryDesc.healthy ? "ok" : "paused",
       note: refineryDesc.healthy
-        ? `Merges approved pull requests on ${refineryDesc.owner.label}.`
-        : "Autonomous merges are paused. You can still land by hand.",
+        ? `Coordinates repository delivery on ${refineryDesc.owner.label}.`
+        : "Repository delivery is waiting for the Refinery.",
       action: !refineryDesc.owner.local
         ? { id: "move_refinery_local", label: "Move to this Mac" }
         : undefined,
@@ -886,7 +887,7 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       value: "Off",
       owner: actingOwner,
       health: "ok",
-      note: "No autonomous merge. Pull requests wait for you to land.",
+      note: "No host is assigned to coordinate repository delivery.",
     });
   }
 
@@ -894,12 +895,10 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
   rows.push({
     id: "land",
     label: "Landing",
-    value: refineryDesc.enabled ? `Refinery on ${refineryDesc.hostLabel}` : "Always you",
-    owner: refineryDesc.enabled ? refineryDesc.owner : input.localHost,
-    health: refineryDesc.enabled ? (refineryDesc.healthy ? "ok" : "paused") : "ok",
-    note: refineryDesc.enabled
-      ? (refineryDesc.healthy ? "Refinery merges when checks and review pass." : "Paused while offline · you can land by hand.")
-      : "Refinery is off. Nothing merges without you.",
+    value: "Always you",
+    owner: input.localHost,
+    health: "ok",
+    note: "You land the change after checks and review.",
   });
 
   return {
@@ -978,39 +977,16 @@ export function deriveFactoryLandingGates(input: FactoryLandingGatesInput): Fact
     state: input.managedReviewEnabled || approvals > 0 ? "on" : "off",
   };
 
-  const refinery = input.refinery;
-  const mergeGate: FactoryLandingGate = refinery?.enabled
-    ? (refinery.online === false
-      ? {
-        id: "merge",
-        label: "Merge",
-        value: `Refinery · ${refinery.hostLabel || "Peer"}`,
-        detail: "Paused while offline · you can land by hand",
-        source: reviewSource,
-        state: "paused",
-        autonomousMerge: "paused",
-        badge: "Autonomous merge paused",
-      }
-      : {
-        id: "merge",
-        label: "Merge",
-        value: `Refinery · ${refinery.hostLabel || "This Mac"}`,
-        detail: "Merges when checks and review pass",
-        source: reviewSource,
-        state: "on",
-        autonomousMerge: "on",
-        badge: "Autonomous merge on",
-      })
-    : {
-      id: "merge",
-      label: "Merge",
-      value: "You only",
-      detail: "Refinery off",
-      source: reviewSource,
-      state: "human",
-      autonomousMerge: "none",
-      badge: "No autonomous merge",
-    };
+  const mergeGate: FactoryLandingGate = {
+    id: "merge",
+    label: "Merge",
+    value: "You only",
+    detail: "You land the change after checks and review.",
+    source: reviewSource,
+    state: "human",
+    autonomousMerge: "none",
+    badge: "No autonomous merge",
+  };
 
   return [checksGate, reviewGate, mergeGate];
 }
@@ -1897,7 +1873,7 @@ export function deriveFactoryFleetHealthAndProblems(
     const sinceClock = formatFactoryClockTime(entry.since);
     const key = `offline:${hostId}`;
     const title = entry.isRefinery
-      ? `${entry.repoLabel ? `${entry.repoLabel} · ` : ""}autonomous merges paused`
+      ? `${entry.repoLabel ? `${entry.repoLabel} · ` : ""}repository delivery paused`
       : `${entry.host.label} offline`;
     const reason = entry.isRefinery
       ? `Refinery is pinned to ${entry.host.label}, which stopped answering at ${sinceClock}.`

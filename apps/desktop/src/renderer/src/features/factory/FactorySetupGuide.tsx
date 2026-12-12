@@ -439,6 +439,7 @@ export interface FactorySetupStepPaneProps {
   autopilotMode: FactoryAutopilotMode;
   loopLive: boolean;
   wipCap: number;
+  stageWipCap?: number;
   authority?: FactoryAuthoritySummaryModel;
   firstWork?: ReactNode;
   now?: number;
@@ -821,7 +822,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
   }
 
   const controls = {
-    live: loopLive, wipCap: wipCapDraft ?? wipCap, autopilotMode: selectedMode,
+    live: loopLive, wipCap: props.stageWipCap ?? wipCapDraft ?? wipCap, autopilotMode: selectedMode,
     openPrAuthority: props.localOnly || receipt.remote ? undefined : effectiveOpenPr,
   };
 
@@ -880,8 +881,8 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
 
       {!receipt.remote ? (
         <label className="factory-setup-wip">
-          <span>WIP cap</span>
-          <input type="number" min={1} max={200} value={controls.wipCap} disabled={saving}
+          <span>{props.stageWipCap === undefined ? "WIP cap" : "Starts per tick"}</span>
+          <input type="number" min={1} max={200} value={wipCapDraft ?? wipCap} disabled={saving}
             onChange={(event) => {
               const value = event.currentTarget.valueAsNumber;
               if (Number.isInteger(value) && value >= 1 && value <= 200) setWipCapDraft(value);
@@ -910,7 +911,7 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
           type="button"
           className="button button--primary"
           disabled={saving}
-          onClick={() => onSaveAuthority({ mode: selectedMode, loopLive, wipCap: controls.wipCap, ...(openPrDraft ? { openPrAuthority: openPrDraft } : {}) })}
+          onClick={() => onSaveAuthority({ mode: selectedMode, loopLive, wipCap: wipCapDraft ?? wipCap, ...(openPrDraft ? { openPrAuthority: openPrDraft } : {}) })}
         >
           {saving ? "Saving…" : formatFactoryAuthoritySaveLabel(controls)}
         </button>

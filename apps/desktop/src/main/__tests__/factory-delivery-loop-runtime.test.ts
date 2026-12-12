@@ -76,6 +76,7 @@ describe("factory-delivery-loop-runtime", () => {
       const firstFailure = checkOrder[checksPass.indexOf(false)];
       const result = await runtime.evaluateTick({ projectKey });
       expect(result.tick.blockedBy?.check).toBe(firstFailure);
+      if (firstFailure === "capacity") expect(result.tick.blockedBy?.fix).toBe("review_capacity");
       expect(result.snapshot.lastTick?.blockedBy).toEqual(result.tick.blockedBy);
       if (firstFailure) expect(result.tick.dispatchedIssueIds ?? []).toEqual([]);
       else expect(result.tick.dispatchedIssueIds).toContain(item.id);
@@ -132,6 +133,55 @@ describe("factory-delivery-loop-runtime", () => {
       check: "harness", detail: "Codex is unavailable", fix: "configure_harness",
     });
     expect(snapshot.issues[0]).toMatchObject({ id: "local-first", state: "todo" });
+  });
+
+  it("keeps freshly hydrated tracker work visible in a blocked live snapshot", async () => {
+    const projectKey = "directory:/example/aster";
+    const store = createMemoryStore();
+    const ready: FactoryDeliveryLoopIssueInput = {
+      id: "fresh-item", key: "AST-42", title: "Fresh tracker item", state: "todo",
+      source: "github", labels: [], updatedAt: 1, blockedBy: [],
+      preflightStatus: "skipped", attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store, leaseHeld: () => true,
+      ports: { dispatchTask: async () => ({ placed: true, taskId: "unexpected-thread" }) },
+      syncProjectIssues: async () => ({ issues: [ready] }),
+      evaluateRefineryAuthority: async () => ({
+        repositoryKey: projectKey, authorized: false, role: "standby",
+        reason: "pinned_remote", mode: "pinned", epoch: 1, detail: "Refinery is on another host",
+      }),
+    });
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    expect((await runtime.command({ action: "snapshot", projectKey, refresh: true })).issues).toEqual([ready]);
+    const tick = await runtime.evaluateTick({ projectKey });
+    expect(tick.tick.blockedBy?.check).toBe("refinery");
+    expect(store.listIssues(projectKey)).toEqual([]);
+    const cached = await runtime.command({ action: "snapshot", projectKey, cached: true });
+    expect(cached.issues).toEqual([ready]);
+    expect(cached.lastTick?.blockedBy?.check).toBe("refinery");
+  });
+
+  it("reports an unmet dependency before claiming that more capacity can start work", async () => {
+    const projectKey = "directory:/example/aster";
+    const store = createMemoryStore();
+    const dispatchTask = vi.fn(async () => ({ placed: true as const, taskId: "unexpected-thread" }));
+    const runtime = createFactoryDeliveryLoopRuntime({ store, leaseHeld: () => true, ports: { dispatchTask } });
+    await runtime.command({
+      action: "upsert_local_item", projectKey,
+      item: {
+        id: "waiting", title: "Later", state: "todo",
+        blockedBy: [{ id: "prerequisite", key: "LOCAL-DEP", state: "backlog" }],
+      },
+    });
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    const result = await runtime.evaluateTick({ projectKey });
+    expect(result.tick.blockedBy).toMatchObject({
+      check: "ready", detail: expect.stringContaining("LOCAL-DEP"), fix: "add_work",
+    });
+    expect(dispatchTask).not.toHaveBeenCalled();
   });
 
   it("does not dispatch tracker work already owned outside Factory", async () => {

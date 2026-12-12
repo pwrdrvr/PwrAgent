@@ -104,6 +104,22 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
     );
   });
 
+  it("finishes remote-only setup when the four supported steps are done", () => {
+    const progress = deriveFactorySetupProgress({
+      projectKey: "remote:outpost:github.com/example/dormer",
+      remoteOnly: true,
+      tracked: true,
+      firstReadSucceeded: true,
+      workflowConfigured: true,
+      enabledIntakeCount: 1,
+      planComputedAt: NOW - 1000,
+      planReviewedAt: NOW,
+      autopilotMode: "semi_auto",
+    });
+    expect(progress.steps.map((step) => step.id)).toEqual(["track", "workflow", "dry-run", "authority"]);
+    expect(progress.doneCount).toBe(progress.steps.length);
+  });
+
   it("selection never silently hijacks to rail[0] (model-based over select, action, ack, materialize, reorder, readFail)", () => {
     type ModelState = {
       items: string[];
@@ -671,9 +687,9 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
       policySource: "factory-md",
       refinery: { enabled: true, hostLabel: "Lab Outpost", online: false },
     });
-    expect(remoteGates[2]!.state).toBe("paused");
-    expect(remoteGates[2]!.autonomousMerge).toBe("paused");
-    expect(remoteGates[2]!.badge).toBe("Autonomous merge paused");
+    expect(remoteGates[2]!.state).toBe("human");
+    expect(remoteGates[2]!.autonomousMerge).toBe("none");
+    expect(remoteGates[2]!.badge).toBe("No autonomous merge");
 
     const receipt = deriveFactorySetupReceipt({
       projectKey: "directory:/repo",
@@ -697,11 +713,11 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
     expect(receipt.intake[1]!.state).toBe("missing");
   });
 
-  it("authority summary Landing row reflects offline remote Refinery host health even when local checkout is online", () => {
+  it("landing stays with the operator and Refinery reports host health separately", () => {
     fc.assert(
       fc.property(
         fc.boolean(),
-        fc.constantFrom("off" as const, "observe" as const, "semi_auto" as const),
+        fc.constantFrom("off", "observe", "semi_auto", "enforce"),
         (refOnline, autopilotMode) => {
           const summary = deriveFactoryAuthoritySummary({
             projectKey: "directory:/repo",
@@ -755,11 +771,10 @@ describe("Factory guided setup, authority, fleet health & recovery properties (Â
           });
           const landRow = summary.rows.find((r) => r.id === "land");
           expect(landRow).toBeDefined();
-          expect(landRow!.owner?.hostId).toBe("peer-mini");
-          expect(landRow!.health).toBe(refOnline ? "ok" : "paused");
-          if (!refOnline) {
-            expect(landRow!.note).toContain("Paused");
-          }
+          expect(landRow).toMatchObject({ value: "Always you", owner: { hostId: "local" }, health: "ok" });
+          expect(summary.rows.find((row) => row.id === "refinery")).toMatchObject({
+            owner: { hostId: "peer-mini" }, health: refOnline ? "ok" : "paused",
+          });
         },
       ),
       { numRuns: 20 },

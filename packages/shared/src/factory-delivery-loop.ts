@@ -773,7 +773,7 @@ export const FACTORY_DELIVERY_LOOP_CHECKS = [
 export interface FactoryDeliveryLoopBlocker {
   check: typeof FACTORY_DELIVERY_LOOP_CHECKS[number]["id"];
   detail: string;
-  fix: "go_live" | "take_over" | "retry_sync" | "reconnect" | "configure_harness" | "add_work" | "raise_cap";
+  fix: "go_live" | "take_over" | "retry_sync" | "reconnect" | "configure_harness" | "add_work" | "raise_cap" | "review_capacity";
 }
 
 export interface FactoryDeliveryLoopTickResult {

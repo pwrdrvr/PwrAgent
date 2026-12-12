@@ -67,7 +67,7 @@ describe("createFactoryAutopilotLanding (Slice 3 seats & automatic enqueue)", ()
 
     let clock = 1_790_000_000_000;
     const engine = new FactoryAutopilotEngine(new SqliteFactoryAutopilotStore(db), { now: () => ++clock });
-    const enqueuePullRequest = vi.fn<FactoryAutopilotLandingPorts["enqueuePullRequest"]>(async () => ({ status: "queued" }));
+    const enqueuePullRequest = vi.fn<NonNullable<FactoryAutopilotLandingPorts["enqueuePullRequest"]>>(async () => ({ status: "queued" }));
     let guards = { handsOff: false, mergeHeld: false, forgeAutomationPaused: false };
     const landing = createFactoryAutopilotLanding(engine, {
       enqueuePullRequest,
@@ -330,6 +330,41 @@ describe("createFactoryAutopilotLanding (Slice 3 seats & automatic enqueue)", ()
     const callArg = (mergePullRequest.mock.calls[0] as unknown as [{ confirmedQueue?: unknown; method?: string }])[0];
     expect(callArg.confirmedQueue).toBeDefined();
     expect(callArg.method).toBe("merge");
+  });
+
+  it("leaves an exact approved head for the operator even with an authorized Refinery", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-operator-landing-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const projectKey = "directory:/example/aster";
+    const engine = new FactoryAutopilotEngine(new SqliteFactoryAutopilotStore(db), { operatorLandingOnly: true });
+    const enqueuePullRequest = vi.fn(async () => ({ status: "queued" as const }));
+    const landing = createFactoryAutopilotLanding(engine, {
+      enqueuePullRequest,
+      isRefineryAuthorized: async () => ({ authorized: true }),
+    });
+    const pr = engine.attachOrUpdateManualPr({
+      projectKey, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 705,
+      title: "Operator-owned landing", url: "https://github.com/northwind-labs/Aster/pull/705",
+      policy: makePolicy("enforce"), headOid: HEAD_1, baseOid: BASE_OID, checksState: "passed",
+    });
+    engine.applyEvent(projectKey, pr.run.id, {
+      kind: "review_completed", headOid: HEAD_1, reviewId: "rev-705", findings: [], at: Date.now(),
+    });
+    const result = await landing.assessPullRequestRisk({
+      projectKey, runId: pr.run.id, commitOid: HEAD_1,
+      change: {
+        files: [{ path: "packages/shared/src/cache.ts", additions: 12, deletions: 4 }],
+        truncated: false, additions: 12, deletions: 4, changedFiles: 1, visualProof: false,
+      },
+      evidence: makeEvidence(705, HEAD_1),
+      jevOverrides: { alignment: { points: 1 }, errorDetection: { points: 1 } },
+    });
+    expect(result.run.activeSummary).toBe("Ready for you to land");
+    expect(enqueuePullRequest).not.toHaveBeenCalled();
   });
 
   it("blocks automatic merge-queue enqueue when this host is not the singleton Refinery", async () => {
