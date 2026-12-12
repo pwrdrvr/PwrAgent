@@ -2,10 +2,12 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stackAutomationGates, stackDispatchBlock } from "@pwragent/shared/stacks/stack-automation";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { buildTurnUserMessageOriginId } from "../app-server/thread-transcript-helpers";
 import { StateDb } from "../state/state-db";
 import { getReviewAutoFixRuns, readReviewAutoFixStatus, resetReviewAutoFixArmingForTests } from "../thread-reviews/review-auto-fix";
 import { installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
 import { createDeferred, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { messagingAccessHarness } from "./fixtures/messaging-access-harness";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 let db: StateDb;
@@ -50,6 +52,72 @@ const findings = {
 
 describe("review Auto-fix handoff", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("checks concurrent requests and retries against the actor but currently runs the one repair as owner automation", async () => {
+    const f = await messagingAccessHarness();
+    db = f.db;
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "review/start"] },
+      startTurnResults: [{ threadId: thread.threadId, turnId: "repair" }],
+    });
+    const overlay = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: overlay, threadTitleGenerationService: null,
+    });
+    const startReview = vi.spyOn(client, "startReview");
+    const start = (callId: string, afterReview = "auto-fix") => registry["performServerRequest"]("codex", {
+      method: "item/tool/call",
+      params: { threadId: thread.threadId, turnId: "request", callId, requestId: callId,
+        namespace: "pwragent", tool: "start_review",
+        arguments: { target: { type: "uncommittedChanges" }, runMode: "codex-sub-agent", afterReview } },
+    });
+    try {
+      installThreadTodoRuntime({
+        registry, broadcast: () => {}, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
+        feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
+        readReviewStackHold: async () => undefined,
+      });
+      f.controllerOptions.adapter.retainedSourceConnectionId = () => "fixture-connection";
+      f.controllerOptions.adapter.authorizeRetainedSource = async () => true;
+      f.policy.named.add("tools.thread_orchestration");
+      registry.setMessagingAgentToolService({
+        handlePwrAgentMessagingRequest: vi.fn(), checkDynamicToolPermission: vi.fn(),
+        authorizeRetainedTool: (context, check) => f.controller.authorizeRetainedTool(context, check),
+      });
+      await client.emit({ method: "turn/started",
+        params: { threadId: thread.threadId, turnId: "request", turn: { id: "request" } } });
+      await overlay.upsertThreadMessageOrigin!({ ...thread, messageId: buildTurnUserMessageOriginId("request"),
+        origin: { kind: "agent", causalMessagingSource: f.source.ref } });
+      const [first, second] = await Promise.all([start("first"), start("second")]);
+      expect(first).toMatchObject({ success: true });
+      expect(second).toEqual(first);
+      expect(await start("changed", "wait")).toMatchObject({ success: false });
+      f.policy.named.clear();
+      expect(await start("revoked")).toMatchObject({
+        success: false, contentItems: [{ type: "inputText", text: expect.stringContaining("tools.thread_orchestration") }],
+      });
+      await client.emit(completed("request"));
+      await vi.waitFor(() => expect(readReviewAutoFixStatus(thread).armedTurnIds).toEqual([reviewTurnId]));
+      expect(startReview).toHaveBeenCalledTimes(1);
+      await client.emit(findings);
+      await client.emit(completed(reviewTurnId));
+      const messageId = buildTurnUserMessageOriginId("repair");
+      await vi.waitFor(async () => {
+        const origins = await overlay.readThreadMessageOrigins!({ ...thread, messageIds: [messageId] });
+        expect(origins[messageId]).toMatchObject({ kind: "pwragent", reviewAutoFix: { findingCount: 1 } });
+        expect(origins[messageId]?.operatorApproved).toBeUndefined();
+      });
+      expect(client.startTurnCalls).toHaveLength(1);
+      expect(client.startTurnCalls[0]).toMatchObject({ approvalPolicy: "on-request", sandbox: "workspace-write" });
+      expect(await registry.readCausalMessagingContext({ ...thread, turnId: "repair" })).toEqual({});
+      await client.emit(completed("repair"));
+    } finally {
+      resetThreadTodoServiceForTests();
+      resetReviewAutoFixArmingForTests();
+      await registry.close();
+      await f.close();
+    }
+  });
 
   it("marks a lower review fix as repair work as soon as the queue claims it", async () => {
     const client = new MockBackendClient({ startTurnResults: [{ threadId: thread.threadId, turnId: "review-fix" }] });

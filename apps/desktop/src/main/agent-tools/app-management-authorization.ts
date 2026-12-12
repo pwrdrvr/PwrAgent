@@ -48,9 +48,19 @@ export async function appManagementDenial(
   }
 }
 
+export function messagingSourceDenialMessage(denied: string): string | undefined {
+  if (denied === "ambiguous_messaging_source") {
+    return "PwrAgent cannot resolve a single authorization source for this turn. Wait for it to finish, then send the full request in a fresh turn from one authorized conversation.";
+  }
+  if (denied === "unverified_messaging_source") {
+    return "PwrAgent could not verify the messaging authorization for this turn. Send the request in a fresh turn from a currently authorized conversation.";
+  }
+  return undefined;
+}
+
 export function agentToolPermissionDeniedMessage(tool: string, denied: string): string {
-  return tool === "manage_pwragent" ? denied
-    : `The messaging user who started this turn lacks permission for this tool (${denied}).`;
+  return messagingSourceDenialMessage(denied) ?? (tool === "manage_pwragent" ? denied
+    : `The messaging actor associated with this turn lacks permission for this tool (${denied}).`);
 }
 
 export function appManagementActorDenial(result: DynamicToolPermissionResult | undefined): string | null {

@@ -17,6 +17,7 @@ import type { RegistryContext } from "./registry-context";
 import { getMainLogger } from "../log";
 import { applicationHost as app, getOwnerHostServices } from "../owner-host";
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
+import { agentToolPermissionDeniedMessage } from "../agent-tools/app-management-authorization";
 import { buildPwrAgentTaskMonitorToolDefinitions } from "../agent-tools/pwragent-task-monitor-agent-tools";
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { ManagedReviewCandidateLedger } from "./managed-review-candidate-ledger";
@@ -1159,7 +1160,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         const denied = await ports.dynamicToolPermissionDenied(context.backend, "mcp_connections", {
           ...context, tool: "call_mcp_tool",
         });
-        if (denied) throw new Error(`The messaging actor lacks permission for MCP gateway tools (${denied}).`);
+        if (denied) throw new Error(agentToolPermissionDeniedMessage("call_mcp_tool", denied));
         return await ports.readMcpGatewaySelection(context);
       },
       scopeKey: (context) => {

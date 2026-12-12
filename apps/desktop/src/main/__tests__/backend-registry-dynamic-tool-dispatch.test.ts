@@ -2,16 +2,21 @@ import { createDesktopBackendRegistry, registryModules } from "../app-server/bac
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import fc from "fast-check";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type { MessagingDynamicToolCategory } from "@pwragent/shared/contracts/rbac";
 import type { TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
 import type { DynamicToolCallResponse, DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { buildTurnUserMessageOriginId } from "../app-server/thread-transcript-helpers";
+import { buildTurnCausalMessagingContextId, buildTurnUserMessageOriginId } from "../app-server/thread-transcript-helpers";
+import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { PWRAGENT_TOOL_GUIDE } from "../agent-tools/pwragent-tool-guide";
+import * as federationMessagingTools from "../federation/federation-messaging-tools";
 import { RbacPolicyService } from "../messaging/rbac-policy-service";
+import { DesktopMessagingRuntime } from "../messaging/messaging-runtime";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
@@ -275,6 +280,153 @@ describe("Codex catalog dynamic tool dispatch", () => {
     const dispatch = vi.spyOn(AgentToolRouter.prototype, "handleDynamicToolCall").mockResolvedValue({ success: true, contentItems: [] });
     expect((await internals.performServerRequest("codex", request(namespace, tool))).success).toBe(true);
     expect(dispatch).toHaveBeenCalledWith({ backend: "codex", call: expect.objectContaining({ namespace: "pwragent", tool }) });
+  });
+
+  it.each([
+    ["mixed", /single authorization source.*fresh turn/],
+    ["replaced", /verify the messaging authorization.*fresh turn/],
+    ["unchanged", /lacks permission.*tools.thread_inspection/],
+  ] as const)("reports the current source when a grant check returns a denial: %s", async (change, expected) => {
+    const turn = { backend: "codex" as const, threadId: "thread-1", turnId: "turn-1" };
+    const source = { ownerId: "profile", requestId: "initial", surfaceSelector: "topic" };
+    await overlay.upsertThreadMessageOrigin({ ...turn, messageId: buildTurnUserMessageOriginId(turn.turnId),
+      origin: { kind: "agent", causalMessagingSource: source } });
+    registry.setMessagingAgentToolService({
+      handlePwrAgentMessagingRequest: vi.fn(),
+      checkDynamicToolPermission: vi.fn(),
+      authorizeRetainedTool: async () => {
+        // A steer can commit while the provider is answering for the earlier request.
+        if (change !== "unchanged") {
+          await overlay.upsertThreadMessageOrigin({ ...turn, messageId: buildTurnCausalMessagingContextId(turn.turnId),
+            origin: change === "mixed" ? { kind: "messaging", causalMessagingAmbiguous: true }
+              : { kind: "messaging", causalMessagingSource: { ...source, requestId: "new" } } });
+        }
+        return { allowed: false, permission: "tools.thread_inspection" };
+      },
+    });
+    const dispatch = vi.spyOn(AgentToolRouter.prototype, "handleDynamicToolCall");
+    const response = await internals.performServerRequest("codex", request("pwragent", "get_thread_status"));
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(response).toMatchObject({ success: false, contentItems: [{ text: expect.stringMatching(expected) }] });
+  });
+
+  it("distinguishes messaging origin failures from per-tool grants at the agent gateway", async () => {
+    const fixture = await messagingAccessHarness("telegram", true);
+    vi.spyOn(federationMessagingTools, "setFederationMessagingDestinationHandler").mockImplementation(() => {});
+    const runtime = new DesktopMessagingRuntime({ config: {}, backendBridge: fixture.backend, adapterFactory: () => [] });
+    const client = new Client({ name: "pr-tool-authorization-fixture", version: "1.0.0" });
+    try {
+      fixture.controllerOptions.adapter.retainedSourceConnectionId = () => "fixture-connection";
+      let routeAuthorized = true;
+      fixture.controllerOptions.adapter.authorizeRetainedSource = async () => routeAuthorized;
+      runtime["controllers"].push(fixture.controller);
+      registry.setMessagingAgentToolService(runtime);
+
+      const context = { backend: "codex" as const, threadId: "builder", turnId: "implementation" };
+      registryModules(registry).turnState.registerTurn("codex:builder:implementation");
+      const builderChannel = { ...fixture.channel, conversation: { ...fixture.channel.conversation, id: "builder-topic" } };
+      const builderBinding = { id: "builder-binding", ...context, channel: builderChannel,
+        authorizedActorIds: ["fixture-actor"], createdAt: 1_000, updatedAt: 1_000 };
+      await fixture.store.upsertBinding(builderBinding);
+      const builderSource = fixture.requests.remember({
+        connectionId: "fixture-connection", agent: context, bindingId: builderBinding.id,
+        event: { ...fixture.event(), channel: builderChannel },
+      })!;
+      const direct = { kind: "messaging" as const, causalMessagingSource: builderSource.ref };
+      const delegated = { kind: "agent" as const, causalMessagingSource: fixture.source.ref };
+      const startOrigin = (origin: typeof direct | typeof delegated) => overlay.upsertThreadMessageOrigin({
+        ...context, messageId: buildTurnUserMessageOriginId(context.turnId), origin,
+      });
+      await startOrigin(delegated);
+      const registration = await registry["agentToolMcpServer"]!.registerClient(context);
+      await client.connect(new StreamableHTTPClientTransport(new URL(registration.server.url), {
+        requestInit: { headers: Object.fromEntries(registration.server.headers.map(({ name, value }) => [name, value])) },
+      }));
+
+      const dispatch = vi.spyOn(AgentToolRouter.prototype, "handleMcpToolCall").mockResolvedValue({ content: [] });
+      const legacyDispatch = vi.spyOn(AgentToolRouter.prototype, "handleDynamicToolCall")
+        .mockResolvedValue({ success: true, contentItems: [] });
+      const url = "https://github.com/example/project/pull/5";
+      const operations = [
+        { name: "start_review", args: { target: { type: "pullRequest", url }, afterReview: "auto-fix" }, permission: "tools.thread_orchestration" },
+        { name: "get_thread_status", args: {}, permission: "tools.thread_inspection" },
+        { name: "attach_thread_pull_request", args: { url }, permission: "tools.thread_orchestration" },
+        { name: "watch_thread_pull_request", args: { url, notifyOn: ["success", "failure"] }, permission: "tools.thread_inspection" },
+        { name: "watch_thread_pull_request", args: { action: "watch", url }, permission: "tools.thread_inspection" },
+        { name: "watch_thread_pull_request", args: { action: "cancel", watchId: "fixture-watch" }, permission: "tools.thread_inspection" },
+        { name: "watch_thread_pull_request", args: { action: "list" }, permission: "tools.thread_inspection" },
+        { name: "steer_thread", args: { backend: "codex", threadId: "fixture-thread", prompt: "Completed", requestId: "report-once" }, permission: "tools.thread_orchestration" },
+        { name: "send_messaging_file", args: { path: "/fixture/attachment.txt" }, permission: "message.reply" },
+      ] as const;
+      const listed = (await client.listTools()).tools.map(({ name }) => name);
+      expect(listed).toEqual(expect.arrayContaining(operations.map(({ name }) => name)));
+
+      async function checkTools(expectedDenial: (tool: (typeof operations)[number]) => string | undefined) {
+        for (const operation of operations) {
+          const { name, args } = operation;
+          const denial = expectedDenial(operation);
+          dispatch.mockClear();
+          const response = await client.callTool({ name, arguments: args, _meta: { threadId: context.threadId } });
+          if (denial) {
+            expect(response).toMatchObject({
+              isError: true,
+              structuredContent: { code: "forbidden" },
+            });
+            expect.soft(response.structuredContent, name).toMatchObject({ message: expect.stringContaining(denial) });
+            expect(dispatch).not.toHaveBeenCalled();
+          } else {
+            expect(response.isError).not.toBe(true);
+            expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...context, tool: name, args }));
+          }
+        }
+      }
+
+      // An admitted actor's tool authority follows its current grants. Reply alone
+      // grants no PR or thread control, and PR control does not depend on reply.
+      fixture.policy.named = new Set(["message.reply"]);
+      await checkTools(({ permission }) => permission === "message.reply" ? undefined : permission);
+      fixture.policy.named = new Set(["thread.control.schedule"]);
+      await checkTools(({ permission }) => permission);
+      fixture.policy.named = new Set(["tools.thread_inspection"]);
+      await checkTools(({ permission }) => permission === "tools.thread_inspection" ? undefined : permission);
+      fixture.policy.named.add("thread.control.schedule");
+      await checkTools(({ permission }) => permission === "tools.thread_inspection" ? undefined : permission);
+      fixture.policy.named = new Set(["tools.thread_inspection", "tools.thread_orchestration"]);
+      await checkTools(({ permission }) => permission === "message.reply" ? permission : undefined);
+      await startOrigin(direct);
+      await checkTools(({ permission }) => permission === "message.reply" ? permission : undefined);
+
+      // Losing provider admission or the retained owner must stop both reads and writes.
+      routeAuthorized = false;
+      await checkTools(() => "could not verify the messaging authorization");
+      routeAuthorized = true;
+      await startOrigin({ ...delegated, causalMessagingSource: { ...fixture.source.ref, requestId: "unknown-request" } });
+      await checkTools(() => "could not verify the messaging authorization");
+
+      // Same actor, different conversation routes. A steer joins the ongoing
+      // turn's inputs and cannot replace its original authority.
+      await startOrigin(delegated);
+      fixture.controllerOptions.adapter.authorizeRetainedSource = async () => {
+        // The owner accepts a steer while provider authorization is in flight.
+        await overlay.upsertThreadMessageOrigin({
+          ...context, messageId: buildTurnCausalMessagingContextId(context.turnId),
+          origin: { kind: "messaging", ...mergeCausalMessagingContext([delegated, direct]) },
+        });
+        return true;
+      };
+      await checkTools(() => "cannot resolve a single authorization source");
+      const response = await internals.performServerRequest("codex", {
+        method: "item/tool/call",
+        params: { ...context, callId: "legacy-status", requestId: "legacy-status", namespace: "pwragent_threads", tool: "get_thread_status", arguments: {} },
+      });
+      expect(response).toMatchObject({
+        success: false, contentItems: [{ type: "inputText", text: expect.stringContaining("cannot resolve a single authorization source") }],
+      });
+      expect(legacyDispatch).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await fixture.close();
+    }
   });
 
   it("reports the lifecycle gate that actually denied an admitted Telegram request", async () => {

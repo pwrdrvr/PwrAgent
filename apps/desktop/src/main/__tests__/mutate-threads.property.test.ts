@@ -20,6 +20,7 @@ import { withIsolatedThreadsLifecycleMutations } from "../app-server/batch-threa
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { ThreadGoalControl } from "../app-server/thread-goal-control";
+import { buildTurnCausalMessagingContextId } from "../app-server/thread-transcript-helpers";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { PwrAgentFederatedThreadInspectionError } from "../agent-tools/pwragent-thread-agent-tools";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
@@ -110,6 +111,34 @@ function createInMemoryOverlayStore(initial: Record<string, ThreadOverlayState> 
 }
 
 describe("mutate_threads bulk tool", () => {
+  it.each([
+    { source: { causalMessagingAmbiguous: true as const }, reason: /single authorization source.*fresh turn/ },
+    { source: { causalMessagingSource: { ownerId: "unavailable", requestId: "original" } }, reason: /verify the messaging authorization.*fresh turn/ },
+  ])("explains source failures at both implicit remote mutation rechecks: $source", async ({ source, reason }) => {
+    const context = { backend: "codex" as const, threadId: "caller", turnId: "turn" };
+    const target = { backend: "codex" as const, threadId: "peer-thread" };
+    const { store } = createInMemoryOverlayStore();
+    const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({ threads: [] }), overlayStore: store });
+    openRegistries.push(registry);
+    const mutate = vi.fn();
+    registry.setFederatedThreadMutationHandler(mutate);
+    // The source can change after gateway admission but before a local lookup resolves to a peer.
+    await store.upsertThreadMessageOrigin!({ ...context, messageId: buildTurnCausalMessagingContextId(context.turnId),
+      origin: { kind: "messaging", ...source } });
+    const tools = registryModules(registry).threadInspectionTools;
+    const single = await tools.handleThreadInspectionRequest({
+      operation: "mutate_thread", context, args: { ...target, detachFromParent: true },
+    });
+    const bulk = await tools.handleThreadInspectionRequest({
+      operation: "mutate_threads", context, args: { targets: [target], archive: true },
+    });
+    expect(mutate).not.toHaveBeenCalled();
+    expect.soft(single).toMatchObject({ ok: false, error: { code: "forbidden", message: expect.stringMatching(reason) } });
+    expect(bulk).toMatchObject({ ok: true, data: { bulkMutation: { results: [
+      { ...target, status: "failed", code: "forbidden", reason: expect.stringMatching(reason) },
+    ] } } });
+  });
+
   it("preserves order, summary arithmetic, dedup, safety guards, and partial-failure isolation across generated target mixes", async () => {
     const targetKindArb = fc.constantFrom(
       "idle",

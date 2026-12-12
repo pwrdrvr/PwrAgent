@@ -644,7 +644,7 @@ import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
-import type { DynamicToolPermissionCheck, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
+import type { DynamicToolPermissionCheck, DynamicToolPermissionResult, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
 
 import { buildAutomationMcpConsent, isMcpToolApproval } from "../mcp-connections/mcp-approval-consent";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
@@ -1747,7 +1747,7 @@ export class DesktopBackendRegistry {
   /** The origin bound to this turn, else the thread's origin still awaiting its turn id. */
   private findStartingTurnOrigin(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): StartingTurnOrigin | undefined {
     let unbound: StartingTurnOrigin | undefined;
-    for (const entry of this.context.turnState.startingOrigins()) {
+    for (const entry of this.context.turnState.startingOriginsForThread(context)) {
       if (entry.backend !== context.backend || entry.threadId !== context.threadId) continue;
       if (entry.turnId === undefined) unbound = entry;
       else if (entry.turnId === context.turnId) return entry;
@@ -3422,7 +3422,7 @@ export class DesktopBackendRegistry {
     );
     if (denied) return agentToolPermissionDeniedMessage(tool, denied);
     const current = await this.readCausalMessagingContext(context);
-    if (!sameFederationPlacementRequest(messageOrigin, current)) {
+    if (!sameRetainedMessagingRequest(messageOrigin, current)) {
       return "The original messaging request changed during placement. Start again from the requesting conversation.";
     }
     return this.isLiveDynamicToolCall(context.backend, context) ? null : "The requesting turn is no longer active.";
@@ -25720,7 +25720,7 @@ export class DesktopBackendRegistry {
   /**
    * RBAC gate for agent dynamic tools. When a turn was started by a messaging
    * user, the agent acting for them may only invoke tools their role permits.
-   * Returns a required permission or a lifecycle denial when the call is
+   * Returns a required permission or an authorization refusal when the call is
    * refused, or `null` to allow. Missing grants are audited by messaging.
    */
   private async dynamicToolPermissionDenied(
@@ -25731,7 +25731,8 @@ export class DesktopBackendRegistry {
   ): Promise<string | null> {
     // Profile settings enforce a stricter retained-actor gate inside their
     // handler, including when there is no controller or no attributed turn.
-    if (permissionForDynamicTool(category, call.tool) === "tools.messaging_profile_settings") return null;
+    const requiredPermission = permissionForDynamicTool(category, call.tool);
+    if (requiredPermission === "tools.messaging_profile_settings") return null;
     if (call.tool === "manage_pwragent") {
       const denial = await this.appManagementPermissionDenied({ backend, threadId: call.threadId, turnId: call.turnId });
       if (denial) return denial;
@@ -25740,12 +25741,15 @@ export class DesktopBackendRegistry {
     const caller = { backend, ...call };
     const causalContext = await this.readCausalMessagingContext(caller);
     const placement = category === "federation_placement";
-    if (placement && causalContext.causalMessagingAmbiguous) return "the original messaging actor";
+    if (placement && causalContext.causalMessagingAmbiguous) return "ambiguous_messaging_source";
     const needsLiveActor = placement && !causalContext.causalMessagingSource
       && (this.currentTurnInputSource(caller) === "messaging" || (await this.readTurnCausalMessagingOrigin(caller))?.kind === "messaging");
-    if (placementOrigin && (!sameFederationPlacementRequest(placementOrigin, causalContext)
+    if (placementOrigin && (!sameRetainedMessagingRequest(placementOrigin, causalContext)
       || (placementOrigin.causalMessagingAmbiguous && !needsLiveActor))) return "the original messaging request";
-    if (!service) return isCausalMessagingContext(causalContext) || needsLiveActor ? "message.reply" : null;
+    if (!service) {
+      if (causalContext.causalMessagingAmbiguous) return "ambiguous_messaging_source";
+      return causalContext.causalMessagingSource || needsLiveActor ? "unverified_messaging_source" : null;
+    }
     const args =
       call.arguments && typeof call.arguments === "object"
         ? (call.arguments as Record<string, unknown>)
@@ -25758,20 +25762,39 @@ export class DesktopBackendRegistry {
       tool: call.tool,
       arguments: args,
     };
-    const result = needsLiveActor || isCausalMessagingContext(causalContext)
-      ? await service.authorizeRetainedTool?.({ backend, ...call, ...causalContext }, permissionCheck)
-        ?? { allowed: false, permission: "message.reply" }
-      : service.checkDynamicToolPermission(permissionCheck);
-    if (result.allowed) return needsLiveActor && result.federationPlacementAuthorized !== true ? "the original messaging actor" : null;
+    const result: DynamicToolPermissionResult = causalContext.causalMessagingAmbiguous
+      ? { allowed: false, denialReason: "ambiguous_messaging_source" }
+      : (needsLiveActor || causalContext.causalMessagingSource
+        ? await service.authorizeRetainedTool?.({ backend, ...call, ...causalContext }, permissionCheck)
+          ?? { allowed: false, denialReason: "unverified_messaging_source" }
+        : service.checkDynamicToolPermission(permissionCheck));
+    if (causalContext.causalMessagingSource && !causalContext.causalMessagingAmbiguous) {
+      // A steer can invalidate a provider decision in flight. Neither grant
+      // access nor attribute a missing grant to the previous request.
+      const current = await this.readCausalMessagingContext(caller);
+      if (current.causalMessagingAmbiguous) return "ambiguous_messaging_source";
+      if (!sameRetainedMessagingRequest(causalContext, current)) return "unverified_messaging_source";
+    }
+    if (result.allowed) {
+      if (needsLiveActor && result.federationPlacementAuthorized !== true) return "the original messaging actor";
+      return null;
+    }
     backendRegistryLog.warn("denying dynamic tool call: messaging RBAC", {
       backend,
       category,
+      denialReason: result.denialReason,
       permission: result.permission,
       threadId: call.threadId,
       tool: call.tool,
       turnId: call.turnId,
     });
-    return call.tool === "manage_pwragent" ? appManagementActorDenial(result) : result.permission ?? "required capability";
+    if (call.tool === "manage_pwragent") return appManagementActorDenial(result);
+    // Older messaging owners used message.reply as their fallback for an
+    // unverifiable source, even on tools that never check that permission.
+    if (result.permission === "message.reply" && requiredPermission !== "message.reply") {
+      return "unverified_messaging_source";
+    }
+    return result.denialReason ?? result.permission ?? "required capability";
   }
 
   private async authorizeAgentToolMcpCall(params: {
@@ -29217,8 +29240,8 @@ export class DesktopBackendRegistry {
 
 let registry: DesktopBackendRegistry | null = null;
 
-function sameFederationPlacementRequest(
-  captured: AppServerThreadMessageOrigin,
+function sameRetainedMessagingRequest(
+  captured: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
   current: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
 ): boolean {
   if (current.causalMessagingAmbiguous) return false;

@@ -29,6 +29,7 @@ import {
   SQLITE_WRITE_METRICS_ENV,
 } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { messagingAccessHarness } from "./fixtures/messaging-access-harness";
 import {
   createTempStateDb,
   openInMemoryStateDb,
@@ -253,6 +254,50 @@ it("does not claim or release CI watches on each poll of a known busy consumer",
 });
 
 describe("PrStatusWatchCoordinator", () => {
+  it("delivers one attributed wake after a duplicate registration and checks current grants on its tools", async () => {
+    const f = await messagingAccessHarness();
+    try {
+      const thread = { backend: "codex" as const, threadId: "fixture-thread" };
+      f.controllerOptions.adapter.retainedSourceConnectionId = () => "fixture-connection";
+      f.controllerOptions.adapter.authorizeRetainedSource = async () => true;
+      f.policy.named = new Set(["tools.thread_inspection", "thread.control.schedule", "tools.thread_orchestration"]);
+      const check = { ...thread, turnId: "register", category: "thread_inspection" as const,
+        tool: "watch_thread_pull_request", arguments: { action: "watch" } };
+      const source = { causalMessagingSource: f.source.ref };
+      expect(await f.controller.authorizeRetainedTool({ ...check, ...source }, check)).toMatchObject({ allowed: true, owns: true });
+      for (const watchId of ["first", "retry"]) {
+        const target = pr();
+        await store.registerThreadPrStatusWatch({ now, watch: {
+          ...thread, ...source, watchId, createdBy: "agent", kind: "checks", createdAt: now,
+          prKey: buildPullRequestStatusKey(target), prUrl: target.url, prNumber: target.number,
+          headSha: target.headSha!, notifyOn: ["success"], failureHandledByAutoFix: false,
+        } });
+      }
+      // An accepted watch isn't a stored grant. Delivery and tool use are separate decisions.
+      f.policy.named.clear();
+      const { coordinator, submitTurnIfIdle } = createHarness();
+      const passing = pr({ state: "passing", checkState: "passing" });
+      await coordinator.handleStatusSnapshot(passing, now);
+      await coordinator.handleStatusSnapshot(passing, now);
+      expect(submitTurnIfIdle).toHaveBeenCalledTimes(1);
+      const wake = submitTurnIfIdle.mock.calls[0]![0];
+      expect(wake).toMatchObject({ ...thread, origin: "automation", messageOrigin: { ...source, prAutomation: { kind: "watch" } } });
+      expect(wake.messageOrigin?.operatorApproved).toBeUndefined();
+      const context = { ...thread, turnId: "turn-watch-1", causalMessagingSource: wake.messageOrigin?.causalMessagingSource };
+      const review = { ...thread, turnId: context.turnId, category: "thread_orchestration" as const,
+        tool: "start_review", arguments: { afterReview: "auto-fix" } };
+      expect(await f.controller.authorizeRetainedTool(context, review))
+        .toMatchObject({ allowed: false, permission: "tools.thread_orchestration" });
+      f.policy.named.add("tools.thread_orchestration");
+      expect(await f.controller.authorizeRetainedTool(context, review)).toMatchObject({ allowed: true });
+      f.controllerOptions.adapter.authorizeRetainedSource = async () => false;
+      expect(await f.controller.authorizeRetainedTool(context, review))
+        .toMatchObject({ allowed: false, denialReason: "unverified_messaging_source" });
+    } finally {
+      await f.close();
+    }
+  });
+
   it("migrates a legacy fork-keyed watch and completes it only for its destination", async () => {
     const dbPath = useFileStateDb();
     const watch = await registerWatch();

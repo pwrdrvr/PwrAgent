@@ -46,7 +46,9 @@ export class RegistryTurnState {
   // These entries genuinely belong to other providers, not to Codex's model.
   private readonly otherProviderRegistrations = new Map<string, { turn: TurnIdentity; order: number }>();
   private readonly otherProviderTurnsByThread = new Map<string, Set<TurnIdentity>>();
-  private readonly otherProviderOrigins = new Set<StartingTurnOrigin>();
+  // The provider may bind a start to a different thread. Index the current
+  // value by its destination, keeping the original receipt as its handle.
+  private readonly originsByThread = new Map<string, Map<StartingTurnOrigin, StartingTurnOrigin>>();
   private readonly turnInputSources = new Map<string, TurnInputSourceRecord>();
   private readonly registrationListeners = new Set<(turn: TurnIdentity) => void>();
   private readonly deletionListeners = new Set<(key: string) => void>();
@@ -425,7 +427,24 @@ export class RegistryTurnState {
 
   addStartingOrigin(origin: StartingTurnOrigin): void {
     if (origin.backend === "codex") this.transition(origin.threadId, { type: "originAdded", origin, order: ++this.order });
-    else this.otherProviderOrigins.add(origin);
+    this.indexStartingOrigin(origin);
+  }
+
+  private indexStartingOrigin(owner: StartingTurnOrigin): void {
+    const value = this.startingOrigin(owner);
+    const key = buildThreadIdentityKey(value.backend, value.threadId);
+    const entries = this.originsByThread.get(key) ?? new Map<StartingTurnOrigin, StartingTurnOrigin>();
+    entries.set(owner, value);
+    this.originsByThread.set(key, entries);
+  }
+
+  private unindexStartingOrigin(owner: StartingTurnOrigin): boolean {
+    const value = this.startingOrigin(owner);
+    const key = buildThreadIdentityKey(value.backend, value.threadId);
+    const entries = this.originsByThread.get(key);
+    if (!entries?.delete(owner)) return false;
+    if (!entries.size) this.originsByThread.delete(key);
+    return true;
   }
 
   rememberTurnInputSource(
@@ -492,29 +511,31 @@ export class RegistryTurnState {
     return true;
   }
   removeStartingOrigin(origin: StartingTurnOrigin): void {
+    if (!this.unindexStartingOrigin(origin)) return;
     if (origin.backend === "codex") {
-      // Binding can change the thread ID while the request is in flight.
-      for (const [threadId, state] of this.activities) {
-        if (state.origins.some(receipt => receipt.owner === origin)) this.transition(threadId, { type: "originRemoved", origin });
-      }
-    } else this.otherProviderOrigins.delete(origin);
+      this.transition(origin.threadId, { type: "originRemoved", origin });
+    }
+  }
+  startingOriginsForThread(thread: Pick<TurnIdentity, "backend" | "threadId">): Iterable<StartingTurnOrigin> {
+    return this.originsByThread.get(buildThreadIdentityKey(thread.backend, thread.threadId))?.values() ?? [];
   }
   startingOrigins(): StartingTurnOrigin[] {
-    return [...this.activities.values()].flatMap(state => state.origins)
-      .sort((left, right) => left.order - right.order).map(origin => origin.value).concat([...this.otherProviderOrigins]);
+    return [...this.originsByThread.values()].flatMap(entries => [...entries.values()]);
   }
   startingOrigin(owner: StartingTurnOrigin): StartingTurnOrigin {
-    return [...this.activities.values()].flatMap(state => state.origins).find(origin => origin.owner === owner)?.value ?? owner;
+    // The Codex reducer updates only the receipt value, never its owner.
+    if (owner.backend !== "codex") return owner;
+    return this.codex(owner.threadId).origins.find(origin => origin.owner === owner)?.value ?? owner;
   }
   bindStartingOrigin(origin: StartingTurnOrigin, turn: { threadId: string; turnId: string }): void {
+    if (!this.unindexStartingOrigin(origin)) return;
     if (origin.backend === "codex") {
-      for (const [threadId, state] of this.activities) {
-        if (state.origins.some(receipt => receipt.owner === origin)) this.transition(threadId, { type: "originBound", origin, turn });
-      }
+      this.transition(origin.threadId, { type: "originBound", origin, turn });
     } else {
       origin.threadId = turn.threadId;
       origin.turnId = turn.turnId;
     }
+    this.indexStartingOrigin(origin);
   }
 
   private reviewTransition(identity: { backend: AppServerBackendKind; threadId: string }, event: CodexThreadActivityEvent): void {

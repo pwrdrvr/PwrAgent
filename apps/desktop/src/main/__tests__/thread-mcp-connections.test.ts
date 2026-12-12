@@ -91,13 +91,17 @@ describe("ThreadMcpConnections", () => {
     ));
   });
 
-  it("refuses a task monitor's gateway selection when its delegating actor lacks permission", async () => {
-    const dynamicToolPermissionDenied = vi.fn(async () => "thread.mcp.call");
+  it.each([
+    ["thread.mcp.call", /lacks permission for MCP gateway tools \(thread\.mcp\.call\)/],
+    ["ambiguous_messaging_source", /single authorization source.*fresh turn/],
+    ["unverified_messaging_source", /verify the messaging authorization.*fresh turn/],
+  ] as const)("explains the delegating turn's denial before reading monitor connections: %s", async (denied, reason) => {
+    const dynamicToolPermissionDenied = vi.fn(async () => denied);
     const { connections, getThreadOverlayState } = createConnections({ host: {
       taskMonitorForThread: () => monitorRecord({}),
       dynamicToolPermissionDenied,
     } });
-    await expect(connections.readMcpGatewaySelection(callContext)).rejects.toThrow(/lacks permission for MCP gateway tools \(thread\.mcp\.call\)/);
+    await expect(connections.readMcpGatewaySelection(callContext)).rejects.toThrow(reason);
     expect(dynamicToolPermissionDenied).toHaveBeenCalledWith("codex", "mcp_connections", {
       threadId: "parent", turnId: "parent-turn", tool: "call_mcp_tool",
     });
