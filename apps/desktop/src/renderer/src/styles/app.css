@@ -22368,12 +22368,69 @@ button.stack-display__thread,
   border-radius: 6px;
 }
 
-/* Refresh stays beside Set up an agent when the heading's buttons wrap. */
-.provider-setup-actions {
+/* The model catalog bar that opens the AI Providers Providers list: what
+   the last refresh did on the left, Refresh all providers on the right.
+   The status text changes length as a run goes, so the button must not
+   follow it: when both do not fit, `wrap-reverse` puts the button's line
+   above the text, and `start` pins both to the top of the line (under
+   `wrap-reverse`, `flex-start` would be the bottom). */
+.provider-catalog {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
+}
+
+/* The card's row inset; the index under it supplies the gap between. */
+.settings-section__body > .provider-catalog {
+  padding: 14px 18px 0;
+}
+
+.provider-catalog__bar {
+  display: flex;
+  flex-wrap: wrap-reverse;
+  align-items: start;
+  gap: 8px 16px;
+}
+
+.provider-catalog__status {
+  display: inline-flex;
+  flex: 1 1 260px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  /* Centers the first line on the 34px button beside it. */
+  padding-top: 8px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.provider-catalog__bar > .provider-refresh-button {
+  margin-left: auto;
+}
+
+/* The Harnesses group's "Set up an agent" row: an action, not a provider,
+   so it has no chip, a dashed edge and a wrapping hint in body type. */
+.settings-index__row--add {
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.settings-index__row--add .settings-index__glyph {
+  width: 16px;
+  color: var(--text-muted);
+}
+
+.settings-index__row--add:hover .settings-index__glyph,
+.settings-index__row--add:focus-visible .settings-index__glyph {
+  color: var(--accent);
+}
+
+.settings-index__hint {
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 /* Size the button to the refresh label even while it offers Cancel. */

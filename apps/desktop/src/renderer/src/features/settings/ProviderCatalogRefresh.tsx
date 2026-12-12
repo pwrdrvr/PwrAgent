@@ -116,7 +116,7 @@ export function useProviderCatalogRefresh(
   };
 }
 
-export function ProviderCatalogRefreshControl(props: {
+function ProviderCatalogRefreshControl(props: {
   controller: ProviderCatalogRefreshController;
   disabled: boolean;
 }) {
@@ -137,8 +137,18 @@ export function ProviderCatalogRefreshControl(props: {
   );
 }
 
-export function ProviderCatalogRefreshResults(props: {
+const IDLE_HINT = "Re-read every provider's models after you install or upgrade a CLI.";
+
+/**
+ * The model catalog bar at the top of the AI Providers page's Providers
+ * list: what the last refresh did, the Refresh all providers button, and,
+ * under them, the running count, failures and per-provider results. It sits
+ * with the providers it refreshes, so the page heading and the defaults
+ * sections above it carry no buttons.
+ */
+export function ProviderCatalogRefreshPanel(props: {
   controller: ProviderCatalogRefreshController;
+  disabled: boolean;
   catalogError?: string;
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
 }) {
@@ -152,27 +162,30 @@ export function ProviderCatalogRefreshResults(props: {
   const showProviders = running || Boolean(failed?.length)
     || state?.providers.some((provider) => provider.status === "cancelled");
   const failure = controller.error
-    ?? (props.catalogError ? `Last refresh failed: ${props.catalogError}` : undefined)
+    ?? (props.catalogError ? `Could not read the model catalog: ${props.catalogError}` : undefined)
     ?? (failed?.length ? `Refresh failed for ${failed.map((provider) => provider.label).join(", ")}.` : undefined);
   const localError = controller.error;
   const alertRef = useRef<HTMLParagraphElement>(null);
   const watchedRunRef = useRef(false);
 
-  // A run can finish after the user has scrolled past the page header. Only
-  // a failure this view caused or watched a run end in earns a notice: one it
-  // read on mount, from main or the catalog, waits on the page.
+  // A run can finish while the user is reading another part of the page.
+  // Only a failure this view caused or watched a run end in earns a notice:
+  // one it read on mount, from main or the catalog, waits on the page. The
+  // catalog re-read that follows a run fails a render after the run ends,
+  // so a watched run stays watched until a failure has been handled.
   useEffect(() => {
     if (running) {
       watchedRunRef.current = true;
       if (!localError) return;
     }
-    const runEnded = !running && watchedRunRef.current;
-    if (!running) watchedRunRef.current = false;
     const alert = alertRef.current;
     const pane = alert?.closest(".settings-content");
     if (!failure || !alert || !pane || !onShowNotice) return;
-    if (!localError && !runEnded) return;
-    if (alert.getBoundingClientRect().top >= pane.getBoundingClientRect().top) return;
+    if (!localError && !watchedRunRef.current) return;
+    if (!running) watchedRunRef.current = false;
+    const shown = alert.getBoundingClientRect();
+    const view = pane.getBoundingClientRect();
+    if (shown.top >= view.top && shown.bottom <= view.bottom) return;
     onShowNotice({
       id: "provider-refresh-failure",
       title: "Provider refresh",
@@ -183,13 +196,21 @@ export function ProviderCatalogRefreshResults(props: {
   }, [failure, localError, onShowNotice, running]);
 
   return (
-    <>
-      {running ? (
-        <span className="settings-pending" role="status">
-          <PendingSpinner pairing="paired" size="sm" />
-          {`Refreshing… ${answered} of ${state?.providers.length ?? 0} done`}
-        </span>
-      ) : null}
+    <div className="provider-catalog">
+      <div className="provider-catalog__bar">
+        <p className="provider-catalog__status" role="status">
+          {running ? (
+            <>
+              <PendingSpinner pairing="paired" size="sm" />
+              {`Refreshing… ${answered} of ${state?.providers.length ?? 0} done`}
+            </>
+          ) : state ? summarize(state) : IDLE_HINT}
+        </p>
+        <ProviderCatalogRefreshControl
+          controller={controller}
+          disabled={props.disabled}
+        />
+      </div>
       {failure ? (
         <p className="settings-row__error" role="alert" ref={alertRef}>{failure}</p>
       ) : null}
@@ -207,10 +228,7 @@ export function ProviderCatalogRefreshResults(props: {
           ))}
         </ul>
       ) : null}
-      {state && !running && !showProviders ? (
-        <p className="settings-field__help" role="status">{summarize(state)}</p>
-      ) : null}
-    </>
+    </div>
   );
 }
 

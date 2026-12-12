@@ -108,8 +108,7 @@ import {
 import { useOpenAiCodexInstall } from "./useOpenAiCodexInstall";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import {
-  ProviderCatalogRefreshControl,
-  ProviderCatalogRefreshResults,
+  ProviderCatalogRefreshPanel,
   useProviderCatalogRefresh,
 } from "./ProviderCatalogRefresh";
 import {
@@ -142,7 +141,8 @@ import {
   openAIDecisionsKeyState,
 } from "./OpenAIDecisionsSettings";
 import { ProfileDecisionsSettings } from "./ProfileDecisionsSettings";
-import { GuidedSetupButton } from "./guided-setup/GuidedSetupLauncher";
+import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
+import { PlusIcon } from "../../icons/PlusIcon";
 import {
   AUDIO_TRANSCRIPTION_FOCUS,
   modelServicesByKind,
@@ -541,7 +541,8 @@ export function ModelsSettings(props: {
   useEffect(() => {
     void refreshCatalog();
     // Mount is a cache-only read. Provider discovery belongs to the explicit
-    // all-provider Refresh action below, not navigation into Settings.
+    // all-provider Refresh action at the top of the Providers list, not
+    // navigation into Settings.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.desktopApi]);
 
@@ -1261,23 +1262,6 @@ export function ModelsSettings(props: {
         eyebrow="Models"
         title="AI providers"
         help="Choose models for new threads and for work PwrAgent starts on its own, inspect discovered models, and configure provider credentials."
-        action={
-          <div className="provider-setup-actions">
-            <ProviderCatalogRefreshControl
-              controller={catalogRefresh}
-              disabled={refreshingCatalog || props.saving}
-            />
-            <GuidedSetupButton request={{ flow: "agents" }} variant="primary">
-              Set up an agent
-            </GuidedSetupButton>
-          </div>
-        }
-      />
-
-      <ProviderCatalogRefreshResults
-        controller={catalogRefresh}
-        catalogError={catalogError}
-        onShowNotice={props.onShowNotice}
       />
 
       <ProviderModelDefaultsSettings
@@ -1325,7 +1309,14 @@ export function ModelsSettings(props: {
         title="Providers"
         sectionId="provider-index"
         description="Each provider has its own screen for paths, auth, and connection checks."
+        searchKeywords={["refresh all providers", "model catalog", "discovered models", "set up an agent"]}
       >
+        <ProviderCatalogRefreshPanel
+          controller={catalogRefresh}
+          disabled={refreshingCatalog || props.saving}
+          catalogError={catalogError}
+          onShowNotice={props.onShowNotice}
+        />
         <div className="settings-index" aria-label="Provider index">
           <ProviderKindGroup kind={PROVIDER_KINDS[0]}>
             <SettingsIndexRow
@@ -1371,6 +1362,7 @@ export function ModelsSettings(props: {
                       : "Discovering AI providers…")}
               </p>
             ) : null}
+            <SetUpAgentIndexRow />
           </ProviderKindGroup>
           {modelServicesByKind(props.snapshot).map((group) => (
             <ProviderKindGroup key={group.kind.kind} kind={group.kind}>
@@ -1409,6 +1401,31 @@ export function ModelsSettings(props: {
         </div>
       </SettingsSection>
     </SettingsSectionStack>
+  );
+}
+
+/** The Harnesses group's last row: the guided setup that installs, signs in
+ *  and turns on a harness, beside the harnesses it adds to. Renders nothing
+ *  outside SettingsScreen, where there is no dialog to open. */
+function SetUpAgentIndexRow() {
+  const launch = useGuidedSetupLauncher();
+  if (!launch) return null;
+  return (
+    <button
+      className="settings-index__row settings-index__row--add"
+      type="button"
+      onClick={() => launch({ flow: "agents" })}
+    >
+      <span aria-hidden="true" className="settings-index__glyph">
+        <PlusIcon size={14} />
+      </span>
+      <span className="settings-index__main">
+        <span className="settings-index__name">Set up an agent</span>
+        <span className="settings-index__hint">
+          Install a harness, sign in, and turn it on.
+        </span>
+      </span>
+    </button>
   );
 }
 
