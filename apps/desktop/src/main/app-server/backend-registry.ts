@@ -11,6 +11,7 @@ import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
 import { GrokTurnTargetChanged, isGrokWakePrompt } from "../acp/grok-native-turn";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
+import { transcriptThreadDirectories } from "../transcript-files";
 import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
   buildSandboxedGitConfigTodo,
@@ -10648,6 +10649,24 @@ export class DesktopBackendRegistry {
     }
 
     return [...roots];
+  }
+
+  /**
+   * The directory a relative Markdown image link resolves against: the first
+   * of the thread's directories, as for relative transcript file links.
+   */
+  async getThreadTranscriptRelativeLinkBase(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<string | undefined> {
+    this.assertNotBootstrap("getThreadTranscriptRelativeLinkBase");
+    const thread = await this.findThreadForWorkspaceHandoff({
+      backend: params.backend,
+      callerReason: "transcript-image-roots",
+      freshness: "last-known",
+      threadId: params.threadId,
+    });
+    return thread ? transcriptThreadDirectories(thread)[0] : undefined;
   }
 
   withLiveTokenMiserNavigationSnapshot(
@@ -27998,6 +28017,9 @@ export class DesktopBackendRegistry {
       const materialized = materializeImages ? await materializeTranscriptImageEventForRenderer(event, {}, {
         includeTemporaryImageRoots: true,
         resolveApprovedLocalImageRoots: async () => await this.getThreadTranscriptImageRoots({
+          backend: event.backend, threadId,
+        }),
+        resolveRelativeImageLinkBase: async () => await this.getThreadTranscriptRelativeLinkBase({
           backend: event.backend, threadId,
         }),
       }).catch((error) => {

@@ -552,6 +552,7 @@ describe("FederationThreadReadRequest boundary contracts", () => {
       readThread,
       readThreadTurnReplay: vi.fn(async () => undefined),
       getThreadTranscriptImageRoots: vi.fn(async () => []),
+      getThreadTranscriptRelativeLinkBase: vi.fn(async () => undefined),
     };
 
     await readThreadForPeer(registry, {

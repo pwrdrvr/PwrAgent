@@ -150,6 +150,11 @@ export type TranscriptImageMaterializationOptions = {
   includeTemporaryImageRoots?: boolean;
   /** Lazily resolves approved roots only when the transcript contains a Markdown image link. */
   resolveApprovedLocalImageRoots?: () => Promise<readonly string[]>;
+  /**
+   * The thread's working directory. A relative Markdown image link such as
+   * `[graph](target/burst.svg)` resolves against it, as relative file links do.
+   */
+  resolveRelativeImageLinkBase?: () => Promise<string | undefined>;
 };
 
 export type TranscriptImageMaterializerDependencies = {
@@ -212,7 +217,11 @@ type MaterializedMarkdownLinkedImage = {
   url: string;
 };
 
-type ApprovedLocalImageRootResolver = () => Promise<readonly string[]>;
+type ApprovedLocalImageRootResolver = {
+  (): Promise<readonly string[]>;
+  /** The directory a relative Markdown image link resolves against. */
+  relativeLinkBase: () => Promise<string | undefined>;
+};
 
 function threadImagesSegment(backend: AppServerBackendKind, threadId: string): string {
   return path.join(
@@ -461,7 +470,8 @@ function createApprovedLocalImageRootResolver(
   options: TranscriptImageMaterializationOptions,
 ): ApprovedLocalImageRootResolver {
   let roots: Promise<readonly string[]> | undefined;
-  return async () => {
+  let relativeLinkBase: Promise<string | undefined> | undefined;
+  const resolver = async () => {
     if (!roots) {
       roots = (async () => {
         const configuredRoots = options.approvedLocalImageRoots
@@ -482,6 +492,15 @@ function createApprovedLocalImageRootResolver(
     }
     return await roots;
   };
+  return Object.assign(resolver, {
+    relativeLinkBase: async () => {
+      relativeLinkBase ??= (async () => {
+        const base = await options.resolveRelativeImageLinkBase?.().catch(() => undefined);
+        return base && path.isAbsolute(base) ? base : undefined;
+      })();
+      return await relativeLinkBase;
+    },
+  });
 }
 
 export function toTranscriptImageProtocolUrl(src: string): string {
@@ -1393,7 +1412,10 @@ export async function materializeTranscriptMessageImagesForMessaging(
   const materialized = await materializeTranscriptImageUrlsForRenderer(
     scopedResponse,
     dependencies,
-    { resolveApprovedLocalImageRoots },
+    {
+      resolveApprovedLocalImageRoots,
+      resolveRelativeImageLinkBase: resolveApprovedLocalImageRoots.relativeLinkBase,
+    },
   );
   const materializedMessage = materialized.replay.messages[0];
   if (!materializedMessage) {
@@ -1824,10 +1846,23 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
     (part): part is Extract<AppServerThreadMessagePart, { type: "text" }> =>
       part.type === "text",
   ) ?? (message.text ? [{ type: "text", text: message.text }] : []);
-  const imageLinks = textParts.flatMap((part) => extractMarkdownLinkedImageParts(part.text));
-  if (imageLinks.length === 0) {
+  const linkedImages = textParts.flatMap((part) => extractMarkdownLinkedImageParts(part.text));
+  if (linkedImages.length === 0) {
     return message;
   }
+  // A relative link names a file in the thread's working directory, the
+  // same base the renderer resolves relative file links against.
+  const relativeLinkBase = linkedImages.some((link) => link.relativePath !== undefined)
+    ? await resolveApprovedLocalImageRoots.relativeLinkBase()
+    : undefined;
+  const imageLinks = linkedImages.flatMap((link) => {
+    if (link.sourcePath !== undefined) {
+      return [{ alt: link.alt, sourcePath: link.sourcePath }];
+    }
+    return relativeLinkBase
+      ? [{ alt: link.alt, sourcePath: path.resolve(relativeLinkBase, link.relativePath) }]
+      : [];
+  });
 
   const existingParts = message.parts ?? textParts;
   const existingSourceUrls = new Set(
@@ -2276,10 +2311,11 @@ function mdastNodeText(node: MdastLikeNode): string {
 
 const IMAGE_EXTENSION_HINT_PATTERN = /\.(?:avif|bmp|gif|jpe?g|png|svg|webp)/i;
 
-function extractMarkdownLinkedImageParts(text: string): Array<{
-  alt?: string;
-  sourcePath: string;
-}> {
+type MarkdownLinkedImageReference =
+  | { alt?: string; sourcePath: string; relativePath?: undefined }
+  | { alt?: string; sourcePath?: undefined; relativePath: string };
+
+function extractMarkdownLinkedImageParts(text: string): MarkdownLinkedImageReference[] {
   // Every CommonMark inline link/image, reference definition, or file://
   // autolink contains `](`, `]:`, or `<file://`, and every materialized local
   // image path carries a supported image extension (or percent-encoded bytes).
@@ -2309,16 +2345,20 @@ function extractMarkdownLinkedImageParts(text: string): Array<{
   };
   collectDefinitions(tree);
 
-  const output: Array<{ alt?: string; sourcePath: string }> = [];
+  const output: MarkdownLinkedImageReference[] = [];
   const pushDestination = (destination: string, alt: string | undefined): void => {
+    const trimmedAlt = alt?.trim() || undefined;
     const sourcePath = localImageLinkPath(destination);
-    if (!sourcePath || !mimeTypeForImagePath(sourcePath)) {
+    if (sourcePath) {
+      if (mimeTypeForImagePath(sourcePath)) {
+        output.push({ alt: trimmedAlt, sourcePath });
+      }
       return;
     }
-    output.push({
-      alt: alt?.trim() || undefined,
-      sourcePath,
-    });
+    const relativePath = relativeImageLinkPath(destination);
+    if (relativePath && mimeTypeForImagePath(relativePath)) {
+      output.push({ alt: trimmedAlt, relativePath });
+    }
   };
 
   const walk = (node: MdastLikeNode): void => {
@@ -2405,6 +2445,35 @@ function localImageLinkPath(destination: string): string | undefined {
   }
 
   return undefined;
+}
+
+/**
+ * A relative file destination such as `target/burst.svg` or `./a b.png`.
+ * URLs, fragments, and rooted, home, UNC, or drive paths are not relative;
+ * `localImageLinkPath` owns the rooted forms. The resolved file still passes
+ * the same approved-root and content checks as an absolute link.
+ */
+function relativeImageLinkPath(destination: string): string | undefined {
+  const trimmed = destination.trim();
+  if (
+    !trimmed
+    || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+    || /^[\\/~#?]/.test(trimmed)
+  ) {
+    return undefined;
+  }
+  const withoutSuffix = trimmed.replace(/[?#].*$/s, "");
+  const decoded = stripOptionalFileLineSuffix(safelyDecodeUriComponent(withoutSuffix));
+  if (
+    !decoded
+    || decoded.includes("\0")
+    || /^[\\/~]/.test(decoded)
+    || /^[a-z]:/i.test(decoded)
+    || path.isAbsolute(decoded)
+  ) {
+    return undefined;
+  }
+  return decoded;
 }
 
 function safelyDecodeUriComponent(value: string): string {
